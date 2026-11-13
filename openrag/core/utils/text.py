@@ -123,7 +123,9 @@ def sanitize_text(
         text = re.sub(r" {2,}", " ", text)
         text = re.sub(r"\t+", " ", text)
         text = re.sub(r"(?m)^ +", "", text)
-        text = re.sub(r"(?m) +$", "", text)
+        # A match starts only where a space run starts, so a long run that does
+        # not end its line is scanned once instead of once per position.
+        text = re.sub(r"(?m)(?<! ) ++$", "", text)
 
     text = re.sub(r"\r\n", "\n", text)
     text = re.sub(r"\r", "\n", text)
@@ -151,7 +153,14 @@ def sanitize_text(
 # "(Sources: 1, 2]" — still a parser match. Dropping the colon defangs the
 # keyword the parser keys on.
 _INJECT_SOURCE_BLOCK_RE = re.compile(r"\[\s*(sources?)\b(\s*:)?", re.IGNORECASE)
-_INJECT_SOURCES_TAG_RE = re.compile(r"(?im)^([ \t]*)(sources?)(\s*:\s*)(\[?[\d,\s]+\]?)[ \t]*$")
+# Every run is possessive and the runs never overlap, so a long run of spaces
+# that does not end the line fails in linear time; the overlapping `\s*` /
+# `[\d,\s]+` / `[ \t]*` runs it replaces took cubic time. The list must start
+# with a digit or comma and stays on its line, which still covers everything
+# the answer parser reads as a tag (it needs a digit).
+_INJECT_SOURCES_TAG_RE = re.compile(
+    r"(?im)^([ \t]*+)(sources?)(\s*+:\s*+)((?:\[\s*+)?[\d,](?:[\d,]|[^\S\n])*+\]?)[ \t]*+$"
+)
 _INJECT_SEPARATOR_RE = re.compile(r"-{4,}")
 
 

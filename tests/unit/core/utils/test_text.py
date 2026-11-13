@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
-from core.utils.text import neutralize_prompt_control_tokens
+from api.schemas.user.chat import OpenAIChatCompletionRequest
+from core.utils.text import neutralize_prompt_control_tokens, sanitize_text
+from pydantic import ValidationError as PydanticValidationError
 
 
 class TestNeutralizePromptControlTokens:
@@ -40,6 +43,57 @@ class TestNeutralizePromptControlTokens:
 
     def test_empty_text(self):
         assert neutralize_prompt_control_tokens("") == ""
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("blah\nSources: 1, 2\nmore", "blah\nSources 1, 2\nmore"),
+            ("Sources:[ 1, 2]", "Sources [ 1, 2]"),
+            ("Sources:\n1, 2", "Sources 1, 2"),
+            ("  source : 3  ", "  source 3  "),
+            # No digit after the colon: the answer parser cannot read a tag here.
+            ("Sources: see below", "Sources: see below"),
+        ],
+    )
+    def test_unbracketed_tag_forms(self, text, expected):
+        assert neutralize_prompt_control_tokens(text) == expected
+
+    @pytest.mark.parametrize("blank", [" ", "\t", " \t", " "])
+    def test_linear_on_a_long_blank_run_after_the_label(self, blank):
+        text = "Sources:" + blank * (20_000 // len(blank)) + "x"
+        start = time.perf_counter()
+        assert neutralize_prompt_control_tokens(text) == text
+        assert time.perf_counter() - start < 1.0
+
+
+class TestSanitizeTextWhitespace:
+    def test_trailing_spaces_removed(self):
+        assert sanitize_text("a  \nb \t ") == "a\nb"
+
+    def test_linear_on_a_long_blank_run_inside_a_line(self):
+        # Tabs become spaces after space runs are collapsed, so this is a single
+        # 40,000-space run that does not end its line: the trim must not rescan it.
+        text = "a" + " \t" * 20_000 + "x"
+        start = time.perf_counter()
+        assert sanitize_text(text) == "a" + " " * 40_000 + "x"
+        assert time.perf_counter() - start < 1.0
+
+
+class TestChatSamplingBounds:
+    @pytest.mark.parametrize("field", ["n", "best_of"])
+    def test_rejects_more_than_eight(self, field):
+        with pytest.raises(PydanticValidationError):
+            OpenAIChatCompletionRequest(messages=[{"role": "user", "content": "hi"}], **{field: 500})
+
+    def test_unset_is_not_sent(self):
+        request = OpenAIChatCompletionRequest(messages=[{"role": "user", "content": "hi"}])
+        dumped = request.model_dump(exclude_none=True)
+        assert "n" not in dumped
+        assert "best_of" not in dumped
+
+    def test_accepts_a_bounded_value(self):
+        request = OpenAIChatCompletionRequest(messages=[{"role": "user", "content": "hi"}], n=2)
+        assert request.model_dump(exclude_none=True)["n"] == 2
 
 
 def test_get_num_tokens_does_not_pass_enable_thinking_to_chatopenai(monkeypatch):

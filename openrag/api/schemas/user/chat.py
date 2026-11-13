@@ -78,6 +78,11 @@ class OpenAIChatCompletionRequest(BaseModel):
     max_tokens: int | None = Field(None)
     logprobs: bool | None = Field(False)
     top_logprobs: int | None = Field(None)
+    # Bounded like the completions request: extra fields are passed through to
+    # the LLM, so an unbounded n or best_of would multiply one request's
+    # generation cost. Unset, they are not sent at all.
+    n: int | None = Field(None, ge=1, le=8)
+    best_of: int | None = Field(None, ge=1, le=8)
     response_format: dict[str, Any] | None = Field(
         None,
         examples=[{"type": "json_object"}],
