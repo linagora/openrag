@@ -62,6 +62,37 @@ not change an existing endpoint: to turn thinking off on a Qwen3 endpoint, set
 is read from the configuration: leave it unset for a Mistral-tokenizer OCR model.
 See [Model Endpoints](/openrag/documentation/api/#-model-endpoints).
 
+## Next release: Chainlit identifies users by account id
+
+Chainlit now identifies each user as `openrag-user:<id>`, the OpenRAG account id,
+instead of the display name, the email or `User #<id>`. Display names can be shared
+by several accounts, and Chainlit keys its persisted users, and so the ownership
+of chat threads, on that identifier. The name a user sees is unchanged.
+
+This only matters if Chainlit chat history is persisted (`CHAINLIT_DATALAYER_COMPOSE`
+set, see [Chainlit data persistency](/openrag/documentation/chainlit_data_persistency/)).
+After the upgrade, each user gets a new Chainlit user on first login, and threads
+created before the upgrade no longer appear in their history. They are not
+deleted. To keep them, rename the existing Chainlit users once, in the Chainlit
+data-layer database, with the OpenRAG API stopped:
+
+```sql
+-- One statement per OpenRAG account. <old> is what Chainlit used before:
+-- the display name, else the email, else "User #<id>".
+UPDATE "User" SET identifier = 'openrag-user:<id>' WHERE identifier = '<old>';
+```
+
+List each account's `<id>` and `<old>` from the OpenRAG database:
+
+```sql
+SELECT id, COALESCE(NULLIF(display_name, ''), NULLIF(email, ''), 'User #' || id) AS old
+FROM users ORDER BY id;
+```
+
+Skip any `<old>` value that more than one account shares: before this release
+those accounts were the same Chainlit user, so their threads cannot be told
+apart and should not be handed to either one.
+
 ## OpenRAG 2.3.5 on a shared Ray cluster: stop indexing first
 
 The first 2.3.5 replica replaces the shared `TaskStateManager` actor left by any

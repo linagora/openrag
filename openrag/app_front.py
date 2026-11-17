@@ -45,7 +45,9 @@ OPENRAG_API_KEY_SESSION_KEY = "openrag_api_key"
 OPENRAG_AUTH_HANDLE_METADATA_KEY = "openrag_auth_handle"
 OPENRAG_CHAT_PROFILES_METADATA_KEY = "openrag_chat_profiles"
 OPENRAG_SESSION_COOKIE_NAME = "openrag_session"
-_OPENRAG_TOKEN_STORE: dict[str, tuple[str, float]] = {}
+# handle -> (api_key, expires_at, owning Chainlit identifier)
+_OPENRAG_TOKEN_STORE: dict[str, tuple[str, float, str]] = {}
+CHAINLIT_IDENTIFIER_PREFIX = "openrag-user:"
 _MARKDOWN_ESCAPE_TABLE = str.maketrans({char: f"\\{char}" for char in string.punctuation})
 _MARKDOWN_URL_SAFE_CHARS = ":/?#[]@!$&'+,;=%"
 # Chainlit inserts source names into Markdown link labels. Strip only characters
@@ -244,17 +246,27 @@ def _token_store_ttl_seconds() -> int:
 
 def _cleanup_token_store(now: float | None = None) -> None:
     now = now if now is not None else time.monotonic()
-    expired = [handle for handle, (_, expires_at) in _OPENRAG_TOKEN_STORE.items() if expires_at <= now]
+    expired = [handle for handle, (_, expires_at, _owner) in _OPENRAG_TOKEN_STORE.items() if expires_at <= now]
     for handle in expired:
         _OPENRAG_TOKEN_STORE.pop(handle, None)
 
 
-def _remember_openrag_api_key(api_key: str | None) -> str | None:
+def _chainlit_identifier(user_id) -> str:
+    """Chainlit's key for an OpenRAG user: unique and stable, unlike the display name.
+
+    Chainlit keys its persisted users and thread ownership on ``identifier``,
+    so it must name exactly one OpenRAG account. Display names and emails can
+    be shared or changed (an IdP claim can rewrite them on every login).
+    """
+    return f"{CHAINLIT_IDENTIFIER_PREFIX}{user_id}"
+
+
+def _remember_openrag_api_key(api_key: str | None, *, owner: str) -> str | None:
     if not api_key:
         return None
     _cleanup_token_store()
     handle = secrets.token_urlsafe(32)
-    _OPENRAG_TOKEN_STORE[handle] = (api_key, time.monotonic() + _token_store_ttl_seconds())
+    _OPENRAG_TOKEN_STORE[handle] = (api_key, time.monotonic() + _token_store_ttl_seconds(), owner)
     return handle
 
 
@@ -266,12 +278,16 @@ def _openrag_api_key_from_user(user) -> str | None:
     item = _OPENRAG_TOKEN_STORE.get(handle)
     if not item:
         return None
-    api_key, expires_at = item
+    api_key, expires_at, owner = item
+    # The handle travels in user metadata, which Chainlit persists and hands
+    # back on later sessions: only the account it was issued to may use it.
+    if owner != getattr(user, "identifier", None):
+        return None
     now = time.monotonic()
     if expires_at <= now:
         _OPENRAG_TOKEN_STORE.pop(handle, None)
         return None
-    _OPENRAG_TOKEN_STORE[handle] = (api_key, now + _token_store_ttl_seconds())
+    _OPENRAG_TOKEN_STORE[handle] = (api_key, now + _token_store_ttl_seconds(), owner)
     return api_key
 
 
@@ -408,6 +424,12 @@ async def _load_openrag_model_ids_for_metadata(client: httpx.AsyncClient, api_ke
 
 
 def _chainlit_user_from_info(data: dict, *, provider: str, api_key: str, model_ids: list[str] | None = None) -> cl.User:
+    user_id = data.get("id")
+    if user_id is None:
+        # Without the account id there is no identifier that names exactly one
+        # user; refusing beats keying the session on a shared display name.
+        raise ValueError("/users/info returned no user id")
+    identifier = _chainlit_identifier(user_id)
     metadata = {
         "role": "admin" if data.pop("is_admin", False) else "user",
         "provider": provider,
@@ -415,12 +437,12 @@ def _chainlit_user_from_info(data: dict, *, provider: str, api_key: str, model_i
     }
     if model_ids:
         metadata[OPENRAG_CHAT_PROFILES_METADATA_KEY] = model_ids
-    auth_handle = _remember_openrag_api_key(api_key)
+    auth_handle = _remember_openrag_api_key(api_key, owner=identifier)
     if auth_handle:
         metadata[OPENRAG_AUTH_HANDLE_METADATA_KEY] = auth_handle
 
-    identifier = data.get("display_name") or data.get("email") or f"User #{data.get('id')}"
-    return cl.User(identifier=identifier, metadata=metadata)
+    display_name = data.get("display_name") or data.get("email") or f"User #{user_id}"
+    return cl.User(identifier=identifier, display_name=display_name, metadata=metadata)
 
 
 async def _load_user_info(client: httpx.AsyncClient, api_key: str) -> dict:

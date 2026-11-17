@@ -169,6 +169,7 @@ async def test_token_mode_header_auth_accepts_chainlit_handoff_cookie(monkeypatc
     async def fake_load_user_info(_client, api_key):
         assert api_key == "or-user-token"
         return {
+            "id": 12,
             "display_name": "Token User",
             "email": "token@example.test",
             "is_admin": True,
@@ -183,7 +184,8 @@ async def test_token_mode_header_auth_accepts_chainlit_handoff_cookie(monkeypatc
 
     user = await config.code.header_auth_callback({"cookie": f"{module.CHAINLIT_TOKEN_COOKIE_NAME}=or-user-token"})
 
-    assert user.identifier == "Token User"
+    assert user.identifier == "openrag-user:12"
+    assert user.display_name == "Token User"
     assert user.metadata["provider"] == "credentials"
     assert user.metadata["role"] == "admin"
     assert user.metadata[module.OPENRAG_CHAT_PROFILES_METADATA_KEY] == ["openrag-default", "openrag-all"]
@@ -353,7 +355,7 @@ def test_chainlit_user_metadata_keeps_chat_profiles_but_not_bearer(monkeypatch):
     module = _load_app_front(monkeypatch, auth_mode="token", module_name="app_front_profile_metadata_test")
 
     user = module._chainlit_user_from_info(
-        {"display_name": "Token User", "is_admin": False},
+        {"id": 12, "display_name": "Token User", "is_admin": False},
         provider="credentials",
         api_key="or-user-token",
         model_ids=["openrag-default", "openrag-all"],
@@ -363,6 +365,50 @@ def test_chainlit_user_metadata_keeps_chat_profiles_but_not_bearer(monkeypatch):
     assert user.metadata["provider"] == "credentials"
     assert "api_key" not in user.metadata
     assert "or-user-token" not in str(user.metadata)
+
+
+def test_users_sharing_a_display_name_get_distinct_chainlit_identities(monkeypatch):
+    """Chainlit keys persisted users and thread ownership on the identifier.
+
+    Two accounts with the same display name (or email fallback) must never map
+    to the same Chainlit user, or each would read the other's threads.
+    """
+    module = _load_app_front(monkeypatch, auth_mode="token", module_name="app_front_identity_collision_test")
+
+    alice = module._chainlit_user_from_info(
+        {"id": 7, "display_name": "Alice Martin", "is_admin": True}, provider="credentials", api_key="or-alice"
+    )
+    mallory = module._chainlit_user_from_info(
+        {"id": 9, "display_name": "Alice Martin", "is_admin": False}, provider="credentials", api_key="or-mallory"
+    )
+
+    assert alice.identifier == "openrag-user:7"
+    assert mallory.identifier == "openrag-user:9"
+    assert alice.display_name == mallory.display_name == "Alice Martin"
+
+
+def test_stored_api_key_is_only_released_to_the_account_it_was_issued_to(monkeypatch):
+    """The auth handle sits in user metadata, which Chainlit persists and can
+    return in another session; the key behind it must stay with its owner."""
+    module = _load_app_front(monkeypatch, auth_mode="token", module_name="app_front_handle_owner_test")
+    alice = module._chainlit_user_from_info(
+        {"id": 7, "display_name": "Alice"}, provider="credentials", api_key="or-alice"
+    )
+    handle = alice.metadata[module.OPENRAG_AUTH_HANDLE_METADATA_KEY]
+
+    other = SimpleNamespace(identifier="openrag-user:9", metadata={module.OPENRAG_AUTH_HANDLE_METADATA_KEY: handle})
+    legacy = SimpleNamespace(identifier="Alice", metadata={module.OPENRAG_AUTH_HANDLE_METADATA_KEY: handle})
+
+    assert module._openrag_api_key_from_user(alice) == "or-alice"
+    assert module._openrag_api_key_from_user(other) is None
+    assert module._openrag_api_key_from_user(legacy) is None
+
+
+def test_chainlit_user_requires_the_openrag_account_id(monkeypatch):
+    module = _load_app_front(monkeypatch, auth_mode="token", module_name="app_front_identity_requires_id_test")
+
+    with pytest.raises(ValueError):
+        module._chainlit_user_from_info({"display_name": "No Id"}, provider="credentials", api_key="or-x")
 
 
 @pytest.mark.asyncio
@@ -469,6 +515,7 @@ async def test_chainlit_cookie_auth_retries_handoff_after_stale_oidc_session(mon
             response = httpx.Response(stale_status, request=request)
             raise httpx.HTTPStatusError("Unauthorized", request=request, response=response)
         return {
+            "id": 21,
             "display_name": "Handoff User",
             "email": "handoff@example.test",
             "is_admin": False,
@@ -486,7 +533,8 @@ async def test_chainlit_cookie_auth_retries_handoff_after_stale_oidc_session(mon
     )
 
     assert attempts == ["stale-session-token", "handoff-token"]
-    assert user.identifier == "Handoff User"
+    assert user.identifier == "openrag-user:21"
+    assert user.display_name == "Handoff User"
     assert user.metadata["provider"] == "credentials"
     assert user.metadata[module.OPENRAG_CHAT_PROFILES_METADATA_KEY] == ["openrag-handoff", "openrag-all"]
     auth_handle = user.metadata[module.OPENRAG_AUTH_HANDLE_METADATA_KEY]
