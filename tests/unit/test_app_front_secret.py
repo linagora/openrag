@@ -407,8 +407,23 @@ def test_stored_api_key_is_only_released_to_the_account_it_was_issued_to(monkeyp
 def test_chainlit_user_requires_the_openrag_account_id(monkeypatch):
     module = _load_app_front(monkeypatch, auth_mode="token", module_name="app_front_identity_requires_id_test")
 
-    with pytest.raises(ValueError):
-        module._chainlit_user_from_info({"display_name": "No Id"}, provider="credentials", api_key="or-x")
+    assert module._chainlit_user_from_info({"display_name": "No Id"}, provider="credentials", api_key="or-x") is None
+
+
+@pytest.mark.asyncio
+async def test_cookie_login_without_an_account_id_is_refused(monkeypatch):
+    module = _load_app_front(monkeypatch, auth_mode="oidc", module_name="app_front_cookie_requires_id_test")
+
+    async def fake_load_user_info(_client, _api_key):
+        return {"display_name": "No Id"}
+
+    async def fake_load_model_ids(_client, _api_key):
+        return []
+
+    monkeypatch.setattr(module, "_load_user_info", fake_load_user_info)
+    monkeypatch.setattr(module, "_load_openrag_model_ids_for_metadata", fake_load_model_ids)
+
+    assert await module._chainlit_user_from_browser_cookies({"cookie": "openrag_session=session-token"}) is None
 
 
 @pytest.mark.asyncio

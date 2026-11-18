@@ -423,12 +423,15 @@ async def _load_openrag_model_ids_for_metadata(client: httpx.AsyncClient, api_ke
         return []
 
 
-def _chainlit_user_from_info(data: dict, *, provider: str, api_key: str, model_ids: list[str] | None = None) -> cl.User:
+def _chainlit_user_from_info(
+    data: dict, *, provider: str, api_key: str, model_ids: list[str] | None = None
+) -> cl.User | None:
     user_id = data.get("id")
     if user_id is None:
         # Without the account id there is no identifier that names exactly one
         # user; refusing beats keying the session on a shared display name.
-        raise ValueError("/users/info returned no user id")
+        logger.warning("Chainlit login refused: /users/info returned no user id", provider=provider)
+        return None
     identifier = _chainlit_identifier(user_id)
     metadata = {
         "role": "admin" if data.pop("is_admin", False) else "user",
