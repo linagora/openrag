@@ -11,6 +11,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from api.dependencies import model_limits, token_budget
 from api.dependencies.auth import current_user, current_user_or_admin_partitions_list
 from api.error_handlers import register_error_handlers
 from api.routers.user import chat
@@ -27,7 +28,7 @@ WINDOW = 16384
 
 @pytest.fixture(autouse=True)
 def _deterministic_token_counter(monkeypatch):
-    monkeypatch.setattr(chat, "get_num_tokens", lambda: lambda text: len(text.split()))
+    monkeypatch.setattr(token_budget, "get_num_tokens", lambda: lambda text: len(text.split()))
 
 
 class RecordingChatService:
@@ -96,7 +97,7 @@ def settings():
 
 @pytest.fixture
 def make_client(async_client_factory, monkeypatch, settings):
-    monkeypatch.setattr(chat, "_max_model_tokens_by_name", {})
+    monkeypatch.setattr(model_limits, "_max_model_tokens_by_name", {})
 
     def _make(service):
         app = FastAPI()
@@ -209,7 +210,7 @@ async def test_budget_and_generation_use_the_same_model_after_cache_refresh(
         prompt_service=SimpleNamespace(resolve_prompt=AsyncMock(return_value="Answer using {context}")),
         llm_factory=llms.__getitem__,
     )
-    prepare_method = "_prepare_completions" if entry_point == "complete" else "_prepare_chat"
+    prepare_method = "_prepare_completions" if entry_point == "complete" else "_prepare_answer"
     prepare = getattr(service, prepare_method)
     prompt_budgets = []
 
@@ -223,7 +224,7 @@ async def test_budget_and_generation_use_the_same_model_after_cache_refresh(
         settings.partitions["p"] = after
         return len(text.split())
 
-    monkeypatch.setattr(chat, "get_num_tokens", lambda: count_and_refresh)
+    monkeypatch.setattr(token_budget, "get_num_tokens", lambda: count_and_refresh)
     if entry_point == "complete":
         path, body = "/v1/completions", {"prompt": "What is the plan?"}
     else:
@@ -286,7 +287,7 @@ async def test_counter_failure_returns_503_before_processing(
         raise RuntimeError("secret tokenizer details")
 
     monkeypatch.setattr(
-        chat, "get_num_tokens", fail_counting if failure_stage == "initialization" else lambda: fail_counting
+        token_budget, "get_num_tokens", fail_counting if failure_stage == "initialization" else lambda: fail_counting
     )
     async with client:
         response = await client.post(path, json={**body, "model": model})
@@ -375,7 +376,7 @@ async def test_token_limit_is_counted_off_the_event_loop(client, monkeypatch, pa
         counting_threads.add(threading.get_ident())
         return len(text.split())
 
-    monkeypatch.setattr(chat, "get_num_tokens", lambda: counter)
+    monkeypatch.setattr(token_budget, "get_num_tokens", lambda: counter)
     async with client:
         response = await client.post(path, json={**body, "model": "openrag-p"})
 

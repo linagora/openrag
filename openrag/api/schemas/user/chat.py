@@ -114,7 +114,7 @@ class OpenAIChatCompletionRequest(BaseModel):
     # is known, so a default_factory could only ever read the *default*
     # endpoint's budget — capping a partition whose own chat_llm endpoint allows
     # more. The router fills it from the resolved endpoint via
-    # ``_apply_default_max_tokens`` once the partition is known.
+    # ``api.dependencies.token_budget.apply_default_max_tokens`` once the partition is known.
     max_tokens: int | None = Field(None, ge=1)
     logprobs: bool | None = Field(False)
     top_logprobs: int | None = Field(None)
@@ -278,7 +278,7 @@ class OpenAICompletionRequest(BaseModel):
     # is known, so a default_factory could only ever read the *default*
     # endpoint's budget — capping a partition whose own chat_llm endpoint allows
     # more. The router fills it from the resolved endpoint via
-    # ``_apply_default_max_tokens`` once the partition is known.
+    # ``api.dependencies.token_budget.apply_default_max_tokens`` once the partition is known.
     max_tokens: int | None = Field(None, ge=1)
     # Counted in the output budget like max_tokens: vLLM prefers it when both are set.
     max_completion_tokens: int | None = Field(None, ge=1)
