@@ -533,7 +533,7 @@ class QueryService:
         self, field: str, partition: list[str] | None, configs: dict[str, PartitionConfig]
     ) -> str | None:
         """The library prompt this request's partition names on its retrieval
-        preset (query-side prompts: query_contextualizer / hyde / multi_query).
+        preset (the query-side prompt: query_contextualizer).
 
         Same single-owning-partition rule as generation prompts; multi-partition
         and ``"all"`` resolve the global default.
