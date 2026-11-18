@@ -19,9 +19,9 @@ from core.config.model_endpoints import LLM_CONTEXT_SIZE_KEY, LLM_OUTPUT_TOKENS_
 from core.config.root import Settings
 from core.models.preset import PartitionConfig
 from core.utils.exceptions import ContextWindowExceededError
+from di.chat import create_chat_service
 from di.providers import get_chat_service, get_config, get_partition_service
 from fastapi import FastAPI
-from services.orchestrators.chat_service import ChatService
 
 WINDOW = 16384
 
@@ -199,7 +199,7 @@ async def test_budget_and_generation_use_the_same_model_after_cache_refresh(
         return SimpleNamespace(chat=answer, stream_chat=stream, generate=complete)
 
     llms = {name: make_llm(name) for name in defaults}
-    service = ChatService(
+    service = create_chat_service(
         retrieval_service=SimpleNamespace(
             refresh_partition_configs=AsyncMock(), retrieve_multi=AsyncMock(return_value=[])
         ),
