@@ -12,7 +12,9 @@ class _Settings:
     """``PartitionPromptSettings`` over a request whose partition configs are *partitions*."""
 
     def __init__(self, partitions: dict) -> None:
-        self._settings = PartitionPromptSettings(SimpleNamespace(reranker=SimpleNamespace(top_k=5)))
+        self._settings = PartitionPromptSettings(
+            SimpleNamespace(reranker=SimpleNamespace(top_k=5), rag=SimpleNamespace(chat_history_depth=4))
+        )
         self._partitions = partitions
 
     def top_n(self, partition):
@@ -23,7 +25,7 @@ class _Settings:
 
 
 def _settings(**partitions) -> _Settings:
-    """Settings over these partition configs, with ``reranker.top_k`` = 5."""
+    """Settings over these partition configs, with ``reranker.top_k`` = 5 and a history depth of 4."""
     return _Settings(partitions)
 
 
@@ -72,15 +74,18 @@ def test_the_request_configs_are_read_not_the_live_cache():
     settings = PartitionPromptSettings(
         SimpleNamespace(
             reranker=live,
-            partitions={"p": SimpleNamespace(retrieval=RetrievalPipelineConfig(top_n=1))},
+            rag=SimpleNamespace(chat_history_depth=4),
+            partitions={"p": SimpleNamespace(retrieval=RetrievalPipelineConfig(top_n=1), chat_history_depth=1)},
         )
     )
     snapshot = {
         "p": SimpleNamespace(
             retrieval=RetrievalPipelineConfig(top_n=3),
+            chat_history_depth=8,
             generation_prompt_names={"sys_prompt": "captured"},
         )
     }
 
     assert settings.top_n(["p"], snapshot) == 3
+    assert settings.chat_history_depth(["p"], snapshot) == 8
     assert settings.generation_prompt_name("sys_prompt", ["p"], snapshot) == "captured"
