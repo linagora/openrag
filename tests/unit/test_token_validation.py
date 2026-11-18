@@ -657,7 +657,7 @@ class TestProbePending:
 
 
 class TestMaxPromptTokens:
-    """What the router hands QueryService to cap the retrieved sources: the
+    """What the router hands ChatService to cap the retrieved sources: the
     answering endpoint's window minus the output budget."""
 
     def test_window_minus_output_budget(self, monkeypatch):
