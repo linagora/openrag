@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import sys
 import time
 from types import SimpleNamespace
 
@@ -347,61 +346,20 @@ class TestChatSamplingBounds:
         assert request.model_dump(exclude_none=True)["n"] == 2
 
 
-def test_get_num_tokens_does_not_pass_enable_thinking_to_chatopenai(monkeypatch):
-    import core.utils.text as text_utils
-    from langchain_openai import ChatOpenAI
-
-    captured: dict = {}
-
-    def recording_chatopenai(**kwargs):
-        captured.update(kwargs)
-        return ChatOpenAI(**kwargs)
-
-    monkeypatch.setitem(sys.modules, "langchain_openai", SimpleNamespace(ChatOpenAI=recording_chatopenai))
-    monkeypatch.setattr(
-        text_utils,
-        "load_config",
-        lambda: SimpleNamespace(
-            llm=SimpleNamespace(
-                model_dump=lambda: {
-                    "base_url": "http://llm:8000/v1",
-                    "model": "qwen",
-                    "api_key": "key",
-                    "enable_thinking": False,
-                }
-            )
-        ),
-    )
-    monkeypatch.setattr(text_utils, "_cached_length_function", None)
-
-    length_function = text_utils.get_num_tokens()
-
-    assert length_function("hello") == 1
-    assert "enable_thinking" not in captured
-
-
-@pytest.mark.parametrize(("fallback", "expected_tokens"), [(False, 11), (True, 10)])
+# An OpenAI model is counted with its own encoding (o200k_base for gpt-4o-mini);
+# a model tiktoken doesn't know, or none, with cl100k_base.
+@pytest.mark.parametrize(
+    ("model", "expected_tokens"),
+    [("gpt-4o-mini", 11), ("Mistral-Small-3.2-24B-Instruct-2506", 10), ("", 10)],
+)
 @pytest.mark.parametrize("request_type", ["chat", "completion"])
-def test_literal_special_token_text_is_counted_and_budgeted(monkeypatch, fallback, expected_tokens, request_type):
+def test_literal_special_token_text_is_counted_and_budgeted(monkeypatch, model, expected_tokens, request_type):
     import core.utils.text as text_utils
-    import langchain_openai
     from api.dependencies.token_budget import validate_tokens_limit
     from api.schemas.user.chat import OpenAIChatCompletionRequest, OpenAICompletionRequest
 
     monkeypatch.setattr(text_utils, "_cached_length_function", None)
-    monkeypatch.setattr(
-        text_utils,
-        "load_config",
-        lambda: SimpleNamespace(
-            llm=SimpleNamespace(model_dump=lambda: {"model": "gpt-4o-mini", "api_key": "test-key"})
-        ),
-    )
-    if fallback:
-
-        def unavailable_configured_counter(**_kwargs):
-            raise RuntimeError("configured counter cannot initialize")
-
-        monkeypatch.setattr(langchain_openai, "ChatOpenAI", unavailable_configured_counter)
+    monkeypatch.setattr(text_utils, "load_config", lambda: SimpleNamespace(llm=SimpleNamespace(model=model)))
 
     content = "What does <|endoftext|> mean?"
     counter = text_utils.get_num_tokens()
@@ -503,29 +461,16 @@ def test_a_long_run_is_counted_in_bounded_slices(text):
     assert abs(sliced - count(text)) <= 2 * (len(pieces) - 1)
 
 
-@pytest.mark.parametrize("fallback", [False, True])
+# The model's own encoding (o200k_base for gpt-4o-mini), and the cl100k_base
+# fallback for a model tiktoken doesn't know.
+@pytest.mark.parametrize("model", ["gpt-4o-mini", "Mistral-Small-3.2-24B-Instruct-2506"])
 @pytest.mark.parametrize("shape", list(_LONG_RUNS_SLOW_TO_COUNT_WHOLE))
-def test_a_long_run_is_counted_in_linear_time(monkeypatch, shape, fallback):
+def test_a_long_run_is_counted_in_linear_time(monkeypatch, shape, model):
     """tiktoken alone takes 25 s to a minute on each of these; sliced, well under a second."""
-    import time
-
     import core.utils.text as text_utils
-    import langchain_openai
 
     monkeypatch.setattr(text_utils, "_cached_length_function", None)
-    monkeypatch.setattr(
-        text_utils,
-        "load_config",
-        lambda: SimpleNamespace(
-            llm=SimpleNamespace(model_dump=lambda: {"model": "gpt-4o-mini", "api_key": "test-key"})
-        ),
-    )
-    if fallback:
-
-        def unavailable_configured_counter(**_kwargs):
-            raise RuntimeError("configured counter cannot initialize")
-
-        monkeypatch.setattr(langchain_openai, "ChatOpenAI", unavailable_configured_counter)
+    monkeypatch.setattr(text_utils, "load_config", lambda: SimpleNamespace(llm=SimpleNamespace(model=model)))
     counter = text_utils.get_num_tokens()
 
     started = time.perf_counter()
