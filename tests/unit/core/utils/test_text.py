@@ -7,7 +7,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from api.schemas.user.chat import OpenAIChatCompletionRequest
+from api.schemas.user.chat import OpenAIChatCompletionRequest, OpenAICompletionRequest
 from core.utils import source_filtering as sf
 from core.utils.text import neutralize_prompt_control_tokens, sanitize_text
 from pydantic import ValidationError as PydanticValidationError
@@ -283,6 +283,48 @@ class TestSanitizeTextWhitespace:
         start = time.perf_counter()
         assert sanitize_text(text) == "a" + " " * 40_000 + "x"
         assert time.perf_counter() - start < 1.0
+
+
+def _chat(**fields):
+    return OpenAIChatCompletionRequest(messages=[{"role": "user", "content": "hi"}], **fields)
+
+
+def _completion(**fields):
+    return OpenAICompletionRequest(prompt="hi", **fields)
+
+
+class TestExtraBodyBounds:
+    """``extra_body`` reaches the provider through a LiteLLM proxy, so it gets the top-level bounds."""
+
+    @pytest.mark.parametrize("build", [_chat, _completion], ids=["chat", "completion"])
+    @pytest.mark.parametrize("field", ["n", "best_of"])
+    @pytest.mark.parametrize("value", [9, 500, 0, "8", True, 2.5])
+    def test_rejects_a_completion_count_out_of_bounds(self, build, field, value):
+        with pytest.raises(PydanticValidationError, match=f"extra_body.{field}"):
+            build(extra_body={field: value})
+
+    @pytest.mark.parametrize("build", [_chat, _completion], ids=["chat", "completion"])
+    @pytest.mark.parametrize("field", ["max_tokens", "max_completion_tokens"])
+    @pytest.mark.parametrize("value", [0, -1, "100", 1.5])
+    def test_rejects_an_output_length_that_is_not_a_count(self, build, field, value):
+        with pytest.raises(PydanticValidationError, match=f"extra_body.{field}"):
+            build(extra_body={field: value})
+
+    @pytest.mark.parametrize("build", [_chat, _completion], ids=["chat", "completion"])
+    def test_rejects_an_extra_body_that_is_not_an_object(self, build):
+        with pytest.raises(PydanticValidationError, match="extra_body must be an object"):
+            build(extra_body=["n", 500])
+
+    @pytest.mark.parametrize("build", [_chat, _completion], ids=["chat", "completion"])
+    def test_forwards_a_bounded_extra_body(self, build):
+        extra_body = {"n": 8, "best_of": 1, "max_tokens": 100, "top_k": 20}
+        assert build(extra_body=extra_body).model_dump(exclude_none=True)["extra_body"] == extra_body
+
+
+@pytest.mark.parametrize("build", [_chat, _completion], ids=["chat", "completion"])
+def test_max_completion_tokens_must_be_positive(build):
+    with pytest.raises(PydanticValidationError):
+        build(max_completion_tokens=0)
 
 
 class TestChatSamplingBounds:

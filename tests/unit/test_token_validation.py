@@ -143,6 +143,27 @@ class TestValidateTokensLimit:
         is_valid, _ = validate_tokens_limit(req, max_tokens_allowed=1024)
         assert is_valid is False
 
+    @pytest.mark.parametrize(
+        "output_fields",
+        [
+            {"max_completion_tokens": 10_000},
+            {"extra_body": {"max_tokens": 10_000}},
+            {"extra_body": {"max_completion_tokens": 10_000}},
+            {"max_tokens": 100, "max_completion_tokens": 10_000},
+        ],
+        ids=["max_completion_tokens", "extra_body.max_tokens", "extra_body.max_completion_tokens", "the-larger"],
+    )
+    @pytest.mark.parametrize("request_type", ["chat", "completion"])
+    def test_counts_every_field_that_sets_the_output_length(self, request_type, output_fields):
+        """vLLM prefers max_completion_tokens, and a LiteLLM proxy spreads extra_body: each counts."""
+        if request_type == "chat":
+            req = OpenAIChatCompletionRequest(messages=[{"role": "user", "content": "hello"}], **output_fields)
+        else:
+            req = OpenAICompletionRequest(prompt="hello", **output_fields)
+        is_valid, msg = validate_tokens_limit(req, max_tokens_allowed=5_000)
+        assert is_valid is False
+        assert "10000" in msg
+
     def test_error_message_contains_token_counts(self):
         req = _chat_request("one two three", max_tokens=100)
         is_valid, msg = validate_tokens_limit(req, max_tokens_allowed=10)

@@ -28,7 +28,7 @@ from api.dependencies.llm import (
 )
 from api.dependencies.retrieval_diagnostics import get_retrieval_diagnostics_guard
 from api.routers.user.source_links import build_document_source_link
-from api.schemas.user.chat import OpenAIChatCompletionRequest, OpenAICompletionRequest
+from api.schemas.user.chat import OpenAIChatCompletionRequest, OpenAICompletionRequest, requested_output_tokens
 from core.config import load_config
 from core.config.endpoints import client_llm_override, custom_endpoint_override_enabled
 from core.models.preset import resolve_partition_chat_llm
@@ -408,7 +408,7 @@ def validate_tokens_limit(
         messages_tokens = sum(message_tokens(m, _length_function) for m in body["messages"])
         tools_tokens = tool_definition_tokens(body, _length_function)
         default_output_tokens = _effective_max_output_tokens(config, partitions)
-        requested_tokens = request.max_tokens or default_output_tokens
+        requested_tokens = requested_output_tokens(request) or default_output_tokens
         total_tokens_needed = messages_tokens + tools_tokens + requested_tokens
         if total_tokens_needed > max_tokens_allowed:
             tools_part = f"Tool definitions: {tools_tokens} tokens + " if tools_tokens else ""
@@ -424,7 +424,7 @@ def validate_tokens_limit(
     elif isinstance(request, OpenAICompletionRequest):
         prompt_tokens = _length_function(request.prompt)
         default_output_tokens = _effective_max_output_tokens(config, partitions)
-        requested_tokens = request.max_tokens or default_output_tokens
+        requested_tokens = requested_output_tokens(request) or default_output_tokens
         total_tokens_needed = prompt_tokens + requested_tokens
         if total_tokens_needed > max_tokens_allowed:
             return False, (
