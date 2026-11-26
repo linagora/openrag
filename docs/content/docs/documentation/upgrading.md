@@ -111,12 +111,28 @@ instead of the display name, the email or `User #<id>`. Display names can be sha
 by several accounts, and Chainlit keys its persisted users, and so the ownership
 of chat threads, on that identifier. The name a user sees is unchanged.
 
-This only matters if Chainlit chat history is persisted (`CHAINLIT_DATALAYER_COMPOSE`
+Every chat user logs in again once after the upgrade: Chainlit sessions from the
+previous release still name the old identifier, so they are refused.
+
+The rest only matters if Chainlit chat history is persisted (`CHAINLIT_DATALAYER_COMPOSE`
 set, see [Chainlit data persistency](/openrag/documentation/chainlit_data_persistency/)).
 After the upgrade, each user gets a new Chainlit user on first login, and threads
 created before the upgrade no longer appear in their history. They are not
 deleted. To keep them, rename the existing Chainlit users once, in the Chainlit
-data-layer database, with the OpenRAG API stopped:
+data-layer database, after stopping the previous release and before starting
+this one: a login creates the user's new Chainlit user, and the rename would then
+fail.
+
+First, move aside any Chainlit user already named like the new identifiers. The
+previous release named users after their display name, so such a row was made by
+an account whose display name read `openrag-user:<id>`. Left in place, it would
+go to account `<id>`, threads included:
+
+```sql
+UPDATE "User" SET identifier = 'pre-2.3.6:' || identifier WHERE identifier LIKE 'openrag-user:%';
+```
+
+Then rename each account's Chainlit user:
 
 ```sql
 -- One statement per OpenRAG account. <old> is what Chainlit used before:
@@ -131,9 +147,17 @@ SELECT id, COALESCE(NULLIF(display_name, ''), NULLIF(email, ''), 'User #' || id)
 FROM users ORDER BY id;
 ```
 
-Skip any `<old>` value that more than one account shares: before this release
-those accounts were the same Chainlit user, so their threads cannot be told
-apart and should not be handed to either one.
+Skip an account when:
+
+- its `<old>` value is shared by another account: before this release those
+  accounts were the same Chainlit user, so their threads cannot be told apart and
+  should not be handed to either one;
+- its display name or email changed since its threads were created, for example
+  through `OIDC_CLAIM_MAPPING`, which rewrites the display name at each login, or
+  an administrator renaming it. The list above holds today's values, and a value
+  another account used before belongs to that account's threads.
+
+Skipped accounts start a new history; their old threads stay in the database.
 
 ## OpenRAG 2.3.5 on a shared Ray cluster: stop indexing first
 

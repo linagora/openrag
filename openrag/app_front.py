@@ -1,4 +1,6 @@
 import asyncio
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -38,6 +40,33 @@ AUTH_MODE = os.environ.get("AUTH_MODE", "token").strip().lower()
 
 # Chainlit authentication
 CHAINLIT_AUTH_SECRET = os.environ.get("CHAINLIT_AUTH_SECRET")
+
+# Chainlit builds the user from its signed login token alone, for as long as the
+# token lasts (user_session_timeout, 15 days). A token issued before users were
+# identified by account id still names the old identifier, so tokens are signed
+# with a key derived for this scheme: every older one is refused, and its holder
+# logs in again. Changing the scheme name refuses every token again.
+CHAINLIT_TOKEN_SCHEME = "openrag-user-id"
+_DERIVED_SECRET_ENV = "OPENRAG_CHAINLIT_TOKEN_SECRET"
+
+
+def _sign_chainlit_tokens_for_scheme() -> None:
+    """Make Chainlit sign and check its tokens with a key derived from ``CHAINLIT_AUTH_SECRET``.
+
+    Chainlit reads the variable on every token it signs or checks. The secret
+    policy has already checked the operator's value: it runs on the first
+    configuration load, which ``get_logger`` above makes. Idempotent: a reload
+    of this module keeps the same key.
+    """
+    secret = os.environ.get("CHAINLIT_AUTH_SECRET")
+    if not secret or secret == os.environ.get(_DERIVED_SECRET_ENV):
+        return
+    derived = hmac.new(secret.encode(), CHAINLIT_TOKEN_SCHEME.encode(), hashlib.sha256).hexdigest()
+    os.environ["CHAINLIT_AUTH_SECRET"] = derived
+    os.environ[_DERIVED_SECRET_ENV] = derived
+
+
+_sign_chainlit_tokens_for_scheme()
 
 # Application internal URL (used to call the API from Chainlit)
 port = os.environ.get("APP_iPORT", "8080")

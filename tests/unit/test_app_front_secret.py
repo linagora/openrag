@@ -22,6 +22,9 @@ def _load_app_front(monkeypatch, *, auth_mode: str, module_name: str):
     monkeypatch.setenv("AUTH_TOKEN", "test-token")
     monkeypatch.setenv("AUTH_MODE", auth_mode)
     monkeypatch.setenv("CHAINLIT_AUTH_SECRET", "x" * 32)
+    # Importing app_front replaces the secret with the derived signing key; this
+    # puts both variables back after the test.
+    monkeypatch.delenv("OPENRAG_CHAINLIT_TOKEN_SECRET", raising=False)
     monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **kw: None)
     monkeypatch.syspath_prepend(str(_OPENRAG_RUNTIME_PATH))
 
@@ -1084,3 +1087,62 @@ def test_app_front_raises_when_secret_missing(monkeypatch):
             spec.loader.exec_module(module)
     finally:
         config.code = saved_code
+
+
+def test_a_chainlit_token_signed_before_account_ids_is_refused(monkeypatch):
+    """Chainlit trusts a token's identifier for 15 days; one from before the upgrade names a display name."""
+    import jwt as pyjwt
+    from chainlit.auth.jwt import create_jwt, decode_jwt
+    from chainlit.user import User
+
+    # What the previous release signed: the operator's secret as it is.
+    legacy = create_jwt_with_secret("x" * 32, identifier="openrag-user:7")
+    _load_app_front(monkeypatch, auth_mode="token", module_name="app_front_token_scheme_test")
+
+    with pytest.raises(pyjwt.InvalidSignatureError):
+        decode_jwt(legacy)
+    current = create_jwt(User(identifier="openrag-user:7", metadata={}))
+    assert decode_jwt(current).identifier == "openrag-user:7"
+
+
+def test_the_derived_signing_key_survives_a_reload(monkeypatch):
+    import os
+
+    module = _load_app_front(monkeypatch, auth_mode="token", module_name="app_front_token_scheme_reload_a")
+    derived = os.environ["CHAINLIT_AUTH_SECRET"]
+    assert derived != "x" * 32
+    module._sign_chainlit_tokens_for_scheme()
+    _load_app_front_keeping_secret(monkeypatch, module_name="app_front_token_scheme_reload_b")
+    assert os.environ["CHAINLIT_AUTH_SECRET"] == derived
+
+
+def create_jwt_with_secret(secret, *, identifier):
+    import os
+
+    from chainlit.auth.jwt import create_jwt
+    from chainlit.user import User
+
+    previous = os.environ.get("CHAINLIT_AUTH_SECRET")
+    os.environ["CHAINLIT_AUTH_SECRET"] = secret
+    try:
+        return create_jwt(User(identifier=identifier, metadata={}))
+    finally:
+        if previous is None:
+            os.environ.pop("CHAINLIT_AUTH_SECRET", None)
+        else:
+            os.environ["CHAINLIT_AUTH_SECRET"] = previous
+
+
+def _load_app_front_keeping_secret(monkeypatch, *, module_name):
+    """Import app_front again in the same process, without resetting the secret."""
+    from chainlit.config import CodeSettings, config
+
+    saved_code = config.code
+    config.code = CodeSettings(action_callbacks={})
+    try:
+        spec = importlib.util.spec_from_file_location(module_name, _FIX_SOURCE)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    finally:
+        config.code = saved_code
+    return module
