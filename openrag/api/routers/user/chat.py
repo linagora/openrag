@@ -483,12 +483,15 @@ def _max_prompt_tokens(
     is unknown here.
 
     Called after ``_apply_default_max_tokens``, which fills ``max_tokens`` for
-    every request this function doesn't return ``None`` for.
+    every request this function doesn't return ``None`` for, so an output budget
+    is always set.
     """
     llm_override = client_llm_override(getattr(request, "metadata", None))
     if llm_override.get("base_url") and custom_endpoint_override_enabled():
         return None
-    return get_max_model_tokens(partitions=partitions, settings=config) - request.max_tokens
+    # The same output budget the preflight checks: max_completion_tokens and
+    # extra_body may ask for more than max_tokens, and the context is cut for it.
+    return get_max_model_tokens(partitions=partitions, settings=config) - requested_output_tokens(request)
 
 
 def check_tokens_limit(
