@@ -132,30 +132,39 @@ go to account `<id>`, threads included:
 UPDATE "User" SET identifier = 'pre-2.3.6:' || identifier WHERE identifier LIKE 'openrag-user:%';
 ```
 
-Then rename each account's Chainlit user:
+Then rename each account's Chainlit user. This query, run on the OpenRAG
+database, writes one statement per account, from what Chainlit used before (the
+display name, else the email, else `User #<id>`). It quotes the values and leaves
+out a value several accounts share: before this release those accounts were the
+same Chainlit user, so their threads cannot be told apart and should not be handed
+to either one.
 
 ```sql
--- One statement per OpenRAG account. <old> is what Chainlit used before:
--- the display name, else the email, else "User #<id>".
-UPDATE "User" SET identifier = 'openrag-user:<id>' WHERE identifier = '<old>';
+SELECT format('UPDATE "User" SET identifier = %L WHERE identifier = %L;', 'openrag-user:' || id, old)
+FROM (SELECT id, old, count(*) OVER (PARTITION BY old) AS n
+      FROM (SELECT id, COALESCE(NULLIF(display_name, ''), NULLIF(email, ''), 'User #' || id) AS old
+            FROM users) u) s
+WHERE n = 1 ORDER BY id;
 ```
 
-List each account's `<id>` and `<old>` from the OpenRAG database:
+Before running the statements in the Chainlit data-layer database, remove the one
+of an account whose display name or email changed since its threads were created,
+for example through `OIDC_CLAIM_MAPPING`, which rewrites the display name at each
+login, or an administrator renaming it. The query reads today's values, and a value
+another account used before belongs to that account's threads.
+
+In token mode, also regenerate the API token of every account whose value was
+shared (`POST /users/{id}/regenerate_token`): a PDF, image or media source in a
+chat thread links to a URL carrying its owner's API token, and these accounts could
+open each other's threads. They are the ones the query above leaves out:
 
 ```sql
-SELECT id, COALESCE(NULLIF(display_name, ''), NULLIF(email, ''), 'User #' || id) AS old
-FROM users ORDER BY id;
+SELECT id, old
+FROM (SELECT id, old, count(*) OVER (PARTITION BY old) AS n
+      FROM (SELECT id, COALESCE(NULLIF(display_name, ''), NULLIF(email, ''), 'User #' || id) AS old
+            FROM users) u) s
+WHERE n > 1 ORDER BY old, id;
 ```
-
-Skip an account when:
-
-- its `<old>` value is shared by another account: before this release those
-  accounts were the same Chainlit user, so their threads cannot be told apart and
-  should not be handed to either one;
-- its display name or email changed since its threads were created, for example
-  through `OIDC_CLAIM_MAPPING`, which rewrites the display name at each login, or
-  an administrator renaming it. The list above holds today's values, and a value
-  another account used before belongs to that account's threads.
 
 Skipped accounts start a new history; their old threads stay in the database.
 
