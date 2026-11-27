@@ -76,7 +76,7 @@ class OpenAIChatCompletionRequest(BaseModel):
     # Accept and forward vendor-specific OpenAI params. See `OpenAIMessage` for
     # why an example is pinned; here it also keeps Swagger UI from filling the
     # unset optionals with placeholders that are *valid* JSON but invalid
-    # requests -- `max_tokens: 0` (rejected downstream, minimum is 1) and
+    # requests -- `max_tokens: 0` (rejected here, minimum is 1) and
     # `logprobs: true` / `top_logprobs: 0` (opt-in only). The example
     # omits every field that should stay omitted, so it is copy-pasteable.
     model_config = ConfigDict(
@@ -115,7 +115,7 @@ class OpenAIChatCompletionRequest(BaseModel):
     # endpoint's budget — capping a partition whose own chat_llm endpoint allows
     # more. The router fills it from the resolved endpoint via
     # ``_apply_default_max_tokens`` once the partition is known.
-    max_tokens: int | None = Field(None)
+    max_tokens: int | None = Field(None, ge=1)
     logprobs: bool | None = Field(False)
     top_logprobs: int | None = Field(None)
     # Bounded like the completions request: extra fields are passed through to
@@ -279,7 +279,7 @@ class OpenAICompletionRequest(BaseModel):
     # endpoint's budget — capping a partition whose own chat_llm endpoint allows
     # more. The router fills it from the resolved endpoint via
     # ``_apply_default_max_tokens`` once the partition is known.
-    max_tokens: int | None = Field(None)
+    max_tokens: int | None = Field(None, ge=1)
     # Counted in the output budget like max_tokens: vLLM prefers it when both are set.
     max_completion_tokens: int | None = Field(None, ge=1)
     n: int | None = Field(1, ge=1, le=_MAX_COMPLETIONS)

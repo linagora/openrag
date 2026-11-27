@@ -321,10 +321,12 @@ class TestExtraBodyBounds:
         assert build(extra_body=extra_body).model_dump(exclude_none=True)["extra_body"] == extra_body
 
 
+@pytest.mark.parametrize("value", [0, -1])
+@pytest.mark.parametrize("field", ["max_tokens", "max_completion_tokens"])
 @pytest.mark.parametrize("build", [_chat, _completion], ids=["chat", "completion"])
-def test_max_completion_tokens_must_be_positive(build):
+def test_output_length_must_be_positive(build, field, value):
     with pytest.raises(PydanticValidationError):
-        build(max_completion_tokens=0)
+        build(**{field: value})
 
 
 class TestChatSamplingBounds:

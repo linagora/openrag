@@ -131,6 +131,23 @@ async def test_completions_pass_the_window_minus_the_output_budget(client, servi
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("max_tokens", [0, -1])
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/v1/chat/completions", {"model": "openrag-p", "messages": [{"role": "user", "content": "hello"}]}),
+        ("/v1/completions", {"model": "openrag-p", "prompt": "hello"}),
+    ],
+)
+async def test_a_nonpositive_max_tokens_is_refused_before_processing(client, service, path, body, max_tokens):
+    async with client:
+        response = await client.post(path, json={**body, "max_tokens": max_tokens})
+
+    assert response.status_code == 422
+    assert service.calls == {}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("path", "body"),
     [
