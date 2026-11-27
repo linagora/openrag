@@ -1237,7 +1237,9 @@ _SENTENCE_RE = re.compile(r"(?<=[.!?])\s+")
 _CLAUSE_RES = (
     re.compile(r"(?<=;)\s+"),
     re.compile(r"(?<=:)\s+"),
-    re.compile(r"\s+(?=[—–]\s)"),
+    # A match starts only where a whitespace run starts, so a long run with no
+    # dash after it is scanned once instead of once per position.
+    re.compile(r"(?<!\s)\s++(?=[—–]\s)"),
     re.compile(r"(?<=,)\s+"),
 )
 _SPLIT_LADDER = (_SENTENCE_RE, *_CLAUSE_RES)
