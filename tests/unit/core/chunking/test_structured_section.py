@@ -7,7 +7,13 @@ import time
 
 import pytest
 from core.chunking.registry import chunking_registry
-from core.chunking.structured_section import _CLAUSE_RES, StructuredSectionChunker, _greedy_split, _Unit
+from core.chunking.structured_section import (
+    _CLAUSE_RES,
+    StructuredSectionChunker,
+    _greedy_split,
+    _md_heading,
+    _Unit,
+)
 from core.models.chunk import ChunkType
 from core.models.document import ProcessedDocument, TextBlock
 
@@ -1129,4 +1135,40 @@ def test_greedy_split_is_linear_on_a_long_blank_run(blank):
     text = "a" + blank * (40_000 // len(blank)) + "x"
     start = time.perf_counter()
     _greedy_split(text, 512, 1024, len)
+    assert time.perf_counter() - start < 1.0
+
+
+@pytest.mark.parametrize(
+    ("line", "heading"),
+    [
+        ("# Title", ("#", "Title")),
+        ("## Title ##", ("##", "Title")),
+        ("## Title##", ("##", "Title")),
+        ("# C#", ("#", "C")),
+        ("## Title ## ", ("##", "Title ##")),
+        ("## ###", ("##", "#")),
+        ("#\tTitle\t#", ("#", "Title")),
+        ("###### six", ("######", "six")),
+        ("####### seven", None),
+        ("#nospace", None),
+        ("# ", None),
+        ("   # indented", None),
+        ("# a  b  ##  ", ("#", "a  b  ##")),
+        ("#\u00a0Title\u00a0##", ("#", "Title")),
+    ],
+)
+def test_a_markdown_heading_line_gives_its_hashes_and_text(line, heading):
+    assert _md_heading(line) == heading
+
+
+@pytest.mark.parametrize("blank", [" \t", "\u00a0", "\u2003"])
+def test_chunking_is_linear_on_a_long_blank_run_in_a_heading_line(blank):
+    # The heading line is read before any split: a trailing match retried from
+    # each character of the run would take quadratic time on it.
+    text = "# a" + blank * (40_000 // len(blank)) + "x\n\nbody text.\n"
+    document = ProcessedDocument(
+        document_id="d", text_blocks=[TextBlock(text=text, page_number=1)], metadata={"filename": "f.md"}
+    )
+    start = time.perf_counter()
+    StructuredSectionChunker(length_function=len).chunk(document)
     assert time.perf_counter() - start < 1.0
