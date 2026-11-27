@@ -194,10 +194,13 @@ for example through `OIDC_CLAIM_MAPPING`, which rewrites the display name at eac
 login, or an administrator renaming it. The query reads today's values, and a value
 another account used before belongs to that account's threads.
 
-In token mode, also regenerate the API token of every account whose value was
-shared (`POST /users/{id}/regenerate_token`): a PDF, image or media source in a
-chat thread links to a URL carrying its owner's API token, and these accounts could
-open each other's threads. They are the ones the query above leaves out:
+In every authentication mode, also regenerate the API token of every account whose
+value was shared (`POST /users/{id}/regenerate_token`): a PDF, image or media
+source in a chat thread links to a URL carrying its owner's API token whenever the
+chat was signed in with that token, which is always the case in token mode and, in
+OIDC mode, a sign-in with an API token instead of the identity provider. These
+accounts could open each other's threads. They are the ones the query above leaves
+out:
 
 ```sql
 SELECT id, old
