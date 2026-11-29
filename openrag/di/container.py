@@ -183,7 +183,7 @@ class ServiceContainer:
                 defaults["batch_size"] = cfg.batch_size
             if "max_model_len" not in cfg.extra:
                 defaults["max_model_len"] = embed_defaults.max_model_len
-            if "embed_concurrency" not in cfg.extra:
+            if cfg.extra.get("embed_concurrency") is None:
                 defaults["embed_concurrency"] = embed_defaults.embed_concurrency
             return defaults
 
