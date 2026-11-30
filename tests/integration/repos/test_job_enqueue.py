@@ -5,7 +5,7 @@ import asyncio
 import asyncpg
 import pytest
 import pytest_asyncio
-from core.models.catalog import FileFenceKind, IndexationJob
+from core.models.catalog import DocumentStatus, FileFenceKind, IndexationJob
 from core.utils.exceptions import ConflictError, OpenRAGError
 from cryptography.fernet import Fernet, InvalidToken
 from services.persistence.queue_callback import queue_callback_cipher
@@ -72,6 +72,54 @@ async def test_claim_jobs_accepts_both_gpu_parser_lanes(postgres_store, submissi
         "docling-job": "gpu-docling",
     }
     assert all(job.attempt == 1 and job.status == "SERIALIZING" for job in claimed)
+
+
+@pytest.mark.parametrize(("expiry_seconds", "expected_claims"), [(-1, 1), (3600, 0)])
+async def test_claim_jobs_only_takes_over_expired_foreign_fences(
+    postgres_store, submission, expiry_seconds, expected_claims
+):
+    await postgres_store.job_repo.enqueue(submission, default_quota=-1)
+    await postgres_store.pool.execute(
+        "UPDATE file_fences SET holder_id = 'missing-holder', "
+        "expires_at = clock_timestamp() + make_interval(secs => $3) "
+        "WHERE partition_name = $1 AND file_id = $2",
+        submission.partition,
+        submission.file_id,
+        expiry_seconds,
+    )
+
+    claimed = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+
+    assert len(claimed) == expected_claims
+    fence = await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id)
+    assert fence.holder_id == (submission.id if expected_claims else "missing-holder")
+
+
+async def test_claim_jobs_claims_at_most_one_replacement_per_file(postgres_store, submission):
+    repository = postgres_store.job_repo
+    holder = submission.model_copy(update={"id": "running-holder", "status": DocumentStatus.SERIALIZING})
+    await repository.upsert_job(holder)
+    await postgres_store.file_fence_repo.acquire(
+        partition=submission.partition,
+        file_id=submission.file_id,
+        kind=FileFenceKind.INDEX,
+        holder_id=holder.id,
+        ttl_seconds=120,
+    )
+
+    older_replace = submission.model_copy(update={"id": "older-replace", "object_key": "uploads/older"})
+    newest_replace = submission.model_copy(update={"id": "newest-replace", "object_key": "uploads/newest"})
+    await repository.enqueue(older_replace, default_quota=-1, replace=True)
+    await repository.enqueue(newest_replace, default_quota=-1, replace=True)
+    await postgres_store.pool.execute("UPDATE jobs SET status = 'COMPLETED' WHERE id = $1", holder.id)
+
+    independent = submission.model_copy(update={"id": "independent-job", "file_id": "independent-file"})
+    await repository.enqueue(independent, default_quota=-1)
+
+    claimed = await repository.claim_jobs(lanes=["cpu"], limit=2, owner="worker", lease_seconds=90)
+
+    assert {job.id for job in claimed} == {newest_replace.id, independent.id}
+    assert (await repository.get_job(older_replace.id)).status == DocumentStatus.QUEUED
 
 
 async def test_retry_payload_ignores_object_key_order_but_preserves_json_types(postgres_store, submission):
