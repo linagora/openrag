@@ -696,7 +696,6 @@ async def test_resolve_language_detects_off_the_event_loop(monkeypatch):
     import threading
     import time
     from concurrent.futures import ThreadPoolExecutor
-    from functools import partial
 
     release = threading.Event()
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-lang-detect-call")
@@ -706,17 +705,10 @@ async def test_resolve_language_detects_off_the_event_loop(monkeypatch):
         return "fr"
 
     monkeypatch.setattr(runtime_module, "detect_language", blocking_detect)
-
-    async def _detect_off_loop(text, *, min_confidence=0.0):
-        future = asyncio.get_running_loop().run_in_executor(
-            executor,
-            partial(runtime_module.detect_language, text, min_confidence=min_confidence),
-        )
-        done, _ = await asyncio.wait({future}, timeout=2)
-        assert future in done
-        return future.result()
-
-    monkeypatch.setattr(common_module, "detect_language_off_loop", _detect_off_loop)
+    monkeypatch.setattr(runtime_module, "_lang_detect_executor", executor)
+    # The autouse fixture replaces this helper for ordinary stage tests.
+    # Restore the production helper here so the test covers its executor use.
+    monkeypatch.setattr(common_module, "detect_language_off_loop", runtime_module.detect_language_off_loop)
     try:
         task = asyncio.create_task(resolve_language({"chunks": [Chunk(id="c1", text="Les dossiers sont instruits.")]}))
         ticks = 0
