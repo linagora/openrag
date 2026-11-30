@@ -523,9 +523,7 @@ async def test_caption_stage_encodes_deferred_images_off_the_event_loop(monkeypa
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-image-encode")
 
     async def _to_thread(function, /, *args, **kwargs):
-        return await asyncio.get_running_loop().run_in_executor(
-            executor, partial(function, *args, **kwargs)
-        )
+        return await asyncio.get_running_loop().run_in_executor(executor, partial(function, *args, **kwargs))
 
     monkeypatch.setattr(asyncio, "to_thread", _to_thread)
     monkeypatch.setattr(caption_module, "pil_to_png_bytes", _slow_encode)
