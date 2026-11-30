@@ -260,6 +260,83 @@ class PgJobRepository(JobRepository):
             )
             return self._row_to_job(row)
 
+    async def claim_jobs(
+        self, *, lanes: Sequence[str], limit: int, owner: str, lease_seconds: int
+    ) -> list[IndexationJob]:
+        if limit <= 0 or not lanes:
+            return []
+        async with self.pool.acquire() as connection, connection.transaction():
+            rows = await connection.fetch(
+                f"""
+                WITH running AS (
+                    SELECT user_id, count(*) AS count
+                      FROM jobs
+                     WHERE lane IS NOT NULL AND lease_expires_at > now()
+                     GROUP BY user_id
+                ),
+                candidate_pool AS (
+                    SELECT j.id, j.partition, j.file_id, j.priority, j.created_at,
+                           COALESCE(r.count, 0) AS running_count,
+                           row_number() OVER (
+                               PARTITION BY j.partition, j.file_id
+                               ORDER BY (j.payload ->> 'replace' = 'true') DESC,
+                                        CASE WHEN j.payload ->> 'replace' = 'true' THEN j.created_at END DESC NULLS LAST,
+                                        j.priority DESC, COALESCE(r.count, 0), j.created_at, j.id
+                           ) AS file_rank
+                      FROM jobs j
+                      LEFT JOIN running r ON r.user_id IS NOT DISTINCT FROM j.user_id
+                     WHERE j.status = 'QUEUED' AND j.lane = ANY($1::text[]) AND j.available_at <= now()
+                       AND NOT j.cancel_requested
+                       AND NOT EXISTS (
+                           SELECT 1 FROM file_fences f
+                            WHERE f.partition_name = j.partition AND f.file_id = j.file_id
+                              AND f.holder_id <> j.id
+                              AND f.expires_at > clock_timestamp()
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM jobs old
+                                   WHERE old.id = f.holder_id AND old.status = ANY($5::text[])
+                              )
+                       )
+                ),
+                candidates AS (
+                    SELECT j.id
+                      FROM jobs j
+                      JOIN candidate_pool ranked ON ranked.id = j.id
+                     WHERE ranked.file_rank = 1 AND j.status = 'QUEUED'
+                     ORDER BY ranked.priority DESC, ranked.running_count, ranked.created_at, ranked.id
+                     LIMIT $2
+                     FOR UPDATE OF j SKIP LOCKED
+                ),
+                fenced AS (
+                    INSERT INTO file_fences (partition_name, file_id, holder_kind, holder_id, expires_at)
+                    SELECT j.partition, j.file_id, 'index', j.id, clock_timestamp() + make_interval(secs => $4)
+                      FROM jobs j JOIN candidates c ON c.id = j.id
+                    ON CONFLICT (partition_name, file_id) DO UPDATE
+                       SET holder_kind = 'index', holder_id = EXCLUDED.holder_id,
+                           acquired_at = clock_timestamp(), expires_at = EXCLUDED.expires_at
+                     WHERE file_fences.holder_id = EXCLUDED.holder_id
+                        OR EXISTS (SELECT 1 FROM jobs old WHERE old.id = file_fences.holder_id
+                                    AND old.status = ANY($5::text[]))
+                        OR file_fences.expires_at <= clock_timestamp()
+                    RETURNING holder_id
+                )
+                UPDATE jobs j
+                   SET attempt = attempt + 1, status = 'SERIALIZING', lease_owner = $3,
+                       lease_expires_at = now() + make_interval(secs => $4), heartbeat_at = now(),
+                       started_at = COALESCE(started_at, now()), updated_at = now()
+                  FROM fenced f
+                 WHERE j.id = f.holder_id AND j.status = 'QUEUED'
+                   AND j.id IN (SELECT id FROM candidates)
+                RETURNING {_COLUMNS}
+                """,
+                list(lanes),
+                limit,
+                owner,
+                lease_seconds,
+                _TERMINAL_STATUSES,
+            )
+            return [self._row_to_job(row) for row in rows]
+
     async def upsert_job(self, job: IndexationJob) -> IndexationJob:
         row = await self.pool.fetchrow(
             f"""

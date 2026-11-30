@@ -154,7 +154,7 @@ class IndexationJob(BaseModel):
     degraded_stages: list[str] = Field(default_factory=list)
     stage_tracking_version: int | None = Field(default=None, ge=0, le=1)
     # Ray jobs have no lane and continue to use the same status model.
-    lane: Literal["cpu", "gpu", "remote"] | None = None
+    lane: Literal["cpu", "gpu-marker", "gpu-docling", "remote"] | None = None
     payload: dict[str, Any] | None = None
     object_key: str | None = None
     attempt: int = 0

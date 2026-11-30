@@ -13,7 +13,7 @@ _TERMINAL_JOB_STATUSES = sorted(state.value for state in TERMINAL_TASK_STATES)
 
 _INSERT_SQL = """
 INSERT INTO file_fences (partition_name, file_id, holder_kind, holder_id, expires_at)
-VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5))
+VALUES ($1, $2, $3, $4, clock_timestamp() + make_interval(secs => $5))
 ON CONFLICT (partition_name, file_id) DO NOTHING
 RETURNING partition_name, file_id, holder_kind, holder_id, acquired_at, expires_at
 """
@@ -22,12 +22,12 @@ _UPDATE_SQL = """
 UPDATE file_fences
    SET holder_kind = $3,
        holder_id = $4,
-       acquired_at = CASE WHEN holder_id = $4 THEN acquired_at ELSE now() END,
-       expires_at = now() + make_interval(secs => $5)
+       acquired_at = CASE WHEN holder_id = $4 THEN acquired_at ELSE clock_timestamp() END,
+       expires_at = clock_timestamp() + make_interval(secs => $5)
  WHERE partition_name = $1 AND file_id = $2
    AND (
        holder_id = $4
-       OR (expires_at <= now() AND NOT EXISTS (
+       OR (expires_at <= clock_timestamp() AND NOT EXISTS (
            SELECT 1 FROM jobs
             WHERE jobs.id = file_fences.holder_id
               AND file_fences.holder_kind = 'index'
