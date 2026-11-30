@@ -312,7 +312,8 @@ class PgJobRepository(JobRepository):
                            row_number() OVER (
                                PARTITION BY j.partition, j.file_id
                                ORDER BY (j.payload ->> 'replace' = 'true') DESC,
-                                        CASE WHEN j.payload ->> 'replace' = 'true' THEN j.created_at END DESC NULLS LAST,
+                                        CASE WHEN j.payload ->> 'replace' = 'true' THEN j.created_at END ASC NULLS LAST,
+                                        CASE WHEN j.payload ->> 'replace' = 'true' THEN j.id END ASC NULLS LAST,
                                         j.priority DESC, COALESCE(r.count, 0), j.created_at, j.id
                            ) AS file_rank
                       FROM jobs j
