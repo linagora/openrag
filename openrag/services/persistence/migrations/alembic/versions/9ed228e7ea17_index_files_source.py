@@ -9,7 +9,7 @@ A build that failed leaves an invalid index behind, which the next upgrade
 drops and builds again.
 
 Revision ID: 9ed228e7ea17
-Revises: a2b3c4d5e6f7
+Revises: f4a5b6c7d8e9
 Create Date: 2026-11-19
 """
 
@@ -20,7 +20,7 @@ from alembic import op
 from schema_helpers import table_exists
 
 revision: str = "9ed228e7ea17"
-down_revision: str | Sequence[str] | None = "a2b3c4d5e6f7"
+down_revision: str | Sequence[str] | None = "f4a5b6c7d8e9"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

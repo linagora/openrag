@@ -22,6 +22,7 @@ class DocumentType(str, Enum):
     PDF = "pdf"
     TEXT = "text"
     CSV = "csv"
+    XLS = "xls"
     XLSX = "xlsx"
     HTML = "html"
     MARKDOWN = "markdown"
@@ -30,6 +31,8 @@ class DocumentType(str, Enum):
     VIDEO = "video"
     DOCX = "docx"
     PPTX = "pptx"
+    ODT = "odt"
+    ODP = "odp"
     DOC = "doc"
     EML = "eml"
 
@@ -39,6 +42,7 @@ _EXTENSION_TYPES: dict[str, DocumentType] = {
     "pdf": DocumentType.PDF,
     "txt": DocumentType.TEXT,
     "csv": DocumentType.CSV,
+    "xls": DocumentType.XLS,
     "xlsx": DocumentType.XLSX,
     # Macro-enabled OOXML workbooks use the same safe, read-only tabular
     # parser.  The parser never retains or executes VBA.
@@ -63,6 +67,8 @@ _EXTENSION_TYPES: dict[str, DocumentType] = {
     "flv": DocumentType.VIDEO,
     "docx": DocumentType.DOCX,
     "pptx": DocumentType.PPTX,
+    "odt": DocumentType.ODT,
+    "odp": DocumentType.ODP,
     "doc": DocumentType.DOC,
     "eml": DocumentType.EML,
 }
@@ -318,7 +324,10 @@ _DEFAULT_TEMPFILE_SUFFIX: dict[DocumentType, str] = {
     DocumentType.PDF: ".pdf",
     DocumentType.DOCX: ".docx",
     DocumentType.PPTX: ".pptx",
+    DocumentType.XLS: ".xls",
     DocumentType.XLSX: ".xlsx",
+    DocumentType.ODT: ".odt",
+    DocumentType.ODP: ".odp",
     DocumentType.DOC: ".doc",
     DocumentType.AUDIO: ".wav",
     DocumentType.VIDEO: ".mp4",

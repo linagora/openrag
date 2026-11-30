@@ -55,8 +55,8 @@ CREATE = "CREATE INDEX CONCURRENTLY ix_files_source ON files ((file_metadata ->>
 DROP = "DROP INDEX CONCURRENTLY ix_files_source"
 
 
-def test_chains_after_the_file_fences_revision(migration):
-    assert migration.down_revision == "a2b3c4d5e6f7"
+def test_chains_after_the_embedder_vector_field_index_revision(migration):
+    assert migration.down_revision == "f4a5b6c7d8e9"
 
 
 def test_upgrade_builds_the_index_concurrently_outside_the_transaction(monkeypatch, migration):
