@@ -2155,12 +2155,13 @@ async def test_the_window_checks_leave_the_event_loop_free(monkeypatch):
     from services.workers.pipeline_builder import IndexingPipeline
 
     loop_thread = threading.get_ident()
-    sibling_ran = threading.Event()
+    entered, sibling_ran = threading.Event(), threading.Event()
     threads: list[int] = []
     real = IndexingPipeline._chunks_over_window
 
     def held_until_the_sibling_runs(*args, **kwargs):
         threads.append(threading.get_ident())
+        entered.set()
         # On the loop's thread the sibling can never run: fail instead of hanging.
         assert sibling_ran.wait(timeout=2), "the window check blocked the event loop"
         return real(*args, **kwargs)
@@ -2174,11 +2175,14 @@ async def test_the_window_checks_leave_the_event_loop_free(monkeypatch):
     )
 
     async def sibling():
+        # Released only once a check is under way: the release proves the loop ran during it.
+        while not entered.is_set():
+            await asyncio.sleep(0.001)
         sibling_ran.set()
 
     ticker = asyncio.create_task(sibling())
     await pipeline.run(row)
-    await ticker
+    await asyncio.wait_for(ticker, timeout=2)
 
     assert row["stored_count"] == 1
     assert len(threads) == 2

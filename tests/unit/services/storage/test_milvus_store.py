@@ -1849,6 +1849,14 @@ async def _write(store: MilvusVectorStore, method: str, n: int) -> int:
     return await getattr(store, method)(_raw_rows(n))
 
 
+async def _release_once_entered(entered: threading.Event, sibling_ran: threading.Event) -> None:
+    """A sibling coroutine that releases a held step only once it is under way,
+    so its release proves the event loop ran while the step was held."""
+    while not entered.is_set():
+        await asyncio.sleep(0.001)
+    sibling_ran.set()
+
+
 class TestPreparationLeavesTheEventLoopFree:
     """Fitting and sizing a large spreadsheet's rows held the worker's event
     loop for minutes; every worker lease on the actor lapsed meanwhile (#1489)."""
@@ -1874,31 +1882,44 @@ class TestPreparationLeavesTheEventLoopFree:
         self, store: MilvusVectorStore, monkeypatch: pytest.MonkeyPatch, method: str, step: str
     ) -> None:
         loop_thread = threading.get_ident()
-        sibling_ran = threading.Event()
+        entered, sibling_ran = threading.Event(), threading.Event()
         threads: list[int] = []
         real = getattr(milvus_store_module, step)
 
         def held_until_the_sibling_runs(*args: Any, **kwargs: Any) -> Any:
             threads.append(threading.get_ident())
+            entered.set()
             # On the loop's thread the sibling can never run: fail instead of hanging.
             assert sibling_ran.wait(timeout=2), f"{step} blocked the event loop"
             return real(*args, **kwargs)
 
         monkeypatch.setattr(milvus_store_module, step, held_until_the_sibling_runs)
 
-        async def sibling() -> None:
-            sibling_ran.set()
-
-        ticker = asyncio.create_task(sibling())
+        sibling = asyncio.create_task(_release_once_entered(entered, sibling_ran))
         assert await _write(store, method, 3) == 3
-        await ticker
+        await asyncio.wait_for(sibling, timeout=2)
 
         assert threads
         assert loop_thread not in threads
 
-    @pytest.mark.parametrize("step", [_FIT, _SIZE])
+    @pytest.mark.parametrize(
+        ("method", "step", "calls_on_the_first_row"),
+        [
+            ("upsert", _FIT, 1),
+            ("upsert", _SIZE, 1),
+            ("upsert_entities", _FIT, 1),
+            # A raw row's keys are scanned for vector fields before any is fitted:
+            # the scan stops after the five keys of the first row too.
+            ("insert_entities", "is_vector_field_key", 5),
+        ],
+    )
     async def test_a_cancel_stops_the_preparation_and_writes_nothing(
-        self, store: MilvusVectorStore, monkeypatch: pytest.MonkeyPatch, step: str
+        self,
+        store: MilvusVectorStore,
+        monkeypatch: pytest.MonkeyPatch,
+        method: str,
+        step: str,
+        calls_on_the_first_row: int,
     ) -> None:
         holding, release, prepared = threading.Event(), threading.Event(), threading.Event()
         calls = 0
@@ -1924,7 +1945,7 @@ class TestPreparationLeavesTheEventLoopFree:
 
         monkeypatch.setattr(milvus_store_module, step, held_on_the_first_row)
         monkeypatch.setattr(milvus_store_module, "_prepare_off_loop", prepare_and_report_the_exit)
-        write = asyncio.create_task(_write(store, "upsert", 6))
+        write = asyncio.create_task(_write(store, method, 6))
         try:
             for _ in range(500):
                 if holding.is_set():
@@ -1941,8 +1962,9 @@ class TestPreparationLeavesTheEventLoopFree:
 
         # A thread cannot be interrupted: it stops at the next row.
         assert prepared.wait(timeout=5), "the preparation thread did not exit"
-        assert calls == 1
+        assert calls == calls_on_the_first_row
         store._async_client.insert.assert_not_awaited()
+        store._async_client.upsert.assert_not_awaited()
 
     @pytest.mark.parametrize("method", ["upsert", "insert_entities", "upsert_entities"])
     async def test_a_row_that_cannot_be_written_fails_before_the_first_batch(
