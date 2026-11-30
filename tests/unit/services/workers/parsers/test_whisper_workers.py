@@ -79,3 +79,39 @@ def test_whisper_model_uses_cpu_when_cuda_is_unavailable(monkeypatch):
 
     assert whisper_workers._load_whisper_model("base") == "cpu-model"
     assert calls == [("base", "cpu", "int8")]
+
+
+def test_whisper_pool_replaces_cpu_fallback_actor_without_gpu(monkeypatch):
+    created = []
+    killed = []
+
+    class Method:
+        def remote(self):
+            return "gpu-check"
+
+    class Handle:
+        def __init__(self, force_cpu):
+            self.force_cpu = force_cpu
+            self.uses_gpu = SimpleNamespace(remote=Method().remote)
+
+    class RemoteActor:
+        @staticmethod
+        def options(**options):
+            return SimpleNamespace(remote=lambda **kwargs: created.append((options, kwargs)) or Handle(kwargs.get("force_cpu", False)))
+
+    config = SimpleNamespace(loader=SimpleNamespace(local_whisper=SimpleNamespace(
+        whisper_n_workers=1, whisper_num_gpus=0.25, whisper_concurrency_per_worker=1
+    )))
+    monkeypatch.setattr(whisper_workers, "WhisperActor", RemoteActor)
+    monkeypatch.setattr(whisper_workers.ray, "get", lambda _ref: False)
+    monkeypatch.setattr(whisper_workers.ray, "kill", lambda handle, **kwargs: killed.append((handle, kwargs)))
+    monkeypatch.setattr(whisper_workers, "whisper_actor_options", lambda _config: {"num_gpus": 0.25, "max_restarts": 5, "max_concurrency": 1})
+    monkeypatch.setattr("core.config.load_config", lambda: config)
+
+    pool = whisper_workers.WhisperPool.__ray_metadata__.modified_class()
+
+    assert len(killed) == 1
+    assert killed[0][1] == {"no_restart": True}
+    assert created[-1][0]["num_gpus"] == 0
+    assert created[-1][1] == {"force_cpu": True}
+    assert len(pool.workers) == 1

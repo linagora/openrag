@@ -44,8 +44,8 @@ def whisper_actor_options(config) -> dict[str, float | int]:
     }
 
 
-def _load_whisper_model(model_name: str):
-    if torch.cuda.is_available():
+def _load_whisper_model(model_name: str, *, force_cpu: bool = False):
+    if not force_cpu and torch.cuda.is_available():
         try:
             logger.info("Loading Whisper model", model_name=model_name, device="cuda", compute_type="float16")
             model = WhisperModel(model_name, device="cuda", compute_type="float16")
@@ -70,7 +70,7 @@ LANG_DETECT_SAMPLE_MS = 30_000  # 30 s
 
 @ray.remote
 class WhisperActor:
-    def __init__(self):
+    def __init__(self, *, force_cpu: bool = False):
         from core.config import load_config
         from core.utils.logging import get_logger
 
@@ -78,7 +78,11 @@ class WhisperActor:
         self.config = load_config()
 
         model_name = self.config.loader.local_whisper.model
-        self.model = _load_whisper_model(model_name)
+        self.model = _load_whisper_model(model_name, force_cpu=force_cpu)
+        self.using_gpu = getattr(self.model, "device", "cpu") == "cuda"
+
+    def uses_gpu(self) -> bool:
+        return self.using_gpu
 
     async def transcribe(self, wav_path: str | Path) -> str:
         self.logger.info("Transcribing audio file", file_path=Path(wav_path).name)
@@ -137,7 +141,15 @@ class WhisperPool:
 
         n_workers = self.config.loader.local_whisper.whisper_n_workers
         self.logger.info(f"Starting WhisperPool with {n_workers} workers")
-        self.workers = [WhisperActor.options(**whisper_actor_options(self.config)).remote() for _ in range(n_workers)]
+        options = whisper_actor_options(self.config)
+        self.workers = []
+        for _ in range(n_workers):
+            worker = WhisperActor.options(**options).remote()
+            if options["num_gpus"] > 0 and not ray.get(worker.uses_gpu.remote()):
+                self.logger.warning("Replacing CPU-fallback Whisper actor to release its GPU reservation")
+                ray.kill(worker, no_restart=True)
+                worker = WhisperActor.options(**{**options, "num_gpus": 0}).remote(force_cpu=True)
+            self.workers.append(worker)
         self._pending = [0] * n_workers
 
     async def _transcribe_chunk(self, idx: int, path):
