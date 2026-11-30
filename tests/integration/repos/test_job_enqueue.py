@@ -110,7 +110,7 @@ async def test_claim_jobs_only_takes_over_expired_foreign_fences(
     assert fence.holder_id == (submission.id if expected_claims else "missing-holder")
 
 
-async def test_claim_jobs_claims_at_most_one_replacement_per_file(postgres_store, submission):
+async def test_claim_jobs_runs_replacements_oldest_first_per_file(postgres_store, submission):
     repository = postgres_store.job_repo
     holder = submission.model_copy(update={"id": "running-holder", "status": DocumentStatus.SERIALIZING})
     await repository.upsert_job(holder)
@@ -126,6 +126,12 @@ async def test_claim_jobs_claims_at_most_one_replacement_per_file(postgres_store
     newest_replace = submission.model_copy(update={"id": "newest-replace", "object_key": "uploads/newest"})
     await repository.enqueue(older_replace, default_quota=-1, replace=True)
     await repository.enqueue(newest_replace, default_quota=-1, replace=True)
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET created_at = CASE WHEN id = $1 THEN '2000-01-01 00:00:00+00'::timestamptz "
+        "ELSE '2000-01-01 00:00:01+00'::timestamptz END WHERE id = ANY($2::text[])",
+        older_replace.id,
+        [older_replace.id, newest_replace.id],
+    )
     await postgres_store.pool.execute("UPDATE jobs SET status = 'COMPLETED' WHERE id = $1", holder.id)
 
     independent = submission.model_copy(update={"id": "independent-job", "file_id": "independent-file"})
@@ -133,8 +139,13 @@ async def test_claim_jobs_claims_at_most_one_replacement_per_file(postgres_store
 
     claimed = await repository.claim_jobs(lanes=["cpu"], limit=2, owner="worker", lease_seconds=90)
 
-    assert {job.id for job in claimed} == {newest_replace.id, independent.id}
-    assert (await repository.get_job(older_replace.id)).status == DocumentStatus.QUEUED
+    assert {job.id for job in claimed} == {older_replace.id, independent.id}
+    assert (await repository.get_job(newest_replace.id)).status == DocumentStatus.QUEUED
+
+    await postgres_store.pool.execute("UPDATE jobs SET status = 'COMPLETED' WHERE id = $1", older_replace.id)
+    next_claim = await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+
+    assert [job.id for job in next_claim] == [newest_replace.id]
 
 
 async def test_retry_payload_ignores_object_key_order_but_preserves_json_types(postgres_store, submission):
