@@ -50,7 +50,28 @@ async def test_concurrent_retries_return_the_same_job_and_reserve_one_slot(postg
     assert fence.holder_id == submission.id
 
     with pytest.raises(ConflictError, match="INDEXING_JOB_ID_CONFLICT"):
-        await postgres_store.job_repo.enqueue(submission.model_copy(update={"lane": "gpu"}), default_quota=-1)
+        await postgres_store.job_repo.enqueue(submission.model_copy(update={"lane": "gpu-marker"}), default_quota=-1)
+
+
+async def test_claim_jobs_accepts_both_gpu_parser_lanes(postgres_store, submission):
+    marker = submission.model_copy(
+        update={"id": "marker-job", "file_id": "marker-file", "lane": "gpu-marker", "object_key": "uploads/marker"}
+    )
+    docling = submission.model_copy(
+        update={"id": "docling-job", "file_id": "docling-file", "lane": "gpu-docling", "object_key": "uploads/docling"}
+    )
+    for job in (marker, docling):
+        await postgres_store.job_repo.enqueue(job, default_quota=-1)
+
+    claimed = await postgres_store.job_repo.claim_jobs(
+        lanes=["gpu-marker", "gpu-docling"], limit=2, owner="dual-parser-worker", lease_seconds=90
+    )
+
+    assert {job.id: job.lane for job in claimed} == {
+        "marker-job": "gpu-marker",
+        "docling-job": "gpu-docling",
+    }
+    assert all(job.attempt == 1 and job.status == "SERIALIZING" for job in claimed)
 
 
 async def test_retry_payload_ignores_object_key_order_but_preserves_json_types(postgres_store, submission):

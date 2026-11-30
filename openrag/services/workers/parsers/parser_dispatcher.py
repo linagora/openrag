@@ -359,7 +359,7 @@ def lane_for(
     mimetype: str | None,
     indexation_config: IndexationPipelineConfig | None,
     settings: Any,
-) -> Literal["cpu", "gpu"]:
+) -> Literal["cpu", "gpu-marker", "gpu-docling"]:
     """Route to the lane that runs the selected parser."""
     content_type = Document.detect_content_type(filename, mimetype)
     if content_type not in {DocumentType.PDF, DocumentType.EML}:
@@ -368,7 +368,7 @@ def lane_for(
     # use the PDF backend selected by the shared dispatcher.
     strategy = indexation_config.parsing_strategy if content_type is DocumentType.PDF and indexation_config else None
     backend = strategy or _configured_pdf_backend(settings)
-    return "gpu" if backend in {"marker", "docling"} else "cpu"
+    return f"gpu-{backend}" if backend in {"marker", "docling"} else "cpu"
 
 
 def _configured_audio_loader(config: Any, ext: str) -> str | None:

@@ -451,13 +451,13 @@ def test_configure_pymupdf_pool_pushes_the_loader_settings():
 @pytest.mark.parametrize(
     ("filename", "mimetype", "pdf_loader", "strategy", "expected"),
     [
-        ("report.pdf", None, "MarkerLoader", None, "gpu"),
-        ("report.pdf", None, "DoclingLoader", None, "gpu"),
-        ("report.pdf", None, "PyMuPDFLoader", "docling", "gpu"),
+        ("report.pdf", None, "MarkerLoader", None, "gpu-marker"),
+        ("report.pdf", None, "DoclingLoader", None, "gpu-docling"),
+        ("report.pdf", None, "PyMuPDFLoader", "docling", "gpu-docling"),
         ("report.pdf", None, "MarkerLoader", "pymupdf", "cpu"),
         ("report.pdf", None, "DotsOCRLoader", None, "cpu"),
-        ("report", "application/pdf", "OpenAILoader", "marker", "gpu"),
-        ("mail.eml", None, "DoclingLoader", "pymupdf", "gpu"),
+        ("report", "application/pdf", "OpenAILoader", "marker", "gpu-marker"),
+        ("mail.eml", None, "DoclingLoader", "pymupdf", "gpu-docling"),
         ("mail.eml", None, "PyMuPDFLoader", "marker", "cpu"),
         ("recording.mp3", None, "MarkerLoader", None, "cpu"),
     ],
