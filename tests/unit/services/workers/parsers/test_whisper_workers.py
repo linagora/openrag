@@ -97,15 +97,23 @@ def test_whisper_pool_replaces_cpu_fallback_actor_without_gpu(monkeypatch):
     class RemoteActor:
         @staticmethod
         def options(**options):
-            return SimpleNamespace(remote=lambda **kwargs: created.append((options, kwargs)) or Handle(kwargs.get("force_cpu", False)))
+            return SimpleNamespace(
+                remote=lambda **kwargs: created.append((options, kwargs)) or Handle(kwargs.get("force_cpu", False))
+            )
 
-    config = SimpleNamespace(loader=SimpleNamespace(local_whisper=SimpleNamespace(
-        whisper_n_workers=1, whisper_num_gpus=0.25, whisper_concurrency_per_worker=1
-    )))
+    config = SimpleNamespace(
+        loader=SimpleNamespace(
+            local_whisper=SimpleNamespace(whisper_n_workers=1, whisper_num_gpus=0.25, whisper_concurrency_per_worker=1)
+        )
+    )
     monkeypatch.setattr(whisper_workers, "WhisperActor", RemoteActor)
     monkeypatch.setattr(whisper_workers.ray, "get", lambda _ref: False)
     monkeypatch.setattr(whisper_workers.ray, "kill", lambda handle, **kwargs: killed.append((handle, kwargs)))
-    monkeypatch.setattr(whisper_workers, "whisper_actor_options", lambda _config: {"num_gpus": 0.25, "max_restarts": 5, "max_concurrency": 1})
+    monkeypatch.setattr(
+        whisper_workers,
+        "whisper_actor_options",
+        lambda _config: {"num_gpus": 0.25, "max_restarts": 5, "max_concurrency": 1},
+    )
     monkeypatch.setattr("core.config.load_config", lambda: config)
 
     pool = whisper_workers.WhisperPool.__ray_metadata__.modified_class()
