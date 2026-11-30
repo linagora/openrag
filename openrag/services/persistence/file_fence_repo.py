@@ -32,7 +32,7 @@ UPDATE file_fences
             WHERE jobs.id = file_fences.holder_id
               AND file_fences.holder_kind = 'index'
               AND jobs.lane IS NOT NULL
-              AND jobs.status IN ('QUEUED', 'SERIALIZING')
+              AND jobs.status <> ALL($6::text[])
        ))
        OR (holder_kind = 'index' AND EXISTS (
            SELECT 1 FROM jobs

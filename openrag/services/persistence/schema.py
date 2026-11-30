@@ -330,11 +330,12 @@ _FILE_FENCE_KIND_CHECK = "holder_kind IN ({})".format(",".join(f"'{kind.value}'"
 # advisory lock, because the process that takes an indexing fence (the API at
 # admission) is not the one that releases it (whatever settles the task).
 #
-# ``expires_at`` is the last resort for a holder that died; an indexing fence
-# whose ``jobs`` row is terminal is free before that. The catalog write checks
-# the fence in its own transaction (``PgDocumentRepository``), so an operation
-# that lost it never makes a file visible. Deleting the partition drops its
-# fences, as it does its content claims.
+# ``expires_at`` is the last resort for a holder that died. An unfinished
+# Postgres queue job keeps its indexing fence beyond expiry until the job is
+# settled, while Ray holders still rely on expiry. A terminal indexing job is
+# free before expiry. The catalog write checks the fence in its own transaction
+# (``PgDocumentRepository``), so an operation that lost it never makes a file
+# visible. Deleting the partition drops its fences, as it does its content claims.
 file_fences = Table(
     "file_fences",
     metadata,

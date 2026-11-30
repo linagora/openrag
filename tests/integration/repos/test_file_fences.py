@@ -118,6 +118,15 @@ async def test_an_expired_fence_is_taken(store):
     assert fence.holder_id == "task-b"
 
 
+async def test_expired_ray_job_fence_is_taken(store):
+    holder = await _job(store, DocumentStatus.QUEUED)
+    await _acquire(store, holder, ttl=0)
+
+    fence = await _acquire(store, "task-b")
+
+    assert fence.holder_id == "task-b"
+
+
 @pytest.mark.parametrize("status", [DocumentStatus.QUEUED, DocumentStatus.SERIALIZING])
 async def test_expired_queue_fence_stays_held_until_job_finishes(store, status):
     holder = uuid.uuid4().hex
