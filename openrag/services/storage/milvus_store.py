@@ -2529,7 +2529,9 @@ class MilvusVectorStore(VectorStore):
         static_fields = {"_id", "text", "partition", "file_id", *INDEXED_TIME_FIELDS}
         if self._hybrid:
             static_fields.add("sparse")
-        static_fields.update(key for entity in entities for key in entity if is_vector_field_key(key))
+        for entity in entities:
+            _stop_if_cancelled(cancelled)
+            static_fields.update(key for key in entity if is_vector_field_key(key))
         fitted_entities = []
         for entity in entities:
             _stop_if_cancelled(cancelled)
