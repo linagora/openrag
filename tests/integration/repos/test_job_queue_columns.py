@@ -19,7 +19,7 @@ from .test_similarity_threshold_migration import _alembic_config
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")]
 
-PREVIOUS = "f4a5b6c7d8e9"
+PREVIOUS = "9ed228e7ea17"
 REVISION = "d9f1c27b5e40"
 
 
