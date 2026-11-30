@@ -29,6 +29,7 @@ export const releaseNotes: Release = {
     "The model endpoint form lists the models the endpoint serves.",
     "Large files no longer fail when their chunks are written to Milvus, and file quotas hold when several uploads arrive at once.",
     "The Jobs page shows running jobs' stage in every tab, and a partial batch upload keeps its failed files listed.",
+    "A chat message or file containing a very long unbroken run of characters no longer slows down the API for other requests.",
   ],
   breakingChange: {
     title: "Docker Compose: recreate the network and check credentials before upgrading",
