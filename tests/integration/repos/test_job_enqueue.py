@@ -110,6 +110,24 @@ async def test_claim_jobs_only_takes_over_expired_foreign_fences(
     assert fence.holder_id == (submission.id if expected_claims else "missing-holder")
 
 
+async def test_claim_refreshes_the_fence_already_held_by_the_job(postgres_store, submission):
+    repository = postgres_store.job_repo
+    await repository.enqueue(submission, default_quota=-1)
+    await postgres_store.pool.execute(
+        "UPDATE file_fences SET expires_at = clock_timestamp() - interval '1 second' "
+        "WHERE partition_name = $1 AND file_id = $2",
+        submission.partition,
+        submission.file_id,
+    )
+
+    [claimed] = await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+
+    fence = await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id)
+    assert fence.holder_id == claimed.id
+    assert fence.acquired_at == claimed.heartbeat_at
+    assert fence.expires_at == claimed.lease_expires_at
+
+
 async def test_claim_jobs_claims_at_most_one_replacement_per_file(postgres_store, submission):
     repository = postgres_store.job_repo
     holder = submission.model_copy(update={"id": "running-holder", "status": DocumentStatus.SERIALIZING})

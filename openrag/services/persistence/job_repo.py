@@ -386,24 +386,14 @@ class PgJobRepository(JobRepository):
                         )
                         if not terminal_index_holder and (not fence["expired"] or live_queue_holder):
                             continue
-                        await connection.execute(
-                            """
-                            UPDATE file_fences SET holder_kind = 'index', holder_id = $3,
-                                   acquired_at = clock_timestamp(),
-                                   expires_at = clock_timestamp() + make_interval(secs => $4)
-                             WHERE partition_name = $1 AND file_id = $2
-                            """,
-                            row["partition"],
-                            row["file_id"],
-                            row["id"],
-                            lease_seconds,
-                        )
                     claimed_row = await connection.fetchrow(
                         f"""
+                        WITH grant_time AS MATERIALIZED (SELECT clock_timestamp() AS granted_at)
                         UPDATE jobs SET attempt = attempt + 1, status = 'SERIALIZING', lease_owner = $2,
-                               lease_expires_at = clock_timestamp() + make_interval(secs => $3),
-                               heartbeat_at = clock_timestamp(),
-                               started_at = COALESCE(started_at, clock_timestamp()), updated_at = clock_timestamp()
+                               lease_expires_at = granted_at + make_interval(secs => $3),
+                               heartbeat_at = granted_at,
+                               started_at = COALESCE(started_at, granted_at), updated_at = granted_at
+                          FROM grant_time
                          WHERE id = $1 AND status = 'QUEUED'
                         RETURNING {_COLUMNS}
                         """,
@@ -412,6 +402,18 @@ class PgJobRepository(JobRepository):
                         lease_seconds,
                     )
                     if claimed_row is not None:
+                        await connection.execute(
+                            """
+                            UPDATE file_fences
+                               SET holder_kind = 'index', holder_id = $3, acquired_at = $4, expires_at = $5
+                             WHERE partition_name = $1 AND file_id = $2
+                            """,
+                            claimed_row["partition"],
+                            claimed_row["file_id"],
+                            claimed_row["id"],
+                            claimed_row["heartbeat_at"],
+                            claimed_row["lease_expires_at"],
+                        )
                         claimed.append(self._row_to_job(claimed_row))
                         user_id = claimed_row["user_id"]
                         selected_counts[user_id] = selected_counts.get(user_id, 0) + 1
