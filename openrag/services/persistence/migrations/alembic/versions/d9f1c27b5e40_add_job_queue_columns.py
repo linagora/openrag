@@ -90,7 +90,7 @@ def upgrade() -> None:
         op.create_check_constraint(
             _LANE_CONSTRAINT,
             _TABLE,
-            "lane IS NULL OR lane IN ('cpu', 'gpu', 'remote')",
+            "lane IS NULL OR lane IN ('cpu', 'gpu-marker', 'gpu-docling', 'remote')",
             postgresql_not_valid=True,
         )
 
