@@ -305,7 +305,9 @@ class PgJobRepository(JobRepository):
                     )
                     SELECT id, partition, file_id, user_id, priority, created_at, running
                       FROM eligible
-                     ORDER BY priority DESC, running, created_at, id
+                     ORDER BY priority DESC,
+                              running + row_number() OVER (PARTITION BY priority, user_id ORDER BY created_at, id),
+                              created_at, id
                      LIMIT $2
                     """,
                     list(lanes),

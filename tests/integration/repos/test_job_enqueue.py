@@ -363,9 +363,10 @@ async def test_claim_skips_file_fenced_by_another_unfinished_job(postgres_store,
 
 
 async def test_claim_batch_visits_other_users_before_second_job(postgres_store, submission):
+    submission.user_id = await _create_user(postgres_store, file_quota=10)
     other_user = await _create_user(postgres_store, file_quota=10)
     same_user_jobs = [
-        submission.model_copy(update={"id": f"same-{index}", "file_id": f"same-file-{index}"}) for index in range(2)
+        submission.model_copy(update={"id": f"same-{index}", "file_id": f"same-file-{index}"}) for index in range(8)
     ]
     other_user_job = submission.model_copy(
         update={"id": "other-user-job", "file_id": "other-file", "user_id": other_user}
@@ -376,7 +377,7 @@ async def test_claim_batch_visits_other_users_before_second_job(postgres_store, 
     claimed = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=2, owner="worker", lease_seconds=90)
 
     assert len(claimed) == 2
-    assert {job.user_id for job in claimed} == {submission.user_id, other_user}
+    assert [job.user_id for job in claimed] == [submission.user_id, other_user]
 
 
 async def test_claim_skips_fence_locked_by_concurrent_delete(postgres_store, submission):
