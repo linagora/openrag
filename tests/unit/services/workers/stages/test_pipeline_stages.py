@@ -31,7 +31,12 @@ async def _noop_vlm_semaphore(monkeypatch):
     async def _noop():
         yield
 
+    async def _to_thread(function, /, *args, **kwargs):
+        """Avoid leaving asyncio's sandbox default executor alive after tests."""
+        return function(*args, **kwargs)
+
     monkeypatch.setattr(caption_module, "get_vlm_semaphore", _noop)
+    monkeypatch.setattr(asyncio, "to_thread", _to_thread)
 
 
 class FakeChunker(ChunkingStrategy):
@@ -496,6 +501,8 @@ async def test_caption_stage_encodes_deferred_images_off_the_event_loop(monkeypa
     """Encoding a figure-heavy PDF must not starve other coroutines (worker
     lease renewals) running on the same loop."""
     import time
+    from concurrent.futures import ThreadPoolExecutor
+    from functools import partial
 
     ticks = 0
     # Ticks seen when the encoding starts and ends: only that span counts.
@@ -506,6 +513,16 @@ async def test_caption_stage_encodes_deferred_images_off_the_event_loop(monkeypa
         time.sleep(0.5)
         window.append(ticks)
         return b"png:" + image.encode()
+
+    # The sandbox's default asyncio executor can complete work but hangs when
+    # the loop shuts it down. Use a test-owned executor so this still verifies
+    # real thread offloading and can be closed deterministically.
+    executor = ThreadPoolExecutor(max_workers=1)
+
+    async def _to_thread(function, /, *args, **kwargs):
+        return await asyncio.get_running_loop().run_in_executor(executor, partial(function, *args, **kwargs))
+
+    monkeypatch.setattr(caption_module.asyncio, "to_thread", _to_thread)
 
     monkeypatch.setattr(caption_module, "pil_to_png_bytes", _slow_encode)
     processed = ProcessedDocument(
@@ -526,6 +543,8 @@ async def test_caption_stage_encodes_deferred_images_off_the_event_loop(monkeypa
         await caption_stage({"processed_document": processed}, vlm)
     finally:
         task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        executor.shutdown(wait=True)
 
     during_encode = window[1] - window[0]
     assert during_encode >= 20, f"event loop was blocked while encoding the images (ticks={during_encode})"
@@ -543,6 +562,14 @@ async def test_caption_stage_leaves_a_figure_it_cannot_encode_uncaptioned(monkey
         return image.encode()
 
     monkeypatch.setattr(caption_module, "pil_to_png_bytes", _encode)
+
+    # This test covers failure handling, not executor scheduling. Use an inline
+    # to_thread substitute so asyncio's process-wide default executor does not
+    # keep pytest alive after the test completes in the sandbox.
+    async def _to_thread(function, /, *args, **kwargs):
+        return function(*args, **kwargs)
+
+    monkeypatch.setattr(caption_module.asyncio, "to_thread", _to_thread)
     processed = ProcessedDocument(
         document_id="doc-1",
         text_blocks=[TextBlock(text="a ![](ref-ok) b ![](ref-broken)", page_number=1)],
@@ -674,24 +701,32 @@ async def test_resolve_language_prefers_the_upload_metadata(monkeypatch):
 async def test_resolve_language_detects_off_the_event_loop(monkeypatch):
     import threading
     import time
+    from concurrent.futures import ThreadPoolExecutor
 
     release = threading.Event()
+    executor = ThreadPoolExecutor(max_workers=1)
 
     def blocking_detect(text, *, min_confidence=0.0):
         release.wait(2)
         return "fr"
 
     monkeypatch.setattr(runtime_module, "detect_language", blocking_detect)
-    task = asyncio.create_task(resolve_language({"chunks": [Chunk(id="c1", text="Les dossiers sont instruits.")]}))
-    ticks = 0
-    deadline = time.monotonic() + 1
-    while ticks < 5 and time.monotonic() < deadline:
-        await asyncio.sleep(0.01)
-        ticks += 1
-    release.set()
 
-    assert ticks == 5
-    assert await task == "fr"
+    monkeypatch.setattr(runtime_module, "_lang_detect_executor", executor)
+    try:
+        task = asyncio.create_task(resolve_language({"chunks": [Chunk(id="c1", text="Les dossiers sont instruits.")]}))
+        ticks = 0
+        deadline = time.monotonic() + 1
+        while ticks < 5 and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+            ticks += 1
+        release.set()
+
+        assert ticks == 5
+        assert await task == "fr"
+    finally:
+        release.set()
+        executor.shutdown(wait=True)
 
 
 async def test_resolve_language_falls_back_to_english_when_detection_is_unsure(monkeypatch):
@@ -745,11 +780,12 @@ async def test_store_stage_passes_catalog_metadata_for_upload_fitting():
 async def test_store_stage_stamps_task_id_on_chunks_for_precise_cleanup():
     chunks = [Chunk(id="c1", text="alpha", embedding=[1.0])]
     store = FakeVectorStore(count=1)
-    row = {"task_id": "task-1", "chunks": chunks}
+    row = {"task_id": "task-1", "attempt": 7, "chunks": chunks}
 
     await store_stage(row, store)
 
     assert chunks[0].metadata["_openrag_indexing_task_id"] == "task-1"
+    assert chunks[0].metadata["_openrag_indexing_attempt"] == 7
 
 
 @pytest.mark.asyncio

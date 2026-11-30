@@ -14,7 +14,7 @@ from core.observability.metric_specs import STAGE_VALUES
 from core.observability.ray_metrics import observe_stage_duration, record_parse_completion, seed_parse_watchdog
 from core.utils.logging import get_logger
 from services.workers.stages._common import run_with_optional_timeout, scrub_credentials
-from services.workers.stages.store import INDEXING_TASK_ID_METADATA_KEY
+from services.workers.stages.store import INDEXING_ATTEMPT_METADATA_KEY, INDEXING_TASK_ID_METADATA_KEY
 from services.workers.stages.topic_tag import topic_tag_stage
 
 logger = get_logger()
@@ -307,6 +307,11 @@ async def run_tabular_batches(
                             "partition": partition,
                             "file_id": document.id,
                             INDEXING_TASK_ID_METADATA_KEY: str(row["task_id"]),
+                            **(
+                                {INDEXING_ATTEMPT_METADATA_KEY: int(row["attempt"])}
+                                if row.get("attempt") is not None
+                                else {}
+                            ),
                         }
                     ),
                     pipeline.timeouts.store or 30.0,

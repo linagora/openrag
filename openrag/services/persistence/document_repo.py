@@ -89,6 +89,22 @@ async def _require_file_fence(conn: asyncpg.Connection, partition: str, file_id:
         raise FileFenceLostError(file_id, partition)
 
 
+async def _require_live_queue_attempt(conn: asyncpg.Connection, job_id: str, attempt: int, owner: str) -> None:
+    row = await conn.fetchrow(
+        """
+        SELECT lease_expires_at FROM jobs
+         WHERE id = $1 AND lane IS NOT NULL AND attempt = $2 AND lease_owner = $3
+           AND status = 'SERIALIZING'
+         FOR SHARE
+        """,
+        job_id,
+        attempt,
+        owner,
+    )
+    if row is None or not await conn.fetchval("SELECT $1::timestamptz > clock_timestamp()", row["lease_expires_at"]):
+        raise FileFenceLostError(job_id, "queue-attempt")
+
+
 async def _refuse_if_embedder_changed(
     conn: asyncpg.Connection,
     partition: str,
@@ -459,6 +475,22 @@ class PgDocumentRepository(DocumentRepository):
             "indexed_at": indexed_at.isoformat() if indexed_at else None,
         }
 
+    async def get_queue_catalog_commit(self, file_id: str, partition: str) -> dict[str, Any] | None:
+        """Return the queue job and attempt that committed the catalog row."""
+        row = await self.pool.fetchrow(
+            """
+            SELECT indexed_by_job, indexed_by_attempt, indexed_topic_tags, indexed_at, chunk_count,
+                   file_metadata, indexation_config
+              FROM files
+             WHERE file_id = $1 AND partition_name = $2
+            """,
+            file_id,
+            partition,
+        )
+        if row is None or row["indexed_by_job"] is None or row["indexed_by_attempt"] is None:
+            return None
+        return dict(row)
+
     async def get_indexation_config(self, file_id: str, partition: str) -> dict[str, Any] | None:
         config = await self.pool.fetchval(
             "SELECT indexation_config FROM files WHERE file_id = $1 AND partition_name = $2",
@@ -661,6 +693,9 @@ class PgDocumentRepository(DocumentRepository):
         quota_reservation_id: str | None = None,
         recheck_quota_if_slot_gone: bool = False,
         fence_holder_id: str | None = None,
+        queue_attempt: int | None = None,
+        queue_owner: str | None = None,
+        indexed_topic_tags: list[str] | None = None,
     ) -> bool:
         """TODO(phase-9): remove. Mirror of legacy ``add_file_to_partition``.
 
@@ -692,10 +727,14 @@ class PgDocumentRepository(DocumentRepository):
         :class:`FileFenceLostError` unless that holder still holds it, checked
         in the same transaction. ``None`` writes without the check.
         """
+        if (queue_attempt is None) != (queue_owner is None):
+            raise ValueError("Queue attempt and owner must be supplied together.")
         async with self.pool.acquire() as conn:
             async with conn.transaction():
                 if fence_holder_id is not None:
                     await _require_file_fence(conn, partition, file_id, fence_holder_id)
+                if queue_attempt is not None and queue_owner is not None:
+                    await _require_live_queue_attempt(conn, fence_holder_id or "", queue_attempt, queue_owner)
                 existing = await conn.fetchval(
                     "SELECT 1 FROM files WHERE file_id = $1 AND partition_name = $2",
                     file_id,
@@ -773,6 +812,9 @@ class PgDocumentRepository(DocumentRepository):
                 if indexed_at is not None:
                     columns.append("indexed_at")
                     values.append(indexed_at)
+                if queue_attempt is not None:
+                    columns.extend(["indexed_by_job", "indexed_by_attempt", "indexed_topic_tags"])
+                    values.extend([fence_holder_id, queue_attempt, indexed_topic_tags])
                 # file_metadata is JSON, indexation_config is JSONB; the rest bind directly.
                 casts = {"file_metadata": "::json", "indexation_config": "::jsonb"}
                 placeholders = ", ".join(f"${i}{casts.get(col, '')}" for i, col in enumerate(columns, start=1))
@@ -935,6 +977,9 @@ class PgDocumentRepository(DocumentRepository):
         chunk_count: object = _UNSET,
         embedder_fingerprint: Mapping[str, str | None] | None = None,
         fence_holder_id: str | None = None,
+        queue_attempt: int | None = None,
+        queue_owner: str | None = None,
+        indexed_topic_tags: list[str] | None = None,
     ) -> bool:
         """TODO(phase-9): remove. PUT-style in-place update.
 
@@ -949,6 +994,8 @@ class PgDocumentRepository(DocumentRepository):
         ``add_file_to_partition``'s insert, and ``fence_holder_id`` checks the
         file's fence the same way.
         """
+        if (queue_attempt is None) != (queue_owner is None):
+            raise ValueError("Queue attempt and owner must be supplied together.")
         sets: list[str] = []
         params: list[Any] = []
         if file_metadata is not None:
@@ -972,6 +1019,15 @@ class PgDocumentRepository(DocumentRepository):
         if chunk_count is not self._UNSET:
             params.append(chunk_count)
             sets.append(f"chunk_count = ${len(params)}")
+        if queue_attempt is not None:
+            params.extend([fence_holder_id, queue_attempt, indexed_topic_tags])
+            sets.extend(
+                [
+                    f"indexed_by_job = ${len(params) - 2}",
+                    f"indexed_by_attempt = ${len(params) - 1}",
+                    f"indexed_topic_tags = ${len(params)}::jsonb",
+                ]
+            )
         if not sets:
             # Match legacy: report whether the row exists at all. A holder that
             # lost the fence is refused here too, as it would be with fields.
@@ -984,13 +1040,15 @@ class PgDocumentRepository(DocumentRepository):
             UPDATE files SET {", ".join(sets)}
             WHERE file_id = ${len(params) - 1} AND partition_name = ${len(params)}
             """
-        if embedder_fingerprint is None and fence_holder_id is None:
+        if embedder_fingerprint is None and fence_holder_id is None and queue_attempt is None:
             result = await self.pool.execute(sql, *params)
         else:
             async with self.pool.acquire() as conn:
                 async with conn.transaction():
                     if fence_holder_id is not None:
                         await _require_file_fence(conn, partition, file_id, fence_holder_id)
+                    if queue_attempt is not None and queue_owner is not None:
+                        await _require_live_queue_attempt(conn, fence_holder_id or "", queue_attempt, queue_owner)
                     if embedder_fingerprint is not None:
                         await _refuse_if_embedder_changed(conn, partition, embedder_fingerprint)
                     result = await conn.execute(sql, *params)

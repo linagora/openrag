@@ -158,6 +158,7 @@ class IndexationJob(BaseModel):
     payload: dict[str, Any] | None = None
     object_key: str | None = None
     attempt: int = 0
+    retries_used: int = 0
     max_attempts: int = 3
     lease_owner: str | None = None
     lease_expires_at: datetime | None = None

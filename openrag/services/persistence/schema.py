@@ -270,6 +270,9 @@ files = Table(
     # A retry can recognize the catalog row committed by its own job.
     Column("indexed_by_job", Text, nullable=True),
     Column("chunk_count", Integer, nullable=True),
+    # Durable proof that a queue job committed this exact catalog revision.
+    Column("indexed_by_attempt", Integer, nullable=True),
+    Column("indexed_topic_tags", JSONB, nullable=True),
     Column(
         "indexed_at",
         DateTime(timezone=True),
@@ -278,6 +281,11 @@ files = Table(
     ),
     UniqueConstraint("file_id", "partition_name", name="uix_file_id_partition"),
     CheckConstraint("chunk_count >= 0", name="ck_files_chunk_count_non_negative"),
+    CheckConstraint(
+        "(indexed_by_job IS NULL) = (indexed_by_attempt IS NULL) AND "
+        "(indexed_by_attempt IS NULL OR indexed_by_attempt > 0)",
+        name="ck_files_queue_commit_marker_pair",
+    ),
     Index("ix_partition_file", "partition_name", "file_id"),
     Index("ix_relationship_partition", "relationship_id", "partition_name"),
     Index("ix_parent_partition", "parent_id", "partition_name"),
@@ -397,6 +405,7 @@ jobs = Table(
     Column("payload", JSONB),
     Column("object_key", Text),
     Column("attempt", Integer, server_default=text("0"), nullable=False),
+    Column("retries_used", Integer, server_default=text("0"), nullable=False),
     Column("max_attempts", Integer, server_default=text("3"), nullable=False),
     Column("lease_owner", Text),
     Column("lease_expires_at", DateTime(timezone=True)),

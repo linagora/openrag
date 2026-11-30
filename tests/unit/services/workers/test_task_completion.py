@@ -27,6 +27,8 @@ def _stub_periodic_reconcile(request, monkeypatch):
         "test_periodic_reconcile_retries_unrecorded_terminal_outcomes",
         "test_periodic_reconcile_retries_cancelled_worker_fence_cleanup",
         "test_the_periodic_reconcile_sweeps_slots_too",
+        "test_completion_tracker_starts_worker_side_queue_sweeper",
+        "test_recover_starts_sweeper_before_task_state_recovery",
     }:
         return
     from services.workers import task_completion
@@ -35,6 +37,12 @@ def _stub_periodic_reconcile(request, monkeypatch):
         return None
 
     monkeypatch.setattr(task_completion.TaskCompletionTracker, "_periodic_reconcile", _noop)
+    if request.node.name != "test_completion_tracker_starts_worker_side_queue_sweeper":
+
+        async def _no_queue_sweeper(self):
+            return None
+
+        monkeypatch.setattr(task_completion.TaskCompletionTracker, "_start_queue_sweeper", _no_queue_sweeper)
 
 
 class _FakeUserRepo:
@@ -84,6 +92,20 @@ def user_repo(monkeypatch) -> _FakeUserRepo:
     return repo
 
 
+@pytest.fixture(autouse=True)
+def job_repo(monkeypatch):
+    """Keep tracker recovery tests independent of a live PostgreSQL server."""
+    from services.workers import task_completion
+
+    repo = _FakeJobRepo()
+
+    async def _job_repo(self):
+        return repo
+
+    monkeypatch.setattr(task_completion.TaskCompletionTracker, "_job_repo", _job_repo)
+    return repo
+
+
 def _task_state_manager(
     *,
     all_info: dict[str, dict] | None = None,
@@ -108,6 +130,51 @@ def test_tracker_reports_degraded_stage_history_capability() -> None:
     from services.workers.task_completion import TaskCompletionTracker
 
     assert TaskCompletionTracker().supports_degraded_stage_history() is True
+
+
+@pytest.mark.asyncio
+async def test_completion_tracker_starts_worker_side_queue_sweeper() -> None:
+    from core.ports.job_repo import QueueSweepResult
+    from services.workers.task_completion import TaskCompletionTracker
+
+    sweep_started = asyncio.Event()
+
+    class _QueueRepo:
+        async def sweep_queue_jobs(self, *, batch_size, retention_seconds):
+            sweep_started.set()
+            return QueueSweepResult(lock_acquired=True)
+
+    tracker = TaskCompletionTracker()
+    tracker._job_repo = AsyncMock(return_value=_QueueRepo())
+
+    await tracker._start_queue_sweeper()
+    await asyncio.wait_for(sweep_started.wait(), timeout=1)
+
+    assert tracker._queue_sweeper is not None
+    await tracker._queue_sweeper.close()
+
+
+@pytest.mark.asyncio
+async def test_recover_starts_sweeper_before_task_state_recovery(monkeypatch) -> None:
+    from core.ports.job_repo import QueueSweepResult
+    from services.workers import task_completion
+
+    class _QueueRepo:
+        async def sweep_queue_jobs(self, *, batch_size, retention_seconds):
+            return QueueSweepResult(lock_acquired=True)
+
+    tracker = task_completion.TaskCompletionTracker()
+    tracker._job_repo = AsyncMock(return_value=_QueueRepo())
+
+    def _task_state_unavailable():
+        raise RuntimeError("task state unavailable")
+
+    monkeypatch.setattr(tracker, "_task_state_manager", _task_state_unavailable)
+
+    await tracker.recover()
+
+    assert tracker._queue_sweeper is not None
+    await tracker._queue_sweeper.close()
 
 
 def test_tracker_reports_error_reason_history_capability() -> None:

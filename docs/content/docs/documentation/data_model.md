@@ -135,6 +135,9 @@ Represents an indexed file belonging to a partition.
 | `file_metadata`  | JSON | Additional metadata (format, size, etc.) |
 | `relationship_id` | String (nullable, indexed) | Groups related documents (e.g., email thread ID, folder path) |
 | `parent_id`       | String (nullable, indexed) | Points to hierarchical parent (e.g., parent email) |
+| `indexed_by_job`  | String (nullable) | Queue job that committed this catalog revision |
+| `indexed_by_attempt` | Integer (nullable) | Monotonic attempt that committed the revision; paired with `indexed_by_job` |
+| `indexed_topic_tags` | JSONB (nullable) | Topic-tag snapshot used to finish a catalog commit after worker recovery |
 
 **Indexes:**
 - `ix_relationship_partition (relationship_id, partition_name)` — enables efficient relationship queries
@@ -213,6 +216,19 @@ Durable history of indexing tasks, one row per task. The in-memory Ray `TaskStat
 | `updated_at`     | DateTime (tz) | Last write to the row |
 | `started_at`     | DateTime (tz, nullable) | When a worker picked the task up (queue wait is `started_at - created_at`) |
 | `completed_at`   | DateTime (tz, nullable) | When the task settled |
+| `lane`           | String (nullable) | Queue lane; `NULL` identifies Ray-managed jobs |
+| `attempt`        | Integer | Monotonic claim number. Every queue claim advances it, even after a graceful give-back |
+| `retries_used`   | Integer | Retry-budget usage, kept separate from the monotonic `attempt` |
+| `max_attempts`   | Integer | Retry budget after which an expired lease is settled as poison |
+| `payload`        | JSONB (nullable) | Queue submission data; callback credentials are stored encrypted |
+| `object_key`     | String (nullable) | Upload location for workers using shared object storage |
+| `lease_owner`    | String (nullable) | Worker identity holding the current queue attempt |
+| `lease_expires_at` | DateTime (tz, nullable) | Deadline for the worker's current queue lease |
+| `heartbeat_at`   | DateTime (tz, nullable) | Last successful lease renewal |
+| `available_at`   | DateTime (tz) | Earliest time the queue may claim the job, including retry backoff |
+| `priority`       | Small Integer | Relative queue priority |
+| `cancel_requested` | Boolean | Whether a running queue attempt should stop at its next safe boundary |
+| `superseded_by`  | String (nullable) | Newer replacement job that superseded this queued job |
 
 **Constraints:**
 - `CheckConstraint ck_jobs_status` → `status` must be a `DocumentStatus` value
@@ -225,11 +241,11 @@ Durable history of indexing tasks, one row per task. The in-memory Ray `TaskStat
 
 **Lifecycle:**
 - The dispatcher inserts the row as `QUEUED`, or writes `FAILED` if the task could not be submitted
-- The indexer worker sets `SERIALIZING` and `started_at` when it starts the task
-- The `TaskCompletionTracker` actor writes the final status, `error` and `completed_at` once the task settles
-- A terminal row never reopens: once `COMPLETED`, `FAILED` or `CANCELLED`, later writes cannot change its `status`, `error` or `completed_at`
-- At startup and every 2 minutes, a non-terminal row whose task the `TaskStateManager` no longer knows, and that has not been updated for 5 minutes, is marked `FAILED` as interrupted by a restart
-- Terminal rows are deleted 30 days after they settle
+- Ray jobs keep `lane = NULL` and use the existing `TaskStateManager` and completion tracker
+- Queue claims set `SERIALIZING`, increment `attempt`, assign `lease_owner`, and set the lease deadline; heartbeats renew only the matching live attempt
+- The queue sweeper requeues expired leases with backoff while retry budget remains. Attempts never go backwards; only the separate `retries_used` counter determines when an expired job becomes `FAILED` as poison
+- A queue retry that finds its own catalog commit marker finishes the remaining work from the recorded attempt, instead of indexing the committed revision again
+- Terminal rows are retained for 30 days
 
 Queue endpoints merge these rows with the live `TaskStateManager` state; while a task is still in memory, the live state wins.
 

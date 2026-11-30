@@ -57,6 +57,64 @@ def _repo(pool):
     return PgJobRepository(lambda: pool)
 
 
+@pytest.mark.asyncio
+async def test_claim_jobs_accepts_multiple_lanes():
+    class Transaction:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return None
+
+    class Connection:
+        def __init__(self):
+            self.calls = []
+
+        def transaction(self):
+            return Transaction()
+
+        async def fetch(self, query, *params):
+            self.calls.append((query, params))
+            return []
+
+    class Acquire:
+        def __init__(self, connection):
+            self.connection = connection
+
+        async def __aenter__(self):
+            return self.connection
+
+        async def __aexit__(self, *_exc):
+            return None
+
+    class Pool:
+        def __init__(self, connection):
+            self.connection = connection
+
+        def acquire(self):
+            return Acquire(self.connection)
+
+    connection = Connection()
+    repo = _repo(Pool(connection))
+
+    jobs = await repo.claim_jobs(lanes=["gpu-marker", "gpu-docling"], limit=4, owner="worker", lease_seconds=90)
+
+    assert jobs == []
+    query, params = connection.calls[0]
+    assert "j.lane = ANY($1::text[])" in query
+    assert params == (["gpu-marker", "gpu-docling"], 16, ["CANCELLED", "COMPLETED", "FAILED"], [])
+
+
+@pytest.mark.asyncio
+async def test_claim_jobs_skips_empty_lane_list_without_database_access():
+    pool = _FakePool()
+
+    jobs = await _repo(pool).claim_jobs(lanes=[], limit=4, owner="worker", lease_seconds=90)
+
+    assert jobs == []
+    assert pool.calls == []
+
+
 def test_indexation_job_retains_instrumentation_version() -> None:
     job = IndexationJob(id="task-1", stage_tracking_version=1)
 
@@ -133,8 +191,8 @@ async def test_upsert_job_keeps_settled_states_and_bounds_the_error():
 
     query, params = pool.calls[0]
     # A settled row never reopens, mirroring the TaskStateManager guard.
-    assert "WHEN jobs.status = ANY($25::text[]) THEN jobs.status" in query
-    assert sorted(params[24]) == ["CANCELLED", "COMPLETED", "FAILED"]
+    assert "WHEN jobs.status = ANY($26::text[]) THEN jobs.status" in query
+    assert sorted(params[25]) == ["CANCELLED", "COMPLETED", "FAILED"]
     assert len(params[5]) == 8_000
 
 
@@ -184,7 +242,7 @@ async def test_upsert_job_freezes_the_outcome_fields_together_on_a_settled_row()
 
     query, _params = pool.calls[0]
     compact = " ".join(query.split())
-    settled = "jobs.status = ANY($25::text[])"
+    settled = "jobs.status = ANY($26::text[])"
     for field, frozen in (
         ("status", "jobs.status"),
         ("error", "jobs.error"),

@@ -15,7 +15,12 @@ from core.utils.error_summary import failure_reason_from_exception
 from core.utils.exceptions import NoIndexableContentError, PipelineError
 from loguru import logger
 from ray.exceptions import ActorUnavailableError
-from services.workers.indexer_actor import IndexerWorker, _load_document
+from services.workers.indexer_actor import (
+    IndexerWorker,
+    _cleanup_abandoned_queue_vectors,
+    _cleanup_indexed_vectors,
+    _load_document,
+)
 from services.workers.pipeline_builder import (
     REPLACE_OLD_CHUNK_COLLECTION_ROW_KEY,
     REPLACE_OLD_CHUNK_IDS_ROW_KEY,
@@ -25,6 +30,72 @@ from services.workers.pipeline_builder import (
 # ---------------------------------------------------------------------------
 # Fakes
 # ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _keep_unit_file_reads_inside_the_test_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Avoid the workspace sandbox's blocked filesystem reads in executor threads.
+
+    These tests assert indexing behavior, not executor scheduling. Production
+    continues to offload file reads through ``asyncio.to_thread``.
+    """
+
+    async def run_inline(function, /, *args, **kwargs):
+        return function(*args, **kwargs)
+
+    monkeypatch.setattr("services.workers.indexer_actor.asyncio.to_thread", run_inline)
+
+
+@pytest.mark.asyncio
+async def test_stale_attempt_cleanup_targets_only_its_own_vectors() -> None:
+    vector_store = SimpleNamespace(
+        collection_exists=AsyncMock(return_value=True),
+        delete_by_filter=AsyncMock(),
+    )
+
+    await _cleanup_indexed_vectors(
+        vector_store=vector_store,
+        collection="default",
+        metadata={"file_id": "file-1", "attempt": 4},
+        partition="tenant-a",
+        task_id="task-1",
+    )
+
+    vector_store.delete_by_filter.assert_awaited_once_with(
+        {
+            "partition": "tenant-a",
+            "file_id": "file-1",
+            "_openrag_indexing_task_id": "task-1",
+            "_openrag_indexing_attempt": 4,
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_abandoned_attempt_cleanup_preserves_committed_vector_revision() -> None:
+    vector_store = SimpleNamespace(
+        collection_exists=AsyncMock(return_value=True),
+        delete_by_filter=AsyncMock(),
+    )
+
+    await _cleanup_abandoned_queue_vectors(
+        vector_store=vector_store,
+        collection="default",
+        partition="tenant-a",
+        file_id="file-1",
+        task_id="task-1",
+        before_attempt=4,
+        keep_attempt=3,
+    )
+
+    vector_store.delete_by_filter.assert_awaited_once_with(
+        {
+            "partition": "tenant-a",
+            "file_id": "file-1",
+            "_openrag_indexing_task_id": "task-1",
+            "expr": "_openrag_indexing_attempt < 4 and _openrag_indexing_attempt != 3",
+        }
+    )
 
 
 class FakeParser:
@@ -277,6 +348,66 @@ async def test_process_file_success_completes_atomically_and_returns_count(tmp_p
     tsm.complete_with_degraded_stages.remote.assert_awaited_once_with("t1", [])
     tsm.set_failed_if_not_cancelled.remote.assert_not_called()
     tsm.set_degraded_stages.remote.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_process_file_recovers_matching_catalog_commit_without_reindexing() -> None:
+    pipeline = AsyncMock()
+    tsm = _fake_tsm()
+    document_repo = SimpleNamespace(
+        get_queue_catalog_commit=AsyncMock(
+            return_value={
+                "indexed_by_job": "job-1",
+                "indexed_by_attempt": 1,
+                "indexed_at": datetime.now(),
+                "chunk_count": 2,
+                "file_metadata": {"degraded_stages": []},
+                "indexation_config": {},
+                "indexed_topic_tags": ["finance"],
+            }
+        )
+    )
+    topic_tag_repo = SimpleNamespace(replace_for_queue_attempt=AsyncMock(return_value=True))
+    vector_store = SimpleNamespace(
+        collection_exists=AsyncMock(return_value=True),
+        delete_by_filter=AsyncMock(),
+    )
+    worker = IndexerWorker(
+        pipeline=pipeline,
+        task_state_manager=tsm,
+        document_repo=document_repo,
+        topic_tag_repo=topic_tag_repo,
+        vector_store=vector_store,
+    )
+
+    result = await worker.process_file(
+        task_id="job-1",
+        path="/path/that/is/not/needed/after/catalog-commit",
+        metadata={"file_id": "file-1", "attempt": 2, "lease_owner": "worker-2"},
+        partition="tenant-a",
+    )
+
+    assert result["stored_count"] == 2
+    assert result["stage"] == "catalog_recovered"
+    pipeline.run.assert_not_called()
+    document_repo.get_queue_catalog_commit.assert_awaited_once_with("file-1", "tenant-a")
+    vector_store.delete_by_filter.assert_awaited_once_with(
+        {
+            "partition": "tenant-a",
+            "file_id": "file-1",
+            "_openrag_indexing_task_id": "job-1",
+            "expr": "_openrag_indexing_attempt < 2 and _openrag_indexing_attempt != 1",
+        }
+    )
+    topic_tag_repo.replace_for_queue_attempt.assert_awaited_once_with(
+        document_id="file-1",
+        partition="tenant-a",
+        tags=["finance"],
+        job_id="job-1",
+        attempt=2,
+        owner="worker-2",
+    )
+    tsm.complete_with_degraded_stages.remote.assert_awaited_once_with("job-1", [])
 
 
 @pytest.mark.asyncio

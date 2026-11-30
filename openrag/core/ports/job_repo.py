@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
 
@@ -41,6 +42,18 @@ class JobListSnapshot(Protocol):
     ) -> list[tuple[str, IndexationJob | None]]: ...
 
 
+@dataclass(frozen=True)
+class QueueSweepResult:
+    """Counts from one advisory-locked queue recovery pass."""
+
+    lock_acquired: bool = False
+    requeued: int = 0
+    poisoned: int = 0
+    cancelled: int = 0
+    released_slots: int = 0
+    purged: int = 0
+
+
 class JobRepository(ABC):
     """Durable records for indexing tasks."""
 
@@ -60,13 +73,23 @@ class JobRepository(ABC):
     async def claim_jobs(
         self, *, lanes: Sequence[str], limit: int, owner: str, lease_seconds: int
     ) -> list[IndexationJob]:
-        """Atomically claim due jobs from any supported lane."""
+        """Atomically claim due jobs, advancing each monotonic attempt ID."""
 
     @abstractmethod
     async def heartbeat_jobs(
         self, *, claims: Sequence[tuple[str, int]], owner: str, lease_seconds: int
     ) -> dict[str, bool]:
         """Renew matching live claims and return cancellation flags by job ID."""
+
+    @abstractmethod
+    async def settle_job(self, *, job_id: str, attempt: int, owner: str, status: str, error: str | None = None) -> bool:
+        """Settle only the live claim matching its monotonic attempt and owner."""
+
+    @abstractmethod
+    async def sweep_queue_jobs(
+        self, *, batch_size: int = 100, retention_seconds: int = 30 * 24 * 60 * 60
+    ) -> QueueSweepResult:
+        """Recover expired claims and clean terminal queue resources."""
 
     @abstractmethod
     async def upsert_job(self, job: IndexationJob) -> IndexationJob:
@@ -159,6 +182,7 @@ class JobRepository(ABC):
         *,
         events: Sequence[StageProgressEvent],
         summaries: Sequence[StageProgressSummary],
+        worker_owners: Mapping[str, str] | None = None,
     ) -> StageProgressWriteResult:
         """Persist bounded, idempotent stage observations and their summary."""
 

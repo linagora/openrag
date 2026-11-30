@@ -18,7 +18,7 @@ from core.models.document import Document, DocumentType
 from core.models.stage_progress import StageProgressWorkerSnapshot, StageTaskPhase
 from core.observability.ray_metrics import initialize_stage_writer_counters
 from core.utils.error_summary import failure_reason_from_exception
-from core.utils.exceptions import NoIndexableContentError
+from core.utils.exceptions import FileFenceLostError, NoIndexableContentError
 from core.utils.logging import get_logger
 from services.workers.failure_reporting import log_interrupted_failure, log_task_failure, submit_task_failure
 from services.workers.indexing_callback import send_indexing_callback
@@ -31,7 +31,7 @@ from services.workers.ray_utils import retry_idempotent_ray_actor_method
 from services.workers.stage_event_writer import StageEventWriter
 from services.workers.stage_tracker import StageTracker
 from services.workers.stages._common import run_with_optional_timeout
-from services.workers.stages.store import INDEXING_TASK_ID_METADATA_KEY
+from services.workers.stages.store import INDEXING_ATTEMPT_METADATA_KEY, INDEXING_TASK_ID_METADATA_KEY
 
 logger = get_logger()
 
@@ -93,7 +93,15 @@ class IndexerWorker:
             else None
         )
 
-    async def release_file_fence(self, *, partition: str, file_id: str, holder_id: str | None) -> None:
+    async def release_file_fence(
+        self,
+        *,
+        partition: str,
+        file_id: str,
+        holder_id: str | None,
+        queue_attempt: int | None = None,
+        queue_owner: str | None = None,
+    ) -> None:
         """Free the file after its last write (#1430).
 
         On success that is before the outcome is reported, and after the
@@ -104,7 +112,10 @@ class IndexerWorker:
         if self._file_fence_repo is None or not holder_id or not file_id:
             return
         try:
-            await self._file_fence_repo.release(partition=partition, file_id=file_id, holder_id=holder_id)
+            release_kwargs = {"partition": partition, "file_id": file_id, "holder_id": holder_id}
+            if queue_attempt is not None and queue_owner is not None:
+                release_kwargs.update(queue_attempt=queue_attempt, queue_owner=queue_owner)
+            await self._file_fence_repo.release(**release_kwargs)
         except Exception as exc:  # noqa: BLE001 - the pool releases it again, and the lease expires
             logger.bind(file_id=file_id, partition=partition).warning(
                 "Failed to release the file fence", error=str(exc)
@@ -280,69 +291,116 @@ class IndexerWorker:
                 raise _TaskCancelledBeforeStart
             stage_tracker = StageTracker(
                 task_id,
+                attempt=int(metadata.get("attempt", 1)),
+                worker_owner=metadata.get("lease_owner"),
                 deliver=self._stage_writer.publish if self._stage_writer is not None else None,
             )
             if self._stage_writer is not None:
                 self._stage_writer.register_tracker(stage_tracker)
             await self._record_started(task_id, partition=partition, metadata=metadata, user=user)
-            document = await _load_document(path, metadata, partition)
-            # One indexation timestamp for this file, shared by the Milvus chunks
-            # (via the store stage) and the Postgres catalog row, so they agree.
-            row: dict[str, Any] = {
-                "task_id": task_id,
-                "document": document,
-                "partition": partition,
-                "filename": document.filename,
-                # None lets the enrichment stages detect it (see resolve_language).
-                "language": metadata.get("language"),
-                "replace": replace,
-                "user": user,
-                "workspace_ids": workspace_ids,
-                "indexation_config": indexation_config,
-                "embedder_name": embedder_name,
-            }
-            # DB-resolved enrichment prompts (contextualizer/topic-tagger/caption)
-            # for this partition; each stage prefers its row value over the
-            # process-wide disk default. Absent keys leave the disk fallback.
-            if resolved_prompts:
-                row.update(resolved_prompts)
-            if isinstance(self._pipeline, IndexingPipeline):
-                row = await self._pipeline.run(row, stage_tracker=stage_tracker)
-            else:
-                row = await self._pipeline.run(row)
-            _safe_stage_tracker_call(stage_tracker, "set_phase", StageTaskPhase.FINALIZING)
-            stored_count = row.get("stored_count", 0)
-            if stored_count == 0:
-                raise NoIndexableContentError("No indexable content was extracted from this document.")
-            indexed_at = row.get("indexed_at")
-            catalog_config = _with_embedder_provenance(indexation_config, row.get("embedder_provenance"))
-            degraded_stages = normalize_degraded_stages(row.get("degraded_stages"))
+            queue_attempt = metadata.get("attempt")
+            queue_owner = metadata.get("lease_owner")
+            commit = None
+            if queue_attempt is not None and queue_owner is not None and self._document_repo is not None:
+                get_commit = getattr(self._document_repo, "get_queue_catalog_commit", None)
+                if callable(get_commit):
+                    commit = await get_commit(file_id, partition)
 
-            if self._document_repo is not None:
-                wrote_catalog = await _write_catalog_record(
-                    doc_repo=self._document_repo,
-                    task_id=task_id,
-                    metadata=metadata,
-                    partition=partition,
-                    user=user,
-                    replace=replace,
-                    indexation_config=catalog_config,
-                    indexed_at=indexed_at,
-                    chunk_count=stored_count,
-                    require_existing_partition=require_existing_partition,
-                    workspace_ids=workspace_ids,
-                    embedder_fingerprint=row.get("embedder_fingerprint"),
-                    degraded_stages=degraded_stages,
-                    fence_holder_id=fence_holder_id,
-                )
-                if not wrote_catalog:
-                    raise RuntimeError("Catalog row was not written after vector indexing")
+            if commit is not None and commit["indexed_by_job"] == task_id:
+                if int(commit["indexed_by_attempt"]) > int(queue_attempt):
+                    raise FileFenceLostError(task_id, "queue-attempt")
+                # The prior attempt committed the catalog row before dying.
+                # Reuse that revision instead of parsing and inserting vectors
+                # again; the marker and revision data share the catalog commit.
+                row = {
+                    "task_id": task_id,
+                    "stored_count": int(commit["chunk_count"] or 0),
+                    "stage": "catalog_recovered",
+                    "degraded_stages": (commit["file_metadata"] or {}).get("degraded_stages", []),
+                    "topic_tags": commit.get("indexed_topic_tags") or [],
+                }
+                degraded_stages = normalize_degraded_stages(row["degraded_stages"])
                 catalog_written = True
-                await _delete_replaced_chunks_after_catalog(
+                await _cleanup_abandoned_queue_vectors(
                     vector_store=self._vector_store or getattr(self._pipeline, "vector_store", None),
-                    row=row,
-                    timeout=getattr(getattr(self._pipeline, "timeouts", None), "store", None),
+                    collection=self._collection,
+                    partition=partition,
+                    file_id=file_id,
+                    task_id=task_id,
+                    before_attempt=int(queue_attempt),
+                    keep_attempt=int(commit["indexed_by_attempt"]),
                 )
+            else:
+                if queue_attempt is not None and queue_owner is not None:
+                    await _cleanup_abandoned_queue_vectors(
+                        vector_store=self._vector_store or getattr(self._pipeline, "vector_store", None),
+                        collection=self._collection,
+                        partition=partition,
+                        file_id=file_id,
+                        task_id=task_id,
+                        before_attempt=int(queue_attempt),
+                    )
+                document = await _load_document(path, metadata, partition)
+                # One indexation timestamp for this file, shared by the Milvus chunks
+                # (via the store stage) and the Postgres catalog row, so they agree.
+                row = {
+                    "task_id": task_id,
+                    "document": document,
+                    "partition": partition,
+                    "filename": document.filename,
+                    # None lets the enrichment stages detect it (see resolve_language).
+                    "language": metadata.get("language"),
+                    "replace": replace,
+                    "user": user,
+                    "workspace_ids": workspace_ids,
+                    "indexation_config": indexation_config,
+                    "embedder_name": embedder_name,
+                }
+                if queue_attempt is not None:
+                    row["attempt"] = int(queue_attempt)
+                # DB-resolved enrichment prompts (contextualizer/topic-tagger/caption)
+                # for this partition; each stage prefers its row value over the
+                # process-wide disk default. Absent keys leave the disk fallback.
+                if resolved_prompts:
+                    row.update(resolved_prompts)
+                if isinstance(self._pipeline, IndexingPipeline):
+                    row = await self._pipeline.run(row, stage_tracker=stage_tracker)
+                else:
+                    row = await self._pipeline.run(row)
+                stored_count = row.get("stored_count", 0)
+                if stored_count == 0:
+                    raise NoIndexableContentError("No indexable content was extracted from this document.")
+                indexed_at = row.get("indexed_at")
+                catalog_config = _with_embedder_provenance(indexation_config, row.get("embedder_provenance"))
+                degraded_stages = normalize_degraded_stages(row.get("degraded_stages"))
+
+                if self._document_repo is not None:
+                    wrote_catalog = await _write_catalog_record(
+                        doc_repo=self._document_repo,
+                        task_id=task_id,
+                        metadata=metadata,
+                        partition=partition,
+                        user=user,
+                        replace=replace,
+                        indexation_config=catalog_config,
+                        indexed_at=indexed_at,
+                        chunk_count=stored_count,
+                        require_existing_partition=require_existing_partition,
+                        workspace_ids=workspace_ids,
+                        embedder_fingerprint=row.get("embedder_fingerprint"),
+                        degraded_stages=degraded_stages,
+                        fence_holder_id=fence_holder_id,
+                        indexed_topic_tags=list(row.get("topic_tags") or []),
+                    )
+                    if not wrote_catalog:
+                        raise RuntimeError("Catalog row was not written after vector indexing")
+                    catalog_written = True
+                    await _delete_replaced_chunks_after_catalog(
+                        vector_store=self._vector_store or getattr(self._pipeline, "vector_store", None),
+                        row=row,
+                        timeout=getattr(getattr(self._pipeline, "timeouts", None), "store", None),
+                    )
+            _safe_stage_tracker_call(stage_tracker, "set_phase", StageTaskPhase.FINALIZING)
             if self._topic_tag_repo is not None:
                 await _replace_topic_tags_if_needed(
                     topic_tag_repo=self._topic_tag_repo,
@@ -350,10 +408,17 @@ class IndexerWorker:
                     metadata=metadata,
                     partition=partition,
                     indexation_config=indexation_config,
+                    task_id=task_id,
                 )
             if before_success is not None:
                 await before_success()
-            await self.release_file_fence(partition=partition, file_id=file_id, holder_id=fence_holder_id)
+            await self.release_file_fence(
+                partition=partition,
+                file_id=file_id,
+                holder_id=fence_holder_id,
+                queue_attempt=int(queue_attempt) if queue_attempt is not None and queue_owner is not None else None,
+                queue_owner=str(queue_owner) if queue_attempt is not None and queue_owner is not None else None,
+            )
             finish_stage_tracker_once()
             completion_outcome = await retry_idempotent_ray_actor_method(
                 lambda: self._tsm.complete_with_degraded_stages.remote(task_id, degraded_stages),
@@ -396,7 +461,21 @@ class IndexerWorker:
                         partition=partition,
                         task_id=task_id,
                     )
-                await self.release_file_fence(partition=partition, file_id=file_id, holder_id=fence_holder_id)
+                await self.release_file_fence(
+                    partition=partition,
+                    file_id=file_id,
+                    holder_id=fence_holder_id,
+                    queue_attempt=(
+                        int(metadata["attempt"])
+                        if metadata.get("attempt") is not None and metadata.get("lease_owner") is not None
+                        else None
+                    ),
+                    queue_owner=(
+                        str(metadata["lease_owner"])
+                        if metadata.get("attempt") is not None and metadata.get("lease_owner") is not None
+                        else None
+                    ),
+                )
                 tb = traceback.format_exc()
                 if on_failure_report is not None:
                     on_failure_report()
@@ -498,6 +577,7 @@ async def _write_catalog_record(
     embedder_fingerprint: dict[str, str | None] | None = None,
     degraded_stages: list[str] | None = None,
     fence_holder_id: str | None = None,
+    indexed_topic_tags: list[str] | None = None,
 ) -> bool:
     """Record an indexed file in the catalog, which is what makes it visible.
 
@@ -517,6 +597,10 @@ async def _write_catalog_record(
         config_kwargs["embedder_fingerprint"] = embedder_fingerprint
     if fence_holder_id is not None:
         config_kwargs["fence_holder_id"] = fence_holder_id
+    if metadata.get("attempt") is not None and metadata.get("lease_owner") is not None:
+        config_kwargs["queue_attempt"] = int(metadata["attempt"])
+        config_kwargs["queue_owner"] = str(metadata["lease_owner"])
+        config_kwargs["indexed_topic_tags"] = list(indexed_topic_tags or [])
     if replace:
         return await doc_repo.update_file_in_partition(
             file_id=file_id,
@@ -561,17 +645,50 @@ async def _cleanup_indexed_vectors(
         return
     try:
         if await vector_store.collection_exists(collection):
-            await vector_store.delete_by_filter(
-                {
-                    "partition": partition,
-                    "file_id": file_id,
-                    INDEXING_TASK_ID_METADATA_KEY: str(task_id),
-                }
-            )
+            filters = {
+                "partition": partition,
+                "file_id": file_id,
+                INDEXING_TASK_ID_METADATA_KEY: str(task_id),
+            }
+            if metadata.get("attempt") is not None:
+                filters[INDEXING_ATTEMPT_METADATA_KEY] = int(metadata["attempt"])
+            await vector_store.delete_by_filter(filters)
     except Exception:
         # Preserve the original indexing failure. A later file delete still runs
         # the broader partition/file cleanup path if this best-effort sweep fails.
         return
+
+
+async def _cleanup_abandoned_queue_vectors(
+    *,
+    vector_store: Any,
+    collection: str,
+    partition: str,
+    file_id: str,
+    task_id: str,
+    before_attempt: int,
+    keep_attempt: int | None = None,
+) -> None:
+    """Remove older uncommitted attempts, preserving the catalog revision."""
+    if vector_store is None or not file_id or not task_id or before_attempt < 1:
+        return
+    try:
+        if not await vector_store.collection_exists(collection):
+            return
+        attempt_key = INDEXING_ATTEMPT_METADATA_KEY
+        expression = f"{attempt_key} < {before_attempt}"
+        if keep_attempt is not None:
+            expression += f" and {attempt_key} != {keep_attempt}"
+        await vector_store.delete_by_filter(
+            {
+                "partition": partition,
+                "file_id": file_id,
+                INDEXING_TASK_ID_METADATA_KEY: str(task_id),
+                "expr": expression,
+            }
+        )
+    except Exception as exc:  # noqa: BLE001 - cleanup must be retried, not mask the outcome
+        raise RuntimeError("Could not clean vectors from abandoned queue attempts") from exc
 
 
 async def _delete_replaced_chunks_after_catalog(
@@ -601,6 +718,7 @@ async def _replace_topic_tags_if_needed(
     metadata: dict[str, Any],
     partition: str,
     indexation_config: dict[str, Any] | None,
+    task_id: str,
 ) -> None:
     file_id = metadata.get("file_id", "")
     if not file_id:
@@ -619,6 +737,24 @@ async def _replace_topic_tags_if_needed(
         raise TypeError("topic_tags must be a list of strings")
 
     tags = [tag for tag in raw_tags if isinstance(tag, str) and tag.strip()]
+    attempt = metadata.get("attempt")
+    owner = metadata.get("lease_owner")
+    replace_for_attempt = getattr(topic_tag_repo, "replace_for_queue_attempt", None)
+    if attempt is not None and owner is not None:
+        if not callable(replace_for_attempt):
+            raise RuntimeError("Queue topic-tag writes require attempt-fenced persistence")
+        replaced = await replace_for_attempt(
+            document_id=file_id,
+            partition=partition,
+            tags=tags,
+            job_id=task_id,
+            attempt=int(attempt),
+            owner=str(owner),
+        )
+        if not replaced:
+            raise FileFenceLostError(task_id, "queue-attempt")
+        return
+
     await topic_tag_repo.delete_by_document(file_id, partition=partition)
     if not tags:
         return

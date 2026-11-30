@@ -13,7 +13,7 @@ not fail indexing.
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime
 
@@ -37,7 +37,7 @@ from core.models.stage_progress import (
 )
 from core.models.user import FileSlotGrant
 from core.observability.metric_specs import STAGE_VALUES
-from core.ports.job_repo import JobListSnapshot, JobRepository
+from core.ports.job_repo import JobListSnapshot, JobRepository, QueueSweepResult
 from core.utils.exceptions import AuthError, ConflictError, OpenRAGError
 from cryptography.fernet import InvalidToken
 from services.persistence.file_fence_repo import PgFileFenceRepository
@@ -46,7 +46,7 @@ from services.persistence.user_repo import PgUserRepository
 
 _COLUMNS = (
     "id, partition, file_id, filename, user_id, status, error, error_reason, degraded_stages, stage_tracking_version, "
-    "created_at, updated_at, started_at, completed_at, lane, payload, object_key, attempt, max_attempts, "
+    "created_at, updated_at, started_at, completed_at, lane, payload, object_key, attempt, retries_used, max_attempts, "
     "lease_owner, lease_expires_at, heartbeat_at, cancel_requested, available_at, priority, superseded_by"
 )
 _TERMINAL_STATUSES = sorted(state.value for state in TERMINAL_TASK_STATES)
@@ -460,25 +460,239 @@ class PgJobRepository(JobRepository):
         )
         return {row["id"]: row["cancel_requested"] for row in rows}
 
+    async def settle_job(self, *, job_id: str, attempt: int, owner: str, status: str, error: str | None = None) -> bool:
+        if status not in {"COMPLETED", "FAILED", "CANCELLED"}:
+            raise ValueError("Queue settlement requires a terminal status.")
+        async with self.pool.acquire() as connection, connection.transaction():
+            identity = await connection.fetchrow(
+                "SELECT partition, file_id FROM jobs WHERE id = $1 AND lane IS NOT NULL", job_id
+            )
+            if identity is None:
+                return False
+            fence = await connection.fetchrow(
+                """
+                SELECT holder_id FROM file_fences
+                 WHERE partition_name = $1 AND file_id = $2
+                 FOR UPDATE SKIP LOCKED
+                """,
+                identity["partition"],
+                identity["file_id"],
+            )
+            if fence is None or fence["holder_id"] != job_id:
+                return False
+            row = await connection.fetchrow(
+                """
+                UPDATE jobs
+                   SET status = $4::text, error = $5,
+                       error_reason = CASE WHEN $4::text = 'FAILED' THEN error_reason END,
+                       completed_at = clock_timestamp(), lease_owner = NULL, lease_expires_at = NULL,
+                       updated_at = clock_timestamp()
+                 WHERE id = $1 AND lane IS NOT NULL AND attempt = $2 AND lease_owner = $3
+                   AND lease_expires_at > clock_timestamp() AND status = 'SERIALIZING'
+                RETURNING id
+                """,
+                job_id,
+                attempt,
+                owner,
+                status,
+                error[:_MAX_ERROR_CHARS] if error else None,
+            )
+            if row is None:
+                return False
+            await connection.execute(
+                "DELETE FROM file_fences WHERE partition_name = $1 AND file_id = $2 AND holder_id = $3",
+                identity["partition"],
+                identity["file_id"],
+                job_id,
+            )
+            return True
+
+    async def sweep_queue_jobs(
+        self, *, batch_size: int = 100, retention_seconds: int = 30 * 24 * 60 * 60
+    ) -> QueueSweepResult:
+        """Requeue expired attempts and clean resources left by terminal jobs."""
+        if batch_size < 1 or retention_seconds < 0:
+            raise ValueError("Queue sweep limits must be non-negative and batch size must be positive.")
+
+        requeued = poisoned = cancelled = 0
+        terminal_ids: set[str] = set()
+        async with self.pool.acquire() as connection, connection.transaction():
+            lock_acquired = await connection.fetchval(
+                "SELECT pg_try_advisory_xact_lock(hashtext('openrag.indexing.queue.sweeper'))"
+            )
+            if not lock_acquired:
+                return QueueSweepResult()
+
+            expired = await connection.fetch(
+                """
+                SELECT id, partition, file_id, attempt, lease_owner
+                  FROM jobs
+                 WHERE lane IS NOT NULL AND status = 'SERIALIZING'
+                   AND lease_expires_at <= clock_timestamp()
+                 ORDER BY lease_expires_at, id
+                 LIMIT $1
+                """,
+                batch_size,
+            )
+            for candidate in expired:
+                if candidate["file_id"] is not None:
+                    fence = await connection.fetchrow(
+                        """
+                        SELECT holder_id FROM file_fences
+                         WHERE partition_name = $1 AND file_id = $2
+                         FOR UPDATE SKIP LOCKED
+                        """,
+                        candidate["partition"],
+                        candidate["file_id"],
+                    )
+                    if fence is None or fence["holder_id"] != candidate["id"]:
+                        continue
+
+                row = await connection.fetchrow(
+                    "SELECT retries_used, max_attempts, cancel_requested FROM jobs WHERE id = $1 AND lane IS NOT NULL AND status = 'SERIALIZING' AND attempt = $2 AND lease_owner = $3 AND lease_expires_at <= clock_timestamp() FOR UPDATE SKIP LOCKED",
+                    candidate["id"],
+                    candidate["attempt"],
+                    candidate["lease_owner"],
+                )
+                if row is None:
+                    continue
+
+                is_cancelled = row["cancel_requested"]
+                next_retry = row["retries_used"] + (0 if is_cancelled else 1)
+                is_poisoned = not is_cancelled and next_retry >= row["max_attempts"]
+                terminal_status = "CANCELLED" if is_cancelled else "FAILED" if is_poisoned else None
+                updated = await connection.fetchrow(
+                    """
+                    UPDATE jobs
+                       SET status = COALESCE($4::text, 'QUEUED'), retries_used = $5,
+                           error = CASE WHEN $4::text = 'FAILED' THEN 'Queue lease expired after retry budget was exhausted.'
+                                        WHEN $4::text = 'CANCELLED' THEN 'Cancellation was requested before the worker lease expired.' END,
+                           error_reason = CASE WHEN $4::text = 'FAILED' THEN 'poison'
+                                               WHEN $4::text = 'CANCELLED' THEN 'cancelled'
+                                               ELSE error_reason END,
+                           available_at = CASE WHEN $4::text IS NULL
+                               THEN clock_timestamp() + make_interval(secs => LEAST(300::double precision, 5 * power(2, LEAST($5, 6))))
+                               ELSE available_at END,
+                           completed_at = CASE WHEN $4::text IS NULL THEN NULL ELSE now() END,
+                           lease_owner = NULL, lease_expires_at = NULL, heartbeat_at = NULL,
+                           updated_at = now()
+                     WHERE id = $1 AND attempt = $2 AND lease_owner = $3 AND lease_expires_at <= clock_timestamp()
+                    RETURNING id
+                    """,
+                    candidate["id"],
+                    candidate["attempt"],
+                    candidate["lease_owner"],
+                    terminal_status,
+                    next_retry,
+                )
+                if updated is None:
+                    continue
+                if terminal_status is None:
+                    requeued += 1
+                    continue
+
+                terminal_ids.add(candidate["id"])
+                if is_cancelled:
+                    cancelled += 1
+                else:
+                    poisoned += 1
+                if candidate["file_id"] is not None:
+                    await connection.execute(
+                        "DELETE FROM file_fences WHERE partition_name = $1 AND file_id = $2 AND holder_id = $3",
+                        candidate["partition"],
+                        candidate["file_id"],
+                        candidate["id"],
+                    )
+                await connection.execute(
+                    "DELETE FROM file_content_claims WHERE claim_token = 'task:' || $1",
+                    candidate["id"],
+                )
+
+            # Reconcile terminal rows before retention can erase their resource
+            # ownership. Lock each fence before its job, matching claim/settle.
+            terminal_rows = await connection.fetch(
+                "SELECT id, partition, file_id FROM jobs WHERE lane IS NOT NULL AND status = ANY($1::text[]) ORDER BY COALESCE(completed_at, created_at), id LIMIT $2",
+                _TERMINAL_STATUSES,
+                batch_size,
+            )
+            for terminal in terminal_rows:
+                if terminal["file_id"] is not None:
+                    owns_fence = await connection.fetchval(
+                        "SELECT EXISTS (SELECT 1 FROM file_fences WHERE partition_name = $1 AND file_id = $2 AND holder_id = $3)",
+                        terminal["partition"],
+                        terminal["file_id"],
+                        terminal["id"],
+                    )
+                    if owns_fence:
+                        fence = await connection.fetchrow(
+                            "SELECT holder_id FROM file_fences WHERE partition_name = $1 AND file_id = $2 AND holder_id = $3 FOR UPDATE SKIP LOCKED",
+                            terminal["partition"],
+                            terminal["file_id"],
+                            terminal["id"],
+                        )
+                        if fence is None:
+                            continue
+                        await connection.execute(
+                            "DELETE FROM file_fences WHERE partition_name = $1 AND file_id = $2 AND holder_id = $3",
+                            terminal["partition"],
+                            terminal["file_id"],
+                            terminal["id"],
+                        )
+                await connection.execute(
+                    "DELETE FROM file_content_claims WHERE claim_token = 'task:' || $1",
+                    terminal["id"],
+                )
+                terminal_ids.add(terminal["id"])
+
+        released_slots = 0
+        for task_id in terminal_ids:
+            released_slots += int(await self._user_repo.release_file_slot(task_id))
+
+        purged = await self.pool.fetchval(
+            """
+            WITH purged AS (
+                DELETE FROM jobs j
+                 WHERE j.lane IS NOT NULL AND j.status = ANY($1::text[])
+                   AND COALESCE(j.completed_at, j.created_at) < now() - make_interval(secs => $2)
+                   AND NOT EXISTS (SELECT 1 FROM file_quota_reservations r WHERE r.id = j.id)
+                   AND NOT EXISTS (SELECT 1 FROM file_fences f WHERE f.holder_id = j.id)
+                   AND NOT EXISTS (SELECT 1 FROM file_content_claims c WHERE c.claim_token = 'task:' || j.id)
+                RETURNING 1
+            )
+            SELECT count(*)::int FROM purged
+            """,
+            _TERMINAL_STATUSES,
+            retention_seconds,
+        )
+        return QueueSweepResult(
+            lock_acquired=True,
+            requeued=requeued,
+            poisoned=poisoned,
+            cancelled=cancelled,
+            released_slots=released_slots,
+            purged=purged,
+        )
+
     async def upsert_job(self, job: IndexationJob) -> IndexationJob:
         row = await self.pool.fetchrow(
             f"""
             INSERT INTO jobs (
                 id, partition, file_id, user_id, status, error, error_reason,
                 started_at, completed_at, degraded_stages, filename, stage_tracking_version,
-                lane, payload, object_key, attempt, max_attempts, lease_owner, lease_expires_at,
+                lane, payload, object_key, attempt, retries_used, max_attempts, lease_owner, lease_expires_at,
                 heartbeat_at, cancel_requested, available_at, priority, superseded_by
             )
             VALUES (
                 $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
-                $13, $14, $15, $16, $17, $18, $19, $20, $21, COALESCE($22::timestamptz, now()), $23, $24
+                $13, $14, $15, $16, $17, $18, $19, $20, $21, $22,
+                COALESCE($23::timestamptz, now()), $24, $25
             )
             ON CONFLICT (id) DO UPDATE SET
                 -- History writes preserve the queue-specific fields.
                 -- Queue transitions will update their own fields atomically.
                 -- A settled job never reopens, mirroring TaskStateManager.
                 status = CASE
-                    WHEN jobs.status = ANY($25::text[]) THEN jobs.status
+                    WHEN jobs.status = ANY($26::text[]) THEN jobs.status
                     ELSE EXCLUDED.status
                 END,
                 -- The outcome is decided by whichever write settled the row, and
@@ -486,19 +700,19 @@ class PgJobRepository(JobRepository):
                 -- status alone lets a FAILED write that lost the cancel race
                 -- staple its traceback onto a row reading CANCELLED.
                 error = CASE
-                    WHEN jobs.status = ANY($25::text[]) THEN jobs.error
+                    WHEN jobs.status = ANY($26::text[]) THEN jobs.error
                     ELSE COALESCE(EXCLUDED.error, jobs.error)
                 END,
                 error_reason = CASE
-                    WHEN jobs.status = ANY($25::text[]) THEN jobs.error_reason
+                    WHEN jobs.status = ANY($26::text[]) THEN jobs.error_reason
                     ELSE COALESCE(EXCLUDED.error_reason, jobs.error_reason)
                 END,
                 completed_at = CASE
-                    WHEN jobs.status = ANY($25::text[]) THEN jobs.completed_at
+                    WHEN jobs.status = ANY($26::text[]) THEN jobs.completed_at
                     ELSE COALESCE(jobs.completed_at, EXCLUDED.completed_at)
                 END,
                 degraded_stages = CASE
-                    WHEN jobs.status = ANY($25::text[]) THEN jobs.degraded_stages
+                    WHEN jobs.status = ANY($26::text[]) THEN jobs.degraded_stages
                     ELSE EXCLUDED.degraded_stages
                 END,
                 -- Instrumentation evidence is monotonic: a positive v1
@@ -539,6 +753,7 @@ class PgJobRepository(JobRepository):
             job.payload,
             job.object_key,
             job.attempt,
+            job.retries_used,
             job.max_attempts,
             job.lease_owner,
             job.lease_expires_at,
@@ -876,6 +1091,7 @@ class PgJobRepository(JobRepository):
         *,
         events: Sequence[StageProgressEvent],
         summaries: Sequence[StageProgressSummary],
+        worker_owners: Mapping[str, str] | None = None,
     ) -> StageProgressWriteResult:
         """Persist a bounded event batch without creating parent job rows."""
         if len(events) > _MAX_STAGE_BATCH_EVENTS:
@@ -908,7 +1124,25 @@ class PgJobRepository(JobRepository):
                         # Serialize all writers for one task before reading its
                         # event coverage. The version marker below only updates
                         # once, so it cannot serve as a lock for later batches.
-                        await connection.fetchrow("SELECT id FROM jobs WHERE id = $1 FOR UPDATE", task_id)
+                        job = await connection.fetchrow(
+                            "SELECT id, lane, attempt, lease_owner, lease_expires_at FROM jobs WHERE id = $1 FOR UPDATE",
+                            task_id,
+                        )
+                        if job is not None and job["lane"] is not None:
+                            expected_attempts = {
+                                *(event.attempt for event in events_by_task.get(task_id, [])),
+                                *([summaries_by_task[task_id].attempt] if task_id in summaries_by_task else []),
+                            }
+                            if (
+                                worker_owners is None
+                                or job["lease_owner"] != worker_owners.get(task_id)
+                                or not await connection.fetchval(
+                                    "SELECT $1::timestamptz > clock_timestamp()", job["lease_expires_at"]
+                                )
+                                or expected_attempts != {job["attempt"]}
+                            ):
+                                conflicted_task_ids.add(task_id)
+                                continue
                         await connection.execute(
                             "UPDATE jobs SET stage_tracking_version = 1 WHERE id = $1 AND stage_tracking_version IS DISTINCT FROM 1",
                             task_id,

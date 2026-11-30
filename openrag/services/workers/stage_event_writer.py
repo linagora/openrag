@@ -347,7 +347,7 @@ class StageEventWriter:
     async def _persist_shutdown_loss_markers(self, markers: Sequence[StageProgressSummary]) -> None:
         for offset in range(0, len(markers), self._max_batch_size):
             batch = markers[offset : offset + self._max_batch_size]
-            result = await self._job_repo.write_stage_progress(events=[], summaries=batch)
+            result = await self._write_progress(events=[], summaries=batch)
             failed_task_ids: set[str] = set()
             if isinstance(result, StageProgressWriteResult):
                 failed_task_ids.update(result.permanent_failed_task_ids)
@@ -578,8 +578,7 @@ class StageEventWriter:
             started = time.perf_counter()
             try:
                 result = await asyncio.wait_for(
-                    self._job_repo.write_stage_progress(events=events, summaries=summaries),
-                    timeout=write_timeout,
+                    self._write_progress(events=events, summaries=summaries), timeout=write_timeout
                 )
             except asyncio.CancelledError:
                 self._record_cancelled_batch_loss(events, summaries)
@@ -602,6 +601,7 @@ class StageEventWriter:
                     # The batch was dropped and accounted for; do not back off
                     # or requeue it as though the database might recover.
                     return True
+
                 if attempt == 0:
                     self._write_retries += 1
                     record_stage_event_write("retry", duration)
@@ -706,6 +706,26 @@ class StageEventWriter:
                     record_stage_event_drop("missing_parent", dropped_events or int(has_summary))
                     self._remember_incomplete(task_id)
             return True
+
+    def _owners_for(self, task_ids: Sequence[str]) -> dict[str, str]:
+        return {
+            task_id: tracker.worker_owner
+            for task_id in set(task_ids)
+            if (tracker := self._trackers.get(task_id)) is not None and tracker.worker_owner is not None
+        }
+
+    async def _write_progress(
+        self,
+        *,
+        events: Sequence[StageProgressEvent],
+        summaries: Sequence[StageProgressSummary],
+    ) -> Any:
+        task_ids = [event.task_id for event in events] + [summary.task_id for summary in summaries]
+        owners = self._owners_for(task_ids)
+        kwargs: dict[str, Any] = {"events": events, "summaries": summaries}
+        if owners:
+            kwargs["worker_owners"] = owners
+        return await self._job_repo.write_stage_progress(**kwargs)
 
         return False
 

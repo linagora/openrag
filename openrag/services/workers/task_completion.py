@@ -47,6 +47,7 @@ class TaskCompletionTracker:
         self._recovery_lock = asyncio.Lock()
         self._catalog_store: Any = None
         self._catalog_lock = asyncio.Lock()
+        self._queue_sweeper: Any = None
         # Outcomes Postgres has not taken yet, oldest first.
         self._pending_settlements: OrderedDict[str, tuple[IndexationJob, bool]] = OrderedDict()
         self._settlement_retry: asyncio.Future | None = None
@@ -70,6 +71,10 @@ class TaskCompletionTracker:
 
     def supports_file_slot_release(self) -> bool:
         """Identify trackers that give back the quota slot a settled task held."""
+        return True
+
+    def supports_queue_sweeper(self) -> bool:
+        """Identify trackers that keep worker-side queue recovery running."""
         return True
 
     async def track(self, task_id: str, object_ref: dict[str, Any]) -> None:
@@ -101,6 +106,9 @@ class TaskCompletionTracker:
     async def recover(self) -> None:
         """Recover watches missed during API or tracker restarts."""
         async with self._recovery_lock:
+            # Queue recovery must survive failures in task-state reconciliation;
+            # both loops serve independently recoverable database state.
+            await self._start_queue_sweeper()
             try:
                 task_state_manager = self._task_state_manager()
                 tracker = ray.get_actor("TaskCompletionTracker", namespace=self._namespace)
@@ -145,6 +153,19 @@ class TaskCompletionTracker:
                         tracker.recover_refless.remote(task_id)
             except Exception as exc:
                 self._logger.warning("Failed to recover indexing completion tracking", error=str(exc))
+
+    async def _start_queue_sweeper(self) -> None:
+        """Keep queue recovery available from the detached worker-side tracker."""
+        if self._queue_sweeper is not None:
+            return
+        try:
+            from services.workers.queue_sweeper import QueueSweeper
+
+            sweeper = QueueSweeper(await self._job_repo())
+            await sweeper.start()
+            self._queue_sweeper = sweeper
+        except Exception as exc:
+            self._logger.warning("Failed to start worker-side indexing queue sweeper", error=str(exc))
 
     def _schedule_terminal_settlement(self, task_id: str) -> None:
         """Watch one recovered terminal task without delaying other recovery IDs."""

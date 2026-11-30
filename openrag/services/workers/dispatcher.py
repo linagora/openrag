@@ -40,7 +40,7 @@ from services.workers.ray_utils import (
     call_ray_actor_with_timeout,
     retry_idempotent_ray_actor_method,
 )
-from services.workers.stages.store import INDEXING_TASK_ID_METADATA_KEY
+from services.workers.stages.store import INDEXING_ATTEMPT_METADATA_KEY, INDEXING_TASK_ID_METADATA_KEY
 from services.workers.task_cancellation import cancel_active_indexing_tasks
 from services.workers.task_state import (
     QUEUE_REFUSED_CANCELLED,
@@ -679,6 +679,11 @@ class WorkerDispatcher(IndexingDispatcher):
                         "partition": partition,
                         "file_id": file_id,
                         INDEXING_TASK_ID_METADATA_KEY: str(task_id),
+                        **(
+                            {INDEXING_ATTEMPT_METADATA_KEY: int(metadata["attempt"])}
+                            if metadata.get("attempt") is not None
+                            else {}
+                        ),
                     }
                 )
         except Exception as exc:

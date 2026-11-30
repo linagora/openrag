@@ -170,18 +170,70 @@ class PgFileFenceRepository(FileFenceRepository):
         )
         return int(renewed)
 
-    async def release(self, *, partition: str, file_id: str, holder_id: str) -> bool:
-        released = await self.pool.fetchval(
-            """
-            DELETE FROM file_fences
-             WHERE partition_name = $1 AND file_id = $2 AND holder_id = $3
-            RETURNING 1
-            """,
-            partition,
-            file_id,
-            holder_id,
-        )
-        return bool(released)
+    async def release(
+        self,
+        *,
+        partition: str,
+        file_id: str,
+        holder_id: str,
+        queue_attempt: int | None = None,
+        queue_owner: str | None = None,
+    ) -> bool:
+        if (queue_attempt is None) != (queue_owner is None):
+            raise ValueError("Queue attempt and owner must be supplied together.")
+        if queue_attempt is None:
+            released = await self.pool.fetchval(
+                """
+                DELETE FROM file_fences
+                 WHERE partition_name = $1 AND file_id = $2 AND holder_id = $3
+                RETURNING 1
+                """,
+                partition,
+                file_id,
+                holder_id,
+            )
+            return bool(released)
+
+        async with self.pool.acquire() as connection, connection.transaction():
+            fence = await connection.fetchrow(
+                """
+                SELECT holder_id FROM file_fences
+                 WHERE partition_name = $1 AND file_id = $2 AND holder_id = $3
+                 FOR UPDATE SKIP LOCKED
+                """,
+                partition,
+                file_id,
+                holder_id,
+            )
+            if fence is None:
+                return False
+            live_attempt = await connection.fetchrow(
+                """
+                SELECT id FROM jobs
+                 WHERE id = $1 AND partition = $2 AND file_id = $3 AND lane IS NOT NULL
+                   AND attempt = $4 AND lease_owner = $5 AND status = 'SERIALIZING'
+                   AND lease_expires_at > clock_timestamp()
+                 FOR UPDATE SKIP LOCKED
+                """,
+                holder_id,
+                partition,
+                file_id,
+                queue_attempt,
+                queue_owner,
+            )
+            if live_attempt is None:
+                return False
+            released = await connection.fetchval(
+                """
+                DELETE FROM file_fences
+                 WHERE partition_name = $1 AND file_id = $2 AND holder_id = $3
+                RETURNING 1
+                """,
+                partition,
+                file_id,
+                holder_id,
+            )
+            return bool(released)
 
     async def get(self, *, partition: str, file_id: str) -> FileFence | None:
         row = await self.pool.fetchrow(

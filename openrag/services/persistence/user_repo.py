@@ -358,12 +358,17 @@ class PgUserRepository(UserRepository):
         )
         return FileSlotGrant.UNLIMITED if unlimited else FileSlotGrant.DENIED
 
-    async def release_file_slot(self, reservation_id: str) -> bool:
+    async def release_file_slot(self, reservation_id: str, *, _connection: asyncpg.Connection | None = None) -> bool:
+        if _connection is not None:
+            return await self._release_file_slot_in_transaction(_connection, reservation_id)
         async with self.pool.acquire() as conn, conn.transaction():
-            user_id = await conn.fetchval("SELECT user_id FROM file_quota_reservations WHERE id = $1", reservation_id)
-            if user_id is None:
-                return False
-            return bool(await self._release_locked(conn, [user_id], "id = $1", reservation_id))
+            return await self._release_file_slot_in_transaction(conn, reservation_id)
+
+    async def _release_file_slot_in_transaction(self, conn: asyncpg.Connection, reservation_id: str) -> bool:
+        user_id = await conn.fetchval("SELECT user_id FROM file_quota_reservations WHERE id = $1", reservation_id)
+        if user_id is None:
+            return False
+        return bool(await self._release_locked(conn, [user_id], "id = $1", reservation_id))
 
     async def file_slot_cutoff(self, grace_seconds: float) -> datetime:
         # ``clock_timestamp()``, the clock that stamps ``created_at``.

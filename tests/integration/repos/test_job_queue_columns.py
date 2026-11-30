@@ -21,6 +21,8 @@ pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")
 
 PREVIOUS = "f4a5b6c7d8e9"
 REVISION = "d9f1c27b5e40"
+RETRY_BUDGET_REVISION = "d9f1c27b5e41"
+CATALOG_COMMIT_REVISION = "d9f1c27b5e42"
 
 
 @pytest_asyncio.fixture(loop_scope="session")
@@ -159,6 +161,27 @@ async def test_upgrade_rebuilds_an_invalid_queue_index(migration_database):
 
         assert await conn.fetchval(validity_sql) is True
         assert "(lane, priority DESC, available_at)" in (await _queue_indexes(conn))["ix_jobs_queue_claim"]
+    finally:
+        await conn.close()
+
+
+async def test_catalog_commit_marker_migration_preserves_existing_files(migration_database):
+    cfg, dsn = migration_database
+    await asyncio.to_thread(command.upgrade, cfg, RETRY_BUDGET_REVISION)
+    conn = await asyncpg.connect(dsn)
+    try:
+        await conn.execute("INSERT INTO partitions (partition, created_at) VALUES ('marker-test', now())")
+        await conn.execute("INSERT INTO files (file_id, partition_name) VALUES ('preexisting', 'marker-test')")
+
+        await asyncio.to_thread(command.upgrade, cfg, CATALOG_COMMIT_REVISION)
+
+        row = await conn.fetchrow("SELECT indexed_by_job, indexed_by_attempt FROM files WHERE file_id = 'preexisting'")
+        assert row is not None
+        assert tuple(row) == (None, None)
+        await asyncio.to_thread(command.downgrade, cfg, RETRY_BUDGET_REVISION)
+        assert await conn.fetchval("SELECT indexed_by_job FROM files WHERE file_id = 'preexisting'") is None
+        with pytest.raises(asyncpg.UndefinedColumnError):
+            await conn.fetchval("SELECT indexed_by_attempt FROM files WHERE file_id = 'preexisting'")
     finally:
         await conn.close()
 

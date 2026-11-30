@@ -75,8 +75,16 @@ class FileFenceRepository(ABC):
         """
 
     @abstractmethod
-    async def release(self, *, partition: str, file_id: str, holder_id: str) -> bool:
-        """Drop the fence if ``holder_id`` holds it. A second release is a no-op."""
+    async def release(
+        self,
+        *,
+        partition: str,
+        file_id: str,
+        holder_id: str,
+        queue_attempt: int | None = None,
+        queue_owner: str | None = None,
+    ) -> bool:
+        """Drop the fence if its holder is current; queue releases also require the live attempt."""
 
     @abstractmethod
     async def get(self, *, partition: str, file_id: str) -> FileFence | None:
