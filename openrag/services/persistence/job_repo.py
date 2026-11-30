@@ -344,7 +344,7 @@ class PgJobRepository(JobRepository):
                         await connection.execute(
                             """
                             INSERT INTO file_fences (partition_name, file_id, holder_kind, holder_id, expires_at)
-                            VALUES ($1, $2, 'index', $3, now() + make_interval(secs => $4))
+                            VALUES ($1, $2, 'index', $3, clock_timestamp() + make_interval(secs => $4))
                             ON CONFLICT (partition_name, file_id) DO NOTHING
                             """,
                             candidate["partition"],
@@ -389,7 +389,8 @@ class PgJobRepository(JobRepository):
                         await connection.execute(
                             """
                             UPDATE file_fences SET holder_kind = 'index', holder_id = $3,
-                                   acquired_at = now(), expires_at = now() + make_interval(secs => $4)
+                                   acquired_at = clock_timestamp(),
+                                   expires_at = clock_timestamp() + make_interval(secs => $4)
                              WHERE partition_name = $1 AND file_id = $2
                             """,
                             row["partition"],
