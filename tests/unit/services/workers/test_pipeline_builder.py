@@ -2146,6 +2146,46 @@ async def test_a_window_that_shrinks_during_the_embed_keeps_a_file_whose_chunks_
 
 
 @pytest.mark.asyncio
+async def test_the_window_checks_leave_the_event_loop_free(monkeypatch):
+    """Re-tokenising a large batch's chunks held the worker's event loop,
+    and with it every lease renewal on the actor (#1489). Both checks, the
+    overflow warning and the shrink check after the embed, run in a thread."""
+    import threading
+
+    from services.workers.pipeline_builder import IndexingPipeline
+
+    loop_thread = threading.get_ident()
+    sibling_ran = threading.Event()
+    threads: list[int] = []
+    real = IndexingPipeline._chunks_over_window
+
+    def held_until_the_sibling_runs(*args, **kwargs):
+        threads.append(threading.get_ident())
+        # On the loop's thread the sibling can never run: fail instead of hanging.
+        assert sibling_ran.wait(timeout=2), "the window check blocked the event loop"
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(IndexingPipeline, "_chunks_over_window", staticmethod(held_until_the_sibling_runs))
+    # Unreachable when chunked, 2048 after the embed: both checks run.
+    pipeline, row, _, _, _ = _served_window_pipeline(
+        ServingEmbedder([[1.0]], None, 2048),
+        configured=8192,
+        chunks=[Chunk(id="c1", text="hello", partition="p", token_count=500)],
+    )
+
+    async def sibling():
+        sibling_ran.set()
+
+    ticker = asyncio.create_task(sibling())
+    await pipeline.run(row)
+    await ticker
+
+    assert row["stored_count"] == 1
+    assert len(threads) == 2
+    assert loop_thread not in threads
+
+
+@pytest.mark.asyncio
 async def test_a_window_that_shrinks_during_the_embed_fails_a_recursive_splitter_file_before_the_store():
     """The real recursive_splitter: its 3000-token chunk is caught like any
     other, because the chunker stores each chunk's token count."""
