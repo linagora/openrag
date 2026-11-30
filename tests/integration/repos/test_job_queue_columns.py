@@ -19,7 +19,7 @@ from .test_similarity_threshold_migration import _alembic_config
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")]
 
-PREVIOUS = "4d7e2b9c1f35"
+PREVIOUS = "f4a5b6c7d8e9"
 REVISION = "d9f1c27b5e40"
 
 
@@ -56,6 +56,8 @@ async def test_upgrade_downgrade_upgrade_preserves_ray_jobs(migration_database):
     conn = await asyncpg.connect(dsn)
     try:
         await conn.execute("INSERT INTO jobs (id, partition, status) VALUES ('old-ray', 'default', 'QUEUED')")
+        await conn.execute("INSERT INTO partitions (partition, created_at) VALUES ('queue-test', now())")
+        await conn.execute("INSERT INTO files (file_id, partition_name) VALUES ('existing-file', 'queue-test')")
         await asyncio.to_thread(command.upgrade, cfg, REVISION)
 
         row = await conn.fetchrow(
@@ -64,6 +66,9 @@ async def test_upgrade_downgrade_upgrade_preserves_ray_jobs(migration_database):
         assert row is not None
         assert (row["lane"], row["attempt"], row["max_attempts"], row["cancel_requested"]) == (None, 0, 3, False)
         assert row["available_at"] is not None
+        assert await conn.fetchrow("SELECT indexed_by_job FROM files WHERE file_id = 'existing-file'") == (None,)
+        await conn.execute("UPDATE files SET indexed_by_job = 'queue-job' WHERE file_id = 'existing-file'")
+        assert await conn.fetchval("SELECT indexed_by_job FROM files WHERE file_id = 'existing-file'") == "queue-job"
         indexes = await _queue_indexes(conn)
         assert "(lane, priority DESC, available_at)" in indexes["ix_jobs_queue_claim"]
         assert "QUEUED" in indexes["ix_jobs_queue_claim"]
@@ -76,10 +81,30 @@ async def test_upgrade_downgrade_upgrade_preserves_ray_jobs(migration_database):
         assert await conn.fetchval("SELECT status FROM jobs WHERE id = 'old-ray'") == "QUEUED"
         with pytest.raises(asyncpg.UndefinedColumnError):
             await conn.fetchval("SELECT lane FROM jobs")
+        with pytest.raises(asyncpg.UndefinedColumnError):
+            await conn.fetchval("SELECT indexed_by_job FROM files")
 
         await asyncio.to_thread(command.upgrade, cfg, REVISION)
         assert await _queue_indexes(conn) == indexes
         assert await conn.fetchval("SELECT lane FROM jobs WHERE id = 'old-ray'") is None
+        assert await conn.fetchrow("SELECT indexed_by_job FROM files WHERE file_id = 'existing-file'") == (None,)
+    finally:
+        await conn.close()
+
+
+async def test_lane_constraint_accepts_known_lanes_and_null_after_migration(migration_database):
+    cfg, dsn = migration_database
+    await asyncio.to_thread(command.upgrade, cfg, REVISION)
+    conn = await asyncpg.connect(dsn)
+    try:
+        insert = "INSERT INTO jobs (id, partition, status, lane) VALUES ($1, 'default', 'QUEUED', $2)"
+        for lane in (None, "cpu", "gpu", "remote"):
+            await conn.execute(insert, f"job-{lane}", lane)
+        with pytest.raises(asyncpg.CheckViolationError, match="ck_jobs_lane"):
+            await conn.execute(insert, "job-unknown", "unknown")
+        assert await conn.fetchval(
+            "SELECT convalidated FROM pg_constraint WHERE conrelid = 'jobs'::regclass AND conname = 'ck_jobs_lane'"
+        )
     finally:
         await conn.close()
 
@@ -103,6 +128,8 @@ async def test_upgrade_after_metadata_created_columns_and_indexes(migration_data
         await conn.execute(
             "INSERT INTO jobs (id, partition, status, lane) VALUES ('existing', 'default', 'QUEUED', 'cpu')"
         )
+        with pytest.raises(asyncpg.CheckViolationError, match="ck_jobs_lane"):
+            await conn.execute("UPDATE jobs SET lane = 'unknown' WHERE id = 'existing'")
         await asyncio.to_thread(command.upgrade, cfg, REVISION)
         assert await _queue_indexes(conn) == indexes_before
         assert await conn.fetchval("SELECT lane FROM jobs WHERE id = 'existing'") == "cpu"

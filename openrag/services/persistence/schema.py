@@ -267,6 +267,8 @@ files = Table(
     Column("relationship_id", String, nullable=True, index=True),
     Column("parent_id", String, nullable=True, index=True),
     Column("content_sha256", String(64), nullable=True),
+    # A retry can recognize the catalog row committed by its own job.
+    Column("indexed_by_job", Text, nullable=True),
     Column("chunk_count", Integer, nullable=True),
     Column(
         "indexed_at",
@@ -417,6 +419,7 @@ jobs = Table(
     # excludes the legacy CHUNKING/INSERTING states, which #721 removed from the
     # public state machine and which no write path can produce.
     CheckConstraint(_JOB_STATUS_CHECK, name="ck_jobs_status"),
+    CheckConstraint("lane IS NULL OR lane IN ('cpu', 'gpu', 'remote')", name="ck_jobs_lane"),
     # Queue views filter by status and order by recency.
     Index("ix_jobs_status_created_at", "status", "created_at"),
     # Per-user task listing, which filters on user_id and often on status too.
