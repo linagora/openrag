@@ -414,3 +414,25 @@ async def test_claim_scans_past_locked_jobs_to_fill_available_slots(postgres_sto
             assert [job.id for job in claimed] == [jobs[-1].id]
     finally:
         await postgres_store.pool.release(connection)
+
+
+async def test_claim_does_not_take_an_expired_fence_from_a_running_queue_job(postgres_store, submission):
+    repository = postgres_store.job_repo
+    await repository.enqueue(submission, default_quota=-1)
+    [running] = await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker-a", lease_seconds=90)
+
+    replacement = submission.model_copy(update={"id": "waiting-replacement", "object_key": "uploads/replacement"})
+    await repository.enqueue(replacement, default_quota=-1, replace=True)
+    await postgres_store.pool.execute(
+        "UPDATE file_fences SET expires_at = clock_timestamp() - interval '1 second' "
+        "WHERE partition_name = $1 AND file_id = $2",
+        submission.partition,
+        submission.file_id,
+    )
+
+    assert await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker-b", lease_seconds=90) == []
+    still_running = await repository.get_job(running.id)
+    fence = await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id)
+    assert still_running.status is DocumentStatus.SERIALIZING
+    assert still_running.lease_owner == "worker-a"
+    assert fence.holder_id == running.id
