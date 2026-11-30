@@ -215,13 +215,6 @@ class PgJobRepository(JobRepository):
                         retry_after=60,
                     )
 
-            if not replace:
-                grant = await self._user_repo.try_reserve_file_slot(
-                    job.user_id, job.id, default_quota=default_quota, _connection=conn
-                )
-                if grant is FileSlotGrant.DENIED:
-                    raise AuthError("The user has reached their file quota.", code="FILE_QUOTA_EXCEEDED")
-
             fence = await self._file_fence_repo.acquire(
                 partition=job.partition,
                 file_id=job.file_id,
@@ -237,6 +230,13 @@ class PgJobRepository(JobRepository):
                     FileFenceKind.METADATA: "DOCUMENT_METADATA_UPDATE_IN_PROGRESS",
                 }
                 raise ConflictError("Another operation holds the file fence.", code=codes[fence.kind])
+
+            if not replace:
+                grant = await self._user_repo.try_reserve_file_slot(
+                    job.user_id, job.id, default_quota=default_quota, _connection=conn
+                )
+                if grant is FileSlotGrant.DENIED:
+                    raise AuthError("The user has reached their file quota.", code="FILE_QUOTA_EXCEEDED")
 
             if cipher is not None and callback_token is not None:
                 payload["callback_token_encrypted"] = cipher.encrypt(callback_token.encode()).decode()
@@ -258,6 +258,38 @@ class PgJobRepository(JobRepository):
                 job.max_attempts,
                 job.priority,
             )
+            if replace:
+                superseded = await conn.fetch(
+                    """
+                    UPDATE jobs
+                       SET status = 'CANCELLED', error_reason = 'superseded', superseded_by = $3,
+                           completed_at = clock_timestamp(), updated_at = clock_timestamp()
+                     WHERE partition = $1 AND file_id = $2 AND lane IS NOT NULL
+                       AND status = 'QUEUED' AND id <> $3
+                    RETURNING id
+                    """,
+                    job.partition,
+                    job.file_id,
+                    job.id,
+                )
+                superseded_ids = [old_job["id"] for old_job in superseded]
+                if superseded_ids:
+                    await conn.execute(
+                        """
+                        UPDATE file_fences SET holder_id = $3
+                         WHERE partition_name = $1 AND file_id = $2
+                           AND holder_kind = 'index' AND holder_id = ANY($4::text[])
+                        """,
+                        job.partition,
+                        job.file_id,
+                        job.id,
+                        superseded_ids,
+                    )
+                    grant = await self._user_repo.transfer_replacement_file_slot(
+                        conn, superseded_ids, job.id, job.user_id, default_quota
+                    )
+                    if grant is FileSlotGrant.DENIED:
+                        raise AuthError("The user has reached their file quota.", code="FILE_QUOTA_EXCEEDED")
             return self._row_to_job(row)
 
     async def claim_jobs(

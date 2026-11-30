@@ -358,6 +358,52 @@ class PgUserRepository(UserRepository):
         )
         return FileSlotGrant.UNLIMITED if unlimited else FileSlotGrant.DENIED
 
+    async def transfer_replacement_file_slot(
+        self,
+        conn: asyncpg.Connection,
+        superseded_ids: list[str],
+        replacement_id: str,
+        replacement_user_id: int,
+        default_quota: int,
+    ) -> FileSlotGrant:
+        """Keep a pending-file charge across supersession in the caller's transaction."""
+        user_ids = [
+            row["user_id"]
+            for row in await conn.fetch(
+                "SELECT DISTINCT user_id FROM file_quota_reservations WHERE id = ANY($1::text[])",
+                superseded_ids,
+            )
+        ]
+        if not user_ids:
+            return FileSlotGrant.UNLIMITED
+
+        # Lock affected quota counters before touching reservations, in the
+        # same order used by quota reconciliation and multi-user cleanup.
+        await conn.fetch(
+            "SELECT id FROM users WHERE id = ANY($1::int[]) ORDER BY id FOR UPDATE",
+            sorted(set(user_ids) | {replacement_user_id}),
+        )
+        inherited = await conn.fetchval(
+            """
+            UPDATE file_quota_reservations SET id = $2, created_at = clock_timestamp()
+             WHERE id = (
+                 SELECT id FROM file_quota_reservations
+                  WHERE id = ANY($1::text[]) AND user_id = $3
+                  ORDER BY created_at, id LIMIT 1
+             )
+            RETURNING 1
+            """,
+            superseded_ids,
+            replacement_id,
+            replacement_user_id,
+        )
+        released = await self._release_locked(conn, user_ids, "id = ANY($1::text[])", superseded_ids)
+        if inherited:
+            return FileSlotGrant.RESERVED
+        if released:
+            return await self._reserve_file_slot_on(conn, replacement_user_id, replacement_id, default_quota)
+        return FileSlotGrant.UNLIMITED
+
     async def release_file_slot(self, reservation_id: str) -> bool:
         async with self.pool.acquire() as conn, conn.transaction():
             user_id = await conn.fetchval("SELECT user_id FROM file_quota_reservations WHERE id = $1", reservation_id)

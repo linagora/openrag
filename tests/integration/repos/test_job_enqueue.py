@@ -151,8 +151,11 @@ async def test_claim_jobs_claims_at_most_one_replacement_per_file(postgres_store
 
     claimed = await repository.claim_jobs(lanes=["cpu"], limit=2, owner="worker", lease_seconds=90)
 
-    assert {job.id for job in claimed} == {older_replace.id, independent.id}
-    assert (await repository.get_job(newest_replace.id)).status == DocumentStatus.QUEUED
+    assert {job.id for job in claimed} == {newest_replace.id, independent.id}
+    superseded = await repository.get_job(older_replace.id)
+    assert superseded.status == DocumentStatus.CANCELLED
+    assert superseded.error_reason == "superseded"
+    assert superseded.superseded_by == newest_replace.id
 
 
 async def test_retry_payload_ignores_object_key_order_but_preserves_json_types(postgres_store, submission):
@@ -204,6 +207,41 @@ async def test_replacement_queues_behind_index_holder_without_reserving_quota(po
     assert await _reservations(postgres_store, submission.user_id) == 0
     fence = await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id)
     assert fence.holder_id == "other"
+
+
+async def test_replacement_inherits_queued_fence_and_reserved_quota(postgres_store, submission):
+    await postgres_store.pool.execute("UPDATE users SET file_quota = 1 WHERE id = $1", submission.user_id)
+    repository = postgres_store.job_repo
+    await repository.enqueue(submission, default_quota=-1)
+    before = await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id)
+    replacement = submission.model_copy(update={"id": "replacement", "object_key": "uploads/replacement"})
+
+    await repository.enqueue(replacement, default_quota=-1, replace=True)
+
+    previous = await repository.get_job(submission.id)
+    assert previous.status == DocumentStatus.CANCELLED
+    assert previous.superseded_by == replacement.id
+    after = await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id)
+    assert after.holder_id == replacement.id
+    assert after.expires_at == before.expires_at
+    assert await _file_count(postgres_store, submission.user_id) == 1
+    assert await _reservations(postgres_store, submission.user_id) == 1
+    assert await postgres_store.pool.fetchval("SELECT id FROM file_quota_reservations") == replacement.id
+
+
+async def test_replacement_by_another_user_respects_their_quota(postgres_store, submission):
+    repository = postgres_store.job_repo
+    await repository.enqueue(submission, default_quota=-1)
+    other_user = await _create_user(postgres_store, file_quota=0)
+    replacement = submission.model_copy(update={"id": "other-replacement", "user_id": other_user})
+
+    with pytest.raises(OpenRAGError, match="FILE_QUOTA_EXCEEDED"):
+        await repository.enqueue(replacement, default_quota=-1, replace=True)
+
+    assert (await repository.get_job(submission.id)).status == DocumentStatus.QUEUED
+    assert await repository.get_job(replacement.id) is None
+    assert await _reservations(postgres_store, submission.user_id) == 1
+    assert await _file_count(postgres_store, other_user) == 0
 
 
 async def test_unfinished_job_cap_applies_to_admin_and_unlimited_users(postgres_store, submission):
