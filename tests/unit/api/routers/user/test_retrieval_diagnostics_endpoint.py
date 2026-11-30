@@ -1,3 +1,4 @@
+import threading
 from types import SimpleNamespace
 
 import api.routers.user.chat as chat_router
@@ -94,6 +95,33 @@ def test_endpoint_refreshes_partition_configs_before_token_validation(monkeypatc
 
     assert response.status_code == 200
     assert service.events == ["refresh", "resolve", "token_check", "diagnose"]
+
+
+def test_endpoint_counts_tokens_off_the_event_loop(monkeypatch):
+    client, service = _client()
+    loop_threads: set[int] = set()
+    counting_threads: set[int] = set()
+    refresh = service.refresh_partition_configs
+
+    async def recording_refresh():
+        loop_threads.add(threading.get_ident())
+        await refresh()
+
+    def counter(text: str) -> int:
+        counting_threads.add(threading.get_ident())
+        return len(text.split())
+
+    service.refresh_partition_configs = recording_refresh
+    monkeypatch.setattr(chat_router, "get_num_tokens", lambda: counter)
+
+    response = client.post(
+        "/search/partition/legal/diagnostics",
+        json={"messages": [{"role": "user", "content": "What changed?"}]},
+    )
+
+    assert response.status_code == 200
+    assert loop_threads and counting_threads
+    assert not loop_threads & counting_threads
 
 
 def test_endpoint_runs_typed_retrieval_without_answer_generation():
