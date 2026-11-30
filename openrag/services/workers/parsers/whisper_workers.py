@@ -90,7 +90,7 @@ class WhisperActor:
 
         file_path = Path(file_path)
         self.logger.info("Detecting language for audio file", file_path=file_path.name)
-        fd, tmp_path = tempfile.mkstemp(prefix=f"{file_path.stem}_langdetect_", suffix=".wav")
+        fd, tmp_path = tempfile.mkstemp(prefix="langdetect_", suffix=".wav")
         try:
 
             def _prepare_and_detect() -> str:

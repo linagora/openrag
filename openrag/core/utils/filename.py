@@ -52,6 +52,23 @@ def make_unique_filename(filename: str) -> str:
     return f"{ts}_{rand}_{filename}"
 
 
+def truncate_filename(filename: str, max_bytes: int) -> str:
+    """Cut *filename* to at most *max_bytes* bytes of UTF-8, keeping its suffix.
+
+    File systems limit a name in bytes, not characters. The cut falls in the
+    stem, on a character boundary. A suffix that leaves no room for a stem is
+    cut with the rest of the name.
+    """
+    if len(filename.encode()) <= max_bytes:
+        return filename
+    suffix = Path(filename).suffix
+    if len(suffix.encode()) >= max_bytes:
+        suffix = ""
+    stem = filename.removesuffix(suffix) if suffix else filename
+    budget = max_bytes - len(suffix.encode())
+    return stem.encode()[:budget].decode(errors="ignore") + suffix
+
+
 def extract_temporal_fields(metadata: dict, temporal_fields: list) -> dict:
     """Extract and validate ISO-8601 temporal metadata fields.
 

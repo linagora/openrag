@@ -1,4 +1,5 @@
 import asyncio
+import errno
 import hashlib
 import os
 from dataclasses import dataclass
@@ -10,11 +11,15 @@ from core.indexing import validators as core_validators
 from core.models.document import Document
 from core.utils import consts
 from core.utils.exceptions import ValidationError
-from core.utils.filename import make_unique_filename
+from core.utils.filename import make_unique_filename, truncate_filename
 from di.providers import get_config
 from fastapi import Depends, Form, UploadFile
 
 FORBIDDEN_CHARS_IN_FILE_ID = set("/")
+
+# The longest name a file system takes is 255 bytes, and SAVE_MARKDOWN keeps
+# the parsed text next to the upload under its name plus ``.md``.
+_MAX_STORED_NAME_BYTES = 255 - len(".md")
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,8 +142,9 @@ async def _save_file_to_disk(
     # hands the path-based parsers this shared-volume file instead of a
     # node-local copy that a worker on another node cannot open.
     suffix = Document.type_suffix(safe_basename, mimetype)
-    if suffix and Path(filename).suffix != suffix:
-        filename += suffix
+    added_suffix = suffix if suffix and Path(filename).suffix != suffix else ""
+    # The client's name is kept in the upload metadata; only the stored name is cut.
+    filename = truncate_filename(filename, _MAX_STORED_NAME_BYTES - len(added_suffix.encode())) + added_suffix
     file_path = (dest_dir / filename).resolve()
     try:
         file_path.relative_to(dest_dir)
@@ -149,7 +155,15 @@ async def _save_file_to_disk(
     total = 0
     hasher = hashlib.sha256() if calculate_sha256 else None
     try:
-        async with aiofiles.open(file_path, "wb") as buffer:
+        buffer = await aiofiles.open(file_path, "wb")
+    except OSError as exc:
+        # Still possible on a file system whose names are shorter than 255 bytes.
+        # Nothing was created, and retrying the same name cannot succeed.
+        if exc.errno == errno.ENAMETOOLONG:
+            raise ValidationError("The file name is too long to be stored.", status_code=400) from exc
+        raise
+    try:
+        try:
             while True:
                 chunk = await file.read(chunk_size)
                 if not chunk:
@@ -163,6 +177,8 @@ async def _save_file_to_disk(
                 if hasher is not None:
                     hasher.update(chunk)
                 await buffer.write(chunk)
+        finally:
+            await buffer.close()
     except BaseException:
         # Remove the partially written file before propagating.
         file_path.unlink(missing_ok=True)
