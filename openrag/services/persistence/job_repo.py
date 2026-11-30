@@ -342,26 +342,29 @@ class PgJobRepository(JobRepository):
                         candidate["partition"],
                         candidate["file_id"],
                     )
-                    if fence is None:
-                        await connection.execute(
+                    inserted_fence = fence is None
+                    if inserted_fence:
+                        partition, file_id = candidate["partition"], candidate["file_id"]
+                        if not await self._file_fence_repo.try_lock_creation(connection, partition, file_id):
+                            continue
+                        # A visible row skipped by FOR UPDATE may still be locked.
+                        if await connection.fetchval(
+                            "SELECT EXISTS (SELECT 1 FROM file_fences WHERE partition_name = $1 AND file_id = $2)",
+                            partition,
+                            file_id,
+                        ):
+                            continue
+                        fence = await connection.fetchrow(
                             """
                             INSERT INTO file_fences (partition_name, file_id, holder_kind, holder_id, expires_at)
                             VALUES ($1, $2, 'index', $3, clock_timestamp() + make_interval(secs => $4))
                             ON CONFLICT (partition_name, file_id) DO NOTHING
+                            RETURNING holder_id, holder_kind, false AS expired
                             """,
-                            candidate["partition"],
-                            candidate["file_id"],
+                            partition,
+                            file_id,
                             candidate["id"],
                             lease_seconds,
-                        )
-                        fence = await connection.fetchrow(
-                            """
-                            SELECT holder_id, holder_kind, expires_at <= clock_timestamp() AS expired FROM file_fences
-                             WHERE partition_name = $1 AND file_id = $2
-                             FOR UPDATE SKIP LOCKED
-                            """,
-                            candidate["partition"],
-                            candidate["file_id"],
                         )
                         if fence is None:
                             continue
@@ -371,6 +374,12 @@ class PgJobRepository(JobRepository):
                         list(lanes),
                     )
                     if row is None:
+                        if inserted_fence:
+                            await connection.execute(
+                                "DELETE FROM file_fences WHERE partition_name = $1 AND file_id = $2",
+                                candidate["partition"],
+                                candidate["file_id"],
+                            )
                         continue
                     if fence["holder_id"] != row["id"]:
                         holder = await connection.fetchrow(

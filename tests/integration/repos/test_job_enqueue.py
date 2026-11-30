@@ -404,6 +404,42 @@ async def test_claim_skips_fence_locked_by_concurrent_delete(postgres_store, sub
     assert await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90) == []
 
 
+@pytest.mark.parametrize("lock_fence", [False, True])
+async def test_claim_skips_busy_jobs_without_leaving_a_fence(postgres_store, submission, lock_fence):
+    repository = postgres_store.job_repo
+    await repository.enqueue(submission, default_quota=-1)
+    ready = submission.model_copy(update={"id": "ready-job", "file_id": "ready-file"})
+    await repository.enqueue(ready, default_quota=-1)
+    await postgres_store.pool.execute(
+        "DELETE FROM file_fences WHERE partition_name = $1 AND file_id = $2",
+        submission.partition,
+        submission.file_id,
+    )
+
+    async with postgres_store.pool.acquire() as connection, connection.transaction():
+        if lock_fence:
+            await postgres_store.file_fence_repo.acquire(
+                partition=submission.partition,
+                file_id=submission.file_id,
+                kind=FileFenceKind.DELETE,
+                holder_id="delete-op",
+                ttl_seconds=90,
+                _connection=connection,
+            )
+        else:
+            await connection.fetchval("SELECT id FROM jobs WHERE id = $1 FOR UPDATE", submission.id)
+
+        claimed = await asyncio.wait_for(
+            repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90),
+            timeout=3,
+        )
+        assert [job.id for job in claimed] == [ready.id]
+        visible_fence = await postgres_store.file_fence_repo.get(
+            partition=submission.partition, file_id=submission.file_id
+        )
+        assert visible_fence is None
+
+
 async def test_claim_scans_past_locked_jobs_to_fill_available_slots(postgres_store, submission):
     repository = postgres_store.job_repo
     user_id = await _create_user(postgres_store, file_quota=10)
