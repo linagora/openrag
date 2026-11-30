@@ -128,7 +128,7 @@ async def test_claim_refreshes_the_fence_already_held_by_the_job(postgres_store,
     assert fence.expires_at == claimed.lease_expires_at
 
 
-async def test_claim_jobs_claims_at_most_one_replacement_per_file(postgres_store, submission):
+async def test_claim_jobs_runs_only_the_latest_queued_replacement_per_file(postgres_store, submission):
     repository = postgres_store.job_repo
     holder = submission.model_copy(update={"id": "running-holder", "status": DocumentStatus.SERIALIZING})
     await repository.upsert_job(holder)
@@ -144,6 +144,12 @@ async def test_claim_jobs_claims_at_most_one_replacement_per_file(postgres_store
     newest_replace = submission.model_copy(update={"id": "newest-replace", "object_key": "uploads/newest"})
     await repository.enqueue(older_replace, default_quota=-1, replace=True)
     await repository.enqueue(newest_replace, default_quota=-1, replace=True)
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET created_at = CASE WHEN id = $1 THEN '2000-01-01 00:00:00+00'::timestamptz "
+        "ELSE '2000-01-01 00:00:01+00'::timestamptz END WHERE id = ANY($2::text[])",
+        older_replace.id,
+        [older_replace.id, newest_replace.id],
+    )
     await postgres_store.pool.execute("UPDATE jobs SET status = 'COMPLETED' WHERE id = $1", holder.id)
 
     independent = submission.model_copy(update={"id": "independent-job", "file_id": "independent-file"})

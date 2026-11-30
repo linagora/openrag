@@ -359,9 +359,16 @@ def lane_for(
     mimetype: str | None,
     indexation_config: IndexationPipelineConfig | None,
     settings: Any,
-) -> Literal["cpu", "gpu-marker", "gpu-docling"]:
+) -> Literal["cpu", "gpu-marker", "gpu-docling", "gpu-whisper", "remote"]:
     """Route to the lane that runs the selected parser."""
     content_type = Document.detect_content_type(filename, mimetype)
+    if content_type in {DocumentType.AUDIO, DocumentType.VIDEO}:
+        audio_loader = _configured_audio_loader(settings, Document.type_extension(filename, mimetype))
+        if audio_loader == "OpenAIAudioLoader":
+            return "remote"
+        if audio_loader == "LocalWhisperLoader":
+            return "gpu-whisper"
+        return "cpu"
     if content_type not in {DocumentType.PDF, DocumentType.EML}:
         return "cpu"
     # Per-preset overrides apply only to standalone PDFs. EML attachments
