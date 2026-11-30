@@ -134,7 +134,10 @@ async def test_claim_jobs_claims_at_most_one_replacement_per_file(postgres_store
     claimed = await repository.claim_jobs(lanes=["cpu"], limit=2, owner="worker", lease_seconds=90)
 
     assert {job.id for job in claimed} == {newest_replace.id, independent.id}
-    assert (await repository.get_job(older_replace.id)).status == DocumentStatus.QUEUED
+    superseded = await repository.get_job(older_replace.id)
+    assert superseded.status == DocumentStatus.CANCELLED
+    assert superseded.error_reason == "superseded"
+    assert superseded.superseded_by == newest_replace.id
 
 
 async def test_retry_payload_ignores_object_key_order_but_preserves_json_types(postgres_store, submission):

@@ -258,6 +258,22 @@ class PgJobRepository(JobRepository):
                 job.max_attempts,
                 job.priority,
             )
+            if replace:
+                superseded = await conn.fetch(
+                    """
+                    UPDATE jobs
+                       SET status = 'CANCELLED', error_reason = 'superseded', superseded_by = $3,
+                           completed_at = clock_timestamp(), updated_at = clock_timestamp()
+                     WHERE partition = $1 AND file_id = $2 AND lane IS NOT NULL
+                       AND status = 'QUEUED' AND id <> $3
+                    RETURNING id
+                    """,
+                    job.partition,
+                    job.file_id,
+                    job.id,
+                )
+                for old_job in superseded:
+                    await self._user_repo.release_file_slot(old_job["id"], _connection=conn)
             return self._row_to_job(row)
 
     async def claim_jobs(
