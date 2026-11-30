@@ -19,17 +19,17 @@ _TERMINAL_JOB_STATUSES = sorted(state.value for state in TERMINAL_TASK_STATES)
 _ACQUIRE_SQL = """
 WITH taken AS (
     INSERT INTO file_fences (partition_name, file_id, holder_kind, holder_id, expires_at)
-    VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5))
+    VALUES ($1, $2, $3, $4, clock_timestamp() + make_interval(secs => $5))
     ON CONFLICT (partition_name, file_id) DO UPDATE
        SET holder_kind = EXCLUDED.holder_kind,
            holder_id = EXCLUDED.holder_id,
            acquired_at = CASE
                WHEN file_fences.holder_id = EXCLUDED.holder_id THEN file_fences.acquired_at
-               ELSE now()
+               ELSE clock_timestamp()
            END,
            expires_at = EXCLUDED.expires_at
      WHERE file_fences.holder_id = EXCLUDED.holder_id
-        OR file_fences.expires_at <= now()
+        OR file_fences.expires_at <= clock_timestamp()
         OR (
             file_fences.holder_kind = 'index'
             AND EXISTS (
