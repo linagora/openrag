@@ -191,6 +191,41 @@ async def test_replacement_queues_behind_index_holder_without_reserving_quota(po
     assert fence.holder_id == "other"
 
 
+async def test_replacement_inherits_queued_fence_and_reserved_quota(postgres_store, submission):
+    await postgres_store.pool.execute("UPDATE users SET file_quota = 1 WHERE id = $1", submission.user_id)
+    repository = postgres_store.job_repo
+    await repository.enqueue(submission, default_quota=-1)
+    before = await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id)
+    replacement = submission.model_copy(update={"id": "replacement", "object_key": "uploads/replacement"})
+
+    await repository.enqueue(replacement, default_quota=-1, replace=True)
+
+    previous = await repository.get_job(submission.id)
+    assert previous.status == DocumentStatus.CANCELLED
+    assert previous.superseded_by == replacement.id
+    after = await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id)
+    assert after.holder_id == replacement.id
+    assert after.expires_at == before.expires_at
+    assert await _file_count(postgres_store, submission.user_id) == 1
+    assert await _reservations(postgres_store, submission.user_id) == 1
+    assert await postgres_store.pool.fetchval("SELECT id FROM file_quota_reservations") == replacement.id
+
+
+async def test_replacement_by_another_user_respects_their_quota(postgres_store, submission):
+    repository = postgres_store.job_repo
+    await repository.enqueue(submission, default_quota=-1)
+    other_user = await _create_user(postgres_store, file_quota=0)
+    replacement = submission.model_copy(update={"id": "other-replacement", "user_id": other_user})
+
+    with pytest.raises(OpenRAGError, match="FILE_QUOTA_EXCEEDED"):
+        await repository.enqueue(replacement, default_quota=-1, replace=True)
+
+    assert (await repository.get_job(submission.id)).status == DocumentStatus.QUEUED
+    assert await repository.get_job(replacement.id) is None
+    assert await _reservations(postgres_store, submission.user_id) == 1
+    assert await _file_count(postgres_store, other_user) == 0
+
+
 async def test_unfinished_job_cap_applies_to_admin_and_unlimited_users(postgres_store, submission):
     admin = await _create_user(postgres_store, is_admin=True)
     first = submission.model_copy(update={"user_id": admin})
