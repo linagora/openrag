@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import sys
 from types import SimpleNamespace
 
@@ -322,3 +323,118 @@ def test_literal_special_token_text_is_counted_and_budgeted(monkeypatch, fallbac
     assert is_valid is False
     assert "exceeds maximum token limit" in message
     assert (request.messages[0].content if request_type == "chat" else request.prompt) == content
+
+
+_ORDINARY_TEXTS = [
+    "Hello world. " * 300,
+    "def f(x):\n    return x  # indented\n" * 100,
+    "| a | b |\n|---|---|\n| 1 | 2 |\n" * 100,
+    "runs of 255" + " " * 255 + "x" * 255 + "\t" * 255 + "😀" * 255 + " end",
+    "",
+]
+_ORDINARY_IDS = ["prose", "indented-code", "table", "runs-of-255", "empty"]
+_LONG_RUN_TEXTS = [
+    " " * 1000,
+    "a" + " \t" * 2000 + "x",
+    "\n" * 700 + "heading\n" + " " * 300 + "\n",
+    "start " + " " * 256 + " middle " + "\t \n" * 400 + " end" + " " * 600,
+    "a" * 3000,
+    "see https://example.com/" + "path/" * 400 + "?q=1 for details",
+    "data:image/png;base64," + base64.b64encode(bytes(range(256)) * 12).decode(),
+    "😀" * 1000,
+    "​" * 1000,
+    "一" * 1000,
+    "word " * 100 + "x" * 300 + " " * 300 + "y" * 300 + " word" * 100,
+]
+_LONG_RUN_IDS = [
+    "only-spaces",
+    "space-tab",
+    "newlines-then-spaces",
+    "several-runs",
+    "letters",
+    "url",
+    "base64",
+    "emoji",
+    "zero-width-space",
+    "cjk",
+    "alternating-runs",
+]
+_LONG_RUNS_SLOW_TO_COUNT_WHOLE = {
+    "space-tab": "a" + " \t" * 200_000 + "x",
+    "emoji": "😀" * 100_000,
+    "zero-width-space": "​" * 100_000,
+    "cjk": "一" * 100_000,
+}
+
+
+def _cl100k_count():
+    import tiktoken
+
+    encoding = tiktoken.get_encoding("cl100k_base")
+    return lambda text: len(encoding.encode_ordinary(text))
+
+
+@pytest.mark.parametrize("text", _ORDINARY_TEXTS, ids=_ORDINARY_IDS)
+def test_text_without_a_long_run_is_counted_in_one_call(text):
+    from core.utils.text import _count_long_runs_in_slices
+
+    count = _cl100k_count()
+    calls: list[str] = []
+
+    def recording(piece: str) -> int:
+        calls.append(piece)
+        return count(piece)
+
+    assert _count_long_runs_in_slices(recording)(text) == count(text)
+    assert calls == [text]
+
+
+@pytest.mark.parametrize("text", _LONG_RUN_TEXTS, ids=_LONG_RUN_IDS)
+def test_a_long_run_is_counted_in_bounded_slices(text):
+    from core.utils.text import _LONG_RUN, _RUN_SLICE, _count_long_runs_in_slices
+
+    count = _cl100k_count()
+    pieces: list[str] = []
+
+    def recording(piece: str) -> int:
+        pieces.append(piece)
+        return count(piece)
+
+    sliced = _count_long_runs_in_slices(recording)(text)
+
+    assert "".join(pieces) == text
+    assert len(pieces) > 1
+    assert all(len(piece) <= _RUN_SLICE or not _LONG_RUN.search(piece) for piece in pieces)
+    assert abs(sliced - count(text)) <= 2 * (len(pieces) - 1)
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("shape", list(_LONG_RUNS_SLOW_TO_COUNT_WHOLE))
+def test_a_long_run_is_counted_in_linear_time(monkeypatch, shape, fallback):
+    """tiktoken alone takes 25 s to a minute on each of these; sliced, well under a second."""
+    import time
+
+    import core.utils.text as text_utils
+    import langchain_openai
+
+    monkeypatch.setattr(text_utils, "_cached_length_function", None)
+    monkeypatch.setattr(
+        text_utils,
+        "load_config",
+        lambda: SimpleNamespace(
+            llm=SimpleNamespace(model_dump=lambda: {"model": "gpt-4o-mini", "api_key": "test-key"})
+        ),
+    )
+    if fallback:
+
+        def unavailable_configured_counter(**_kwargs):
+            raise RuntimeError("configured counter cannot initialize")
+
+        monkeypatch.setattr(langchain_openai, "ChatOpenAI", unavailable_configured_counter)
+    counter = text_utils.get_num_tokens()
+
+    started = time.perf_counter()
+    tokens = counter(_LONG_RUNS_SLOW_TO_COUNT_WHOLE[shape])
+
+    assert time.perf_counter() - started < 2
+    assert tokens > 0

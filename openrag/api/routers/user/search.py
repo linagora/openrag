@@ -9,6 +9,7 @@ workspace-not-found 404 guard, ``request.url_for`` links, and response
 shaping (domain ``Chunk`` → ``{link, metadata, content}``).
 """
 
+import asyncio
 import uuid
 from typing import Annotated
 
@@ -265,7 +266,9 @@ async def retrieval_diagnostics(
         messages=[OpenAIMessage(**message.model_dump()) for message in payload.messages],
         max_tokens=config.rag.max_contextualized_query_len,
     )
-    check_tokens_limit(
+    # Off the event loop, as in the chat routes.
+    await asyncio.to_thread(
+        check_tokens_limit,
         token_request,
         logger.bind(endpoint="/search/partition/{partition}/diagnostics"),
         budget,
