@@ -2155,15 +2155,18 @@ async def test_the_window_checks_leave_the_event_loop_free(monkeypatch):
     from services.workers.pipeline_builder import IndexingPipeline
 
     loop_thread = threading.get_ident()
-    entered, sibling_ran = threading.Event(), threading.Event()
+    # One (entered, released) gate per check, so each check proves the loop ran during it.
+    gates = [(threading.Event(), threading.Event()) for _ in range(2)]
     threads: list[int] = []
     real = IndexingPipeline._chunks_over_window
 
     def held_until_the_sibling_runs(*args, **kwargs):
+        number = len(threads) + 1
+        entered, released = gates[number - 1]
         threads.append(threading.get_ident())
         entered.set()
         # On the loop's thread the sibling can never run: fail instead of hanging.
-        assert sibling_ran.wait(timeout=2), "the window check blocked the event loop"
+        assert released.wait(timeout=2), f"window check {number} blocked the event loop"
         return real(*args, **kwargs)
 
     monkeypatch.setattr(IndexingPipeline, "_chunks_over_window", staticmethod(held_until_the_sibling_runs))
@@ -2175,10 +2178,11 @@ async def test_the_window_checks_leave_the_event_loop_free(monkeypatch):
     )
 
     async def sibling():
-        # Released only once a check is under way: the release proves the loop ran during it.
-        while not entered.is_set():
-            await asyncio.sleep(0.001)
-        sibling_ran.set()
+        # Each check is released only once it is under way: each release proves the loop ran during it.
+        for entered, released in gates:
+            while not entered.is_set():
+                await asyncio.sleep(0.001)
+            released.set()
 
     ticker = asyncio.create_task(sibling())
     await pipeline.run(row)
