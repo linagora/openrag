@@ -303,3 +303,31 @@ async def test_over_budget_request_returns_413_before_processing(client, service
     assert "Request exceeds maximum token limit" in response.json()["detail"]
     assert "Requested output: 16384 tokens" in response.json()["detail"]
     assert not {"chat", "chat_stream", "complete"}.intersection(service.calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hello"}]}),
+        ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hello"}], "stream": True}),
+        ("/v1/completions", {"prompt": "hello"}),
+    ],
+)
+async def test_token_limit_is_counted_off_the_event_loop(client, monkeypatch, path, body):
+    import threading
+
+    loop_thread = threading.get_ident()
+    counting_threads: set[int] = set()
+
+    def counter(text: str) -> int:
+        counting_threads.add(threading.get_ident())
+        return len(text.split())
+
+    monkeypatch.setattr(chat, "get_num_tokens", lambda: counter)
+    async with client:
+        response = await client.post(path, json={**body, "model": "openrag-p"})
+
+    assert response.status_code == 200
+    assert counting_threads
+    assert loop_thread not in counting_threads
