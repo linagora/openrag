@@ -74,6 +74,21 @@ async def test_claim_jobs_accepts_both_gpu_parser_lanes(postgres_store, submissi
     assert all(job.attempt == 1 and job.status == "SERIALIZING" for job in claimed)
 
 
+async def test_concurrent_claimers_return_a_job_only_once(postgres_store, submission):
+    await postgres_store.job_repo.enqueue(submission, default_quota=-1)
+
+    claims = await asyncio.gather(
+        *(
+            postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner=f"worker-{index}", lease_seconds=90)
+            for index in range(2)
+        )
+    )
+
+    claimed_jobs = [job for batch in claims for job in batch]
+    assert [job.id for job in claimed_jobs] == [submission.id]
+    assert claimed_jobs[0].attempt == 1
+
+
 @pytest.mark.parametrize(("expiry_seconds", "expected_claims"), [(-1, 1), (3600, 0)])
 async def test_claim_jobs_only_takes_over_expired_foreign_fences(
     postgres_store, submission, expiry_seconds, expected_claims

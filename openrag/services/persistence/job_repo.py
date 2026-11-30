@@ -302,7 +302,7 @@ class PgJobRepository(JobRepository):
                     SELECT j.id
                       FROM jobs j
                       JOIN candidate_pool ranked ON ranked.id = j.id
-                     WHERE ranked.file_rank = 1
+                     WHERE ranked.file_rank = 1 AND j.status = 'QUEUED'
                      ORDER BY ranked.priority DESC, ranked.running_count, ranked.created_at, ranked.id
                      LIMIT $2
                      FOR UPDATE OF j SKIP LOCKED
@@ -325,7 +325,8 @@ class PgJobRepository(JobRepository):
                        lease_expires_at = now() + make_interval(secs => $4), heartbeat_at = now(),
                        started_at = COALESCE(started_at, now()), updated_at = now()
                   FROM fenced f
-                 WHERE j.id = f.holder_id AND j.id IN (SELECT id FROM candidates)
+                 WHERE j.id = f.holder_id AND j.status = 'QUEUED'
+                   AND j.id IN (SELECT id FROM candidates)
                 RETURNING {_COLUMNS}
                 """,
                 list(lanes),
