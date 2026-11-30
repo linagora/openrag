@@ -1832,6 +1832,143 @@ class TestWriteBatches:
         assert request.ByteSize() <= estimate < 1.2 * request.ByteSize()
 
 
+_FIT = "_fit_milvus_row_limits"
+_SIZE = "_estimated_row_bytes"
+
+
+def _raw_rows(n: int) -> list[dict[str, Any]]:
+    return [{"_id": i, "text": f"t{i}", "file_id": "f", "partition": "p", FIELD: [0.1] * 8} for i in range(n)]
+
+
+async def _write(store: MilvusVectorStore, method: str, n: int) -> int:
+    if method == "upsert":
+        return await store.upsert([_make_chunk(text=f"t{i}") for i in range(n)], vector_field=FIELD)
+    if method == "write_vectors":
+        _section_ids(store, [])
+        return await store.write_vectors("vector_bge_m3", {str(i): [0.1, 0.2] for i in range(n)})
+    return await getattr(store, method)(_raw_rows(n))
+
+
+class TestPreparationLeavesTheEventLoopFree:
+    """Fitting and sizing a large spreadsheet's rows held the worker's event
+    loop for minutes; every worker lease on the actor lapsed meanwhile (#1489)."""
+
+    @pytest.fixture(autouse=True)
+    def _clients(self, store: MilvusVectorStore) -> None:
+        store._async_client.insert = _count_rows()
+        store._async_client.upsert = _count_rows()
+
+    @pytest.mark.parametrize(
+        ("method", "step"),
+        [
+            ("upsert", _FIT),
+            ("upsert", _SIZE),
+            ("insert_entities", _FIT),
+            ("insert_entities", _SIZE),
+            ("upsert_entities", _FIT),
+            ("upsert_entities", _SIZE),
+            ("write_vectors", _SIZE),
+        ],
+    )
+    async def test_a_sibling_coroutine_runs_while_rows_are_prepared(
+        self, store: MilvusVectorStore, monkeypatch: pytest.MonkeyPatch, method: str, step: str
+    ) -> None:
+        loop_thread = threading.get_ident()
+        sibling_ran = threading.Event()
+        threads: list[int] = []
+        real = getattr(milvus_store_module, step)
+
+        def held_until_the_sibling_runs(*args: Any, **kwargs: Any) -> Any:
+            threads.append(threading.get_ident())
+            # On the loop's thread the sibling can never run: fail instead of hanging.
+            assert sibling_ran.wait(timeout=2), f"{step} blocked the event loop"
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(milvus_store_module, step, held_until_the_sibling_runs)
+
+        async def sibling() -> None:
+            sibling_ran.set()
+
+        ticker = asyncio.create_task(sibling())
+        assert await _write(store, method, 3) == 3
+        await ticker
+
+        assert threads
+        assert loop_thread not in threads
+
+    @pytest.mark.parametrize("step", [_FIT, _SIZE])
+    async def test_a_cancel_stops_the_preparation_and_writes_nothing(
+        self, store: MilvusVectorStore, monkeypatch: pytest.MonkeyPatch, step: str
+    ) -> None:
+        holding, release, prepared = threading.Event(), threading.Event(), threading.Event()
+        calls = 0
+        real = getattr(milvus_store_module, step)
+        real_prepare = milvus_store_module._prepare_off_loop
+
+        def held_on_the_first_row(*args: Any, **kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                holding.set()
+                release.wait(timeout=5)
+            return real(*args, **kwargs)
+
+        async def prepare_and_report_the_exit(prepare: Any) -> Any:
+            def run(cancelled: threading.Event) -> Any:
+                try:
+                    return prepare(cancelled)
+                finally:
+                    prepared.set()
+
+            return await real_prepare(run)
+
+        monkeypatch.setattr(milvus_store_module, step, held_on_the_first_row)
+        monkeypatch.setattr(milvus_store_module, "_prepare_off_loop", prepare_and_report_the_exit)
+        write = asyncio.create_task(_write(store, "upsert", 6))
+        try:
+            for _ in range(500):
+                if holding.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert holding.is_set(), "the preparation never reached its first row"
+            write.cancel()
+            # The cancel lands at once, while the thread still holds row 0.
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(write, timeout=1)
+            assert not prepared.is_set()
+        finally:
+            release.set()
+
+        # A thread cannot be interrupted: it stops at the next row.
+        assert prepared.wait(timeout=5), "the preparation thread did not exit"
+        assert calls == 1
+        store._async_client.insert.assert_not_awaited()
+
+    @pytest.mark.parametrize("method", ["upsert", "insert_entities", "upsert_entities"])
+    async def test_a_row_that_cannot_be_written_fails_before_the_first_batch(
+        self, store: MilvusVectorStore, monkeypatch: pytest.MonkeyPatch, method: str
+    ) -> None:
+        store._config = store._config.model_copy(update={"insert_batch_max_rows": 2})
+        real = milvus_store_module._fit_milvus_row_limits
+        calls = 0
+
+        def refuse_the_fifth_row(entity: dict[str, Any], **kwargs: Any) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 5:
+                raise VDBInsertError("row 5 cannot fit", file_id=entity.get("file_id"))
+            real(entity, **kwargs)
+
+        monkeypatch.setattr(milvus_store_module, _FIT, refuse_the_fifth_row)
+
+        # The thread's error reaches the caller as it was raised.
+        with pytest.raises(VDBInsertError, match="row 5 cannot fit"):
+            await _write(store, method, 6)
+
+        store._async_client.insert.assert_not_awaited()
+        store._async_client.upsert.assert_not_awaited()
+
+
 # ---------------------------------------------------------------------------
 # Hybrid dispatch
 # ---------------------------------------------------------------------------
