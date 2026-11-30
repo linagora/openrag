@@ -345,21 +345,48 @@ async def test_heartbeat_renews_only_matching_live_attempt_and_returns_cancel(po
     assert await heartbeat == {}
 
 
-async def test_claim_skips_file_fenced_by_another_unfinished_job(postgres_store, submission):
-    await postgres_store.file_fence_repo.acquire(
-        partition=submission.partition,
-        file_id=submission.file_id,
-        kind=FileFenceKind.INDEX,
-        holder_id="active-job",
-        ttl_seconds=120,
+async def test_batch_heartbeat_grants_leases_after_waiting_for_claim_locks(postgres_store, submission):
+    repository = postgres_store.job_repo
+    for job_id in ("first-claim", "second-claim"):
+        await repository.enqueue(
+            submission.model_copy(update={"id": job_id, "file_id": job_id}),
+            default_quota=-1,
+        )
+    first, second = await repository.claim_jobs(lanes=["cpu"], limit=2, owner="worker", lease_seconds=90)
+    async with postgres_store.pool.acquire() as connection, connection.transaction():
+        await connection.fetchval("SELECT id FROM jobs WHERE id = $1 FOR UPDATE", second.id)
+        heartbeat = asyncio.create_task(
+            repository.heartbeat_jobs(
+                claims=[(first.id, first.attempt), (second.id, second.attempt)], owner="worker", lease_seconds=1
+            )
+        )
+        await _wait_until_blocked_by(postgres_store, connection)
+        await asyncio.sleep(1.1)
+        released_after = await connection.fetchval("SELECT clock_timestamp()")
+
+    assert await heartbeat == {first.id: False, second.id: False}
+    for job in (first, second):
+        renewed = await repository.get_job(job.id)
+        assert renewed.heartbeat_at >= released_after
+        assert renewed.lease_expires_at > released_after
+
+
+async def test_claim_skips_expired_fence_held_by_a_queued_job(postgres_store, submission):
+    repository = postgres_store.job_repo
+    holder = submission.model_copy(update={"id": "active-job", "lane": "gpu-marker"})
+    await repository.enqueue(holder, default_quota=-1)
+    # Model two persisted attempts for one file without exercising supersession.
+    await repository.upsert_job(submission)
+    await postgres_store.pool.execute(
+        "UPDATE file_fences SET expires_at = clock_timestamp() - interval '1 second' "
+        "WHERE partition_name = $1 AND file_id = $2",
+        submission.partition,
+        submission.file_id,
     )
-    await postgres_store.job_repo.enqueue(submission, default_quota=-1, replace=True)
 
-    claims = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
-
-    assert claims == []
+    assert await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90) == []
     fence = await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id)
-    assert fence.holder_id == "active-job"
+    assert fence.holder_id == holder.id
 
 
 async def test_claim_batch_visits_other_users_before_second_job(postgres_store, submission):

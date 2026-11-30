@@ -447,15 +447,17 @@ class PgJobRepository(JobRepository):
                   FROM jobs j
                   JOIN requested r ON r.id = j.id AND r.attempt = j.attempt
                  WHERE j.lease_owner = $3 AND j.lane IS NOT NULL AND j.status = 'SERIALIZING'
+                 ORDER BY j.id
                  FOR UPDATE OF j
             ),
+            grant_time AS MATERIALIZED (
+                -- Consume every locked row before reading the wall clock.
+                SELECT CASE WHEN count(*) > 0 THEN clock_timestamp() END AS checked_at FROM locked
+            ),
             live AS MATERIALIZED (
-                SELECT id, checked_at
-                  FROM (
-                      SELECT id, lease_expires_at, clock_timestamp() AS checked_at
-                        FROM locked
-                  ) checks
-                 WHERE lease_expires_at > checked_at
+                SELECT locked.id, grant_time.checked_at
+                  FROM locked CROSS JOIN grant_time
+                 WHERE locked.lease_expires_at > grant_time.checked_at
             ),
             renewed AS (
                 UPDATE jobs j
