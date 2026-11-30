@@ -266,76 +266,199 @@ class PgJobRepository(JobRepository):
         if limit <= 0 or not lanes:
             return []
         async with self.pool.acquire() as connection, connection.transaction():
-            rows = await connection.fetch(
-                f"""
-                WITH running AS (
-                    SELECT user_id, count(*) AS count
-                      FROM jobs
-                     WHERE lane IS NOT NULL AND lease_expires_at > now()
-                     GROUP BY user_id
-                ),
-                candidate_pool AS (
-                    SELECT j.id, j.partition, j.file_id, j.priority, j.created_at,
-                           COALESCE(r.count, 0) AS running_count,
-                           row_number() OVER (
-                               PARTITION BY j.partition, j.file_id
-                               ORDER BY (j.payload ->> 'replace' = 'true') DESC,
-                                        CASE WHEN j.payload ->> 'replace' = 'true' THEN j.created_at END DESC NULLS LAST,
-                                        j.priority DESC, COALESCE(r.count, 0), j.created_at, j.id
-                           ) AS file_rank
-                      FROM jobs j
-                      LEFT JOIN running r ON r.user_id IS NOT DISTINCT FROM j.user_id
-                     WHERE j.status = 'QUEUED' AND j.lane = ANY($1::text[]) AND j.available_at <= now()
-                       AND NOT j.cancel_requested
-                       AND NOT EXISTS (
-                           SELECT 1 FROM file_fences f
-                            WHERE f.partition_name = j.partition AND f.file_id = j.file_id
-                              AND f.holder_id <> j.id
-                              AND f.expires_at > clock_timestamp()
-                              AND NOT EXISTS (
-                                  SELECT 1 FROM jobs old
-                                   WHERE old.id = f.holder_id AND old.status = ANY($5::text[])
-                              )
-                       )
-                ),
-                candidates AS (
-                    SELECT j.id
-                      FROM jobs j
-                      JOIN candidate_pool ranked ON ranked.id = j.id
-                     WHERE ranked.file_rank = 1 AND j.status = 'QUEUED'
-                     ORDER BY ranked.priority DESC, ranked.running_count, ranked.created_at, ranked.id
+            claimed: list[IndexationJob] = []
+            attempted_ids: set[str] = set()
+            while len(claimed) < limit:
+                candidates = await connection.fetch(
+                    """
+                    WITH running AS (
+                        SELECT user_id, count(*) AS count
+                          FROM jobs
+                         WHERE lane IS NOT NULL AND lease_expires_at > clock_timestamp()
+                           AND status = 'SERIALIZING'
+                         GROUP BY user_id
+                    ),
+                    eligible AS (
+                        SELECT j.id, j.partition, j.file_id, j.user_id,
+                               j.priority, j.created_at, COALESCE(r.count, 0) AS running
+                          FROM jobs j
+                          LEFT JOIN running r ON r.user_id IS NOT DISTINCT FROM j.user_id
+                         WHERE j.status = 'QUEUED' AND j.lane = ANY($1::text[]) AND j.available_at <= now()
+                           AND NOT j.cancel_requested
+                           AND NOT (j.id = ANY($4::text[]))
+                           AND NOT EXISTS (
+                               SELECT 1 FROM file_fences f
+                                WHERE f.partition_name = j.partition AND f.file_id = j.file_id
+                                  AND f.holder_id <> j.id
+                                  AND NOT (
+                                      (f.expires_at <= clock_timestamp() AND NOT EXISTS (
+                                          SELECT 1 FROM jobs old
+                                           WHERE old.id = f.holder_id AND old.lane IS NOT NULL
+                                             AND old.status <> ALL($3::text[])
+                                      ))
+                                      OR (f.holder_kind = 'index' AND EXISTS (
+                                          SELECT 1 FROM jobs old
+                                           WHERE old.id = f.holder_id AND old.status = ANY($3::text[])
+                                      ))
+                                  )
+                           )
+                    )
+                    SELECT id, partition, file_id, user_id, priority, created_at, running
+                      FROM eligible
+                     ORDER BY priority DESC, running, created_at, id
                      LIMIT $2
-                     FOR UPDATE OF j SKIP LOCKED
-                ),
-                fenced AS (
-                    INSERT INTO file_fences (partition_name, file_id, holder_kind, holder_id, expires_at)
-                    SELECT j.partition, j.file_id, 'index', j.id, clock_timestamp() + make_interval(secs => $4)
-                      FROM jobs j JOIN candidates c ON c.id = j.id
-                    ON CONFLICT (partition_name, file_id) DO UPDATE
-                       SET holder_kind = 'index', holder_id = EXCLUDED.holder_id,
-                           acquired_at = clock_timestamp(), expires_at = EXCLUDED.expires_at
-                     WHERE file_fences.holder_id = EXCLUDED.holder_id
-                        OR EXISTS (SELECT 1 FROM jobs old WHERE old.id = file_fences.holder_id
-                                    AND old.status = ANY($5::text[]))
-                        OR file_fences.expires_at <= clock_timestamp()
-                    RETURNING holder_id
+                    """,
+                    list(lanes),
+                    max(limit * 4, limit),
+                    _TERMINAL_STATUSES,
+                    list(attempted_ids),
                 )
+                if not candidates:
+                    break
+                pending = list(candidates)
+                selected_counts: dict[int | None, int] = {}
+                while pending and len(claimed) < limit:
+                    candidate = min(
+                        pending,
+                        key=lambda item: (
+                            -item["priority"],
+                            item["running"] + selected_counts.get(item["user_id"], 0),
+                            item["created_at"],
+                            item["id"],
+                        ),
+                    )
+                    pending.remove(candidate)
+                    attempted_ids.add(candidate["id"])
+                    # Lock order is file fence, then job row. Delete and settlement
+                    # use the same order, preventing a job/fence lock inversion.
+                    fence = await connection.fetchrow(
+                        """
+                        SELECT holder_id, holder_kind, expires_at <= clock_timestamp() AS expired FROM file_fences
+                         WHERE partition_name = $1 AND file_id = $2
+                         FOR UPDATE SKIP LOCKED
+                        """,
+                        candidate["partition"],
+                        candidate["file_id"],
+                    )
+                    if fence is None:
+                        await connection.execute(
+                            """
+                            INSERT INTO file_fences (partition_name, file_id, holder_kind, holder_id, expires_at)
+                            VALUES ($1, $2, 'index', $3, now() + make_interval(secs => $4))
+                            ON CONFLICT (partition_name, file_id) DO NOTHING
+                            """,
+                            candidate["partition"],
+                            candidate["file_id"],
+                            candidate["id"],
+                            lease_seconds,
+                        )
+                        fence = await connection.fetchrow(
+                            """
+                            SELECT holder_id, holder_kind, expires_at <= clock_timestamp() AS expired FROM file_fences
+                             WHERE partition_name = $1 AND file_id = $2
+                             FOR UPDATE SKIP LOCKED
+                            """,
+                            candidate["partition"],
+                            candidate["file_id"],
+                        )
+                        if fence is None:
+                            continue
+                    row = await connection.fetchrow(
+                        f"SELECT {_COLUMNS} FROM jobs WHERE id = $1 AND status = 'QUEUED' AND lane = ANY($2::text[]) AND available_at <= now() AND NOT cancel_requested FOR UPDATE SKIP LOCKED",
+                        candidate["id"],
+                        list(lanes),
+                    )
+                    if row is None:
+                        continue
+                    if fence["holder_id"] != row["id"]:
+                        holder = await connection.fetchrow(
+                            "SELECT status, lane FROM jobs WHERE id = $1", fence["holder_id"]
+                        )
+                        terminal_index_holder = (
+                            fence["holder_kind"] == FileFenceKind.INDEX.value
+                            and holder is not None
+                            and holder["status"] in _TERMINAL_STATUSES
+                        )
+                        live_queue_holder = (
+                            holder is not None
+                            and holder["lane"] is not None
+                            and holder["status"] not in _TERMINAL_STATUSES
+                        )
+                        if not terminal_index_holder and (not fence["expired"] or live_queue_holder):
+                            continue
+                        await connection.execute(
+                            """
+                            UPDATE file_fences SET holder_kind = 'index', holder_id = $3,
+                                   acquired_at = now(), expires_at = now() + make_interval(secs => $4)
+                             WHERE partition_name = $1 AND file_id = $2
+                            """,
+                            row["partition"],
+                            row["file_id"],
+                            row["id"],
+                            lease_seconds,
+                        )
+                    claimed_row = await connection.fetchrow(
+                        f"""
+                        UPDATE jobs SET attempt = attempt + 1, status = 'SERIALIZING', lease_owner = $2,
+                               lease_expires_at = clock_timestamp() + make_interval(secs => $3),
+                               heartbeat_at = clock_timestamp(),
+                               started_at = COALESCE(started_at, clock_timestamp()), updated_at = clock_timestamp()
+                         WHERE id = $1 AND status = 'QUEUED'
+                        RETURNING {_COLUMNS}
+                        """,
+                        row["id"],
+                        owner,
+                        lease_seconds,
+                    )
+                    if claimed_row is not None:
+                        claimed.append(self._row_to_job(claimed_row))
+                        user_id = claimed_row["user_id"]
+                        selected_counts[user_id] = selected_counts.get(user_id, 0) + 1
+            return claimed
+
+    async def heartbeat_jobs(
+        self, *, claims: Sequence[tuple[str, int]], owner: str, lease_seconds: int
+    ) -> dict[str, bool]:
+        if not claims:
+            return {}
+        task_ids, attempts = (list(column) for column in zip(*claims, strict=True))
+        rows = await self.pool.fetch(
+            """
+            WITH requested AS MATERIALIZED (
+                SELECT DISTINCT id, attempt
+                  FROM unnest($1::text[], $2::integer[]) AS claim(id, attempt)
+            ),
+            locked AS MATERIALIZED (
+                SELECT j.id, j.attempt, j.lease_expires_at
+                  FROM jobs j
+                  JOIN requested r ON r.id = j.id AND r.attempt = j.attempt
+                 WHERE j.lease_owner = $3 AND j.lane IS NOT NULL AND j.status = 'SERIALIZING'
+                 FOR UPDATE OF j
+            ),
+            live AS MATERIALIZED (
+                SELECT id, checked_at
+                  FROM (
+                      SELECT id, lease_expires_at, clock_timestamp() AS checked_at
+                        FROM locked
+                  ) checks
+                 WHERE lease_expires_at > checked_at
+            ),
+            renewed AS (
                 UPDATE jobs j
-                   SET attempt = attempt + 1, status = 'SERIALIZING', lease_owner = $3,
-                       lease_expires_at = now() + make_interval(secs => $4), heartbeat_at = now(),
-                       started_at = COALESCE(started_at, now()), updated_at = now()
-                  FROM fenced f
-                 WHERE j.id = f.holder_id AND j.status = 'QUEUED'
-                   AND j.id IN (SELECT id FROM candidates)
-                RETURNING {_COLUMNS}
-                """,
-                list(lanes),
-                limit,
-                owner,
-                lease_seconds,
-                _TERMINAL_STATUSES,
+                   SET lease_expires_at = live.checked_at + make_interval(secs => $4),
+                       heartbeat_at = live.checked_at, updated_at = live.checked_at
+                  FROM live
+                 WHERE j.id = live.id
+                RETURNING j.id, j.cancel_requested
             )
-            return [self._row_to_job(row) for row in rows]
+            SELECT id, cancel_requested FROM renewed
+            """,
+            task_ids,
+            attempts,
+            owner,
+            lease_seconds,
+        )
+        return {row["id"]: row["cancel_requested"] for row in rows}
 
     async def upsert_job(self, job: IndexationJob) -> IndexationJob:
         row = await self.pool.fetchrow(

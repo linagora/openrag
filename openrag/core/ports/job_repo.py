@@ -63,6 +63,12 @@ class JobRepository(ABC):
         """Atomically claim due jobs from any supported lane."""
 
     @abstractmethod
+    async def heartbeat_jobs(
+        self, *, claims: Sequence[tuple[str, int]], owner: str, lease_seconds: int
+    ) -> dict[str, bool]:
+        """Renew matching live claims and return cancellation flags by job ID."""
+
+    @abstractmethod
     async def upsert_job(self, job: IndexationJob) -> IndexationJob:
         """Create the record, or advance it. Terminal states never regress."""
 
