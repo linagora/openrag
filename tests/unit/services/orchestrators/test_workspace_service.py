@@ -958,3 +958,41 @@ async def test_the_originals_catalog_reads_run_outside_the_cleanup_session(retry
         await svc.delete_workspace("p", "w1")
     assert cleaner.sessions_open_at and set(cleaner.sessions_open_at) == {0}
     assert sorted(sum(cleaner.deleted, [])) == (["/data/fA"] if retry else ["/data/fA", "/data/fB"])
+
+
+class FenceCheckingCleaner(RecordingCleaner):
+    """Records, at each catalog read of an original, whether its own file's fence is held."""
+
+    def __init__(self, fences: _InMemoryFileFences):
+        super().__init__()
+        self._fences = fences
+        self.own_fence_held: list[bool] = []
+
+    async def source_of(self, file_id, partition):
+        self.own_fence_held.append(("p", file_id) in self._fences.fences)
+        return await super().source_of(file_id, partition)
+
+    async def delete_unreferenced(self, sources):
+        sources = list(sources)
+        self.own_fence_held.extend(("p", source.removeprefix("/data/")) in self._fences.fences for source in sources)
+        return await super().delete_unreferenced(sources)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry", [False, True])
+async def test_the_originals_catalog_reads_run_outside_the_delete_fence(retry):
+    # A file's fence holds a pool connection while the file is deleted, as
+    # its cleanup session does: a read inside it could wait on the pool forever.
+    fences = _InMemoryFileFences()
+    vstore = _FenceObservingVectorStore(fences, {"fA": ["c1"], "fB": ["c2"]})
+    svc = _fenced_svc(fences, wrepo=FakeWorkspaceRepo(orphaned=["fA", "fB"]), vstore=vstore)
+    cleaner = FenceCheckingCleaner(fences)
+    svc._originals_cleaner = cleaner
+    if retry:
+        assert await svc.retry_failed_file_cleanup("fA", "p")
+    else:
+        await svc.delete_workspace("p", "w1")
+    assert all(holder.kind is FileFenceKind.DELETE for holder in vstore.holders)
+    assert cleaner.own_fence_held and not any(cleaner.own_fence_held)
+    assert sorted(sum(cleaner.deleted, [])) == (["/data/fA"] if retry else ["/data/fA", "/data/fB"])
+    assert fences.fences == {}
