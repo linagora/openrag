@@ -27,6 +27,20 @@ from services.workers.pipeline_builder import (
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def _keep_unit_file_reads_inside_the_test_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests cover indexing behavior, not executor scheduling.
+
+    Keeping temporary-file reads on the test loop avoids depending on the
+    process-wide asyncio executor's filesystem behavior or shutdown.
+    """
+
+    async def _run_inline(function, /, *args, **kwargs):
+        return function(*args, **kwargs)
+
+    monkeypatch.setattr("services.workers.indexer_actor.asyncio.to_thread", _run_inline)
+
+
 class FakeParser:
     def __init__(self, processed: ProcessedDocument) -> None:
         self.processed = processed
