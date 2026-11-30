@@ -590,7 +590,9 @@ async def openai_chat_completion(
     resolved = service.resolve_chat_request(partitions)
     budget = _token_budget(config, resolved.endpoint_name)
     _apply_default_max_tokens(request, budget)
-    check_tokens_limit(request, log, budget)
+    # Counting tokens is CPU work on text of the caller's choosing: run it off
+    # the event loop so a slow count delays only this request.
+    await asyncio.to_thread(check_tokens_limit, request, log, budget)
     max_prompt_tokens = _max_prompt_tokens(request, budget)
 
     def prep(docs, web):
@@ -734,7 +736,8 @@ async def openai_completion(
     resolved = service.resolve_chat_request(partitions)
     budget = _token_budget(config, resolved.endpoint_name)
     _apply_default_max_tokens(request, budget)
-    check_tokens_limit(request, log, budget)
+    # Off the event loop, as in openai_chat_completion.
+    await asyncio.to_thread(check_tokens_limit, request, log, budget)
 
     resp = await service.complete(
         partitions=partitions,
