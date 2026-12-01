@@ -449,14 +449,14 @@ class PgJobRepository(JobRepository):
                     if inserted_fence:
                         partition, file_id = candidate["partition"], candidate["file_id"]
                         if not await self._file_fence_repo.try_lock_creation(connection, partition, file_id):
-                            continue
+                            break
                         # A visible row skipped by FOR UPDATE may still be locked.
                         if await connection.fetchval(
                             "SELECT EXISTS (SELECT 1 FROM file_fences WHERE partition_name = $1 AND file_id = $2)",
                             partition,
                             file_id,
                         ):
-                            continue
+                            break
                         fence = await connection.fetchrow(
                             """
                             INSERT INTO file_fences (partition_name, file_id, holder_kind, holder_id, expires_at)
@@ -470,11 +470,13 @@ class PgJobRepository(JobRepository):
                             lease_seconds,
                         )
                         if fence is None:
-                            continue
+                            break
                     row = await connection.fetchrow(
-                        f"SELECT {_COLUMNS} FROM jobs WHERE id = $1 AND status = 'QUEUED' AND lane = ANY($2::text[]) AND available_at <= now() AND NOT cancel_requested FOR UPDATE SKIP LOCKED",
+                        f"SELECT {_COLUMNS} FROM jobs WHERE id = $1 AND status = 'QUEUED' AND lane = ANY($2::text[]) AND available_at <= now() AND NOT cancel_requested AND partition = $3 AND file_id = $4 FOR UPDATE SKIP LOCKED",
                         candidate["id"],
                         list(lanes),
+                        candidate["partition"],
+                        candidate["file_id"],
                     )
                     if row is None:
                         if inserted_fence:
@@ -483,7 +485,7 @@ class PgJobRepository(JobRepository):
                                 candidate["partition"],
                                 candidate["file_id"],
                             )
-                        continue
+                        break
                     if fence["holder_id"] != row["id"]:
                         holder = await connection.fetchrow(
                             "SELECT status, lane FROM jobs WHERE id = $1", fence["holder_id"]
@@ -499,7 +501,7 @@ class PgJobRepository(JobRepository):
                             and holder["status"] not in _TERMINAL_STATUSES
                         )
                         if not terminal_index_holder and (not fence["expired"] or live_queue_holder):
-                            continue
+                            break
                     claimed_row = await connection.fetchrow(
                         f"""
                         WITH grant_time AS MATERIALIZED (SELECT clock_timestamp() AS granted_at)
@@ -531,7 +533,34 @@ class PgJobRepository(JobRepository):
                         claimed.append(self._row_to_job(claimed_row))
                         user_id = claimed_row["user_id"]
                         selected_counts[user_id] = selected_counts.get(user_id, 0) + 1
-            return claimed
+            if not claimed:
+                return []
+            # Stamp every returned lease after the batch has acquired its locks.
+            # Earlier claims must not spend their lease waiting for later ones.
+            rows = await connection.fetch(
+                """
+                WITH grant_time AS MATERIALIZED (SELECT clock_timestamp() AS granted_at),
+                renewed AS (
+                    UPDATE jobs
+                       SET lease_expires_at = granted_at + make_interval(secs => $2),
+                           heartbeat_at = granted_at, updated_at = granted_at
+                      FROM grant_time
+                     WHERE id = ANY($1::text[])
+                 RETURNING jobs.*
+                ),
+                fences AS (
+                    UPDATE file_fences f
+                       SET acquired_at = j.heartbeat_at, expires_at = j.lease_expires_at
+                      FROM renewed j
+                     WHERE f.partition_name = j.partition AND f.file_id = j.file_id AND f.holder_id = j.id
+                )
+                SELECT * FROM renewed
+                """,
+                [job.id for job in claimed],
+                lease_seconds,
+            )
+            renewed_by_id = {row["id"]: self._row_to_job(row) for row in rows}
+            return [renewed_by_id[job.id] for job in claimed]
 
     async def heartbeat_jobs(
         self, *, claims: Sequence[tuple[str, int]], owner: str, lease_seconds: int
