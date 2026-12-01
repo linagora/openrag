@@ -35,6 +35,7 @@ from core.vector_stores.vector_field import is_vector_field_key
 
 if TYPE_CHECKING:
     from core.indexing.serializer import FileSerializer
+    from core.ports.document_repo import DocumentRepository
     from core.vector_stores import VectorStore
 
 logger = get_logger()
@@ -49,10 +50,23 @@ class ConversionService:
         serializer: FileSerializer,
         vector_store: VectorStore,
         collection: str,
+        document_repo: DocumentRepository | None = None,
     ) -> None:
         self._serializer = serializer
         self._vector_store = vector_store
         self._collection = collection
+        self._document_repo = document_repo
+
+    async def get_file_metadata(self, file_id: str, partition: str) -> dict | None:
+        """The catalog record of a file, or ``None`` when there is none.
+
+        What the ``/static`` download serves from: the row's ``source`` and
+        ``filename``, never the chunk's, so a copy serves its own original.
+        """
+        if self._document_repo is None:
+            return None
+        metadata = await self._document_repo.get_file_metadata(file_id, partition)
+        return metadata if isinstance(metadata, dict) else None
 
     async def serialize_file(
         self,

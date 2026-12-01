@@ -825,6 +825,7 @@ class ServiceContainer:
                 ),
                 vector_store=self.vector_store,
                 collection=settings.vectordb.collection_name,
+                document_repo=self.document_repo,
             )
         return self._conversion_service
 
