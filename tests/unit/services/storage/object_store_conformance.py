@@ -361,6 +361,13 @@ class ObjectStoreConformance:
         assert await read_all(store, key) == b"two"
         assert dict((await store.stat(key)).metadata) == {}
 
+    async def test_discard_deletes_and_never_raises(self, store):
+        key = original()
+        await store.put_bytes(key, b"x")
+        await store.discard(key)
+        assert not await store.exists(key)
+        await store.discard(key)
+
     async def test_delete_many(self, store):
         present = [keys.tmp_key(".txt") for _ in range(self.DELETE_MANY_COUNT)]
         await asyncio.gather(*(store.put_bytes(k, b"x") for k in present))

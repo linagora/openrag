@@ -293,6 +293,7 @@ async def test_add_file_builds_metadata_and_dispatches(tmp_path):
 
     task_id = await svc.add_file(
         file_path=str(f),
+        file_size=11,
         file_id="f1",
         partition="p1",
         metadata={"author": "alice"},
@@ -330,6 +331,7 @@ async def test_add_file_runs_the_task_under_the_callers_reservation(tmp_path, ta
 
     await _service(disp=disp).add_file(
         file_path=str(f),
+        file_size=11,
         file_id="f1",
         partition="p1",
         metadata={},
@@ -351,6 +353,7 @@ async def test_add_file_drops_caller_supplied_degraded_stages(tmp_path):
 
     await service.add_file(
         file_path=str(file_path),
+        file_size=11,
         file_id="f1",
         partition="p1",
         metadata={"author": "alice", "degraded_stages": ["caption"]},
@@ -372,6 +375,7 @@ async def test_add_file_uses_precomputed_content_hash_when_deduplication_is_enab
 
     await svc.add_file(
         file_path=str(f),
+        file_size=11,
         file_id="f1",
         partition="p1",
         metadata={},
@@ -409,15 +413,15 @@ async def test_add_file_takes_the_size_and_hash_the_store_measured_without_readi
 
 
 @pytest.mark.asyncio
-async def test_add_file_hashes_non_http_input_when_digest_is_not_precomputed(tmp_path):
-    f = tmp_path / "doc.txt"
-    f.write_text("hello world")
+async def test_add_file_never_reads_the_file_for_its_hash(tmp_path):
+    # The SHA-256 is the store's, measured while it wrote the upload: a caller
+    # that passes none has its file indexed without deduplication.
     disp = FakeDispatcher()
     config = SimpleNamespace(loader=SimpleNamespace(content_deduplication_enabled=True), partitions={})
-    svc = _service(disp=disp, config=config)
 
-    await svc.add_file(
-        file_path=str(f),
+    await _service(disp=disp, config=config).add_file(
+        file_path=str(tmp_path / "not-a-local-file.txt"),
+        file_size=11,
         file_id="f1",
         partition="p1",
         metadata={},
@@ -426,10 +430,7 @@ async def test_add_file_hashes_non_http_input_when_digest_is_not_precomputed(tmp
         user={"id": 7},
     )
 
-    assert (
-        disp.dispatched[0]["metadata"]["content_sha256"]
-        == "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
-    )
+    assert disp.dispatched[0]["metadata"]["content_sha256"] is None
 
 
 @pytest.mark.parametrize(("sample", "code"), [("truncated", "INVALID_PDF"), ("encrypted", "ENCRYPTED_PDF")])
@@ -500,6 +501,7 @@ async def test_add_file_holds_partition_admission_fence_until_dispatch(tmp_path)
 
     await svc.add_file(
         file_path=str(f),
+        file_size=11,
         file_id="f1",
         partition="tenant-a",
         metadata={},
@@ -555,6 +557,7 @@ async def test_add_file_marks_an_admission_exit_failure_after_dispatch(tmp_path)
     with pytest.raises(ConnectionError) as excinfo:
         await svc.add_file(
             file_path=str(f),
+            file_size=11,
             file_id="f1",
             partition="tenant-a",
             metadata={},
@@ -592,6 +595,7 @@ async def test_add_file_marks_an_admission_exit_failure_after_a_marked_dispatch_
     with pytest.raises(ConnectionError) as excinfo:
         await svc.add_file(
             file_path=str(f),
+            file_size=11,
             file_id="f1",
             partition="tenant-a",
             metadata={},
@@ -625,6 +629,7 @@ async def test_add_file_leaves_a_failed_dispatch_unmarked(tmp_path):
     with pytest.raises(RuntimeError) as excinfo:
         await svc.add_file(
             file_path=str(f),
+            file_size=11,
             file_id="f1",
             partition="tenant-a",
             metadata={},
@@ -647,6 +652,7 @@ async def test_add_file_requires_existing_partition_when_configless_partition_ex
 
     await svc.add_file(
         file_path=str(f),
+        file_size=11,
         file_id="f1",
         partition="tenant-a",
         metadata={},
@@ -671,6 +677,7 @@ async def test_add_file_keeps_legacy_auto_create_for_new_configless_partition(tm
 
     await svc.add_file(
         file_path=str(f),
+        file_size=11,
         file_id="f1",
         partition="tenant-new",
         metadata={},
@@ -692,6 +699,7 @@ async def test_replace_sets_replace_flag(tmp_path):
     svc = _service(disp=disp)
     await svc.add_file(
         file_path=str(f),
+        file_size=11,
         file_id="f1",
         partition="p1",
         metadata={},
@@ -712,6 +720,7 @@ async def test_add_file_dispatches_partition_indexation_config_and_embedder(tmp_
 
     await svc.add_file(
         file_path=str(f),
+        file_size=11,
         file_id="f1",
         partition="tenant-a",
         metadata={},
@@ -745,6 +754,7 @@ async def test_add_file_pins_the_partition_and_dispatches_the_pinned_embedder(tm
 
     await svc.add_file(
         file_path=str(f),
+        file_size=11,
         file_id="f1",
         partition="tenant-a",
         metadata={},
@@ -796,6 +806,7 @@ async def test_add_file_refreshes_stale_preset_configuration_before_dispatch(tmp
 
     await service.add_file(
         file_path=str(file_path),
+        file_size=11,
         file_id="f1",
         partition="tenant-a",
         metadata={},
@@ -818,6 +829,7 @@ async def test_add_file_rejects_unknown_partition_when_partition_configs_exist(t
     with pytest.raises(PartitionNotFoundError, match="tenant-b"):
         await svc.add_file(
             file_path=str(f),
+            file_size=11,
             file_id="f1",
             partition="tenant-b",
             metadata={},
@@ -838,6 +850,7 @@ async def test_add_file_auto_creates_unknown_partition_when_service_wired(tmp_pa
 
     await svc.add_file(
         file_path=str(f),
+        file_size=11,
         file_id="f1",
         partition="tenant-new",
         metadata={},
@@ -862,6 +875,7 @@ async def test_add_file_auto_create_defaults_to_admin_when_user_missing(tmp_path
 
     await svc.add_file(
         file_path=str(f),
+        file_size=11,
         file_id="f1",
         partition="tenant-new",
         metadata={},
@@ -884,6 +898,7 @@ async def test_add_file_auto_create_preserves_admin_cap_bypass(tmp_path):
 
     await svc.add_file(
         file_path=str(f),
+        file_size=11,
         file_id="f1",
         partition="tenant-new",
         metadata={},
@@ -908,6 +923,7 @@ async def test_add_file_refreshes_cache_when_partition_row_exists(tmp_path):
 
     await svc.add_file(
         file_path=str(f),
+        file_size=11,
         file_id="f1",
         partition="tenant-new",
         metadata={},
@@ -933,6 +949,7 @@ async def test_add_file_treats_partition_exists_race_as_success(tmp_path):
 
     await svc.add_file(
         file_path=str(f),
+        file_size=11,
         file_id="f1",
         partition="tenant-new",
         metadata={},
@@ -959,6 +976,7 @@ async def test_add_file_rejects_partition_exists_race_without_membership(tmp_pat
     with pytest.raises(AuthError, match="Editor role required") as exc_info:
         await svc.add_file(
             file_path=str(f),
+            file_size=11,
             file_id="f1",
             partition="tenant-new",
             metadata={},
@@ -1224,6 +1242,7 @@ def test_build_metadata_only_adds_keys_in_upload_metadata_server_keys(tmp_path):
         sanitized_filename="doc.pdf",
         original_filename="Original.pdf",
         content_sha256="9f86d081",
+        file_size=7,
     )
 
     injected_keys = set(full) - set(caller_metadata)
@@ -1278,6 +1297,7 @@ async def test_add_file_survives_a_failing_preset_staleness_probe(tmp_path):
 
     await service.add_file(
         file_path=str(file_path),
+        file_size=11,
         file_id="f1",
         partition="tenant-a",
         metadata={},
@@ -1453,6 +1473,7 @@ async def test_an_upload_is_refused_while_the_partition_swaps_embedder(tmp_path)
     with pytest.raises(ConflictError):
         await svc.add_file(
             file_path=str(f),
+            file_size=11,
             file_id="f1",
             partition="p-dst",
             metadata={},

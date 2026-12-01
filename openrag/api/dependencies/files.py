@@ -1,32 +1,18 @@
 import asyncio
-import hashlib
 import os
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
-import aiofiles
 from core.indexing import validators as core_validators
 from core.models.document import Document
 from core.ports.object_store import ObjectStore
 from core.utils import consts, object_keys
 from core.utils.exceptions import ValidationError
-from core.utils.filename import make_unique_filename
-from core.utils.logging import get_logger
 from di.providers import get_config
 from fastapi import Depends, Form, UploadFile
 
 FORBIDDEN_CHARS_IN_FILE_ID = set("/")
-
-logger = get_logger()
-
-
-@dataclass(frozen=True, slots=True)
-class SavedUpload:
-    path: Path
-    sha256: str
-    size_bytes: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,7 +108,7 @@ async def store_upload(
     nothing.
     """
     basename = _upload_basename(file)
-    suffix = Document.type_suffix(basename, mimetype)
+    suffix = object_keys.storable_suffix(Document.type_suffix(basename, mimetype))
     upload_id = object_keys.new_upload_id()
     # Built either way, so an id too long for a key is refused whatever
     # SAVE_UPLOADED_FILES says: a copy of the file would need one.
@@ -132,26 +118,22 @@ async def store_upload(
     return StoredUpload(key=key, source=store.source_for(key), sha256=info.sha256, size_bytes=info.size)
 
 
-async def discard_upload(store: ObjectStore, key: str) -> None:
-    """Delete an upload no task will read. Best effort: a failure is logged.
+async def store_upload_to_read_once(
+    file: UploadFile,
+    store: ObjectStore,
+    *,
+    mimetype: str | None = None,
+    chunk_size: int = consts.FILE_READ_CHUNK_SIZE,
+) -> StoredUpload:
+    """Write an upload read once, then deleted (``extractText``), under ``tmp/{uuid}{suffix}``.
 
-    Shielded, so a request cancelled meanwhile (a client that went away)
-    still deletes it.
+    The same refusals and size cap as :func:`store_upload`. The caller deletes
+    the object once it has read it.
     """
-    deleting = asyncio.ensure_future(store.delete(key))
-    deleting.add_done_callback(lambda task: _log_discard_failure(task, key))
-    try:
-        await asyncio.shield(deleting)
-    except (Exception, asyncio.CancelledError):  # noqa: BLE001 - logged by the callback; the caller's error wins
-        pass
-
-
-def _log_discard_failure(task: asyncio.Future, key: str) -> None:
-    if task.cancelled():
-        return
-    exc = task.exception()
-    if exc is not None:
-        logger.bind(key=key, error=str(exc)).warning("Could not delete a rejected upload; the orphan script finds it.")
+    suffix = object_keys.storable_suffix(Document.type_suffix(_upload_basename(file), mimetype))
+    key = object_keys.tmp_key(suffix)
+    info = await store.put_stream(key, _bounded_chunks(file, chunk_size))
+    return StoredUpload(key=key, source=store.source_for(key), sha256=info.sha256, size_bytes=info.size)
 
 
 def _upload_basename(file: UploadFile) -> str:
@@ -174,98 +156,3 @@ async def _bounded_chunks(file: UploadFile, chunk_size: int) -> AsyncIterator[by
                 status_code=413,
             )
         yield chunk
-
-
-async def save_file_to_disk(
-    file: UploadFile,
-    dest_dir: Path,
-    chunk_size: int = consts.FILE_READ_CHUNK_SIZE,
-    with_random_prefix: bool = False,
-    mimetype: str | None = None,
-) -> Path:
-    """Save an uploaded file to disk in chunks and return the saved path."""
-    saved = await _save_file_to_disk(
-        file=file,
-        dest_dir=dest_dir,
-        chunk_size=chunk_size,
-        with_random_prefix=with_random_prefix,
-        mimetype=mimetype,
-        calculate_sha256=False,
-    )
-    return saved.path
-
-
-async def save_file_to_disk_with_sha256(
-    file: UploadFile,
-    dest_dir: Path,
-    chunk_size: int = consts.FILE_READ_CHUNK_SIZE,
-    with_random_prefix: bool = False,
-    mimetype: str | None = None,
-) -> SavedUpload:
-    """Save an upload and calculate its SHA-256 digest in the same pass."""
-    return await _save_file_to_disk(
-        file=file,
-        dest_dir=dest_dir,
-        chunk_size=chunk_size,
-        with_random_prefix=with_random_prefix,
-        mimetype=mimetype,
-        calculate_sha256=True,
-    )
-
-
-async def _save_file_to_disk(
-    *,
-    file: UploadFile,
-    dest_dir: Path,
-    chunk_size: int,
-    with_random_prefix: bool,
-    mimetype: str | None,
-    calculate_sha256: bool,
-) -> SavedUpload:
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest_dir = dest_dir.resolve()
-
-    safe_basename = _upload_basename(file)
-
-    filename = make_unique_filename(safe_basename) if with_random_prefix else safe_basename
-    # Stored under the suffix it is parsed as: ``report`` sent as
-    # ``application/pdf`` is saved as ``….pdf``, so ``Document.as_temporary_file``
-    # hands the path-based parsers this shared-volume file instead of a
-    # node-local copy that a worker on another node cannot open.
-    suffix = Document.type_suffix(safe_basename, mimetype)
-    if suffix and Path(filename).suffix != suffix:
-        filename += suffix
-    file_path = (dest_dir / filename).resolve()
-    try:
-        file_path.relative_to(dest_dir)
-    except ValueError:
-        raise ValidationError("Uploaded filename resolves outside destination directory.", status_code=400)
-
-    max_bytes = _max_upload_size_bytes()
-    total = 0
-    hasher = hashlib.sha256() if calculate_sha256 else None
-    try:
-        async with aiofiles.open(file_path, "wb") as buffer:
-            while True:
-                chunk = await file.read(chunk_size)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if max_bytes > 0 and total > max_bytes:
-                    raise ValidationError(
-                        f"File exceeds the maximum allowed size of {max_bytes // (1024 * 1024)} MB.",
-                        status_code=413,
-                    )
-                if hasher is not None:
-                    hasher.update(chunk)
-                await buffer.write(chunk)
-    except BaseException:
-        # Remove the partially written file before propagating.
-        file_path.unlink(missing_ok=True)
-        raise
-
-    return SavedUpload(
-        path=file_path,
-        sha256=hasher.hexdigest() if hasher is not None else "",
-        size_bytes=total,
-    )

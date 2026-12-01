@@ -19,6 +19,7 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Decision:** keys end with `{upload_id}{suffix}` (`…/0123…cdef.pdf`). The suffix is checked as a dot plus 1 to 16 letters or digits. The filename stays out of the key.
 - **Why:** on the filesystem, `local_copy` must yield the stored file itself, not a copy, *and* keep the suffix the file is parsed as. Both hold only if the stored path ends with the suffix.
 - **Rejected:** symlinking or copying to a suffixed path on every parse.
+- **Also (#1429, writers on the store):** a suffix no key can end with (`minutes.cozy-note`, which MCP `index_url` can fetch) is left out of the key rather than refused: the file is stored without one, and a parser that needs it gets a copy under it.
 
 ## D2. A partition or file id over 191 bytes is refused (400)
 

@@ -944,14 +944,15 @@ class TestPhase14ServiceWiring:
         assert service._partition_service is c.partition_service
         assert c.partition_service._config is settings
 
-    def test_mcp_service_downloads_into_the_data_dir(self):
-        """index_url stores its download where the upload routes store a file."""
+    def test_mcp_service_downloads_into_the_upload_store(self):
+        """index_url stores its download where the upload routes store a file, by the same rule."""
         settings = _settings()
         c = ServiceContainer(settings)
         for name in ("retrieval", "indexing", "job", "conversion"):
             setattr(c, f"_{name}_service", object())
 
-        assert c.mcp_service._data_dir == settings.paths.data_dir
+        assert c.mcp_service._upload_store is c.upload_store
+        assert c.mcp_service._save_uploaded_files == settings.loader.save_uploaded_files
 
     def test_prompt_service_is_lazy_cached_on_shared_prompt_repo(self):
         """Expose PromptService wired to the shared prompt_repo."""

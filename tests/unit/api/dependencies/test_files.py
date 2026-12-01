@@ -1,76 +1,15 @@
 import asyncio
 import io
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from api.dependencies import files as files_dep
-from api.dependencies.files import save_file_to_disk, save_file_to_disk_with_sha256
 from core.utils import object_keys
-from core.utils.exceptions import ObjectStoreError, ValidationError
+from core.utils.exceptions import ValidationError
 from core.utils.filename import extract_temporal_fields, sanitize_filename
 from fastapi import UploadFile
 from services.storage.fs_object_store import FsObjectStore
-
-
-@pytest.mark.asyncio
-async def test_save_file_to_disk_writes_content(tmp_path: Path):
-    content = b"hello world"
-    upload = UploadFile(
-        file=io.BytesIO(content),
-        filename="test.bin",
-    )
-
-    dest_dir = tmp_path / "uploads"
-
-    saved_path = await save_file_to_disk(file=upload, dest_dir=dest_dir, chunk_size=4)
-
-    assert saved_path.exists()
-    assert saved_path.parent == dest_dir
-    assert saved_path.name == "test.bin"
-
-    with open(saved_path, "rb") as f:
-        saved_content = f.read()
-
-    assert saved_content == content
-
-
-@pytest.mark.asyncio
-async def test_save_file_to_disk_calculates_sha256_while_streaming(tmp_path: Path):
-    upload = UploadFile(file=io.BytesIO(b"hello world"), filename="test.bin")
-
-    saved = await save_file_to_disk_with_sha256(upload, tmp_path, chunk_size=4)
-
-    assert saved.path.read_bytes() == b"hello world"
-    assert saved.sha256 == "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
-    assert saved.size_bytes == 11
-
-
-@pytest.mark.asyncio
-async def test_save_file_to_disk_rejects_oversize_upload(tmp_path: Path, monkeypatch):
-    # Cap at ~8 bytes; a larger upload must be rejected (413) and not left on disk.
-    monkeypatch.setattr("api.dependencies.files._max_upload_size_bytes", lambda: 8)
-    upload = UploadFile(file=io.BytesIO(b"x" * 100), filename="big.bin")
-    dest_dir = tmp_path / "uploads"
-
-    with pytest.raises(ValidationError) as exc:
-        await save_file_to_disk(file=upload, dest_dir=dest_dir, chunk_size=4)
-
-    assert exc.value.status_code == 413
-    # The partially written file must have been cleaned up.
-    assert not (dest_dir / "big.bin").exists()
-
-
-@pytest.mark.asyncio
-async def test_save_file_to_disk_removes_partial_file_when_upload_is_cancelled(tmp_path: Path):
-    upload = UploadFile(file=io.BytesIO(), filename="cancelled.bin")
-    upload.read = AsyncMock(side_effect=[b"partial", asyncio.CancelledError()])
-
-    with pytest.raises(asyncio.CancelledError):
-        await save_file_to_disk(file=upload, dest_dir=tmp_path, chunk_size=4)
-
-    assert not (tmp_path / "cancelled.bin").exists()
 
 
 def test_max_upload_size_reads_env_at_call_time(monkeypatch):
@@ -80,84 +19,6 @@ def test_max_upload_size_reads_env_at_call_time(monkeypatch):
     assert files_dep._max_upload_size_bytes() == 5 * 1024 * 1024
     monkeypatch.setenv("MAX_UPLOAD_SIZE_MB", "0")
     assert files_dep._max_upload_size_bytes() == 0
-
-
-@pytest.mark.asyncio
-async def test_save_file_to_disk_with_random_prefix(tmp_path, monkeypatch):
-    def fake_make_unique_filename(filename: str) -> str:
-        assert filename == "test.txt"
-        return "PREFIX_1234_test.txt"
-
-    monkeypatch.setattr(
-        "api.dependencies.files.make_unique_filename",
-        fake_make_unique_filename,
-    )
-
-    file_content = b"hello world"
-    upload = UploadFile(
-        filename="test.txt",
-        file=io.BytesIO(file_content),
-    )
-
-    saved_path = await save_file_to_disk(
-        file=upload,
-        dest_dir=tmp_path,
-        chunk_size=1024,
-        with_random_prefix=True,
-    )
-
-    assert saved_path.parent == tmp_path
-    assert saved_path.name == "PREFIX_1234_test.txt"
-    assert saved_path.exists()
-    assert saved_path.read_bytes() == file_content
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("filename", "mimetype", "saved_name"),
-    [
-        ("report", "application/pdf", "report.pdf"),
-        ("minutes.cozy-note", "text/markdown", "minutes.cozy-note.md"),
-        ("Report.PDF", "text/plain", "Report.PDF"),
-        ("minutes.cozy-note", None, "minutes.cozy-note"),
-    ],
-)
-async def test_save_file_to_disk_stores_the_upload_under_the_suffix_it_is_parsed_as(
-    tmp_path, filename, mimetype, saved_name
-):
-    """The path-based parsers only take the saved upload when its suffix is the
-    parsed type's; otherwise they get a node-local copy another node cannot open."""
-    upload = UploadFile(filename=filename, file=io.BytesIO(b"content"))
-
-    saved_path = await save_file_to_disk(file=upload, dest_dir=tmp_path, mimetype=mimetype)
-
-    assert saved_path.name == saved_name
-    assert saved_path.read_bytes() == b"content"
-
-
-@pytest.mark.asyncio
-async def test_save_file_to_disk_strips_path_components(tmp_path):
-    upload = UploadFile(
-        filename="../../nested/evil.txt",
-        file=io.BytesIO(b"content"),
-    )
-
-    saved_path = await save_file_to_disk(file=upload, dest_dir=tmp_path)
-
-    assert saved_path.parent == tmp_path.resolve()
-    assert saved_path.name == "evil.txt"
-    assert saved_path.read_bytes() == b"content"
-
-
-@pytest.mark.asyncio
-async def test_save_file_to_disk_rejects_empty_filename(tmp_path):
-    upload = UploadFile(
-        filename="",
-        file=io.BytesIO(b"content"),
-    )
-
-    with pytest.raises(ValidationError):
-        await save_file_to_disk(file=upload, dest_dir=tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -304,9 +165,10 @@ async def test_reading_the_head_leaves_the_stream_intact_for_the_save(tmp_path: 
     upload = UploadFile(file=io.BytesIO(_PDF_BYTES), filename="real.pdf")
 
     await files_dep.validate_file_format(file=upload, metadata={}, config=_StubConfig)
-    saved = await save_file_to_disk_with_sha256(upload, tmp_path, chunk_size=1024)
+    store = FsObjectStore(tmp_path / "data")
+    saved = await files_dep.store_upload(upload, store, partition="p", file_id="f", keep_original=True, chunk_size=1024)
 
-    assert saved.path.read_bytes() == _PDF_BYTES
+    assert Path(saved.source).read_bytes() == _PDF_BYTES
     assert saved.size_bytes == len(_PDF_BYTES)
 
 
@@ -324,9 +186,10 @@ async def test_validate_file_format_accepts_a_real_docx(tmp_path: Path):
 
     upload = UploadFile(file=io.BytesIO(body), filename="real.docx")
     await files_dep.validate_file_format(file=upload, metadata={}, config=_StubConfig)
-    saved = await save_file_to_disk_with_sha256(upload, tmp_path, chunk_size=1024)
+    store = FsObjectStore(tmp_path / "data")
+    saved = await files_dep.store_upload(upload, store, partition="p", file_id="f", keep_original=True, chunk_size=1024)
 
-    assert saved.path.read_bytes() == body
+    assert Path(saved.source).read_bytes() == body
 
 
 @pytest.mark.asyncio
@@ -413,7 +276,15 @@ async def test_store_upload_gives_each_revision_its_own_object(memory_object_sto
 
 @pytest.mark.parametrize(
     ("filename", "mimetype", "suffix"),
-    [("memo", "audio/mpeg", ".mp3"), ("Report.PDF", None, ".PDF"), ("notes.cozy-note", "text/markdown", ".md")],
+    [
+        ("memo", "audio/mpeg", ".mp3"),
+        ("report", "application/pdf", ".pdf"),
+        ("Report.PDF", None, ".PDF"),
+        ("Report.PDF", "text/plain", ".PDF"),
+        ("notes.cozy-note", "text/markdown", ".md"),
+        # No key can end with ".cozy-note": stored without a suffix.
+        ("notes.cozy-note", None, ""),
+    ],
 )
 @pytest.mark.asyncio
 async def test_store_upload_keys_the_object_by_the_suffix_it_is_parsed_as(
@@ -484,58 +355,36 @@ async def test_store_upload_refuses_before_reading_the_body(
 
 
 @pytest.mark.asyncio
-async def test_discard_upload_deletes_the_object(memory_object_store):
-    stored = await files_dep.store_upload(
-        UploadFile(file=io.BytesIO(b"x"), filename="a.pdf"),
-        memory_object_store,
-        partition="docs",
-        file_id="f1",
-        keep_original=True,
-    )
+async def test_store_upload_keeps_no_part_of_a_path_in_the_filename(tmp_path: Path):
+    store = FsObjectStore(tmp_path / "data")
+    upload = UploadFile(filename="../../nested/evil.txt", file=io.BytesIO(b"content"))
 
-    await files_dep.discard_upload(memory_object_store, stored.key)
+    stored = await files_dep.store_upload(upload, store, partition="docs", file_id="f1", keep_original=True)
 
+    assert object_keys.parse_key(stored.key).suffix == ".txt"
+    assert _stored_files(tmp_path / "data") == [stored.key]
+    assert not (tmp_path / "nested").exists()
+
+
+@pytest.mark.parametrize(("mimetype", "suffix"), [("application/pdf", ".pdf"), (None, "")])
+@pytest.mark.asyncio
+async def test_store_upload_to_read_once_writes_under_tmp(memory_object_store, mimetype, suffix):
+    upload = UploadFile(file=io.BytesIO(b"hello world"), filename="scan")
+
+    stored = await files_dep.store_upload_to_read_once(upload, memory_object_store, mimetype=mimetype)
+
+    parsed = object_keys.parse_key(stored.key)
+    assert (parsed.prefix, parsed.suffix) == ("tmp", suffix)
+    assert (stored.sha256, stored.size_bytes) == (HELLO_SHA256, 11)
+
+
+@pytest.mark.asyncio
+async def test_store_upload_to_read_once_over_the_cap_is_413_and_stores_nothing(memory_object_store, monkeypatch):
+    monkeypatch.setattr("api.dependencies.files._max_upload_size_bytes", lambda: 8)
+    upload = UploadFile(file=io.BytesIO(b"x" * 100), filename="big.pdf")
+
+    with pytest.raises(ValidationError) as exc:
+        await files_dep.store_upload_to_read_once(upload, memory_object_store)
+
+    assert exc.value.status_code == 413
     assert memory_object_store.objects == {}
-
-
-class _SlowDeleteStore:
-    """A store whose delete waits until released, recording what it deleted."""
-
-    def __init__(self, *, fail: bool = False) -> None:
-        self.release = asyncio.Event()
-        self.deleted: list[str] = []
-        self.fail = fail
-
-    async def delete(self, key: str) -> None:
-        await self.release.wait()
-        if self.fail:
-            raise ObjectStoreError(f"Could not delete {key!r}.")
-        self.deleted.append(key)
-
-
-@pytest.mark.asyncio
-async def test_discard_upload_finishes_when_the_request_is_cancelled():
-    # A client that goes away cancels the request while the upload is deleted.
-    store = _SlowDeleteStore()
-    request = asyncio.ensure_future(files_dep.discard_upload(store, "uploads/x.pdf"))
-    await asyncio.sleep(0)
-    request.cancel()
-    await asyncio.gather(request, return_exceptions=True)
-    store.release.set()
-    for _ in range(5):
-        await asyncio.sleep(0)
-
-    assert store.deleted == ["uploads/x.pdf"]
-
-
-@pytest.mark.asyncio
-async def test_discard_upload_logs_a_failed_delete_instead_of_raising(monkeypatch):
-    warnings = []
-    monkeypatch.setattr(files_dep.logger, "bind", lambda **extra: SimpleNamespace(warning=warnings.append))
-    store = _SlowDeleteStore(fail=True)
-    store.release.set()
-
-    await files_dep.discard_upload(store, "uploads/x.pdf")
-    await asyncio.sleep(0)
-
-    assert len(warnings) == 1

@@ -378,3 +378,19 @@ def test_validate_key_returns_the_key():
 )
 def test_suffix_of(key, suffix):
     assert keys.suffix_of(key) == suffix
+
+
+@pytest.mark.parametrize(
+    ("suffix", "stored"),
+    [
+        (".pdf", ".pdf"),
+        (".PDF", ".PDF"),
+        ("", ""),
+        (".cozy-note", ""),
+        (".tar.gz", ""),
+        ("." + "x" * 17, ""),
+        ("pdf", ""),
+    ],
+)
+def test_storable_suffix(suffix, stored):
+    assert keys.storable_suffix(suffix) == stored
