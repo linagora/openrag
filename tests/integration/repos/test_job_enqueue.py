@@ -5,7 +5,7 @@ import asyncio
 import asyncpg
 import pytest
 import pytest_asyncio
-from core.models.catalog import FileFenceKind, IndexationJob
+from core.models.catalog import DocumentStatus, FileFenceKind, IndexationJob
 from core.utils.exceptions import ConfigError, ConflictError, OpenRAGError
 from cryptography.fernet import Fernet, InvalidToken
 from services.persistence.queue_callback import queue_callback_cipher
@@ -149,8 +149,11 @@ async def test_replacement_inherits_queued_fence_and_reserved_quota(postgres_sto
     assert await postgres_store.pool.fetchval("SELECT id FROM file_quota_reservations") == replacement.id
 
 
-async def test_replacement_by_another_user_respects_their_quota(postgres_store, submission):
+@pytest.mark.parametrize("admin_original", [False, True])
+async def test_replacement_by_another_user_respects_their_quota(postgres_store, submission, admin_original):
     repository = postgres_store.job_repo
+    if admin_original:
+        submission.user_id = await _create_user(postgres_store, is_admin=True)
     await repository.enqueue(submission, default_quota=-1)
     other_user = await _create_user(postgres_store, file_quota=0)
     replacement = submission.model_copy(update={"id": "other-replacement", "user_id": other_user})
@@ -160,7 +163,7 @@ async def test_replacement_by_another_user_respects_their_quota(postgres_store, 
 
     assert (await repository.get_job(submission.id)).status == DocumentStatus.QUEUED
     assert await repository.get_job(replacement.id) is None
-    assert await _reservations(postgres_store, submission.user_id) == 1
+    assert await _reservations(postgres_store, submission.user_id) == (0 if admin_original else 1)
     assert await _file_count(postgres_store, other_user) == 0
 
 

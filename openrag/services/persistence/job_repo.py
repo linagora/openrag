@@ -286,8 +286,13 @@ class PgJobRepository(JobRepository):
                         job.id,
                         superseded_ids,
                     )
+                    file_exists = await conn.fetchval(
+                        "SELECT EXISTS (SELECT 1 FROM files WHERE partition_name = $1 AND file_id = $2)",
+                        job.partition,
+                        job.file_id,
+                    )
                     grant = await self._user_repo.transfer_replacement_file_slot(
-                        conn, superseded_ids, job.id, job.user_id, default_quota
+                        conn, superseded_ids, job.id, job.user_id, default_quota, file_exists=file_exists
                     )
                     if grant is FileSlotGrant.DENIED:
                         raise AuthError("The user has reached their file quota.", code="FILE_QUOTA_EXCEEDED")
