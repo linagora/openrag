@@ -157,36 +157,39 @@ previous release still name the old identifier, so they are refused.
 
 The rest only matters if Chainlit chat history is persisted (`CHAINLIT_DATALAYER_COMPOSE`
 set, see [Chainlit data persistency](/openrag/documentation/chainlit_data_persistency/)).
-Run these statements in the Chainlit data-layer database, after stopping the
-previous release and before starting this one.
+Steps 1 and 3 are required, step 2 is optional. Run steps 1 and 2 in the Chainlit
+data-layer database after stopping the previous release and before starting 2.3.6.
+If 2.3.6 has already started, skip them and follow
+[If 2.3.6 already started](#if-236-already-started) instead.
 
-#### Move aside the users named like the new identifiers
+#### 1. Move aside the users named like the new identifiers
 
-Required, even if you don't keep the history. The previous release named Chainlit
-users after the display name, so a user named `openrag-user:<id>` was made by an
-account whose display name read that. Left in place, it would go to account
-`<id>` at its first login, threads included:
+The previous release named Chainlit users after the display name, so a user named
+`openrag-user:<id>` was made by an account whose display name read that. Left in
+place, it would go to account `<id>` at its first login, threads included:
 
 ```sql
 UPDATE "User" SET identifier = 'pre-2.3.6:' || identifier || ':' || id WHERE identifier LIKE 'openrag-user:%';
 ```
 
-Run it once, before the rename below: run after it, it would also move aside the
-users the rename gave their new identifier.
+Run it once, before step 2: run after it, it would also move aside the users step 2
+renamed.
 
-If you skip the next step, each user gets a new Chainlit user at first login, and
-the threads created before the upgrade no longer appear in their history. They
-are not deleted.
+#### 2. Keep the history (optional)
 
-#### Keep the history
+Without this step, each user gets a new Chainlit user at first login, and the
+threads created before the upgrade no longer appear in their history. They stay in
+the database.
 
-Rename each account's Chainlit user. First run this query on the OpenRAG
-database. It writes one line per account, from what Chainlit used before (the
-display name, else the email, else `User #<id>`) to the new identifier. It quotes
-the values and leaves out two kinds of value. One that several accounts share:
-before this release those accounts were the same Chainlit user, so their threads
-cannot be told apart and should not be handed to either one. And one that reads
-like a new identifier: its user was moved aside above.
+This step relies on today's display names and emails: it cannot see a value an
+account had before and changed since. Leaving an account out costs it its history,
+never its access, so leave out any account you are unsure of, or skip the step.
+
+First run this query on the OpenRAG database. It writes one line per account, from
+what Chainlit used before (the display name, else the email, else `User #<id>`) to
+the new identifier. It quotes the values and leaves out two kinds of value: one
+that several accounts share, whose threads cannot be told apart, and one that reads
+like a new identifier, whose user step 1 moved aside.
 
 ```sql
 SELECT format('INSERT INTO rename VALUES (%L, %L);', old, 'openrag-user:' || id)
@@ -196,15 +199,11 @@ FROM (SELECT id, old, count(*) OVER (PARTITION BY old) AS n
 WHERE n = 1 AND old NOT LIKE 'openrag-user:%' ORDER BY id;
 ```
 
-The query reads today's values, and only the accounts that still exist. Remove the
-line of an account whose display name or email changed since its threads were
-created, for example through `OIDC_CLAIM_MAPPING`, which rewrites the display name
-at each login, or an administrator renaming it. Remove as well the line of an
-account that holds, today, a value another account had before: the threads under
-that value can belong to both. When you cannot tell, leave the account out.
-
-Then run this in the Chainlit data-layer database, with the lines in place of the
-comment:
+Remove the line of an account whose display name or email changed since its
+threads were created, for example through `OIDC_CLAIM_MAPPING`, which rewrites the
+display name at each login, or an administrator renaming it, and the line of an
+account that holds today a value another account had before. Then run this in the
+Chainlit data-layer database, with the lines in place of the comment:
 
 ```sql
 BEGIN;
@@ -216,120 +215,22 @@ UPDATE "User" u SET identifier = r.new FROM rename r
 COMMIT;
 ```
 
-No line matches a user named like a new identifier, so a line cannot take a user
-that this release created or that a rename already gave its new identifier. The
-previous release recorded in each Chainlit user the id of the last account that
-signed in as it: a user last signed in as by another account is left as it is,
-since its value was shared then, or belonged to an account deleted since. That
-check does not prove the other threads under a value are all the line's account's:
-the instruction above about values other accounts had still applies.
+The previous release recorded in each Chainlit user the id of the last account
+that signed in as it. A user last signed in as by another account is left as it
+is: its value was shared, or belonged to an account deleted since. Running the
+transaction again changes nothing.
 
-Then [regenerate the exposed API tokens](#regenerate-the-exposed-api-tokens).
+#### 3. Regenerate the exposed API tokens
 
-Skipped accounts, and those whose value read like a new identifier, start a new
-history; their old threads stay in the database. To give the threads of a
-Chainlit user you have checked to an account, run this, with the Chainlit user in
-place of `<held>` and the account id in place of `<id>`. Never use a user named
-`openrag-user:<n>` as `<held>`: it is the user of account `<n>` on 2.3.6. For a
-user the previous release created, check first that the account that last signed
-in as it is that account: `SELECT metadata::jsonb -> 'extra' ->> 'id' FROM "User"
-WHERE identifier = '<held>';` gives its id. A user this page created records none:
-rely on your records for it.
-
-```sql
-BEGIN;
-INSERT INTO "User" (identifier, metadata) VALUES ('openrag-user:<id>', '{}') ON CONFLICT (identifier) DO NOTHING;
-UPDATE "Thread" SET "userId" = (SELECT id FROM "User" WHERE identifier = 'openrag-user:<id>')
-  WHERE "userId" = (SELECT id FROM "User" WHERE identifier = '<held>');
-COMMIT;
-```
-
-#### If you upgraded before following these steps
-
-Don't run the statements above once 2.3.6 has started: moving aside would take the
-Chainlit users it created, and the rename would collide with them.
-
-**If you started 2.3.6 without moving aside the users named like the new
-identifiers**, and did not run the statements this page first gave (next
-paragraph), any such user created before the upgrade was opened by the account of
-that id at its first login. List them in the Chainlit data-layer database, with
-`<cutoff>` the time 2.3.6 started, written as `SELECT LOCALTIMESTAMP;` shows the
-database's clock:
-
-```sql
-SELECT identifier FROM "User" WHERE identifier LIKE 'openrag-user:%' AND "createdAt" < '<cutoff>';
-```
-
-For each, move the threads created before the upgrade to a user nobody signs in
-as, with the identifier in place of `<listed>`:
-
-```sql
-BEGIN;
-INSERT INTO "User" (identifier, metadata) VALUES ('pre-2.3.6-held:<listed>', '{}');
-UPDATE "Thread" SET "userId" = (SELECT id FROM "User" WHERE identifier = 'pre-2.3.6-held:<listed>')
-  WHERE "userId" = (SELECT id FROM "User" WHERE identifier = '<listed>')
-    AND "createdAt" < '<cutoff>';
-COMMIT;
-```
-
-The earlier Chainlit user of each other account is still there, under its old
-value; that of an account whose value read `openrag-user:<n>` is now
-`pre-2.3.6-held:openrag-user:<n>`. To give an account its earlier history, give it
-that user's threads with the statement at the end of
-[Keep the history](#keep-the-history).
-
-**If you ran the rename statements this page first gave for 2.3.6**: they could hand
-an account's threads to another one: an account whose display name or email read
-`openrag-user:<owner>`, with `owner` a lower id, received the threads of `owner`.
-If you ran them, list those accounts on the OpenRAG database. The query reads
-today's values, and lists such a value even when several accounts hold it now or
-`owner` was deleted since: also add any account whose value read like that when you
-ran the rename and has changed since.
-
-```sql
-SELECT id AS received_by, substring(old FROM 14)::bigint AS owner
-FROM (SELECT id, COALESCE(NULLIF(display_name, ''), NULLIF(email, ''), 'User #' || id) AS old
-      FROM users) u
-WHERE old ~ '^openrag-user:[0-9]{1,18}$' AND substring(old FROM 14)::bigint < id
-ORDER BY owner, received_by;
-```
-
-For each row, `received_by` could open the threads of `owner` and their source
-links. In the Chainlit data-layer database, move the threads `received_by` has had
-since before the rename to a user nobody signs in as. Use `<cutoff>` as above, any time between that rename and the start of
-2.3.6, and `received_by` in place of `<listed>` in this statement:
-
-```sql
-BEGIN;
-INSERT INTO "User" (identifier, metadata) VALUES ('pre-2.3.6-held:openrag-user:<listed>', '{}');
-UPDATE "Thread" SET "userId" = (SELECT id FROM "User" WHERE identifier = 'pre-2.3.6-held:openrag-user:<listed>')
-  WHERE "userId" = (SELECT id FROM "User" WHERE identifier = 'openrag-user:<listed>')
-    AND "createdAt" < '<cutoff>';
-COMMIT;
-```
-
-The threads moved this way stay in the database, readable by no one. If a row is
-wrong because a value changed since the rename, they are `received_by`'s own
-threads; otherwise they are those of `owner`, or, when an account is in both
-columns, of the lowest `owner` in that chain. Those statements also moved aside
-every user named `openrag-user:<n>` as `pre-2.3.6:openrag-user:<n>`: its threads
-are those of the account whose value read that at the time. Once your records
-confirm whose threads a Chainlit user holds, give them to that account with the
-statement at the end of [Keep the history](#keep-the-history).
-
-#### Regenerate the exposed API tokens
-
-Whichever steps you followed, do this after them and before giving any threads
-back: threads already back with their owner no longer show who else could open
-them. A PDF, image or media source in a
-chat thread links to a URL carrying its owner's API token whenever the chat was
-signed in with that token: always in token mode, and in OIDC mode for a sign-in
-with an API token instead of the identity provider. A token is exposed when its
-link is in a thread another account could open: one that shared its value, or a
-Chainlit user that another account opened, or one of the users this section moves
-aside or holds. The links themselves say which: this query, run in the Chainlit
+Do this last, after steps 1 and 2 or after the steps of
+[If 2.3.6 already started](#if-236-already-started). A PDF, image or media source
+in a chat thread links to a URL carrying its owner's API token whenever the chat
+was signed in with that token: always in token mode, and in OIDC mode for a
+sign-in with an API token instead of the identity provider. A token is exposed
+when its link is in a thread another account could open, or in one this section
+moved aside or held. The links say which. This query, run in the Chainlit
 data-layer database, writes one line per token and Chainlit user holding it. If it
-returns nothing, no link carries a token: nothing to regenerate.
+returns nothing, no link carries a token, and there is nothing to regenerate.
 
 ```sql
 SELECT DISTINCT format('(%L, %L),', u.identifier,
@@ -354,6 +255,49 @@ ORDER BY a.id;
 
 Regenerate the token of each (`POST /users/{id}/regenerate_token`). A token already
 regenerated since no longer matches and is not listed.
+
+#### If 2.3.6 already started
+
+Don't run steps 1 and 2: moving aside would take the Chainlit users 2.3.6 created,
+and the rename would collide with them. Instead, move the threads another account
+could open to a Chainlit user nobody signs in as, then do step 3. The threads stay
+in the database, readable by no one.
+
+**If you started 2.3.6 without step 1**, and did not run the statements below, a
+Chainlit user named `openrag-user:<id>` and created before the upgrade was opened
+by account `<id>` at its first login. List them in the Chainlit data-layer
+database, with `<cutoff>` the time 2.3.6 started, written as
+`SELECT LOCALTIMESTAMP;` shows that database's clock:
+
+```sql
+SELECT identifier FROM "User" WHERE identifier LIKE 'openrag-user:%' AND "createdAt" < '<cutoff>';
+```
+
+**If you ran the rename statements this page first gave for 2.3.6**, an account
+whose display name or email read `openrag-user:<n>`, with `n` a lower id, received
+the threads of account `n`. List those accounts on the OpenRAG database. The query
+reads today's values: also add any account whose value read like that when you ran
+the rename and has changed since.
+
+```sql
+SELECT 'openrag-user:' || id
+FROM (SELECT id, COALESCE(NULLIF(display_name, ''), NULLIF(email, ''), 'User #' || id) AS old
+      FROM users) u
+WHERE old ~ '^openrag-user:[0-9]{1,18}$' AND substring(old FROM 14)::bigint < id
+ORDER BY id;
+```
+
+In both cases, run this in the Chainlit data-layer database for each user listed,
+with its identifier in place of `<listed>` and `<cutoff>` the time 2.3.6 started:
+
+```sql
+BEGIN;
+INSERT INTO "User" (identifier, metadata) VALUES ('pre-2.3.6-held:<listed>', '{}');
+UPDATE "Thread" SET "userId" = (SELECT id FROM "User" WHERE identifier = 'pre-2.3.6-held:<listed>')
+  WHERE "userId" = (SELECT id FROM "User" WHERE identifier = '<listed>')
+    AND "createdAt" < '<cutoff>';
+COMMIT;
+```
 
 ## OpenRAG 2.3.6: credential checks and embedder sync
 
