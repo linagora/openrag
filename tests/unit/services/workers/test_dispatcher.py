@@ -2,12 +2,21 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
-from core.utils.exceptions import DocumentNotFoundError, ServiceUnavailableError, VDBInsertError
+from core.utils import object_keys
+from core.utils.exceptions import (
+    DocumentNotFoundError,
+    FileFenceLostError,
+    InvalidObjectKeyError,
+    ServiceUnavailableError,
+    VDBInsertError,
+)
 from ray.exceptions import ActorUnavailableError
+from services.storage.fs_object_store import FsObjectStore
 from services.workers.task_state import PENDING_TASK_DETAILS, SUBMITTED_TASK_WITHOUT_REF
 
 
@@ -3888,3 +3897,174 @@ async def test_the_original_goes_even_when_the_leftover_vector_cleanup_fails() -
 
     # Its retry would find no row, hence no source: the original had to go now.
     assert cleaner.deleted == [["/data/1_report.pdf"]]
+
+
+# --- a copy gets its own object of the original ----------------------------------------------------
+
+
+def _copying_dispatcher(store, *, document_repo=None, vector_store=None):
+    from services.workers.dispatcher import WorkerDispatcher
+
+    return WorkerDispatcher(
+        pool=_pool_with_ref(object()),
+        task_state_manager=_task_state_manager(),
+        completion_tracker=_completion_tracker(),
+        vector_store=vector_store or _vector_store(),
+        document_repo=document_repo or _document_repo(),
+        workspace_repo=_workspace_repo(),
+        collection="default",
+        upload_store=store,
+    )
+
+
+async def _source_row(store, document_repo, *, key: str | None = None, data: bytes = b"%PDF original") -> str:
+    """Store the source file's original and point its catalog row at it; return its key."""
+    key = key or object_keys.original_key("tenant-a", "file-1", object_keys.new_upload_id(), ".pdf")
+    await store.put_bytes(key, data)
+    document_repo.get_file_metadata.return_value = {
+        **document_repo.get_file_metadata.return_value,
+        "source": store.source_for(key),
+    }
+    return key
+
+
+async def _copy_into_tenant_b(dispatcher) -> None:
+    await dispatcher.copy_file("file-1", {"file_id": "copy-1", "partition": "tenant-b"}, "tenant-a", user={"id": 7})
+
+
+@pytest.mark.asyncio
+async def test_a_copy_gets_its_own_object_named_on_its_row_and_chunks(memory_object_store) -> None:
+    document_repo, vector_store = _document_repo(), _vector_store()
+    source_key = await _source_row(memory_object_store, document_repo)
+
+    await _copy_into_tenant_b(
+        _copying_dispatcher(memory_object_store, document_repo=document_repo, vector_store=vector_store)
+    )
+
+    (copy_key,) = set(memory_object_store.objects) - {source_key}
+    parsed = object_keys.parse_key(copy_key)
+    assert (parsed.prefix, parsed.partition, parsed.file_id, parsed.suffix) == (
+        "originals",
+        "tenant-b",
+        "copy-1",
+        ".pdf",
+    )
+    assert memory_object_store.objects[copy_key][0] == b"%PDF original"
+    copy_source = memory_object_store.source_for(copy_key)
+    assert document_repo.add_file_to_partition.call_args.kwargs["file_metadata"]["source"] == copy_source
+    assert {entity["source"] for entity in vector_store.insert_entities.call_args.args[0]} == {copy_source}
+    # Deleting either file now never takes the other's original.
+    await memory_object_store.delete(copy_key)
+    assert source_key in memory_object_store.objects
+
+
+@pytest.mark.asyncio
+async def test_a_copy_of_a_file_stored_before_the_object_store_keeps_its_suffix(tmp_path) -> None:
+    store = FsObjectStore(tmp_path / "data")
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "1713700000000_a1b2_report.pdf").write_bytes(b"%PDF legacy")
+    document_repo = _document_repo()
+    document_repo.get_file_metadata.return_value = {
+        **document_repo.get_file_metadata.return_value,
+        "source": str((tmp_path / "data").resolve() / "1713700000000_a1b2_report.pdf"),
+    }
+
+    await _copy_into_tenant_b(_copying_dispatcher(store, document_repo=document_repo))
+
+    copy_source = document_repo.add_file_to_partition.call_args.kwargs["file_metadata"]["source"]
+    copy_key = store.key_for_source(copy_source)
+    assert object_keys.parse_key(copy_key).suffix == ".pdf"
+    assert Path(copy_source).read_bytes() == b"%PDF legacy"
+    assert (tmp_path / "data" / "1713700000000_a1b2_report.pdf").exists()
+
+
+@pytest.mark.parametrize("source", ["gone", "outside", None], ids=["object-gone", "not-in-the-store", "no-source"])
+@pytest.mark.asyncio
+async def test_a_copy_of_a_file_with_no_original_keeps_its_source(memory_object_store, source) -> None:
+    # SAVE_UPLOADED_FILES=false deletes the original once the file is indexed.
+    document_repo, vector_store = _document_repo(), _vector_store()
+    sources = {
+        "gone": memory_object_store.source_for(
+            object_keys.original_key("tenant-a", "file-1", object_keys.new_upload_id(), ".pdf")
+        ),
+        "outside": "/srv/old-data-dir/1713700000000_a1b2_report.pdf",
+    }
+    if source is not None:
+        document_repo.get_file_metadata.return_value = {
+            **document_repo.get_file_metadata.return_value,
+            "source": sources[source],
+        }
+
+    await _copy_into_tenant_b(
+        _copying_dispatcher(memory_object_store, document_repo=document_repo, vector_store=vector_store)
+    )
+
+    assert memory_object_store.objects == {}
+    assert document_repo.add_file_to_partition.call_args.kwargs["file_metadata"].get("source") == sources.get(source)
+    assert all("source" not in entity for entity in vector_store.insert_entities.call_args.args[0])
+
+
+@pytest.mark.parametrize("where", ["chunks", "catalog-refusal"])
+@pytest.mark.asyncio
+async def test_a_copy_that_fails_before_its_row_is_written_deletes_its_object(memory_object_store, where) -> None:
+    document_repo, vector_store = _document_repo(), _vector_store()
+    source_key = await _source_row(memory_object_store, document_repo)
+    if where == "chunks":
+        failure = vector_store.insert_entities.side_effect = RuntimeError("milvus down")
+    else:
+        # Refused inside the catalog's transaction, which rolls the insert back.
+        failure = document_repo.add_file_to_partition.side_effect = FileFenceLostError("copy-1", "tenant-b")
+
+    with pytest.raises(type(failure)):
+        await _copy_into_tenant_b(
+            _copying_dispatcher(memory_object_store, document_repo=document_repo, vector_store=vector_store)
+        )
+
+    assert set(memory_object_store.objects) == {source_key}
+
+
+@pytest.mark.asyncio
+async def test_a_copy_whose_row_write_may_have_committed_keeps_its_object(memory_object_store) -> None:
+    # A connection lost during the COMMIT: the row may be written, and must not
+    # name a deleted object. The orphan script removes the object if it isn't.
+    document_repo = _document_repo()
+    source_key = await _source_row(memory_object_store, document_repo)
+    document_repo.add_file_to_partition.side_effect = ConnectionResetError("connection lost")
+
+    with pytest.raises(ConnectionResetError):
+        await _copy_into_tenant_b(_copying_dispatcher(memory_object_store, document_repo=document_repo))
+
+    assert len(set(memory_object_store.objects) - {source_key}) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_copy_cancelled_while_its_row_is_written_keeps_its_object(memory_object_store) -> None:
+    # The row may have been committed all the same: its original must stay.
+    document_repo = _document_repo()
+    source_key = await _source_row(memory_object_store, document_repo)
+    document_repo.add_file_to_partition.side_effect = asyncio.CancelledError()
+
+    with pytest.raises(asyncio.CancelledError):
+        await _copy_into_tenant_b(_copying_dispatcher(memory_object_store, document_repo=document_repo))
+
+    assert len(set(memory_object_store.objects) - {source_key}) == 1
+
+
+@pytest.mark.parametrize("with_original", [True, False])
+@pytest.mark.asyncio
+async def test_a_copy_target_no_key_can_hold_is_refused_before_anything_is_written(
+    memory_object_store, with_original
+) -> None:
+    document_repo, vector_store = _document_repo(), _vector_store()
+    source_key = await _source_row(memory_object_store, document_repo) if with_original else None
+    dispatcher = _copying_dispatcher(memory_object_store, document_repo=document_repo, vector_store=vector_store)
+
+    with pytest.raises(InvalidObjectKeyError) as exc:
+        await dispatcher.copy_file(
+            "file-1", {"file_id": "c" * 192, "partition": "tenant-b"}, "tenant-a", user={"id": 7}
+        )
+
+    assert exc.value.status_code == 400
+    assert set(memory_object_store.objects) == ({source_key} if with_original else set())
+    vector_store.insert_entities.assert_not_called()
+    document_repo.add_file_to_partition.assert_not_called()

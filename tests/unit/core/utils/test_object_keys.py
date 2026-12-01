@@ -360,3 +360,21 @@ def test_validate_key_returns_the_key():
     assert keys.validate_key(key) == key
     with pytest.raises(InvalidObjectKeyError):
         keys.validate_key("../etc/passwd")
+
+
+# --- the suffix an object is parsed as -----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("key", "suffix"),
+    [
+        (keys.original_key("p", "f", UPLOAD_ID, ".pdf"), ".pdf"),
+        (keys.upload_key(UPLOAD_ID), ""),
+        (keys.tmp_key(".TXT"), ".TXT"),
+        ("legacy/1713700000000_a1b2_report.docx", ".docx"),
+        ("legacy/x/notes", ""),
+        ("legacy/1713700000000_a1b2_archive.tar-gz", ""),
+    ],
+)
+def test_suffix_of(key, suffix):
+    assert keys.suffix_of(key) == suffix

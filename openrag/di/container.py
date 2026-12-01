@@ -760,6 +760,7 @@ class ServiceContainer:
                         self.catalog_store.file_fence_repo if settings.loader.file_fences == "postgres" else None
                     ),
                     originals_cleaner=self.originals_cleaner,
+                    upload_store=self.upload_store,
                 ),
                 config=settings,
                 partition_service=self.partition_service,

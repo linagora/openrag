@@ -193,6 +193,19 @@ def markdown_sidecar_key(key: str) -> str:
     return validate_key(key + MARKDOWN_SIDECAR_SUFFIX)
 
 
+def suffix_of(key: str) -> str:
+    """The suffix the object under ``key`` is parsed as.
+
+    The key's own suffix; for a ``legacy/`` key, its file name's, if it could
+    end a key (``""`` otherwise). What a copy of the object is stored under.
+    """
+    parsed = parse_key(key)
+    if parsed.prefix != LEGACY:
+        return parsed.suffix
+    suffix = PurePosixPath(parsed.relative_path).suffix
+    return suffix if _SUFFIX_RE.fullmatch(suffix) else ""
+
+
 def validate_suffix(suffix: str) -> str:
     """Return ``suffix`` if it is empty or a dot and 1 to 16 letters or digits, else raise.
 
@@ -316,6 +329,7 @@ __all__ = [
     "new_upload_id",
     "original_key",
     "parse_key",
+    "suffix_of",
     "tmp_key",
     "upload_key",
     "validate_key",
