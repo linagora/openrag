@@ -12,14 +12,18 @@ from core.models.document import Document
 from core.utils import consts
 from core.utils.exceptions import ValidationError
 from core.utils.filename import make_unique_filename, truncate_filename
+from core.utils.logging import get_logger
+from core.utils.object_keys import MAX_COMPONENT_BYTES
 from di.providers import get_config
 from fastapi import Depends, Form, UploadFile
 
 FORBIDDEN_CHARS_IN_FILE_ID = set("/")
 
+logger = get_logger()
+
 # The longest name a file system takes is 255 bytes, and SAVE_MARKDOWN keeps
 # the parsed text next to the upload under its name plus ``.md``.
-_MAX_STORED_NAME_BYTES = 255 - len(".md")
+_MAX_STORED_NAME_BYTES = MAX_COMPONENT_BYTES - len(".md")
 # ``make_unique_filename``'s ``<ms timestamp>_<4 hex>_``.
 _RANDOM_PREFIX_BYTES = len(make_unique_filename("").encode())
 
@@ -176,10 +180,17 @@ async def _save_file_to_disk(
                     hasher.update(chunk)
                 await buffer.write(chunk)
     except OSError as exc:
-        # Still possible on a file system whose names are shorter than 255 bytes.
-        # Nothing was created (unlinking the same name would fail the same way),
-        # and retrying the same name cannot succeed, so it is not a 500.
+        # Still possible on a file system whose names are shorter than 255 bytes,
+        # or when the whole path is over PATH_MAX (a data_dir nested too deep: a
+        # server setting, hence the warning). Nothing was created (unlinking the
+        # same name would fail the same way), and retrying the same name cannot
+        # succeed, so it is not a 500.
         if exc.errno == errno.ENAMETOOLONG:
+            logger.warning(
+                "Upload path refused as too long",
+                name_bytes=len(file_path.name.encode()),
+                path_bytes=len(str(file_path).encode()),
+            )
             raise ValidationError("The file name is too long to be stored.", status_code=400) from exc
         file_path.unlink(missing_ok=True)
         raise

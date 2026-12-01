@@ -155,16 +155,15 @@ async def test_save_file_to_disk_fits_a_long_name_in_255_bytes(tmp_path, filenam
     assert saved_path.read_bytes() == b"content"
     assert saved_path.name.endswith(suffix)
     assert UPLOAD_NAME.match(saved_path.name), "the orphan scan must still recognise the upload"
-    assert filename.removesuffix(suffix).startswith(saved_path.name[len("1713700000000_a1b2_") : -len(suffix)])
+    assert filename.removesuffix(suffix).startswith(saved_path.name[files_dep._RANDOM_PREFIX_BYTES : -len(suffix)])
     # SAVE_MARKDOWN's copy, the upload's name plus ``.md``, fits as well.
     Path(f"{saved_path}.md").write_text("parsed")
 
 
 @pytest.mark.asyncio
 async def test_save_file_to_disk_never_cuts_the_random_prefix(tmp_path):
-    """An unknown extension is kept by the cut, and one a client makes long enough
-    left no room for the prefix: two uploads of the name were stored under one
-    path, the second overwriting the first."""
+    """The random prefix is never cut, however long an unknown extension a client
+    sends: two uploads of the same name always get two paths."""
     name = "a." + "x" * 240  # an extension format validation lets through with a mimetype
 
     paths = [
@@ -236,6 +235,13 @@ async def test_save_file_to_disk_lets_other_open_errors_through(tmp_path, monkey
         # A suffix that leaves no room for a stem is cut with the rest of the name.
         ("a." + "x" * 20, 5, "a.xxx"),
         ("no_suffix_at_all", 4, "no_s"),
+        # A suffix exactly as long as the limit leaves no room: cut with the rest.
+        ("a.pdfx", 5, "a.pdf"),
+        # 3- and 4-byte characters are never split.
+        ("\u20ac\u20ac\u20ac.md", 8, "\u20ac.md"),
+        ("\U0001f600\U0001f600.md", 9, "\U0001f600.md"),
+        # A stem that would be cut to nothing is not left as a dotfile.
+        ("\U0001f600." + "x" * 10, 4, "\U0001f600"),
     ],
 )
 def test_truncate_filename(filename, max_bytes, expected):
@@ -454,3 +460,8 @@ async def test_validate_file_format_rejects_a_zip_renamed_docx():
         await files_dep.validate_file_format(file=upload, metadata={}, config=_StubConfig)
 
     assert exc_info.value.status_code == 415
+
+
+def test_truncate_filename_refuses_a_limit_below_one_byte():
+    with pytest.raises(ValueError):
+        truncate_filename("abc", 0)

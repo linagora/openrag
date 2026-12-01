@@ -56,17 +56,19 @@ def truncate_filename(filename: str, max_bytes: int) -> str:
     """Cut *filename* to at most *max_bytes* bytes of UTF-8, keeping its suffix.
 
     File systems limit a name in bytes, not characters. The cut falls in the
-    stem, on a character boundary. A suffix that leaves no room for a stem is
-    cut with the rest of the name.
+    stem, on a character boundary. A suffix that leaves no room for a stem, or
+    whose stem would be cut to nothing, is cut with the rest of the name.
     """
+    if max_bytes < 1:
+        raise ValueError(f"max_bytes must be at least 1, not {max_bytes}")
     if len(filename.encode()) <= max_bytes:
         return filename
     suffix = Path(filename).suffix
-    if len(suffix.encode()) >= max_bytes:
-        suffix = ""
-    stem = filename.removesuffix(suffix) if suffix else filename
-    budget = max_bytes - len(suffix.encode())
-    return stem.encode()[:budget].decode(errors="ignore") + suffix
+    if len(suffix.encode()) < max_bytes:
+        stem = filename.removesuffix(suffix).encode()[: max_bytes - len(suffix.encode())].decode(errors="ignore")
+        if stem:
+            return stem + suffix
+    return filename.encode()[:max_bytes].decode(errors="ignore")
 
 
 def extract_temporal_fields(metadata: dict, temporal_fields: list) -> dict:
