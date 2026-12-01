@@ -231,3 +231,12 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Why:** with `UPLOAD_STORE=s3` the scan walked `DATA_DIR`, which no longer holds the uploads, and a file copied into the bucket is named by its old path in the rows written before the switch (D14): a check on the key alone would take it for an orphan.
 - **Rejected:** a listing of any key prefix (the filesystem would have to walk the whole `DATA_DIR`); rewriting old rows' `source` to the key (a migration over every chunk, which D14 avoids).
 - **Impact:** the summary names the store (`store`: the directory or `s3://bucket`) instead of `data_dir`, and each orphan line carries its `key`. A listing reads the bucket one page of 1,000 keys at a time.
+
+## D21. `file_url` is left out only for an upload known to be deleted
+
+**#1429**, `original_may_be_kept` (`api/routers/user/source_links.py`). Status: taken.
+
+- **Decision:** a chat source gets no `file_url` when its chunk's `source` maps to an `uploads/` or `tmp/` key: the upload of a `SAVE_UPLOADED_FILES=false` file, deleted once indexed, or a file read once. Any other `source` keeps its link, one the store can't map included.
+- **Why:** the key tells it without I/O while the answer is built. A spreadsheet's chunks name only the file name, which maps to no key, yet `/static` serves them from the catalog row (D16): dropping the link for every unmapped `source` would take it from them.
+- **Rejected:** a `stat` or a catalog read per source (one more round trip per answer); an `originals/` or `legacy/` key as the only kept case (the spreadsheets above).
+- **Impact:** a file stored before this release with `SAVE_UPLOADED_FILES=false` (a path directly under `DATA_DIR`) still gets a link, which answers 404 once its upload is gone, as before. So does a spreadsheet uploaded with `SAVE_UPLOADED_FILES=false`.

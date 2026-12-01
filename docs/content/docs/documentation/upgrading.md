@@ -300,6 +300,10 @@ range, as media players send, is served as before.
 `scripts/find_orphan_originals.py` lists the files under the new directories too.
 Its summary names the store it read (`store`) instead of `data_dir`.
 
+With `SAVE_UPLOADED_FILES=false`, a chat source no longer carries a `file_url`
+for a file uploaded from this release on: its upload is deleted once indexed, and
+the link answered `404`. `chunk_url` is unchanged.
+
 The parser pools are named `MarkerPool-v2`, `DoclingPool-v2`, `WhisperPool-v2`
 and `WhisperActor-v2`: they read an upload from the store by its key, on the
 node they run on, so they no longer need the uploads' volume, and the previous
