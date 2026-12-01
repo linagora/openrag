@@ -20,17 +20,20 @@ logger = get_logger()
 
 
 def _whisper_num_gpus(config) -> float:
-    """Reserve a GPU for Whisper only when Ray currently has one available.
+    """Return Whisper's Ray GPU reservation, falling back to CUDA detection.
 
-    The pool actor itself has no GPU reservation, so CUDA visibility there
-    cannot tell us whether a worker GPU is free. Use Ray's available capacity
-    so Whisper falls back to CPU instead of waiting behind occupied GPUs.
+    Mirrors Marker's GPU selection (see ``_marker_num_gpus``): the
+    ``WhisperPool`` actor runs with ``num_gpus=0``, so Ray hides CUDA in its
+    process and ``torch.cuda.is_available()`` returns False even on a GPU
+    node — which would silently pin the ``WhisperActor``s to CPU. Ask whether
+    the Ray cluster has GPU capacity instead, keeping the CUDA check only as a
+    fallback for when Ray cannot report cluster resources yet.
     """
     requested_gpus = config.loader.local_whisper.whisper_num_gpus
     if requested_gpus <= 0:
         return 0
     try:
-        return requested_gpus if ray.available_resources().get("GPU", 0) >= requested_gpus else 0
+        return requested_gpus if ray.cluster_resources().get("GPU", 0) > 0 else 0
     except Exception as exc:
         logger.warning("Failed to query Ray cluster GPU resources; falling back to CUDA check", error=str(exc))
         return requested_gpus if torch.cuda.is_available() else 0
@@ -44,26 +47,6 @@ def whisper_actor_options(config) -> dict[str, float | int]:
     }
 
 
-def _load_whisper_model(model_name: str):
-    if torch.cuda.is_available():
-        try:
-            logger.info("Loading Whisper model", model_name=model_name, device="cuda", compute_type="float16")
-            model = WhisperModel(model_name, device="cuda", compute_type="float16")
-            logger.info("Whisper model loaded successfully", model_name=model_name, device="cuda")
-            return model
-        except Exception:
-            logger.warning(
-                "Whisper could not load on CUDA; falling back to CPU",
-                model_name=model_name,
-                exc_info=True,
-            )
-
-    logger.info("Loading Whisper model", model_name=model_name, device="cpu", compute_type="int8")
-    model = WhisperModel(model_name, device="cpu", compute_type="int8")
-    logger.info("Whisper model loaded successfully", model_name=model_name, device="cpu")
-    return model
-
-
 # Duration of the audio sample used for language detection
 LANG_DETECT_SAMPLE_MS = 30_000  # 30 s
 
@@ -71,14 +54,20 @@ LANG_DETECT_SAMPLE_MS = 30_000  # 30 s
 @ray.remote
 class WhisperActor:
     def __init__(self):
+        import torch
         from core.config import load_config
         from core.utils.logging import get_logger
 
         self.logger = get_logger()
         self.config = load_config()
 
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        compute_type = "float16" if device == "cuda" else "int8"
         model_name = self.config.loader.local_whisper.model
-        self.model = _load_whisper_model(model_name)
+
+        self.logger.info("Loading Whisper model", model_name=model_name, device=device, compute_type=compute_type)
+        self.model = WhisperModel(model_name, device=device, compute_type=compute_type)
+        self.logger.info("Whisper model loaded successfully", model_name=model_name, device=device)
 
     async def transcribe(self, wav_path: str | Path) -> str:
         self.logger.info("Transcribing audio file", file_path=Path(wav_path).name)

@@ -16,12 +16,13 @@ from __future__ import annotations
 
 import importlib
 from collections.abc import Awaitable, Callable
-from typing import Any, Literal
+from typing import Any
 
 from core.config.indexation_pipeline import IndexationPipelineConfig
 from core.config.model_endpoints import ModelEndpointConfig
 from core.indexing.parsers.document_parser import DocumentParser
 from core.indexing.parsers.progress import report_parser_substage
+from core.models.catalog import QueueLane
 from core.models.document import Document, DocumentType, ProcessedDocument
 from core.observability.inference_metrics import DEFAULT_PROVIDER, set_provider_name
 from core.observability.ray_metrics import record_parse_completion, seed_parse_watchdog
@@ -359,7 +360,7 @@ def lane_for(
     mimetype: str | None,
     indexation_config: IndexationPipelineConfig | None,
     settings: Any,
-) -> Literal["cpu", "gpu-marker", "gpu-docling", "gpu-whisper", "remote"]:
+) -> QueueLane:
     """Route to the lane that runs the selected parser."""
     content_type = Document.detect_content_type(filename, mimetype)
     if content_type in {DocumentType.AUDIO, DocumentType.VIDEO}:
@@ -367,7 +368,7 @@ def lane_for(
         if audio_loader == "OpenAIAudioLoader":
             return "cpu"
         if audio_loader == "LocalWhisperLoader":
-            return "gpu-whisper"
+            return "cpu"
         return "cpu"
     if content_type not in {DocumentType.PDF, DocumentType.EML}:
         return "cpu"
