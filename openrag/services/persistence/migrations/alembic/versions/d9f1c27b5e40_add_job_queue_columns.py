@@ -18,7 +18,11 @@ branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
 _TABLE = "jobs"
-_LANE_CONSTRAINT = "ck_jobs_lane"
+_QUEUE_CONSTRAINTS = {
+    "ck_jobs_lane": "lane IS NULL OR lane IN ('cpu', 'gpu-marker', 'gpu-docling', 'gpu-whisper', 'remote')",
+    "ck_jobs_attempt": "attempt >= 0",
+    "ck_jobs_max_attempts": "max_attempts >= 1",
+}
 _CLAIM_INDEX = "ix_jobs_queue_claim"
 _RUNNING_INDEX = "ix_jobs_queue_running_user"
 
@@ -86,24 +90,23 @@ def upgrade() -> None:
         if not column_exists(_TABLE, column.name):
             op.add_column(_TABLE, column)
 
-    if not check_constraint_exists(_TABLE, _LANE_CONSTRAINT):
-        op.create_check_constraint(
-            _LANE_CONSTRAINT,
-            _TABLE,
-            "lane IS NULL OR lane IN ('cpu', 'gpu-marker', 'gpu-docling', 'gpu-whisper', 'remote')",
-            postgresql_not_valid=True,
-        )
+    for name, condition in _QUEUE_CONSTRAINTS.items():
+        if not check_constraint_exists(_TABLE, name):
+            op.create_check_constraint(name, _TABLE, condition, postgresql_not_valid=True)
 
     # Keep room for heartbeat updates on the same page. Vacuum before dead
     # tuples from these updates accumulate against a large terminal history.
     op.execute("ALTER TABLE jobs SET (fillfactor = 80, autovacuum_vacuum_scale_factor = 0.01)")
 
-    _create_queue_index(_CLAIM_INDEX, ["lane", sa.text("priority DESC"), "available_at"], "status = 'QUEUED'")
+    _create_queue_index(
+        _CLAIM_INDEX, ["lane", sa.text("priority DESC"), "available_at"], "status = 'QUEUED' AND lane IS NOT NULL"
+    )
     _create_queue_index(_RUNNING_INDEX, ["user_id"], "status = 'SERIALIZING' AND lane IS NOT NULL")
 
     # Release the exclusive DDL lock before scanning existing rows.
     with op.get_context().autocommit_block():
-        op.execute(f"ALTER TABLE {_TABLE} VALIDATE CONSTRAINT {_LANE_CONSTRAINT}")
+        for name in _QUEUE_CONSTRAINTS:
+            op.execute(f"ALTER TABLE {_TABLE} VALIDATE CONSTRAINT {name}")
 
 
 def downgrade() -> None:
@@ -115,8 +118,9 @@ def downgrade() -> None:
         if index_exists(_TABLE, index):
             op.drop_index(index, table_name=_TABLE)
 
-    if check_constraint_exists(_TABLE, _LANE_CONSTRAINT):
-        op.drop_constraint(_LANE_CONSTRAINT, _TABLE, type_="check")
+    for name in _QUEUE_CONSTRAINTS:
+        if check_constraint_exists(_TABLE, name):
+            op.drop_constraint(name, _TABLE, type_="check")
 
     for column in reversed(_queue_columns()):
         if column_exists(_TABLE, column.name):

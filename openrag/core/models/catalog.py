@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime
 from enum import Enum
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from pydantic import BaseModel, Field
 
@@ -130,6 +130,10 @@ class DocumentRecord(BaseModel):
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 
+QueueLane = Literal["cpu", "gpu-marker", "gpu-docling", "gpu-whisper", "remote"]
+QUEUE_LANES: tuple[str, ...] = get_args(QueueLane)
+
+
 class IndexationJob(BaseModel):
     """The durable record of one indexing task.
 
@@ -154,17 +158,16 @@ class IndexationJob(BaseModel):
     degraded_stages: list[str] = Field(default_factory=list)
     stage_tracking_version: int | None = Field(default=None, ge=0, le=1)
     # Ray jobs have no lane and continue to use the same status model.
-    lane: Literal["cpu", "gpu-marker", "gpu-docling", "gpu-whisper", "remote"] | None = None
-    payload: dict[str, Any] | None = None
+    lane: str | None = None
     object_key: str | None = None
-    attempt: int = 0
-    max_attempts: int = 3
+    attempt: int = Field(default=0, ge=0)
+    max_attempts: int = Field(default=3, ge=1)
     lease_owner: str | None = None
     lease_expires_at: datetime | None = None
     heartbeat_at: datetime | None = None
     cancel_requested: bool = False
-    available_at: datetime | None = None
-    priority: int = 0
+    available_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    priority: int = Field(default=0, ge=-32768, le=32767)
     superseded_by: str | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime | None = None

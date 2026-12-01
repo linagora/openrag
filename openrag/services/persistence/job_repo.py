@@ -34,9 +34,10 @@ from core.ports.job_repo import JobListSnapshot, JobRepository
 
 _COLUMNS = (
     "id, partition, file_id, filename, user_id, status, error, error_reason, degraded_stages, stage_tracking_version, "
-    "created_at, updated_at, started_at, completed_at, lane, payload, object_key, attempt, max_attempts, "
+    "created_at, updated_at, started_at, completed_at, lane, object_key, attempt, max_attempts, "
     "lease_owner, lease_expires_at, heartbeat_at, cancel_requested, available_at, priority, superseded_by"
 )
+_QUALIFIED_COLUMNS = ", ".join(f"jobs.{column}" for column in _COLUMNS.split(", "))
 _TERMINAL_STATUSES = sorted(state.value for state in TERMINAL_TASK_STATES)
 _MAX_ERROR_CHARS = 8_000
 _MAX_STAGE_BATCH_EVENTS = 32
@@ -114,24 +115,20 @@ class PgJobRepository(JobRepository):
         return IndexationJob(**dict(row))
 
     async def upsert_job(self, job: IndexationJob) -> IndexationJob:
+        if job.lane is not None:
+            raise ValueError("Queue jobs must be written through enqueue")
+
         row = await self.pool.fetchrow(
             f"""
             INSERT INTO jobs (
                 id, partition, file_id, user_id, status, error, error_reason,
-                started_at, completed_at, degraded_stages, filename, stage_tracking_version,
-                lane, payload, object_key, attempt, max_attempts, lease_owner, lease_expires_at,
-                heartbeat_at, cancel_requested, available_at, priority, superseded_by
+                started_at, completed_at, degraded_stages, filename, stage_tracking_version
             )
-            VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
-                $13, $14, $15, $16, $17, $18, $19, $20, $21, COALESCE($22::timestamptz, now()), $23, $24
-            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
             ON CONFLICT (id) DO UPDATE SET
-                -- History writes preserve the queue-specific fields.
-                -- Queue transitions will update their own fields atomically.
                 -- A settled job never reopens, mirroring TaskStateManager.
                 status = CASE
-                    WHEN jobs.status = ANY($25::text[]) THEN jobs.status
+                    WHEN jobs.status = ANY($13::text[]) THEN jobs.status
                     ELSE EXCLUDED.status
                 END,
                 -- The outcome is decided by whichever write settled the row, and
@@ -139,19 +136,19 @@ class PgJobRepository(JobRepository):
                 -- status alone lets a FAILED write that lost the cancel race
                 -- staple its traceback onto a row reading CANCELLED.
                 error = CASE
-                    WHEN jobs.status = ANY($25::text[]) THEN jobs.error
+                    WHEN jobs.status = ANY($13::text[]) THEN jobs.error
                     ELSE COALESCE(EXCLUDED.error, jobs.error)
                 END,
                 error_reason = CASE
-                    WHEN jobs.status = ANY($25::text[]) THEN jobs.error_reason
+                    WHEN jobs.status = ANY($13::text[]) THEN jobs.error_reason
                     ELSE COALESCE(EXCLUDED.error_reason, jobs.error_reason)
                 END,
                 completed_at = CASE
-                    WHEN jobs.status = ANY($25::text[]) THEN jobs.completed_at
+                    WHEN jobs.status = ANY($13::text[]) THEN jobs.completed_at
                     ELSE COALESCE(jobs.completed_at, EXCLUDED.completed_at)
                 END,
                 degraded_stages = CASE
-                    WHEN jobs.status = ANY($25::text[]) THEN jobs.degraded_stages
+                    WHEN jobs.status = ANY($13::text[]) THEN jobs.degraded_stages
                     ELSE EXCLUDED.degraded_stages
                 END,
                 -- Instrumentation evidence is monotonic: a positive v1
@@ -174,6 +171,7 @@ class PgJobRepository(JobRepository):
                 -- caller swallows it as a best-effort history write, and the
                 -- terminal status is silently lost.
                 updated_at = now()
+            WHERE jobs.lane IS NULL
             RETURNING {_COLUMNS}
             """,
             job.id,
@@ -188,20 +186,10 @@ class PgJobRepository(JobRepository):
             job.degraded_stages,
             job.filename,
             job.stage_tracking_version,
-            job.lane,
-            job.payload,
-            job.object_key,
-            job.attempt,
-            job.max_attempts,
-            job.lease_owner,
-            job.lease_expires_at,
-            job.heartbeat_at,
-            job.cancel_requested,
-            job.available_at,
-            job.priority,
-            job.superseded_by,
             _TERMINAL_STATUSES,
         )
+        if row is None:
+            raise ValueError("Queue jobs must be written through enqueue")
         return self._row_to_job(row)
 
     async def get_job(self, job_id: str) -> IndexationJob | None:
@@ -255,8 +243,8 @@ class PgJobRepository(JobRepository):
         """Page durable tasks in the same order used by the jobs UI."""
         connection = _connection if _connection is not None else self.pool
         rows = await connection.fetch(
-            """
-            SELECT jobs.* FROM jobs
+            f"""
+            SELECT {_QUALIFIED_COLUMNS} FROM jobs
             LEFT JOIN job_stage_state AS stage_progress
               ON stage_progress.task_id = jobs.id AND stage_progress.has_summary
             WHERE ($1::text[] IS NULL OR jobs.status = ANY($1::text[]))
@@ -335,7 +323,7 @@ class PgJobRepository(JobRepository):
         actor_created_at = [created_at for _, _, created_at in actor_overlays]
         connection = _connection if _connection is not None else self.pool
         rows = await connection.fetch(
-            """
+            f"""
             WITH actor_overlays AS (
                 SELECT * FROM unnest($3::text[], $4::text[], $5::timestamptz[])
                     AS actor(task_id, status, created_at)
@@ -395,9 +383,11 @@ class PgJobRepository(JobRepository):
                 OFFSET $6 LIMIT $7
             )
             SELECT page.task_id,
-                   CASE WHEN jobs.id IS NULL THEN NULL::text ELSE to_jsonb(jobs)::text END AS job_json
+                   to_jsonb(history)::text AS job_json
             FROM page
-            LEFT JOIN jobs ON jobs.id = page.task_id
+            LEFT JOIN LATERAL (
+                SELECT {_COLUMNS} FROM jobs WHERE jobs.id = page.task_id
+            ) AS history ON TRUE
             ORDER BY
                 CASE
                     WHEN page.status = 'SERIALIZING' AND (
@@ -681,8 +671,8 @@ class PgJobRepository(JobRepository):
                     """
                     UPDATE jobs
                     SET stage_interruption_confirmed_attempt = GREATEST(
-                        COALESCE((SELECT attempt FROM job_stage_state WHERE task_id = jobs.id), 0),
-                        COALESCE((SELECT MAX(attempt) FROM job_stage_events WHERE task_id = jobs.id), 0),
+                        COALESCE((SELECT job_stage_state.attempt FROM job_stage_state WHERE task_id = jobs.id), 0),
+                        COALESCE((SELECT MAX(job_stage_events.attempt) FROM job_stage_events WHERE task_id = jobs.id), 0),
                         1
                     )
                     WHERE id = $1 AND status IN ('FAILED', 'CANCELLED')
