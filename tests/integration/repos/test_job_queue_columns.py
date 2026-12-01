@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -10,16 +11,16 @@ import asyncpg
 import pytest
 import pytest_asyncio
 from alembic import command
-from core.models.catalog import DocumentStatus, IndexationJob
+from core.models.catalog import QUEUE_LANES, DocumentStatus, IndexationJob
 from services.persistence.schema import metadata
-from sqlalchemy import create_engine
+from sqlalchemy import CheckConstraint, create_engine
 
 from .conftest import _admin_dsn, _connect_admin
 from .test_similarity_threshold_migration import _alembic_config
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")]
 
-PREVIOUS = "f4a5b6c7d8e9"
+PREVIOUS = "9ed228e7ea17"
 REVISION = "a9e3b2c4d5f6"
 
 
@@ -72,6 +73,7 @@ async def test_upgrade_downgrade_upgrade_preserves_ray_jobs(migration_database):
         indexes = await _queue_indexes(conn)
         assert "(lane, priority DESC, available_at)" in indexes["ix_jobs_queue_claim"]
         assert "QUEUED" in indexes["ix_jobs_queue_claim"]
+        assert "lane IS NOT NULL" in indexes["ix_jobs_queue_claim"]
         assert "lane IS NOT NULL" in indexes["ix_jobs_queue_running_user"]
         assert "(lane, user_id, priority DESC, created_at, id)" in indexes["ix_jobs_queue_user_claim"]
         assert "QUEUED" in indexes["ix_jobs_queue_user_claim"]
@@ -100,10 +102,12 @@ async def test_lane_constraint_accepts_known_lanes_and_null_after_migration(migr
     conn = await asyncpg.connect(dsn)
     try:
         insert = "INSERT INTO jobs (id, partition, status, lane) VALUES ($1, 'default', 'QUEUED', $2)"
-        for lane in (None, "cpu", "gpu-marker", "gpu-docling", "gpu-whisper", "remote"):
+        for lane in (None, "cpu", "gpu-marker", "gpu-docling", "remote"):
             await conn.execute(insert, f"job-{lane}", lane)
         with pytest.raises(asyncpg.CheckViolationError, match="ck_jobs_lane"):
             await conn.execute(insert, "job-legacy-gpu", "gpu")
+        with pytest.raises(asyncpg.CheckViolationError, match="ck_jobs_lane"):
+            await conn.execute(insert, "job-whisper", "gpu-whisper")
         with pytest.raises(asyncpg.CheckViolationError, match="ck_jobs_lane"):
             await conn.execute(insert, "job-unknown", "unknown")
         assert await conn.fetchval(
@@ -169,29 +173,65 @@ async def test_upgrade_rebuilds_an_invalid_queue_index(migration_database):
         await conn.close()
 
 
-async def test_queue_fields_round_trip_and_ray_job_updates_preserve_them(postgres_store):
+async def test_ray_upsert_rejects_queue_jobs_and_leaves_existing_queue_rows_alone(postgres_store, monkeypatch):
     repo = postgres_store.job_repo
-    now = datetime.now(UTC)
-    queue_fields = {
-        "lane": "gpu-marker",
-        "payload": {"replace": True, "metadata": {"title": "report"}},
-        "object_key": "uploads/report",
-        "attempt": 2,
-        "max_attempts": 4,
-        "lease_owner": "worker",
-        "lease_expires_at": now + timedelta(seconds=90),
-        "heartbeat_at": now,
-        "cancel_requested": True,
-        "available_at": now,
-        "priority": 5,
-        "superseded_by": "replacement",
-    }
-    inserted = await repo.upsert_job(IndexationJob(id="queue", status=DocumentStatus.SERIALIZING, **queue_fields))
-    await repo.upsert_job(IndexationJob(id="queue", status=DocumentStatus.SERIALIZING))
+    with pytest.raises(ValueError, match="enqueue"):
+        await repo.upsert_job(IndexationJob(id="queue", lane="gpu-marker"))
+    assert await repo.get_job("queue") is None
+
+    await repo.pool.execute(
+        """INSERT INTO jobs (id, partition, status, lane, payload)
+           VALUES ('queue', 'default', 'QUEUED', 'gpu-marker', '{"private": true}')"""
+    )
+    with pytest.raises(ValueError, match="enqueue"):
+        await repo.upsert_job(IndexationJob(id="queue", status=DocumentStatus.FAILED))
+    row_to_job = repo._row_to_job
+
+    def assert_public_projection(row):
+        assert "payload" not in row.keys()
+        return row_to_job(row)
+
+    monkeypatch.setattr(repo, "_row_to_job", assert_public_projection)
+    assert await repo.get_jobs(["queue"])
+    assert await repo.list_jobs()
+    assert await repo.list_jobs_by_stage_order()
+    assert await repo.list_task_page_by_stage_order(
+        actor_overlays=[("actor-only", DocumentStatus.QUEUED.value, datetime.now(UTC))]
+    )
     fetched = await repo.get_job("queue")
     assert fetched is not None
-    for field, value in queue_fields.items():
-        assert getattr(inserted, field) == getattr(fetched, field) == value
+    assert fetched.lane == "gpu-marker"
+    assert fetched.status == DocumentStatus.QUEUED
+    assert "payload" not in fetched.model_dump()
+
+
+async def test_migrated_queue_constraints_match_application(migration_database):
+    cfg, dsn = migration_database
+    await asyncio.to_thread(command.upgrade, cfg, REVISION)
+    conn = await asyncpg.connect(dsn)
+    try:
+        ddl = await conn.fetchval(
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+            "WHERE conrelid = 'jobs'::regclass AND conname = 'ck_jobs_lane'"
+        )
+        constraint = next(
+            c
+            for c in metadata.tables["jobs"].constraints
+            if isinstance(c, CheckConstraint) and c.name == "ck_jobs_lane"
+        )
+        assert tuple(re.findall(r"'([^']+)'", ddl)) == QUEUE_LANES
+        assert tuple(re.findall(r"'([^']+)'", str(constraint.sqltext))) == QUEUE_LANES
+        for column, value, name in (
+            ("attempt", -1, "ck_jobs_attempt"),
+            ("max_attempts", 0, "ck_jobs_max_attempts"),
+        ):
+            with pytest.raises(asyncpg.CheckViolationError, match=name):
+                await conn.execute(
+                    f"INSERT INTO jobs (id, partition, status, {column}) VALUES ('invalid', 'default', 'QUEUED', $1)",
+                    value,
+                )
+    finally:
+        await conn.close()
 
 
 async def test_ray_reconciler_leaves_queued_and_running_queue_jobs_alone(postgres_store):
@@ -204,7 +244,15 @@ async def test_ray_reconciler_leaves_queued_and_running_queue_jobs_alone(postgre
         IndexationJob(id="queue-running", lane="gpu-docling", status=DocumentStatus.SERIALIZING),
     ]
     for job in jobs:
-        await repo.upsert_job(job)
+        if job.lane is None:
+            await repo.upsert_job(job)
+        else:
+            await repo.pool.execute(
+                "INSERT INTO jobs (id, partition, status, lane) VALUES ($1, 'default', $2, $3)",
+                job.id,
+                job.status.value,
+                job.lane,
+            )
     cutoff = datetime.now(UTC) - timedelta(minutes=5)
     await postgres_store.job_repo.pool.execute("UPDATE jobs SET updated_at = $1", cutoff - timedelta(seconds=1))
     failed = await repo.fail_orphaned_jobs(active_ids=["ray-active"], error="restart", before=cutoff)
