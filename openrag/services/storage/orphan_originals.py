@@ -167,7 +167,8 @@ def _uploads_by_age(root: Path, cutoff: float) -> tuple[list[tuple[Path, os.stat
     with os.scandir(root) as entries:
         for entry in entries:
             if UPLOAD_NAME.match(entry.name) and entry.is_file(follow_symlinks=False):
-                sort(entry.path, entry.stat(follow_symlinks=False))
+                if (stat := _lstat(entry.path)) is not None:
+                    sort(entry.path, stat)
     # Stored by the object store: every key under its prefixes. A symlinked
     # prefix or directory is not followed.
     for prefix in (ORIGINALS, UPLOADS, TMP):
@@ -181,11 +182,19 @@ def _uploads_by_age(root: Path, cutoff: float) -> tuple[list[tuple[Path, os.stat
                 # Hidden names are the store's metadata and temporary files.
                 if name.startswith(".") or key_for_path(path, root) is None:
                     continue
-                stat = os.lstat(path)
-                if S_ISREG(stat.st_mode):
+                stat = _lstat(path)
+                if stat is not None and S_ISREG(stat.st_mode):
                     sort(path, stat)
     aged.sort(key=lambda item: item[0])
     return aged, young
+
+
+def _lstat(path: str) -> os.stat_result | None:
+    """``os.lstat``, or ``None`` for a file deleted since it was listed: the store deletes as the scan runs."""
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
 
 
 async def _any_referenced(document_repo: DocumentRepository, sources: list[str], batch_size: int) -> bool:
