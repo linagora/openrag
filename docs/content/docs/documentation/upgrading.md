@@ -228,18 +228,17 @@ Until 1 December 2026 this page gave rename statements that could hand an
 account's threads to another one: an account whose display name or email read
 `openrag-user:<owner>`, with `owner` a lower id, received the threads of `owner`.
 If you ran them, list those accounts on the OpenRAG database. The query reads
-today's values: also add any account whose value read like that when you ran the
-rename and has changed since.
+today's values, and lists such a value even when several accounts hold it now:
+also add any account whose value read like that when you ran the rename and has
+changed since.
 
 ```sql
-WITH v AS (
-  SELECT id, old, count(*) OVER (PARTITION BY old) AS n
-  FROM (SELECT id, COALESCE(NULLIF(display_name, ''), NULLIF(email, ''), 'User #' || id) AS old
-        FROM users) u)
 SELECT x.id AS received_by, o.id AS owner
-FROM v x JOIN v o ON x.old = 'openrag-user:' || o.id
-WHERE x.n = 1 AND o.n = 1 AND o.id < x.id
-ORDER BY o.id;
+FROM (SELECT id, COALESCE(NULLIF(display_name, ''), NULLIF(email, ''), 'User #' || id) AS old
+      FROM users) x
+JOIN users o ON x.old = 'openrag-user:' || o.id
+WHERE o.id < x.id
+ORDER BY o.id, x.id;
 ```
 
 For each row, regenerate the API token of `owner`: `received_by` could open its
