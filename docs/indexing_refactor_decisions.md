@@ -204,3 +204,12 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Why:** S3 fixes an object's metadata when its upload starts, and the SHA-256 `stat` returns is known only at the end of the stream. A reader then sees the object whole with its metadata, as on the filesystem.
 - **Rejected:** parts sent while streaming, then the SHA-256 added by copying the object onto itself: a second write of every large object, and a moment without its SHA-256. Parts sent to a temporary key, then copied: the same second write, and temporary objects left by a crash.
 - **Impact:** a large upload reaches the bucket only once received whole, and takes its size on the node's temporary disk, next to the request body the API already spools.
+
+## D18. On S3, `/static` redirects to a signed URL only when asked
+
+**#1429**, `api/routers/user/download.py`. Status: taken.
+
+- **Decision:** with `S3_PRESIGN_DOWNLOADS=true`, the route checks access and that the object exists as before, then answers 302 to a URL signed for `S3_PRESIGN_TTL_SECONDS` (900 by default) with the type and `Content-Disposition` it would have sent, and `Cache-Control: private, no-store`. Off by default: the route streams as in D16. A store that signs no URL (the filesystem), or a signing error, is streamed too. URLs are signed for `S3_PRESIGN_ENDPOINT_URL` when set.
+- **Why:** the endpoint the API reaches the store by is often one no browser reaches (`http://silo:9000`), and Chainlit's PDF viewer fetches with script, which needs CORS on the bucket. Neither is true of a default install, so the redirect is an opt-in. SigV4 signs the host, so the public endpoint has to be the one signed, not swapped in afterwards.
+- **Rejected:** on by default; rewriting the host of a signed URL; a 307 (the request is a GET either way).
+- **Impact:** the store's answer has no `X-Content-Type-Options: nosniff`. It comes from the store's origin, so an HTML file can't run script in the app's, and it stays an attachment. A deployment that proxies the bucket under the app's own origin sets the header at the proxy. Access is checked when the URL is signed: a membership removed later still reads the file until the URL expires.

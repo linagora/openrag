@@ -8,12 +8,14 @@ send to seek.
 from __future__ import annotations
 
 import hashlib
+from types import SimpleNamespace
 
 import pytest
 from api.dependencies.auth import current_user_or_admin_partitions_list
 from api.routers.user.download import router as download_router
 from core.utils import object_keys
-from di.providers import get_conversion_service, get_upload_store
+from core.utils.exceptions import ObjectStoreError
+from di.providers import get_config, get_conversion_service, get_upload_store
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from services.storage.fs_object_store import FsObjectStore
@@ -35,7 +37,12 @@ class _FakeConversionService:
         return self.records.get((partition, file_id))
 
 
-def _client(chunk, partitions, *, records=None, store=None, tmp_path=None):
+def _config(*, presign_downloads=False, presign_ttl_seconds=900):
+    s3 = SimpleNamespace(presign_downloads=presign_downloads, presign_ttl_seconds=presign_ttl_seconds)
+    return SimpleNamespace(upload_store=SimpleNamespace(s3=s3))
+
+
+def _client(chunk, partitions, *, records=None, store=None, tmp_path=None, config=None):
     app = FastAPI()
     service = _FakeConversionService(chunk, records)
     app.include_router(download_router)
@@ -43,6 +50,8 @@ def _client(chunk, partitions, *, records=None, store=None, tmp_path=None):
     app.dependency_overrides[get_conversion_service] = lambda: service
     upload_store = store or FsObjectStore(tmp_path / "data")
     app.dependency_overrides[get_upload_store] = lambda: upload_store
+    settings = config or _config()
+    app.dependency_overrides[get_config] = lambda: settings
     return TestClient(app), service
 
 
@@ -61,10 +70,26 @@ def _chunk(partition="p1", file_id="f1", source="/irrelevant"):
     return {"metadata": {"partition": partition, "file_id": file_id, "source": source}}
 
 
-async def _file_client(store, *, filename="report.pdf", suffix=".pdf", data=CONTENT):
+async def _file_client(store, *, filename="report.pdf", suffix=".pdf", data=CONTENT, config=None):
     source = await _stored(store, suffix=suffix, data=data)
-    client, _ = _client(_chunk(), ["p1"], records={("p1", "f1"): {"source": source, "filename": filename}}, store=store)
+    records = {("p1", "f1"): {"source": source, "filename": filename}}
+    client, _ = _client(_chunk(), ["p1"], records=records, store=store, config=config)
     return client
+
+
+class _SigningStore(FsObjectStore):
+    """A filesystem store that signs URLs as a bucket would, and records what it signed."""
+
+    def __init__(self, root, *, fails=False):
+        super().__init__(root)
+        self.fails = fails
+        self.signed: list[tuple] = []
+
+    async def presign_get(self, key, ttl_seconds, *, content_type=None, content_disposition=None):
+        self.signed.append((key, ttl_seconds, content_type, content_disposition))
+        if self.fails:
+            raise ObjectStoreError("can't sign")
+        return f"https://bucket.example/{key}?X-Amz-Signature=abc"
 
 
 # --- who may download ------------------------------------------------------------------------------
@@ -336,3 +361,73 @@ async def test_an_empty_file_is_served(store):
 
     assert response.status_code == 200 and response.content == b""
     assert response.headers["content-length"] == "0"
+
+
+# --- signed URLs (S3_PRESIGN_DOWNLOADS) ----------------------------------------------------------
+
+
+async def test_with_presigned_downloads_the_browser_is_sent_to_the_store(tmp_path):
+    store = _SigningStore(tmp_path / "data")
+    client = await _file_client(store, config=_config(presign_downloads=True, presign_ttl_seconds=120))
+
+    response = client.get("/static/123", headers={"Range": "bytes=0-3"}, follow_redirects=False)
+
+    assert response.status_code == 302
+    [(key, ttl, content_type, disposition)] = store.signed
+    assert response.headers["location"] == f"https://bucket.example/{key}?X-Amz-Signature=abc"
+    assert response.headers["cache-control"] == "private, no-store"
+    # The store answers with the headers the API would have sent.
+    assert (ttl, content_type, disposition) == (120, "application/pdf", 'inline; filename="report.pdf"')
+
+
+async def test_a_signed_url_keeps_script_types_as_attachments(tmp_path):
+    store = _SigningStore(tmp_path / "data")
+    client = await _file_client(store, filename="page.html", suffix=".html", config=_config(presign_downloads=True))
+
+    assert client.get("/static/123", follow_redirects=False).status_code == 302
+    [(_, _, content_type, disposition)] = store.signed
+    assert (content_type, disposition) == ("text/html; charset=utf-8", 'attachment; filename="page.html"')
+
+
+async def test_without_presigned_downloads_the_api_serves_the_file(tmp_path):
+    store = _SigningStore(tmp_path / "data")
+    client = await _file_client(store)
+
+    response = client.get("/static/123", follow_redirects=False)
+
+    assert response.status_code == 200 and response.content == CONTENT
+    assert store.signed == []
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["store-cannot-sign", "signing-fails"])
+async def test_a_store_that_signs_no_url_is_served_by_the_api(tmp_path, fails):
+    store = _SigningStore(tmp_path / "data", fails=True) if fails else FsObjectStore(tmp_path / "data")
+    client = await _file_client(store, config=_config(presign_downloads=True))
+
+    response = client.get("/static/123", follow_redirects=False)
+
+    assert response.status_code == 200 and response.content == CONTENT
+
+
+async def test_a_missing_original_is_404_not_a_signed_url(tmp_path):
+    store = _SigningStore(tmp_path / "data")
+    source = await _stored(store)
+    await store.delete(store.key_for_source(source))
+    records = {("p1", "f1"): {"source": source, "filename": "a.pdf"}}
+    client, _ = _client(_chunk(), ["p1"], records=records, store=store, config=_config(presign_downloads=True))
+
+    assert client.get("/static/123", follow_redirects=False).status_code == 404
+    assert store.signed == []
+
+
+@pytest.mark.parametrize(
+    ("suffix", "declared"), [(".md", "text/markdown; charset=utf-8"), (".bin", "application/octet-stream")]
+)
+async def test_a_signed_url_declares_the_type_the_api_sends(tmp_path, suffix, declared):
+    store = _SigningStore(tmp_path / "data")
+    client = await _file_client(store, filename=f"a{suffix}", suffix=suffix)
+    streamed = client.get("/static/123").headers["content-type"]
+    signing = await _file_client(store, filename=f"a{suffix}", suffix=suffix, config=_config(presign_downloads=True))
+
+    assert signing.get("/static/123", follow_redirects=False).status_code == 302
+    assert store.signed[-1][2] == declared == streamed

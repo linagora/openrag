@@ -185,7 +185,14 @@ class FsObjectStore(ObjectStore):
         path = await self._path(key)
         return await self._io(key, path.is_file)
 
-    async def presign_get(self, key: str, ttl_seconds: int) -> str | None:
+    async def presign_get(
+        self,
+        key: str,
+        ttl_seconds: int,
+        *,
+        content_type: str | None = None,
+        content_disposition: str | None = None,
+    ) -> str | None:
         self._lexical_path(key)
         if ttl_seconds <= 0:
             raise ValueError("ttl_seconds must be positive.")

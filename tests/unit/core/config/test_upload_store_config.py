@@ -17,7 +17,7 @@ def test_s3_needs_a_bucket():
         UploadStoreConfig.model_validate({"type": "s3"})
 
 
-@pytest.mark.parametrize("field", ["endpoint_url", "region"])
+@pytest.mark.parametrize("field", ["endpoint_url", "region", "presign_endpoint_url"])
 def test_a_blank_endpoint_or_region_is_unset(field):
     assert getattr(UploadStoreConfig.model_validate({"s3": {field: "  "}}).s3, field) is None
 
@@ -27,6 +27,8 @@ def test_a_blank_endpoint_or_region_is_unset(field):
     [
         ({"part_size_mb": 4}, "part_size_mb"),
         ({"addressing_style": "dns"}, "addressing_style"),
+        ({"presign_ttl_seconds": 0}, "presign_ttl_seconds"),
+        ({"presign_ttl_seconds": 604801}, "presign_ttl_seconds"),
     ],
 )
 def test_values_s3_cannot_take_are_refused(s3, error):
@@ -47,6 +49,9 @@ def test_the_env_variables_set_the_store(monkeypatch):
         "S3_MAX_ATTEMPTS": "3",
         "S3_PART_SIZE_MB": "16",
         "S3_TEMP_DIR": "/scratch",
+        "S3_PRESIGN_DOWNLOADS": "true",
+        "S3_PRESIGN_TTL_SECONDS": "120",
+        "S3_PRESIGN_ENDPOINT_URL": "https://files.example.com",
     }.items():
         monkeypatch.setenv(name, value)
 
@@ -64,4 +69,7 @@ def test_the_env_variables_set_the_store(monkeypatch):
         "max_attempts": 3,
         "part_size_mb": 16,
         "temp_dir": __import__("pathlib").Path("/scratch"),
+        "presign_downloads": True,
+        "presign_ttl_seconds": 120,
+        "presign_endpoint_url": "https://files.example.com",
     }

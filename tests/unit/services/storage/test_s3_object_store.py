@@ -229,6 +229,41 @@ async def test_a_presigned_url_reads_the_object_without_credentials(store):
     assert unsigned.status_code == 403
 
 
+async def test_a_presigned_url_answers_with_the_headers_it_was_signed_with(store):
+    key = original(".html")
+    await store.put_bytes(key, b"<script>alert(1)</script>")
+    disposition = "attachment; filename*=utf-8''rapport%20%C3%A9t%C3%A9.html"
+
+    url = await store.presign_get(key, 60, content_type="text/plain", content_disposition=disposition)
+
+    async with httpx.AsyncClient() as client:
+        response = await client.get(url, headers={"Range": "bytes=0-7"})
+    assert response.status_code == 206 and response.content == b"<script>"
+    assert response.headers["content-type"] == "text/plain"
+    assert response.headers["content-disposition"] == disposition
+
+
+async def test_a_presigned_url_names_the_endpoint_browsers_reach(s3_session, bucket, tmp_path):
+    # SigV4 signs the host: the URL is signed for the public endpoint, not
+    # rewritten after signing.
+    public = (
+        ENDPOINT.replace("127.0.0.1", "localhost")
+        if "127.0.0.1" in ENDPOINT
+        else ENDPOINT.replace("localhost", "127.0.0.1")
+    )
+    assert public != ENDPOINT
+    store = make_store(s3_session, bucket, tmp_path, presign_endpoint_url=public)
+    key = original()
+    await store.put_bytes(key, b"%PDF public")
+
+    url = await store.presign_get(key, 60)
+
+    assert url.startswith(public)
+    async with httpx.AsyncClient() as client:
+        response = await client.get(url)
+    assert response.status_code == 200 and response.content == b"%PDF public"
+
+
 # --- errors ------------------------------------------------------------------------------
 
 

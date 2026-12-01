@@ -372,6 +372,9 @@ Where uploaded files are kept: on the filesystem under `DATA_DIR` (the default),
 | `S3_CONNECT_TIMEOUT` / `S3_READ_TIMEOUT` | `float` | `5` / `60` | Seconds, per request. Failed requests are retried with the client's adaptive mode, `S3_MAX_ATTEMPTS` attempts in all (default `5`). |
 | `S3_PART_SIZE_MB` | `int` | `8` | Multipart part size, at least 5. An upload up to this size is sent in one request; a larger one is first written to the temporary directory while its SHA-256 is computed, then sent in parts. |
 | `S3_TEMP_DIR` | `str` | system | Where local copies of files being parsed and larger uploads wait. Size it for the largest accepted upload times the files parsed or uploaded at once in a process. A directory a crashed process left behind is removed by the next process that starts. |
+| `S3_PRESIGN_DOWNLOADS` | `bool` | `false` | `true`: a source download (`/static/…`, the chat sources' `file_url`) answers with a redirect to a signed URL of the object, so the bytes don't go through the API and the store answers the range requests. The browser must reach the store's endpoint, and the bucket's CORS must allow the app's origin (`GET` with a `Range` header, exposing `Content-Range`, `Content-Length` and `Accept-Ranges`): Chainlit's PDF viewer fetches the file from script. `false`: the API streams the file, as with `UPLOAD_STORE=fs`. |
+| `S3_PRESIGN_TTL_SECONDS` | `int` | `900` | How long a signed URL reads the file, at most 7 days. A media player seeking after that gets a 403 from the store until the source is reopened. |
+| `S3_PRESIGN_ENDPOINT_URL` | `str` | `S3_ENDPOINT_URL` | The endpoint signed URLs name, when browsers reach the store at another address than the API (`https://files.example.com` for `http://silo:9000`). |
 
 The bucket needs no lifecycle rule for OpenRAG to work. Two are worth setting: abort incomplete multipart uploads after a day, and expire `uploads/` and `tmp/` after a few days as a safety net.
 

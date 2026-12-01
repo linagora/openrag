@@ -97,6 +97,9 @@ class S3StoreSettings:
     part_size: int = 8 * 1024 * 1024
     # Where local copies and spooled writes go; the system's by default.
     temp_dir: Path | None = None
+    # The endpoint presigned URLs name, when the one this process reaches the
+    # store by is not the one a browser reaches it by.
+    presign_endpoint_url: str | None = None
 
     def __post_init__(self) -> None:
         if not self.bucket:
@@ -134,8 +137,14 @@ class S3ObjectStore(ObjectStore):
             s3={"addressing_style": settings.addressing_style},
             signature_version="s3v4",
         )
-        self._client = (session or boto3.session.Session()).client(
-            "s3", endpoint_url=settings.endpoint_url, config=config
+        session = session or boto3.session.Session()
+        self._client = session.client("s3", endpoint_url=settings.endpoint_url, config=config)
+        # Signs URLs only, it sends no request: SigV4 signs the host, so a URL
+        # for another endpoint needs a client of that endpoint.
+        self._presign_client = (
+            session.client("s3", endpoint_url=settings.presign_endpoint_url, config=config)
+            if settings.presign_endpoint_url and settings.presign_endpoint_url != settings.endpoint_url
+            else self._client
         )
         self._transfer = TransferConfig(
             multipart_threshold=settings.part_size,
@@ -291,14 +300,24 @@ class S3ObjectStore(ObjectStore):
         validate_key(key)
         return await self._head_exists(key)
 
-    async def presign_get(self, key: str, ttl_seconds: int) -> str | None:
+    async def presign_get(
+        self,
+        key: str,
+        ttl_seconds: int,
+        *,
+        content_type: str | None = None,
+        content_disposition: str | None = None,
+    ) -> str | None:
         validate_key(key)
         if ttl_seconds <= 0:
             raise ValueError("ttl_seconds must be positive.")
+        params = {"Bucket": self._bucket, "Key": key}
+        if content_type:
+            params["ResponseContentType"] = content_type
+        if content_disposition:
+            params["ResponseContentDisposition"] = content_disposition
         # Signed locally: no request to the store.
-        return self._client.generate_presigned_url(
-            "get_object", Params={"Bucket": self._bucket, "Key": key}, ExpiresIn=ttl_seconds
-        )
+        return self._presign_client.generate_presigned_url("get_object", Params=params, ExpiresIn=ttl_seconds)
 
     # --- sources ----------------------------------------------------------------
 
