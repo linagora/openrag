@@ -34,6 +34,7 @@ Hybrid BM25:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import math
 import numbers
@@ -383,10 +384,15 @@ async def _prepare_off_loop[T](prepare: Callable[[threading.Event], T]) -> T:
     preparation still waits for a thread drops it unrun. Preparation ends
     before the first write, so a row Milvus would refuse fails the call before
     any batch lands.
+
+    *prepare* runs in a copy of the caller's context, as under
+    :func:`asyncio.to_thread`, so the truncation warnings it logs keep the
+    caller's bound values (the request id, for one).
     """
     cancelled = threading.Event()
+    context = contextvars.copy_context()
     try:
-        return await asyncio.get_running_loop().run_in_executor(_preparation_executor, prepare, cancelled)
+        return await asyncio.get_running_loop().run_in_executor(_preparation_executor, context.run, prepare, cancelled)
     except asyncio.CancelledError:
         cancelled.set()
         raise
