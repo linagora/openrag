@@ -157,170 +157,65 @@ previous release still name the old identifier, so they are refused.
 
 The rest only matters if Chainlit chat history is persisted (`CHAINLIT_DATALAYER_COMPOSE`
 set, see [Chainlit data persistency](/openrag/documentation/chainlit_data_persistency/)).
-Steps 1 and 3 are required, step 2 is optional. Run steps 1 and 2 in the Chainlit
-data-layer database after stopping the previous release and before starting 2.3.6.
-If 2.3.6 has already started, skip them and follow
-[If 2.3.6 already started](#if-236-already-started) instead. Run the queries that
-write lines with `psql -At`, which prints the lines alone, ready to paste.
+Under the previous release, accounts that shared a Chainlit user could open each
+other's threads, and the source links in those threads carry the API token, or in
+OIDC mode the session, they were signed in with. The database does not record
+reliably which accounts shared one, so the two steps below hold every thread from
+before the upgrade and replace every credential:
 
-#### 1. Move aside the users named like the new identifiers
+- Each user starts with an empty chat history. The threads from before the upgrade
+  stay in the database, but no account can open them.
+- Every account needs a new API token, API clients included.
 
-The previous release named Chainlit users after the display name, so a user named
-`openrag-user:<id>` was made by an account whose display name read that. Left in
-place, it would go to account `<id>` at its first login, threads included:
+Run both steps once no instance of the previous release is running, then restart
+OpenRAG. If you can, run them after stopping the previous release and before
+starting 2.3.6.
+
+#### 1. Hold the threads
+
+A Chainlit user named `openrag-user:<id>` goes to account `<id>` at its next login,
+threads included. One may predate 2.3.6: the previous release named Chainlit users
+after the display name, so an account could make one by taking that name, and the
+rename statements this page first gave for 2.3.6 could give an account another's
+threads. And any signed-in user can read a shared thread. Run this in the Chainlit
+data-layer database: it moves those users aside, under a name no login produces,
+and stops sharing every thread:
 
 ```sql
+BEGIN;
 UPDATE "User" SET identifier = 'pre-2.3.6:' || identifier || ':' || id WHERE identifier LIKE 'openrag-user:%';
-```
-
-Run it once, before step 2: run after it, it would also move aside the users step 2
-renamed.
-
-#### 2. Keep the history (optional)
-
-Without this step, each user gets a new Chainlit user at first login, and the
-threads created before the upgrade no longer appear in their history. They stay in
-the database.
-
-This step relies on today's display names and emails: it cannot see a value an
-account had before and changed since. Leaving an account out costs it its history,
-never its access, so leave out any account you are unsure of, or skip the step.
-
-First run this query on the OpenRAG database. It writes one line per account, from
-what Chainlit used before (the display name, else the email, else `User #<id>`) to
-the new identifier. It quotes the values and leaves out two kinds of value: one
-that several accounts share, whose threads cannot be told apart, and one that reads
-like a new identifier, whose user step 1 moved aside.
-
-```sql
-SELECT format('INSERT INTO rename VALUES (%L, %L);', old, 'openrag-user:' || id)
-FROM (SELECT id, old, count(*) OVER (PARTITION BY old) AS n
-      FROM (SELECT id, COALESCE(NULLIF(display_name, ''), NULLIF(email, ''), 'User #' || id) AS old
-            FROM users) u) s
-WHERE n = 1 AND old NOT LIKE 'openrag-user:%' ORDER BY id;
-```
-
-Remove the line of an account whose display name or email changed since its
-threads were created, for example through `OIDC_CLAIM_MAPPING`, which rewrites the
-display name at each login, or an administrator renaming it, and the line of an
-account that holds today a value another account had before. Then run this in the
-Chainlit data-layer database, with the lines in place of the comment:
-
-```sql
-BEGIN;
-CREATE TEMP TABLE rename (old text PRIMARY KEY, new text NOT NULL) ON COMMIT DROP;
--- the lines written by the query above
-UPDATE "User" u SET identifier = r.new FROM rename r
-  WHERE u.identifier = r.old
-    AND COALESCE(u.metadata::jsonb -> 'extra' ->> 'id', substring(r.new FROM 14)) = substring(r.new FROM 14);
+UPDATE "Thread" SET metadata = metadata::jsonb - 'is_shared' - 'shared_at' WHERE metadata::jsonb -> 'is_shared' IS NOT NULL;
 COMMIT;
 ```
 
-The previous release recorded in each Chainlit user the id of the last account
-that signed in as it. A user last signed in as by another account is left as it
-is: its value was shared, or belonged to an account deleted since. Running the
-transaction again changes nothing.
+If 2.3.6 already ran, this also moves aside the users it created, with the threads
+written since the upgrade. Each user gets a new Chainlit user at the next login.
 
-#### 3. Regenerate the exposed API tokens
+#### 2. Replace every API token and sign everyone out
 
-Do this last, after steps 1 and 2 or after the steps of
-[If 2.3.6 already started](#if-236-already-started). When a chat was signed in with
-an API token, which is always the case in token mode and, in OIDC mode, a sign-in
-with an API token instead of the identity provider, its threads keep that token
-in two places: the URL of each PDF, image or media source, and the thread's
-metadata. A token is exposed when its threads sit with a Chainlit user another
-account could open: one named after another account (`openrag-user:<n>`), one
-several accounts signed in as, or one this section held. This query, run in the
-Chainlit data-layer database, writes one line per token and Chainlit user holding
-it, with the id of the last account that signed in as that user. If it returns
-nothing, no thread holds a token.
-
-```sql
-SELECT DISTINCT format('(%L, %L, %L),', u.identifier, u.metadata::jsonb -> 'extra' ->> 'id',
-       encode(sha256(convert_to(x.token, 'UTF8')), 'hex'))
-FROM (SELECT t."userId", substring(e.url FROM '\?token=(.*)$') AS token
-        FROM "Element" e JOIN "Thread" t ON t.id = e."threadId"
-      UNION
-      SELECT "userId", metadata::jsonb ->> 'openrag_api_key' FROM "Thread") x
-JOIN "User" u ON u.id = x."userId"
-WHERE x.token <> '';
-```
-
-Then run this on the OpenRAG database, with the lines in place of the comment and
-the comma after the last one removed. It lists the accounts whose token is
-exposed:
-
-```sql
-WITH v (holder, last_id, token_hash) AS (VALUES
--- the lines written by the query above
-), a AS (
-  SELECT v.holder, v.last_id, u.id FROM v JOIN users u ON u.token = v.token_hash
-), n AS (
-  SELECT holder, count(DISTINCT id) AS accounts FROM a GROUP BY holder
-)
-SELECT DISTINCT a.id FROM a JOIN n USING (holder)
-WHERE CASE WHEN a.holder LIKE 'openrag-user:%' THEN a.holder <> 'openrag-user:' || a.id
-           ELSE n.accounts > 1 OR a.last_id IS DISTINCT FROM a.id::text END
-ORDER BY a.id;
-```
-
-Regenerate the token of each (`POST /users/{id}/regenerate_token`). For two kinds
-of account, OpenRAG writes the configured token back at each start: account 1 when
-`AUTH_TOKEN` is set, and an account listed in `auth.seed_users`. For those, change
-`AUTH_TOKEN` or the seed entry's token instead, then restart. A token regenerated
-since the threads were written no longer matches and is not listed, and the copies
-the threads keep no longer work.
-
-The query only sees what the threads hold. Under the previous release, an account
-could take another's display name for a while, open its threads, and take its own
-back without leaving a trace. If your users could change their display name or
-email, regenerate every account's token to be sure.
-
-#### If 2.3.6 already started
-
-Don't run steps 1 and 2: moving aside would take the Chainlit users 2.3.6 created,
-and the rename would collide with them. Instead, move the threads another account
-could open to a Chainlit user nobody signs in as, then do step 3. The threads stay
-in the database, readable by no one.
-
-**If you started 2.3.6 without step 1**, and did not run the statements below, a
-Chainlit user named `openrag-user:<id>` and created before the upgrade was opened
-by account `<id>` at its first login. List them in the Chainlit data-layer
-database, with `<cutoff>` the time 2.3.6 started. Chainlit writes this column with
-the clock of the OpenRAG container: give that time in the container's time zone,
-UTC unless `TZ` is set there.
-
-```sql
-SELECT identifier FROM "User" WHERE identifier LIKE 'openrag-user:%' AND "createdAt" < '<cutoff>';
-```
-
-**If you ran the rename statements this page first gave for 2.3.6**, an account
-whose display name or email read `openrag-user:<n>`, with `n` a lower id, received
-the threads of account `n`. List those accounts on the OpenRAG database. The query
-reads today's values: also add any account whose value read like that when you ran
-the rename and has changed since.
-
-```sql
-SELECT 'openrag-user:' || id
-FROM (SELECT id, COALESCE(NULLIF(display_name, ''), NULLIF(email, ''), 'User #' || id) AS old
-      FROM users) u
-WHERE old ~ '^openrag-user:[0-9]{1,18}$' AND substring(old FROM 14)::bigint < id
-ORDER BY id;
-```
-
-In both cases, run this in the Chainlit data-layer database for each user listed,
-with its identifier in place of `<listed>` and `<cutoff>` the time 2.3.6 started,
-written as `SELECT LOCALTIMESTAMP;` shows that database's clock, which writes the
-threads' column:
+Run this on the OpenRAG database. It removes the token of every account but
+account 1, and ends every OIDC session:
 
 ```sql
 BEGIN;
-INSERT INTO "User" (identifier, metadata) VALUES ('pre-2.3.6-held:<listed>', '{}');
-UPDATE "Thread" SET "userId" = (SELECT id FROM "User" WHERE identifier = 'pre-2.3.6-held:<listed>')
-  WHERE "userId" = (SELECT id FROM "User" WHERE identifier = '<listed>')
-    AND "createdAt" < '<cutoff>';
+UPDATE users SET token = NULL WHERE id <> 1;
+UPDATE oidc_sessions SET revoked_at = now() WHERE revoked_at IS NULL;
 COMMIT;
 ```
+
+Then:
+
+- Account 1: with `AUTH_TOKEN` set, which OpenRAG writes back to account 1 at each
+  start, set a new value. Without it, regenerate its token
+  (`POST /users/1/regenerate_token`).
+- An account in `auth.seed_users`: OpenRAG writes its configured token back at each
+  start, so change that token.
+- Any other account: regenerate its token when it needs one
+  (`POST /users/{id}/regenerate_token`, as an administrator).
+- Set a new `CHAINLIT_AUTH_SECRET`. Chainlit signs its logins with it, and a login
+  lasts 15 days, restarts included.
+
+Restart OpenRAG. Every chat user signs in again.
 
 ## OpenRAG 2.3.6: credential checks and embedder sync
 
