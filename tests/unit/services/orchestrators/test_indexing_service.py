@@ -9,6 +9,7 @@ import pytest
 from core.config.indexation_pipeline import IndexationPipelineConfig
 from core.config.retrieval_pipeline import RetrievalPipelineConfig
 from core.models.preset import PartitionConfig
+from core.utils import object_keys
 from core.utils.exceptions import (
     AuthError,
     ConfigError,
@@ -18,6 +19,7 @@ from core.utils.exceptions import (
     ValidationError,
 )
 from services.orchestrators.indexing_service import IndexingService
+from services.storage.fs_object_store import FsObjectStore
 
 
 class FakeDocumentRepo:
@@ -245,8 +247,11 @@ class RaceLostPartitionService(FakePartitionService):
         )
 
 
-def _service(*, doc=None, ws=None, disp=None, config=None, partition_service=None, preset_service=None):
+def _service(
+    *, upload_store=None, doc=None, ws=None, disp=None, config=None, partition_service=None, preset_service=None
+):
     kwargs = {
+        "upload_store": upload_store,
         "document_repo": doc or FakeDocumentRepo(),
         "workspace_repo": ws or FakeWorkspaceRepo(),
         "dispatcher": disp or FakeDispatcher(),
@@ -380,6 +385,30 @@ async def test_add_file_uses_precomputed_content_hash_when_deduplication_is_enab
 
 
 @pytest.mark.asyncio
+async def test_add_file_takes_the_size_and_hash_the_store_measured_without_reading_the_file(tmp_path):
+    # The upload routes pass both: the source is not read, and need not be a local file.
+    disp = FakeDispatcher()
+    config = SimpleNamespace(loader=SimpleNamespace(content_deduplication_enabled=True), partitions={})
+    source = str(tmp_path / "originals" / "missing.pdf")
+
+    await _service(disp=disp, config=config).add_file(
+        file_path=source,
+        file_size=2048,
+        file_id="f1",
+        partition="p1",
+        metadata={},
+        sanitized_filename="doc.pdf",
+        original_filename="doc.pdf",
+        user={"id": 7},
+        content_sha256="abc123",
+    )
+
+    md = disp.dispatched[0]["metadata"]
+    assert (md["source"], md["file_size"], md["content_sha256"]) == (source, "2.00 KB", "abc123")
+    assert disp.dispatched[0]["path"] == source
+
+
+@pytest.mark.asyncio
 async def test_add_file_hashes_non_http_input_when_digest_is_not_precomputed(tmp_path):
     f = tmp_path / "doc.txt"
     f.write_text("hello world")
@@ -408,14 +437,16 @@ async def test_add_file_hashes_non_http_input_when_digest_is_not_precomputed(tmp
 async def test_add_file_refuses_a_pdf_no_loader_can_open_before_queueing_it(tmp_path, pdf_samples, sample, code):
     """A client gets the 422 now; before, the task was queued and failed once a
     worker reached it, as an untyped error naming the server path (#1490)."""
-    f = tmp_path / "a1b2c3_report.pdf"
-    f.write_bytes(getattr(pdf_samples, sample))
+    store = FsObjectStore(tmp_path)
+    key = object_keys.upload_key(object_keys.new_upload_id(), ".pdf")
+    await store.put_bytes(key, getattr(pdf_samples, sample))
     disp = FakeDispatcher()
-    svc = _service(disp=disp)
+    svc = _service(disp=disp, upload_store=store)
 
     with pytest.raises(InvalidDocumentError) as raised:
         await svc.add_file(
-            file_path=str(f),
+            file_path=store.source_for(key),
+            file_size=1,
             file_id="f1",
             partition="p1",
             metadata={},
@@ -432,13 +463,15 @@ async def test_add_file_refuses_a_pdf_no_loader_can_open_before_queueing_it(tmp_
 @pytest.mark.asyncio
 async def test_add_file_queues_a_pdf_a_loader_can_open(tmp_path, pdf_samples, sample):
     """``tail_cut`` is refused by pdfium but read by PyMuPDF, the default loader."""
-    f = tmp_path / "a1b2c3_report.pdf"
-    f.write_bytes(getattr(pdf_samples, sample))
+    store = FsObjectStore(tmp_path)
+    key = object_keys.upload_key(object_keys.new_upload_id(), ".pdf")
+    await store.put_bytes(key, getattr(pdf_samples, sample))
     disp = FakeDispatcher()
-    svc = _service(disp=disp)
+    svc = _service(disp=disp, upload_store=store)
 
     await svc.add_file(
-        file_path=str(f),
+        file_path=store.source_for(key),
+        file_size=1,
         file_id="f1",
         partition="p1",
         metadata={},

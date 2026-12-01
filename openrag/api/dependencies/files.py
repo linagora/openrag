@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import os
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -8,18 +9,34 @@ from typing import Any
 import aiofiles
 from core.indexing import validators as core_validators
 from core.models.document import Document
-from core.utils import consts
+from core.ports.object_store import ObjectStore
+from core.utils import consts, object_keys
 from core.utils.exceptions import ValidationError
 from core.utils.filename import make_unique_filename
+from core.utils.logging import get_logger
 from di.providers import get_config
 from fastapi import Depends, Form, UploadFile
 
 FORBIDDEN_CHARS_IN_FILE_ID = set("/")
 
+logger = get_logger()
+
 
 @dataclass(frozen=True, slots=True)
 class SavedUpload:
     path: Path
+    sha256: str
+    size_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class StoredUpload:
+    """An upload written to the object store."""
+
+    key: str
+    # What the catalog row records for it: the store maps it back to ``key``
+    # (decision D14 in docs/indexing_refactor_decisions.md).
+    source: str
     sha256: str
     size_bytes: int
 
@@ -77,6 +94,88 @@ async def validate_file_format(
     return file
 
 
+async def store_upload(
+    file: UploadFile,
+    store: ObjectStore,
+    *,
+    partition: str,
+    file_id: str,
+    keep_original: bool,
+    mimetype: str | None = None,
+    chunk_size: int = consts.FILE_READ_CHUNK_SIZE,
+) -> StoredUpload:
+    """Write an upload to ``store`` under a fresh key, hashing it on the way.
+
+    With ``keep_original`` (``SAVE_UPLOADED_FILES``) the key is
+    ``originals/{partition}/{file_id}/{upload_id}{suffix}``, otherwise
+    ``uploads/{upload_id}{suffix}``, deleted once its job settles. A fresh
+    upload id per call means a replace never overwrites the object a running
+    job reads. The suffix is the one the file is parsed as (``report`` sent as
+    ``application/pdf`` is stored as ``….pdf``), so a path-based parser opens
+    the stored file itself.
+
+    The object carries no metadata: the catalog keeps the filename (decision
+    D15 in ``docs/indexing_refactor_decisions.md``).
+
+    Refused before the body is read: a missing filename, and a partition or
+    file id no key can hold (400). Over the size cap, 413, and the store keeps
+    nothing.
+    """
+    basename = _upload_basename(file)
+    suffix = Document.type_suffix(basename, mimetype)
+    upload_id = object_keys.new_upload_id()
+    # Built either way, so an id too long for a key is refused whatever
+    # SAVE_UPLOADED_FILES says: a copy of the file would need one.
+    original = object_keys.original_key(partition, file_id, upload_id, suffix)
+    key = original if keep_original else object_keys.upload_key(upload_id, suffix)
+    info = await store.put_stream(key, _bounded_chunks(file, chunk_size))
+    return StoredUpload(key=key, source=store.source_for(key), sha256=info.sha256, size_bytes=info.size)
+
+
+async def discard_upload(store: ObjectStore, key: str) -> None:
+    """Delete an upload no task will read. Best effort: a failure is logged.
+
+    Shielded, so a request cancelled meanwhile (a client that went away)
+    still deletes it.
+    """
+    deleting = asyncio.ensure_future(store.delete(key))
+    deleting.add_done_callback(lambda task: _log_discard_failure(task, key))
+    try:
+        await asyncio.shield(deleting)
+    except (Exception, asyncio.CancelledError):  # noqa: BLE001 - logged by the callback; the caller's error wins
+        pass
+
+
+def _log_discard_failure(task: asyncio.Future, key: str) -> None:
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.bind(key=key, error=str(exc)).warning("Could not delete a rejected upload; the orphan script finds it.")
+
+
+def _upload_basename(file: UploadFile) -> str:
+    raw_filename = file.filename or ""
+    basename = raw_filename.replace("\\", "/").split("/")[-1].strip()
+    if not basename:
+        raise ValidationError("Uploaded file must have a filename.", status_code=400)
+    return basename
+
+
+async def _bounded_chunks(file: UploadFile, chunk_size: int) -> AsyncIterator[bytes]:
+    """The body of ``file``, raising 413 once it passes the size cap."""
+    max_bytes = _max_upload_size_bytes()
+    total = 0
+    while chunk := await file.read(chunk_size):
+        total += len(chunk)
+        if max_bytes > 0 and total > max_bytes:
+            raise ValidationError(
+                f"File exceeds the maximum allowed size of {max_bytes // (1024 * 1024)} MB.",
+                status_code=413,
+            )
+        yield chunk
+
+
 async def save_file_to_disk(
     file: UploadFile,
     dest_dir: Path,
@@ -126,10 +225,7 @@ async def _save_file_to_disk(
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest_dir = dest_dir.resolve()
 
-    raw_filename = file.filename or ""
-    safe_basename = raw_filename.replace("\\", "/").split("/")[-1].strip()
-    if not safe_basename:
-        raise ValidationError("Uploaded file must have a filename.", status_code=400)
+    safe_basename = _upload_basename(file)
 
     filename = make_unique_filename(safe_basename) if with_random_prefix else safe_basename
     # Stored under the suffix it is parsed as: ``report`` sent as

@@ -5,7 +5,7 @@ existence/workspace checks, and task dispatch. Indexing jobs are routed
 through :class:`~core.indexing.dispatcher.IndexingDispatcher` so this
 service stays Ray-free.
 
-The thin router keeps HTTP transport only: file save to disk (IO),
+The thin router keeps HTTP transport only: the upload's write to the store,
 ``request.url_for`` link building, the shared ``Depends`` auth wrappers,
 and the guards whose exact ``{"detail": ...}`` body the legacy endpoints
 returned via ``HTTPException``.
@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from core.embeddings.embedder import Embedder
     from core.indexing.dispatcher import IndexingDispatcher
     from core.ports.document_repo import DocumentRepository
+    from core.ports.object_store import ObjectStore
     from core.ports.workspace_repo import WorkspaceRepository
     from services.orchestrators.preset_service import PresetService
 
@@ -101,6 +102,7 @@ class IndexingService:
         partition_service: PartitionService | None = None,
         preset_service: PresetService | None = None,
         embedder_factory: Callable[[str], Embedder] | None = None,
+        upload_store: ObjectStore | None = None,
     ) -> None:
         self._document_repo = document_repo
         self._workspace_repo = workspace_repo
@@ -109,6 +111,15 @@ class IndexingService:
         self._partition_service = partition_service
         self._preset_service = preset_service
         self._embedder_factory = embedder_factory
+        self._upload_store = upload_store
+
+    async def _ensure_pdf_opens(self, source: str) -> None:
+        """Check a PDF upload opens, through a local copy when the store keeps it elsewhere."""
+        key = self._upload_store.key_for_source(source) if self._upload_store is not None else None
+        if key is None:
+            return
+        async with self._upload_store.local_copy(key) as local:
+            await asyncio.to_thread(check_pdf_opens, local)
 
     # ------------------------------------------------------------------
     # Lookups (used by the thin router for its byte-identical guards)
@@ -140,10 +151,13 @@ class IndexingService:
         sanitized_filename: str,
         original_filename: str | None,
         content_sha256: str | None,
+        file_size: int | None = None,
     ) -> dict:
         """Assemble the indexing metadata exactly as the legacy router did.
 
         The keys added below must match ``UPLOAD_METADATA_SERVER_KEYS`` exactly.
+        *file_size* is the size the store measured while writing the upload;
+        without it, the file at *file_path* is read for it.
         """
         metadata, dropped = strip_protected_metadata(metadata)
         if dropped:
@@ -155,8 +169,9 @@ class IndexingService:
                 "original_filename": original_filename,
             }
         )
-        file_stat = Path(file_path).stat()
-        metadata["file_size"] = _human_readable_size(file_stat.st_size)
+        if file_size is None:
+            file_size = Path(file_path).stat().st_size
+        metadata["file_size"] = _human_readable_size(file_size)
         metadata["file_id"] = file_id
         metadata["content_sha256"] = content_sha256
         metadata.update(extract_temporal_fields(metadata, temporal_fields=TEMPORAL_FIELDS))
@@ -310,6 +325,7 @@ class IndexingService:
         sanitized_filename: str,
         original_filename: str | None,
         user: dict | None,
+        file_size: int | None = None,
         workspace_ids: list[str] | None = None,
         replace: bool = False,
         content_sha256: str | None = None,
@@ -318,6 +334,10 @@ class IndexingService:
         task_id: str | None = None,
     ) -> str:
         """Assemble metadata and queue an (re)indexing job; return its task id.
+
+        *file_path* is the upload's ``source``; *file_size* and
+        *content_sha256* are what the store measured while writing it, and are
+        read from *file_path* only when not given.
 
         Workspace association happens inside the worker's ``add_file``
         after a successful index — the router only pre-validates the ids.
@@ -330,11 +350,11 @@ class IndexingService:
         Raises ``InvalidDocumentError`` (422) for a PDF that no PDF loader can
         open, before anything is queued.
         """
-        if Path(file_path).suffix.lower() == ".pdf":
-            # The upload is saved under the suffix it is parsed as. A PDF no
-            # loader can open is refused now, with a 422, rather than queued to
-            # fail once a worker reaches it; the caller deletes the file.
-            await asyncio.to_thread(check_pdf_opens, file_path)
+        if file_path.lower().endswith(".pdf"):
+            # A PDF no loader can open is refused now, with a 422, rather than
+            # queued to fail once a worker reaches it; the caller discards the
+            # upload.
+            await self._ensure_pdf_opens(file_path)
         if self._deduplication_enabled() and content_sha256 is None:
             content_sha256 = await asyncio.to_thread(_sha256_file, file_path)
         if not self._deduplication_enabled():
@@ -347,6 +367,7 @@ class IndexingService:
             sanitized_filename=sanitized_filename,
             original_filename=original_filename,
             content_sha256=content_sha256,
+            file_size=file_size,
         )
         dispatched_task_id: str | None = None
         worker_may_run = False

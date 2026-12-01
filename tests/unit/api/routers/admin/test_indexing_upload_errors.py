@@ -1,12 +1,14 @@
-"""The add-file route must surface upload-rejection status codes.
+"""The add-file and replace routes: where the upload goes, and what a rejection leaves.
 
-``save_file_to_disk`` raises ``ValidationError`` (e.g. 413 for an oversize
-upload) which is an ``OpenRAGError``. Regression guard: the route's broad
-``except Exception`` must not mask that as a 500 — the OpenRAGError handler
-should map it to its real status.
+``store_upload`` raises ``ValidationError`` (e.g. 413 for an oversize upload)
+which is an ``OpenRAGError``. Regression guard: the route's broad ``except
+Exception`` must not mask that as a 500 — the OpenRAGError handler should map
+it to its real status. A store that fails is a generic 500 that names no path.
 """
 
+import hashlib
 import io
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -15,11 +17,13 @@ from api.dependencies.auth import check_user_file_quota, require_partition_edito
 from api.dependencies.files import validate_file_format, validate_file_id, validate_metadata
 from api.error_handlers import register_error_handlers
 from api.routers.admin.indexing import router as indexer_router
-from core.utils.exceptions import ConflictError, mark_indexing_worker_may_be_running
-from di.providers import get_auth_service, get_config, get_indexing_service, get_job_service
+from core.utils import object_keys
+from core.utils.exceptions import ConflictError, ObjectStoreError, mark_indexing_worker_may_be_running
+from di.providers import get_auth_service, get_config, get_indexing_service, get_job_service, get_upload_store
 from fastapi import FastAPI, UploadFile
 from services.orchestrators.auth_service import AuthService
 from services.orchestrators.indexing_service import IndexingService
+from services.storage.fs_object_store import FsObjectStore
 
 
 class _FakeIndexingService:
@@ -59,6 +63,21 @@ class _DispatchFailureService(_FakeIndexingService):
         raise RuntimeError("dispatcher unavailable")
 
 
+class _RecordingService(_FakeIndexingService):
+    """Queues the task and records what the route handed it."""
+
+    def __init__(self, *, exists: bool = False) -> None:
+        self.exists = exists
+        self.calls: list[dict] = []
+
+    async def file_exists(self, file_id: str, partition: str) -> bool:
+        return self.exists
+
+    async def add_file(self, **kwargs):
+        self.calls.append(kwargs)
+        return "task-1"
+
+
 class _ExistingFileService(_FakeIndexingService):
     def __init__(self) -> None:
         super().__init__()
@@ -89,6 +108,18 @@ def _empty_metadata() -> dict:
     return {}
 
 
+def _stored(tmp_path) -> list[str]:
+    """Uploads left in the data directory, the store's hidden metadata files left out."""
+    root = tmp_path / "data"
+    if not root.exists():
+        return []
+    return sorted(
+        str(p.relative_to(root))
+        for p in root.rglob("*")
+        if p.is_file() and not any(part.startswith(".") for part in p.relative_to(root).parts)
+    )
+
+
 def _build_app(
     tmp_path,
     monkeypatch,
@@ -96,8 +127,10 @@ def _build_app(
     *,
     service=None,
     deduplication_enabled=True,
+    save_uploaded_files=True,
     user=None,
     job_service=None,
+    store=None,
     filename="big.bin",
     max_upload_bytes=8,
 ) -> FastAPI:
@@ -110,7 +143,9 @@ def _build_app(
 
     cfg = SimpleNamespace(
         paths=SimpleNamespace(data_dir=str(tmp_path / "data")),
-        loader=SimpleNamespace(content_deduplication_enabled=deduplication_enabled),
+        loader=SimpleNamespace(
+            content_deduplication_enabled=deduplication_enabled, save_uploaded_files=save_uploaded_files
+        ),
         server=SimpleNamespace(preferred_url_scheme="http"),
     )
 
@@ -123,6 +158,8 @@ def _build_app(
     app.dependency_overrides[check_user_file_quota] = lambda: None
     app.dependency_overrides[get_config] = lambda: cfg
     app.dependency_overrides[get_indexing_service] = lambda: service or _FakeIndexingService()
+    upload_store = store or FsObjectStore(tmp_path / "data")
+    app.dependency_overrides[get_upload_store] = lambda: upload_store
     return app
 
 
@@ -150,12 +187,16 @@ async def test_an_unreadable_pdf_is_refused_with_422_and_nothing_is_queued(
 ):
     """A truncated PDF used to be queued, then fail in the parser (#1490)."""
     dispatcher = _RecordingDispatcher()
-    service = IndexingService(document_repo=_CatalogOf(exists=exists), workspace_repo=None, dispatcher=dispatcher)
+    store = FsObjectStore(tmp_path / "data")
+    service = IndexingService(
+        document_repo=_CatalogOf(exists=exists), workspace_repo=None, dispatcher=dispatcher, upload_store=store
+    )
     app = _build_app(
         tmp_path,
         monkeypatch,
         content=pdf_samples.truncated,
         service=service,
+        store=store,
         filename="report.pdf",
         max_upload_bytes=0,
     )
@@ -167,7 +208,7 @@ async def test_an_unreadable_pdf_is_refused_with_422_and_nothing_is_queued(
     assert resp.status_code == 422
     assert resp.json()["detail"] == "[INVALID_PDF]: The PDF could not be opened: the file is corrupt or truncated."
     assert dispatcher.dispatched == []
-    assert list((tmp_path / "data").iterdir()) == []
+    assert _stored(tmp_path) == []
 
 
 @pytest.mark.asyncio
@@ -206,7 +247,7 @@ async def test_add_file_duplicate_content_returns_409_and_removes_upload(tmp_pat
 
     assert resp.status_code == 409
     assert resp.json()["extra"]["existing_file_id"] == "existing-file"
-    assert list((tmp_path / "data").iterdir()) == []
+    assert _stored(tmp_path) == []
 
 
 @pytest.mark.asyncio
@@ -222,7 +263,7 @@ async def test_add_file_already_indexing_returns_409_pointing_at_the_running_tas
     extra = resp.json()["extra"]
     assert extra["existing_task_id"] == "task-running"
     assert extra["task_status_url"].endswith("/task/task-running")
-    assert list((tmp_path / "data").iterdir()) == []
+    assert _stored(tmp_path) == []
 
 
 @pytest.mark.parametrize(
@@ -336,35 +377,22 @@ async def test_add_file_dispatch_failure_removes_upload(tmp_path, monkeypatch):
         resp = await client.post("/indexer/partition/p1/file/f1", data={"_": "1"})
 
     assert resp.status_code == 500
-    assert list((tmp_path / "data").iterdir()) == []
+    assert _stored(tmp_path) == []
 
 
 @pytest.mark.parametrize(
-    ("deduplication_enabled", "save_function"),
-    [
-        (True, "save_file_to_disk_with_sha256"),
-        (False, "save_file_to_disk"),
-    ],
+    "error",
+    [OSError("private path: /srv/openrag/data"), ObjectStoreError("Filesystem error on 'originals/x': No space.")],
+    ids=["unexpected", "store-error"],
 )
 @pytest.mark.asyncio
-async def test_put_file_save_failure_returns_safe_error(
-    tmp_path,
-    monkeypatch,
-    deduplication_enabled,
-    save_function,
-):
-    async def fail_save(*_args, **_kwargs):
-        raise OSError("private path: /srv/openrag/data")
+async def test_put_file_store_failure_returns_safe_error(tmp_path, monkeypatch, error):
+    async def fail_store(*_args, **_kwargs):
+        raise error
 
-    monkeypatch.setattr(f"api.routers.admin.indexing.{save_function}", fail_save)
+    monkeypatch.setattr("api.routers.admin.indexing.store_upload", fail_store)
     service = _ExistingFileService()
-    app = _build_app(
-        tmp_path,
-        monkeypatch,
-        content=b"replacement",
-        service=service,
-        deduplication_enabled=deduplication_enabled,
-    )
+    app = _build_app(tmp_path, monkeypatch, content=b"replacement", service=service)
     transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
 
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
@@ -372,8 +400,71 @@ async def test_put_file_save_failure_returns_safe_error(
 
     assert resp.status_code == 500
     assert resp.json() == {"detail": "Failed to save uploaded file."}
-    assert "private path" not in resp.text
+    assert "private path" not in resp.text and "originals" not in resp.text
     assert service.dispatched is False
+
+
+@pytest.mark.parametrize("method", ["post", "put"])
+@pytest.mark.parametrize("deduplication_enabled", [True, False])
+@pytest.mark.asyncio
+async def test_an_upload_is_stored_as_its_original_and_handed_to_the_task_by_source(
+    tmp_path, monkeypatch, method, deduplication_enabled
+):
+    service = _RecordingService(exists=method == "put")
+    app = _build_app(
+        tmp_path,
+        monkeypatch,
+        content=b"%PDF-1",
+        service=service,
+        filename="report.pdf",
+        deduplication_enabled=deduplication_enabled,
+    )
+    transport = httpx.ASGITransport(app=app)
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        resp = await getattr(client, method)("/indexer/partition/p1/file/f1", data={"_": "1"})
+
+    assert resp.status_code == (201 if method == "post" else 202)
+    (key,) = _stored(tmp_path)
+    parsed = object_keys.parse_key(key)
+    assert (parsed.prefix, parsed.partition, parsed.file_id, parsed.suffix) == ("originals", "p1", "f1", ".pdf")
+    (call,) = service.calls
+    assert call["file_path"] == str((tmp_path / "data").resolve() / key)
+    assert Path(call["file_path"]).read_bytes() == b"%PDF-1"
+    assert call["file_size"] == 6
+    # Always measured: the service drops it when deduplication is off.
+    assert call["content_sha256"] == hashlib.sha256(b"%PDF-1").hexdigest()
+
+
+@pytest.mark.asyncio
+async def test_an_upload_not_kept_after_indexing_is_stored_under_uploads(tmp_path, monkeypatch):
+    service = _RecordingService()
+    app = _build_app(
+        tmp_path, monkeypatch, content=b"%PDF-1", service=service, filename="report.pdf", save_uploaded_files=False
+    )
+    transport = httpx.ASGITransport(app=app)
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        resp = await client.post("/indexer/partition/p1/file/f1", data={"_": "1"})
+
+    assert resp.status_code == 201
+    (key,) = _stored(tmp_path)
+    assert object_keys.parse_key(key).prefix == "uploads"
+    assert service.calls[0]["file_path"] == str((tmp_path / "data").resolve() / key)
+
+
+@pytest.mark.asyncio
+async def test_a_file_id_no_key_can_hold_is_400_and_nothing_is_stored(tmp_path, monkeypatch):
+    service = _RecordingService()
+    app = _build_app(tmp_path, monkeypatch, content=b"%PDF-1", service=service, filename="report.pdf")
+    app.dependency_overrides[validate_file_id] = lambda: "f" * 192
+    transport = httpx.ASGITransport(app=app)
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        resp = await client.post("/indexer/partition/p1/file/" + "f" * 192, data={"_": "1"})
+
+    assert resp.status_code == 400
+    assert _stored(tmp_path) == [] and service.calls == []
 
 
 class _UnknownOutcomeService(_FakeIndexingService):
@@ -407,7 +498,7 @@ async def test_add_file_keeps_upload_when_worker_may_still_be_running(tmp_path, 
         resp = await client.post("/indexer/partition/p1/file/f1", data={"_": "1"})
 
     assert resp.status_code == 500
-    assert len(list((tmp_path / "data").iterdir())) == 1
+    assert len(_stored(tmp_path)) == 1
 
 
 @pytest.mark.asyncio
@@ -419,7 +510,7 @@ async def test_put_file_keeps_upload_when_worker_may_still_be_running(tmp_path, 
         resp = await client.put("/indexer/partition/p1/file/f1", data={"_": "1"})
 
     assert resp.status_code == 500
-    assert len(list((tmp_path / "data").iterdir())) == 1
+    assert len(_stored(tmp_path)) == 1
 
 
 @pytest.mark.asyncio
@@ -432,4 +523,4 @@ async def test_add_file_being_deleted_returns_409_and_removes_upload(tmp_path, m
 
     assert resp.status_code == 409
     assert resp.json()["detail"].startswith("[DOCUMENT_DELETE_IN_PROGRESS]")
-    assert list((tmp_path / "data").iterdir()) == []
+    assert _stored(tmp_path) == []
