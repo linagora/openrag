@@ -639,6 +639,17 @@ async def test_index_url_rejects_non_http_scheme():
 
 
 @pytest.mark.asyncio
+async def test_index_url_refuses_an_id_too_long_for_a_key_before_making_the_partition():
+    parts = FakePartitions(exists=False, partition_exists=False)
+    with pytest.raises(ValidationError) as raised:
+        await _service(partitions=parts).index_url(
+            url="https://x/y.pdf", partition="newpart", file_id="x" * 192, allowed_partitions=["other"], user_id=7
+        )
+    assert raised.value.status_code == 400
+    assert parts.created == []
+
+
+@pytest.mark.asyncio
 async def test_index_url_existing_file_raises(monkeypatch):
     parts = FakePartitions(exists=True)
     with pytest.raises(FileExistsError):

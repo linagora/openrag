@@ -570,6 +570,9 @@ class MCPService:
         # auto-create), so a blocked URL or bad id never leaves an empty
         # partition behind.
         self._validate_file_id(file_id)
+        # An id too long for a key is refused here too, before the partition
+        # is made; the key itself is built once the suffix is known.
+        object_keys.original_key(partition, file_id, object_keys.new_upload_id())
         # SSRF guard: reject non-http(s) and any host resolving to a
         # loopback/private/link-local/reserved range (cloud metadata, internal
         # services). Redirect hops are re-validated inside _safe_download.
