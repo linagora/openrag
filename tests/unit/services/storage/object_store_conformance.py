@@ -481,6 +481,47 @@ class ObjectStoreConformance:
         with pytest.raises(ValueError):
             await store.presign_get(original(), ttl)
 
+    # --- listing ---------------------------------------------------------------------
+
+    async def test_a_listing_finds_the_objects_under_its_prefix_and_only_them(self, store):
+        from datetime import UTC, datetime, timedelta
+
+        kept = {
+            "originals": [original(), original(".docx", file_id="other"), keys.markdown_sidecar_key(original())],
+            "uploads": [keys.upload_key(keys.new_upload_id(), ".txt")],
+            "tmp": [keys.tmp_key(".pdf")],
+            "legacy": [keys.legacy_key("1713700000000_a1b2_report.pdf"), keys.legacy_key("old/b.pdf")],
+        }
+        before = datetime.now(UTC) - timedelta(minutes=5)
+        for prefix_keys in kept.values():
+            for key in prefix_keys:
+                # With metadata: what a store keeps beside an object is not listed.
+                await store.put_bytes(key, key.encode(), {"origin": "test"})
+
+        for prefix, prefix_keys in kept.items():
+            listed = [item async for item in store.list_objects(prefix)]
+            assert sorted(item.key for item in listed) == sorted(prefix_keys)
+            for item in listed:
+                assert item.size == len(item.key.encode())
+                assert before <= item.modified <= datetime.now(UTC) + timedelta(minutes=5)
+
+    async def test_a_listing_skips_a_deleted_object(self, store):
+        kept, gone = original(), original()
+        await store.put_bytes(kept, b"x")
+        await store.put_bytes(gone, b"x")
+        await store.delete(gone)
+
+        assert [item.key async for item in store.list_objects("originals")] == [kept]
+
+    async def test_an_empty_prefix_lists_nothing(self, store):
+        assert [item async for item in store.list_objects("uploads")] == []
+
+    @pytest.mark.parametrize("prefix", ["", "originals/", "other", "originals/docs"])
+    async def test_a_listing_is_of_one_key_prefix(self, store, prefix):
+        with pytest.raises(ValueError):
+            async for _ in store.list_objects(prefix):
+                pass
+
     # --- sources -----------------------------------------------------------------------
 
     @pytest.mark.parametrize(

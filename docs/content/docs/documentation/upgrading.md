@@ -298,6 +298,7 @@ whole file instead of a multipart answer, which was sent cut short; a single
 range, as media players send, is served as before.
 
 `scripts/find_orphan_originals.py` lists the files under the new directories too.
+Its summary names the store it read (`store`) instead of `data_dir`.
 
 The parser pools are named `MarkerPool-v2`, `DoclingPool-v2`, `WhisperPool-v2`
 and `WhisperActor-v2`: they read an upload from the store by its key, on the

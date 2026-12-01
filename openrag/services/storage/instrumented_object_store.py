@@ -27,7 +27,7 @@ from core.observability.object_store_metrics import (
     record_object_store_call,
     start_object_store_series,
 )
-from core.ports.object_store import ByteRange, ObjectInfo, ObjectStore
+from core.ports.object_store import ByteRange, ListedObject, ObjectInfo, ObjectStore
 from core.utils.exceptions import ObjectNotFoundError, ValidationError
 
 _T = TypeVar("_T")
@@ -122,10 +122,29 @@ class InstrumentedObjectStore(ObjectStore):
             ),
         )
 
+    async def list_objects(self, prefix: str) -> AsyncIterator[ListedObject]:
+        # One call: the whole listing, however many requests it takes. A caller
+        # that stops reading ends it as a success.
+        start = time.perf_counter()
+        outcome = "success"
+        try:
+            async for listed in self._inner.list_objects(prefix):
+                yield listed
+        except GeneratorExit:
+            raise
+        except BaseException as exc:
+            outcome = _outcome(exc, False)
+            raise
+        finally:
+            self._record("list_objects", outcome, start)
+
     # --- sources: no I/O, nothing to record ------------------------------------------
 
     def source_for(self, key: str) -> str:
         return self._inner.source_for(key)
+
+    def sources_for(self, key: str) -> list[str]:
+        return self._inner.sources_for(key)
 
     def key_for_source(self, source: str) -> str | None:
         return self._inner.key_for_source(source)

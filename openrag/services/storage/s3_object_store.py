@@ -58,11 +58,19 @@ import botocore.config
 from boto3.s3.transfer import TransferConfig
 from botocore.exceptions import BotoCoreError, ClientError
 from core.observability.object_store_metrics import set_object_store_temp_bytes
-from core.ports.object_store import RESERVED_METADATA_PREFIX, ByteRange, ObjectInfo, ObjectStore, validate_metadata
+from core.ports.object_store import (
+    RESERVED_METADATA_PREFIX,
+    ByteRange,
+    ListedObject,
+    ObjectInfo,
+    ObjectStore,
+    check_listing_prefix,
+    validate_metadata,
+)
 from core.utils import consts
-from core.utils.exceptions import InvalidByteRangeError, ObjectNotFoundError, ObjectStoreError
+from core.utils.exceptions import InvalidByteRangeError, InvalidObjectKeyError, ObjectNotFoundError, ObjectStoreError
 from core.utils.logging import get_logger
-from core.utils.object_keys import LEGACY, key_for_path, parse_key, validate_key, validate_suffix
+from core.utils.object_keys import LEGACY, key_for_path, parse_key, path_for_key, validate_key, validate_suffix
 
 logger = get_logger()
 
@@ -319,7 +327,30 @@ class S3ObjectStore(ObjectStore):
         # Signed locally: no request to the store.
         return self._presign_client.generate_presigned_url("get_object", Params=params, ExpiresIn=ttl_seconds)
 
+    async def list_objects(self, prefix: str) -> AsyncIterator[ListedObject]:
+        check_listing_prefix(prefix)
+        params: dict[str, Any] = {"Bucket": self._bucket, "Prefix": f"{prefix}/"}
+        while True:
+            page = await self._call(prefix, self._client.list_objects_v2, **params)
+            for item in page.get("Contents", ()):
+                try:
+                    key = validate_key(item["Key"])
+                except InvalidObjectKeyError:
+                    # Not written through the port.
+                    continue
+                yield ListedObject(key, int(item["Size"]), item["LastModified"])
+            if not page.get("IsTruncated"):
+                return
+            params["ContinuationToken"] = page["NextContinuationToken"]
+
     # --- sources ----------------------------------------------------------------
+
+    def sources_for(self, key: str) -> list[str]:
+        sources = super().sources_for(key)
+        if self._legacy_root is not None:
+            # The path a row recorded under data_dir before the store moved here.
+            sources.append(str(path_for_key(key, self._legacy_root)))
+        return sources
 
     def key_for_source(self, source: str) -> str | None:
         key = super().key_for_source(source)
