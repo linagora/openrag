@@ -6,10 +6,12 @@ stopped before it ended, and a failed job's ``.md`` copy with
 no row references. :func:`scan_orphan_originals` lists them and, with
 ``delete``, removes them.
 
-Only uploads are considered: regular files directly under ``data_dir`` whose
-name carries the prefix every upload gets (``1713700000000_a1b2_report.pdf``),
-``.md`` copies included. Anything else there, subdirectories included, is
-never listed.
+Only uploads are considered, ``.md`` copies included: every object the upload
+store wrote under ``originals/``, ``uploads/`` and ``tmp/`` (its key read back
+from the path; the store's hidden metadata and temporary files are not
+objects), and, from before the store, the regular files directly under
+``data_dir`` whose name carries the prefix every upload got
+(``1713700000000_a1b2_report.pdf``). Anything else there is never listed.
 
 Four rules keep the delete safe:
 
@@ -40,8 +42,10 @@ import time
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from stat import S_ISREG
 from typing import TYPE_CHECKING, Any
 
+from core.utils.object_keys import ORIGINALS, TMP, UPLOADS, key_for_path
 from services.storage.fs_object_store import FsObjectStore
 from services.storage.originals import DEFAULT_BATCH_SIZE, MARKDOWN_SUFFIX, OriginalsCleaner
 
@@ -149,18 +153,37 @@ async def scan_orphan_originals(
 
 
 def _uploads_by_age(root: Path, cutoff: float) -> tuple[list[tuple[Path, os.stat_result]], list[str]]:
-    """The uploads directly under ``root`` modified before ``cutoff``, and the younger ones."""
+    """The uploads under ``root`` modified before ``cutoff``, and the younger ones."""
     aged: list[tuple[Path, os.stat_result]] = []
     young: list[str] = []
+
+    def sort(path: str, stat: os.stat_result) -> None:
+        if stat.st_mtime > cutoff:
+            young.append(path)
+        else:
+            aged.append((Path(path), stat))
+
+    # Stored before the object store: directly under root, named like an upload.
     with os.scandir(root) as entries:
         for entry in entries:
-            if not UPLOAD_NAME.match(entry.name) or not entry.is_file(follow_symlinks=False):
-                continue
-            stat = entry.stat(follow_symlinks=False)
-            if stat.st_mtime > cutoff:
-                young.append(entry.path)
-            else:
-                aged.append((Path(entry.path), stat))
+            if UPLOAD_NAME.match(entry.name) and entry.is_file(follow_symlinks=False):
+                sort(entry.path, entry.stat(follow_symlinks=False))
+    # Stored by the object store: every key under its prefixes. A symlinked
+    # prefix or directory is not followed.
+    for prefix in (ORIGINALS, UPLOADS, TMP):
+        top = root / prefix
+        if top.is_symlink() or not top.is_dir():
+            continue
+        for directory, subdirectories, names in os.walk(top):
+            subdirectories[:] = [name for name in subdirectories if not name.startswith(".")]
+            for name in names:
+                path = os.path.join(directory, name)
+                # Hidden names are the store's metadata and temporary files.
+                if name.startswith(".") or key_for_path(path, root) is None:
+                    continue
+                stat = os.lstat(path)
+                if S_ISREG(stat.st_mode):
+                    sort(path, stat)
     aged.sort(key=lambda item: item[0])
     return aged, young
 
