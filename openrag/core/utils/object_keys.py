@@ -33,6 +33,10 @@ How a key is made safe:
 
 A key can also name the markdown copy of a parse: ``{key}.md``
 (:func:`markdown_sidecar_key`).
+
+Under a filesystem root, the object of ``originals/…`` is the file at
+``{root}/originals/…`` and the object of ``legacy/{path}`` the file at
+``{root}/{path}``. :func:`key_for_path` reads a key back from such a path.
 """
 
 from __future__ import annotations
@@ -150,6 +154,31 @@ def legacy_key_for_source(source: str | PurePath, data_dir: str | PurePath) -> s
         return legacy_key(relative)
     except InvalidObjectKeyError:
         return None
+
+
+def key_for_path(path: str | PurePath, root: str | PurePath) -> str | None:
+    """The key of the object a filesystem store under ``root`` keeps at ``path``, or ``None``.
+
+    A path under ``originals/``, ``uploads/`` or ``tmp/`` is that key, if this
+    module could have built it. Any other path under ``root`` is a file stored
+    before the object store: its ``legacy/`` key. ``None`` for a path outside
+    ``root``, one under ``legacy/`` (which holds no file: ``legacy/x`` is the
+    file at ``x``), or one no key names. Lexical, like
+    :func:`legacy_key_for_source`.
+    """
+    try:
+        relative = PurePosixPath(path).relative_to(PurePosixPath(root))
+    except ValueError:
+        return None
+    if not relative.parts:
+        return None
+    if relative.parts[0] in PREFIXES - {LEGACY}:
+        try:
+            return validate_key(relative.as_posix())
+        except InvalidObjectKeyError:
+            return None
+    # legacy_key refuses a path under any prefix, legacy/ included.
+    return legacy_key_for_source(path, root)
 
 
 def markdown_sidecar_key(key: str) -> str:
@@ -280,6 +309,7 @@ __all__ = [
     "ParsedKey",
     "decode_component",
     "encode_component",
+    "key_for_path",
     "legacy_key",
     "legacy_key_for_source",
     "markdown_sidecar_key",

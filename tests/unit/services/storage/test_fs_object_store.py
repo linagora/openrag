@@ -190,6 +190,69 @@ def test_a_relative_root_is_resolved(tmp_path, monkeypatch):
     assert FsObjectStore("../data").root == (tmp_path.parent / "data").resolve()
 
 
+# --- sources ------------------------------------------------------------------------------
+
+
+async def test_the_source_of_a_key_is_the_path_of_its_file(store, root):
+    key = original(".pdf")
+    await store.put_bytes(key, b"%PDF")
+    source = store.source_for(key)
+    assert source == str(root.resolve().joinpath(*key.split("/")))
+    assert Path(source).read_bytes() == b"%PDF"
+    assert store.source_for(keys.markdown_sidecar_key(key)) == source + ".md"
+
+
+async def test_an_upload_recorded_before_the_store_is_read_by_its_source(store, root):
+    # What the upload routes recorded: the resolved path of the file in data_dir.
+    root.mkdir()
+    legacy = root.resolve() / "1713700000000_a1b2_report.pdf"
+    legacy.write_bytes(b"%PDF legacy")
+    key = store.key_for_source(str(legacy))
+    assert key == "legacy/1713700000000_a1b2_report.pdf"
+    assert store.source_for(key) == str(legacy)
+    assert await read_all(store, key) == b"%PDF legacy"
+
+
+def test_a_source_is_read_against_the_resolved_root(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "link").symlink_to(real, target_is_directory=True)
+    store = FsObjectStore(tmp_path / "link")
+    key = original()
+    assert store.source_for(key) == str(real.joinpath(*key.split("/")))
+    assert store.key_for_source(str(real.joinpath(*key.split("/")))) == key
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "legacy/x.pdf",
+        "originals/x.pdf",
+        f"originals/ZG9jcw/cmVwb3J0/.{'0' * 32}.pdf.meta",
+        ".part-0123",
+        "../outside.pdf",
+    ],
+)
+def test_a_path_under_the_root_that_no_key_names_has_no_key(store, root, relative):
+    assert store.key_for_source(str(root.resolve() / relative)) is None
+
+
+async def test_a_source_through_a_symlink_out_of_the_root_reads_nothing(store, root, tmp_path):
+    # key_for_source is lexical; the key it gives is confined when it is used.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.pdf").write_bytes(b"secret")
+    root.mkdir()
+    (root / "escape").symlink_to(outside, target_is_directory=True)
+    key = store.key_for_source(str(root.resolve() / "escape" / "secret.pdf"))
+    assert key == "legacy/escape/secret.pdf"
+    with pytest.raises(ObjectStoreError):
+        await read_all(store, key)
+    with pytest.raises(ObjectStoreError):
+        await store.delete(key)
+    assert (outside / "secret.pdf").exists()
+
+
 # --- nothing left behind -------------------------------------------------------------
 
 

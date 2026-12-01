@@ -9,6 +9,10 @@ under the root can't lead a key out of it. The check isn't repeated at each
 write: only OpenRag writes under ``data_dir``, and a process that could swap a
 directory there for a symlink mid-call could already change the files.
 
+The ``source`` a catalog row records for an object is that path, as for every
+upload stored before the object store, and ``key_for_source`` reads the key
+back from it (:func:`core.utils.object_keys.key_for_path`).
+
 Next to each object, a hidden sidecar ``.{name}.meta`` holds its SHA-256 and
 metadata. A file the store didn't write (a legacy one) has none: ``stat``
 then gives no SHA-256 and empty metadata.
@@ -60,7 +64,7 @@ from core.ports.object_store import ByteRange, ObjectInfo, ObjectStore, validate
 from core.utils import consts
 from core.utils.exceptions import ObjectNotFoundError, ObjectStoreError
 from core.utils.logging import get_logger
-from core.utils.object_keys import LEGACY, MAX_COMPONENT_BYTES, ORIGINALS, parse_key, validate_suffix
+from core.utils.object_keys import LEGACY, MAX_COMPONENT_BYTES, ORIGINALS, key_for_path, parse_key, validate_suffix
 
 logger = get_logger()
 
@@ -187,6 +191,22 @@ class FsObjectStore(ObjectStore):
             raise ValueError("ttl_seconds must be positive.")
         # Nothing can sign a URL for a file on disk: the caller serves it.
         return None
+
+    # --- sources ----------------------------------------------------------------
+
+    def source_for(self, key: str) -> str:
+        # The file's path, as uploads have always been recorded: a row written
+        # here still names its file to a release that predates the store
+        # (decision D14 in docs/indexing_refactor_decisions.md).
+        return str(self._lexical_path(key))
+
+    def key_for_source(self, source: str) -> str | None:
+        if not isinstance(source, str):
+            return None
+        # Lexical against the resolved root: the upload routes record
+        # ``source`` resolved. Whether the path really stays under the root,
+        # symlinks followed, is checked when the key is used.
+        return key_for_path(source, self._root)
 
     # --- helpers, on the event loop -----------------------------------------------
 

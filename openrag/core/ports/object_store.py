@@ -43,6 +43,13 @@ The contract, for every adapter:
 * **Failures.** Anything else the backend reports is an ``ObjectStoreError``.
   Its message can reach the client: it names the key and the reason, never a
   path or an address of the backend.
+* **Sources.** A catalog row names its upload by ``source``, which
+  :meth:`ObjectStore.source_for` gives for a key and
+  :meth:`ObjectStore.key_for_source` reads back, without I/O. The two are
+  inverses: ``key_for_source(source_for(key)) == key`` for every key, and a
+  ``source`` that names no key gives ``None``, so nothing outside the store
+  is ever reached through one. Why ``source`` names the object, with no key
+  field of its own: decision D14 in ``docs/indexing_refactor_decisions.md``.
 """
 
 from __future__ import annotations
@@ -55,7 +62,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 
-from core.utils.exceptions import InvalidByteRangeError, ValidationError
+from core.utils.exceptions import InvalidByteRangeError, InvalidObjectKeyError, ValidationError
+from core.utils.object_keys import validate_key
 
 # S3 keeps 2 KiB of user metadata, and its headers are ASCII: the S3 adapter
 # percent-encodes values, which can triple them, and adds its own entries
@@ -213,6 +221,30 @@ class ObjectStore(ABC):
         ``None`` when the store can't sign one (the filesystem), so the caller
         serves the bytes itself. ``ttl_seconds`` must be positive.
         """
+
+    def source_for(self, key: str) -> str:
+        """The ``source`` a catalog row records for the object under ``key``.
+
+        The key itself, unless the adapter keeps a locator its rows have
+        always used: the filesystem gives the file's path. Refuses an invalid
+        key with ``InvalidObjectKeyError``.
+        """
+        return validate_key(key)
+
+    def key_for_source(self, source: str) -> str | None:
+        """The key of the object a row's ``source`` names, or ``None`` if it names none.
+
+        The inverse of :meth:`source_for`. An adapter that also reads
+        ``source`` values written before it existed (paths under ``data_dir``)
+        maps them here. Never raises: a ``source`` comes from the catalog, and
+        one this store can't read names nothing to open or delete.
+        """
+        if not isinstance(source, str):
+            return None
+        try:
+            return validate_key(source)
+        except InvalidObjectKeyError:
+            return None
 
     async def put_bytes(self, key: str, data: bytes, metadata: Mapping[str, str] | None = None) -> ObjectInfo:
         """Store ``data`` under ``key``: :meth:`put_stream` for content already in memory."""
