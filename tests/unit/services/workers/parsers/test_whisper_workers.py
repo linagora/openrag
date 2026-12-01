@@ -83,7 +83,10 @@ def test_whisper_model_uses_cpu_when_cuda_is_unavailable(monkeypatch):
 
 
 @pytest.mark.parametrize("cuda_loads", [True, False])
-def test_whisper_pool_keeps_cuda_workers_and_replaces_cpu_fallback(monkeypatch, cuda_loads):
+@pytest.mark.parametrize(
+    "probe_error", [None, whisper_workers.ray.exceptions.RayActorError, whisper_workers.ray.exceptions.GetTimeoutError]
+)
+def test_whisper_pool_keeps_cuda_workers_and_replaces_cpu_fallback(monkeypatch, cuda_loads, probe_error):
     created = []
     killed = []
     devices = []
@@ -109,7 +112,11 @@ def test_whisper_pool_keeps_cuda_workers_and_replaces_cpu_fallback(monkeypatch, 
     config = SimpleNamespace(
         loader=SimpleNamespace(
             local_whisper=SimpleNamespace(
-                model="base", whisper_n_workers=1, whisper_num_gpus=0.25, whisper_concurrency_per_worker=1
+                model="base",
+                whisper_n_workers=2,
+                whisper_num_gpus=0.25,
+                whisper_concurrency_per_worker=1,
+                whisper_timeout=3,
             )
         )
     )
@@ -117,8 +124,18 @@ def test_whisper_pool_keeps_cuda_workers_and_replaces_cpu_fallback(monkeypatch, 
     monkeypatch.setattr(whisper_workers.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(whisper_workers, "WhisperModel", load_model)
     monkeypatch.setattr(whisper_workers, "WhisperActor", RemoteActor)
-    monkeypatch.setattr(whisper_workers.ray, "available_resources", lambda: {"GPU": 0.25})
-    monkeypatch.setattr(whisper_workers.ray, "get", lambda result: result)
+
+    def available_resources():
+        return {"GPU": 0.25 if not created else 0}
+
+    def probe(result, *, timeout):
+        assert timeout == 3
+        if probe_error is not None:
+            raise probe_error()
+        return result
+
+    monkeypatch.setattr(whisper_workers.ray, "available_resources", available_resources)
+    monkeypatch.setattr(whisper_workers.ray, "get", probe)
     monkeypatch.setattr(whisper_workers.ray, "kill", lambda handle, **kwargs: killed.append((handle, kwargs)))
 
     pool = whisper_workers.WhisperPool.__ray_metadata__.modified_class()
@@ -126,16 +143,16 @@ def test_whisper_pool_keeps_cuda_workers_and_replaces_cpu_fallback(monkeypatch, 
 
     assert gpu_request == 0.25
     assert initial_worker.uses_gpu.remote() is cuda_loads
-    if cuda_loads:
-        assert devices == ["cuda"]
-        assert len(created) == 1
-        assert killed == []
-        assert pool.workers == [initial_worker]
-    else:
-        assert devices == ["cuda", "cpu", "cpu"]
+    cpu_request, second_worker = created[-1]
+    assert cpu_request == 0
+    if cuda_loads and probe_error is None:
         assert len(created) == 2
+        assert killed == []
+        assert pool.workers == [initial_worker, second_worker]
+    else:
+        assert len(created) == 3
         assert killed == [(initial_worker, {"no_restart": True})]
-        cpu_request, replacement = created[-1]
+        cpu_request, replacement = created[1]
         assert cpu_request == 0
         assert replacement.uses_gpu.remote() is False
-        assert pool.workers == [replacement]
+        assert pool.workers == [replacement, second_worker]

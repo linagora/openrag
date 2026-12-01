@@ -141,14 +141,22 @@ class WhisperPool:
 
         n_workers = self.config.loader.local_whisper.whisper_n_workers
         self.logger.info(f"Starting WhisperPool with {n_workers} workers")
-        options = whisper_actor_options(self.config)
         self.workers = []
         for _ in range(n_workers):
+            options = whisper_actor_options(self.config)
             worker = WhisperActor.options(**options).remote()
-            if options["num_gpus"] > 0 and not ray.get(worker.uses_gpu.remote()):
-                self.logger.warning("Replacing CPU-fallback Whisper actor to release its GPU reservation")
-                ray.kill(worker, no_restart=True)
-                worker = WhisperActor.options(**{**options, "num_gpus": 0}).remote(force_cpu=True)
+            if options["num_gpus"] > 0:
+                try:
+                    uses_gpu = ray.get(
+                        worker.uses_gpu.remote(), timeout=self.config.loader.local_whisper.whisper_timeout
+                    )
+                except ray.exceptions.RayError as exc:
+                    self.logger.warning("Whisper GPU startup probe failed", error=str(exc))
+                    uses_gpu = False
+                if not uses_gpu:
+                    self.logger.warning("Replacing Whisper actor with a CPU actor to release its GPU reservation")
+                    ray.kill(worker, no_restart=True)
+                    worker = WhisperActor.options(**{**options, "num_gpus": 0}).remote(force_cpu=True)
             self.workers.append(worker)
         self._pending = [0] * n_workers
 
