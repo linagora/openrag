@@ -50,7 +50,7 @@ class _ActorMethod:
     def __init__(self, handle: _ActorHandle):
         self._handle = weakref.ref(handle)
 
-    def remote(self, *args):
+    def remote(self, *args, **kwargs):
         handle = self._handle()
         if handle is None:
             raise RuntimeError("Lost reference to actor.")

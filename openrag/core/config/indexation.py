@@ -226,6 +226,15 @@ class LoaderConfig(ConfigMixin):
     # documents and the GPU, so it has to be measured per deployment rather than
     # guessed here.
     marker_parse_memory_limit_mb: int = Field(default=0, ge=0)
+    # Largest page, in megapixels, a Marker child renders at its usual 192 dpi
+    # (#1533). A child renders every page of its chunk twice before parsing, at
+    # 96 and 192 dpi, at the size the page box declares: a scan declared at one
+    # point per pixel renders at ~180 MB a page, and the file sets that. A chunk
+    # whose largest page is over the cap is rendered at a lower dpi, both
+    # renders keeping their ratio, never below 72 dpi (a page larger than the
+    # cap even then renders above it). 16 leaves every page up to A2 untouched.
+    # 0 disables it.
+    marker_max_page_megapixels: float = Field(default=16.0, ge=0)
     # PyMuPDF (the default PDF backend) is not thread-safe, so one shared thread
     # serializes every PDF in a worker. More than one worker, or a memory
     # ceiling, moves parsing into child processes, which lift that and take the
