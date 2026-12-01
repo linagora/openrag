@@ -8,6 +8,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from core.utils import object_keys
+from services.storage.fs_object_store import FsObjectStore
 from services.storage.orphan_originals import JOB_AFTER_UPLOAD, OrphanScanRefused, scan_orphan_originals
 
 DAY = 24 * 3600
@@ -244,3 +246,64 @@ async def test_nothing_under_data_dir_is_a_clean_scan(data_dir):
 async def test_the_minimum_age_is_at_least_an_hour(data_dir, min_age_seconds):
     with pytest.raises(ValueError, match="at least one hour"):
         _ = [e async for e in scan_orphan_originals(FakeDocumentRepo(), data_dir, min_age_seconds=min_age_seconds)]
+
+
+# --- objects the upload store wrote ---------------------------------------------------------------
+
+
+async def stored(data_dir: Path, key: str, *, age: float = 2 * DAY, content: bytes = b"content") -> str:
+    """Write ``key`` through the store, age its file, and return the source a row would record."""
+    store = FsObjectStore(data_dir)
+    await store.put_bytes(key, content)
+    source = store.source_for(key)
+    os.utime(source, (NOW - age, NOW - age))
+    return source
+
+
+def _original(file_id: str = "f1", suffix: str = ".pdf") -> str:
+    return object_keys.original_key("docs", file_id, object_keys.new_upload_id(), suffix)
+
+
+async def test_lists_the_objects_the_store_wrote_and_no_row_references(data_dir):
+    kept = await stored(data_dir, _original("kept"))
+    orphan_key = _original("gone")
+    orphan = await stored(data_dir, orphan_key)
+    orphan_md = await stored(data_dir, object_keys.markdown_sidecar_key(orphan_key))
+    upload = await stored(data_dir, object_keys.upload_key(object_keys.new_upload_id(), ".docx"))
+    leftover = await stored(data_dir, object_keys.tmp_key(".pdf"))
+    young = await stored(data_dir, _original("young"), age=3600)
+
+    orphans, summary = await scan(FakeDocumentRepo({kept}), data_dir)
+
+    # Never the store's hidden metadata files.
+    assert sorted(orphans) == sorted([orphan, orphan_md, upload, leftover])
+    assert young not in orphans
+    assert (summary["uploads"], summary["young"], summary["referenced"]) == (6, 1, 1)
+
+
+async def test_delete_removes_an_orphaned_object_with_its_metadata_and_directories(data_dir):
+    kept = await stored(data_dir, _original("kept"))
+    orphan = await stored(data_dir, _original("gone"))
+
+    orphans, summary = await scan(FakeDocumentRepo({kept}), data_dir, delete=True)
+
+    assert orphans == [orphan] and summary["deleted"] == 1
+    assert not Path(orphan).parent.exists()
+    assert Path(kept).exists()
+
+
+async def test_never_lists_what_no_key_names_under_the_stores_prefixes(data_dir, tmp_path):
+    (data_dir / "originals" / "x").mkdir(parents=True)
+    put(data_dir / "originals", "1713700000000_a1b2_report.pdf")
+    put(data_dir / "originals" / "x", "y.pdf")
+    (data_dir / "uploads").mkdir()
+    put(data_dir / "uploads", f".{'0' * 32}.pdf.meta")
+    put(data_dir / "uploads", f".part-{'0' * 32}")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / f"{'1' * 32}.pdf").write_bytes(b"x")
+    (data_dir / "tmp").symlink_to(outside, target_is_directory=True)
+
+    orphans, summary = await scan(FakeDocumentRepo(), data_dir)
+
+    assert orphans == [] and summary["uploads"] == 0
