@@ -100,10 +100,12 @@ async def test_lane_constraint_accepts_known_lanes_and_null_after_migration(migr
     conn = await asyncpg.connect(dsn)
     try:
         insert = "INSERT INTO jobs (id, partition, status, lane) VALUES ($1, 'default', 'QUEUED', $2)"
-        for lane in (None, "cpu", "gpu-marker", "gpu-docling", "gpu-whisper", "remote"):
+        for lane in (None, "cpu", "gpu-marker", "gpu-docling", "remote"):
             await conn.execute(insert, f"job-{lane}", lane)
         with pytest.raises(asyncpg.CheckViolationError, match="ck_jobs_lane"):
             await conn.execute(insert, "job-legacy-gpu", "gpu")
+        with pytest.raises(asyncpg.CheckViolationError, match="ck_jobs_lane"):
+            await conn.execute(insert, "job-whisper", "gpu-whisper")
         with pytest.raises(asyncpg.CheckViolationError, match="ck_jobs_lane"):
             await conn.execute(insert, "job-unknown", "unknown")
         assert await conn.fetchval(

@@ -130,7 +130,7 @@ class DocumentRecord(BaseModel):
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 
-QueueLane = Literal["cpu", "gpu-marker", "gpu-docling", "gpu-whisper", "remote"]
+QueueLane = Literal["cpu", "gpu-marker", "gpu-docling", "remote"]
 QUEUE_LANES: tuple[str, ...] = get_args(QueueLane)
 
 

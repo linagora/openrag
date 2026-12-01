@@ -19,7 +19,7 @@ depends_on: str | Sequence[str] | None = None
 
 _TABLE = "jobs"
 _QUEUE_CONSTRAINTS = {
-    "ck_jobs_lane": "lane IS NULL OR lane IN ('cpu', 'gpu-marker', 'gpu-docling', 'gpu-whisper', 'remote')",
+    "ck_jobs_lane": "lane IS NULL OR lane IN ('cpu', 'gpu-marker', 'gpu-docling', 'remote')",
     "ck_jobs_attempt": "attempt >= 0",
     "ck_jobs_max_attempts": "max_attempts >= 1",
 }
