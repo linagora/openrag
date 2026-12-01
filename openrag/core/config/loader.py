@@ -111,6 +111,18 @@ _ENV_OVERRIDES: list[tuple[str, str, type]] = [
     ("PROMPTS_DIR", "paths.prompts_dir", str),
     ("DATA_DIR", "paths.data_dir", str),
     ("DB_DIR", "paths.db_dir", str),
+    # Upload store
+    ("UPLOAD_STORE", "upload_store.type", str),
+    ("S3_ENDPOINT_URL", "upload_store.s3.endpoint_url", str),
+    ("S3_BUCKET", "upload_store.s3.bucket", str),
+    ("S3_REGION", "upload_store.s3.region", str),
+    ("S3_ADDRESSING_STYLE", "upload_store.s3.addressing_style", str),
+    ("S3_MAX_POOL_CONNECTIONS", "upload_store.s3.max_pool_connections", int),
+    ("S3_CONNECT_TIMEOUT", "upload_store.s3.connect_timeout", float),
+    ("S3_READ_TIMEOUT", "upload_store.s3.read_timeout", float),
+    ("S3_MAX_ATTEMPTS", "upload_store.s3.max_attempts", int),
+    ("S3_PART_SIZE_MB", "upload_store.s3.part_size_mb", int),
+    ("S3_TEMP_DIR", "upload_store.s3.temp_dir", str),
     # Loader
     ("IMAGE_CAPTIONING", "loader.image_captioning", bool),
     ("SAVE_MARKDOWN", "loader.save_markdown", bool),
