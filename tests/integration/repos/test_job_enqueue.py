@@ -451,6 +451,26 @@ async def test_claim_batch_visits_other_users_before_second_job(postgres_store, 
     assert [job.user_id for job in claimed] == [submission.user_id, other_user]
 
 
+async def test_claim_batch_keeps_null_users_in_their_own_fairness_group(postgres_store, submission):
+    null_user_jobs = [
+        submission.model_copy(update={"id": f"null-user-{index}", "file_id": f"null-file-{index}"})
+        for index in range(2)
+    ]
+    for job in null_user_jobs:
+        await postgres_store.job_repo.enqueue(job, default_quota=-1)
+    await postgres_store.pool.execute("DELETE FROM users WHERE id = $1", submission.user_id)
+    other_user = await _create_user(postgres_store, file_quota=10)
+    other_user_job = submission.model_copy(
+        update={"id": "other-user-job", "file_id": "other-file", "user_id": other_user}
+    )
+    await postgres_store.job_repo.enqueue(other_user_job, default_quota=-1)
+
+    claimed = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=2, owner="worker", lease_seconds=90)
+
+    assert len(claimed) == 2
+    assert [job.user_id for job in claimed] == [None, other_user]
+
+
 async def test_claim_skips_fence_locked_by_concurrent_delete(postgres_store, submission):
     await postgres_store.job_repo.enqueue(submission, default_quota=-1)
     conn = await postgres_store.pool.acquire()

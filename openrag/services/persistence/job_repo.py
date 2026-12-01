@@ -298,52 +298,122 @@ class PgJobRepository(JobRepository):
         if limit <= 0 or not lanes:
             return []
         async with self.pool.acquire() as connection, connection.transaction():
+            await connection.execute("SET LOCAL jit = off")
             claimed: list[IndexationJob] = []
             attempted_ids: set[str] = set()
             while len(claimed) < limit:
                 candidates = await connection.fetch(
                     """
-                    WITH running AS (
+                    WITH RECURSIVE requested_lanes AS MATERIALIZED (
+                        SELECT DISTINCT lane FROM unnest($1::text[]) AS requested(lane)
+                    ),
+                    queued_users(lane, user_id) AS (
+                        SELECT requested.lane, first_user.user_id
+                          FROM requested_lanes requested
+                         CROSS JOIN LATERAL (
+                               SELECT j.user_id
+                                 FROM jobs j
+                                WHERE j.status = 'QUEUED' AND j.lane = requested.lane
+                                  AND j.user_id IS NOT NULL
+                                ORDER BY j.user_id
+                                LIMIT 1
+                           ) first_user
+                        UNION ALL
+                        SELECT queued_users.lane, next_user.user_id
+                          FROM queued_users
+                         CROSS JOIN LATERAL (
+                               SELECT j.user_id
+                                 FROM jobs j
+                                WHERE j.status = 'QUEUED' AND j.lane = queued_users.lane
+                                  AND j.user_id > queued_users.user_id
+                                ORDER BY j.user_id
+                                LIMIT 1
+                           ) next_user
+                    ),
+                    null_user_lanes AS MATERIALIZED (
+                        SELECT requested.lane
+                          FROM requested_lanes requested
+                         WHERE EXISTS (
+                               SELECT 1 FROM jobs j
+                                WHERE j.status = 'QUEUED' AND j.lane = requested.lane AND j.user_id IS NULL
+                           )
+                    ),
+                    running AS (
                         SELECT user_id, count(*) AS count
                           FROM jobs
                          WHERE lane IS NOT NULL AND lease_expires_at > clock_timestamp()
                            AND status = 'SERIALIZING'
                          GROUP BY user_id
                     ),
-                    eligible AS (
-                        SELECT j.id, j.partition, j.file_id, j.user_id,
-                               j.priority, j.created_at, COALESCE(r.count, 0) AS running
-                          FROM jobs j
-                          LEFT JOIN running r ON r.user_id IS NOT DISTINCT FROM j.user_id
-                         WHERE j.status = 'QUEUED' AND j.lane = ANY($1::text[]) AND j.available_at <= now()
-                           AND NOT j.cancel_requested
-                           AND NOT (j.id = ANY($4::text[]))
-                           AND NOT EXISTS (
-                               SELECT 1 FROM file_fences f
-                                WHERE f.partition_name = j.partition AND f.file_id = j.file_id
-                                  AND f.holder_id <> j.id
-                                  AND NOT (
-                                      (f.expires_at <= clock_timestamp() AND NOT EXISTS (
-                                          SELECT 1 FROM jobs old
-                                           WHERE old.id = f.holder_id AND old.lane IS NOT NULL
-                                             AND old.status <> ALL($3::text[])
-                                      ))
-                                      OR (f.holder_kind = 'index' AND EXISTS (
-                                          SELECT 1 FROM jobs old
-                                           WHERE old.id = f.holder_id AND old.status = ANY($3::text[])
-                                      ))
+                    user_candidates AS (
+                        SELECT candidate.id, candidate.partition, candidate.file_id,
+                               candidate.user_id, candidate.priority, candidate.created_at,
+                               COALESCE(running.count, 0) AS running
+                          FROM queued_users
+                          LEFT JOIN running ON running.user_id = queued_users.user_id
+                         CROSS JOIN LATERAL (
+                               SELECT j.id, j.partition, j.file_id, j.user_id, j.priority, j.created_at
+                                 FROM jobs j
+                                WHERE queued_users.user_id IS NOT NULL
+                                  AND j.status = 'QUEUED' AND j.lane = queued_users.lane
+                                  AND j.user_id = queued_users.user_id AND j.available_at <= now()
+                                  AND NOT j.cancel_requested AND NOT (j.id = ANY($4::text[]))
+                                  AND NOT EXISTS (
+                                      SELECT 1 FROM file_fences f
+                                       WHERE f.partition_name = j.partition AND f.file_id = j.file_id
+                                         AND f.holder_id <> j.id
+                                         AND NOT (
+                                             (f.expires_at <= clock_timestamp() AND NOT EXISTS (
+                                                 SELECT 1 FROM jobs old
+                                                  WHERE old.id = f.holder_id AND old.lane IS NOT NULL
+                                                    AND old.status <> ALL($3::text[])
+                                             ))
+                                             OR (f.holder_kind = 'index' AND EXISTS (
+                                                 SELECT 1 FROM jobs old
+                                                  WHERE old.id = f.holder_id AND old.status = ANY($3::text[])
+                                             ))
+                                         )
                                   )
-                           )
+                                ORDER BY j.priority DESC, j.created_at, j.id
+                                LIMIT $2
+                           ) candidate
+                        UNION ALL
+                        SELECT candidate.id, candidate.partition, candidate.file_id,
+                               candidate.user_id, candidate.priority, candidate.created_at,
+                               COALESCE(running.count, 0) AS running
+                          FROM null_user_lanes
+                          LEFT JOIN running ON running.user_id IS NULL
+                         CROSS JOIN LATERAL (
+                               SELECT j.id, j.partition, j.file_id, j.user_id, j.priority, j.created_at
+                                 FROM jobs j
+                                WHERE j.status = 'QUEUED' AND j.lane = null_user_lanes.lane
+                                  AND j.user_id IS NULL AND j.available_at <= now()
+                                  AND NOT j.cancel_requested AND NOT (j.id = ANY($4::text[]))
+                                  AND NOT EXISTS (
+                                      SELECT 1 FROM file_fences f
+                                       WHERE f.partition_name = j.partition AND f.file_id = j.file_id
+                                         AND f.holder_id <> j.id
+                                         AND NOT (
+                                             (f.expires_at <= clock_timestamp() AND NOT EXISTS (
+                                                 SELECT 1 FROM jobs old
+                                                  WHERE old.id = f.holder_id AND old.lane IS NOT NULL
+                                                    AND old.status <> ALL($3::text[])
+                                             ))
+                                             OR (f.holder_kind = 'index' AND EXISTS (
+                                                 SELECT 1 FROM jobs old
+                                                  WHERE old.id = f.holder_id AND old.status = ANY($3::text[])
+                                             ))
+                                         )
+                                  )
+                                ORDER BY j.priority DESC, j.created_at, j.id
+                                LIMIT $2
+                           ) candidate
                     )
                     SELECT id, partition, file_id, user_id, priority, created_at, running
-                      FROM eligible
-                     ORDER BY priority DESC,
-                              running + row_number() OVER (PARTITION BY priority, user_id ORDER BY created_at, id),
-                              created_at, id
-                     LIMIT $2
+                      FROM user_candidates
                     """,
                     list(lanes),
-                    max(limit * 4, limit),
+                    limit,
                     _TERMINAL_STATUSES,
                     list(attempted_ids),
                 )

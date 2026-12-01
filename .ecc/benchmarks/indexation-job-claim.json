@@ -1,0 +1,74 @@
+{
+  "benchmark": "indexation-job-claim",
+  "measured_at": "2026-12-01",
+  "source_head": "b2d65b90740bd5898bc4d424d30604970cfb7ad2",
+  "postgresql": "15.19",
+  "workload": {
+    "lane": "cpu",
+    "queued_jobs": [10000, 100000],
+    "users": 200,
+    "running_jobs": 300,
+    "queued_jobs_have_file_fences": true,
+    "pool_max_size": 60,
+    "warmup_cycles_per_scenario": 3,
+    "throughput_window": "Claim batch wall times summed; job reset time excluded.",
+    "samples": {
+      "one_claimer": 30,
+      "fifty_claimers": 500
+    }
+  },
+  "results": [
+    {
+      "queued_jobs": 10000,
+      "claimers": 1,
+      "p50_ms": 3.187,
+      "p95_ms": 5.101,
+      "throughput_jobs_per_second": 289.35
+    },
+    {
+      "queued_jobs": 10000,
+      "claimers": 50,
+      "p50_ms": 92.464,
+      "p95_ms": 172.928,
+      "throughput_jobs_per_second": 423.75
+    },
+    {
+      "queued_jobs": 100000,
+      "claimers": 1,
+      "p50_ms": 5.832,
+      "p95_ms": 10.141,
+      "throughput_jobs_per_second": 158.21
+    },
+    {
+      "queued_jobs": 100000,
+      "claimers": 50,
+      "p50_ms": 108.959,
+      "p95_ms": 172.406,
+      "throughput_jobs_per_second": 383.68
+    }
+  ],
+  "reported_baseline": {
+    "source": "Ahmath-Gadji PR review comment 4742306830 on b2d65b907",
+    "method_note": "Baseline came from the reviewer's benchmark; local measurements use the workload and reset procedure above and are not a strict same-harness A/B run.",
+    "results": [
+      {
+        "queued_jobs": 10000,
+        "one_claimer_p50_ms": 144,
+        "fifty_claimers_p95_ms": 9400,
+        "fifty_claimers_throughput_jobs_per_second": 76
+      },
+      {
+        "queued_jobs": 100000,
+        "one_claimer_p50_ms": 1400,
+        "fifty_claimers_p95_ms": 70000,
+        "fifty_claimers_throughput_jobs_per_second": 8
+      }
+    ]
+  },
+  "target": {
+    "fifty_claimer_p95_ms": 20,
+    "met": false,
+    "note": "Single-claimer p95 is under 20 ms at both queue sizes. Fifty-claimer p95 remains above target in this local container."
+  },
+  "cleanup": "Disposable PostgreSQL container and benchmark data removed after the run."
+}
