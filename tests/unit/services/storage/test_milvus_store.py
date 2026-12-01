@@ -14,6 +14,8 @@ from __future__ import annotations
 import asyncio
 import re
 import threading
+import time
+from collections.abc import Callable
 from copy import deepcopy
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -1857,6 +1859,14 @@ async def _release_once_entered(entered: threading.Event, sibling_ran: threading
     sibling_ran.set()
 
 
+async def _wait_until(condition: Callable[[], bool], message: str, timeout: float = 5.0) -> None:
+    """Poll *condition* on the event loop; fail with *message* instead of hanging."""
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, message
+        await asyncio.sleep(0.001)
+
+
 class TestPreparationLeavesTheEventLoopFree:
     """Fitting and sizing a large spreadsheet's rows held the worker's event
     loop for minutes; every worker lease on the actor lapsed meanwhile (#1489)."""
@@ -1945,8 +1955,7 @@ class TestPreparationLeavesTheEventLoopFree:
         holders, entered, release, submitted = await self._hold_every_preparation_thread(store, monkeypatch)
         try:
             waiting = asyncio.create_task(_write(store, "upsert", 1))
-            while submitted[0] <= len(holders):
-                await asyncio.sleep(0.001)
+            await _wait_until(lambda: submitted[0] > len(holders), "the extra write never reached the pool")
             # Handed to the pool, it waits there for a thread to free up.
             await asyncio.sleep(0.05)
             assert len(entered) == len(holders)
@@ -1963,8 +1972,7 @@ class TestPreparationLeavesTheEventLoopFree:
         holders, entered, release, submitted = await self._hold_every_preparation_thread(store, monkeypatch)
         try:
             waiting = asyncio.create_task(_write(store, "upsert", 1))
-            while submitted[0] <= len(holders):
-                await asyncio.sleep(0.001)
+            await _wait_until(lambda: submitted[0] > len(holders), "the extra write never reached the pool")
             waiting.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(waiting, timeout=1)
@@ -1982,6 +1990,25 @@ class TestPreparationLeavesTheEventLoopFree:
         await asyncio.wait_for(asyncio.gather(*probes), timeout=10)
         assert len(entered) == len(holders)
         assert store._async_client.insert.await_count == len(holders)
+
+    async def test_a_truncation_warning_keeps_the_callers_log_context(self, store: MilvusVectorStore) -> None:
+        # asyncio.to_thread copied the caller's context into the thread; the
+        # preparation pool must too, or a warning loses the request id it is bound to.
+        from loguru import logger as loguru_logger
+
+        records: list[Any] = []
+        sink = loguru_logger.add(lambda message: records.append(message.record), level="WARNING")
+        try:
+            with loguru_logger.contextualize(request_id="req-1489"):
+                chunk = _make_chunk(text="x" * (milvus_store_module.MAX_LENGTH + 1))
+                assert await store.upsert([chunk], vector_field=FIELD) == 1
+        finally:
+            loguru_logger.remove(sink)
+
+        truncated = [r for r in records if r["message"] == "Chunk field over the Milvus limit; truncated."]
+        assert len(truncated) == 1
+        assert truncated[0]["thread"].name.startswith("milvus-prepare")
+        assert truncated[0]["extra"].get("request_id") == "req-1489"
 
     @pytest.mark.parametrize(
         ("method", "step", "calls_on_the_first_row"),
