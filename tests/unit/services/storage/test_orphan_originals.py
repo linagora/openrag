@@ -307,3 +307,26 @@ async def test_never_lists_what_no_key_names_under_the_stores_prefixes(data_dir,
     orphans, summary = await scan(FakeDocumentRepo(), data_dir)
 
     assert orphans == [] and summary["uploads"] == 0
+
+
+async def test_a_file_deleted_while_the_scan_runs_is_skipped(data_dir, monkeypatch):
+    from services.storage import orphan_originals
+
+    kept = await stored(data_dir, _original("kept"))
+    vanished = await stored(data_dir, _original("vanished"))
+    legacy = put(data_dir, "1713700000000_a1b2_gone.pdf")
+    orphan = await stored(data_dir, _original("orphan"))
+    real_lstat = os.lstat
+
+    def lstat(path, *args, **kwargs):
+        # Deleted by the store after the walk listed it.
+        if str(path) in (vanished, legacy):
+            raise FileNotFoundError(path)
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(orphan_originals.os, "lstat", lstat)
+
+    orphans, summary = await scan(FakeDocumentRepo({kept}), data_dir)
+
+    assert orphans == [orphan]
+    assert summary["uploads"] == 2
