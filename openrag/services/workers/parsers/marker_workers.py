@@ -25,6 +25,7 @@ from marker.converters.pdf import PdfConverter
 from ray.exceptions import TaskCancelledError
 
 from ..ray_utils import call_ray_actor_with_timeout, caused_by, retry_with_backoff
+from .fair_slots import FairSlotQueue
 
 logger = get_logger()
 
@@ -400,7 +401,10 @@ class MarkerPool:
         ]
         # A slot is ``(actor, slot index)``: the index picks that actor's
         # single-process executor, so a slot recycle only touches its own child.
-        self._queue: asyncio.Queue[tuple[ray.actor.ActorHandle, int]] = asyncio.Queue()
+        # Handed to the waiting file holding the fewest, not first come first
+        # served: a 575-page PDF's 58 chunks held every slot until it was done,
+        # in front of every file that came after it (#1534).
+        self._queue: FairSlotQueue[tuple[ray.actor.ActorHandle, int]] = FairSlotQueue()
 
         for slot in range(self.max_processes):
             for actor in self.actors:
@@ -500,16 +504,20 @@ class MarkerPool:
         await self._queue.put(worker)
         self.logger.debug(f"MarkerWorker returned to pool for {label}")
 
-    async def _process_chunk(self, file_path: str, page_range: list[int] | None, label: str):
+    async def _process_chunk(
+        self, file_path: str, page_range: list[int] | None, label: str, *, owner: object | None = None
+    ):
         """Acquire a worker slot, process a PDF chunk, and release the slot.
 
         A fresh worker is acquired per attempt so a flaky worker can be
         sidestepped and ``ensure_worker_pool_healthy`` re-runs each time.
-        Retries are handled by ``retry_with_backoff``.
+        Retries are handled by ``retry_with_backoff``. ``owner`` is the
+        conversion the chunk belongs to: slots are shared fairly between owners.
         """
+        owner = object() if owner is None else owner
 
         async def attempt(_i: int):
-            worker = await self._queue.get()
+            worker = await self._queue.get(owner)
             completed = False
             child_may_still_run = False
             try:
@@ -577,6 +585,9 @@ class MarkerPool:
 
     async def process_pdf(self, file_path: str):
         chunk_size = self.config.loader.marker_chunk_size
+        # One owner per conversion, not per path: the same file converted twice
+        # at once is two files to share slots between.
+        owner = object()
 
         total_pages = self._get_page_count(file_path)
         capped = _MAX_PDF_PAGES > 0 and total_pages > _MAX_PDF_PAGES
@@ -590,7 +601,7 @@ class MarkerPool:
             # When capped, restrict to the first page_count pages instead of all.
             page_range = list(range(page_count)) if capped else None
             label = f"(first {page_count}p)" if capped else "(all pages)"
-            return await self._process_chunk(file_path, page_range=page_range, label=label)
+            return await self._process_chunk(file_path, page_range=page_range, label=label, owner=owner)
 
         chunks = self._create_chunks(page_count, chunk_size)
 
@@ -599,13 +610,18 @@ class MarkerPool:
             # When capped, the single chunk only covers the first page_count pages,
             # so pass that explicit range — page_range=None would process the whole
             # file and bypass the cap. Uncapped, None means "all pages".
-            return await self._process_chunk(file_path, page_range=(page_range if capped else None), label=label)
+            return await self._process_chunk(
+                file_path, page_range=(page_range if capped else None), label=label, owner=owner
+            )
 
         self.logger.info(
             f"Splitting {page_count}-page PDF into {len(chunks)} chunks of ~{chunk_size} pages for parallel processing"
         )
 
-        tasks = [asyncio.create_task(self._process_chunk(file_path, page_range, label)) for page_range, label in chunks]
+        tasks = [
+            asyncio.create_task(self._process_chunk(file_path, page_range, label, owner=owner))
+            for page_range, label in chunks
+        ]
         try:
             results = await asyncio.gather(*tasks)
         except Exception:
