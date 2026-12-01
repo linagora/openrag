@@ -23,11 +23,16 @@ class FairSlotQueue[T: Hashable]:
 
     Here every waiter names its owner, one file's conversion, and a freed slot
     goes to the waiting owner that holds the fewest slots; among equals, to
-    the owner that started first and is still active (still holding or
-    waiting for a slot since its first wait). A file alone still gets every free
-    slot, and a large file still finishes, a little later. It is the rule the
-    indexing queue's claim uses between users (fewest running first, then the
-    oldest).
+    the one served least recently, a newcomer counting from its first wait: a
+    round robin. Least recently served, not first arrived: the file that
+    releases a slot is uncharged before the slot is handed out, so with as
+    many large files as slots it ties with a waiting small file at zero, and
+    first arrived would hand every slot back to a large file until one
+    finished. Not fewest chunks left either: a steady stream of one-chunk
+    files would then keep a large one from any slot until the stream stops.
+    So a small file waits about one chunk per active file, a large file keeps
+    its share however many small ones come, and a file alone still gets every
+    free slot.
 
     The interface is the part of ``asyncio.Queue`` the pool uses, with ``get``
     taking the owner. Like ``asyncio.Queue``, it belongs to one event loop and
@@ -39,11 +44,14 @@ class FairSlotQueue[T: Hashable]:
 
     def __init__(self) -> None:
         self._free: deque[T] = deque()
-        # Insertion order is irrelevant: owners are ordered by ``_arrival``.
+        # Insertion order is irrelevant: owners are ordered by ``_turn``.
         self._waiters: dict[Hashable, deque[asyncio.Future[T]]] = {}
         self._held: dict[Hashable, int] = {}
         self._holder: dict[T, Hashable] = {}
-        self._arrival: dict[Hashable, int] = {}
+        # Rank among owners holding as many: when each was last granted a
+        # slot, or for one never granted since it became active, when it
+        # started waiting.
+        self._turn: dict[Hashable, int] = {}
         self._sequence = itertools.count()
 
     def qsize(self) -> int:
@@ -63,7 +71,7 @@ class FairSlotQueue[T: Hashable]:
         if self._free and not self._waiters:
             return self._grant(owner, self._free.popleft())
         future: asyncio.Future[T] = asyncio.get_running_loop().create_future()
-        self._arrival.setdefault(owner, next(self._sequence))
+        self._turn.setdefault(owner, next(self._sequence))
         self._waiters.setdefault(owner, deque()).append(future)
         self._dispatch()
         try:
@@ -111,6 +119,7 @@ class FairSlotQueue[T: Hashable]:
     def _grant(self, owner: Hashable, slot: T) -> T:
         self._holder[slot] = owner
         self._held[owner] = self._held.get(owner, 0) + 1
+        self._turn[owner] = next(self._sequence)
         return slot
 
     def _dispatch(self) -> None:
@@ -138,7 +147,7 @@ class FairSlotQueue[T: Hashable]:
         self._drop_cancelled_waiters()
         if not self._waiters:
             return None
-        return min(self._waiters, key=lambda owner: (self._held.get(owner, 0), self._arrival[owner]))
+        return min(self._waiters, key=lambda owner: (self._held.get(owner, 0), self._turn[owner]))
 
     def _forget_waiter(self, owner: Hashable, future: asyncio.Future[T]) -> None:
         waiting = self._waiters.get(owner)
@@ -153,4 +162,4 @@ class FairSlotQueue[T: Hashable]:
 
     def _forget_owner_if_idle(self, owner: Hashable) -> None:
         if owner not in self._waiters and owner not in self._held:
-            self._arrival.pop(owner, None)
+            self._turn.pop(owner, None)

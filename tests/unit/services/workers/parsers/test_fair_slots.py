@@ -68,6 +68,63 @@ async def test_among_files_holding_as_many_the_one_that_started_first_goes_first
     assert later.result() == "s2"
 
 
+async def _hand_out(queue: FairSlotQueue[str], slot: str, waiters: dict[str, list[asyncio.Task[str]]]) -> str:
+    """Free ``slot`` and return the name of the owner whose waiter got it."""
+    queue.put_nowait(slot)
+    await _settle()
+    for name, tasks in waiters.items():
+        for task in tasks:
+            if task.done():
+                tasks.remove(task)
+                return name
+    raise AssertionError(f"nobody got {slot}")
+
+
+async def _cancel_all(waiters: dict[str, list[asyncio.Task[str]]]) -> None:
+    tasks = [task for group in waiters.values() for task in group]
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def test_a_small_file_gets_a_slot_once_each_large_file_ahead_had_its_turn():
+    """Two large PDFs on the default two slots: each frees its slot holding
+    nothing else, so it ties with the waiting small file at zero. Ranked by
+    first arrival, the large files would take every slot until one finished."""
+    queue = _queue("s1", "s2")
+    owners = {name: object() for name in ("big1", "big2", "small")}
+    assert await queue.get(owners["big1"]) == "s1"
+    assert await queue.get(owners["big2"]) == "s2"
+    waiters = {name: [asyncio.create_task(queue.get(owners[name])) for _ in range(5)] for name in ("big1", "big2")}
+    await _settle()
+    waiters["small"] = [asyncio.create_task(queue.get(owners["small"]))]
+    await _settle()
+
+    assert [await _hand_out(queue, slot, waiters) for slot in ("s1", "s2", "s1")] == ["big1", "big2", "small"]
+    await _cancel_all(waiters)
+
+
+async def test_a_large_file_keeps_its_turn_under_a_stream_of_small_files():
+    """Ranking by fewest chunks left would give every slot to the one-chunk
+    files and none to the large one for as long as they keep coming."""
+    queue = _queue("s1")
+    big = object()
+    assert await queue.get(big) == "s1"
+    waiters = {"big": [asyncio.create_task(queue.get(big)) for _ in range(5)]}
+    await _settle()
+
+    served = []
+    for i in range(6):
+        waiters[f"small{i}"] = [asyncio.create_task(queue.get(object()))]
+        await _settle()
+        served.append(await _hand_out(queue, "s1", waiters))
+
+    # Turns go round in the order they were taken: small2 started waiting
+    # before big's last grant, so it goes before big's next turn.
+    assert served == ["big", "small0", "big", "small1", "small2", "big"]
+    await _cancel_all(waiters)
+
+
 async def test_a_discarded_slot_uncharges_its_owner_and_is_not_handed_out():
     # The pool drops a slot whose worker it could not recycle: its file must
     # not stay ranked as if it still held it.
@@ -174,5 +231,5 @@ async def test_owners_are_forgotten_once_they_hold_and_wait_for_nothing():
     queue.put_nowait(await queue.get(owner))
 
     assert owner not in queue._held
-    assert owner not in queue._arrival
+    assert owner not in queue._turn
     assert owner not in queue._waiters
