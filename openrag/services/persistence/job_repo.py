@@ -205,7 +205,7 @@ class PgJobRepository(JobRepository):
                     job.user_id,
                 )
                 count = await conn.fetchval(
-                    "SELECT count(*) FROM jobs WHERE user_id = $1 AND status IN ('QUEUED', 'SERIALIZING')",
+                    "SELECT count(*) FROM jobs WHERE user_id = $1 AND lane IS NOT NULL AND status IN ('QUEUED', 'SERIALIZING')",
                     job.user_id,
                 )
                 if count >= max_unfinished_per_user:
@@ -216,12 +216,7 @@ class PgJobRepository(JobRepository):
                         retry_after=60,
                     )
 
-            if not replace:
-                grant = await self._user_repo.try_reserve_file_slot(
-                    job.user_id, job.id, default_quota=default_quota, _connection=conn
-                )
-                if grant is FileSlotGrant.DENIED:
-                    raise AuthError("The user has reached their file quota.", code="FILE_QUOTA_EXCEEDED")
+            await conn.execute("SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE", job.partition)
 
             fence = await self._file_fence_repo.acquire(
                 partition=job.partition,
@@ -238,6 +233,13 @@ class PgJobRepository(JobRepository):
                     FileFenceKind.METADATA: "DOCUMENT_METADATA_UPDATE_IN_PROGRESS",
                 }
                 raise ConflictError("Another operation holds the file fence.", code=codes[fence.kind])
+
+            if not replace:
+                grant = await self._user_repo.try_reserve_file_slot(
+                    job.user_id, job.id, default_quota=default_quota, _connection=conn
+                )
+                if grant is FileSlotGrant.DENIED:
+                    raise AuthError("The user has reached their file quota.", code="FILE_QUOTA_EXCEEDED")
 
             if cipher is not None and callback_token is not None:
                 payload["callback_token_encrypted"] = cipher.encrypt(callback_token.encode()).decode()
