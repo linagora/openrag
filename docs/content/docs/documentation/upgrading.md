@@ -200,9 +200,8 @@ The query reads today's values, and only the accounts that still exist. Remove t
 line of an account whose display name or email changed since its threads were
 created, for example through `OIDC_CLAIM_MAPPING`, which rewrites the display name
 at each login, or an administrator renaming it. Remove as well the line of an
-account that holds, today, a value another account had before, including a deleted
-account: the threads under that value can belong to both. When you cannot tell,
-leave the account out.
+account that holds, today, a value another account had before: the threads under
+that value can belong to both. When you cannot tell, leave the account out.
 
 Then run this in the Chainlit data-layer database, with the lines in place of the
 comment:
@@ -211,12 +210,17 @@ comment:
 BEGIN;
 CREATE TEMP TABLE rename (old text PRIMARY KEY, new text NOT NULL) ON COMMIT DROP;
 -- the lines written by the query above
-UPDATE "User" u SET identifier = r.new FROM rename r WHERE u.identifier = r.old;
+UPDATE "User" u SET identifier = r.new FROM rename r
+  WHERE u.identifier = r.old
+    AND COALESCE(u.metadata::jsonb -> 'extra' ->> 'id', substring(r.new FROM 14)) = substring(r.new FROM 14);
 COMMIT;
 ```
 
 No line matches a user named like a new identifier, so a line cannot take a user
-that this release created or that a rename already gave its new identifier.
+that this release created or that a rename already gave its new identifier. The
+previous release recorded in each Chainlit user the id of the last account that
+signed in as it: a user last signed in as by another account is left as it is,
+since its value was shared then, or belonged to an account deleted since.
 
 In every authentication mode, also regenerate the API token
 (`POST /users/{id}/regenerate_token`) of every account whose value was shared, and
@@ -238,7 +242,8 @@ WHERE n > 1 ORDER BY old, id;
 Skipped accounts, and those whose value read like a new identifier, start a new
 history; their old threads stay in the database. To give the threads of a
 Chainlit user you have checked to an account, run this, with the Chainlit user in
-place of `<held>` and the account id in place of `<id>`:
+place of `<held>` and the account id in place of `<id>`. Never use a user named
+`openrag-user:<n>` as `<held>`: it is the user of account `<n>` on 2.3.6.
 
 ```sql
 BEGIN;
@@ -278,9 +283,11 @@ UPDATE "Thread" SET "userId" = (SELECT id FROM "User" WHERE identifier = 'pre-2.
 COMMIT;
 ```
 
-The earlier Chainlit user of each account is still there, under its old value: to
-give an account its earlier history, give it that user's threads with the statement
-at the end of [Keep the history](#keep-the-history).
+The earlier Chainlit user of each other account is still there, under its old
+value; that of an account whose value read `openrag-user:<n>` is now
+`pre-2.3.6-held:openrag-user:<n>`. To give an account its earlier history, give it
+that user's threads with the statement at the end of
+[Keep the history](#keep-the-history).
 
 **If you ran the rename statements this page first gave for 2.3.6**: they could hand
 an account's threads to another one: an account whose display name or email read
