@@ -28,7 +28,7 @@ from api.dependencies.llm import (
 )
 from api.dependencies.retrieval_diagnostics import get_retrieval_diagnostics_guard
 from api.routers.user.source_links import build_document_source_link
-from api.schemas.user.chat import OpenAIChatCompletionRequest, OpenAICompletionRequest
+from api.schemas.user.chat import OpenAIChatCompletionRequest, OpenAICompletionRequest, requested_output_tokens
 from core.config import load_config
 from core.config.endpoints import client_llm_override, custom_endpoint_override_enabled
 from core.prompts import message_tokens, tool_definition_tokens
@@ -360,7 +360,7 @@ def validate_tokens_limit(
     default_output_tokens: int,
 ) -> tuple[bool, str]:
     """Validate the token budget, raising 503 if counting is unavailable."""
-    requested_tokens = request.max_tokens or default_output_tokens
+    requested_tokens = requested_output_tokens(request) or default_output_tokens
     try:
         counter = get_num_tokens()
     except Exception as error:
@@ -446,12 +446,15 @@ def _max_prompt_tokens(
     is unknown here.
 
     Called after ``_apply_default_max_tokens``, which fills ``max_tokens`` for
-    every request this function doesn't return ``None`` for.
+    every request this function doesn't return ``None`` for, so an output budget
+    is always set.
     """
     llm_override = client_llm_override(getattr(request, "metadata", None))
     if llm_override.get("base_url") and custom_endpoint_override_enabled():
         return None
-    return budget.context_window - request.max_tokens
+    # The same output budget the preflight checks: max_completion_tokens and
+    # extra_body may ask for more than max_tokens, and the context is cut for it.
+    return budget.context_window - requested_output_tokens(request)
 
 
 def check_tokens_limit(
