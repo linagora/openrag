@@ -2594,7 +2594,7 @@ class MilvusVectorStore(VectorStore):
             if rounded and await self._server_preserves_dynamic_int64():
                 rounded.clear()
         except MilvusException as e:
-            raise VDBInsertError(
+            raise (VDBUnavailableError if _is_transient(e) else VDBInsertError)(
                 f"Milvus partial upsert into `{field}` failed: {e!s}",
                 collection_name=self._collection_name,
             ) from e
@@ -2691,7 +2691,9 @@ class MilvusVectorStore(VectorStore):
         try:
             await asyncio.to_thread(self._client.flush, self._collection_name)
         except MilvusException as e:
-            raise VDBInsertError(f"Milvus flush failed: {e!s}", collection_name=self._collection_name) from e
+            raise (VDBUnavailableError if _is_transient(e) else VDBInsertError)(
+                f"Milvus flush failed: {e!s}", collection_name=self._collection_name
+            ) from e
         dimension = await self.vector_dimension(field)
         if not dimension:
             return

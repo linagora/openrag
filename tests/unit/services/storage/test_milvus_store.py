@@ -3121,6 +3121,24 @@ class TestNewFieldIsMadeSearchable:
         store._async_client.upsert = AsyncMock(return_value={"upsert_count": 1})
         store._async_client.insert = AsyncMock(return_value={"insert_count": 1})
 
+    @pytest.mark.parametrize(
+        ("error", "unavailable"),
+        [
+            (MilvusException(code=8, message="rate limit exceeded[rate=0]"), True),
+            (MilvusException(code=1100, message="collection not loaded"), False),
+        ],
+    )
+    async def test_a_refused_flush_is_classified_like_a_write(
+        self, store: MilvusVectorStore, error: MilvusException, unavailable: bool
+    ) -> None:
+        await self._new_field(store)
+        store._client.flush.side_effect = error
+
+        with pytest.raises(VDBInsertError) as raised:
+            await store.make_searchable("vector_bge_m3")
+
+        assert isinstance(raised.value, VDBUnavailableError) is unavailable
+
     async def test_the_first_write_flushes_once(self, store: MilvusVectorStore) -> None:
         await self._new_field(store)
 
@@ -3262,6 +3280,25 @@ class TestWriteVectors:
             partial_update=True,
         )
         store._client.get_server_version.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("error", "unavailable"),
+        [
+            (MilvusException(message="[query_iterator] Retry timeout: 120.0s"), True),
+            (MilvusException(code=1100, message="invalid expression"), False),
+        ],
+    )
+    async def test_a_refused_read_before_the_write_is_classified_like_the_write(
+        self, store: MilvusVectorStore, error: MilvusException, unavailable: bool
+    ) -> None:
+        """The rows read before a partial upsert fail the same way the write
+        does when Milvus is throttled (#1536)."""
+        store._client.query_iterator.side_effect = error
+
+        with pytest.raises(VDBInsertError) as raised:
+            await store.write_vectors("vector_bge_m3", {"11": [0.1, 0.2]})
+
+        assert isinstance(raised.value, VDBUnavailableError) is unavailable
 
     async def test_section_ids_above_2_53_are_folded_and_stay_linked(self, store: MilvusVectorStore) -> None:
         big = 1_800_000_000_000_000_000

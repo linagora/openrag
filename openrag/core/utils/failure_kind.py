@@ -140,7 +140,7 @@ def _classify_one(error: BaseException) -> Failure | None:
         # cannot run it alone to find out, so a resend is not known to be safe.
         return _UNEXPECTED
     if isinstance(error, PostgresError):
-        lost_connection = any(isinstance(cause, ConnectionError) for cause in _cause_chain(error))
+        lost_connection = any(_is_network_error(cause) for cause in _cause_chain(error))
         return _DEPENDENCY if lost_connection else Failure("retryable", TRANSIENT, retryable=True)
     if isinstance(error, _DEPENDENCY_ERRORS):
         return _DEPENDENCY

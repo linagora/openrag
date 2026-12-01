@@ -72,6 +72,7 @@ def _raised_from(outer: BaseException, cause: BaseException) -> BaseException:
         ),
         (OSError(errno.EHOSTUNREACH, "No route to host"), DEPENDENCY),
         (_raised_from(PostgresError("query failed"), ConnectionRefusedError()), DEPENDENCY),
+        (_raised_from(PostgresError("query failed"), socket.gaierror(-2, "Name or service not known")), DEPENDENCY),
         # Retryable: transient, not a known outage. On the Ray path, "transient".
         (PostgresError("could not serialize access"), Failure("retryable", "transient", retryable=True)),
         # Not retryable.
