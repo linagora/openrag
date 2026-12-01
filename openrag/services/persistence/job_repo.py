@@ -46,7 +46,7 @@ from services.persistence.user_repo import PgUserRepository
 
 _COLUMNS = (
     "id, partition, file_id, filename, user_id, status, error, error_reason, degraded_stages, stage_tracking_version, "
-    "created_at, updated_at, started_at, completed_at, lane, object_key, attempt, max_attempts, "
+    "created_at, updated_at, started_at, completed_at, lane, object_key, payload, attempt, max_attempts, "
     "lease_owner, lease_expires_at, heartbeat_at, cancel_requested, available_at, priority, superseded_by"
 )
 _QUALIFIED_COLUMNS = ", ".join(f"jobs.{column}" for column in _COLUMNS.split(", "))

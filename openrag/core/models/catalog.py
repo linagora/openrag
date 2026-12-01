@@ -160,6 +160,7 @@ class IndexationJob(BaseModel):
     # Ray jobs have no lane and continue to use the same status model.
     lane: str | None = None
     object_key: str | None = None
+    payload: dict[str, Any] | None = None
     attempt: int = Field(default=0, ge=0)
     max_attempts: int = Field(default=3, ge=1)
     lease_owner: str | None = None

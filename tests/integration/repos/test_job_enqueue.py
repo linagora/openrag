@@ -6,7 +6,7 @@ import asyncpg
 import pytest
 import pytest_asyncio
 from core.models.catalog import DocumentStatus, FileFenceKind, IndexationJob
-from core.utils.exceptions import ConflictError, OpenRAGError
+from core.utils.exceptions import ConfigError, ConflictError, OpenRAGError
 from cryptography.fernet import Fernet, InvalidToken
 from services.persistence.queue_callback import queue_callback_cipher
 
@@ -112,7 +112,7 @@ async def test_claim_jobs_only_takes_over_expired_foreign_fences(
 
 async def test_claim_jobs_runs_replacements_oldest_first_per_file(postgres_store, submission):
     repository = postgres_store.job_repo
-    holder = submission.model_copy(update={"id": "running-holder", "status": DocumentStatus.SERIALIZING})
+    holder = submission.model_copy(update={"id": "running-holder", "status": DocumentStatus.SERIALIZING, "lane": None})
     await repository.upsert_job(holder)
     await postgres_store.file_fence_repo.acquire(
         partition=submission.partition,
@@ -282,3 +282,15 @@ async def test_callback_tokens_use_dedicated_key_and_support_rotation(postgres_s
     assert cipher.decrypt(Fernet(oidc_key).encrypt(b"legacy-token")) == b"legacy-token"
     with pytest.raises(ConflictError, match="INDEXING_JOB_ID_CONFLICT"):
         await postgres_store.job_repo.enqueue(submission, default_quota=-1, callback_token="different-secret")
+
+
+async def test_callback_token_requires_encryption_key_before_admission(postgres_store, submission, monkeypatch):
+    monkeypatch.delenv("INDEXING_SECRETS_KEY", raising=False)
+    monkeypatch.delenv("OIDC_TOKEN_ENCRYPTION_KEY", raising=False)
+
+    with pytest.raises(ConfigError, match="INDEXING_SECRETS_KEY is required"):
+        await postgres_store.job_repo.enqueue(submission, default_quota=-1, callback_token="callback-secret")
+
+    assert await postgres_store.job_repo.get_job(submission.id) is None
+    assert await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id) is None
+    assert await _reservations(postgres_store, submission.user_id) == 0

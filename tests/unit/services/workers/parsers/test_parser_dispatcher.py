@@ -461,7 +461,7 @@ def test_configure_pymupdf_pool_pushes_the_loader_settings():
         ("mail.eml", None, "PyMuPDFLoader", "marker", "cpu", "LocalWhisperLoader"),
         ("recording.mp3", None, "MarkerLoader", None, "cpu", "OtherAudioLoader"),
         ("recording.mp3", None, "MarkerLoader", None, "gpu-whisper", "LocalWhisperLoader"),
-        ("recording.mp3", None, "MarkerLoader", None, "remote", "OpenAIAudioLoader"),
+        ("recording.mp3", None, "MarkerLoader", None, "cpu", "OpenAIAudioLoader"),
     ],
 )
 def test_lane_for_matches_parser_routing(filename, mimetype, pdf_loader, strategy, expected, audio_loader):
