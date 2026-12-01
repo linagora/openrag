@@ -184,3 +184,12 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Why:** the download looks the row up by partition and file id anyway, and with S3 a signed URL carries the name as a response parameter. Object metadata is capped at 640 bytes (D4): a long name, a non-ASCII one above all, would fail the upload with a 400 it doesn't get today. A rename through a metadata update would leave the object's copy stale.
 - **Rejected:** the filename as object metadata.
 - **Impact:** a bucket listing alone shows no names: the key holds the partition and file id (base64), the catalog the rest.
+
+## D16. `/static` streams through the store, with its own range handling
+
+**#1429**, `api/routers/user/download.py`. Status: taken.
+
+- **Decision:** the route reads the file's catalog row (never the chunk), maps its `source` to a key and streams the object with `open_stream`, one byte range when asked, for every store. The type is guessed from the stored suffix, the one the file was parsed as; "Save as" takes the catalog filename, with that suffix added when the name lacks it (`report` sent as `application/pdf` is saved as `report.pdf`). The ETag is the SHA-256 when known (none for a file stored before the store).
+- **Why:** one code path for the filesystem and for an S3 store that can't presign, through the port. Starlette's `FileResponse` needs a path, which another store doesn't have.
+- **Rejected:** `FileResponse` on the filesystem only: two paths to test, and the route would build the path itself.
+- **Impact:** like `FileResponse`, a malformed `Range` is 400 and one past the end 416. Several ranges now get the whole file instead of a multipart body, which `FileResponse` sent cut short (HTTP allows it; media players ask for one range), and there is no `Last-Modified`. An `If-Range` gets the range only with the strong ETag served: a weak tag, a date (no `Last-Modified` to match) or a file without an ETag gets the whole file, as RFC 9110 requires. A release from before this route serves a file uploaded after it under its stored name (`<upload id>.pdf`).
