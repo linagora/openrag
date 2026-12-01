@@ -79,7 +79,7 @@ class WhisperActor:
 
         model_name = self.config.loader.local_whisper.model
         self.model = _load_whisper_model(model_name, force_cpu=force_cpu)
-        self.using_gpu = getattr(self.model, "device", "cpu") == "cuda"
+        self.using_gpu = self.model.model.device == "cuda"
 
     def uses_gpu(self) -> bool:
         return self.using_gpu
