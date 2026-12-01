@@ -164,3 +164,12 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
   - it isn't gated by `FILE_FENCES` (D11): an operator runs it on purpose, and listing is the default.
 - **Why:** `data_dir` holds more than uploads, and the catalog stores paths as the API sees them. Run on the host, or against another database, every upload would look unreferenced.
 - **Rejected:** a `--force` past that refusal. A catalog that really references no upload is rare, and the list shows what to remove by hand.
+
+## D14. A row's `source` names its object: no `object_key` field
+
+**#1429**, `ObjectStore.source_for` / `key_for_source`, `object_keys.key_for_path`. Status: taken.
+
+- **Decision:** the store maps a row's `source` to its key and back. With `fs`, `source` stays the file's path: `data_dir/originals/…` for a new upload, the old path for an older one, read as its `legacy/` key. Every reader (worker, `/static`, the originals cleaner, the markdown copy) goes from `source` to the key.
+- **Why:** `source` is already protected (#713) and indexed for the reference check (#1472), and one value can't disagree with another. Older rows need no backfill, and a rollback still finds every file (D3).
+- **Rejected:** an `object_key` stored next to `source`: a second key to protect in metadata, PATCH and copy, a new field on every Milvus chunk, and two values that must agree.
+- **Impact:** with S3, a new upload's `source` is its key; the adapter maps older paths under `data_dir` to the keys they were copied to.
