@@ -160,7 +160,8 @@ set, see [Chainlit data persistency](/openrag/documentation/chainlit_data_persis
 Steps 1 and 3 are required, step 2 is optional. Run steps 1 and 2 in the Chainlit
 data-layer database after stopping the previous release and before starting 2.3.6.
 If 2.3.6 has already started, skip them and follow
-[If 2.3.6 already started](#if-236-already-started) instead.
+[If 2.3.6 already started](#if-236-already-started) instead. Run the queries that
+write lines with `psql -At`, which prints the lines alone, ready to paste.
 
 #### 1. Move aside the users named like the new identifiers
 
@@ -223,38 +224,57 @@ transaction again changes nothing.
 #### 3. Regenerate the exposed API tokens
 
 Do this last, after steps 1 and 2 or after the steps of
-[If 2.3.6 already started](#if-236-already-started). A PDF, image or media source
-in a chat thread links to a URL carrying its owner's API token whenever the chat
-was signed in with that token: always in token mode, and in OIDC mode for a
-sign-in with an API token instead of the identity provider. A token is exposed
-when its link is in a thread another account could open, or in one this section
-moved aside or held. The links say which. This query, run in the Chainlit
-data-layer database, writes one line per token and Chainlit user holding it. If it
-returns nothing, no link carries a token, and there is nothing to regenerate.
+[If 2.3.6 already started](#if-236-already-started). When a chat was signed in with
+an API token, which is always the case in token mode and, in OIDC mode, a sign-in
+with an API token instead of the identity provider, its threads keep that token
+in two places: the URL of each PDF, image or media source, and the thread's
+metadata. A token is exposed when its threads sit with a Chainlit user another
+account could open: one named after another account (`openrag-user:<n>`), one
+several accounts signed in as, or one this section held. This query, run in the
+Chainlit data-layer database, writes one line per token and Chainlit user holding
+it, with the id of the last account that signed in as that user. If it returns
+nothing, no thread holds a token.
 
 ```sql
-SELECT DISTINCT format('(%L, %L),', u.identifier,
-       encode(sha256(convert_to(substring(e.url FROM '[?&]token=([^&#]+)'), 'UTF8')), 'hex'))
-FROM "Element" e JOIN "Thread" t ON t.id = e."threadId" JOIN "User" u ON u.id = t."userId"
-WHERE e.url ~ '[?&]token=[^&#]';
+SELECT DISTINCT format('(%L, %L, %L),', u.identifier, u.metadata::jsonb -> 'extra' ->> 'id',
+       encode(sha256(convert_to(x.token, 'UTF8')), 'hex'))
+FROM (SELECT t."userId", substring(e.url FROM '\?token=(.*)$') AS token
+        FROM "Element" e JOIN "Thread" t ON t.id = e."threadId"
+      UNION
+      SELECT "userId", metadata::jsonb ->> 'openrag_api_key' FROM "Thread") x
+JOIN "User" u ON u.id = x."userId"
+WHERE x.token <> '';
 ```
 
 Then run this on the OpenRAG database, with the lines in place of the comment and
-the comma after the last one removed. It lists the accounts whose token is in a
-thread held by any Chainlit user other than their own:
+the comma after the last one removed. It lists the accounts whose token is
+exposed:
 
 ```sql
-SELECT DISTINCT a.id
-FROM (VALUES
+WITH v (holder, last_id, token_hash) AS (VALUES
 -- the lines written by the query above
-) v (holder, token_hash)
-JOIN users a ON a.token = v.token_hash
-WHERE v.holder <> 'openrag-user:' || a.id
+), a AS (
+  SELECT v.holder, v.last_id, u.id FROM v JOIN users u ON u.token = v.token_hash
+), n AS (
+  SELECT holder, count(DISTINCT id) AS accounts FROM a GROUP BY holder
+)
+SELECT DISTINCT a.id FROM a JOIN n USING (holder)
+WHERE CASE WHEN a.holder LIKE 'openrag-user:%' THEN a.holder <> 'openrag-user:' || a.id
+           ELSE n.accounts > 1 OR a.last_id IS DISTINCT FROM a.id::text END
 ORDER BY a.id;
 ```
 
-Regenerate the token of each (`POST /users/{id}/regenerate_token`). A token already
-regenerated since no longer matches and is not listed.
+Regenerate the token of each (`POST /users/{id}/regenerate_token`). For two kinds
+of account, OpenRAG writes the configured token back at each start: account 1 when
+`AUTH_TOKEN` is set, and an account listed in `auth.seed_users`. For those, change
+`AUTH_TOKEN` or the seed entry's token instead, then restart. A token regenerated
+since the threads were written no longer matches and is not listed, and the copies
+the threads keep no longer work.
+
+The query only sees what the threads hold. Under the previous release, an account
+could take another's display name for a while, open its threads, and take its own
+back without leaving a trace. If your users could change their display name or
+email, regenerate every account's token to be sure.
 
 #### If 2.3.6 already started
 
@@ -266,8 +286,9 @@ in the database, readable by no one.
 **If you started 2.3.6 without step 1**, and did not run the statements below, a
 Chainlit user named `openrag-user:<id>` and created before the upgrade was opened
 by account `<id>` at its first login. List them in the Chainlit data-layer
-database, with `<cutoff>` the time 2.3.6 started, written as
-`SELECT LOCALTIMESTAMP;` shows that database's clock:
+database, with `<cutoff>` the time 2.3.6 started. Chainlit writes this column with
+the clock of the OpenRAG container: give that time in the container's time zone,
+UTC unless `TZ` is set there.
 
 ```sql
 SELECT identifier FROM "User" WHERE identifier LIKE 'openrag-user:%' AND "createdAt" < '<cutoff>';
@@ -288,7 +309,9 @@ ORDER BY id;
 ```
 
 In both cases, run this in the Chainlit data-layer database for each user listed,
-with its identifier in place of `<listed>` and `<cutoff>` the time 2.3.6 started:
+with its identifier in place of `<listed>` and `<cutoff>` the time 2.3.6 started,
+written as `SELECT LOCALTIMESTAMP;` shows that database's clock, which writes the
+threads' column:
 
 ```sql
 BEGIN;
