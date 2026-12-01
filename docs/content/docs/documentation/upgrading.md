@@ -225,10 +225,11 @@ WHERE n > 1 ORDER BY old, id;
 Skipped accounts start a new history; their old threads stay in the database.
 
 Until 1 December 2026 this page gave rename statements that could hand an
-account's threads to another one. If you ran them, check on the OpenRAG
-database whether that happened. Each row names an account whose display name
-read `openrag-user:<owner>`, with `owner` a lower id: the rename gave it the
-threads of `owner`.
+account's threads to another one: an account whose display name or email read
+`openrag-user:<owner>`, with `owner` a lower id, received the threads of `owner`.
+If you ran them, list those accounts on the OpenRAG database. The query reads
+today's values: also add any account whose value read like that when you ran the
+rename and has changed since.
 
 ```sql
 WITH v AS (
@@ -242,23 +243,34 @@ ORDER BY o.id;
 ```
 
 For each row, regenerate the API token of `owner`: `received_by` could open its
-threads and their source links. Then give the threads back in the Chainlit
-data-layer database, with `<owner>`, `<received_by>` and the time you ran the
-rename in place:
+threads and their source links. Then, in the Chainlit data-layer database, move
+the threads `received_by` has had since before the rename to a Chainlit user
+nobody signs in as. Replace `<received_by>` and `<cutoff>`, any time between the
+rename and the start of this release, written as `SELECT LOCALTIMESTAMP;` shows
+the database's clock:
 
 ```sql
 BEGIN;
-INSERT INTO "User" (identifier) VALUES ('openrag-user:<owner>') ON CONFLICT (identifier) DO NOTHING;
-UPDATE "Thread" SET "userId" = (SELECT id FROM "User" WHERE identifier = 'openrag-user:<owner>')
+INSERT INTO "User" (identifier, metadata) VALUES ('pre-2.3.6-held:<received_by>', '{}');
+UPDATE "Thread" SET "userId" = (SELECT id FROM "User" WHERE identifier = 'pre-2.3.6-held:<received_by>')
   WHERE "userId" = (SELECT id FROM "User" WHERE identifier = 'openrag-user:<received_by>')
-    AND "createdAt" < '<time of the rename>';
-UPDATE "Thread" SET "userId" = (SELECT id FROM "User" WHERE identifier = 'openrag-user:<received_by>')
-  WHERE "userId" = (SELECT id FROM "User" WHERE identifier = 'pre-2.3.6:openrag-user:<owner>');
+    AND "createdAt" < '<cutoff>';
 COMMIT;
 ```
 
-If an account is in both columns, the threads moved more than once: regenerate
-the token of every account listed and leave their threads as they are.
+The threads stay in the database, readable by no one. If a row is wrong because a
+value changed since the rename, they are `received_by`'s own threads; otherwise
+they are those of `owner`, or, when an account is in both columns, of the lowest
+`owner` in that chain. Once your records confirm whose they are, give them to that
+account, with its id in place of `<id>`:
+
+```sql
+BEGIN;
+INSERT INTO "User" (identifier, metadata) VALUES ('openrag-user:<id>', '{}') ON CONFLICT (identifier) DO NOTHING;
+UPDATE "Thread" SET "userId" = (SELECT id FROM "User" WHERE identifier = 'openrag-user:<id>')
+  WHERE "userId" = (SELECT id FROM "User" WHERE identifier = 'pre-2.3.6-held:<received_by>');
+COMMIT;
+```
 
 ## OpenRAG 2.3.6: credential checks and embedder sync
 
