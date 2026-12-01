@@ -65,6 +65,9 @@ class ParserFileSerializer(FileSerializer):
         name_for_type = metadata.get("filename") or p.name
         raw_bytes = await asyncio.to_thread(p.read_bytes)
 
+        content_type = Document.detect_content_type(name_for_type, metadata.get("mimetype"))
+        # The images are read only if they will be captioned, as in the pipeline.
+        captions_images = self._vlm is not None and (content_type is DocumentType.IMAGE or self._image_captioning)
         document = Document(
             filename=name_for_type,
             raw_bytes=raw_bytes,
@@ -72,16 +75,13 @@ class ParserFileSerializer(FileSerializer):
             # shared volume, so path-based parsers can be dispatched to a
             # worker on another node (#911).
             source_path=str(p),
-            content_type=Document.detect_content_type(name_for_type, metadata.get("mimetype")),
+            content_type=content_type,
             metadata=metadata,
+            extract_images=captions_images,
         )
 
         processed = await self._dispatcher.parse(document)
-        should_caption = (
-            self._vlm is not None
-            and processed.images
-            and (document.content_type is DocumentType.IMAGE or self._image_captioning)
-        )
+        should_caption = captions_images and processed.images
         if should_caption:
             processed = await _caption_document(processed, self._vlm, self._caption_prompt, self._caption_concurrency)
         processed = drop_uncaptioned_image_refs(processed)

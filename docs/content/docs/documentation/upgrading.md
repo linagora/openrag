@@ -13,6 +13,26 @@ The commands are written for bash. In zsh, run `setopt interactive_comments sh_w
 first. Without it, zsh does not treat `#` as the start of a comment and does not
 split `$DC` into `docker compose`, so the commands below fail.
 
+## OpenRAG UNRELEASED: Marker memory on large PDFs
+
+Marker no longer extracts the images of a PDF whose partition does not caption
+them: they were rendered, copied between processes and held until the file's
+last chunk, then dropped unread. The images it does extract leave the Marker
+child PNG-encoded instead of decoded. A page whose box would render above
+`MARKER_MAX_PAGE_MEGAPIXELS` (16 by default, so every page up to A2 is
+untouched) is rendered at a lower dpi. See `env_vars.md`.
+
+The `MarkerPool` actor is detached. With the embedded Ray, the default, it is
+replaced when the pod or container restarts, so nothing more is needed. With an
+external Ray cluster it survives the upgrade, and keeps the previous behavior,
+with a warning in the indexer logs, until it is restarted:
+
+```sh
+curl -X POST -H "Authorization: Bearer $AUTH_TOKEN" "$OPENRAG_URL/actors/MarkerPool/restart"
+```
+
+Restart it while no PDF is being parsed: the restart stops the parses in progress.
+
 ## OpenRAG 2.3.6
 
 During a failed-auth IP lockout, a recently validated `AUTH_TOKEN` can be
