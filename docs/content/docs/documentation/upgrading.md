@@ -164,43 +164,55 @@ data-layer database, after stopping the previous release and before starting
 this one: a login creates the user's new Chainlit user, and the rename would then
 fail.
 
-First, move aside any Chainlit user already named like the new identifiers. The
-previous release named users after their display name, so such a row was made by
-an account whose display name read `openrag-user:<id>`. Left in place, it would
-go to account `<id>`, threads included:
+Rename each account's Chainlit user. First run this query on the OpenRAG
+database. It writes one line per account, from what Chainlit used before (the
+display name, else the email, else `User #<id>`) to the new identifier. It quotes
+the values and leaves out a value several accounts share: before this release
+those accounts were the same Chainlit user, so their threads cannot be told apart
+and should not be handed to either one.
 
 ```sql
-UPDATE "User" SET identifier = 'pre-2.3.6:' || identifier WHERE identifier LIKE 'openrag-user:%';
-```
-
-Then rename each account's Chainlit user. This query, run on the OpenRAG
-database, writes one statement per account, from what Chainlit used before (the
-display name, else the email, else `User #<id>`). It quotes the values and leaves
-out a value several accounts share: before this release those accounts were the
-same Chainlit user, so their threads cannot be told apart and should not be handed
-to either one.
-
-```sql
-SELECT format('UPDATE "User" SET identifier = %L WHERE identifier = %L;', 'openrag-user:' || id, old)
+SELECT format('INSERT INTO rename VALUES (%L, %L);', old, 'openrag-user:' || id)
 FROM (SELECT id, old, count(*) OVER (PARTITION BY old) AS n
       FROM (SELECT id, COALESCE(NULLIF(display_name, ''), NULLIF(email, ''), 'User #' || id) AS old
             FROM users) u) s
 WHERE n = 1 ORDER BY id;
 ```
 
-Before running the statements in the Chainlit data-layer database, remove the one
-of an account whose display name or email changed since its threads were created,
-for example through `OIDC_CLAIM_MAPPING`, which rewrites the display name at each
-login, or an administrator renaming it. The query reads today's values, and a value
-another account used before belongs to that account's threads.
+The query reads today's values. Remove the line of an account whose display name
+or email changed since its threads were created, for example through
+`OIDC_CLAIM_MAPPING`, which rewrites the display name at each login, or an
+administrator renaming it. Remove as well the line of the account that holds,
+today, a value such an account had before: the threads under that value can belong
+to both. When you cannot tell, leave the account out.
 
-In every authentication mode, also regenerate the API token of every account whose
-value was shared (`POST /users/{id}/regenerate_token`): a PDF, image or media
-source in a chat thread links to a URL carrying its owner's API token whenever the
-chat was signed in with that token, which is always the case in token mode and, in
-OIDC mode, a sign-in with an API token instead of the identity provider. These
-accounts could open each other's threads. They are the ones the query above leaves
-out:
+Then run this in the Chainlit data-layer database, with the lines in place of the
+comment. It finds every Chainlit user to rename before it changes any, so one
+rename cannot take another's row. It moves aside the Chainlit users already named
+like the new identifiers, then renames: the previous release named users after
+their display name, so such a row was made by an account whose display name read
+`openrag-user:<id>`. A line gives it back to that account; left in place, it
+would go to account `<id>`, threads included.
+
+```sql
+BEGIN;
+CREATE TEMP TABLE rename (old text PRIMARY KEY, new text NOT NULL) ON COMMIT DROP;
+-- the lines written by the query above
+CREATE TEMP TABLE target ON COMMIT DROP AS
+  SELECT u.id, r.new FROM "User" u JOIN rename r ON u.identifier = r.old;
+UPDATE "User" SET identifier = 'pre-2.3.6:' || id WHERE identifier LIKE 'openrag-user:%';
+UPDATE "User" u SET identifier = t.new FROM target t WHERE u.id = t.id;
+COMMIT;
+```
+
+In every authentication mode, also regenerate the API token
+(`POST /users/{id}/regenerate_token`) of every account whose value was shared, and
+of the accounts you left out because a value changed: a PDF, image or media source
+in a chat thread links to a URL carrying its owner's API token whenever the chat
+was signed in with that token, which is always the case in token mode and, in OIDC
+mode, a sign-in with an API token instead of the identity provider. These accounts
+could open each other's threads. This query lists the accounts whose value is
+shared today:
 
 ```sql
 SELECT id, old
@@ -211,6 +223,42 @@ WHERE n > 1 ORDER BY old, id;
 ```
 
 Skipped accounts start a new history; their old threads stay in the database.
+
+Until 1 December 2026 this page gave rename statements that could hand an
+account's threads to another one. If you ran them, check on the OpenRAG
+database whether that happened. Each row names an account whose display name
+read `openrag-user:<owner>`, with `owner` a lower id: the rename gave it the
+threads of `owner`.
+
+```sql
+WITH v AS (
+  SELECT id, old, count(*) OVER (PARTITION BY old) AS n
+  FROM (SELECT id, COALESCE(NULLIF(display_name, ''), NULLIF(email, ''), 'User #' || id) AS old
+        FROM users) u)
+SELECT x.id AS received_by, o.id AS owner
+FROM v x JOIN v o ON x.old = 'openrag-user:' || o.id
+WHERE x.n = 1 AND o.n = 1 AND o.id < x.id
+ORDER BY o.id;
+```
+
+For each row, regenerate the API token of `owner`: `received_by` could open its
+threads and their source links. Then give the threads back in the Chainlit
+data-layer database, with `<owner>`, `<received_by>` and the time you ran the
+rename in place:
+
+```sql
+BEGIN;
+INSERT INTO "User" (identifier) VALUES ('openrag-user:<owner>') ON CONFLICT (identifier) DO NOTHING;
+UPDATE "Thread" SET "userId" = (SELECT id FROM "User" WHERE identifier = 'openrag-user:<owner>')
+  WHERE "userId" = (SELECT id FROM "User" WHERE identifier = 'openrag-user:<received_by>')
+    AND "createdAt" < '<time of the rename>';
+UPDATE "Thread" SET "userId" = (SELECT id FROM "User" WHERE identifier = 'openrag-user:<received_by>')
+  WHERE "userId" = (SELECT id FROM "User" WHERE identifier = 'pre-2.3.6:openrag-user:<owner>');
+COMMIT;
+```
+
+If an account is in both columns, the threads moved more than once: regenerate
+the token of every account listed and leave their threads as they are.
 
 ## OpenRAG 2.3.6: credential checks and embedder sync
 
@@ -238,6 +286,11 @@ For a custom file, pass its absolute path with `--output`, for example
 preserves the token in the selected file, fills in missing template settings,
 and migrates supported legacy `SHARED_ENV` paths. If it cannot resolve the old
 path, configure the custom file as described below and remove `SHARED_ENV`.
+The script reads a relative `SHARED_ENV` from the directory of the file it
+updates, where Compose read it from `infra/compose/`: in a custom file stored
+elsewhere, replace a relative `SHARED_ENV` with its absolute path first. If
+`SHARED_ENV` names a second file, merge that file into this one and remove
+`SHARED_ENV` before running the script, so that the steps below apply to one file.
 Restore your previous `SHARED_ENV` setting if you roll back to 2.3.5 Compose.
 
 Keep the environment file private. For any custom file, set `OPENRAG_ENV_FILE`
