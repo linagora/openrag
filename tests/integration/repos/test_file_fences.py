@@ -117,6 +117,23 @@ async def test_acquiring_uses_current_clock_after_waiting_in_callers_transaction
         assert fence.holder_id == "queue-job"
 
 
+async def test_fence_expiry_starts_after_conflicting_row_wait(store):
+    await _acquire(store, "expired-holder", ttl=0)
+    async with store.pool.acquire() as connection:
+        async with connection.transaction():
+            await connection.execute(
+                "SELECT 1 FROM file_fences WHERE partition_name = $1 AND file_id = $2 FOR UPDATE",
+                PARTITION,
+                FILE_ID,
+            )
+            pending = asyncio.create_task(_acquire(store, "new-holder", ttl=0.1))
+            await _wait_until_blocked_by(store, connection)
+            await asyncio.sleep(0.2)
+        fence = await asyncio.wait_for(pending, timeout=5)
+    assert fence.holder_id == "new-holder"
+    assert await store.pool.fetchval("SELECT $1::timestamptz > clock_timestamp()", fence.expires_at)
+
+
 async def test_a_held_fence_reports_its_holder(store):
     await _acquire(store, "task-a")
 
