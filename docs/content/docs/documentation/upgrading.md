@@ -155,8 +155,9 @@ of chat threads, on that identifier. The name a user sees is unchanged.
 Every chat user logs in again once after the upgrade: Chainlit sessions from the
 previous release still name the old identifier, so they are refused.
 
-The rest only matters if Chainlit chat history is persisted (`CHAINLIT_DATALAYER_COMPOSE`
-set, see [Chainlit data persistency](/openrag/documentation/chainlit_data_persistency/)).
+The rest only matters if Chainlit chat history is persisted: `DATABASE_URL` is set
+for OpenRAG, as [Chainlit data persistency](/openrag/documentation/chainlit_data_persistency/)
+sets it up.
 Under the previous release, accounts that shared a Chainlit user could open each
 other's threads, and the source links in those threads carry the API token, or in
 OIDC mode the session, they were signed in with. The database does not record
@@ -167,9 +168,8 @@ before the upgrade and replace every credential:
   stay in the database, but no account can open them.
 - Every account needs a new API token, API clients included.
 
-Run both steps once no instance of the previous release is running, then restart
-OpenRAG. If you can, run them after stopping the previous release and before
-starting 2.3.6.
+Run both steps once no instance of the previous release is running, ideally after
+stopping it and before starting 2.3.6. Step 2 ends by starting OpenRAG.
 
 #### 1. Hold the threads
 
@@ -203,18 +203,25 @@ UPDATE oidc_sessions SET revoked_at = now() WHERE revoked_at IS NULL;
 COMMIT;
 ```
 
-Then, before restarting OpenRAG:
+Then, before starting OpenRAG, or recreating it if 2.3.6 is running:
 
 - Set a new `AUTH_TOKEN`. OpenRAG writes it to account 1 at each start. If you did
-  not set it before, you can remove it again after this restart: account 1 keeps
-  the token.
+  not set it before, you can remove it again afterwards: account 1 keeps the
+  token.
 - For an account in `auth.seed_users`, change its configured token, which OpenRAG
   also writes back at each start.
 - Set a new `CHAINLIT_AUTH_SECRET`. Chainlit signs its logins with it, and a login
   lasts 15 days, restarts included.
 
-Restart OpenRAG. Every chat user signs in again. Regenerate the token of any other
-account when it needs one (`POST /users/{id}/regenerate_token`, as an administrator).
+Start or recreate OpenRAG, so that it reads the new values: with Compose,
+`docker compose up -d`, since `docker compose restart` keeps the old ones. With
+`ray.enabled: true` on Kubernetes, also delete the Ray pods, which run the API
+under Ray Serve and keep the old values until recreated
+(`kubectl delete pod -n <release namespace> -l ray.io/cluster=<fullname>-raycluster`).
+Then check that account 1's old token is refused.
+
+Every chat user signs in again. Regenerate the token of any other account when it
+needs one (`POST /users/{id}/regenerate_token`, as an administrator).
 
 ## OpenRAG 2.3.6: credential checks and embedder sync
 
@@ -247,6 +254,8 @@ updates, where Compose read it from `infra/compose/`: in a custom file stored
 elsewhere, replace a relative `SHARED_ENV` with its absolute path first. If
 `SHARED_ENV` names a second file, merge that file into this one and remove
 `SHARED_ENV` before running the script, so that the steps below apply to one file.
+The API read its settings from that file: where both files set the same setting,
+such as `AUTH_TOKEN`, keep that file's value.
 Restore your previous `SHARED_ENV` setting if you roll back to 2.3.5 Compose.
 
 Keep the environment file private. For any custom file, set `OPENRAG_ENV_FILE`
