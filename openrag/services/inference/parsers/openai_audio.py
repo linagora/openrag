@@ -40,7 +40,7 @@ from core.config.model_endpoints import (
     ModelEndpointConfig,
 )
 from core.indexing.parsers.document_parser import BaseClientParser
-from core.models.document import Document, DocumentType, ProcessedDocument, TextBlock
+from core.models.document import Document, DocumentType, PooledFile, ProcessedDocument, TextBlock
 from core.utils.exceptions import NotFoundError
 from core.utils.logging import get_logger
 from openai import AsyncOpenAI
@@ -61,7 +61,8 @@ _ANONYMOUS_API_KEY = ""
 # connections and concurrency limits without letting the cache grow forever.
 _MAX_CACHED_STT_ENDPOINTS = 8
 
-LanguageDetector = Callable[[Path], Awaitable[str | None]]
+# Given the file the transcription sends: the upload's key with it when it is the upload.
+LanguageDetector = Callable[[PooledFile], Awaitable[str | None]]
 TranscriptionPromptResolver = Callable[[], Awaitable[str | None]]
 TranscriptionEndpointResolver = Callable[[], ModelEndpointConfig | None | Awaitable[ModelEndpointConfig | None]]
 EndpointLimiterKey = tuple[str, str, str | None]
@@ -170,7 +171,7 @@ class OpenAIAudioClient(BaseClientParser):
                         language = self._language_hint(endpoint_config)
                         if language is None and self._language_detector is not None:
                             try:
-                                language = await self._language_detector(upload_path)
+                                language = await self._language_detector(document.pooled_file(upload_path))
                             except Exception as exc:
                                 logger.bind(error=str(exc)).warning("Language detection failed")
                         prompt = await self._resolve_prompt()

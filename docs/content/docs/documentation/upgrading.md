@@ -37,15 +37,10 @@ On an external cluster, retire the previous generation there (`v22` from 2.3.7,
 `v23` or `v24` on a build of `develop`), as described in
 [Retire an old indexer actor generation](/openrag/documentation/deploy_ray_cluster/#retire-an-old-indexer-actor-generation).
 
-The `MarkerPool` actor is detached too. On an external Ray cluster it survives
-the upgrade, and keeps the previous behavior, with a warning in the indexer
-logs, until it is restarted:
-
-```sh
-curl -X POST -H "Authorization: Bearer $AUTH_TOKEN" "$OPENRAG_URL/actors/MarkerPool/restart"
-```
-
-Restart it while no PDF is being parsed: the restart stops the parses in progress.
+The `MarkerPool` actor is detached too, and is replaced by `MarkerPool-v2` in
+this release (see [where uploaded files are stored](#openrag-unreleased-where-uploaded-files-are-stored)):
+the new pool extracts images only when needed. On an external Ray cluster, kill
+the previous `MarkerPool` once no previous replica indexes.
 
 ## OpenRAG UNRELEASED: query expansion removed
 
@@ -221,6 +216,14 @@ release sent) starts over from the beginning once: the route sends no
 `Last-Modified`, and resumes only on its ETag.
 
 `scripts/find_orphan_originals.py` lists the files under the new directories too.
+
+The parser pools are named `MarkerPool-v2`, `DoclingPool-v2`, `WhisperPool-v2`
+and `WhisperActor-v2`: they read an upload from the store by its key, on the
+node they run on, so they no longer need the uploads' volume, and the previous
+release's pools can't. On Docker Compose, and wherever Ray starts with the API,
+the old pools stop with it. On a shared Ray cluster that outlives the release,
+kill the old `MarkerPool`, `DoclingPool`, `WhisperPool` and `WhisperActor`
+actors once no previous replica indexes, or they keep their GPU memory.
 
 A chat source no longer carries a `file_url` when `/static` would answer `404`
 for it: a file uploaded with `SAVE_UPLOADED_FILES=false`, before this release
