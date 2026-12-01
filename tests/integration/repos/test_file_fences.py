@@ -156,8 +156,12 @@ async def test_expired_ray_job_fence_is_taken(store):
 @pytest.mark.parametrize("status", [DocumentStatus.QUEUED, DocumentStatus.SERIALIZING])
 async def test_expired_queue_fence_stays_held_until_job_finishes(store, status):
     holder = uuid.uuid4().hex
-    await store.job_repo.upsert_job(
-        IndexationJob(id=holder, status=status, partition=PARTITION, file_id=FILE_ID, lane="cpu")
+    await store.pool.execute(
+        "INSERT INTO jobs (id, status, partition, file_id, lane) VALUES ($1, $2, $3, $4, 'cpu')",
+        holder,
+        status.value,
+        PARTITION,
+        FILE_ID,
     )
     await _acquire(store, holder, ttl=0)
 
