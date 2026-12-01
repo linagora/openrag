@@ -12,6 +12,7 @@ import pytest
 from core.models.workspace import Workspace
 from services.orchestrators.partition_service import PartitionService
 from services.orchestrators.workspace_service import WorkspaceService
+from services.storage.fs_object_store import FsObjectStore
 from services.storage.originals import OriginalsCleaner, markdown_sidecar_path
 from services.storage.orphan_originals import scan_orphan_originals
 from services.workers.indexer_actor import IndexerWorker, _write_catalog_record
@@ -50,7 +51,7 @@ def workspace_service(store, data_dir: Path) -> WorkspaceService:
         document_repo=store.document_repo,
         vector_store=vectors,
         collection="test",
-        originals_cleaner=OriginalsCleaner(store.document_repo, data_dir),
+        originals_cleaner=OriginalsCleaner(store.document_repo, FsObjectStore(data_dir)),
     )
 
 
@@ -77,7 +78,7 @@ async def test_deleting_a_workspace_deletes_its_orphans_originals_but_not_a_copy
 
     # Once the copy goes too, nothing references the original any more.
     await store.document_repo.remove_file_from_partition("shared-copy", "q")
-    assert await OriginalsCleaner(store.document_repo, data_dir).delete_unreferenced([shared]) == 1
+    assert await OriginalsCleaner(store.document_repo, FsObjectStore(data_dir)).delete_unreferenced([shared]) == 1
     assert sorted(p.name for p in data_dir.iterdir()) == []
 
 
@@ -117,7 +118,7 @@ async def test_deleting_a_partition_deletes_its_originals_but_not_a_copys(postgr
         vector_store=vectors,
         user_repo=store.user_repo,
         collection="test",
-        originals_cleaner=OriginalsCleaner(store.document_repo, data_dir),
+        originals_cleaner=OriginalsCleaner(store.document_repo, FsObjectStore(data_dir)),
     )
     await service.delete_partition("p")
     await asyncio.gather(*list(service._original_cleanups))
@@ -156,7 +157,7 @@ async def test_a_replace_deletes_the_previous_original_but_not_a_copys(postgres_
     await upload(store, "f", old)
     await upload(store, "g", copied)
     await upload(store, "g-copy", copied, partition="q")
-    cleaner = OriginalsCleaner(store.document_repo, data_dir)
+    cleaner = OriginalsCleaner(store.document_repo, FsObjectStore(data_dir))
 
     for file_id in ("f", "g"):
         new = original(data_dir, f"3_{file_id}_new.txt")

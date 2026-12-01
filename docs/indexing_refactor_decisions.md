@@ -129,6 +129,7 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Decision:** `OriginalsCleaner` deletes a path, with its `.md`, only if it resolves under `data_dir` (symlinks followed) and `referenced_sources` no longer names it. The `.md` is checked too, and a `.md` stays while its upload is referenced. If the check fails, the whole batch stays.
 - **Why:** a copy keeps its source's `source`, possibly in another partition. The resolve keeps a bad path from reaching outside the data directory.
 - **Impact:** since #1474 (closing #1003), an MCP `index_url` download is stored in `data_dir` like an upload, and deleted like one. A URL indexed before that kept its download in the node's temp directory, which is left alone.
+- **Since #1429:** the delete goes through the upload store. A `source` the store doesn't keep names no key (D14) and is left alone, and the filesystem store refuses a key whose path leaves `data_dir` through a symlink, so the rule holds without the cleaner resolving paths itself.
 
 ## D11. Originals are deleted only with `FILE_FENCES=postgres`
 

@@ -1,45 +1,52 @@
 """Deleting uploaded originals once the catalog no longer references them.
 
-An upload is kept under ``paths.data_dir`` as the file its catalog row's
+An upload is kept in the upload store as the object its catalog row's
 ``source`` names, and with ``SAVE_MARKDOWN`` a ``<source>.md`` copy of its
-parse sits next to it. Deleting a file, a workspace's orphaned files or a
-partition, replacing a file, and a failed job all leave such an original
-behind; :class:`OriginalsCleaner` removes it.
+parse sits next to it (``{key}.md``). Deleting a file, a workspace's orphaned
+files or a partition, replacing a file, and a failed job all leave such an
+original behind; :class:`OriginalsCleaner` removes it.
 
 Two rules make that safe:
 
-* **Only what no row references.** A copy of a file keeps its source's
-  ``source``, possibly in another partition, so a path is deleted only when
+* **Only what no row references.** A copy of a file made before copies got
+  their own object keeps its source's ``source``, possibly in another
+  partition, so a ``source`` is deleted only when
   :meth:`DocumentRepository.referenced_sources` no longer names it, checked
-  just before the delete. That holds for each file deleted: an original, its
-  ``.md`` copy, and a ``.md`` copy whose upload a row still references.
-* **Only under ``data_dir``.** The path is resolved, symlinks included, and
-  must stay inside it. Anything else (a row from an older ``DATA_DIR``, or a
-  URL MCP indexed before its downloads moved into it) is left alone.
+  just before the delete. That holds for each object deleted: an original,
+  its ``.md`` copy, and a ``.md`` copy whose upload a row still references.
+* **Only what the store keeps.** A ``source`` is deleted through the store,
+  under the key :meth:`ObjectStore.key_for_source` gives. One it doesn't keep
+  (a row from an older ``DATA_DIR``, or a URL MCP indexed before its
+  downloads moved into ``data_dir``) names no key and is left alone; the
+  filesystem store also refuses a key whose path leaves ``data_dir`` through
+  a symlink.
 
 Deleting is best effort: it runs after the user's operation has committed, so
-a failure is logged and the file stays, for the orphan script to find later.
-Nothing here raises, except a failed reference check when the orphan script
-asks for it: that script must fail rather than end with a normal summary.
+a failure is logged and the object stays, for the orphan script to find
+later. Nothing here raises, except a failed reference check when the orphan
+script asks for it: that script must fail rather than end with a normal
+summary.
 """
 
 from __future__ import annotations
 
-import asyncio
 import os
 from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from core.utils.exceptions import InvalidObjectKeyError, ObjectStoreError
 from core.utils.logging import get_logger
+from core.utils.object_keys import markdown_sidecar_key
 
 if TYPE_CHECKING:
     from core.config.root import Settings
     from core.ports.document_repo import DocumentRepository
+    from core.ports.object_store import ObjectStore
 
 logger = get_logger()
 
-# Paths checked against the catalog in one query, and deleted in one thread hop.
+# Sources checked against the catalog in one query, and deleted in one call to the store.
 DEFAULT_BATCH_SIZE = 500
 MARKDOWN_SUFFIX = ".md"
 
@@ -59,15 +66,14 @@ class OriginalsCleaner:
     def __init__(
         self,
         document_repo: DocumentRepository,
-        data_dir: str | os.PathLike[str],
+        store: ObjectStore,
         *,
         batch_size: int = DEFAULT_BATCH_SIZE,
     ) -> None:
         if batch_size < 1:
             raise ValueError("batch_size must be at least 1")
         self._document_repo = document_repo
-        # Resolved once: every path to delete is compared against the real directory.
-        self._data_dir = Path(data_dir).resolve()
+        self._store = store
         self._batch_size = batch_size
 
     async def source_of(self, file_id: str, partition: str) -> str | None:
@@ -108,16 +114,18 @@ class OriginalsCleaner:
     async def delete_unreferenced(
         self, sources: Iterable[str | None], *, with_sidecars: bool = True, strict: bool = False
     ) -> int:
-        """Delete each of ``sources`` that no catalog row references. Returns how many of them went.
+        """Delete each of ``sources`` that no catalog row references.
 
-        With ``with_sidecars``, each one's ``.md`` copy goes with it unless a
-        row references that copy. Without, exactly ``sources`` are deleted:
-        the orphan script deletes only the files that passed its filters. A
-        ``.md`` path stays while the upload it was parsed from is referenced.
-        Empty and repeated paths are skipped. A batch whose reference check
-        fails is left whole: when in doubt, keep the file. With ``strict``,
-        that failure is raised, the batches before it gone: the orphan script
-        then fails.
+        Returns how many of them no longer have an object: deleted now, or
+        already missing (the store doesn't tell the two apart). With
+        ``with_sidecars``, each one's ``.md`` copy goes with it unless a row
+        references that copy. Without, exactly ``sources`` are deleted: the
+        orphan script deletes only the files that passed its filters. A ``.md``
+        source stays while the upload it was parsed from is referenced. Empty
+        and repeated sources are skipped. A batch whose reference check fails
+        is left whole: when in doubt, keep the file. With ``strict``, that
+        failure is raised, the batches before it gone: the orphan script then
+        fails.
         """
         candidates = list(dict.fromkeys(source for source in sources if source))
         deleted = 0
@@ -141,41 +149,49 @@ class OriginalsCleaner:
                 logger.bind(count=len(batch) - len(unreferenced)).debug(
                     "Kept uploaded originals that another catalog row still references."
                 )
-            extra = [sidecars[source] for source in unreferenced if source in sidecars]
-            extra = [sidecar for sidecar in extra if sidecar not in referenced]
+            with_sidecar = {
+                source for source in unreferenced if source in sidecars and sidecars[source] not in referenced
+            }
             if unreferenced:
-                deleted += await asyncio.to_thread(self._delete_files, unreferenced, extra)
+                deleted += await self._delete(unreferenced, with_sidecar)
         return deleted
 
-    def _delete_files(self, sources: list[str], sidecars: list[str]) -> int:
-        deleted = sum(self._delete_file(source) for source in sources)
-        for sidecar in sidecars:
-            self._delete_file(sidecar)
+    async def _delete(self, sources: list[str], with_sidecar: set[str]) -> int:
+        """Delete ``sources``, and the sidecar of those in ``with_sidecar``, in one call to the store."""
+        keys: dict[str, str] = {}
+        sidecar_keys: list[str] = []
+        for source in sources:
+            key = self._store.key_for_source(source)
+            if key is None:
+                logger.bind(source=source).debug("Not deleting an original the upload store doesn't keep.")
+                continue
+            keys[source] = key
+            if source in with_sidecar:
+                try:
+                    sidecar_keys.append(markdown_sidecar_key(key))
+                except InvalidObjectKeyError:
+                    # No room for a sidecar (no suffix, or a legacy name too
+                    # long for ".md"): none was ever written.
+                    pass
+        if not keys:
+            return 0
+        failed: set[str] = set()
+        try:
+            await self._store.delete_many([*keys.values(), *sidecar_keys])
+        except ObjectStoreError as exc:
+            failed = set(exc.extra.get("keys") or [*keys.values(), *sidecar_keys])
+            logger.bind(count=len(failed), error=str(exc)).warning(
+                "Could not delete uploaded originals; they stay until the orphan script removes them."
+            )
+        except Exception as exc:  # noqa: BLE001 - best effort, after the user's operation committed
+            failed = {*keys.values(), *sidecar_keys}
+            logger.bind(count=len(failed), error=str(exc)).warning(
+                "Could not delete uploaded originals; they stay until the orphan script removes them."
+            )
+        deleted = sum(key not in failed for key in keys.values())
         if deleted:
             logger.bind(count=deleted).info("Deleted uploaded originals no catalog row references.")
         return deleted
-
-    def _delete_file(self, source: str) -> bool:
-        path = Path(source)
-        if not self._is_under_data_dir(path):
-            logger.bind(source=source).debug("Not deleting an original outside the data directory.")
-            return False
-        try:
-            if path.is_file():
-                path.unlink()
-                return True
-        except OSError as exc:
-            logger.bind(path=source, error=str(exc)).warning(
-                "Could not delete an uploaded original; it stays until the orphan script removes it."
-            )
-        return False
-
-    def _is_under_data_dir(self, path: Path) -> bool:
-        try:
-            resolved = path.resolve()
-        except (OSError, RuntimeError):  # Python 3.12 raises RuntimeError on a symlink loop
-            return False
-        return resolved != self._data_dir and resolved.is_relative_to(self._data_dir)
 
 
 def _parsed_from(source: str) -> str | None:
@@ -183,15 +199,17 @@ def _parsed_from(source: str) -> str | None:
     return source.removesuffix(MARKDOWN_SUFFIX) if source.endswith(MARKDOWN_SUFFIX) else None
 
 
-def originals_cleaner_for(settings: Settings, document_repo: DocumentRepository) -> OriginalsCleaner | None:
-    """The cleaner a process deletes originals with, or ``None`` while that is off.
+def originals_cleaner_for(
+    settings: Settings, document_repo: DocumentRepository, store: ObjectStore
+) -> OriginalsCleaner | None:
+    """The cleaner a process deletes originals from ``store`` with, or ``None`` while that is off.
 
     Deleting originals comes with the v2.4.0 defaults, so it is on only with
     ``FILE_FENCES=postgres``. Until then every original stays, as before.
     """
     if settings.loader.file_fences != "postgres":
         return None
-    return OriginalsCleaner(document_repo, settings.paths.data_dir)
+    return OriginalsCleaner(document_repo, store)
 
 
 __all__ = [

@@ -42,6 +42,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from services.storage.fs_object_store import FsObjectStore
 from services.storage.originals import DEFAULT_BATCH_SIZE, MARKDOWN_SUFFIX, OriginalsCleaner
 
 if TYPE_CHECKING:
@@ -130,7 +131,7 @@ async def scan_orphan_originals(
                     "the upload such a job reads has no catalog row yet. Nothing was deleted; run again once "
                     "they have."
                 )
-        await OriginalsCleaner(document_repo, root, batch_size=batch_size).delete_unreferenced(
+        await OriginalsCleaner(document_repo, FsObjectStore(root), batch_size=batch_size).delete_unreferenced(
             orphans, with_sidecars=False, strict=True
         )
         deleted = await asyncio.to_thread(lambda: sum(not Path(source).exists() for source in orphans))

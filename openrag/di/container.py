@@ -570,7 +570,7 @@ class ServiceContainer:
 
     @property
     def originals_cleaner(self) -> OriginalsCleaner | None:
-        """Deletes uploaded originals under ``paths.data_dir`` once no row references them.
+        """Deletes uploaded originals from the upload store once no row references them.
 
         ``None`` unless ``FILE_FENCES=postgres`` (``originals_cleaner_for``).
         """
@@ -578,7 +578,7 @@ class ServiceContainer:
         if self._originals_cleaner is None:
             from services.storage.originals import originals_cleaner_for
 
-            self._originals_cleaner = originals_cleaner_for(settings, self.document_repo)
+            self._originals_cleaner = originals_cleaner_for(settings, self.document_repo, self.upload_store)
         return self._originals_cleaner
 
     @property
