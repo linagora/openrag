@@ -1888,11 +1888,13 @@ class TestPreparationLeavesTheEventLoopFree:
 
         def held_until_the_sibling_runs(*args: Any, **kwargs: Any) -> Any:
             threads.append(threading.get_ident())
+            thread_names.append(threading.current_thread().name)
             entered.set()
             # On the loop's thread the sibling can never run: fail instead of hanging.
             assert sibling_ran.wait(timeout=2), f"{step} blocked the event loop"
             return real(*args, **kwargs)
 
+        thread_names: list[str] = []
         monkeypatch.setattr(milvus_store_module, step, held_until_the_sibling_runs)
 
         sibling = asyncio.create_task(_release_once_entered(entered, sibling_ran))
@@ -1901,6 +1903,85 @@ class TestPreparationLeavesTheEventLoopFree:
 
         assert threads
         assert loop_thread not in threads
+        # Its own threads, not the event loop's default executor.
+        assert all(name.startswith("milvus-prepare") for name in thread_names), thread_names
+
+    async def _hold_every_preparation_thread(
+        self, store: MilvusVectorStore, monkeypatch: pytest.MonkeyPatch
+    ) -> tuple[list[asyncio.Task[int]], list[str], threading.Event, list[int]]:
+        """Start one single-row write per preparation thread and hold each in its fit."""
+        entered: list[str] = []
+        lock, release = threading.Lock(), threading.Event()
+        submitted = [0]
+        real_fit = milvus_store_module._fit_milvus_row_limits
+        real_prepare = milvus_store_module._prepare_off_loop
+
+        def held(entity: dict[str, Any], **kwargs: Any) -> None:
+            with lock:
+                entered.append(threading.current_thread().name)
+            release.wait(timeout=5)
+            real_fit(entity, **kwargs)
+
+        async def counted(prepare: Any) -> Any:
+            # Counted in the same step that hands the work to the pool.
+            submitted[0] += 1
+            return await real_prepare(prepare)
+
+        monkeypatch.setattr(milvus_store_module, _FIT, held)
+        monkeypatch.setattr(milvus_store_module, "_prepare_off_loop", counted)
+        holders = [
+            asyncio.create_task(_write(store, "upsert", 1)) for _ in range(milvus_store_module._PREPARATION_THREADS)
+        ]
+        for _ in range(500):
+            if len(entered) == len(holders):
+                break
+            await asyncio.sleep(0.01)
+        assert len(entered) == len(holders), "the preparation threads were not all taken"
+        return holders, entered, release, submitted
+
+    async def test_preparation_runs_on_a_bounded_pool_of_its_own(
+        self, store: MilvusVectorStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        holders, entered, release, submitted = await self._hold_every_preparation_thread(store, monkeypatch)
+        try:
+            waiting = asyncio.create_task(_write(store, "upsert", 1))
+            while submitted[0] <= len(holders):
+                await asyncio.sleep(0.001)
+            # Handed to the pool, it waits there for a thread to free up.
+            await asyncio.sleep(0.05)
+            assert len(entered) == len(holders)
+        finally:
+            release.set()
+
+        assert await asyncio.wait_for(asyncio.gather(*holders, waiting), timeout=5) == [1] * (len(holders) + 1)
+        assert len(entered) == len(holders) + 1
+        assert all(name.startswith("milvus-prepare") for name in entered), entered
+
+    async def test_a_cancel_while_waiting_for_a_thread_drops_the_preparation(
+        self, store: MilvusVectorStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        holders, entered, release, submitted = await self._hold_every_preparation_thread(store, monkeypatch)
+        try:
+            waiting = asyncio.create_task(_write(store, "upsert", 1))
+            while submitted[0] <= len(holders):
+                await asyncio.sleep(0.001)
+            waiting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(waiting, timeout=1)
+        finally:
+            release.set()
+
+        assert await asyncio.wait_for(asyncio.gather(*holders), timeout=5) == [1] * len(holders)
+        # Probes queued after it meet on every thread at once: anything queued
+        # before them has finished by then, so the dropped preparation never ran.
+        barrier = threading.Barrier(milvus_store_module._PREPARATION_THREADS, timeout=5)
+        probes = [
+            milvus_store_module._prepare_off_loop(lambda _cancelled: barrier.wait())
+            for _ in range(milvus_store_module._PREPARATION_THREADS)
+        ]
+        await asyncio.wait_for(asyncio.gather(*probes), timeout=10)
+        assert len(entered) == len(holders)
+        assert store._async_client.insert.await_count == len(holders)
 
     @pytest.mark.parametrize(
         ("method", "step", "calls_on_the_first_row"),
