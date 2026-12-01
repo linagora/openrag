@@ -1089,7 +1089,7 @@ class TestPhase14ServiceWiring:
 
 
 class TestOriginalsCleanerWiring:
-    """One cleaner, under ``paths.data_dir``, shared by the services that delete files.
+    """One cleaner, on the upload store, shared by the services that delete files.
 
     Built only with ``FILE_FENCES=postgres``, the v2.4.0 default.
     """
@@ -1118,11 +1118,11 @@ class TestOriginalsCleanerWiring:
         _ = container.indexing_service
         return seen
 
-    def test_the_cleaner_works_under_data_dir_and_is_built_once(self, tmp_path):
+    def test_the_cleaner_deletes_from_the_upload_store_and_is_built_once(self, tmp_path):
         c = ServiceContainer(self._settings(tmp_path / "data"))
         cleaner = c.originals_cleaner
         assert cleaner is c.originals_cleaner
-        assert cleaner._data_dir == (tmp_path / "data").resolve()
+        assert cleaner._store is c.upload_store
         assert cleaner._document_repo is c.document_repo
 
     def test_the_workspace_service_gets_it(self, tmp_path):

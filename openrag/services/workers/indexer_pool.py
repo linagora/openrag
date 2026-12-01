@@ -234,7 +234,7 @@ class IndexerWorkerActor:
             upload_store=self._upload_store,
         )
         self._catalog_store = PostgresStore(_catalog_rdb_config(cfg), run_migrations=False)
-        self._originals_cleaner = originals_cleaner_for(cfg, self._catalog_store.document_repo)
+        self._originals_cleaner = originals_cleaner_for(cfg, self._catalog_store.document_repo, self._upload_store)
         self._catalog_initialized = False
         self._catalog_init_lock = asyncio.Lock()
         # Model-endpoint registry hydration. Unlike the API process, the indexer
