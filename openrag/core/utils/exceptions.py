@@ -40,7 +40,8 @@ The hierarchy is organised by concern:
     |   +-- UnexpectedEmbeddingError
     +-- VDBError                         (500)
         +-- VDBConnectionError           (503)
-        +-- VDBInsertError               (422)
+        +-- VDBInsertError               (422, or 503 when Milvus refuses the write for its
+        |                                 rate limit or the write's deadline runs out)
         +-- VDBDeleteError               (422)
         +-- VDBSearchError               (422)
         +-- VDBFileIDAlreadyExistsError  (409)

@@ -1736,10 +1736,16 @@ class TestWriteBatches:
             # exception, default code, no cause.
             (MilvusException(message="[insert] Retry timeout: 120.0s"), 503),
             (MilvusException(message="[insert] Retry run out of 75 retry times"), 503),
+            # ... and when the last try failed with an error of its own: that
+            # error's code and message follow the deadline message.
+            (MilvusException(code=1, message="[insert] Retry timeout: 120.0s, message=server busy"), 503),
             (MilvusException(message="message larger than max"), 422),
+            # A refusal whose text merely contains the words (it can quote the
+            # user's input) is not pymilvus's deadline.
+            (MilvusException(code=1100, message="invalid field: Retry timeout: 120.0s"), 422),
         ],
     )
-    async def test_a_write_refused_for_the_rate_limit_is_marked_transient(
+    async def test_a_write_refused_or_out_of_time_is_marked_transient(
         self, store: MilvusVectorStore, error: MilvusException, status_code: int
     ) -> None:
         store._async_client.insert = AsyncMock(side_effect=error)

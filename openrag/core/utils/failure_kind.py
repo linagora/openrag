@@ -18,8 +18,9 @@ RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
 OUT_OF_MEMORY = "OUT_OF_MEMORY"
 UNEXPECTED_ERROR = "UNEXPECTED_ERROR"
 
-# Ray re-raises a remote failure as a RuntimeError whose cause is the original
-# error, sometimes through more than one hop: look that far for the real one.
+# openrag's Ray wrapper (call_ray_actor_with_timeout) re-raises a remote failure
+# as a RuntimeError whose __cause__ is the original error (as Ray's RayTaskError
+# subclass of it), sometimes through more than one hop: look that far for it.
 _MAX_CAUSE_DEPTH = 8
 
 

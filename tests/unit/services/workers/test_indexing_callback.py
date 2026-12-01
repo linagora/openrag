@@ -580,3 +580,21 @@ async def test_a_success_callback_carries_no_failure_fields(captured_body: dict)
 
     assert "error_reason" not in captured_body["body"]
     assert "retryable" not in captured_body["body"]
+
+
+@pytest.mark.asyncio
+async def test_an_error_callback_without_a_failure_kind_omits_both_fields(captured_body: dict) -> None:
+    # A caller that could not classify the failure sends no reason rather than a
+    # made-up one: the client then falls back to the plain "error" status.
+    await send_indexing_callback(
+        "https://cozy.example.com/rag/callback",
+        "alice.mycozy.cloud",
+        "file-123",
+        "error",
+        {},
+        failure=None,
+    )
+
+    assert captured_body["body"]["status"] == "error"
+    assert "error_reason" not in captured_body["body"]
+    assert "retryable" not in captured_body["body"]

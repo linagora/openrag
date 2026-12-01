@@ -178,7 +178,7 @@ again later can succeed:
 ```
 
 - `retryable: true`: the cause looked transient. The vector store refused
-  writes for its rate limit, the embedder was restarting, or a service was
+  the write for its rate limit or the write's deadline ran out, the embedder was restarting, or a service was
   unreachable or overloaded (HTTP 429, 502, 503 or 504). Resend the file later,
   with a backoff.
 - `retryable: false`: the failure is not known to be transient. For most
