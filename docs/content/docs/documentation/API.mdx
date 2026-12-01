@@ -181,10 +181,12 @@ again later can succeed:
   writes for its rate limit, the embedder was restarting, or a service was
   unreachable or overloaded (HTTP 429, 502, 503 or 504). Resend the file later,
   with a backoff.
-- `retryable: false`: the same file fails the same way, so don't resend it as
-  it is. Examples: `NO_INDEXABLE_CONTENT`, `INVALID_XLSX`, `ENCRYPTED_OFFICE_FILE`,
-  `OUT_OF_MEMORY` (a parse over its memory ceiling), `UNEXPECTED_ERROR` (any
-  failure not known to be transient).
+- `retryable: false`: the failure is not known to be transient. For most
+  codes the same file fails the same way, so don't resend it as it is:
+  `NO_INDEXABLE_CONTENT`, `INVALID_XLSX`, `ENCRYPTED_OFFICE_FILE`,
+  `OUT_OF_MEMORY` (a parse over its memory ceiling). `UNEXPECTED_ERROR` means
+  OpenRAG could not tell: look at the task's error (`GET
+  /indexer/task/{task_id}/error`) before deciding whether to resend.
 
 `error_reason` is OpenRAG's error code (the `code` of its API errors); new codes
 can appear, so treat an unknown one by its `retryable` flag. Both fields are

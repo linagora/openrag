@@ -656,13 +656,24 @@ def _fit_milvus_row_limits(
         ).warning("Chunk metadata over the Milvus limit; strings truncated.")
 
 
-def _is_rate_limited(exc: MilvusException) -> bool:
-    """Milvus refused the request for its rate limit, as pymilvus itself tests it.
+def _is_transient(exc: MilvusException) -> bool:
+    """Milvus refused the write for its rate limit, or pymilvus ran out of time retrying it (#1536).
 
-    pymilvus retries such a write in place until the call's timeout and then
-    raises with the same ``code``; ``compatible_code`` is the pre-2.4 field.
+    A rate-limited write carries ``ErrorCode.RATE_LIMIT`` (``compatible_code``
+    is the pre-2.4 field), as pymilvus itself tests it. pymilvus retries such a
+    write in place until the call's timeout, and then raises a *new*
+    ``MilvusException`` with the default code: from an ``asyncio.TimeoutError``
+    when the deadline falls during a call, or with no cause but its own "Retry
+    timeout" / "Retry run out" message when it falls between two (pymilvus
+    3.0.1, ``retry_on_rpc_failure``). An input refusal is answered at once and
+    never shows either.
     """
-    return exc.code == ErrorCode.RATE_LIMIT or getattr(exc, "compatible_code", None) == common_pb2.RateLimit
+    if exc.code == ErrorCode.RATE_LIMIT or getattr(exc, "compatible_code", None) == common_pb2.RateLimit:
+        return True
+    if isinstance(exc.__cause__, TimeoutError):
+        return True
+    message = getattr(exc, "message", "") or ""
+    return "Retry timeout" in message or "Retry run out" in message
 
 
 class MilvusVectorStore(VectorStore):
@@ -1530,9 +1541,10 @@ class MilvusVectorStore(VectorStore):
                 raise VDBInsertError(
                     f"Milvus {operation} failed{where}: {e!s}",
                     # 503 when Milvus refused the write for its rate limit (its
-                    # memory protection sets the rate to 0): the write itself is
-                    # fine and goes through once Milvus accepts writes again (#1536).
-                    status_code=503 if _is_rate_limited(e) else 422,
+                    # memory protection sets the rate to 0), or pymilvus ran out of
+                    # time retrying it: the write itself is fine and goes through
+                    # once Milvus accepts writes again (#1536).
+                    status_code=503 if _is_transient(e) else 422,
                     collection_name=self._collection_name,
                 ) from e
             except Exception as e:

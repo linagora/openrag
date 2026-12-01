@@ -1709,6 +1709,20 @@ class TestWriteBatches:
         # The third batch is not sent: the caller cleans up a failed file.
         assert store._async_client.insert.await_count == 2
 
+    async def test_a_write_whose_deadline_fell_during_a_try_is_marked_transient(self, store: MilvusVectorStore) -> None:
+        """pymilvus 3.0.1 when the deadline falls during a try: a new exception with
+        the default code, raised from the asyncio.TimeoutError."""
+        try:
+            raise MilvusException(message="[insert] Retry timeout: 120.0s") from TimeoutError()
+        except MilvusException as exc:
+            deadline = exc
+        store._async_client.insert = AsyncMock(side_effect=deadline)
+
+        with pytest.raises(VDBInsertError) as exc_info:
+            await store.upsert([_make_chunk(text="t")], vector_field=FIELD)
+
+        assert exc_info.value.status_code == 503
+
     @pytest.mark.parametrize(
         ("error", "status_code"),
         [
@@ -1718,6 +1732,10 @@ class TestWriteBatches:
             (MilvusException(code=8, message="Retry timeout: 120s, message=rate limit exceeded[rate=0]"), 503),
             # The pre-2.4 field.
             (MilvusException(code=1, message="rate limited", compatible_code=49), 503),
+            # pymilvus 3.0.1 when its retry deadline falls between two tries: a new
+            # exception, default code, no cause.
+            (MilvusException(message="[insert] Retry timeout: 120.0s"), 503),
+            (MilvusException(message="[insert] Retry run out of 75 retry times"), 503),
             (MilvusException(message="message larger than max"), 422),
         ],
     )
