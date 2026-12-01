@@ -203,19 +203,18 @@ UPDATE oidc_sessions SET revoked_at = now() WHERE revoked_at IS NULL;
 COMMIT;
 ```
 
-Then:
+Then, before restarting OpenRAG:
 
-- Account 1: with `AUTH_TOKEN` set, which OpenRAG writes back to account 1 at each
-  start, set a new value. Without it, regenerate its token
-  (`POST /users/1/regenerate_token`).
-- An account in `auth.seed_users`: OpenRAG writes its configured token back at each
-  start, so change that token.
-- Any other account: regenerate its token when it needs one
-  (`POST /users/{id}/regenerate_token`, as an administrator).
+- Set a new `AUTH_TOKEN`. OpenRAG writes it to account 1 at each start. If you did
+  not set it before, you can remove it again after this restart: account 1 keeps
+  the token.
+- For an account in `auth.seed_users`, change its configured token, which OpenRAG
+  also writes back at each start.
 - Set a new `CHAINLIT_AUTH_SECRET`. Chainlit signs its logins with it, and a login
   lasts 15 days, restarts included.
 
-Restart OpenRAG. Every chat user signs in again.
+Restart OpenRAG. Every chat user signs in again. Regenerate the token of any other
+account when it needs one (`POST /users/{id}/regenerate_token`, as an administrator).
 
 ## OpenRAG 2.3.6: credential checks and embedder sync
 
