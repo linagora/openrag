@@ -13,7 +13,7 @@ import pytest
 from core.config.model_endpoints import ModelEndpointConfig
 from core.models.catalog import CONTENT_CLAIM_TOKEN_METADATA_KEY
 from core.utils.exceptions import ConfigError, NoIndexableContentError, NotFoundError, ValidationError
-from core.utils.failure_kind import FailureKind
+from core.utils.failure_kind import Failure
 
 
 class _NativeChunker:
@@ -2776,7 +2776,7 @@ async def test_preflight_failure_sends_the_error_callback_and_sets_failed(tmp_pa
         "error",
         metadata,
         callback_token="jwt",
-        failure=FailureKind("UNEXPECTED_ERROR", retryable=False),
+        failure=Failure("fatal", "unexpected", retryable=False),
     )
 
 

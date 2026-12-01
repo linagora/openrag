@@ -171,25 +171,30 @@ again later can succeed:
   "partition": "alice.example.org",
   "file_id": "file-123",
   "status": "error",
-  "error_reason": "VDB_INSERT_ERROR",
+  "error_code": "dependency_unavailable",
   "retryable": true,
   "metadata": {"doc_rev": "<revision>"}
 }
 ```
 
-- `retryable: true`: the cause looked transient. The vector store refused
-  the write for its rate limit or the write's deadline ran out, the embedder was restarting, or a service was
-  unreachable or overloaded (HTTP 429, 502, 503 or 504). Resend the file later,
-  with a backoff.
-- `retryable: false`: the failure is not known to be transient. For most
-  codes the same file fails the same way, so don't resend it as it is:
-  `NO_INDEXABLE_CONTENT`, `INVALID_XLSX`, `ENCRYPTED_OFFICE_FILE`,
-  `OUT_OF_MEMORY` (a parse over its memory ceiling). `UNEXPECTED_ERROR` means
-  OpenRAG could not tell: look at the task's error (`GET
-  /indexer/task/{task_id}/error`) before deciding whether to resend.
+`retryable` answers one question: can the same request, sent again later and
+unchanged, succeed without anyone acting? When it is `true`, resend the file
+later, with a backoff. When it is `false`, don't resend it as it is.
 
-`error_reason` is OpenRAG's error code (the `code` of its API errors); new codes
-can appear, so treat an unknown one by its `retryable` flag. Both fields are
+| `error_code` | What failed | `retryable` |
+|---|---|---|
+| `dependency_unavailable` | A service the indexing needs was down or refusing work: the vector store refused writes (its rate limit), the embedder was restarting, a service answered 429, 502, 503 or 504, a connection was lost | `true` |
+| `transient` | A transient failure that is not a known outage | `true` |
+| `parse_timeout` | Parsing the file took longer than its limit | `false` |
+| `parse_memory_limit` | Parsing the file went over its memory ceiling | `false` |
+| `no_indexable_content` | The file has no text to index | `false` |
+| `validation` | The request or the file was refused as invalid | `false` |
+| `quota_exceeded` | The user's file quota is reached: free some first | `false` |
+| `not_found` | The partition or the document is gone | `false` |
+| `unexpected` | Anything else. Look at the task's error (`GET /indexer/task/{task_id}/error`) before deciding whether to resend | `false` |
+
+The list only grows: a code is never renamed or reused, and new ones can
+appear, so treat an unknown code by its `retryable` flag. Both fields are
 absent on `"success"`. A receiver that ignores them keeps working.
 `metadata` is whatever you sent at upload, echoed back unchanged — including
 a revision-tracking field under any name you like, if that's how your receiver

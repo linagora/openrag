@@ -13,7 +13,7 @@ from core.models.document import Document, DocumentType, ProcessedDocument, Text
 from core.models.stage_progress import StageEventStatus, StageProgressWriteResult
 from core.utils.error_summary import failure_reason_from_exception
 from core.utils.exceptions import NoIndexableContentError, PipelineError
-from core.utils.failure_kind import FailureKind
+from core.utils.failure_kind import Failure
 from loguru import logger
 from ray.exceptions import ActorUnavailableError
 from services.workers.indexer_actor import IndexerWorker, _load_document
@@ -526,7 +526,7 @@ async def test_process_file_fails_when_no_chunks_are_produced(
         "error",
         metadata,
         callback_token=None,
-        failure=FailureKind("NO_INDEXABLE_CONTENT", retryable=False),
+        failure=Failure("fatal", "no_indexable_content", retryable=False),
     )
 
 
@@ -1398,7 +1398,7 @@ async def test_process_file_failure_sends_error_callback(tmp_path: Path, monkeyp
         "error",
         metadata,
         callback_token=None,
-        failure=FailureKind("UNEXPECTED_ERROR", retryable=False),
+        failure=Failure("fatal", "unexpected", retryable=False),
     )
 
 
@@ -1457,7 +1457,7 @@ async def test_process_file_still_reports_the_original_failure_when_the_tsm_is_u
         "error",
         metadata,
         callback_token=None,
-        failure=FailureKind("UNEXPECTED_ERROR", retryable=False),
+        failure=Failure("fatal", "unexpected", retryable=False),
     )
 
 
@@ -1531,7 +1531,7 @@ async def test_process_file_failure_forwards_callback_token(tmp_path: Path, monk
         "error",
         metadata,
         callback_token="jwt-token",
-        failure=FailureKind("UNEXPECTED_ERROR", retryable=False),
+        failure=Failure("fatal", "unexpected", retryable=False),
     )
 
 
@@ -1869,7 +1869,7 @@ async def test_serializing_state_failure_still_sends_the_error_callback(
         "error",
         metadata,
         callback_token="jwt",
-        failure=FailureKind("UNEXPECTED_ERROR", retryable=False),
+        failure=Failure("fatal", "unexpected", retryable=False),
     )
 
 

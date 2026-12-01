@@ -548,7 +548,7 @@ async def test_an_error_callback_says_what_failed_and_whether_a_retry_can_help(
 ) -> None:
     """#1536: a client could not tell "retry later" (Milvus throttled) from
     "never" (no indexable content) and resent files that could never index."""
-    from core.utils.failure_kind import FailureKind
+    from core.utils.failure_kind import Failure
 
     await send_indexing_callback(
         "https://cozy.example.com/rag/callback",
@@ -556,18 +556,19 @@ async def test_an_error_callback_says_what_failed_and_whether_a_retry_can_help(
         "file-123",
         "error",
         {"doc_rev": "1-a"},
-        failure=FailureKind("VDB_INSERT_ERROR", retryable),
+        failure=Failure("dependency", "dependency_unavailable", retryable),
     )
 
     body = captured_body["body"]
-    assert body["error_reason"] == "VDB_INSERT_ERROR"
+    assert body["error_code"] == "dependency_unavailable"
+    assert "error_reason" not in body  # the internal text never leaves the server
     assert body["retryable"] is retryable
     assert body["metadata"] == {"doc_rev": "1-a"}
 
 
 @pytest.mark.asyncio
 async def test_a_success_callback_carries_no_failure_fields(captured_body: dict) -> None:
-    from core.utils.failure_kind import FailureKind
+    from core.utils.failure_kind import Failure
 
     await send_indexing_callback(
         "https://cozy.example.com/rag/callback",
@@ -575,10 +576,10 @@ async def test_a_success_callback_carries_no_failure_fields(captured_body: dict)
         "file-123",
         "success",
         {},
-        failure=FailureKind("VDB_INSERT_ERROR", True),
+        failure=Failure("dependency", "dependency_unavailable", True),
     )
 
-    assert "error_reason" not in captured_body["body"]
+    assert "error_code" not in captured_body["body"]
     assert "retryable" not in captured_body["body"]
 
 
@@ -596,5 +597,5 @@ async def test_an_error_callback_without_a_failure_kind_omits_both_fields(captur
     )
 
     assert captured_body["body"]["status"] == "error"
-    assert "error_reason" not in captured_body["body"]
+    assert "error_code" not in captured_body["body"]
     assert "retryable" not in captured_body["body"]

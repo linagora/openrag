@@ -35,6 +35,7 @@ from core.utils.exceptions import (
     VDBInsertError,
     VDBSchemaMigrationRequiredError,
     VDBSearchError,
+    VDBUnavailableError,
 )
 from core.vector_stores import VectorStore
 from fastapi import FastAPI
@@ -1709,7 +1710,7 @@ class TestWriteBatches:
         # The third batch is not sent: the caller cleans up a failed file.
         assert store._async_client.insert.await_count == 2
 
-    async def test_a_write_whose_deadline_fell_during_a_try_is_marked_transient(self, store: MilvusVectorStore) -> None:
+    async def test_a_write_whose_deadline_fell_during_a_try_is_unavailable(self, store: MilvusVectorStore) -> None:
         """pymilvus 3.0.1 when the deadline falls during a try: a new exception with
         the default code, raised from the asyncio.TimeoutError."""
         try:
@@ -1718,42 +1719,42 @@ class TestWriteBatches:
             deadline = exc
         store._async_client.insert = AsyncMock(side_effect=deadline)
 
-        with pytest.raises(VDBInsertError) as exc_info:
+        with pytest.raises(VDBUnavailableError):
             await store.upsert([_make_chunk(text="t")], vector_field=FIELD)
 
-        assert exc_info.value.status_code == 503
-
     @pytest.mark.parametrize(
-        ("error", "status_code"),
+        ("error", "unavailable"),
         [
             # Milvus's memory protection sets the write rate to 0 (#1536).
-            (MilvusException(code=8, message="rate limit exceeded[rate=0]"), 503),
+            (MilvusException(code=8, message="rate limit exceeded[rate=0]"), True),
             # What pymilvus raises once its own retries run out: the code is kept.
-            (MilvusException(code=8, message="Retry timeout: 120s, message=rate limit exceeded[rate=0]"), 503),
+            (MilvusException(code=8, message="Retry timeout: 120s, message=rate limit exceeded[rate=0]"), True),
             # The pre-2.4 field.
-            (MilvusException(code=1, message="rate limited", compatible_code=49), 503),
+            (MilvusException(code=1, message="rate limited", compatible_code=49), True),
             # pymilvus 3.0.1 when its retry deadline falls between two tries: a new
             # exception, default code, no cause.
-            (MilvusException(message="[insert] Retry timeout: 120.0s"), 503),
-            (MilvusException(message="[insert] Retry run out of 75 retry times"), 503),
+            (MilvusException(message="[insert] Retry timeout: 120.0s"), True),
+            (MilvusException(message="[insert] Retry run out of 75 retry times"), True),
             # ... and when the last try failed with an error of its own: that
             # error's code and message follow the deadline message.
-            (MilvusException(code=1, message="[insert] Retry timeout: 120.0s, message=server busy"), 503),
-            (MilvusException(message="message larger than max"), 422),
+            (MilvusException(code=1, message="[insert] Retry timeout: 120.0s, message=server busy"), True),
+            (MilvusException(message="message larger than max"), False),
             # A refusal whose text merely contains the words (it can quote the
             # user's input) is not pymilvus's deadline.
-            (MilvusException(code=1100, message="invalid field: Retry timeout: 120.0s"), 422),
+            (MilvusException(code=1100, message="invalid field: Retry timeout: 120.0s"), False),
         ],
     )
-    async def test_a_write_refused_or_out_of_time_is_marked_transient(
-        self, store: MilvusVectorStore, error: MilvusException, status_code: int
+    async def test_a_write_refused_or_out_of_time_is_unavailable(
+        self, store: MilvusVectorStore, error: MilvusException, unavailable: bool
     ) -> None:
         store._async_client.insert = AsyncMock(side_effect=error)
 
         with pytest.raises(VDBInsertError) as exc_info:
             await store.upsert([_make_chunk(text="t")], vector_field=FIELD)
 
-        assert exc_info.value.status_code == status_code
+        # A VDBUnavailableError (503) is still a VDBInsertError for its handlers.
+        assert isinstance(exc_info.value, VDBUnavailableError) is unavailable
+        assert exc_info.value.status_code == (503 if unavailable else 422)
 
     async def test_a_cancel_lets_the_batch_in_flight_finish(self, store: MilvusVectorStore) -> None:
         # Milvus can apply a request its caller gave up on, after the caller's

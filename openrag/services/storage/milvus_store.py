@@ -59,6 +59,7 @@ from core.utils.exceptions import (
     VDBInsertError,
     VDBSchemaMigrationRequiredError,
     VDBSearchError,
+    VDBUnavailableError,
 )
 from core.utils.logging import get_logger
 from core.vector_stores import VectorStore
@@ -1541,13 +1542,12 @@ class MilvusVectorStore(VectorStore):
                     )
                 )
             except MilvusException as e:
-                raise VDBInsertError(
+                # Milvus refusing the write for its rate limit, or pymilvus running
+                # out of time retrying it, is a dependency outage, not a bad write
+                # (#1536, IDX_03B_SPEC section 6): the classifier sees our class.
+                error_class = VDBUnavailableError if _is_transient(e) else VDBInsertError
+                raise error_class(
                     f"Milvus {operation} failed{where}: {e!s}",
-                    # 503 when Milvus refused the write for its rate limit (its
-                    # memory protection sets the rate to 0), or the write's deadline
-                    # ran out while pymilvus retried it: the write itself is fine and
-                    # goes through once Milvus accepts writes again (#1536).
-                    status_code=503 if _is_transient(e) else 422,
                     collection_name=self._collection_name,
                 ) from e
             except Exception as e:
