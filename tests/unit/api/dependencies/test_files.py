@@ -161,6 +161,31 @@ async def test_save_file_to_disk_fits_a_long_name_in_255_bytes(tmp_path, filenam
 
 
 @pytest.mark.asyncio
+async def test_save_file_to_disk_never_cuts_the_random_prefix(tmp_path):
+    """An unknown extension is kept by the cut, and one a client makes long enough
+    left no room for the prefix: two uploads of the name were stored under one
+    path, the second overwriting the first."""
+    name = "a." + "x" * 240  # an extension format validation lets through with a mimetype
+
+    paths = [
+        await save_file_to_disk(
+            file=UploadFile(filename=name, file=io.BytesIO(content)),
+            dest_dir=tmp_path,
+            with_random_prefix=True,
+            mimetype="application/pdf",
+        )
+        for content in (b"first", b"second")
+    ]
+
+    assert paths[0] != paths[1]
+    assert [p.read_bytes() for p in paths] == [b"first", b"second"]
+    for path in paths:
+        assert UPLOAD_NAME.match(path.name)
+        assert path.name.endswith(".pdf")
+        assert len(path.name.encode()) <= 252
+
+
+@pytest.mark.asyncio
 async def test_save_file_to_disk_keeps_a_name_that_fits(tmp_path):
     name = "Д" * 113 + ".pdf"  # 230 bytes: with the prefix, 249 of the 252 allowed
 
@@ -175,7 +200,7 @@ async def test_save_file_to_disk_keeps_a_name_that_fits(tmp_path):
 async def test_save_file_to_disk_answers_400_when_the_file_system_refuses_the_name(tmp_path, monkeypatch):
     """A file system with shorter names than 255 bytes: a 400, not a 500 the client retries."""
 
-    async def refuse(*_args, **_kwargs):
+    def refuse(*_args, **_kwargs):
         raise OSError(errno.ENAMETOOLONG, "File name too long")
 
     monkeypatch.setattr(files_dep.aiofiles, "open", refuse)
@@ -189,7 +214,7 @@ async def test_save_file_to_disk_answers_400_when_the_file_system_refuses_the_na
 
 @pytest.mark.asyncio
 async def test_save_file_to_disk_lets_other_open_errors_through(tmp_path, monkeypatch):
-    async def refuse(*_args, **_kwargs):
+    def refuse(*_args, **_kwargs):
         raise OSError(errno.ENOSPC, "No space left on device")
 
     monkeypatch.setattr(files_dep.aiofiles, "open", refuse)

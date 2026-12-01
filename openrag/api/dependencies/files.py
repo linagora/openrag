@@ -20,6 +20,8 @@ FORBIDDEN_CHARS_IN_FILE_ID = set("/")
 # The longest name a file system takes is 255 bytes, and SAVE_MARKDOWN keeps
 # the parsed text next to the upload under its name plus ``.md``.
 _MAX_STORED_NAME_BYTES = 255 - len(".md")
+# ``make_unique_filename``'s ``<ms timestamp>_<4 hex>_``.
+_RANDOM_PREFIX_BYTES = len(make_unique_filename("").encode())
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,15 +138,19 @@ async def _save_file_to_disk(
     if not safe_basename:
         raise ValidationError("Uploaded file must have a filename.", status_code=400)
 
-    filename = make_unique_filename(safe_basename) if with_random_prefix else safe_basename
     # Stored under the suffix it is parsed as: ``report`` sent as
     # ``application/pdf`` is saved as ``….pdf``, so ``Document.as_temporary_file``
     # hands the path-based parsers this shared-volume file instead of a
     # node-local copy that a worker on another node cannot open.
     suffix = Document.type_suffix(safe_basename, mimetype)
-    added_suffix = suffix if suffix and Path(filename).suffix != suffix else ""
+    added_suffix = suffix if suffix and Path(safe_basename).suffix != suffix else ""
     # The client's name is kept in the upload metadata; only the stored name is cut.
-    filename = truncate_filename(filename, _MAX_STORED_NAME_BYTES - len(added_suffix.encode())) + added_suffix
+    # It is cut before the random prefix is added, so the prefix that keeps two
+    # uploads of the same name apart is never cut with it.
+    prefix_bytes = _RANDOM_PREFIX_BYTES if with_random_prefix else 0
+    budget = _MAX_STORED_NAME_BYTES - prefix_bytes - len(added_suffix.encode())
+    filename = truncate_filename(safe_basename, budget)
+    filename = (make_unique_filename(filename) if with_random_prefix else filename) + added_suffix
     file_path = (dest_dir / filename).resolve()
     try:
         file_path.relative_to(dest_dir)
@@ -155,15 +161,7 @@ async def _save_file_to_disk(
     total = 0
     hasher = hashlib.sha256() if calculate_sha256 else None
     try:
-        buffer = await aiofiles.open(file_path, "wb")
-    except OSError as exc:
-        # Still possible on a file system whose names are shorter than 255 bytes.
-        # Nothing was created, and retrying the same name cannot succeed.
-        if exc.errno == errno.ENAMETOOLONG:
-            raise ValidationError("The file name is too long to be stored.", status_code=400) from exc
-        raise
-    try:
-        try:
+        async with aiofiles.open(file_path, "wb") as buffer:
             while True:
                 chunk = await file.read(chunk_size)
                 if not chunk:
@@ -177,8 +175,14 @@ async def _save_file_to_disk(
                 if hasher is not None:
                     hasher.update(chunk)
                 await buffer.write(chunk)
-        finally:
-            await buffer.close()
+    except OSError as exc:
+        # Still possible on a file system whose names are shorter than 255 bytes.
+        # Nothing was created (unlinking the same name would fail the same way),
+        # and retrying the same name cannot succeed, so it is not a 500.
+        if exc.errno == errno.ENAMETOOLONG:
+            raise ValidationError("The file name is too long to be stored.", status_code=400) from exc
+        file_path.unlink(missing_ok=True)
+        raise
     except BaseException:
         # Remove the partially written file before propagating.
         file_path.unlink(missing_ok=True)
