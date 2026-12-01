@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from api.dependencies.files import validate_file_format, validate_metadata
 from api.routers.admin import tools
+from core.utils.exceptions import ObjectStoreError
 from di.providers import get_conversion_service, get_upload_store
 from fastapi import FastAPI, UploadFile
 from services.storage.fs_object_store import FsObjectStore
@@ -113,3 +114,24 @@ async def test_extract_text_deletes_the_file_when_parsing_fails(async_client_fac
 
     assert response.status_code == 500
     assert conversion.seen and _left_in(tmp_path) == []
+
+
+class _FailingStore(FsObjectStore):
+    async def put_stream(self, key, stream, metadata=None):
+        raise ObjectStoreError(f"Filesystem error on {key!r}: No space left on device.", key=key)
+
+
+@pytest.mark.asyncio
+async def test_extract_text_answers_a_storage_failure_without_the_store_s_message(async_client_factory, tmp_path):
+    app = _extract_app(tmp_path, _RecordingConversion())
+    store = _FailingStore(tmp_path / "data")
+    app.dependency_overrides[get_upload_store] = lambda: store
+
+    async with async_client_factory(app) as client:
+        response = await client.post(
+            "/v1/tools/execute", files={"file": ("a.pdf", b"%PDF-1 body")}, data={"tool": '{"name": "extractText"}'}
+        )
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == "Tool execution failed due to an internal error."
+    assert "tmp/" not in response.text and "No space" not in response.text
