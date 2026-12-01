@@ -197,6 +197,8 @@ class PgJobRepository(JobRepository):
                     return existing.model_copy(update={"payload": None})
                 raise ConflictError("The job ID belongs to a different submission.", code="INDEXING_JOB_ID_CONFLICT")
 
+            await conn.execute("SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE", job.partition)
+
             if max_unfinished_per_user is not None:
                 # Hold the lock until commit so the next submission counts
                 # this job, including when quota admission takes no row lock.
@@ -216,8 +218,6 @@ class PgJobRepository(JobRepository):
                         retry_after=60,
                     )
 
-            await conn.execute("SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE", job.partition)
-
             fence = await self._file_fence_repo.acquire(
                 partition=job.partition,
                 file_id=job.file_id,
@@ -232,7 +232,8 @@ class PgJobRepository(JobRepository):
                     FileFenceKind.DELETE: "DOCUMENT_DELETE_IN_PROGRESS",
                     FileFenceKind.METADATA: "DOCUMENT_METADATA_UPDATE_IN_PROGRESS",
                 }
-                raise ConflictError("Another operation holds the file fence.", code=codes[fence.kind])
+                extra = {"existing_task_id": fence.holder_id} if fence.kind is FileFenceKind.INDEX else {}
+                raise ConflictError("Another operation holds the file fence.", code=codes[fence.kind], **extra)
 
             if not replace:
                 grant = await self._user_repo.try_reserve_file_slot(
