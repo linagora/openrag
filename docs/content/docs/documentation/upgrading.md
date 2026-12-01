@@ -213,6 +213,15 @@ Then, before starting OpenRAG, or recreating it if 2.3.6 is running:
 - Set a new `CHAINLIT_AUTH_SECRET`. Chainlit signs its logins with it, and a login
   lasts 15 days, restarts included.
 
+Generate each new value with `printf 'or-%s\n' "$(openssl rand -hex 16)"`: an
+`AUTH_TOKEN` in that format keeps working during a failed-auth lockout (see
+[OpenRAG 2.3.6](#openrag-236)), and each value must be at least 12 characters.
+With Compose, put these values in the environment file 2.3.6 reads, the one
+`OPENRAG_ENV_FILE` names (`infra/compose/.env` by default): 2.3.6 ignores
+`SHARED_ENV`. If your settings are still in a `SHARED_ENV` file, move them first, as
+[OpenRAG 2.3.6: credential checks and embedder sync](#openrag-236-credential-checks-and-embedder-sync)
+describes.
+
 Start or recreate OpenRAG, so that it reads the new values: with Compose,
 `docker compose up -d`, since `docker compose restart` keeps the old ones. With
 `ray.enabled: true` on Kubernetes, also delete the Ray pods, which run the API
