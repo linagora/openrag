@@ -111,6 +111,7 @@ async def execute_tool(
                     file_path=str(file_path),
                     filename=file.filename,
                     metadata=metadata,
+                    object_key=stored.key,
                 )
             logger.debug("extractText done")
 

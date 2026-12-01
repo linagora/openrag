@@ -221,20 +221,20 @@ class IndexerWorker:
             logger.warning("Failed to repair completed indexing job", task_id=task_id, error=str(exc))
 
     @asynccontextmanager
-    async def _local_upload(self, source: str) -> AsyncIterator[str]:
-        """A path on this node holding the upload the task names by its ``source``.
+    async def _local_upload(self, source: str) -> AsyncIterator[tuple[str, str | None]]:
+        """A path on this node holding the upload the task names by its ``source``, and its key.
 
         The store's local copy, valid until the context exits: on the
         filesystem, the stored file itself. A ``source`` the store doesn't
         keep (a path outside ``data_dir``) is read where it is, as before the
-        object store.
+        object store, and has no key.
         """
         key = self._upload_store.key_for_source(source) if self._upload_store is not None else None
         if key is None:
-            yield source
+            yield source, None
             return
         async with self._upload_store.local_copy(key) as local:
-            yield str(local)
+            yield str(local), key
 
     async def process_file(
         self,
@@ -315,8 +315,8 @@ class IndexerWorker:
             if self._stage_writer is not None:
                 self._stage_writer.register_tracker(stage_tracker)
             await self._record_started(task_id, partition=partition, metadata=metadata, user=user)
-            local_path = await local_upload.enter_async_context(self._local_upload(path))
-            document = await _load_document(local_path, metadata, partition)
+            local_path, object_key = await local_upload.enter_async_context(self._local_upload(path))
+            document = await _load_document(local_path, metadata, partition, object_key=object_key)
             # One indexation timestamp for this file, shared by the Milvus chunks
             # (via the store stage) and the Postgres catalog row, so they agree.
             row: dict[str, Any] = {
@@ -688,6 +688,8 @@ async def _load_document(
     path: str,
     metadata: dict[str, Any],
     partition: str,
+    *,
+    object_key: str | None = None,
 ) -> Document:
     p = Path(path)
     file_id = metadata.get("file_id")
@@ -717,14 +719,12 @@ async def _load_document(
         id=file_id,
         filename=filename,
         raw_bytes=raw_bytes,
-        # The upload's local copy (``IndexerWorker._local_upload``), so
-        # path-based parsers can hand it across the actor boundary instead of
-        # writing a node-local temp (#911). Valid for the whole pipeline run.
-        #
-        # Placeable only when that path is on shared storage. With the
-        # filesystem store it is the stored file itself, under
-        # ``config.paths.data_dir`` (Helm RWX volume, Compose bind mount).
+        # The upload's local copy (``IndexerWorker._local_upload``), valid for
+        # the whole pipeline run: path-based parsers read it in place instead
+        # of writing a temp file. A parser pool, which may run on another node,
+        # is handed its key with it and reads the object where it runs.
         source_path=str(p),
+        object_key=object_key,
         content_type=content_type,
         partition=partition,
         metadata=dict(metadata),

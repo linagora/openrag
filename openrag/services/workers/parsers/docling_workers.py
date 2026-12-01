@@ -24,7 +24,7 @@ from core.indexing.image_preprocessor import decode_data_uri
 from core.indexing.parsers.document_parser import BasePooledParser
 from core.indexing.parsers.progress import report_parser_substage
 from core.indexing.pdf_integrity import pdfium_page_count
-from core.models.document import Document, DocumentType, ImageBlock, ProcessedDocument, TextBlock
+from core.models.document import Document, DocumentType, ImageBlock, PooledFile, ProcessedDocument, TextBlock
 from core.utils.exceptions import InvalidDocumentError
 from core.utils.logging import get_logger
 from docling.backend.pypdfium2_backend import PyPdfiumDocumentBackend
@@ -63,6 +63,7 @@ from docling_core.types.doc.document import (
 from pydantic import PrivateAttr
 
 from ..ray_utils import call_ray_actor_with_timeout, find_cause, retry_with_backoff
+from .pooled_input import local_path, pool_actor_name
 
 logger = get_logger()
 
@@ -337,9 +338,11 @@ class DoclingWorker:
             }
         )
 
-    async def convert(self, file_path: str) -> ConversionResult:
-        with torch.no_grad():
-            return await asyncio.to_thread(self.converter.convert, str(file_path))
+    async def convert(self, file: PooledFile | str) -> ConversionResult:
+        # Read from the store on this actor's node.
+        async with local_path(file) as file_path:
+            with torch.no_grad():
+                return await asyncio.to_thread(self.converter.convert, file_path)
 
 
 # max_restarts mirrors MarkerPool: the detached pool supervisor must survive its
@@ -370,14 +373,16 @@ class DoclingPool:
             f"Docling pool: {self.pool_size} actors × {self.max_tasks_per_worker} slots = {total_slots} PDF concurrency"
         )
 
-    async def process_pdf(self, file_path: str) -> ConversionResult:
+    async def process_pdf(self, file_path: PooledFile | str) -> ConversionResult:
         timeout = self.config.loader.docling_timeout
         # Docling reads the PDF with pdfium: a file pdfium cannot open raises
         # ``InvalidDocumentError`` here, before a worker is taken and outside the
         # retries, since the same bytes fail the same way every time. Off the
-        # loop, which every other conversion's bookkeeping runs on.
+        # loop, which every other conversion's bookkeeping runs on. It reads this
+        # actor's own copy: the path it is handed is on the dispatcher's node.
         try:
-            await asyncio.to_thread(pdfium_page_count, file_path)
+            async with local_path(file_path) as local:
+                await asyncio.to_thread(pdfium_page_count, local)
         except InvalidDocumentError:
             raise
         except Exception as exc:  # noqa: BLE001 - not the file's fault; the conversion retries it
@@ -434,7 +439,7 @@ class DoclingLoader(BasePooledParser):
         # select docling even when the global default is marker (see #569/#575).
         from services.workers.bootstrap import get_or_create_actor
 
-        return get_or_create_actor("DoclingPool", DoclingPool, lifetime="detached")
+        return get_or_create_actor(pool_actor_name("DoclingPool"), DoclingPool, lifetime="detached")
 
     def supported_types(self) -> list[str]:
         return [DocumentType.PDF.value]
@@ -448,7 +453,7 @@ class DoclingLoader(BasePooledParser):
 
         report_parser_substage("parse.convert", "Converting PDF with Docling")
         async with document.as_temporary_file() as path:
-            result: ConversionResult = await self._dispatch(str(path))
+            result: ConversionResult = await self._dispatch(document.pooled_file(path))
 
         # Exporting each page re-walks the whole document: it can take minutes of
         # CPU on a large PDF. On the loop that starves the lease renewals of every
@@ -526,7 +531,7 @@ class DoclingLoader(BasePooledParser):
             metadata={"markdown_ref": f"![](docling_img_{idx})"},
         )
 
-    async def _dispatch(self, file_path: str) -> ConversionResult:
+    async def _dispatch(self, file_path: PooledFile | str) -> ConversionResult:
         pool = self._pool()
         try:
             return await call_ray_actor_with_timeout(

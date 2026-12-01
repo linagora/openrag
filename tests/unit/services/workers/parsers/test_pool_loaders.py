@@ -14,6 +14,7 @@ import weakref
 
 import pytest
 from core.models.document import Document, DocumentType
+from services.workers.parsers.pooled_input import pool_actor_name
 
 _POOL_LOADERS = pytest.mark.parametrize(
     ("module_name", "loader_name", "pool_name", "pool_attr"),
@@ -82,7 +83,7 @@ def test_pool_loader_lazily_creates_its_pool(monkeypatch, module_name, loader_na
     loader = Loader()
 
     assert loader._pool() == "pool-handle"
-    assert calls == [(pool_name, PoolCls, {"lifetime": "detached"})]
+    assert calls == [(pool_actor_name(pool_name), PoolCls, {"lifetime": "detached"})]
 
 
 @_POOL_LOADERS

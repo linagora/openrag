@@ -16,6 +16,7 @@ from core.models.document import (
     Document,
     DocumentType,
     ImageBlock,
+    PooledFile,
     ProcessedDocument,
     TextBlock,
 )
@@ -27,6 +28,7 @@ from marker.converters.pdf import PdfConverter
 from ray.exceptions import TaskCancelledError
 
 from ..ray_utils import call_ray_actor_with_timeout, caused_by, find_cause, retry_with_backoff
+from .pooled_input import local_path, pool_actor_name
 
 logger = get_logger()
 
@@ -320,7 +322,12 @@ class MarkerWorker:
                 torch.cuda.empty_cache()
                 torch.cuda.ipc_collect()
 
-    async def process_pdf(self, file_path: str, page_range: list[int] | None = None, *, slot: int):
+    async def process_pdf(self, file: PooledFile | str, page_range: list[int] | None = None, *, slot: int):
+        """Parse ``page_range`` of ``file``, read from the store on this actor's node."""
+        async with local_path(file) as file_path:
+            return await self._process_local_pdf(file_path, page_range, slot=slot)
+
+    async def _process_local_pdf(self, file_path: str, page_range: list[int] | None, *, slot: int):
         from concurrent.futures import TimeoutError as FuturesTimeoutError
 
         converter_config = self.converter_config.copy()
@@ -453,7 +460,7 @@ class MarkerPool:
             self.logger.warning(f"Worker ProcessPoolExecutor for slot {worker[1]} is broken. Reinitializing it...")
             await self._reset_worker_pool(worker)
 
-    async def _run_chunk(self, worker, file_path: str, page_range: list[int] | None, label: str):
+    async def _run_chunk(self, worker, file_path: PooledFile | str, page_range: list[int] | None, label: str):
         actor, slot = worker
         return await call_ray_actor_with_timeout(
             actor.process_pdf.remote(file_path, page_range=page_range, slot=slot),
@@ -501,7 +508,7 @@ class MarkerPool:
         await self._queue.put(worker)
         self.logger.debug(f"MarkerWorker returned to pool for {label}")
 
-    async def _process_chunk(self, file_path: str, page_range: list[int] | None, label: str):
+    async def _process_chunk(self, file_path: PooledFile | str, page_range: list[int] | None, label: str):
         """Acquire a worker slot, process a PDF chunk, and release the slot.
 
         A fresh worker is acquired per attempt so a flaky worker can be
@@ -576,11 +583,13 @@ class MarkerPool:
                 raise
             raise MemoryError(f"Marker parse of {label} ran out of memory") from exc
 
-    async def process_pdf(self, file_path: str):
+    async def process_pdf(self, file_path: PooledFile | str):
         chunk_size = self.config.loader.marker_chunk_size
 
-        # Off the loop, which every other chunk's bookkeeping runs on.
-        total_pages = await asyncio.to_thread(self._get_page_count, file_path)
+        # Each worker reads the file on its own node: this copy is for the count,
+        # off the loop, which every other chunk's bookkeeping runs on.
+        async with local_path(file_path) as local:
+            total_pages = await asyncio.to_thread(self._get_page_count, local)
         capped = _MAX_PDF_PAGES > 0 and total_pages > _MAX_PDF_PAGES
         if capped:
             self.logger.warning(
@@ -687,7 +696,7 @@ class MarkerLoader(BasePooledParser):
         # the global default is docling — see #569/#575).
         from services.workers.bootstrap import get_or_create_actor
 
-        return get_or_create_actor("MarkerPool", MarkerPool, lifetime="detached")
+        return get_or_create_actor(pool_actor_name("MarkerPool"), MarkerPool, lifetime="detached")
 
     def supported_types(self) -> list[str]:
         return [DocumentType.PDF.value]
@@ -701,7 +710,7 @@ class MarkerLoader(BasePooledParser):
 
         report_parser_substage("parse.convert", "Converting PDF with Marker")
         async with document.as_temporary_file() as path:
-            markdown, images = await self._dispatch(str(path))
+            markdown, images = await self._dispatch(document.pooled_file(path))
 
         # The figures are handed over unencoded (see ``_build_image_blocks``);
         # splitting the markdown of a long PDF still runs off the loop, which
@@ -722,7 +731,7 @@ class MarkerLoader(BasePooledParser):
     def _postprocess(self, markdown: str, images: dict) -> tuple[list[tuple[int, str]], list[ImageBlock]]:
         return self._split_pages(markdown), self._build_image_blocks(images)
 
-    async def _convert_pdf(self, file_path: str):
+    async def _convert_pdf(self, file_path: PooledFile | str):
         pool = self._pool()
         try:
             return await call_ray_actor_with_timeout(
@@ -755,7 +764,7 @@ class MarkerLoader(BasePooledParser):
             )
         return "Marker ran out of memory parsing this PDF."
 
-    async def _dispatch(self, file_path: str) -> tuple[str, dict]:
+    async def _dispatch(self, file_path: PooledFile | str) -> tuple[str, dict]:
         start = time.time()
         try:
             markdown, images = await self._convert_pdf(file_path)

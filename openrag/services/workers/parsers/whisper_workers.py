@@ -8,6 +8,7 @@ from core.indexing.parsers.document_parser import BasePooledParser
 from core.models.document import (
     Document,
     DocumentType,
+    PooledFile,
     ProcessedDocument,
     TextBlock,
 )
@@ -15,6 +16,7 @@ from core.utils.logging import get_logger
 from faster_whisper import WhisperModel
 
 from ..ray_utils import call_ray_actor_with_timeout, retry_with_backoff
+from .pooled_input import local_path, pool_actor_name
 
 logger = get_logger()
 
@@ -69,26 +71,36 @@ class WhisperActor:
         self.model = WhisperModel(model_name, device=device, compute_type=compute_type)
         self.logger.info("Whisper model loaded successfully", model_name=model_name, device=device)
 
-    async def transcribe(self, wav_path: str | Path) -> str:
-        self.logger.info("Transcribing audio file", file_path=Path(wav_path).name)
+    async def transcribe(self, file: PooledFile | str | Path) -> str:
+        self.logger.info("Transcribing audio file", file_path=Path(file).name)
 
-        def _transcribe_sync() -> str:
-            segments, _ = self.model.transcribe(str(wav_path))
-            return "".join(segment.text for segment in segments)
+        # Read from the store on this actor's node.
+        async with local_path(file) as wav_path:
 
-        return await asyncio.to_thread(_transcribe_sync)
+            def _transcribe_sync() -> str:
+                segments, _ = self.model.transcribe(wav_path)
+                return "".join(segment.text for segment in segments)
+
+            return await asyncio.to_thread(_transcribe_sync)
 
     async def detect_language(
         self,
-        file_path: str | Path,
+        file: PooledFile | str | Path,
         fallback_language: str = "en",
         sample_ms: int = LANG_DETECT_SAMPLE_MS,
     ) -> str:
+        try:
+            async with local_path(file) as local:
+                return await self._detect_local_language(Path(local), fallback_language, sample_ms)
+        except Exception:
+            self.logger.exception("Error reading the audio file", file_path=Path(file).name)
+            return fallback_language
+
+    async def _detect_local_language(self, file_path: Path, fallback_language: str, sample_ms: int) -> str:
         import tempfile
 
         from pydub import AudioSegment
 
-        file_path = Path(file_path)
         self.logger.info("Detecting language for audio file", file_path=file_path.name)
         fd, tmp_path = tempfile.mkstemp(prefix=f"{file_path.stem}_langdetect_", suffix=".wav")
         try:
@@ -154,7 +166,7 @@ class WhisperPool:
 
 
 async def detect_language_via_actor(
-    file_path: str | Path,
+    file_path: PooledFile | str | Path,
     *,
     fallback_language: str = "en",
     timeout: float | None = None,
@@ -168,7 +180,7 @@ async def detect_language_via_actor(
     config = load_config()
     try:
         actor = WhisperActor.options(
-            name="WhisperActor",
+            name=pool_actor_name("WhisperActor"),
             namespace="openrag",
             get_if_exists=True,
             **whisper_actor_options(config),
@@ -215,7 +227,7 @@ class LocalWhisperLoader(BasePooledParser):
         # no longer pre-warms parser pools at startup.
         from services.workers.bootstrap import get_or_create_actor
 
-        return get_or_create_actor("WhisperPool", WhisperPool, lifetime="detached")
+        return get_or_create_actor(pool_actor_name("WhisperPool"), WhisperPool, lifetime="detached")
 
     def supported_types(self) -> list[str]:
         return [DocumentType.AUDIO.value, DocumentType.VIDEO.value]
@@ -230,7 +242,7 @@ class LocalWhisperLoader(BasePooledParser):
         pool = self._pool()
         async with document.as_temporary_file() as path:
             try:
-                text = await pool.transcribe.remote(str(path))
+                text = await pool.transcribe.remote(document.pooled_file(path))
             except Exception as e:
                 logger.error("Error transcribing audio", error=str(e))
                 raise
