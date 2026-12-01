@@ -173,3 +173,12 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Why:** `source` is already protected (#713) and indexed for the reference check (#1472), and one value can't disagree with another. Older rows need no backfill, and a rollback still finds every file (D3).
 - **Rejected:** an `object_key` stored next to `source`: a second key to protect in metadata, PATCH and copy, a new field on every Milvus chunk, and two values that must agree.
 - **Impact:** with S3, a new upload's `source` is its key; the adapter maps older paths under `data_dir` to the keys they were copied to.
+
+## D15. No filename on the stored object
+
+**#1429**, `store_upload` (`api/dependencies/files.py`). Status: taken.
+
+- **Decision:** an upload is stored with no object metadata. Its filename stays in the catalog row, where the download reads the "Save as" name.
+- **Why:** the download looks the row up by partition and file id anyway, and with S3 a signed URL carries the name as a response parameter. Object metadata is capped at 640 bytes (D4): a long name, a non-ASCII one above all, would fail the upload with a 400 it doesn't get today. A rename through a metadata update would leave the object's copy stale.
+- **Rejected:** the filename as object metadata.
+- **Impact:** a bucket listing alone shows no names: the key holds the partition and file id (base64), the catalog the rest.

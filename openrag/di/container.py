@@ -765,6 +765,7 @@ class ServiceContainer:
                 partition_service=self.partition_service,
                 preset_service=self.preset_service,
                 embedder_factory=lambda name: self.embedder_factory(name),
+                upload_store=self.upload_store,
             )
         return self._indexing_service
 
