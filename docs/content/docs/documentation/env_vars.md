@@ -357,6 +357,24 @@ Milvus stores its data in an S3-compatible object store, [SILO](/openrag/documen
 The separate getting-started stack under `infra/quick_start/` names these credentials `MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD` instead (also required, no default).
 :::
 
+### Upload Store
+
+Where uploaded files are kept: on the filesystem under `DATA_DIR` (the default), or in a bucket of any S3-compatible store (AWS S3, SILO/MinIO, Ceph, Garage, …). The API, the indexing workers and the MCP server must use the same store. The S3 credentials come from the environment only, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (or the node's role): never from these variables or a request.
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| `UPLOAD_STORE` | `str` | `fs` | `fs`: files under `DATA_DIR`. `s3`: files in the bucket `S3_BUCKET`, under the same keys (`originals/…`, `uploads/…`, `tmp/…`), and a new upload's catalog `source` is its key. A row recorded under `DATA_DIR` before still names its file, under `legacy/<its path under DATA_DIR>` or, for a file in the 2.4.0 layout, the same key: an install that already holds files copies them to the bucket under those keys before it switches. |
+| `S3_BUCKET` | `str` | — | The bucket. Required with `UPLOAD_STORE=s3`; OpenRAG doesn't create it. |
+| `S3_ENDPOINT_URL` | `str` | AWS | The store's endpoint, e.g. `http://silo:9000`. Unset for AWS S3. |
+| `S3_REGION` | `str` | — | The bucket's region, when the store needs one. |
+| `S3_ADDRESSING_STYLE` | `str` | `auto` | `path` for a store that serves no bucket subdomains, `virtual`, or `auto` to let the client choose. |
+| `S3_MAX_POOL_CONNECTIONS` | `int` | `10` | Connections per process, and the threads its calls run in. |
+| `S3_CONNECT_TIMEOUT` / `S3_READ_TIMEOUT` | `float` | `5` / `60` | Seconds, per request. Failed requests are retried with the client's adaptive mode, `S3_MAX_ATTEMPTS` attempts in all (default `5`). |
+| `S3_PART_SIZE_MB` | `int` | `8` | Multipart part size, at least 5. An upload up to this size is sent in one request; a larger one is first written to the temporary directory while its SHA-256 is computed, then sent in parts. |
+| `S3_TEMP_DIR` | `str` | system | Where local copies of files being parsed and larger uploads wait. Size it for the largest accepted upload times the files parsed or uploaded at once in a process. A directory a crashed process left behind is removed by the next process that starts. |
+
+The bucket needs no lifecycle rule for OpenRAG to work. Two are worth setting: abort incomplete multipart uploads after a day, and expire `uploads/` and `tmp/` after a few days as a safety net.
+
 ### Compose Storage Volumes
 
 The main Docker Compose stack keeps the historical host-path defaults. Set these variables when you want to move state elsewhere, including Docker named volumes.

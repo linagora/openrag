@@ -1697,6 +1697,7 @@ def test_indexer_pool_wires_contextualizer_factory_and_worker_namespace(monkeypa
             parse_timeout=3600, save_uploaded_files=True, save_markdown=False, file_fences="postgres"
         ),
         paths=SimpleNamespace(data_dir="/tmp/data"),
+        upload_store=SimpleNamespace(type="fs"),
         ray=SimpleNamespace(indexer=SimpleNamespace(max_tasks_per_worker=50)),
         semaphore=SimpleNamespace(vlm_semaphore=7),
         vectordb=SimpleNamespace(collection_name="vdb_test"),
@@ -1758,7 +1759,7 @@ def test_indexer_pool_wires_contextualizer_factory_and_worker_namespace(monkeypa
     assert actor._originals_cleaner._store is actor._upload_store
     # The worker reads its uploads from that same store.
     assert actor._worker.kwargs["upload_store"] is actor._upload_store
-    assert actor._upload_store.root == Path("/tmp/data").resolve()
+    assert actor._upload_store.inner.root == Path("/tmp/data").resolve()
     assert captured["contextualizer_factory"] is contextualizer_factory
     assert captured["topic_tagger_factory"] is topic_tagger_factory
     assert captured["vlm_factory"] is vlm_factory
@@ -1808,6 +1809,7 @@ def test_indexer_pool_loads_caption_prompt_without_global_vlm_default(monkeypatc
         ),
         loader=SimpleNamespace(parse_timeout=3600, save_uploaded_files=True, save_markdown=False, file_fences="ray"),
         paths=SimpleNamespace(data_dir="/tmp/data"),
+        upload_store=SimpleNamespace(type="fs"),
         ray=SimpleNamespace(indexer=SimpleNamespace(max_tasks_per_worker=50)),
         semaphore=SimpleNamespace(vlm_semaphore=10),
         vectordb=SimpleNamespace(collection_name="vdb_test"),
