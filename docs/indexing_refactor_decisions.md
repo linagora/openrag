@@ -195,3 +195,12 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Why:** one code path for the filesystem and for an S3 store that can't presign, through the port. Starlette's `FileResponse` needs a path, which another store doesn't have.
 - **Rejected:** `FileResponse` on the filesystem only: two paths to test, and the route would build the path itself.
 - **Impact:** like `FileResponse`, a malformed `Range` is 400 and one past the end 416. Several ranges now get the whole file instead of a multipart body, which `FileResponse` sent cut short (HTTP allows it; media players ask for one range), and there is no `Last-Modified`. An `If-Range` gets the range only with the strong ETag served: a weak tag, a date (no `Last-Modified` to match) or a file without an ETag gets the whole file, as RFC 9110 requires. A release from before this route serves a file uploaded after it under its stored name (`<upload id>.pdf`).
+
+## D17. An S3 write is held until its SHA-256 is known, then sent
+
+**#1429**, `S3ObjectStore.put_stream` (`services/storage/s3_object_store.py`). Status: taken.
+
+- **Decision:** up to one part (8 MiB by default) the bytes stay in memory and go in one `PutObject`. Above that, they are spooled to the process's temporary directory while hashed, then uploaded in parts, with the SHA-256 in the object's metadata. The spool is deleted once sent, when the stream fails, or when the call is cancelled before the stream ends.
+- **Why:** S3 fixes an object's metadata when its upload starts, and the SHA-256 `stat` returns is known only at the end of the stream. A reader then sees the object whole with its metadata, as on the filesystem.
+- **Rejected:** parts sent while streaming, then the SHA-256 added by copying the object onto itself: a second write of every large object, and a moment without its SHA-256. Parts sent to a temporary key, then copied: the same second write, and temporary objects left by a crash.
+- **Impact:** a large upload reaches the bucket only once received whole, and takes its size on the node's temporary disk, next to the request body the API already spools.
