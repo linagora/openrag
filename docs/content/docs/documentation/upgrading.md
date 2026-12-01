@@ -210,9 +210,6 @@ comment:
 BEGIN;
 CREATE TEMP TABLE rename (old text PRIMARY KEY, new text NOT NULL) ON COMMIT DROP;
 -- the lines written by the query above
-SELECT r.old, substring(r.new FROM 14) AS account, u.metadata::jsonb -> 'extra' ->> 'id' AS last_signed_in
-FROM "User" u JOIN rename r ON u.identifier = r.old
-WHERE u.metadata::jsonb -> 'extra' ->> 'id' <> substring(r.new FROM 14);
 UPDATE "User" u SET identifier = r.new FROM rename r
   WHERE u.identifier = r.old
     AND COALESCE(u.metadata::jsonb -> 'extra' ->> 'id', substring(r.new FROM 14)) = substring(r.new FROM 14);
@@ -223,27 +220,11 @@ No line matches a user named like a new identifier, so a line cannot take a user
 that this release created or that a rename already gave its new identifier. The
 previous release recorded in each Chainlit user the id of the last account that
 signed in as it: a user last signed in as by another account is left as it is,
-since its value was shared then, or belonged to an account deleted since. The
-`SELECT` lists these users, with the account of the line and the one that last
-signed in.
+since its value was shared then, or belonged to an account deleted since. That
+check does not prove the other threads under a value are all the line's account's:
+the instruction above about values other accounts had still applies.
 
-In every authentication mode, also regenerate the API token
-(`POST /users/{id}/regenerate_token`) of every account whose value was shared, of
-the accounts you left out because a value changed, and of both accounts of each
-user the rename listed: a PDF, image or media source
-in a chat thread links to a URL carrying its owner's API token whenever the chat
-was signed in with that token, which is always the case in token mode and, in OIDC
-mode, a sign-in with an API token instead of the identity provider. These accounts
-could open each other's threads. This query lists the accounts whose value is
-shared today:
-
-```sql
-SELECT id, old
-FROM (SELECT id, old, count(*) OVER (PARTITION BY old) AS n
-      FROM (SELECT id, COALESCE(NULLIF(display_name, ''), NULLIF(email, ''), 'User #' || id) AS old
-            FROM users) u) s
-WHERE n > 1 ORDER BY old, id;
-```
+Then [regenerate the exposed API tokens](#regenerate-the-exposed-api-tokens).
 
 Skipped accounts, and those whose value read like a new identifier, start a new
 history; their old threads stay in the database. To give the threads of a
@@ -279,10 +260,8 @@ database's clock:
 SELECT identifier FROM "User" WHERE identifier LIKE 'openrag-user:%' AND "createdAt" < '<cutoff>';
 ```
 
-For each, regenerate the API token of the account whose display name or email
-read that identifier when it chatted under the previous release: its source links
-are in those threads. Then move the threads created before the upgrade to a user
-nobody signs in as, with the identifier in place of `<listed>`:
+For each, move the threads created before the upgrade to a user nobody signs in
+as, with the identifier in place of `<listed>`:
 
 ```sql
 BEGIN;
@@ -315,10 +294,9 @@ WHERE old ~ '^openrag-user:[0-9]{1,18}$' AND substring(old FROM 14)::bigint < id
 ORDER BY owner, received_by;
 ```
 
-For each row, regenerate the API token of `owner`: `received_by` could open its
-threads and their source links. Then, in the Chainlit data-layer database, move
-the threads `received_by` has had since before the rename to a user nobody signs
-in as. Use `<cutoff>` as above, any time between that rename and the start of
+For each row, `received_by` could open the threads of `owner` and their source
+links. In the Chainlit data-layer database, move the threads `received_by` has had
+since before the rename to a user nobody signs in as. Use `<cutoff>` as above, any time between that rename and the start of
 2.3.6, and `received_by` in place of `<listed>` in this statement:
 
 ```sql
@@ -338,6 +316,44 @@ every user named `openrag-user:<n>` as `pre-2.3.6:openrag-user:<n>`: its threads
 are those of the account whose value read that at the time. Once your records
 confirm whose threads a Chainlit user holds, give them to that account with the
 statement at the end of [Keep the history](#keep-the-history).
+
+#### Regenerate the exposed API tokens
+
+Whichever steps you followed, do this after them and before giving any threads
+back: threads already back with their owner no longer show who else could open
+them. A PDF, image or media source in a
+chat thread links to a URL carrying its owner's API token whenever the chat was
+signed in with that token: always in token mode, and in OIDC mode for a sign-in
+with an API token instead of the identity provider. A token is exposed when its
+link is in a thread another account could open: one that shared its value, or a
+Chainlit user that another account opened, or one of the users this section moves
+aside or holds. The links themselves say which: this query, run in the Chainlit
+data-layer database, writes one line per token and Chainlit user holding it. If it
+returns nothing, no link carries a token: nothing to regenerate.
+
+```sql
+SELECT DISTINCT format('(%L, %L),', u.identifier,
+       encode(sha256(convert_to(substring(e.url FROM '[?&]token=([^&#]+)'), 'UTF8')), 'hex'))
+FROM "Element" e JOIN "Thread" t ON t.id = e."threadId" JOIN "User" u ON u.id = t."userId"
+WHERE e.url ~ '[?&]token=[^&#]';
+```
+
+Then run this on the OpenRAG database, with the lines in place of the comment and
+the comma after the last one removed. It lists the accounts whose token is in a
+thread held by any Chainlit user other than their own:
+
+```sql
+SELECT DISTINCT a.id
+FROM (VALUES
+-- the lines written by the query above
+) v (holder, token_hash)
+JOIN users a ON a.token = v.token_hash
+WHERE v.holder <> 'openrag-user:' || a.id
+ORDER BY a.id;
+```
+
+Regenerate the token of each (`POST /users/{id}/regenerate_token`). A token already
+regenerated since no longer matches and is not listed.
 
 ## OpenRAG 2.3.6: credential checks and embedder sync
 
