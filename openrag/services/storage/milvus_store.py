@@ -42,6 +42,7 @@ import secrets
 import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -362,19 +363,30 @@ def _stop_if_cancelled(cancelled: threading.Event | None) -> None:
         raise _PreparationCancelled
 
 
+# Preparing a large spreadsheet's rows takes minutes of a thread. Its own
+# threads keep several of them from filling the event loop's default executor,
+# which the chunk stage and the store's other reads use. Preparation is pure
+# Python and holds the GIL, so a third thread would add no throughput; the
+# second keeps a small write from waiting behind one large file.
+_PREPARATION_THREADS = 2
+_preparation_executor = ThreadPoolExecutor(max_workers=_PREPARATION_THREADS, thread_name_prefix="milvus-prepare")
+
+
 async def _prepare_off_loop[T](prepare: Callable[[threading.Event], T]) -> T:
-    """Run *prepare* in a thread, and tell it to stop when the caller is cancelled.
+    """Run *prepare* on the preparation threads, and tell it to stop when the caller is cancelled.
 
     Fitting a row to Milvus's limits and estimating its share of a request
     cost about 0.1 s for a spreadsheet row with large metadata. On the event
     loop, one 10k-row batch held it for minutes, and every worker lease on the
     actor lapsed meanwhile (#1489). A thread cannot be interrupted, so
-    *prepare* checks the event between rows. Preparation ends before the first
-    write, so a row Milvus would refuse fails the call before any batch lands.
+    *prepare* checks the event between rows; a caller cancelled while its
+    preparation still waits for a thread drops it unrun. Preparation ends
+    before the first write, so a row Milvus would refuse fails the call before
+    any batch lands.
     """
     cancelled = threading.Event()
     try:
-        return await asyncio.to_thread(prepare, cancelled)
+        return await asyncio.get_running_loop().run_in_executor(_preparation_executor, prepare, cancelled)
     except asyncio.CancelledError:
         cancelled.set()
         raise
@@ -2639,8 +2651,8 @@ class MilvusVectorStore(VectorStore):
         # refused batch sends the same vectors again.
         # Only the sizing moves off the loop: the rows are small, and the
         # metadata scan above belongs to the embedder swap, not to indexing.
-        rows = list(entities.values())
-        batches = await self._prepare_batches(lambda _cancelled: rows)
+        vector_rows = list(entities.values())
+        batches = await self._prepare_batches(lambda _cancelled: vector_rows)
         written = await self._write_in_batches(
             self._async_client.upsert,
             batches,
