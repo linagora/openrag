@@ -65,7 +65,7 @@ jobs:
       # back to scanning everything rather than skipping.
       - name: Find the lockfiles and languages this pull request changes
         id: areas
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           script: |
             let lockfiles = ['uv.lock', 'ui/package-lock.json'];
@@ -127,7 +127,7 @@ jobs:
     env:
       LOCKFILE: ${{ matrix.lockfile }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
@@ -205,7 +205,7 @@ jobs:
 
       - name: Upload the report to code scanning
         if: github.event_name != 'pull_request'
-        uses: github/codeql-action/upload-sarif@v4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: ${{ runner.temp }}/dependencies.sarif
           category: dependencies/${{ matrix.lockfile }}
@@ -215,7 +215,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # The whole history, not just the tip: a secret committed and then
           # deleted in a later commit of the same pull request is still public.
@@ -249,11 +249,11 @@ jobs:
       matrix:
         language: ${{ fromJSON(needs.changes.outputs.languages || '["python", "javascript-typescript", "actions"]') }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
-      - uses: github/codeql-action/init@v4
+      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           languages: ${{ matrix.language }}
           # Interpreted languages: analysed from source, no build step.
@@ -264,6 +264,6 @@ jobs:
               - docs
               - extern
 
-      - uses: github/codeql-action/analyze@v4
+      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           category: /language:${{ matrix.language }}
