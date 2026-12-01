@@ -1709,6 +1709,28 @@ class TestWriteBatches:
         # The third batch is not sent: the caller cleans up a failed file.
         assert store._async_client.insert.await_count == 2
 
+    @pytest.mark.parametrize(
+        ("error", "status_code"),
+        [
+            # Milvus's memory protection sets the write rate to 0 (#1536).
+            (MilvusException(code=8, message="rate limit exceeded[rate=0]"), 503),
+            # What pymilvus raises once its own retries run out: the code is kept.
+            (MilvusException(code=8, message="Retry timeout: 120s, message=rate limit exceeded[rate=0]"), 503),
+            # The pre-2.4 field.
+            (MilvusException(code=1, message="rate limited", compatible_code=49), 503),
+            (MilvusException(message="message larger than max"), 422),
+        ],
+    )
+    async def test_a_write_refused_for_the_rate_limit_is_marked_transient(
+        self, store: MilvusVectorStore, error: MilvusException, status_code: int
+    ) -> None:
+        store._async_client.insert = AsyncMock(side_effect=error)
+
+        with pytest.raises(VDBInsertError) as exc_info:
+            await store.upsert([_make_chunk(text="t")], vector_field=FIELD)
+
+        assert exc_info.value.status_code == status_code
+
     async def test_a_cancel_lets_the_batch_in_flight_finish(self, store: MilvusVectorStore) -> None:
         # Milvus can apply a request its caller gave up on, after the caller's
         # cleanup deleted the file's rows: the cancel waits for it.

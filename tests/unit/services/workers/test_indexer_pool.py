@@ -13,6 +13,7 @@ import pytest
 from core.config.model_endpoints import ModelEndpointConfig
 from core.models.catalog import CONTENT_CLAIM_TOKEN_METADATA_KEY
 from core.utils.exceptions import ConfigError, NoIndexableContentError, NotFoundError, ValidationError
+from core.utils.failure_kind import FailureKind
 
 
 class _NativeChunker:
@@ -2769,7 +2770,13 @@ async def test_preflight_failure_sends_the_error_callback_and_sets_failed(tmp_pa
     mark_failed.assert_awaited_once()
     assert mark_failed.await_args.kwargs["task_description"] == "set_failed_if_not_cancelled(t)"
     callback.assert_awaited_once_with(
-        "https://cozy.example.com/ai/index/status", "p", "f", "error", metadata, callback_token="jwt"
+        "https://cozy.example.com/ai/index/status",
+        "p",
+        "f",
+        "error",
+        metadata,
+        callback_token="jwt",
+        failure=FailureKind("UNEXPECTED_ERROR", retryable=False),
     )
 
 

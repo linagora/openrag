@@ -74,6 +74,8 @@ from pymilvus import (
     RRFRanker,
 )
 from pymilvus.client.entity_helper import convert_to_json
+from pymilvus.exceptions import ErrorCode
+from pymilvus.grpc_gen import common_pb2
 
 logger = get_logger()
 
@@ -652,6 +654,15 @@ def _fit_milvus_row_limits(
             limit=json_max_length,
             target_bytes=fit_target_bytes,
         ).warning("Chunk metadata over the Milvus limit; strings truncated.")
+
+
+def _is_rate_limited(exc: MilvusException) -> bool:
+    """Milvus refused the request for its rate limit, as pymilvus itself tests it.
+
+    pymilvus retries such a write in place until the call's timeout and then
+    raises with the same ``code``; ``compatible_code`` is the pre-2.4 field.
+    """
+    return exc.code == ErrorCode.RATE_LIMIT or getattr(exc, "compatible_code", None) == common_pb2.RateLimit
 
 
 class MilvusVectorStore(VectorStore):
@@ -1518,6 +1529,10 @@ class MilvusVectorStore(VectorStore):
             except MilvusException as e:
                 raise VDBInsertError(
                     f"Milvus {operation} failed{where}: {e!s}",
+                    # 503 when Milvus refused the write for its rate limit (its
+                    # memory protection sets the rate to 0): the write itself is
+                    # fine and goes through once Milvus accepts writes again (#1536).
+                    status_code=503 if _is_rate_limited(e) else 422,
                     collection_name=self._collection_name,
                 ) from e
             except Exception as e:

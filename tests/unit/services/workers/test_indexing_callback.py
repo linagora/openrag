@@ -539,3 +539,44 @@ async def test_a_percent_encoded_secret_in_the_callback_path_is_not_logged(
         assert "PATH" not in logged["error"]
         assert "%20" not in logged["error"]
         assert "cozy.example.com" in logged["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retryable", [True, False])
+async def test_an_error_callback_says_what_failed_and_whether_a_retry_can_help(
+    captured_body: dict, retryable: bool
+) -> None:
+    """#1536: a client could not tell "retry later" (Milvus throttled) from
+    "never" (no indexable content) and resent files that could never index."""
+    from core.utils.failure_kind import FailureKind
+
+    await send_indexing_callback(
+        "https://cozy.example.com/rag/callback",
+        "alice.mycozy.cloud",
+        "file-123",
+        "error",
+        {"doc_rev": "1-a"},
+        failure=FailureKind("VDB_INSERT_ERROR", retryable),
+    )
+
+    body = captured_body["body"]
+    assert body["error_reason"] == "VDB_INSERT_ERROR"
+    assert body["retryable"] is retryable
+    assert body["metadata"] == {"doc_rev": "1-a"}
+
+
+@pytest.mark.asyncio
+async def test_a_success_callback_carries_no_failure_fields(captured_body: dict) -> None:
+    from core.utils.failure_kind import FailureKind
+
+    await send_indexing_callback(
+        "https://cozy.example.com/rag/callback",
+        "alice.mycozy.cloud",
+        "file-123",
+        "success",
+        {},
+        failure=FailureKind("VDB_INSERT_ERROR", True),
+    )
+
+    assert "error_reason" not in captured_body["body"]
+    assert "retryable" not in captured_body["body"]

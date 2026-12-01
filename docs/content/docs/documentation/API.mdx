@@ -162,6 +162,33 @@ once the task settles, so a client can wait instead of polling:
 ```
 
 `status` is `"success"` or `"error"`; a user-cancelled task sends nothing.
+
+With `"error"`, the body also says what failed and whether sending the file
+again later can succeed:
+
+```json
+{
+  "partition": "alice.example.org",
+  "file_id": "file-123",
+  "status": "error",
+  "error_reason": "VDB_INSERT_ERROR",
+  "retryable": true,
+  "metadata": {"doc_rev": "<revision>"}
+}
+```
+
+- `retryable: true`: the cause looked transient. The vector store refused
+  writes for its rate limit, the embedder was restarting, or a service was
+  unreachable or overloaded (HTTP 429, 502, 503 or 504). Resend the file later,
+  with a backoff.
+- `retryable: false`: the same file fails the same way, so don't resend it as
+  it is. Examples: `NO_INDEXABLE_CONTENT`, `INVALID_XLSX`, `ENCRYPTED_OFFICE_FILE`,
+  `OUT_OF_MEMORY` (a parse over its memory ceiling), `UNEXPECTED_ERROR` (any
+  failure not known to be transient).
+
+`error_reason` is OpenRAG's error code (the `code` of its API errors); new codes
+can appear, so treat an unknown one by its `retryable` flag. Both fields are
+absent on `"success"`. A receiver that ignores them keeps working.
 `metadata` is whatever you sent at upload, echoed back unchanged — including
 a revision-tracking field under any name you like, if that's how your receiver
 orders these callbacks (the example above uses `doc_rev`). A field you didn't

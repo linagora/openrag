@@ -363,7 +363,11 @@ hand OpenRag a URL to notify once the task settles.
 - `callback_url` — POSTed once the task reaches a terminal state
 - `callback_token` — sent as `Authorization: Bearer <token>` on that POST
 
-**Body:** `{"partition", "file_id", "status": "success"|"error", "metadata"}`. `metadata` is
+**Body:** `{"partition", "file_id", "status": "success"|"error", "metadata"}`, plus on `"error"`
+`error_reason` (the `OpenRAGError.code`) and `retryable` (#1536), both from `classify_failure`
+(`core/utils/failure_kind.py`): retryable when the status is 429/502/503/504, the set the inference
+clients retry on; a Milvus write refused by its rate limit is raised as a 503 `VDBInsertError` for
+that reason (`_is_rate_limited`, `milvus_store.py`). `metadata` is
 the upload metadata echoed back **minus** `UPLOAD_METADATA_SERVER_KEYS` (`core/utils/consts.py`:
 `source`, `filename`, `original_filename`, `file_size`, `file_id`, `content_sha256`) — an exclusion,
 not a fixed field list, so any caller-supplied field (cozy-stack's revision marker is `doc_rev`)
