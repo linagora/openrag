@@ -356,7 +356,7 @@ def test_the_install_check_covers_every_milvus_component() -> None:
 
 
 def test_every_stack_runs_the_same_minio_image() -> None:
-    """Compose, Helm and the test stacks must agree: data written by a newer
+    """Compose, Helm, the test stacks and CI must agree: data written by a newer
     build can't be read by an older one, so a stack left behind on another tag
     can't share volumes or fixtures with the others."""
     values = yaml.safe_load((CHART_DIR / "values.yaml").read_text(encoding="utf-8"))
@@ -376,6 +376,10 @@ def test_every_stack_runs_the_same_minio_image() -> None:
         ]
         for path in compose_files
     }
+
+    # The unit-test job's S3 server, for the object store suite.
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    images[".github/workflows/ci.yml"] = workflow["jobs"]["tests"]["env"]["S3_TEST_IMAGE"]
 
     assert images == dict.fromkeys(images, expected)
     # A tag alone can be re-pushed upstream; the digest fixes what runs.
