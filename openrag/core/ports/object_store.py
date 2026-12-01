@@ -54,6 +54,7 @@ The contract, for every adapter:
 
 from __future__ import annotations
 
+import asyncio
 import re
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Mapping
@@ -63,7 +64,10 @@ from pathlib import Path
 from types import MappingProxyType
 
 from core.utils.exceptions import InvalidByteRangeError, InvalidObjectKeyError, ValidationError
+from core.utils.logging import get_logger
 from core.utils.object_keys import validate_key
+
+logger = get_logger()
 
 # S3 keeps 2 KiB of user metadata, and its headers are ASCII: the S3 adapter
 # percent-encodes values, which can triple them, and adds its own entries
@@ -246,6 +250,21 @@ class ObjectStore(ABC):
         except InvalidObjectKeyError:
             return None
 
+    async def discard(self, key: str) -> None:
+        """Delete an object no one will read, best effort. Never raises.
+
+        For a write whose job never takes it (a rejected upload, a failed
+        download). Shielded: a caller cancelled meanwhile, a client that went
+        away, still deletes it. A failure is logged, and what stays is the
+        orphan script's to find.
+        """
+        deleting = asyncio.ensure_future(self.delete(key))
+        deleting.add_done_callback(lambda task: _log_discard_failure(task, key))
+        try:
+            await asyncio.shield(deleting)
+        except (Exception, asyncio.CancelledError):  # noqa: BLE001 - logged by the callback; the caller's error wins
+            pass
+
     async def put_bytes(self, key: str, data: bytes, metadata: Mapping[str, str] | None = None) -> ObjectInfo:
         """Store ``data`` under ``key``: :meth:`put_stream` for content already in memory."""
 
@@ -253,6 +272,16 @@ class ObjectStore(ABC):
             yield data
 
         return await self.put_stream(key, _one_chunk(), metadata)
+
+
+def _log_discard_failure(task: asyncio.Future, key: str) -> None:
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.bind(key=key, error=str(exc)).warning(
+            "Could not delete an object no one reads; the orphan script finds it."
+        )
 
 
 __all__ = [

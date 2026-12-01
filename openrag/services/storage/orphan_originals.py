@@ -49,7 +49,7 @@ if TYPE_CHECKING:
     from core.ports.document_repo import DocumentRepository
     from core.ports.job_repo import JobRepository
 
-# ``make_unique_filename``: a millisecond timestamp and four hex digits.
+# How uploads were named before the object store: a millisecond timestamp and four hex digits.
 UPLOAD_NAME = re.compile(r"\d{13}_[0-9a-f]{4}_.")
 # Below an hour, an upload still waiting in the queue could be taken for an orphan.
 MIN_AGE_SECONDS_FLOOR = 3600.0

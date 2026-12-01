@@ -27,7 +27,6 @@ from api.dependencies.auth import (
 )
 from api.dependencies.files import (
     StoredUpload,
-    discard_upload,
     store_upload,
     validate_file_format,
     validate_file_id,
@@ -332,7 +331,7 @@ async def add_file(
             # the task settles, or once past the grace window if it never ran.
             hand_off_file_slot(file_slot)
         else:
-            await discard_upload(upload_store, stored.key)
+            await upload_store.discard(stored.key)
         await _point_conflict_at_running_task(
             exc,
             request,
@@ -479,7 +478,7 @@ async def put_file(
         # that has not read the file yet; deleting it would fail an indexing
         # run that could still succeed. The worker cleans up its own input.
         if not indexing_worker_may_be_running(exc):
-            await discard_upload(upload_store, stored.key)
+            await upload_store.discard(stored.key)
         raise
 
     return JSONResponse(

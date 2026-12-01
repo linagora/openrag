@@ -206,6 +206,15 @@ def suffix_of(key: str) -> str:
     return suffix if _SUFFIX_RE.fullmatch(suffix) else ""
 
 
+def storable_suffix(suffix: str) -> str:
+    """The suffix to store a file under: ``suffix`` if a key can end with it, else none.
+
+    A name's suffix can be anything (``minutes.cozy-note``); one no key can
+    hold is left out, and a parser that needs it gets a copy under it.
+    """
+    return suffix if isinstance(suffix, str) and (not suffix or _SUFFIX_RE.fullmatch(suffix)) else ""
+
+
 def validate_suffix(suffix: str) -> str:
     """Return ``suffix`` if it is empty or a dot and 1 to 16 letters or digits, else raise.
 
@@ -329,6 +338,7 @@ __all__ = [
     "new_upload_id",
     "original_key",
     "parse_key",
+    "storable_suffix",
     "suffix_of",
     "tmp_key",
     "upload_key",

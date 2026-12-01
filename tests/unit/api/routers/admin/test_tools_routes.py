@@ -1,10 +1,16 @@
-"""The tools router declares its own authenticated-user dependency."""
+"""The tools router: its own authenticated-user dependency, and extractText reading its file once."""
 
 from __future__ import annotations
 
+import io
+from pathlib import Path
+
 import pytest
+from api.dependencies.files import validate_file_format, validate_metadata
 from api.routers.admin import tools
-from fastapi import FastAPI
+from di.providers import get_conversion_service, get_upload_store
+from fastapi import FastAPI, UploadFile
+from services.storage.fs_object_store import FsObjectStore
 from starlette.middleware.base import BaseHTTPMiddleware
 
 
@@ -43,3 +49,67 @@ async def test_tools_list_is_served_to_an_authenticated_user(async_client_factor
 
     assert response.status_code == 200
     assert [tool["name"] for tool in response.json()] == ["extractText"]
+
+
+class _RecordingConversion:
+    """Reads the file it is handed, as the serializer does, and records what it saw."""
+
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error = error
+        self.seen: list[tuple[str, bytes]] = []
+
+    async def serialize_file(self, *, file_path, filename, metadata):
+        self.seen.append((file_path, Path(file_path).read_bytes()))
+        if self.error is not None:
+            raise self.error
+        return "extracted text"
+
+
+def _no_metadata() -> dict:
+    return {}
+
+
+def _extract_app(tmp_path, conversion) -> FastAPI:
+    app = _tools_app(user={"id": 7, "is_admin": False})
+    store = FsObjectStore(tmp_path / "data")
+    app.dependency_overrides[get_conversion_service] = lambda: conversion
+    app.dependency_overrides[get_upload_store] = lambda: store
+    app.dependency_overrides[validate_file_format] = lambda: UploadFile(
+        file=io.BytesIO(b"%PDF-1 body"), filename="a.pdf"
+    )
+    app.dependency_overrides[validate_metadata] = _no_metadata
+    return app
+
+
+def _left_in(tmp_path) -> list[str]:
+    root = tmp_path / "data"
+    return sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file()) if root.exists() else []
+
+
+@pytest.mark.asyncio
+async def test_extract_text_reads_the_file_once_through_the_store(async_client_factory, tmp_path):
+    conversion = _RecordingConversion()
+
+    async with async_client_factory(_extract_app(tmp_path, conversion)) as client:
+        response = await client.post(
+            "/v1/tools/execute", files={"file": ("a.pdf", b"%PDF-1 body")}, data={"tool": '{"name": "extractText"}'}
+        )
+
+    assert response.status_code == 200 and response.json() == {"message": "extracted text"}
+    ((path, content),) = conversion.seen
+    assert content == b"%PDF-1 body"
+    assert Path(path).relative_to((tmp_path / "data").resolve()).parts[0] == "tmp"
+    assert _left_in(tmp_path) == []
+
+
+@pytest.mark.asyncio
+async def test_extract_text_deletes_the_file_when_parsing_fails(async_client_factory, tmp_path):
+    conversion = _RecordingConversion(error=RuntimeError("parser exploded"))
+
+    async with async_client_factory(_extract_app(tmp_path, conversion)) as client:
+        response = await client.post(
+            "/v1/tools/execute", files={"file": ("a.pdf", b"%PDF-1 body")}, data={"tool": '{"name": "extractText"}'}
+        )
+
+    assert response.status_code == 500
+    assert conversion.seen and _left_in(tmp_path) == []
