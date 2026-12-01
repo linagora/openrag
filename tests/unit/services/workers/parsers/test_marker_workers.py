@@ -1382,6 +1382,23 @@ def test_render_dpi_override_is_off_at_zero(tmp_path):
     assert marker_workers._render_dpi_override(path, None, 0) == {}
 
 
+def test_render_dpi_override_never_goes_below_72_dpi(tmp_path):
+    # 5000 x 5000 points is 25 MP even at 72 dpi: the cap cannot be met at a
+    # readable dpi, so the page renders above it rather than at, say, 57 dpi.
+    path = _pdf_with_pages(tmp_path / "a.pdf", [(5000, 5000)])
+
+    override = marker_workers._render_dpi_override(path, None, 16.0)
+
+    assert override == {"highres_image_dpi": 72, "lowres_image_dpi": 36}
+
+
+def test_render_dpi_override_leaves_an_unreadable_pdf_to_marker(tmp_path):
+    path = tmp_path / "a.pdf"
+    path.write_bytes(b"not a pdf at all")
+
+    assert marker_workers._render_dpi_override(str(path), None, 16.0) == {}
+
+
 def test_encode_images_sends_png_and_lets_go_of_each_decoded_image():
     from io import BytesIO
 

@@ -94,7 +94,9 @@ _MISSING_WORKER_REF_ERROR = "Indexer worker did not receive a registered task re
 # until its task settles and the user's next upload can be refused; a worker
 # from a v20 build of #664 alone would not take fence_holder_id.
 # v22: the API accepts .xls uploads, which an old worker would parse as text.
-_INDEXER_ACTOR_PROTOCOL_VERSION = "v22"
+# v23: the pipeline sets Document.extract_images before the parse (#1533); a
+# v22 worker reused by name on an external Ray cluster never does.
+_INDEXER_ACTOR_PROTOCOL_VERSION = "v23"
 _INDEXER_POOL_DISPATCHER_ACTOR_NAME = f"IndexerPoolDispatcher-{_INDEXER_ACTOR_PROTOCOL_VERSION}"
 
 # Detached actors default to max_restarts=0, so one that dies — an OOM on a

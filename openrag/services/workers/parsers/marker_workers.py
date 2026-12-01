@@ -176,6 +176,11 @@ _RECYCLE_CANCEL_RETRY_DELAY = 0.5
 _warned_about_older_pool = False
 
 
+# The lowest high-res dpi _render_dpi_override lowers a page to: one pixel per
+# point, below which body text stops being legible to OCR.
+_MIN_RENDER_DPI = 72
+
+
 def _render_dpi_override(file_path: str, page_range: list[int] | None, max_page_megapixels: float) -> dict[str, int]:
     """The dpi to render a chunk at when its largest page is over the cap (#1533).
 
@@ -185,22 +190,47 @@ def _render_dpi_override(file_path: str, page_range: list[int] | None, max_page_
     would exceed ``max_page_megapixels`` at the high dpi gets both lowered,
     keeping their ratio, so that page renders at the cap. One dpi applies to the
     whole chunk, as Marker renders it. Empty when the chunk fits, or the cap is 0.
+
+    The high dpi never goes below ``_MIN_RENDER_DPI`` (72, one pixel per point):
+    below it the text is too small to read, so a page that large renders above
+    the cap, with a warning. Best-effort: a page box pypdfium2 cannot read
+    leaves Marker's own dpi in place rather than fail a chunk Marker may parse.
     """
     if max_page_megapixels <= 0:
         return {}
     from marker.builders.document import DocumentBuilder
 
     high, low = DocumentBuilder.highres_image_dpi, DocumentBuilder.lowres_image_dpi
-    pdf = pypdfium2.PdfDocument(file_path)
     try:
-        indices = range(len(pdf)) if page_range is None else page_range
-        largest = max((w * h for w, h in (pdf.get_page_size(i) for i in indices)), default=0.0)
-    finally:
-        pdf.close()
+        pdf = pypdfium2.PdfDocument(file_path)
+        try:
+            indices = range(len(pdf)) if page_range is None else page_range
+            largest = max((w * h for w, h in (pdf.get_page_size(i) for i in indices)), default=0.0)
+        finally:
+            pdf.close()
+    except MemoryError:
+        raise
+    except Exception as exc:
+        logger.warning(
+            "Could not read the page sizes; rendering at Marker's own dpi",
+            file_path=file_path,
+            page_range=page_range,
+            error=str(exc),
+        )
+        return {}
     max_pixels = max_page_megapixels * 1_000_000
     if largest <= 0 or largest * (high / 72) ** 2 <= max_pixels:
         return {}
-    capped_high = max(1, int(72 * math.sqrt(max_pixels / largest)))
+    capped_high = int(72 * math.sqrt(max_pixels / largest))
+    if capped_high < _MIN_RENDER_DPI:
+        capped_high = _MIN_RENDER_DPI
+        logger.warning(
+            "Page too large to render under MARKER_MAX_PAGE_MEGAPIXELS at a readable dpi; rendering above it",
+            file_path=file_path,
+            page_points=largest,
+            highres_image_dpi=capped_high,
+            megapixels=round(largest * (capped_high / 72) ** 2 / 1_000_000, 1),
+        )
     return {"highres_image_dpi": capped_high, "lowres_image_dpi": max(1, round(capped_high * low / high))}
 
 

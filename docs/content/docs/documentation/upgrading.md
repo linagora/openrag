@@ -22,10 +22,21 @@ child PNG-encoded instead of decoded. A page whose box would render above
 `MARKER_MAX_PAGE_MEGAPIXELS` (16 by default, so every page up to A2 is
 untouched) is rendered at a lower dpi. See `env_vars.md`.
 
-The `MarkerPool` actor is detached. With the embedded Ray, the default, it is
-replaced when the pod or container restarts, so nothing more is needed. With an
-external Ray cluster it survives the upgrade, and keeps the previous behavior,
-with a warning in the indexer logs, until it is restarted:
+This release moves the indexer actors to a new generation, `v23`: the pipeline
+now tells the parser whether to extract images, which a `v22` worker never does.
+With Ray inside the OpenRAG pod or container, the default, the upgrade restarts
+Ray and both the indexer workers and the detached `MarkerPool` actor are
+replaced, so nothing more is needed. On a shared Ray cluster (`ray.enabled:
+true`, or an external cluster), the previous release's indexer workers keep
+running: stop traffic and wait until no indexing task is active before the
+first replica of this release starts, as in
+[Upgrades that change the indexer generation](/openrag/documentation/kubernetes/#upgrades-that-change-the-indexer-generation).
+On an external cluster, retire the `v22` generation there, as described in
+[Retire an old indexer actor generation](/openrag/documentation/deploy_ray_cluster/#retire-an-old-indexer-actor-generation).
+
+The `MarkerPool` actor is detached too. On an external Ray cluster it survives
+the upgrade, and keeps the previous behavior, with a warning in the indexer
+logs, until it is restarted:
 
 ```sh
 curl -X POST -H "Authorization: Bearer $AUTH_TOKEN" "$OPENRAG_URL/actors/MarkerPool/restart"
