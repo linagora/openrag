@@ -164,4 +164,3 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
   - it isn't gated by `FILE_FENCES` (D11): an operator runs it on purpose, and listing is the default.
 - **Why:** `data_dir` holds more than uploads, and the catalog stores paths as the API sees them. Run on the host, or against another database, every upload would look unreferenced.
 - **Rejected:** a `--force` past that refusal. A catalog that really references no upload is rare, and the list shows what to remove by hand.
-
