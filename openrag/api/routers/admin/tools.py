@@ -18,7 +18,7 @@ from api.dependencies.files import (
     validate_metadata,
 )
 from api.schemas.admin.tools import ToolInfo
-from core.utils.exceptions import OpenRAGError
+from core.utils.exceptions import ObjectStoreError, OpenRAGError
 from core.utils.logging import get_logger
 from di.providers import get_conversion_service, get_upload_store
 from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile, status
@@ -126,6 +126,14 @@ async def execute_tool(
 
     except HTTPException:
         raise
+    except ObjectStoreError as exc:
+        # As the upload routes answer it: the store's message names the key and
+        # the reason, for the log only.
+        logger.bind(error=str(exc)).warning("Could not store the file to extract.")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Tool execution failed due to an internal error.",
+        ) from exc
     except OpenRAGError:
         # Domain errors (e.g. 413 too-large, 400 bad filename from
         # store_upload_to_read_once) carry their own HTTP status; let the
