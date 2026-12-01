@@ -268,8 +268,10 @@ async def test_callback_tokens_use_dedicated_key_and_support_rotation(postgres_s
     monkeypatch.setenv("INDEXING_SECRETS_KEY", old_key)
     monkeypatch.setenv("OIDC_TOKEN_ENCRYPTION_KEY", oidc_key)
     stored = await postgres_store.job_repo.enqueue(submission, default_quota=-1, callback_token="callback-secret")
-    assert "callback-secret" not in str(stored.payload)
-    ciphertext = stored.payload["callback_token_encrypted"].encode()
+    persisted_payload = await postgres_store.pool.fetchval("SELECT payload FROM jobs WHERE id = $1", submission.id)
+    assert stored.payload is None
+    assert "callback-secret" not in str(stored.model_dump())
+    ciphertext = persisted_payload["callback_token_encrypted"].encode()
     assert Fernet(old_key).decrypt(ciphertext) == b"callback-secret"
     with pytest.raises(InvalidToken):
         Fernet(oidc_key).decrypt(ciphertext)

@@ -46,7 +46,7 @@ from services.persistence.user_repo import PgUserRepository
 
 _COLUMNS = (
     "id, partition, file_id, filename, user_id, status, error, error_reason, degraded_stages, stage_tracking_version, "
-    "created_at, updated_at, started_at, completed_at, lane, object_key, payload, attempt, max_attempts, "
+    "created_at, updated_at, started_at, completed_at, lane, object_key, attempt, max_attempts, "
     "lease_owner, lease_expires_at, heartbeat_at, cancel_requested, available_at, priority, superseded_by"
 )
 _QUALIFIED_COLUMNS = ", ".join(f"jobs.{column}" for column in _COLUMNS.split(", "))
@@ -167,7 +167,7 @@ class PgJobRepository(JobRepository):
             await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"indexing-enqueue:{job.id}")
             row = await conn.fetchrow(
                 f"""
-                SELECT {_COLUMNS}, payload - 'callback_token_encrypted' = $2::jsonb AS same_payload
+                SELECT {_COLUMNS}, payload, payload - 'callback_token_encrypted' = $2::jsonb AS same_payload
                 FROM jobs WHERE id = $1
                 """,
                 job.id,
@@ -194,7 +194,7 @@ class PgJobRepository(JobRepository):
                     and row["same_payload"]
                     and same_token
                 ):
-                    return existing
+                    return existing.model_copy(update={"payload": None})
                 raise ConflictError("The job ID belongs to a different submission.", code="INDEXING_JOB_ID_CONFLICT")
 
             if max_unfinished_per_user is not None:
@@ -246,7 +246,7 @@ class PgJobRepository(JobRepository):
                 INSERT INTO jobs (id, partition, file_id, filename, user_id, status, lane, payload, object_key,
                                   max_attempts, priority)
                 VALUES ($1, $2, $3, $4, $5, 'QUEUED', $6, $7, $8, $9, $10)
-                RETURNING {_COLUMNS}
+                RETURNING {_COLUMNS}, payload
                 """,
                 job.id,
                 job.partition,
@@ -259,7 +259,7 @@ class PgJobRepository(JobRepository):
                 job.max_attempts,
                 job.priority,
             )
-            return self._row_to_job(row)
+            return self._row_to_job(row).model_copy(update={"payload": None})
 
     async def claim_jobs(
         self, *, lanes: Sequence[str], limit: int, owner: str, lease_seconds: int
