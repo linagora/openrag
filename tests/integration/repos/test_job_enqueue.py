@@ -203,7 +203,8 @@ async def test_callback_tokens_use_dedicated_key_and_support_rotation(postgres_s
     assert replay == stored
     cipher = queue_callback_cipher()
     assert Fernet(new_key).decrypt(cipher.encrypt(b"new-token")) == b"new-token"
-    assert cipher.decrypt(Fernet(oidc_key).encrypt(b"legacy-token")) == b"legacy-token"
+    with pytest.raises(InvalidToken):
+        cipher.decrypt(Fernet(oidc_key).encrypt(b"legacy-token"))
     with pytest.raises(ConflictError, match="INDEXING_JOB_ID_CONFLICT"):
         await postgres_store.job_repo.enqueue(submission, default_quota=-1, callback_token="different-secret")
 
