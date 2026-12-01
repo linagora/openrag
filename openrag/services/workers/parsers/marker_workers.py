@@ -4,6 +4,7 @@ import os
 import re
 import threading
 import time
+from collections.abc import Hashable
 
 import pypdfium2
 import ray
@@ -477,7 +478,9 @@ class MarkerPool:
         tearing down this chunk can recursively cancel it) is not a failed
         reset, so it is retried instead of dropping the slot. If recycling
         genuinely keeps failing, the worker is never returned to ``_queue`` —
-        a slot silently lost is safer than one that might still be busy.
+        a slot silently lost is safer than one that might still be busy. It
+        is ``discard``-ed instead, so the chunk's file stops being charged
+        for a slot it no longer holds.
         """
         for cancel_attempt in range(_RECYCLE_CANCEL_RETRIES + 1):
             try:
@@ -492,12 +495,15 @@ class MarkerPool:
                     self.logger.exception(
                         f"MarkerWorker recycle after {label} kept getting cancelled; dropping its slot"
                     )
+                    # Uncharge the chunk's file: the slot is gone, not held.
+                    self._queue.discard(worker)
                     return
                 self.logger.warning(f"MarkerWorker recycle after {label} was cancelled; retrying")
                 await asyncio.sleep(_RECYCLE_CANCEL_RETRY_DELAY)
                 continue
             except Exception:
                 self.logger.exception(f"MarkerWorker recycle after {label} failed; dropping its slot")
+                self._queue.discard(worker)
                 return
             break
 
@@ -505,7 +511,7 @@ class MarkerPool:
         self.logger.debug(f"MarkerWorker returned to pool for {label}")
 
     async def _process_chunk(
-        self, file_path: str, page_range: list[int] | None, label: str, *, owner: object | None = None
+        self, file_path: str, page_range: list[int] | None, label: str, *, owner: Hashable | None = None
     ):
         """Acquire a worker slot, process a PDF chunk, and release the slot.
 

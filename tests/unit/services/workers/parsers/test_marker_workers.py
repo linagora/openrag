@@ -592,6 +592,28 @@ async def test_process_chunk_never_returns_worker_when_recycle_keeps_failing(mon
     assert pool._queue.qsize() == 0
 
 
+@pytest.mark.parametrize("reset_error", [RuntimeError("actor unavailable"), asyncio.CancelledError()])
+async def test_recycle_and_release_discards_the_slot_when_recycle_keeps_failing(monkeypatch, reset_error):
+    """A dropped slot is discarded, not just forgotten: otherwise its file
+    stays charged for it and its next chunks wait behind every other file."""
+    pool = _bare_marker_pool()
+    owner = object()
+    worker = await pool._queue.get(owner)
+    discarded = []
+
+    async def failing_reset(worker):
+        raise reset_error
+
+    monkeypatch.setattr(pool, "_reset_worker_pool", failing_reset)
+    monkeypatch.setattr(marker_workers, "_RECYCLE_CANCEL_RETRY_DELAY", 0)
+    monkeypatch.setattr(pool._queue, "discard", discarded.append)
+
+    await pool._recycle_and_release(worker, "(all pages)")
+
+    assert discarded == [worker]
+    assert pool._queue.qsize() == 0
+
+
 async def test_process_chunk_returns_worker_without_recycling_on_ordinary_exception(monkeypatch):
     """A parse error (not a cancel/timeout) means the child already stopped on
     its own, so the slot must go back directly instead of recycling the whole

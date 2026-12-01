@@ -29,7 +29,7 @@ async def test_a_file_alone_gets_every_free_slot():
 
 
 async def test_a_freed_slot_goes_to_the_waiting_file_holding_the_fewest():
-    """The 27/11 case: a large PDF's chunks hold both slots and queue up behind
+    """The production case (#1534): a large PDF's chunks hold both slots and queue up behind
     them; a one-page PDF arrives after. The next freed slot is the small file's,
     though the large file has been waiting longer."""
     queue = _queue("s1", "s2")
@@ -50,22 +50,79 @@ async def test_a_freed_slot_goes_to_the_waiting_file_holding_the_fewest():
     await asyncio.gather(*big_waiters, return_exceptions=True)
 
 
-async def test_among_files_holding_as_many_the_one_waiting_longest_goes_first():
+async def test_among_files_holding_as_many_the_one_that_started_first_goes_first():
     queue = _queue()
     first, second = object(), object()
-    later = asyncio.create_task(queue.get(second))
-    await _settle()
     earlier = asyncio.create_task(queue.get(first))
+    await _settle()
+    later = asyncio.create_task(queue.get(second))
     await _settle()
 
     queue.put_nowait("s1")
     await _settle()
 
-    assert later.done() and later.result() == "s1"
-    assert not earlier.done()
+    assert earlier.done() and earlier.result() == "s1"
+    assert not later.done()
     queue.put_nowait("s2")
     await _settle()
-    assert earlier.result() == "s2"
+    assert later.result() == "s2"
+
+
+async def test_a_discarded_slot_uncharges_its_owner_and_is_not_handed_out():
+    # The pool drops a slot whose worker it could not recycle: its file must
+    # not stay ranked as if it still held it.
+    queue = _queue("s1", "s2", "s3")
+    big, rival = object(), object()
+    assert await queue.get(big) == "s1"
+    assert await queue.get(big) == "s2"
+    assert await queue.get(rival) == "s3"
+    big_waiter = asyncio.create_task(queue.get(big))
+    await _settle()
+    rival_waiter = asyncio.create_task(queue.get(rival))
+    await _settle()
+
+    queue.discard("s1")
+    await _settle()
+    assert not big_waiter.done() and not rival_waiter.done()
+    assert queue.qsize() == 0
+
+    # Both now hold one slot, and big started waiting first. Still charged
+    # for the discarded slot, big would hold two and lose to rival.
+    queue.put_nowait("s4")
+    await _settle()
+    assert big_waiter.result() == "s4"
+    assert not rival_waiter.done()
+    queue.put_nowait("s5")
+    await _settle()
+    assert rival_waiter.result() == "s5"
+
+
+async def test_a_slot_put_back_after_its_owner_finished_goes_to_a_current_waiter():
+    # The recycle path returns a slot after the chunk's conversion is over.
+    queue = _queue("s1")
+    finished, current = object(), object()
+    assert await queue.get(finished) == "s1"
+    waiter = asyncio.create_task(queue.get(current))
+    await _settle()
+
+    await queue.put("s1")
+    await _settle()
+
+    assert waiter.result() == "s1"
+    assert queue.qsize() == 0
+
+
+async def test_get_nowait_does_not_jump_ahead_of_waiters():
+    queue = _queue()
+    waiter = asyncio.create_task(queue.get(object()))
+    await _settle()
+
+    with pytest.raises(asyncio.QueueEmpty):
+        queue.get_nowait(object())
+
+    queue.put_nowait("s1")
+    await _settle()
+    assert waiter.result() == "s1"
 
 
 async def test_a_waiter_cancelled_before_its_turn_takes_no_slot():

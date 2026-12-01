@@ -18,21 +18,23 @@ class FairSlotQueue[T: Hashable]:
     ``MarkerPool`` kept its slots in an ``asyncio.Queue``, which serves waiters
     in arrival order, and a PDF queues one waiter per chunk at once. A 575-page
     PDF's 58 chunks were therefore all served before a one-page PDF that came
-    after them: on 27/11 nothing finished for 11 minutes and a one-page file
+    after them: in production nothing finished for 11 minutes and a one-page file
     took 758 s (#1534).
 
     Here every waiter names its owner, one file's conversion, and a freed slot
     goes to the waiting owner that holds the fewest slots; among equals, to
-    the owner that started waiting first. A file alone still gets every free
+    the owner that started first and is still active (still holding or
+    waiting for a slot since its first wait). A file alone still gets every free
     slot, and a large file still finishes, a little later. It is the rule the
     indexing queue's claim uses between users (fewest running first, then the
     oldest).
 
     The interface is the part of ``asyncio.Queue`` the pool uses, with ``get``
     taking the owner. Like ``asyncio.Queue``, it belongs to one event loop and
-    is not thread-safe. A slot that is never put back (a recycle that keeps
-    failing drops it on purpose) stays counted against its owner, which only
-    costs a few bytes: the owner is one finished conversion.
+    is not thread-safe. A slot the pool gives up on (a recycle that keeps
+    failing drops it on purpose) is ``discard``-ed: it no longer counts
+    against its owner, so the owner's next chunks are ranked by what it
+    really holds, and it is not handed out again.
     """
 
     def __init__(self) -> None:
@@ -49,6 +51,7 @@ class FairSlotQueue[T: Hashable]:
         return len(self._free)
 
     def empty(self) -> bool:
+        """Whether no slot is free; waiters do not count."""
         return not self._free
 
     async def get(self, owner: Hashable | None = None) -> T:
@@ -82,16 +85,28 @@ class FairSlotQueue[T: Hashable]:
         self.put_nowait(slot)
 
     def put_nowait(self, slot: T) -> None:
+        self._release(slot)
+        self._free.append(slot)
+        self._dispatch()
+
+    def discard(self, slot: T) -> None:
+        """Forget a granted slot without making it free again.
+
+        For a slot the pool will not use any more (its worker could not be
+        recycled). Its owner stops being charged for it; leaving it charged
+        would rank that file's next chunks behind files that hold more.
+        """
+        self._release(slot)
+
+    # ----- internals -----
+
+    def _release(self, slot: T) -> None:
         owner = self._holder.pop(slot, None)
         if owner is not None:
             self._held[owner] -= 1
             if not self._held[owner]:
                 del self._held[owner]
                 self._forget_owner_if_idle(owner)
-        self._free.append(slot)
-        self._dispatch()
-
-    # ----- internals -----
 
     def _grant(self, owner: Hashable, slot: T) -> T:
         self._holder[slot] = owner
