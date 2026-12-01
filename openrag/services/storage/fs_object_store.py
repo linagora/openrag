@@ -57,11 +57,20 @@ import threading
 import uuid
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Iterator, Mapping
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
+from stat import S_ISREG
 from types import MappingProxyType
 from typing import IO, Any, TypeVar
 
-from core.ports.object_store import ByteRange, ObjectInfo, ObjectStore, validate_metadata
+from core.ports.object_store import (
+    ByteRange,
+    ListedObject,
+    ObjectInfo,
+    ObjectStore,
+    check_listing_prefix,
+    validate_metadata,
+)
 from core.utils import consts
 from core.utils.cancellation import wait_out
 from core.utils.exceptions import InvalidObjectKeyError, ObjectNotFoundError, ObjectStoreError
@@ -70,9 +79,11 @@ from core.utils.object_keys import (
     LEGACY,
     MAX_COMPONENT_BYTES,
     ORIGINALS,
+    PREFIXES,
     absolute_source,
     key_for_path,
     parse_key,
+    path_for_key,
     validate_suffix,
 )
 
@@ -214,6 +225,11 @@ class FsObjectStore(ObjectStore):
         # Nothing can sign a URL for a file on disk: the caller serves it.
         return None
 
+    async def list_objects(self, prefix: str) -> AsyncIterator[ListedObject]:
+        check_listing_prefix(prefix)
+        for listed in await self._io(prefix, self._listed, prefix):
+            yield listed
+
     # --- sources ----------------------------------------------------------------
 
     def source_for(self, key: str) -> str:
@@ -235,9 +251,50 @@ class FsObjectStore(ObjectStore):
 
     def _lexical_path(self, key: str) -> Path:
         """The path ``key`` names, before any I/O. Raises ``InvalidObjectKeyError`` for a bad key."""
-        parsed = parse_key(key)
-        relative = parsed.relative_path if parsed.prefix == LEGACY else key
-        return self._root.joinpath(*relative.split("/"))
+        return Path(path_for_key(key, self._root))
+
+    def _listed(self, prefix: str) -> list[ListedObject]:
+        """The objects under ``prefix``: its directory, or for ``legacy`` every file outside the prefixes.
+
+        Hidden names are the store's metadata and temporary files. A symlink,
+        to a file or a directory, is not followed: what it names is not this
+        store's.
+        """
+        if prefix == LEGACY:
+            try:
+                with os.scandir(self._root) as entries:
+                    tops = [Path(entry.path) for entry in entries if entry.name not in PREFIXES]
+            except FileNotFoundError:
+                return []
+        else:
+            tops = [self._root / prefix]
+        listed: list[ListedObject] = []
+        for top in tops:
+            if top.name.startswith(".") or top.is_symlink():
+                continue
+            if top.is_file():
+                walked = [(str(top.parent), [], [top.name])]
+            elif top.is_dir():
+                walked = os.walk(top)
+            else:
+                continue
+            for directory, subdirectories, names in walked:
+                subdirectories[:] = [name for name in subdirectories if not name.startswith(".")]
+                for name in names:
+                    if name.startswith("."):
+                        continue
+                    path = os.path.join(directory, name)
+                    key = key_for_path(path, self._root)
+                    if key is None or key.split("/", 1)[0] != prefix:
+                        continue
+                    try:
+                        stat = os.lstat(path)
+                    except FileNotFoundError:
+                        # Deleted since it was listed.
+                        continue
+                    if S_ISREG(stat.st_mode):
+                        listed.append(ListedObject(key, stat.st_size, datetime.fromtimestamp(stat.st_mtime, UTC)))
+        return listed
 
     async def _path(self, key: str) -> Path:
         """The path of ``key``'s object, checked to stay under the root once symlinks are followed."""

@@ -216,6 +216,7 @@ release sent) starts over from the beginning once: the route sends no
 `Last-Modified`, and resumes only on its ETag.
 
 `scripts/find_orphan_originals.py` lists the files under the new directories too.
+Its summary names the store it read (`store`) instead of `data_dir`.
 
 The parser pools are named `MarkerPool-v2`, `DoclingPool-v2`, `WhisperPool-v2`
 and `WhisperActor-v2`: they read an upload from the store by its key, on the

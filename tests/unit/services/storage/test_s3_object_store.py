@@ -1398,3 +1398,51 @@ async def test_a_write_that_fails_once_the_stream_is_read_leaves_no_parts(
 
     assert not await store.exists(key)
     assert s3_client.list_multipart_uploads(Bucket=bucket).get("Uploads", []) == []
+
+
+# --- listing and sources -----------------------------------------------------------------
+
+
+async def test_a_listing_reads_every_page(store, monkeypatch):
+    written = sorted(original() for _ in range(3))
+    for key in written:
+        await store.put_bytes(key, b"x")
+    list_page = store._client.list_objects_v2
+    pages: list[int] = []
+
+    def one_per_page(**params):
+        page = list_page(**params, MaxKeys=1)
+        pages.append(len(page.get("Contents", ())))
+        return page
+
+    monkeypatch.setattr(store._client, "list_objects_v2", one_per_page)
+
+    assert sorted([item.key async for item in store.list_objects("originals")]) == written
+    assert len(pages) >= 3
+
+
+async def test_a_listing_skips_what_the_port_did_not_write(store, s3_client, bucket):
+    s3_client.put_object(Bucket=bucket, Key="originals/not-a-key", Body=b"x")
+    s3_client.put_object(Bucket=bucket, Key="originals-elsewhere/x.pdf", Body=b"x")
+    key = original()
+    await store.put_bytes(key, b"x")
+
+    assert [item.key async for item in store.list_objects("originals")] == [key]
+
+
+def test_an_object_copied_from_data_dir_is_named_by_its_key_and_its_old_path(store, tmp_path):
+    data_dir = (tmp_path / "data").resolve()
+    legacy = keys.legacy_key("1713700000000_a1b2_report.pdf")
+    current = original()
+
+    assert store.sources_for(legacy) == [legacy, str(data_dir / "1713700000000_a1b2_report.pdf")]
+    assert store.sources_for(current) == [current, str(data_dir / current)]
+    for key in (legacy, current):
+        assert all(store.key_for_source(source) == key for source in store.sources_for(key))
+
+
+def test_without_a_data_dir_an_object_is_named_by_its_key_only(s3_session, bucket, tmp_path):
+    store = S3ObjectStore(S3StoreSettings(bucket=bucket, endpoint_url=ENDPOINT, region=REGION), session=s3_session)
+    key = original()
+
+    assert store.sources_for(key) == [key]

@@ -147,7 +147,7 @@ Label values:
 - `file_operation` — `index` (an upload or a replace), `delete`, `metadata`, `copy` (into the file, or of it)
 - `holder_kind` — `index` (an upload or a replace), `delete`, `metadata`, `copy` (a copy into the file)
 - `store` — `fs`, `s3`
-- `method` — `put_stream`, `open_stream`, `local_copy`, `stat`, `exists`, `delete`, `delete_many`, `copy`, `presign_get`
+- `method` — `put_stream`, `open_stream`, `local_copy`, `stat`, `exists`, `delete`, `delete_many`, `copy`, `presign_get`, `list_objects`
 - `outcome` on `openrag_object_store_requests_total` and `openrag_object_store_request_duration_seconds` — `success`, `not_found`, `invalid` (a
   key, range or argument the store refuses), `aborted` (the caller's stream failed: a client
   that went away, the upload size cap; not the store), `unavailable` (the store can't be

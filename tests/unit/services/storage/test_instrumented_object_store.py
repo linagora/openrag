@@ -269,3 +269,27 @@ def test_sources_go_to_the_wrapped_store(store):
     key = original()
     assert store.source_for(key) == store.inner.source_for(key)
     assert store.key_for_source(store.source_for(key)) == key
+
+
+async def test_a_listing_is_one_call(store, recorded):
+    key = original()
+    await store.put_bytes(key, b"x")
+
+    assert [item.key async for item in store.list_objects("originals")] == [key]
+    with pytest.raises(ValueError):
+        async for _ in store.list_objects("other"):
+            pass
+
+    assert recorded.outcomes("list_objects") == ["success", "invalid"]
+
+
+async def test_a_listing_left_early_is_a_success(store, recorded):
+    for _ in range(2):
+        await store.put_bytes(original(), b"x")
+
+    # Closed, as a caller that stops early closes it.
+    async with contextlib.aclosing(store.list_objects("originals")) as listing:
+        async for _ in listing:
+            break
+
+    assert recorded.outcomes("list_objects") == ["success"]

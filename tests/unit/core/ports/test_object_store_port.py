@@ -129,6 +129,9 @@ class _RecordingStore(ObjectStore):
     async def presign_get(self, key, ttl_seconds, *, content_type=None, content_disposition=None):
         raise NotImplementedError
 
+    def list_objects(self, prefix):
+        raise NotImplementedError
+
 
 async def test_put_bytes_goes_through_put_stream():
     store = _RecordingStore()

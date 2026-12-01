@@ -312,3 +312,12 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Why:** with S3 the dispatcher's copy is on its own node, and a pool may run on another. A named, detached pool of the previous release takes only a path, so a new name keeps a rolling deploy from handing it a key.
 - **Rejected:** one copy shared by the actors of a parse (needs a disk every node sees, which is what the store removes); keeping a path when the store is the filesystem (two protocols for the pools).
 - **Impact:** with S3, a PDF split in page chunks is downloaded by the pool, to count its pages, and once by each worker process that parses some of its chunks: the reads of an object that overlap in a process share one copy (`local_path`), which goes when the last of them ends. A worker parsing 7 chunks of a 38 MB PDF at once held 7 copies before that. Each copy is in the actor's temporary directory (`S3_TEMP_DIR`). A shared Ray cluster keeps the old pools until they are killed (upgrade notes). The loader no longer falls back to an older `MarkerPool` without `convert_pdf`: none is reached under the new name.
+
+## D24. The orphan script lists the store, and an object counts under each of its sources
+
+**#1429**, `ObjectStore.list_objects` / `sources_for`, `services/storage/orphan_originals.py`. Status: taken.
+
+- **Decision:** the port lists the objects under one key prefix (`originals`, `uploads`, `tmp`, `legacy`), with size and modification time, and names every `source` a row may record for an object: its own, and on S3 the `data_dir` path it was copied from. The orphan scan lists the configured store and counts an object as referenced when a row names any of them; `OriginalsCleaner` checks all of them again before deleting. On the filesystem an object has one source, so nothing changes there.
+- **Why:** with `UPLOAD_STORE=s3` the scan walked `DATA_DIR`, which no longer holds the uploads, and a row written before `object_key` was recorded names a file copied into the bucket by its old path (D14): a check on the key alone would take it for an orphan.
+- **Rejected:** a listing of any key prefix (the filesystem would have to walk the whole `DATA_DIR`); rewriting old rows' `source` to the key (a migration over every chunk, which D14 avoids).
+- **Impact:** the summary names the store (`store`: the directory or `s3://bucket`) instead of `data_dir`, and each orphan line carries its `key`. A listing reads the bucket one page of 1,000 keys at a time.
