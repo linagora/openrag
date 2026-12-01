@@ -210,6 +210,9 @@ comment:
 BEGIN;
 CREATE TEMP TABLE rename (old text PRIMARY KEY, new text NOT NULL) ON COMMIT DROP;
 -- the lines written by the query above
+SELECT r.old, substring(r.new FROM 14) AS account, u.metadata::jsonb -> 'extra' ->> 'id' AS last_signed_in
+FROM "User" u JOIN rename r ON u.identifier = r.old
+WHERE u.metadata::jsonb -> 'extra' ->> 'id' <> substring(r.new FROM 14);
 UPDATE "User" u SET identifier = r.new FROM rename r
   WHERE u.identifier = r.old
     AND COALESCE(u.metadata::jsonb -> 'extra' ->> 'id', substring(r.new FROM 14)) = substring(r.new FROM 14);
@@ -220,11 +223,14 @@ No line matches a user named like a new identifier, so a line cannot take a user
 that this release created or that a rename already gave its new identifier. The
 previous release recorded in each Chainlit user the id of the last account that
 signed in as it: a user last signed in as by another account is left as it is,
-since its value was shared then, or belonged to an account deleted since.
+since its value was shared then, or belonged to an account deleted since. The
+`SELECT` lists these users, with the account of the line and the one that last
+signed in.
 
 In every authentication mode, also regenerate the API token
-(`POST /users/{id}/regenerate_token`) of every account whose value was shared, and
-of the accounts you left out because a value changed: a PDF, image or media source
+(`POST /users/{id}/regenerate_token`) of every account whose value was shared, of
+the accounts you left out because a value changed, and of both accounts of each
+user the rename listed: a PDF, image or media source
 in a chat thread links to a URL carrying its owner's API token whenever the chat
 was signed in with that token, which is always the case in token mode and, in OIDC
 mode, a sign-in with an API token instead of the identity provider. These accounts
@@ -243,7 +249,11 @@ Skipped accounts, and those whose value read like a new identifier, start a new
 history; their old threads stay in the database. To give the threads of a
 Chainlit user you have checked to an account, run this, with the Chainlit user in
 place of `<held>` and the account id in place of `<id>`. Never use a user named
-`openrag-user:<n>` as `<held>`: it is the user of account `<n>` on 2.3.6.
+`openrag-user:<n>` as `<held>`: it is the user of account `<n>` on 2.3.6. For a
+user the previous release created, check first that the account that last signed
+in as it is that account: `SELECT metadata::jsonb -> 'extra' ->> 'id' FROM "User"
+WHERE identifier = '<held>';` gives its id. A user this page created records none:
+rely on your records for it.
 
 ```sql
 BEGIN;
