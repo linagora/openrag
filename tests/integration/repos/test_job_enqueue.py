@@ -414,8 +414,13 @@ async def test_claim_skips_expired_fence_held_by_a_queued_job(postgres_store, su
     holder = submission.model_copy(update={"id": "active-job", "lane": "gpu-marker"})
     await repository.enqueue(holder, default_quota=-1)
     # Model two persisted attempts for one file without exercising supersession.
-    await repository.enqueue(submission, default_quota=-1)
-    await postgres_store.pool.execute("DELETE FROM file_fences WHERE holder_id = $1", submission.id)
+    await postgres_store.pool.execute(
+        "INSERT INTO jobs (id, partition, file_id, user_id, lane, status) VALUES ($1, $2, $3, $4, 'cpu', 'QUEUED')",
+        submission.id,
+        submission.partition,
+        submission.file_id,
+        submission.user_id,
+    )
     await postgres_store.pool.execute(
         "UPDATE file_fences SET expires_at = clock_timestamp() - interval '1 second' "
         "WHERE partition_name = $1 AND file_id = $2",
@@ -426,6 +431,22 @@ async def test_claim_skips_expired_fence_held_by_a_queued_job(postgres_store, su
     assert await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90) == []
     fence = await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id)
     assert fence.holder_id == holder.id
+
+
+async def test_claim_refills_the_priority_window_after_skipping_locked_fence(postgres_store, submission):
+    repo = postgres_store.job_repo
+    first = submission.model_copy(update={"priority": 3})
+    second = submission.model_copy(update={"id": "second", "file_id": "second", "priority": 2})
+    other_user = await _create_user(postgres_store, file_quota=10)
+    other = submission.model_copy(update={"id": "other", "file_id": "other", "user_id": other_user, "priority": 1})
+    for job in (first, second, other):
+        await repo.enqueue(job, default_quota=-1)
+
+    async with postgres_store.pool.acquire() as conn, conn.transaction():
+        await conn.execute("SELECT holder_id FROM file_fences WHERE holder_id = $1 FOR UPDATE", first.id)
+        [claimed] = await repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+
+    assert claimed.id == second.id
 
 
 async def test_claim_batch_visits_other_users_before_second_job(postgres_store, submission):
