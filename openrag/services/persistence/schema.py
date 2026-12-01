@@ -13,7 +13,7 @@ divergence as a pending schema change.
 
 from datetime import datetime
 
-from core.models.catalog import DocumentStatus, FileFenceKind
+from core.models.catalog import QUEUE_LANES, DocumentStatus, FileFenceKind
 from sqlalchemy import (
     JSON,
     BigInteger,
@@ -281,6 +281,9 @@ files = Table(
     Index("ix_partition_file", "partition_name", "file_id"),
     Index("ix_relationship_partition", "relationship_id", "partition_name"),
     Index("ix_parent_partition", "parent_id", "partition_name"),
+    # Before an uploaded original is deleted, a lookup by its path checks that
+    # no other row still references it (a copy keeps its source's ``source``).
+    Index("ix_files_source", text("(file_metadata ->> 'source')")),
     Index(
         "uix_files_partition_content_sha256",
         "partition_name",
@@ -420,9 +423,11 @@ jobs = Table(
     # public state machine and which no write path can produce.
     CheckConstraint(_JOB_STATUS_CHECK, name="ck_jobs_status"),
     CheckConstraint(
-        "lane IS NULL OR lane IN ('cpu', 'gpu-marker', 'gpu-docling', 'gpu-whisper', 'remote')",
+        f"lane IS NULL OR lane IN ({', '.join(repr(lane) for lane in QUEUE_LANES)})",
         name="ck_jobs_lane",
     ),
+    CheckConstraint("attempt >= 0", name="ck_jobs_attempt"),
+    CheckConstraint("max_attempts >= 1", name="ck_jobs_max_attempts"),
     # Queue views filter by status and order by recency.
     Index("ix_jobs_status_created_at", "status", "created_at"),
     # Per-user task listing, which filters on user_id and often on status too.
@@ -432,7 +437,7 @@ jobs = Table(
         "lane",
         text("priority DESC"),
         "available_at",
-        postgresql_where=text("status = 'QUEUED'"),
+        postgresql_where=text("status = 'QUEUED' AND lane IS NOT NULL"),
     ),
     Index(
         "ix_jobs_queue_running_user",

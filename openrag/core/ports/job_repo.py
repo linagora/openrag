@@ -57,17 +57,15 @@ class JobRepository(ABC):
         """Create a job and reserve its quota and fence atomically."""
 
     @abstractmethod
-    async def claim_jobs(
-        self, *, lanes: Sequence[str], limit: int, owner: str, lease_seconds: int
-    ) -> list[IndexationJob]:
-        """Atomically claim due jobs from any supported lane."""
-
-    @abstractmethod
     async def upsert_job(self, job: IndexationJob) -> IndexationJob:
         """Create the record, or advance it. Terminal states never regress."""
 
     @abstractmethod
     async def get_job(self, job_id: str) -> IndexationJob | None: ...
+
+    @abstractmethod
+    async def count_unsettled_jobs(self, *, created_before: datetime) -> int:
+        """How many jobs created before ``created_before`` are neither completed, failed nor cancelled."""
 
     @abstractmethod
     async def get_jobs(self, job_ids: list[str]) -> list[IndexationJob]:

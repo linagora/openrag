@@ -365,7 +365,7 @@ def lane_for(
     if content_type in {DocumentType.AUDIO, DocumentType.VIDEO}:
         audio_loader = _configured_audio_loader(settings, Document.type_extension(filename, mimetype))
         if audio_loader == "OpenAIAudioLoader":
-            return "remote"
+            return "cpu"
         if audio_loader == "LocalWhisperLoader":
             return "gpu-whisper"
         return "cpu"
