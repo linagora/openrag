@@ -183,15 +183,14 @@ later, with a backoff. When it is `false`, don't resend it as it is.
 
 | `error_code` | What failed | `retryable` |
 |---|---|---|
-| `dependency_unavailable` | A service the indexing needs was down or refusing work: the vector store refused writes (its rate limit), the embedder was restarting, a service answered 429, 502, 503 or 504, a connection was lost | `true` |
-| `transient` | A transient failure that is not a known outage | `true` |
+| `dependency_unavailable` | A service the indexing needs was down or refusing work: the vector store refused writes (its rate limit), the embedder was restarting, a service answered 429, 502, 503 or 504, or could not be reached (connection refused or reset, host unreachable, name not resolved) | `true` |
 | `parse_timeout` | Parsing the file took longer than its limit | `false` |
 | `parse_memory_limit` | Parsing the file went over its memory ceiling | `false` |
 | `no_indexable_content` | The file has no text to index | `false` |
 | `validation` | The request or the file was refused as invalid | `false` |
 | `quota_exceeded` | The user's file quota is reached: free some first | `false` |
 | `not_found` | The partition or the document is gone | `false` |
-| `unexpected` | Anything else. Look at the task's error (`GET /indexer/task/{task_id}/error`) before deciding whether to resend | `false` |
+| `unexpected` | Anything else, a parsing worker that died included (the file may be what killed it). Look at the task's error (`GET /indexer/task/{task_id}/error`) before deciding whether to resend | `false` |
 
 The list only grows: a code is never renamed or reused, and new ones can
 appear, so treat an unknown code by its `retryable` flag. Both fields are

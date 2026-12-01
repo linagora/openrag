@@ -26,6 +26,7 @@ The hierarchy is organised by concern:
     +-- QuotaExceededError               (429)
     +-- ServiceUnavailableError          (503)
     |   +-- CircuitBreakerOpenError
+    |   +-- WorkerUnavailableError
     +-- InferenceError                   (503)
     |   +-- LLMParsingError              (502)
     |   +-- InferenceTimeoutError        (504)
@@ -331,6 +332,21 @@ class CircuitBreakerOpenError(ServiceUnavailableError):
 # ---------------------------------------------------------------------------
 # Inference
 # ---------------------------------------------------------------------------
+
+
+class WorkerUnavailableError(ServiceUnavailableError):
+    """A worker actor died or could not be reached while it ran a task.
+
+    Still a 503 ``ServiceUnavailableError`` for every handler, but its own
+    class for ``classify_failure``: the file the worker was running may be
+    what killed it (a parse that runs the actor out of memory), so a resend
+    is not known to be safe (#1536). The queue tells the two apart by running
+    the file alone (IDX_03B_SPEC P3); the Ray path cannot.
+    """
+
+    def __init__(self, message: str, **kwargs):
+        kwargs.setdefault("code", "RAY_ACTOR_UNAVAILABLE")
+        super().__init__(message, **kwargs)
 
 
 class InferenceError(OpenRAGError):

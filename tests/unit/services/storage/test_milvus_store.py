@@ -1710,24 +1710,12 @@ class TestWriteBatches:
         # The third batch is not sent: the caller cleans up a failed file.
         assert store._async_client.insert.await_count == 2
 
-    async def test_a_write_whose_deadline_fell_during_a_try_is_unavailable(self, store: MilvusVectorStore) -> None:
-        """pymilvus 3.0.1 when the deadline falls during a try: a new exception with
-        the default code, raised from the asyncio.TimeoutError."""
-        try:
-            raise MilvusException(message="[insert] Retry timeout: 120.0s") from TimeoutError()
-        except MilvusException as exc:
-            deadline = exc
-        store._async_client.insert = AsyncMock(side_effect=deadline)
-
-        with pytest.raises(VDBUnavailableError):
-            await store.upsert([_make_chunk(text="t")], vector_field=FIELD)
-
     @pytest.mark.parametrize(
         ("error", "unavailable"),
         [
             # Milvus's memory protection sets the write rate to 0 (#1536).
             (MilvusException(code=8, message="rate limit exceeded[rate=0]"), True),
-            # What pymilvus raises once its own retries run out: the code is kept.
+            # A rate-limit code decides, whatever the message says.
             (MilvusException(code=8, message="Retry timeout: 120s, message=rate limit exceeded[rate=0]"), True),
             # The pre-2.4 field.
             (MilvusException(code=1, message="rate limited", compatible_code=49), True),
@@ -1742,6 +1730,8 @@ class TestWriteBatches:
             # A refusal whose text merely contains the words (it can quote the
             # user's input) is not pymilvus's deadline.
             (MilvusException(code=1100, message="invalid field: Retry timeout: 120.0s"), False),
+            # Starting with "[" is not enough: the "[<func>] " prefix must lead.
+            (MilvusException(code=1100, message="[field] invalid: ] Retry timeout: 120.0s"), False),
         ],
     )
     async def test_a_write_refused_or_out_of_time_is_unavailable(

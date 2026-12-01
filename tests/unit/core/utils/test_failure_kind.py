@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import errno
 import pickle
+import socket
 
 import pytest
 from core.utils.exceptions import (
@@ -26,6 +28,7 @@ from core.utils.exceptions import (
     VDBConnectionError,
     VDBInsertError,
     VDBUnavailableError,
+    WorkerUnavailableError,
 )
 from core.utils.failure_kind import RETRYABLE_STATUS_CODES, Failure, classify_failure
 
@@ -62,6 +65,12 @@ def _raised_from(outer: BaseException, cause: BaseException) -> BaseException:
         (EmbeddingAPIError("Embedder API error (503)", status_code=503), DEPENDENCY),
         (EmbeddingAPIError("Embedder API error (429)", status_code=429), DEPENDENCY),
         (ConnectionResetError("connection reset by peer"), DEPENDENCY),
+        # A name that does not resolve (a stopped Compose service), an unreachable host.
+        (
+            _raised_from(RuntimeError("catalog write failed"), socket.gaierror(-2, "Name or service not known")),
+            DEPENDENCY,
+        ),
+        (OSError(errno.EHOSTUNREACH, "No route to host"), DEPENDENCY),
         (_raised_from(PostgresError("query failed"), ConnectionRefusedError()), DEPENDENCY),
         # Retryable: transient, not a known outage. On the Ray path, "transient".
         (PostgresError("could not serialize access"), Failure("retryable", "transient", retryable=True)),
@@ -81,6 +90,9 @@ def _raised_from(outer: BaseException, cause: BaseException) -> BaseException:
         (EmbeddingAPIError("Embedder API error (400)", status_code=400), UNEXPECTED),
         (PipelineError("File is not a valid XLSX workbook", code="INVALID_XLSX", status_code=422), UNEXPECTED),
         (FileNotFoundError("missing upload"), UNEXPECTED),
+        (OSError(errno.ENOSPC, "No space left on device"), UNEXPECTED),
+        # A worker that died running the file: the file may be what killed it.
+        (WorkerUnavailableError("Worker service is temporarily unavailable"), UNEXPECTED),
         (ValueError("anything else"), UNEXPECTED),
     ],
 )
@@ -143,3 +155,25 @@ def test_the_inference_clients_retry_on_the_same_statuses():
     from services.inference import _retry
 
     assert _retry._RETRYABLE_STATUS_CODES is RETRYABLE_STATUS_CODES
+
+
+def test_a_dead_worker_is_not_retryable_though_it_is_a_503():
+    """A ServiceUnavailableError for every handler, but a file that kills its
+    worker would be resent forever if a resend were called safe."""
+    dead = _raised_from(
+        RuntimeError("DoclingPool failed"), WorkerUnavailableError("Worker service is temporarily unavailable")
+    )
+
+    assert isinstance(WorkerUnavailableError("x"), ServiceUnavailableError)
+    assert WorkerUnavailableError("x").code == "RAY_ACTOR_UNAVAILABLE"
+    assert classify_failure(dead) == UNEXPECTED
+
+
+def test_a_ray_actor_death_is_raised_as_a_worker_unavailable_error():
+    from ray.exceptions import RayActorError
+    from services.workers.ray_utils import _actor_unavailable
+
+    error = _actor_unavailable("DoclingWorker.process", RayActorError())
+
+    assert isinstance(error, WorkerUnavailableError)
+    assert (error.code, error.status_code) == ("RAY_ACTOR_UNAVAILABLE", 503)

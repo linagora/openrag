@@ -33,7 +33,7 @@ from typing import Any
 
 import ray
 from core.utils.error_summary import elide_middle, failure_reason_from_exception
-from core.utils.exceptions import ServiceUnavailableError
+from core.utils.exceptions import ServiceUnavailableError, WorkerUnavailableError
 from core.utils.logging import get_logger
 from ray.exceptions import ActorUnavailableError, RayActorError, RayTaskError, TaskCancelledError
 
@@ -64,15 +64,12 @@ class RemoteTimeoutError(TimeoutError):
     """
 
 
-def _actor_unavailable(task_description: str, exc: BaseException) -> ServiceUnavailableError:
+def _actor_unavailable(task_description: str, exc: BaseException) -> WorkerUnavailableError:
     logger.bind(
         task_description=task_description,
         ray_error=type(exc).__name__,
     ).warning("Ray actor is temporarily unavailable")
-    return ServiceUnavailableError(
-        "Worker service is temporarily unavailable",
-        code="RAY_ACTOR_UNAVAILABLE",
-    )
+    return WorkerUnavailableError("Worker service is temporarily unavailable")
 
 
 def _remote_cause(error: RayTaskError) -> str:

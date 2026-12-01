@@ -12,6 +12,8 @@ only our exceptions and the built-in ones.
 
 from __future__ import annotations
 
+import errno
+import socket
 from dataclasses import dataclass
 from typing import Literal
 
@@ -32,6 +34,7 @@ from core.utils.exceptions import (
     ValidationError,
     VDBConnectionError,
     VDBUnavailableError,
+    WorkerUnavailableError,
 )
 
 #: Statuses that mean "the service is busy or away, not that the request is
@@ -62,6 +65,21 @@ _DEPENDENCY_ERRORS: tuple[type[BaseException], ...] = (
     EmbeddingTimeoutError,
     VDBConnectionError,
     VDBUnavailableError,
+)
+
+# An OSError on a socket that says the other end could not be reached. Only
+# these numbers: a FileNotFoundError is an OSError too, and is the file's fault.
+_NETWORK_ERRNOS = frozenset(
+    {
+        errno.ECONNREFUSED,
+        errno.ECONNRESET,
+        errno.ECONNABORTED,
+        errno.EHOSTUNREACH,
+        errno.EHOSTDOWN,
+        errno.ENETUNREACH,
+        errno.ENETDOWN,
+        errno.EPIPE,
+    }
 )
 
 # openrag's Ray wrapper (call_ray_actor_with_timeout) re-raises a remote failure
@@ -117,7 +135,9 @@ def _classify_one(error: BaseException) -> Failure | None:
         return Failure("fatal", VALIDATION, retryable=False)
     if isinstance(error, (DocumentNotFoundError, PartitionNotFoundError)):
         return Failure("fatal", NOT_FOUND, retryable=False)
-    if isinstance(error, FileFenceLostError):
+    if isinstance(error, (FileFenceLostError, WorkerUnavailableError)):
+        # A dead worker may have been killed by this very file; the Ray path
+        # cannot run it alone to find out, so a resend is not known to be safe.
         return _UNEXPECTED
     if isinstance(error, PostgresError):
         lost_connection = any(isinstance(cause, ConnectionError) for cause in _cause_chain(error))
@@ -126,9 +146,17 @@ def _classify_one(error: BaseException) -> Failure | None:
         return _DEPENDENCY
     if isinstance(error, OpenRAGError) and error.status_code in RETRYABLE_STATUS_CODES:
         return _DEPENDENCY
-    if isinstance(error, ConnectionError):  # a lost connection to Postgres or Milvus
+    if _is_network_error(error):  # a lost connection to Postgres or Milvus
         return _DEPENDENCY
     return None
+
+
+def _is_network_error(error: BaseException) -> bool:
+    """An OSError on a socket: refused, reset, unreachable, or a name that
+    does not resolve (``socket.gaierror``, a stopped Compose service)."""
+    if isinstance(error, (ConnectionError, socket.gaierror)):
+        return True
+    return isinstance(error, OSError) and error.errno in _NETWORK_ERRNOS
 
 
 def _cause_chain(exc: BaseException) -> list[BaseException]:

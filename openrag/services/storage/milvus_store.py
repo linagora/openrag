@@ -657,27 +657,27 @@ def _fit_milvus_row_limits(
         ).warning("Chunk metadata over the Milvus limit; strings truncated.")
 
 
+_PYMILVUS_DEADLINE = re.compile(r"\[\w+\] Retry (?:timeout: |run out of )")
+
+
 def _is_transient(exc: MilvusException) -> bool:
     """Milvus refused the write for its rate limit, or the write's deadline ran out (#1536).
 
     A rate-limited write carries ``ErrorCode.RATE_LIMIT`` (``compatible_code``
     is the pre-2.4 field), as pymilvus itself tests it. pymilvus retries such a
-    write in place until the call's timeout, and then raises a *new*
-    ``MilvusException`` without the rate-limit code: from an
-    ``asyncio.TimeoutError`` when the deadline falls during a call, or else
-    with its own deadline message, ``"[<func>] Retry timeout: <t>s"`` or
-    ``"[<func>] Retry run out of <n> retry times"``, possibly followed by
-    ``", message=<last error>"`` and the last gRPC code (pymilvus 3.0.1,
-    ``retry_on_rpc_failure``). The match is on that shape, the ``[<func>]``
-    prefix included, and not on the words anywhere: a refusal of the input
-    is answered at once, and its message may quote the user's own text.
+    write in place until the call's timeout, and once its deadline runs out it
+    raises a *new* ``MilvusException`` with the default code and its own
+    message, ``"[<func>] Retry timeout: <t>s"`` or ``"[<func>] Retry run out of
+    <n> retry times"``, possibly followed by ``", message=<last error>"``
+    (pymilvus 3.0.1, ``retry_on_rpc_failure``); its ``error_handler``
+    re-raises it ``from`` itself, so no cause tells the deadline apart. The
+    match is anchored on that shape, the ``[<func>] `` prefix included, never
+    on the words elsewhere: a refusal of the input is answered at once, and
+    its message may quote the user's own text.
     """
     if exc.code == ErrorCode.RATE_LIMIT or getattr(exc, "compatible_code", None) == common_pb2.RateLimit:
         return True
-    if isinstance(exc.__cause__, TimeoutError):
-        return True
-    message = getattr(exc, "message", "") or ""
-    return message.startswith("[") and ("] Retry timeout:" in message or "] Retry run out of" in message)
+    return _PYMILVUS_DEADLINE.match(getattr(exc, "message", "") or "") is not None
 
 
 class MilvusVectorStore(VectorStore):
