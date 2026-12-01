@@ -216,6 +216,46 @@ INFERENCE_OUTCOME_VALUES: tuple[str, ...] = ("success", "error", "timeout", "cir
 #: Token direction.
 TOKEN_KIND_VALUES: tuple[str, ...] = ("prompt", "completion")
 
+#: The store that holds uploaded files: ``fs`` (``data_dir``) or ``s3``.
+OBJECT_STORE_VALUES: tuple[str, ...] = ("fs", "s3")
+
+#: The ``ObjectStore`` port's methods that reach the store.
+OBJECT_STORE_METHOD_VALUES: tuple[str, ...] = (
+    "put_stream",
+    "open_stream",
+    "local_copy",
+    "stat",
+    "exists",
+    "delete",
+    "delete_many",
+    "copy",
+    "presign_get",
+)
+
+#: ``aborted``: the caller's stream raised (a client that went away, the size
+#: cap), not the store. ``invalid``: a key, range or argument the port refuses.
+OBJECT_STORE_OUTCOME_VALUES: tuple[str, ...] = ("success", "not_found", "invalid", "aborted", "error", "cancelled")
+
+#: ``in``: written to the store; ``out``: read from it.
+OBJECT_STORE_DIRECTION_VALUES: tuple[str, ...] = ("in", "out")
+
+OBJECT_STORE_DURATION_BUCKETS: tuple[float, ...] = (
+    0.005,
+    0.01,
+    0.025,
+    0.05,
+    0.1,
+    0.25,
+    0.5,
+    1.0,
+    2.5,
+    5.0,
+    10.0,
+    30.0,
+    60.0,
+    120.0,
+)
+
 
 # ---------------------------------------------------------------------------
 # Tier 1 — produced in Ray workers (exported via ray.util.metrics)
@@ -378,6 +418,36 @@ LLM_TOKENS_TOTAL = MetricSpec(
 
 #: Every spec declared above. The cardinality test walks this; the backends
 #: instantiate from it. A metric that is not here is not covered by either.
+OBJECT_STORE_REQUESTS_TOTAL = MetricSpec(
+    name="openrag_object_store_requests_total",
+    description="Calls to the store of uploaded files, by method and outcome",
+    kind="counter",
+    labels=("store", "method", "outcome"),
+)
+
+OBJECT_STORE_REQUEST_DURATION_SECONDS = MetricSpec(
+    name="openrag_object_store_request_duration_seconds",
+    description="Latency of calls to the store of uploaded files: to open a read, to download a local copy",
+    kind="histogram",
+    labels=("store", "method"),
+    buckets=OBJECT_STORE_DURATION_BUCKETS,
+)
+
+OBJECT_STORE_BYTES_TOTAL = MetricSpec(
+    name="openrag_object_store_bytes_total",
+    description="Bytes written to and read from the store of uploaded files",
+    kind="counter",
+    labels=("store", "direction"),
+)
+
+OBJECT_STORE_TEMP_BYTES = MetricSpec(
+    name="openrag_object_store_temp_bytes",
+    description="Bytes of local copies and spooled writes in this process's temporary directory",
+    kind="gauge",
+    labels=("store",),
+)
+
+
 ALL_SPECS: tuple[MetricSpec, ...] = (
     CIRCUIT_BREAKER_STATE,
     INGEST_DOCUMENTS_TOTAL,
@@ -395,6 +465,10 @@ ALL_SPECS: tuple[MetricSpec, ...] = (
     INFERENCE_REQUESTS_TOTAL,
     INFERENCE_DURATION_SECONDS,
     LLM_TOKENS_TOTAL,
+    OBJECT_STORE_REQUESTS_TOTAL,
+    OBJECT_STORE_REQUEST_DURATION_SECONDS,
+    OBJECT_STORE_BYTES_TOTAL,
+    OBJECT_STORE_TEMP_BYTES,
 )
 
 
@@ -424,6 +498,15 @@ __all__ = [
     "INGEST_TASKS",
     "INGEST_TASK_STATE_VALUES",
     "LLM_TOKENS_TOTAL",
+    "OBJECT_STORE_BYTES_TOTAL",
+    "OBJECT_STORE_DIRECTION_VALUES",
+    "OBJECT_STORE_DURATION_BUCKETS",
+    "OBJECT_STORE_METHOD_VALUES",
+    "OBJECT_STORE_OUTCOME_VALUES",
+    "OBJECT_STORE_REQUESTS_TOTAL",
+    "OBJECT_STORE_REQUEST_DURATION_SECONDS",
+    "OBJECT_STORE_TEMP_BYTES",
+    "OBJECT_STORE_VALUES",
     "PARSER_POOL_VALUES",
     "STAGE_VALUES",
     "TOKEN_KIND_VALUES",

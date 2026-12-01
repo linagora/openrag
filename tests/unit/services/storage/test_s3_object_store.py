@@ -369,3 +369,45 @@ async def test_the_stream_that_fails_on_a_small_write_sends_nothing(store, s3_cl
     with pytest.raises(StreamFailed):
         await store.put_stream(key, failing(b"partial", fail_after=3))
     assert s3_client.list_objects_v2(Bucket=bucket).get("KeyCount", 0) == 0
+
+
+# --- the temporary disk gauge ------------------------------------------------------------
+
+
+@pytest.fixture
+def temp_gauge(monkeypatch) -> list[int]:
+    published: list[int] = []
+    monkeypatch.setattr(s3_object_store, "_temp_bytes", 0)
+    monkeypatch.setattr(s3_object_store, "set_object_store_temp_bytes", lambda *, store, count: published.append(count))
+    return published
+
+
+async def test_a_local_copy_is_on_the_gauge_while_it_exists(store, temp_gauge):
+    key = original()
+    await store.put_bytes(key, b"0123456789")
+
+    async with store.local_copy(key):
+        assert temp_gauge == [10]
+
+    assert temp_gauge == [10, 0]
+
+
+async def test_a_spooled_write_is_on_the_gauge_until_it_is_sent(store, temp_gauge):
+    data = os.urandom(MIN_PART_BYTES + 3 * 1024 * 1024)
+
+    await store.put_stream(original(), chunks(data, size=1024 * 1024))
+
+    assert max(temp_gauge) == len(data)
+    assert temp_gauge[-1] == 0
+
+
+async def test_a_spooled_write_that_fails_leaves_the_gauge_at_zero(store, temp_gauge):
+    async def big_then_fails():
+        async for chunk in chunks(os.urandom(MIN_PART_BYTES + 2 * 1024 * 1024), size=1024 * 1024):
+            yield chunk
+        raise StreamFailed("client went away")
+
+    with pytest.raises(StreamFailed):
+        await store.put_stream(original(), big_then_fails())
+
+    assert max(temp_gauge) > 0 and temp_gauge[-1] == 0

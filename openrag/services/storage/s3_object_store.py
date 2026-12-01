@@ -57,6 +57,7 @@ import boto3
 import botocore.config
 from boto3.s3.transfer import TransferConfig
 from botocore.exceptions import BotoCoreError, ClientError
+from core.observability.object_store_metrics import set_object_store_temp_bytes
 from core.ports.object_store import RESERVED_METADATA_PREFIX, ByteRange, ObjectInfo, ObjectStore, validate_metadata
 from core.utils import consts
 from core.utils.exceptions import InvalidByteRangeError, ObjectNotFoundError, ObjectStoreError
@@ -165,6 +166,7 @@ class S3ObjectStore(ObjectStore):
         size = 0
         buffer = bytearray()
         spool: tuple[Path, IO[bytes]] | None = None
+        spooled = 0
         try:
             async for chunk in stream:
                 hasher.update(chunk)
@@ -174,16 +176,19 @@ class S3ObjectStore(ObjectStore):
                     spool = await self._call(key, self._open_spool, release=_discard_spool)
                 if spool is not None and len(buffer) >= _SPOOL_FLUSH_BYTES:
                     await self._call(key, spool[1].write, bytes(buffer))
+                    spooled += len(buffer)
+                    _temp_bytes_changed(len(buffer))
                     buffer.clear()
         except BaseException:
             if spool is not None:
                 with contextlib.suppress(ObjectStoreError):
                     await self._call(key, _discard_spool, spool)
+                _temp_bytes_changed(-spooled)
             raise
         digest = hasher.hexdigest()
         # The stream is read: from here the write completes, even if the
         # caller is cancelled, and the cancel is raised once it has.
-        commit = asyncio.ensure_future(self._commit(key, bytes(buffer), spool, digest, checked))
+        commit = asyncio.ensure_future(self._commit(key, bytes(buffer), spool, spooled, digest, checked))
         cancelled = await _wait_out(commit)
         if cancelled is not None:
             if not commit.cancelled() and (error := commit.exception()) is not None:
@@ -268,11 +273,13 @@ class S3ObjectStore(ObjectStore):
         validate_key(key)
         wanted = PurePosixPath(key).suffix if suffix is None else validate_suffix(suffix)
         target = self._local_dir / f"{uuid.uuid4().hex}{wanted}"
-        await self._call(key, self._download, key, target, release=_remove)
+        size = await self._call(key, self._download, key, target, release=_remove)
+        _temp_bytes_changed(size)
         try:
             yield target
         finally:
             await self._call(key, _remove, target)
+            _temp_bytes_changed(-size)
 
     async def stat(self, key: str) -> ObjectInfo:
         validate_key(key)
@@ -306,21 +313,31 @@ class S3ObjectStore(ObjectStore):
     # --- helpers, on the event loop -----------------------------------------------
 
     async def _commit(
-        self, key: str, data: bytes, spool: tuple[Path, IO[bytes]] | None, digest: str, metadata: Mapping[str, str]
+        self,
+        key: str,
+        data: bytes,
+        spool: tuple[Path, IO[bytes]] | None,
+        spooled: int,
+        digest: str,
+        metadata: Mapping[str, str],
     ) -> None:
         extra = {"Metadata": _stored_metadata(digest, metadata), "ContentType": _content_type(key)}
         if spool is None:
             await self._call(key, self._client.put_object, Bucket=self._bucket, Key=key, Body=data, **extra)
             return
         path, file = spool
+        held = spooled
         try:
             await self._call(key, _finish_spool, file, data)
+            held += len(data)
+            _temp_bytes_changed(len(data))
             # Multipart above one part; s3transfer aborts the upload if it fails.
             await self._call(
                 key, self._client.upload_file, str(path), self._bucket, key, ExtraArgs=extra, Config=self._transfer
             )
         finally:
             await self._call(key, _remove, path)
+            _temp_bytes_changed(-held)
 
     async def _check_nesting(self, key: str) -> None:
         """Refuse a ``legacy/`` key with an object above or under it, as a filesystem path would."""
@@ -387,9 +404,10 @@ class S3ObjectStore(ObjectStore):
         path = self._local_dir / f"spool-{uuid.uuid4().hex}"
         return path, open(path, "xb")  # noqa: SIM115 - closed by _finish_spool or _discard_spool
 
-    def _download(self, key: str, target: Path) -> None:
+    def _download(self, key: str, target: Path) -> int:
         try:
             self._client.download_file(self._bucket, key, str(target), Config=self._transfer)
+            return target.stat().st_size
         except BaseException:
             target.unlink(missing_ok=True)
             raise
@@ -465,6 +483,19 @@ async def _wait_out(job: asyncio.Future[Any]) -> asyncio.CancelledError | None:
 
 
 # --- this process's temporary directory ---------------------------------------------
+
+_temp_bytes = 0
+_temp_bytes_lock = threading.Lock()
+
+
+def _temp_bytes_changed(delta: int) -> None:
+    """Add ``delta`` to the bytes this process holds in its temporary directory, and publish the total."""
+    global _temp_bytes
+    with _temp_bytes_lock:
+        _temp_bytes = max(_temp_bytes + delta, 0)
+        total = _temp_bytes
+    set_object_store_temp_bytes(store="s3", count=total)
+
 
 _process_dirs: dict[tuple[int, Path], tuple[Path, IO[str]]] = {}
 _process_dirs_lock = threading.Lock()
