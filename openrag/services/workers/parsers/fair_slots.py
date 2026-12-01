@@ -21,18 +21,26 @@ class FairSlotQueue[T: Hashable]:
     after them: in production nothing finished for 11 minutes and a one-page file
     took 758 s (#1534).
 
-    Here every waiter names its owner, one file's conversion, and a freed slot
-    goes to the waiting owner that holds the fewest slots; among equals, to
-    the one served least recently, a newcomer counting from its first wait: a
-    round robin. Least recently served, not first arrived: the file that
-    releases a slot is uncharged before the slot is handed out, so with as
-    many large files as slots it ties with a waiting small file at zero, and
-    first arrived would hand every slot back to a large file until one
-    finished. Not fewest chunks left either: a steady stream of one-chunk
-    files would then keep a large one from any slot until the stream stops.
-    So a small file waits about one chunk per active file, a large file keeps
-    its share however many small ones come, and a file alone still gets every
-    free slot.
+    Here every waiter names its owner, one file's conversion. On a pool of
+    more than one slot, **the file that started first keeps one slot**, and a
+    freed slot otherwise goes to the waiting file holding the fewest, then
+    with the **fewest chunks left**, then the one that started first:
+
+    - A small file waits about one chunk behind any number of large ones:
+      it has the fewest chunks left.
+    - A batch of large files finishes one after another, as first come first
+      served did, instead of all together at the end. The whole-file bound
+      (``MARKER_TIMEOUT``) counts the wait for slots, so a round robin, which
+      advances every file at once, let a bulk upload of large PDFs reach it
+      together and fail.
+    - Fewest chunks left alone would starve a large file under a steady
+      stream of small ones; the slot the first-started file keeps is what
+      bounds that: it finishes, and the next one starts first.
+
+    One slot cannot both let a small file by and keep a large one moving, so
+    a single-slot pool takes turns instead (fewest held, then least recently
+    served, a newcomer counting from its first wait). A file alone still gets
+    every free slot.
 
     The interface is the part of ``asyncio.Queue`` the pool uses, with ``get``
     taking the owner. Like ``asyncio.Queue``, it belongs to one event loop and
@@ -44,7 +52,7 @@ class FairSlotQueue[T: Hashable]:
 
     def __init__(self) -> None:
         self._free: deque[T] = deque()
-        # Insertion order is irrelevant: owners are ordered by ``_turn``.
+        # Insertion order is irrelevant: owners are ranked by ``_next_owner``.
         self._waiters: dict[Hashable, deque[asyncio.Future[T]]] = {}
         self._held: dict[Hashable, int] = {}
         self._holder: dict[T, Hashable] = {}
@@ -52,6 +60,8 @@ class FairSlotQueue[T: Hashable]:
         # slot, or for one never granted since it became active, when it
         # started waiting.
         self._turn: dict[Hashable, int] = {}
+        # When each active owner first waited or was granted a slot.
+        self._started: dict[Hashable, int] = {}
         self._sequence = itertools.count()
 
     def qsize(self) -> int:
@@ -72,6 +82,7 @@ class FairSlotQueue[T: Hashable]:
             return self._grant(owner, self._free.popleft())
         future: asyncio.Future[T] = asyncio.get_running_loop().create_future()
         self._turn.setdefault(owner, next(self._sequence))
+        self._started.setdefault(owner, self._turn[owner])
         self._waiters.setdefault(owner, deque()).append(future)
         self._dispatch()
         try:
@@ -120,6 +131,7 @@ class FairSlotQueue[T: Hashable]:
         self._holder[slot] = owner
         self._held[owner] = self._held.get(owner, 0) + 1
         self._turn[owner] = next(self._sequence)
+        self._started.setdefault(owner, self._turn[owner])
         return slot
 
     def _dispatch(self) -> None:
@@ -147,7 +159,21 @@ class FairSlotQueue[T: Hashable]:
         self._drop_cancelled_waiters()
         if not self._waiters:
             return None
-        return min(self._waiters, key=lambda owner: (self._held.get(owner, 0), self._turn[owner]))
+        if len(self._free) + len(self._holder) <= 1:
+            # One slot cannot both let a small file by and keep a large one
+            # moving: take turns.
+            return min(self._waiters, key=lambda owner: (self._held.get(owner, 0), self._turn[owner]))
+        # The file that started first keeps one slot; the others go to the
+        # file with the fewest chunks left.
+        oldest = min({*self._waiters, *self._held}, key=self._started.__getitem__)
+
+        def rank(owner: Hashable) -> tuple[int, int, int]:
+            held = self._held.get(owner, 0)
+            if owner == oldest and not held:
+                held = -1
+            return (held, len(self._waiters[owner]), self._started[owner])
+
+        return min(self._waiters, key=rank)
 
     def _forget_waiter(self, owner: Hashable, future: asyncio.Future[T]) -> None:
         waiting = self._waiters.get(owner)
@@ -163,3 +189,4 @@ class FairSlotQueue[T: Hashable]:
     def _forget_owner_if_idle(self, owner: Hashable) -> None:
         if owner not in self._waiters and owner not in self._held:
             self._turn.pop(owner, None)
+            self._started.pop(owner, None)

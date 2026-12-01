@@ -402,10 +402,10 @@ class MarkerPool:
         ]
         # A slot is ``(actor, slot index)``: the index picks that actor's
         # single-process executor, so a slot recycle only touches its own child.
-        # Handed to the waiting file holding the fewest, the least recently
-        # served among equals, not first come first served: a 575-page PDF's
+        # Shared between files, not first come first served: a 575-page PDF's
         # 58 chunks held every slot until it was done, in front of every file
-        # that came after it (#1534).
+        # that came after it (#1534). The file that started first keeps one
+        # slot; the others go to the file with the fewest chunks left.
         self._queue: FairSlotQueue[tuple[ray.actor.ActorHandle, int]] = FairSlotQueue()
 
         for slot in range(self.max_processes):

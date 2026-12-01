@@ -1,4 +1,4 @@
-"""``FairSlotQueue``: free slots go to the waiting file holding the fewest (#1534)."""
+"""``FairSlotQueue``: the first-started file keeps a slot, the rest go to the fewest chunks left (#1534)."""
 
 from __future__ import annotations
 
@@ -87,10 +87,11 @@ async def _cancel_all(waiters: dict[str, list[asyncio.Task[str]]]) -> None:
     await asyncio.gather(*tasks, return_exceptions=True)
 
 
-async def test_a_small_file_gets_a_slot_once_each_large_file_ahead_had_its_turn():
-    """Two large PDFs on the default two slots: each frees its slot holding
-    nothing else, so it ties with the waiting small file at zero. Ranked by
-    first arrival, the large files would take every slot until one finished."""
+async def test_a_small_file_gets_the_first_slot_the_oldest_file_does_not_keep():
+    """Two large PDFs on the default two slots, a small one waiting. The file
+    that started first keeps one slot; the other goes to the fewest chunks
+    left. Ranked by first arrival, the large files took every slot until one
+    finished; ranked by turn, the small file waited for both."""
     queue = _queue("s1", "s2")
     owners = {name: object() for name in ("big1", "big2", "small")}
     assert await queue.get(owners["big1"]) == "s1"
@@ -100,13 +101,65 @@ async def test_a_small_file_gets_a_slot_once_each_large_file_ahead_had_its_turn(
     waiters["small"] = [asyncio.create_task(queue.get(owners["small"]))]
     await _settle()
 
-    assert [await _hand_out(queue, slot, waiters) for slot in ("s1", "s2", "s1")] == ["big1", "big2", "small"]
+    assert [await _hand_out(queue, slot, waiters) for slot in ("s1", "s2", "s1")] == ["big1", "small", "big1"]
     await _cancel_all(waiters)
 
 
-async def test_a_large_file_keeps_its_turn_under_a_stream_of_small_files():
-    """Ranking by fewest chunks left would give every slot to the one-chunk
-    files and none to the large one for as long as they keep coming."""
+async def test_a_batch_of_large_files_finishes_one_after_another():
+    """The whole-file bound counts the wait for slots: files advanced together
+    would reach it together. Three large PDFs on two slots: the first keeps
+    one slot, the second keeps the other, and the third gets none until one
+    of them is done."""
+    queue = _queue("s1", "s2")
+    owners = {name: object() for name in ("big1", "big2", "big3")}
+    assert await queue.get(owners["big1"]) == "s1"
+    assert await queue.get(owners["big2"]) == "s2"
+    waiters = {name: [asyncio.create_task(queue.get(owners[name])) for _ in range(3)] for name in ("big1", "big2")}
+    await _settle()
+    waiters["big3"] = [asyncio.create_task(queue.get(owners["big3"])) for _ in range(4)]
+    await _settle()
+
+    served = [await _hand_out(queue, slot, waiters) for slot in ("s1", "s2") * 3]
+
+    assert served == ["big1", "big2"] * 3
+    assert not waiters["big1"] and not waiters["big2"]
+    assert len(waiters["big3"]) == 4
+    await _cancel_all(waiters)
+
+
+async def test_a_large_file_keeps_one_slot_under_a_stream_of_small_files():
+    """Two one-chunk files arrive for every two slots freed, enough to take
+    both. Fewest chunks left alone would give them every slot and the large
+    file none until they stop; the slot the first-started file keeps lets it
+    move one chunk per round."""
+    queue = _queue("s1", "s2")
+    big = object()
+    assert await queue.get(big) == "s1"
+    assert await queue.get(big) == "s2"
+    waiters = {"big": [asyncio.create_task(queue.get(big)) for _ in range(5)]}
+    await _settle()
+
+    rounds = []
+    for i in range(4):
+        for j in range(2):
+            waiters[f"small{i}{j}"] = [asyncio.create_task(queue.get(object()))]
+        await _settle()
+        rounds.append(
+            sorted(
+                [
+                    "big" if name == "big" else "small"
+                    for name in [await _hand_out(queue, slot, waiters) for slot in ("s1", "s2")]
+                ]
+            )
+        )
+
+    assert rounds == [["big", "small"]] * 4
+    await _cancel_all(waiters)
+
+
+async def test_on_one_slot_a_large_file_keeps_its_turn_under_a_stream_of_small_files():
+    """One slot cannot keep a slot for the first-started file and still let a
+    small one by: files take turns there."""
     queue = _queue("s1")
     big = object()
     assert await queue.get(big) == "s1"
