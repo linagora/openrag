@@ -13,6 +13,7 @@ import pytest
 from core.config.model_endpoints import ModelEndpointConfig
 from core.models.catalog import CONTENT_CLAIM_TOKEN_METADATA_KEY
 from core.utils.exceptions import ConfigError, NoIndexableContentError, NotFoundError, ValidationError
+from services.storage.fs_object_store import FsObjectStore
 
 
 class _NativeChunker:
@@ -1904,8 +1905,14 @@ def _AsyncReturn(value):
     return _call
 
 
-def _bare_worker_actor(*, save_uploaded_files: bool, worker: _RecordingWorker, originals_cleaner=None):
-    """Bare IndexerWorkerActor with only the attributes process_file touches."""
+def _bare_worker_actor(
+    *, save_uploaded_files: bool, worker: _RecordingWorker, originals_cleaner=None, upload_root=None
+):
+    """Bare IndexerWorkerActor with only the attributes process_file touches.
+
+    ``upload_root`` is the filesystem store's root: a test file under it is an
+    upload the store keeps.
+    """
     from services.workers.indexer_pool import IndexerWorkerActor
 
     actor_class = IndexerWorkerActor.__ray_metadata__.modified_class
@@ -1940,6 +1947,7 @@ def _bare_worker_actor(*, save_uploaded_files: bool, worker: _RecordingWorker, o
     )
     actor._save_uploaded_files = save_uploaded_files
     actor._originals_cleaner = originals_cleaner
+    actor._upload_store = FsObjectStore(upload_root) if upload_root is not None else None
     actor._logger = MagicMock()
     actor._tsm = SimpleNamespace(set_failed_if_not_cancelled=SimpleNamespace(remote=lambda *a: "ref"))
     actor._active_indexation_config = ContextVar("test_active_indexation_config", default=None)
@@ -2574,7 +2582,7 @@ async def test_actor_releases_content_claim_after_indexing(tmp_path) -> None:
 async def test_actor_purges_upload_when_disabled(tmp_path) -> None:
     path = tmp_path / "doc.txt"
     path.write_bytes(b"x")
-    actor = _bare_worker_actor(save_uploaded_files=False, worker=_RecordingWorker())
+    actor = _bare_worker_actor(save_uploaded_files=False, upload_root=tmp_path, worker=_RecordingWorker())
 
     await actor.process_file(task_id="t", path=str(path), metadata={"file_id": "f"}, partition="p")
 
@@ -2586,7 +2594,9 @@ async def test_actor_purges_upload_when_disabled(tmp_path) -> None:
 async def test_actor_purges_upload_on_worker_failure(tmp_path) -> None:
     path = tmp_path / "doc.txt"
     path.write_bytes(b"x")
-    actor = _bare_worker_actor(save_uploaded_files=False, worker=_RecordingWorker(error=RuntimeError("boom")))
+    actor = _bare_worker_actor(
+        save_uploaded_files=False, upload_root=tmp_path, worker=_RecordingWorker(error=RuntimeError("boom"))
+    )
 
     with pytest.raises(RuntimeError, match="boom"):
         await actor.process_file(task_id="t", path=str(path), metadata={"file_id": "f"}, partition="p")
@@ -2604,7 +2614,7 @@ async def test_actor_keeps_markdown_copy_when_purging_upload(tmp_path, error) ->
     path.write_bytes(b"x")
     sidecar = tmp_path / "doc.pdf.md"
     sidecar.write_text("parsed", encoding="utf-8")
-    actor = _bare_worker_actor(save_uploaded_files=False, worker=_RecordingWorker(error=error))
+    actor = _bare_worker_actor(save_uploaded_files=False, upload_root=tmp_path, worker=_RecordingWorker(error=error))
 
     if error is None:
         await actor.process_file(task_id="t", path=str(path), metadata={"file_id": "f"}, partition="p")
@@ -2638,7 +2648,7 @@ async def test_actor_purges_upload_on_pre_worker_failure(tmp_path) -> None:
     path = tmp_path / "doc.txt"
     path.write_bytes(b"x")
     worker = _RecordingWorker()
-    actor = _bare_worker_actor(save_uploaded_files=False, worker=worker)
+    actor = _bare_worker_actor(save_uploaded_files=False, upload_root=tmp_path, worker=worker)
 
     async def _boom(*_a, **_k):
         raise RuntimeError("pg down")
@@ -2722,7 +2732,9 @@ async def test_without_saving_uploads_a_failed_job_is_purged_as_before(tmp_path)
     path.write_bytes(b"x")
     cleaner = _FailedUploadCleaner()
     worker = _RecordingWorker(error=RuntimeError("boom"))
-    actor = _bare_worker_actor(save_uploaded_files=False, worker=worker, originals_cleaner=cleaner)
+    actor = _bare_worker_actor(
+        save_uploaded_files=False, upload_root=tmp_path, worker=worker, originals_cleaner=cleaner
+    )
 
     with pytest.raises(RuntimeError, match="boom"):
         await actor.process_file(task_id="t", path=str(path), metadata={"file_id": "f"}, partition="p")
