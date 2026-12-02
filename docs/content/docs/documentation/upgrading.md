@@ -13,6 +13,29 @@ The commands are written for bash. In zsh, run `setopt interactive_comments sh_w
 first. Without it, zsh does not treat `#` as the start of a comment and does not
 split `$DC` into `docker compose`, so the commands below fail.
 
+## OpenRAG 2.3.7: the reranker model revision
+
+On 2026-11-21, `Alibaba-NLP/gte-multilingual-reranker-base`, the default reranker
+model, switched to a configuration that the Transformers version in the bundled
+Infinity 0.0.77 image cannot read. A reranker that downloads the model again, for
+example after the 2.3.6 `docker compose down` and `up -d`, fails at startup with
+``model type `gte` but Transformers does not recognize this architecture``.
+
+From OpenRAG 2.3.7, the Docker Compose reranker loads that model at the last
+revision before the change. Set `RERANKER_REVISION` to load another one. A
+different `RERANKER_MODEL` loads its default branch, as before. See
+[Reranker configuration](/openrag/documentation/env_vars/#reranker-configuration).
+
+The Helm chart does not pin the revision. On Kubernetes, with the default model,
+add the revision to the reranker's flags in your values:
+
+```yaml
+reranker:
+  extraArgs: ["--revision", "8215cf04918ba6f7b6a62bb44238ce2953d8831c"]
+```
+
+If `reranker.extraArgs` already holds flags, append these two to the list.
+
 ## OpenRAG 2.3.6
 
 During a failed-auth IP lockout, a recently validated `AUTH_TOKEN` can be
