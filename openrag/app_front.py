@@ -25,7 +25,9 @@ from core.auth.chainlit import (
     CHAINLIT_TOKEN_COOKIE_NAME,
     CHAINLIT_TOKEN_COOKIE_PATH,
 )
+from core.indexing.validators import validate_partition_name
 from core.utils.consts import PARTITION_PREFIX
+from core.utils.exceptions import ValidationError
 from core.utils.logging import get_logger, mask_email
 from core.utils.web_url import normalize_web_url
 from dotenv import load_dotenv
@@ -328,6 +330,15 @@ def _workspace_runtime_ready() -> bool:
     return state is not None and _workspace_runtime_state_is_current(state)
 
 
+def _partition_can_hold_workspaces(partition: str) -> bool:
+    """Whether the partition-scoped API accepts ``partition`` as a name."""
+    try:
+        validate_partition_name(partition)
+    except ValidationError:
+        return False
+    return True
+
+
 async def _load_workspace_setting_items(
     client: httpx.AsyncClient,
     api_key: str,
@@ -354,6 +365,12 @@ async def _load_workspace_setting_items(
         partitions = [profile_partition]
     else:
         return {}, [], 0
+
+    # A partition created before names were restricted (spaces, accents, ...)
+    # is still searchable through chat, but every ``/partition/{name}/...``
+    # route rejects its name, so it can never hold a workspace. Asking for its
+    # workspaces would only get a 400 reported as a load failure.
+    partitions = [partition for partition in partitions if _partition_can_hold_workspaces(partition)]
 
     items = {t("workspace_scope_none"): WORKSPACE_NONE_VALUE}
     failed_partitions: list[str] = []
