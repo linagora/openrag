@@ -152,6 +152,14 @@ async def test_claim_jobs_runs_only_the_latest_queued_replacement_per_file(postg
     fence = await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id)
     assert fence.holder_id == holder.id
 
+    # Once the incumbent settles, only the newest queued replacement may run.
+    await postgres_store.pool.execute("UPDATE jobs SET status = 'COMPLETED' WHERE id = $1", holder.id)
+    claimed = await repository.claim_jobs(lanes=["cpu"], limit=2, owner="worker", lease_seconds=90)
+
+    assert [job.id for job in claimed] == [newest_replace.id]
+    fence = await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id)
+    assert fence.holder_id == newest_replace.id
+
 
 async def test_retry_payload_ignores_object_key_order_but_preserves_json_types(postgres_store, submission):
     repository = postgres_store.job_repo
@@ -409,6 +417,30 @@ async def test_batch_heartbeat_grants_leases_after_waiting_for_claim_locks(postg
         assert renewed.lease_expires_at > released_after
 
 
+async def test_heartbeat_does_not_wait_for_claims_expired_at_statement_start(postgres_store, submission):
+    repository = postgres_store.job_repo
+    for job_id in ("live-heartbeat-claim", "expired-heartbeat-claim"):
+        await repository.enqueue(
+            submission.model_copy(update={"id": job_id, "file_id": job_id}),
+            default_quota=-1,
+        )
+    live, expired = await repository.claim_jobs(lanes=["cpu"], limit=2, owner="worker", lease_seconds=90)
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1", expired.id
+    )
+
+    async with postgres_store.pool.acquire() as connection, connection.transaction():
+        await connection.fetchval("SELECT id FROM jobs WHERE id = $1 FOR UPDATE", expired.id)
+        renewed = await asyncio.wait_for(
+            repository.heartbeat_jobs(
+                claims=[(live.id, live.attempt), (expired.id, expired.attempt)], owner="worker", lease_seconds=90
+            ),
+            timeout=2,
+        )
+
+    assert renewed == {live.id: False}
+
+
 async def test_claim_skips_expired_fence_held_by_a_queued_job(postgres_store, submission):
     repository = postgres_store.job_repo
     holder = submission.model_copy(update={"id": "active-job", "lane": "gpu-marker"})
@@ -431,6 +463,54 @@ async def test_claim_skips_expired_fence_held_by_a_queued_job(postgres_store, su
     assert await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90) == []
     fence = await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id)
     assert fence.holder_id == holder.id
+
+
+async def test_claim_skips_queued_jobs_whose_partition_was_deleted(postgres_store, submission):
+    repository = postgres_store.job_repo
+    await postgres_store.pool.execute(
+        """
+        INSERT INTO jobs (id, partition, file_id, user_id, lane, status, priority)
+        VALUES ('orphaned-partition-job', $1, 'orphaned-file', $2, 'cpu', 'QUEUED', 100)
+        """,
+        submission.partition,
+        submission.user_id,
+    )
+    await postgres_store.partition_repo.delete_partition(submission.partition)
+
+    live_partition = "queue-claim-live-partition"
+    await postgres_store.partition_repo.create_partition(live_partition)
+    live_job = submission.model_copy(
+        update={"id": "live-partition-job", "partition": live_partition, "file_id": "live-file", "priority": 0}
+    )
+    await repository.enqueue(live_job, default_quota=-1)
+
+    claimed = await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+
+    assert [job.id for job in claimed] == [live_job.id]
+    orphan = await repository.get_job("orphaned-partition-job")
+    assert orphan.status is DocumentStatus.QUEUED
+
+
+async def test_claim_skips_a_partition_locked_for_concurrent_deletion(postgres_store, submission):
+    repository = postgres_store.job_repo
+    live_partition = "queue-claim-delete-race"
+    await postgres_store.partition_repo.create_partition(live_partition)
+    first = submission.model_copy(update={"id": "delete-race-first", "priority": 20})
+    ready = submission.model_copy(
+        update={"id": "delete-race-ready", "partition": live_partition, "file_id": "delete-race-ready", "priority": 10}
+    )
+    await repository.enqueue(first, default_quota=-1)
+    await repository.enqueue(ready, default_quota=-1)
+
+    async with postgres_store.pool.acquire() as connection, connection.transaction():
+        await connection.fetchval(
+            "SELECT partition FROM partitions WHERE partition = $1 FOR UPDATE", submission.partition
+        )
+        claimed = await asyncio.wait_for(
+            repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90), timeout=2
+        )
+
+    assert [job.id for job in claimed] == [ready.id]
 
 
 async def test_claim_refills_the_priority_window_after_skipping_locked_fence(postgres_store, submission):
@@ -465,6 +545,69 @@ async def test_claim_batch_visits_other_users_before_second_job(postgres_store, 
 
     assert len(claimed) == 2
     assert [job.user_id for job in claimed] == [submission.user_id, other_user]
+
+
+async def test_claim_refill_keeps_selected_counts_when_the_first_lease_expires(postgres_store, submission):
+    repository = postgres_store.job_repo
+    fair_user = await _create_user(postgres_store, file_quota=32)
+    jobs = [
+        submission.model_copy(
+            update={
+                "id": f"refill-fair-a-{index:02d}",
+                "file_id": f"refill-fair-file-{index:02d}",
+                "user_id": fair_user,
+                "priority": 1,
+            }
+        )
+        for index in range(17)
+    ]
+    for job in jobs[:16]:
+        await repository.enqueue(job, default_quota=-1)
+
+    other_user = await _create_user(postgres_store, file_quota=10)
+    await postgres_store.pool.execute(
+        """
+        INSERT INTO jobs (id, partition, file_id, user_id, lane, status, lease_owner, lease_expires_at)
+        VALUES ('refill-fair-running-b', $1, 'refill-fair-running-file', $2, 'cpu', 'SERIALIZING',
+                'other-worker', clock_timestamp() + interval '1 hour')
+        """,
+        submission.partition,
+        other_user,
+    )
+    other_queued = submission.model_copy(
+        update={"id": "refill-fair-queued-b", "file_id": "refill-fair-file-b", "user_id": other_user, "priority": 1}
+    )
+    await repository.enqueue(other_queued, default_quota=-1)
+    await repository.enqueue(jobs[16], default_quota=-1)
+
+    await postgres_store.pool.execute(
+        """
+        CREATE FUNCTION expire_first_refill_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF OLD.id = 'refill-fair-a-00' AND OLD.status = 'QUEUED' AND NEW.status = 'SERIALIZING' THEN
+                NEW.lease_expires_at := clock_timestamp() - interval '1 second';
+            END IF;
+            RETURN NEW;
+        END;
+        $$
+        """
+    )
+    try:
+        await postgres_store.pool.execute(
+            "CREATE TRIGGER expire_first_refill_claim BEFORE UPDATE ON jobs "
+            "FOR EACH ROW EXECUTE FUNCTION expire_first_refill_claim()"
+        )
+        async with postgres_store.pool.acquire() as connection, connection.transaction():
+            await connection.fetch(
+                "SELECT holder_id FROM file_fences WHERE holder_id = ANY($1::text[]) FOR UPDATE",
+                [job.id for job in jobs[1:16]],
+            )
+            claimed = await repository.claim_jobs(lanes=["cpu"], limit=2, owner="worker", lease_seconds=90)
+    finally:
+        await postgres_store.pool.execute("DROP TRIGGER IF EXISTS expire_first_refill_claim ON jobs")
+        await postgres_store.pool.execute("DROP FUNCTION IF EXISTS expire_first_refill_claim()")
+
+    assert [job.id for job in claimed] == [jobs[0].id, other_queued.id]
 
 
 async def test_claim_batch_keeps_null_users_in_their_own_fairness_group(postgres_store, submission):
