@@ -6,7 +6,7 @@ import asyncpg
 import pytest
 import pytest_asyncio
 from core.models.catalog import DocumentStatus, FileFenceKind, IndexationJob
-from core.utils.exceptions import ConflictError, OpenRAGError
+from core.utils.exceptions import ConfigError, ConflictError, OpenRAGError
 from cryptography.fernet import Fernet, InvalidToken
 from services.persistence.queue_callback import queue_callback_cipher
 
@@ -110,10 +110,29 @@ async def test_claim_jobs_only_takes_over_expired_foreign_fences(
     assert fence.holder_id == (submission.id if expected_claims else "missing-holder")
 
 
-async def test_claim_jobs_claims_at_most_one_replacement_per_file(postgres_store, submission):
+async def test_claim_refreshes_the_fence_already_held_by_the_job(postgres_store, submission):
     repository = postgres_store.job_repo
-    holder = submission.model_copy(update={"id": "running-holder", "status": DocumentStatus.SERIALIZING})
-    await repository.upsert_job(holder)
+    await repository.enqueue(submission, default_quota=-1)
+    await postgres_store.pool.execute(
+        "UPDATE file_fences SET expires_at = clock_timestamp() - interval '1 second' "
+        "WHERE partition_name = $1 AND file_id = $2",
+        submission.partition,
+        submission.file_id,
+    )
+
+    [claimed] = await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+
+    fence = await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id)
+    assert fence.holder_id == claimed.id
+    assert fence.acquired_at == claimed.heartbeat_at
+    assert fence.expires_at == claimed.lease_expires_at
+
+
+async def test_claim_jobs_runs_only_the_latest_queued_replacement_per_file(postgres_store, submission):
+    repository = postgres_store.job_repo
+    holder = submission.model_copy(update={"id": "running-holder"})
+    await repository.enqueue(holder, default_quota=-1)
+    await postgres_store.pool.execute("UPDATE jobs SET status = 'SERIALIZING' WHERE id = $1", holder.id)
     await postgres_store.file_fence_repo.acquire(
         partition=submission.partition,
         file_id=submission.file_id,
@@ -126,15 +145,12 @@ async def test_claim_jobs_claims_at_most_one_replacement_per_file(postgres_store
     newest_replace = submission.model_copy(update={"id": "newest-replace", "object_key": "uploads/newest"})
     await repository.enqueue(older_replace, default_quota=-1, replace=True)
     await repository.enqueue(newest_replace, default_quota=-1, replace=True)
-    await postgres_store.pool.execute("UPDATE jobs SET status = 'COMPLETED' WHERE id = $1", holder.id)
-
-    independent = submission.model_copy(update={"id": "independent-job", "file_id": "independent-file"})
-    await repository.enqueue(independent, default_quota=-1)
-
-    claimed = await repository.claim_jobs(lanes=["cpu"], limit=2, owner="worker", lease_seconds=90)
-
-    assert {job.id for job in claimed} == {older_replace.id, independent.id}
-    assert (await repository.get_job(newest_replace.id)).status == DocumentStatus.QUEUED
+    superseded = await repository.get_job(older_replace.id)
+    assert superseded.status == DocumentStatus.CANCELLED
+    assert superseded.error_reason == "superseded"
+    assert superseded.superseded_by == newest_replace.id
+    fence = await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id)
+    assert fence.holder_id == holder.id
 
 
 async def test_retry_payload_ignores_object_key_order_but_preserves_json_types(postgres_store, submission):
@@ -173,7 +189,7 @@ async def test_enqueue_refuses_incompatible_fence(postgres_store, submission, ki
     assert await _file_count(postgres_store, submission.user_id) == 0
 
 
-async def test_replacement_queues_behind_index_holder_without_reserving_quota(postgres_store, submission):
+async def test_replacement_queues_behind_unreserved_index_holder_and_reserves_quota(postgres_store, submission):
     await postgres_store.file_fence_repo.acquire(
         partition=submission.partition,
         file_id=submission.file_id,
@@ -183,9 +199,48 @@ async def test_replacement_queues_behind_index_holder_without_reserving_quota(po
     )
     row = await postgres_store.job_repo.enqueue(submission, default_quota=-1, replace=True)
     assert row.status == "QUEUED"
-    assert await _reservations(postgres_store, submission.user_id) == 0
+    assert await _reservations(postgres_store, submission.user_id) == 1
+    assert await _file_count(postgres_store, submission.user_id) == 1
     fence = await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id)
     assert fence.holder_id == "other"
+
+
+async def test_replacement_inherits_queued_fence_and_reserved_quota(postgres_store, submission):
+    await postgres_store.pool.execute("UPDATE users SET file_quota = 1 WHERE id = $1", submission.user_id)
+    repository = postgres_store.job_repo
+    await repository.enqueue(submission, default_quota=-1)
+    before = await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id)
+    replacement = submission.model_copy(update={"id": "replacement", "object_key": "uploads/replacement"})
+
+    await repository.enqueue(replacement, default_quota=-1, replace=True)
+
+    previous = await repository.get_job(submission.id)
+    assert previous.status == DocumentStatus.CANCELLED
+    assert previous.superseded_by == replacement.id
+    after = await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id)
+    assert after.holder_id == replacement.id
+    assert after.expires_at == before.expires_at
+    assert await _file_count(postgres_store, submission.user_id) == 1
+    assert await _reservations(postgres_store, submission.user_id) == 1
+    assert await postgres_store.pool.fetchval("SELECT id FROM file_quota_reservations") == replacement.id
+
+
+@pytest.mark.parametrize("admin_original", [False, True])
+async def test_replacement_by_another_user_respects_their_quota(postgres_store, submission, admin_original):
+    repository = postgres_store.job_repo
+    if admin_original:
+        submission.user_id = await _create_user(postgres_store, is_admin=True)
+    await repository.enqueue(submission, default_quota=-1)
+    other_user = await _create_user(postgres_store, file_quota=0)
+    replacement = submission.model_copy(update={"id": "other-replacement", "user_id": other_user})
+
+    with pytest.raises(OpenRAGError, match="FILE_QUOTA_EXCEEDED"):
+        await repository.enqueue(replacement, default_quota=-1, replace=True)
+
+    assert (await repository.get_job(submission.id)).status == DocumentStatus.QUEUED
+    assert await repository.get_job(replacement.id) is None
+    assert await _reservations(postgres_store, submission.user_id) == (0 if admin_original else 1)
+    assert await _file_count(postgres_store, other_user) == 0
 
 
 async def test_unfinished_job_cap_applies_to_admin_and_unlimited_users(postgres_store, submission):
@@ -257,8 +312,10 @@ async def test_callback_tokens_use_dedicated_key_and_support_rotation(postgres_s
     monkeypatch.setenv("INDEXING_SECRETS_KEY", old_key)
     monkeypatch.setenv("OIDC_TOKEN_ENCRYPTION_KEY", oidc_key)
     stored = await postgres_store.job_repo.enqueue(submission, default_quota=-1, callback_token="callback-secret")
-    assert "callback-secret" not in str(stored.payload)
-    ciphertext = stored.payload["callback_token_encrypted"].encode()
+    persisted_payload = await postgres_store.pool.fetchval("SELECT payload FROM jobs WHERE id = $1", submission.id)
+    assert stored.payload is None
+    assert "callback-secret" not in str(stored.model_dump())
+    ciphertext = persisted_payload["callback_token_encrypted"].encode()
     assert Fernet(old_key).decrypt(ciphertext) == b"callback-secret"
     with pytest.raises(InvalidToken):
         Fernet(oidc_key).decrypt(ciphertext)
@@ -327,27 +384,77 @@ async def test_heartbeat_renews_only_matching_live_attempt_and_returns_cancel(po
     assert await heartbeat == {}
 
 
-async def test_claim_skips_file_fenced_by_another_unfinished_job(postgres_store, submission):
-    await postgres_store.file_fence_repo.acquire(
-        partition=submission.partition,
-        file_id=submission.file_id,
-        kind=FileFenceKind.INDEX,
-        holder_id="active-job",
-        ttl_seconds=120,
+async def test_batch_heartbeat_grants_leases_after_waiting_for_claim_locks(postgres_store, submission):
+    repository = postgres_store.job_repo
+    for job_id in ("first-claim", "second-claim"):
+        await repository.enqueue(
+            submission.model_copy(update={"id": job_id, "file_id": job_id}),
+            default_quota=-1,
+        )
+    first, second = await repository.claim_jobs(lanes=["cpu"], limit=2, owner="worker", lease_seconds=90)
+    async with postgres_store.pool.acquire() as connection, connection.transaction():
+        await connection.fetchval("SELECT id FROM jobs WHERE id = $1 FOR UPDATE", second.id)
+        heartbeat = asyncio.create_task(
+            repository.heartbeat_jobs(
+                claims=[(first.id, first.attempt), (second.id, second.attempt)], owner="worker", lease_seconds=1
+            )
+        )
+        await _wait_until_blocked_by(postgres_store, connection)
+        await asyncio.sleep(1.1)
+        released_after = await connection.fetchval("SELECT clock_timestamp()")
+
+    assert await heartbeat == {first.id: False, second.id: False}
+    for job in (first, second):
+        renewed = await repository.get_job(job.id)
+        assert renewed.heartbeat_at >= released_after
+        assert renewed.lease_expires_at > released_after
+
+
+async def test_claim_skips_expired_fence_held_by_a_queued_job(postgres_store, submission):
+    repository = postgres_store.job_repo
+    holder = submission.model_copy(update={"id": "active-job", "lane": "gpu-marker"})
+    await repository.enqueue(holder, default_quota=-1)
+    # Model two persisted attempts for one file without exercising supersession.
+    await postgres_store.pool.execute(
+        "INSERT INTO jobs (id, partition, file_id, user_id, lane, status) VALUES ($1, $2, $3, $4, 'cpu', 'QUEUED')",
+        submission.id,
+        submission.partition,
+        submission.file_id,
+        submission.user_id,
     )
-    await postgres_store.job_repo.enqueue(submission, default_quota=-1, replace=True)
+    await postgres_store.pool.execute(
+        "UPDATE file_fences SET expires_at = clock_timestamp() - interval '1 second' "
+        "WHERE partition_name = $1 AND file_id = $2",
+        submission.partition,
+        submission.file_id,
+    )
 
-    claims = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
-
-    assert claims == []
+    assert await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90) == []
     fence = await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id)
-    assert fence.holder_id == "active-job"
+    assert fence.holder_id == holder.id
+
+
+async def test_claim_refills_the_priority_window_after_skipping_locked_fence(postgres_store, submission):
+    repo = postgres_store.job_repo
+    first = submission.model_copy(update={"priority": 3})
+    second = submission.model_copy(update={"id": "second", "file_id": "second", "priority": 2})
+    other_user = await _create_user(postgres_store, file_quota=10)
+    other = submission.model_copy(update={"id": "other", "file_id": "other", "user_id": other_user, "priority": 1})
+    for job in (first, second, other):
+        await repo.enqueue(job, default_quota=-1)
+
+    async with postgres_store.pool.acquire() as conn, conn.transaction():
+        await conn.execute("SELECT holder_id FROM file_fences WHERE holder_id = $1 FOR UPDATE", first.id)
+        [claimed] = await repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+
+    assert claimed.id == second.id
 
 
 async def test_claim_batch_visits_other_users_before_second_job(postgres_store, submission):
+    submission.user_id = await _create_user(postgres_store, file_quota=10)
     other_user = await _create_user(postgres_store, file_quota=10)
     same_user_jobs = [
-        submission.model_copy(update={"id": f"same-{index}", "file_id": f"same-file-{index}"}) for index in range(2)
+        submission.model_copy(update={"id": f"same-{index}", "file_id": f"same-file-{index}"}) for index in range(8)
     ]
     other_user_job = submission.model_copy(
         update={"id": "other-user-job", "file_id": "other-file", "user_id": other_user}
@@ -358,7 +465,27 @@ async def test_claim_batch_visits_other_users_before_second_job(postgres_store, 
     claimed = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=2, owner="worker", lease_seconds=90)
 
     assert len(claimed) == 2
-    assert {job.user_id for job in claimed} == {submission.user_id, other_user}
+    assert [job.user_id for job in claimed] == [submission.user_id, other_user]
+
+
+async def test_claim_batch_keeps_null_users_in_their_own_fairness_group(postgres_store, submission):
+    null_user_jobs = [
+        submission.model_copy(update={"id": f"null-user-{index}", "file_id": f"null-file-{index}"})
+        for index in range(2)
+    ]
+    for job in null_user_jobs:
+        await postgres_store.job_repo.enqueue(job, default_quota=-1)
+    await postgres_store.pool.execute("DELETE FROM users WHERE id = $1", submission.user_id)
+    other_user = await _create_user(postgres_store, file_quota=10)
+    other_user_job = submission.model_copy(
+        update={"id": "other-user-job", "file_id": "other-file", "user_id": other_user}
+    )
+    await postgres_store.job_repo.enqueue(other_user_job, default_quota=-1)
+
+    claimed = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=2, owner="worker", lease_seconds=90)
+
+    assert len(claimed) == 2
+    assert [job.user_id for job in claimed] == [None, other_user]
 
 
 async def test_claim_skips_fence_locked_by_concurrent_delete(postgres_store, submission):
@@ -383,6 +510,42 @@ async def test_claim_skips_fence_locked_by_concurrent_delete(postgres_store, sub
         await postgres_store.pool.release(conn)
 
     assert await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90) == []
+
+
+@pytest.mark.parametrize("lock_fence", [False, True])
+async def test_claim_skips_busy_jobs_without_leaving_a_fence(postgres_store, submission, lock_fence):
+    repository = postgres_store.job_repo
+    await repository.enqueue(submission, default_quota=-1)
+    ready = submission.model_copy(update={"id": "ready-job", "file_id": "ready-file"})
+    await repository.enqueue(ready, default_quota=-1)
+    await postgres_store.pool.execute(
+        "DELETE FROM file_fences WHERE partition_name = $1 AND file_id = $2",
+        submission.partition,
+        submission.file_id,
+    )
+
+    async with postgres_store.pool.acquire() as connection, connection.transaction():
+        if lock_fence:
+            await postgres_store.file_fence_repo.acquire(
+                partition=submission.partition,
+                file_id=submission.file_id,
+                kind=FileFenceKind.DELETE,
+                holder_id="delete-op",
+                ttl_seconds=90,
+                _connection=connection,
+            )
+        else:
+            await connection.fetchval("SELECT id FROM jobs WHERE id = $1 FOR UPDATE", submission.id)
+
+        claimed = await asyncio.wait_for(
+            repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90),
+            timeout=3,
+        )
+        assert [job.id for job in claimed] == [ready.id]
+        visible_fence = await postgres_store.file_fence_repo.get(
+            partition=submission.partition, file_id=submission.file_id
+        )
+        assert visible_fence is None
 
 
 async def test_claim_scans_past_locked_jobs_to_fill_available_slots(postgres_store, submission):
@@ -414,3 +577,37 @@ async def test_claim_scans_past_locked_jobs_to_fill_available_slots(postgres_sto
             assert [job.id for job in claimed] == [jobs[-1].id]
     finally:
         await postgres_store.pool.release(connection)
+
+
+async def test_claim_does_not_take_an_expired_fence_from_a_running_queue_job(postgres_store, submission):
+    repository = postgres_store.job_repo
+    await repository.enqueue(submission, default_quota=-1)
+    [running] = await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker-a", lease_seconds=90)
+
+    replacement = submission.model_copy(update={"id": "waiting-replacement", "object_key": "uploads/replacement"})
+    await repository.enqueue(replacement, default_quota=-1, replace=True)
+    await postgres_store.pool.execute(
+        "UPDATE file_fences SET expires_at = clock_timestamp() - interval '1 second' "
+        "WHERE partition_name = $1 AND file_id = $2",
+        submission.partition,
+        submission.file_id,
+    )
+
+    assert await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker-b", lease_seconds=90) == []
+    still_running = await repository.get_job(running.id)
+    fence = await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id)
+    assert still_running.status is DocumentStatus.SERIALIZING
+    assert still_running.lease_owner == "worker-a"
+    assert fence.holder_id == running.id
+
+
+async def test_callback_token_requires_encryption_key_before_admission(postgres_store, submission, monkeypatch):
+    monkeypatch.delenv("INDEXING_SECRETS_KEY", raising=False)
+    monkeypatch.delenv("OIDC_TOKEN_ENCRYPTION_KEY", raising=False)
+
+    with pytest.raises(ConfigError, match="INDEXING_SECRETS_KEY is required"):
+        await postgres_store.job_repo.enqueue(submission, default_quota=-1, callback_token="callback-secret")
+
+    assert await postgres_store.job_repo.get_job(submission.id) is None
+    assert await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id) is None
+    assert await _reservations(postgres_store, submission.user_id) == 0

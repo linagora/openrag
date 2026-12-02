@@ -1,5 +1,7 @@
 """PostgreSQL coverage for retry, recovery, and attempt fencing."""
 
+import asyncio
+
 import pytest
 import pytest_asyncio
 from core.models.catalog import IndexationJob
@@ -56,6 +58,39 @@ async def test_fence_release_requires_current_queue_attempt(postgres_store, subm
     )
 
 
+async def test_fence_renewal_requires_current_queue_attempt(postgres_store, submission):
+    await postgres_store.job_repo.enqueue(submission, default_quota=-1)
+    [job] = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker-a", lease_seconds=90)
+
+    assert await postgres_store.file_fence_repo.renew(
+        partition=job.partition,
+        file_id=job.file_id,
+        holder_id=job.id,
+        ttl_seconds=90,
+        queue_attempt=job.attempt,
+        queue_owner="worker-a",
+    )
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET attempt = attempt + 1, lease_owner = 'worker-b' WHERE id = $1", job.id
+    )
+
+    assert not await postgres_store.file_fence_repo.renew(
+        partition=job.partition,
+        file_id=job.file_id,
+        holder_id=job.id,
+        ttl_seconds=90,
+        queue_attempt=job.attempt,
+        queue_owner="worker-a",
+    )
+    assert (
+        await postgres_store.file_fence_repo.renew_all(
+            [(job.partition, job.file_id, job.id, job.attempt + 1, "worker-b")],
+            ttl_seconds=90,
+        )
+        == 1
+    )
+
+
 async def test_catalog_marker_is_written_with_queue_add_and_replace(postgres_store, submission):
     repository = postgres_store.job_repo
     await repository.enqueue(submission, default_quota=-1)
@@ -81,6 +116,26 @@ async def test_catalog_marker_is_written_with_queue_add_and_replace(postgres_sto
     replacement = submission.model_copy(update={"id": "queue-admission-replacement"})
     await repository.enqueue(replacement, default_quota=-1, replace=True)
     [second] = await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker-b", lease_seconds=90)
+    with pytest.raises(ValueError, match="requires a list of chunk IDs"):
+        await postgres_store.document_repo.update_file_in_partition(
+            file_id=second.file_id,
+            partition=second.partition,
+            file_metadata={"degraded_stages": ["not-committed"]},
+            chunk_count=99,
+            fence_holder_id=second.id,
+            queue_attempt=second.attempt,
+            queue_owner="worker-b",
+            queue_vector_cleanup={"collection": "default", "chunk_ids": "malformed"},
+            indexed_topic_tags=["not-committed"],
+        )
+    marker = await postgres_store.document_repo.get_queue_catalog_commit(second.file_id, second.partition)
+    assert marker is not None
+    assert (marker["indexed_by_job"], marker["indexed_by_attempt"], marker["chunk_count"]) == (first.id, 1, 2)
+    assert (
+        await postgres_store.document_repo.get_pending_queue_vector_cleanups(job_id=second.id, attempt=second.attempt)
+        == []
+    )
+
     assert await postgres_store.document_repo.update_file_in_partition(
         file_id=second.file_id,
         partition=second.partition,
@@ -89,12 +144,19 @@ async def test_catalog_marker_is_written_with_queue_add_and_replace(postgres_sto
         fence_holder_id=second.id,
         queue_attempt=second.attempt,
         queue_owner="worker-b",
+        queue_vector_cleanup={"collection": "default", "chunk_ids": ["old-chunk-1", "old-chunk-2"]},
         indexed_topic_tags=["legal"],
     )
     marker = await postgres_store.document_repo.get_queue_catalog_commit(second.file_id, second.partition)
     assert marker is not None
     assert (marker["indexed_by_job"], marker["indexed_by_attempt"], marker["chunk_count"]) == (second.id, 1, 3)
     assert marker["indexed_topic_tags"] == ["legal"]
+    [cleanup] = await postgres_store.document_repo.get_pending_queue_vector_cleanups(
+        job_id=second.id, attempt=second.attempt
+    )
+    assert (cleanup["partition_name"], cleanup["file_id"]) == (second.partition, second.file_id)
+    assert cleanup["collection_name"] == "default"
+    assert cleanup["chunk_ids"] == ["old-chunk-1", "old-chunk-2"]
 
 
 async def test_topic_tag_commit_rejects_a_stale_queue_attempt(postgres_store, submission):
@@ -138,6 +200,86 @@ async def test_topic_tag_commit_rejects_a_stale_queue_attempt(postgres_store, su
     assert [row["tag"] for row in await tag_repo.get_by_document(claim.file_id, claim.partition)] == ["committed"]
 
 
+async def test_topic_tag_commit_rejects_an_attempt_that_lost_the_file_fence(postgres_store, submission):
+    repository = postgres_store.job_repo
+    await repository.enqueue(submission, default_quota=-1)
+    [claim] = await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker-a", lease_seconds=90)
+    assert await postgres_store.document_repo.add_file_to_partition(
+        file_id=claim.file_id,
+        partition=claim.partition,
+        user_id=claim.user_id,
+        file_metadata={},
+        chunk_count=1,
+        quota_reservation_id=claim.id,
+        fence_holder_id=claim.id,
+        queue_attempt=claim.attempt,
+        queue_owner="worker-a",
+    )
+    tag_repo = postgres_store.topic_tag_repo
+    assert await tag_repo.replace_for_queue_attempt(
+        document_id=claim.file_id,
+        partition=claim.partition,
+        tags=["committed"],
+        job_id=claim.id,
+        attempt=claim.attempt,
+        owner="worker-a",
+    )
+    await postgres_store.pool.execute(
+        "UPDATE file_fences SET holder_id = 'delete-operation' WHERE partition_name = $1 AND file_id = $2",
+        claim.partition,
+        claim.file_id,
+    )
+
+    assert not await tag_repo.replace_for_queue_attempt(
+        document_id=claim.file_id,
+        partition=claim.partition,
+        tags=["stale"],
+        job_id=claim.id,
+        attempt=claim.attempt,
+        owner="worker-a",
+    )
+    assert [row["tag"] for row in await tag_repo.get_by_document(claim.file_id, claim.partition)] == ["committed"]
+
+
+async def test_stage_progress_requires_the_exact_live_queue_attempt_owner(postgres_store, submission):
+    from core.models.stage_progress import StageProgressSummary, StageTaskPhase
+
+    await postgres_store.job_repo.enqueue(submission, default_quota=-1)
+    [claim] = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker-a", lease_seconds=90)
+    summary = StageProgressSummary(task_id=claim.id, attempt=claim.attempt, phase=StageTaskPhase.PREPARING)
+
+    rejected = await postgres_store.job_repo.write_stage_progress(
+        events=[],
+        summaries=[summary],
+        worker_attempt_owners={(claim.id, claim.attempt): "worker-b"},
+    )
+    assert rejected.coverage == []
+    assert rejected.conflicted_attempts == [(claim.id, claim.attempt)]
+    assert await postgres_store.job_repo.get_stage_progress_summaries([claim.id]) == {}
+
+    accepted = await postgres_store.job_repo.write_stage_progress(
+        events=[],
+        summaries=[summary],
+        worker_attempt_owners={(claim.id, claim.attempt): "worker-a"},
+    )
+    assert [(row.task_id, row.attempt) for row in accepted.coverage] == [(claim.id, claim.attempt)]
+
+    await postgres_store.pool.execute(
+        "UPDATE file_fences SET holder_id = 'delete-operation' WHERE partition_name = $1 AND file_id = $2",
+        claim.partition,
+        claim.file_id,
+    )
+    stale_after_fence_transfer = await postgres_store.job_repo.write_stage_progress(
+        events=[],
+        summaries=[summary.model_copy(update={"snapshot_revision": 1})],
+        worker_attempt_owners={(claim.id, claim.attempt): "worker-a"},
+    )
+
+    assert stale_after_fence_transfer.coverage == []
+    assert stale_after_fence_transfer.conflicted_attempts == [(claim.id, claim.attempt)]
+    assert (await postgres_store.job_repo.get_stage_progress_summaries([claim.id]))[claim.id].snapshot_revision == 0
+
+
 async def test_sweeper_requeues_expired_lease_without_releasing_its_fence(postgres_store, submission):
     repository = postgres_store.job_repo
     await repository.enqueue(submission, default_quota=-1)
@@ -163,6 +305,29 @@ async def test_sweeper_requeues_expired_lease_without_releasing_its_fence(postgr
     )
     [second_attempt] = await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker-b", lease_seconds=90)
     assert second_attempt.attempt == first_attempt.attempt + 1
+
+
+async def test_sweeper_skips_an_expired_job_while_its_fence_is_locked(postgres_store, submission):
+    repository = postgres_store.job_repo
+    await repository.enqueue(submission, default_quota=-1)
+    [claim] = await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET lease_expires_at = now() - interval '1 second' WHERE id = $1", claim.id
+    )
+
+    async with postgres_store.pool.acquire() as connection, connection.transaction():
+        await connection.fetchrow(
+            "SELECT holder_id FROM file_fences WHERE partition_name = $1 AND file_id = $2 FOR UPDATE",
+            claim.partition,
+            claim.file_id,
+        )
+        contended = await repository.sweep_queue_jobs()
+        assert contended.requeued == contended.cancelled == contended.poisoned == 0
+        assert (await repository.get_job(claim.id)).status.value == "SERIALIZING"
+
+    recovered = await repository.sweep_queue_jobs()
+    assert recovered.requeued == 1
+    assert (await repository.get_job(claim.id)).status.value == "QUEUED"
 
 
 async def test_sweeper_poison_and_cancel_release_file_resources(postgres_store, submission):
@@ -210,6 +375,114 @@ async def test_sweeper_poison_and_cancel_release_file_resources(postgres_store, 
     assert await _reservations(postgres_store, cancelled.user_id) == 0
 
 
+@pytest.mark.parametrize("cancel_requested", [False, True])
+async def test_terminal_handoff_holds_fence_until_waiting_replacement_has_slot(
+    postgres_store, submission, monkeypatch, cancel_requested
+):
+    await postgres_store.pool.execute("UPDATE users SET file_quota = 1 WHERE id = $1", submission.user_id)
+    original = submission.model_copy(update={"max_attempts": 1})
+    repo = postgres_store.job_repo
+    await repo.enqueue(original, default_quota=-1)
+    [running] = await repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+    replacement = submission.model_copy(update={"id": "recovery-replacement", "object_key": "uploads/replacement"})
+    await repo.enqueue(replacement, default_quota=-1, replace=True)
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET lease_expires_at = now() - interval '1 second', cancel_requested = $2 WHERE id = $1",
+        running.id,
+        cancel_requested,
+    )
+    entered, proceed = asyncio.Event(), asyncio.Event()
+    release = repo._user_repo.release_file_slot
+
+    async def pause_handoff(reservation_id, **kwargs):
+        if reservation_id == original.id and kwargs.get("_connection") is not None:
+            entered.set()
+            await proceed.wait()
+        return await release(reservation_id, **kwargs)
+
+    monkeypatch.setattr(repo._user_repo, "release_file_slot", pause_handoff)
+    sweeping = asyncio.create_task(repo.sweep_queue_jobs())
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        assert (
+            await asyncio.wait_for(repo.claim_jobs(lanes=["cpu"], limit=1, owner="other", lease_seconds=90), timeout=5)
+            == []
+        )
+    finally:
+        proceed.set()
+        await sweeping
+    assert await postgres_store.pool.fetchval("SELECT id FROM file_quota_reservations") == replacement.id
+    [claimed] = await repo.claim_jobs(lanes=["cpu"], limit=1, owner="other", lease_seconds=90)
+    assert claimed.id == replacement.id
+
+
+async def test_concurrent_sweepers_handoff_running_upload_slot_once(postgres_store, submission):
+    await postgres_store.pool.execute("UPDATE users SET file_quota = 1 WHERE id = $1", submission.user_id)
+    original = submission.model_copy(update={"max_attempts": 1})
+    repo = postgres_store.job_repo
+    await repo.enqueue(original, default_quota=-1)
+    [running] = await repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+    replacement = submission.model_copy(
+        update={"id": "concurrent-recovery-replacement", "object_key": "uploads/replacement"}
+    )
+    await repo.enqueue(replacement, default_quota=-1, replace=True)
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET lease_expires_at = now() - interval '1 second' WHERE id = $1", running.id
+    )
+
+    async with postgres_store.pool.acquire() as connection, connection.transaction():
+        await connection.execute("SELECT pg_advisory_xact_lock(hashtext('openrag.indexing.queue.sweeper'))")
+        contenders = await asyncio.gather(repo.sweep_queue_jobs(), repo.sweep_queue_jobs())
+
+    assert all(result.lock_acquired is False for result in contenders)
+    result = await repo.sweep_queue_jobs()
+    assert result.lock_acquired is True
+    assert result.poisoned == 1
+    assert (await repo.get_job(original.id)).status.value == "FAILED"
+    assert await postgres_store.pool.fetchval("SELECT id FROM file_quota_reservations") == replacement.id
+    assert await _reservations(postgres_store, submission.user_id) == 1
+    assert await postgres_store.pool.fetchval("SELECT file_count FROM users WHERE id = $1", submission.user_id) == 1
+
+
+@pytest.mark.parametrize("fence_state", ["missing", "transferred"])
+async def test_sweeper_terminalizes_expired_attempt_that_lost_its_fence(postgres_store, submission, fence_state):
+    repository = postgres_store.job_repo
+    job = submission.model_copy(update={"max_attempts": 4})
+    await repository.enqueue(job, default_quota=-1)
+    [claim] = await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET lease_expires_at = now() - interval '1 second' WHERE id = $1", claim.id
+    )
+    if fence_state == "missing":
+        await postgres_store.pool.execute(
+            "DELETE FROM file_fences WHERE partition_name = $1 AND file_id = $2",
+            claim.partition,
+            claim.file_id,
+        )
+    else:
+        await postgres_store.pool.execute(
+            "UPDATE file_fences SET holder_id = 'successor' WHERE partition_name = $1 AND file_id = $2",
+            claim.partition,
+            claim.file_id,
+        )
+
+    result = await repository.sweep_queue_jobs()
+
+    recovered = await repository.get_job(claim.id)
+    assert result.lock_acquired is True
+    assert result.cancelled == 1
+    assert result.requeued == result.poisoned == 0
+    assert recovered.status.value == "CANCELLED"
+    assert recovered.retries_used == 0
+    assert recovered.error_reason == "fence_lost"
+    assert await postgres_store.pool.fetchval("SELECT file_count FROM users WHERE id = $1", submission.user_id) == 0
+    if fence_state == "missing":
+        assert await postgres_store.file_fence_repo.get(partition=claim.partition, file_id=claim.file_id) is None
+    else:
+        fence = await postgres_store.file_fence_repo.get(partition=claim.partition, file_id=claim.file_id)
+        assert fence.holder_id == "successor"
+
+
 async def test_sweeper_reconciles_terminal_reservation_before_retention(postgres_store, submission):
     await postgres_store.job_repo.enqueue(submission, default_quota=-1)
     await postgres_store.pool.execute(
@@ -229,6 +502,24 @@ async def test_sweeper_reconciles_terminal_reservation_before_retention(postgres
     assert result.purged == 1
     assert await postgres_store.job_repo.get_job(submission.id) is None
     assert await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id) is None
+
+
+async def test_sweeper_terminal_batch_skips_jobs_without_resources(postgres_store, submission):
+    repo = postgres_store.job_repo
+    await repo.enqueue(submission, default_quota=-1)
+    await postgres_store.pool.execute("UPDATE jobs SET status = 'FAILED' WHERE id = $1", submission.id)
+    await postgres_store.pool.execute(
+        """
+        INSERT INTO jobs (id, partition, status, lane, completed_at)
+        VALUES ('already-clean', $1, 'FAILED', 'cpu', clock_timestamp() - interval '1 day')
+        """,
+        submission.partition,
+    )
+
+    result = await repo.sweep_queue_jobs(batch_size=1)
+
+    assert result.released_slots == 1
+    assert await _reservations(postgres_store, submission.user_id) == 0
 
 
 async def test_sweeper_skips_when_another_process_holds_the_advisory_lock(postgres_store, submission):

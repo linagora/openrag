@@ -679,6 +679,10 @@ class TaskCompletionTracker:
         while True:
             await asyncio.sleep(interval)
             try:
+                # Retry startup after a transient repository or database
+                # failure. ``recover()`` runs once at bootstrap; without this
+                # retry the worker can remain without queue recovery.
+                await self._start_queue_sweeper()
                 task_state_manager = self._task_state_manager()
                 created_before = await self._file_slot_cutoff()
                 all_info = await self._call_task_state(

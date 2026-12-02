@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from datetime import UTC, datetime, timedelta
 
 import pytest
 import pytest_asyncio
@@ -175,8 +174,12 @@ async def test_expired_ray_job_fence_is_taken(store):
 @pytest.mark.parametrize("status", [DocumentStatus.QUEUED, DocumentStatus.SERIALIZING])
 async def test_expired_queue_fence_stays_held_until_job_finishes(store, status):
     holder = uuid.uuid4().hex
-    await store.job_repo.upsert_job(
-        IndexationJob(id=holder, status=status, partition=PARTITION, file_id=FILE_ID, lane="cpu")
+    await store.pool.execute(
+        "INSERT INTO jobs (id, status, partition, file_id, lane) VALUES ($1, $2, $3, $4, 'cpu')",
+        holder,
+        status.value,
+        PARTITION,
+        FILE_ID,
     )
     await _acquire(store, holder, ttl=0)
 
@@ -186,19 +189,22 @@ async def test_expired_queue_fence_stays_held_until_job_finishes(store, status):
     assert (await _acquire(store, "other", kind=FileFenceKind.METADATA)).holder_id == "other"
 
 
+async def _seed_queue_attempt(store, job_id, attempt):
+    await store.pool.execute(
+        """
+        INSERT INTO jobs (id, status, partition, file_id, lane, attempt, lease_owner, lease_expires_at)
+        VALUES ($1, 'SERIALIZING', $2, $3, 'cpu', $4, 'worker-old', clock_timestamp() + interval '1 hour')
+        """,
+        job_id,
+        PARTITION,
+        FILE_ID,
+        attempt,
+    )
+
+
 async def test_catalog_write_rejects_stale_queue_attempt(store):
     job_id = uuid.uuid4().hex
-    await store.job_repo.upsert_job(
-        IndexationJob(
-            id=job_id,
-            status=DocumentStatus.SERIALIZING,
-            partition=PARTITION,
-            file_id=FILE_ID,
-            lane="cpu",
-            attempt=2,
-            lease_owner="worker-old",
-        )
-    )
+    await _seed_queue_attempt(store, job_id, 2)
     await _acquire(store, job_id)
     await store.pool.execute(
         "UPDATE jobs SET attempt = 3, lease_owner = 'worker-new', lease_expires_at = now() + interval '90 seconds' WHERE id = $1",
@@ -220,17 +226,7 @@ async def test_catalog_write_rejects_stale_queue_attempt(store):
 async def test_catalog_update_rejects_stale_queue_attempt(store):
     job_id = uuid.uuid4().hex
     await store.document_repo.add_file_to_partition(FILE_ID, PARTITION, file_metadata={"old": True})
-    await store.job_repo.upsert_job(
-        IndexationJob(
-            id=job_id,
-            status=DocumentStatus.SERIALIZING,
-            partition=PARTITION,
-            file_id=FILE_ID,
-            lane="cpu",
-            attempt=2,
-            lease_owner="worker-old",
-        )
-    )
+    await _seed_queue_attempt(store, job_id, 2)
     await _acquire(store, job_id)
     await store.pool.execute(
         "UPDATE jobs SET attempt = 3, lease_owner = 'worker-new', lease_expires_at = now() + interval '90 seconds' WHERE id = $1",
@@ -260,18 +256,7 @@ async def test_catalog_commit_holds_attempt_identity_until_its_write_commits(sto
     suffix = uuid.uuid4().hex[:12]
     function_name = f"queue_commit_gate_{suffix}"
     trigger_name = f"queue_commit_gate_{suffix}"
-    await store.job_repo.upsert_job(
-        IndexationJob(
-            id=job_id,
-            status=DocumentStatus.SERIALIZING,
-            partition=PARTITION,
-            file_id=FILE_ID,
-            lane="cpu",
-            attempt=1,
-            lease_owner="worker-old",
-            lease_expires_at=datetime.now(UTC) + timedelta(hours=1),
-        )
-    )
+    await _seed_queue_attempt(store, job_id, 1)
     await _acquire(store, job_id)
     await store.pool.execute(
         f"""

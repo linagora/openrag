@@ -107,13 +107,18 @@ class StageEventWriter:
         self._summary_overflow_markers: OrderedDict[str, StageProgressSummary] = OrderedDict()
         self._inflight_event_task_ids: set[str] = set()
         self._inflight_summary_task_ids: set[str] = set()
+        self._abandoned_inflight_attempts: set[tuple[str, int]] = set()
+        self._inflight_attempts: set[tuple[str, int]] = set()
         self._summary_capacity_ready = asyncio.Event()
         self._summary_capacity_ready.set()
         self._live_pending: OrderedDict[str, StageProgressWorkerSnapshot] = OrderedDict()
         self._trackers: dict[str, StageTracker] = {}
+        self._attempt_owners: dict[tuple[str, int], str] = {}
+        self._terminal_owners: dict[str, str] = {}
         self._terminal: OrderedDict[str, tuple[float, StageProgressWorkerSnapshot]] = OrderedDict()
         self._acknowledged: OrderedDict[tuple[str, int], int] = OrderedDict()
         self._event_ready = asyncio.Event()
+        self._drain_changed = asyncio.Event()
         self._live_ready = asyncio.Event()
         self._closing = False
         self._writer_task: asyncio.Task[None] | None = None
@@ -128,6 +133,7 @@ class StageEventWriter:
         self._unacknowledged_terminal_evictions = 0
         self._pending_ack: OrderedDict[tuple[str, int], None] = OrderedDict()
         self._known_incomplete: OrderedDict[str, None] = OrderedDict()
+        self._incomplete_attempts: OrderedDict[tuple[str, int], None] = OrderedDict()
         self._single_event_timeouts: dict[UUID, int] = {}
 
     @property
@@ -180,6 +186,8 @@ class StageEventWriter:
 
     def register_tracker(self, tracker: StageTracker) -> None:
         self._trackers[tracker.task_id] = tracker
+        if tracker.worker_owner is not None:
+            self._attempt_owners[(tracker.task_id, tracker.attempt)] = tracker.worker_owner
         self._ensure_started()
 
     async def wait_for_summary_capacity(self) -> None:
@@ -268,17 +276,62 @@ class StageEventWriter:
         tracker.finish_task()
         self._trackers.pop(tracker.task_id, None)
         snapshot = tracker.snapshot()
+        if tracker.worker_owner is not None:
+            self._attempt_owners[(tracker.task_id, tracker.attempt)] = tracker.worker_owner
+            self._terminal_owners[tracker.task_id] = tracker.worker_owner
         self._put_live(snapshot)
         self._terminal[tracker.task_id] = (self._monotonic() + self._terminal_ttl, snapshot)
         self._terminal.move_to_end(tracker.task_id)
-        if (
-            snapshot.summary.expected_final_sequence is not None
-            and self._acknowledged.get((tracker.task_id, snapshot.summary.attempt), 0)
-            < snapshot.summary.expected_final_sequence
-        ):
-            self._track_pending_ack((tracker.task_id, snapshot.summary.attempt))
+        # The final summary itself must be persisted even when no stage event
+        # was emitted and its expected sequence is zero.
+        self._track_pending_ack((tracker.task_id, snapshot.summary.attempt))
+        self._event_ready.set()
         self._expire_terminal()
         self._refresh_metrics()
+
+    async def drain_task(self, task_id: str, attempt: int) -> bool:
+        """Wait until this attempt's final summary is persisted or known incomplete."""
+        key = (task_id, attempt)
+        self._ensure_started()
+        self._event_ready.set()
+        deadline = asyncio.get_running_loop().time() + 10.0
+        while self._attempt_has_pending_writes(key):
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                if key in self._inflight_attempts:
+                    self._abandoned_inflight_attempts.add(key)
+                self._discard_conflicted_attempt(task_id, attempt, (), ())
+                logger.warning("Stage history drain timed out", task_id=task_id, attempt=attempt)
+                return False
+            self._drain_changed.clear()
+            self._event_ready.set()
+            try:
+                await asyncio.wait_for(self._drain_changed.wait(), timeout=min(remaining, self._flush_interval))
+            except TimeoutError:
+                pass
+        self._forget_drained_owner(key)
+        self._refresh_metrics()
+        return key not in self._incomplete_attempts
+
+    def _attempt_has_pending_writes(self, key: tuple[str, int]) -> bool:
+        task_id, attempt = key
+        summaries = (self._summaries.get(task_id), self._summary_overflow_markers.get(task_id))
+        return (
+            key in self._pending_ack
+            or key in self._inflight_attempts
+            or any(summary is not None and summary.attempt == attempt for summary in summaries)
+            or any(event.task_id == task_id and event.attempt == attempt for event in self._events)
+        )
+
+    def _forget_drained_owner(self, key: tuple[str, int]) -> None:
+        task_id, attempt = key
+        tracker = self._trackers.get(task_id)
+        if key not in self._attempt_owners or (tracker is not None and tracker.attempt == attempt):
+            return
+        if not self._attempt_has_pending_writes(key):
+            owner = self._attempt_owners.pop(key)
+            if self._terminal_owners.get(task_id) == owner:
+                self._terminal_owners.pop(task_id, None)
 
     async def sample_active_once(self) -> None:
         """Publish one elapsed sample per active invocation without DB events."""
@@ -508,10 +561,15 @@ class StageEventWriter:
         expected = snapshot.summary.expected_final_sequence
         key = (task_id, snapshot.summary.attempt)
         persisted = self._acknowledged.get(key, 0)
-        if expected is not None and (persisted < expected or snapshot.summary.known_loss):
+        if snapshot.summary.known_loss or (expected is not None and persisted < expected):
             self._unacknowledged_terminal_evictions += 1
+            self._incomplete_attempts[key] = None
+            self._incomplete_attempts.move_to_end(key)
+            while len(self._incomplete_attempts) > self._queue_capacity + self._terminal_capacity:
+                self._incomplete_attempts.popitem(last=False)
         self._pending_ack.pop(key, None)
         self._acknowledged.pop(key, None)
+        self._drain_changed.set()
 
     async def _run_writer(self) -> None:
         while True:
@@ -546,6 +604,9 @@ class StageEventWriter:
                         break
             summaries = list(summaries_by_task.values())
             self._inflight_summary_task_ids.update(summaries_by_task)
+            inflight_attempts = {(event.task_id, event.attempt) for event in events}
+            inflight_attempts.update((summary.task_id, summary.attempt) for summary in summaries)
+            self._inflight_attempts.update(inflight_attempts)
             self._refresh_summary_capacity()
             try:
                 if events or summaries:
@@ -559,6 +620,11 @@ class StageEventWriter:
             finally:
                 self._inflight_event_task_ids.difference_update(inflight_event_task_ids)
                 self._inflight_summary_task_ids.difference_update(summaries_by_task)
+                self._inflight_attempts.difference_update(inflight_attempts)
+                self._abandoned_inflight_attempts.difference_update(inflight_attempts)
+                for key in inflight_attempts:
+                    self._forget_drained_owner(key)
+                self._drain_changed.set()
                 self._refresh_summary_capacity()
             self._refresh_metrics()
             self._expire_terminal()
@@ -687,8 +753,20 @@ class StageEventWriter:
                         expected is None or row.persisted_through_sequence >= expected
                     ):
                         self._pending_ack.pop(key, None)
-                for task_id in result.conflicted_task_ids:
-                    self._remember_incomplete(task_id)
+                conflicted_attempts = set(result.conflicted_attempts)
+                if not conflicted_attempts:
+                    conflicted_attempts = {
+                        (event.task_id, event.attempt)
+                        for event in events
+                        if event.task_id in result.conflicted_task_ids
+                    }
+                    conflicted_attempts.update(
+                        (summary.task_id, summary.attempt)
+                        for summary in summaries
+                        if summary.task_id in result.conflicted_task_ids
+                    )
+                for task_id, attempt in sorted(conflicted_attempts):
+                    self._discard_conflicted_attempt(task_id, attempt, events, summaries)
                 if result.permanent_failed_task_ids:
                     failed_task_ids = set(result.permanent_failed_task_ids)
                     self._write_failures += len(failed_task_ids)
@@ -700,19 +778,94 @@ class StageEventWriter:
                     )
                 for task_id in result.missing_parent_task_ids:
                     self._mark_snapshot_loss(task_id)
-                    dropped_events = sum(event.task_id == task_id for event in events)
-                    has_summary = any(summary.task_id == task_id for summary in summaries)
-                    self._dropped_events += dropped_events
-                    record_stage_event_drop("missing_parent", dropped_events or int(has_summary))
-                    self._remember_incomplete(task_id)
+                    self._discard_missing_parent_task(task_id, events, summaries)
             return True
 
     def _owners_for(self, task_ids: Sequence[str]) -> dict[str, str]:
-        return {
-            task_id: tracker.worker_owner
-            for task_id in set(task_ids)
-            if (tracker := self._trackers.get(task_id)) is not None and tracker.worker_owner is not None
-        }
+        owners: dict[str, str] = {}
+        for task_id in set(task_ids):
+            tracker = self._trackers.get(task_id)
+            owner = tracker.worker_owner if tracker is not None else None
+            if owner is None:
+                owner = self._terminal_owners.get(task_id)
+            if owner is not None:
+                owners[task_id] = owner
+        return owners
+
+    def _owners_for_attempts(
+        self,
+        events: Sequence[StageProgressEvent],
+        summaries: Sequence[StageProgressSummary],
+    ) -> dict[tuple[str, int], str]:
+        keys = {(event.task_id, event.attempt) for event in events}
+        keys.update((summary.task_id, summary.attempt) for summary in summaries)
+        return {key: self._attempt_owners[key] for key in keys if key in self._attempt_owners}
+
+    def _discard_conflicted_attempt(
+        self,
+        task_id: str,
+        attempt: int,
+        events: Sequence[StageProgressEvent],
+        summaries: Sequence[StageProgressSummary],
+    ) -> None:
+        key = (task_id, attempt)
+        batch_drops = sum(event.task_id == task_id and event.attempt == attempt for event in events)
+        retained = deque(event for event in self._events if (event.task_id, event.attempt) != key)
+        queued_drops = len(self._events) - len(retained)
+        self._events = retained
+        if self._summaries.get(task_id) is not None and self._summaries[task_id].attempt == attempt:
+            self._summaries.pop(task_id, None)
+        if (
+            self._summary_overflow_markers.get(task_id) is not None
+            and self._summary_overflow_markers[task_id].attempt == attempt
+        ):
+            self._summary_overflow_markers.pop(task_id, None)
+        self._dropped_events += batch_drops + queued_drops
+        if batch_drops + queued_drops:
+            record_stage_event_drop("conflict", batch_drops + queued_drops)
+        self._pending_ack.pop(key, None)
+        owner = self._attempt_owners.pop(key, None)
+        if owner is not None and self._terminal_owners.get(task_id) == owner:
+            self._terminal_owners.pop(task_id, None)
+        self._incomplete_attempts[key] = None
+        self._incomplete_attempts.move_to_end(key)
+        while len(self._incomplete_attempts) > self._queue_capacity + self._terminal_capacity:
+            self._incomplete_attempts.popitem(last=False)
+        self._remember_incomplete(task_id)
+        set_stage_event_queue_size(len(self._events))
+        self._drain_changed.set()
+
+    def _discard_missing_parent_task(
+        self,
+        task_id: str,
+        events: Sequence[StageProgressEvent],
+        summaries: Sequence[StageProgressSummary],
+    ) -> None:
+        """Stop waiting for durable history when its parent row is gone."""
+        keys = {(event.task_id, event.attempt) for event in events if event.task_id == task_id}
+        keys.update((summary.task_id, summary.attempt) for summary in summaries if summary.task_id == task_id)
+        keys.update(key for key in self._pending_ack if key[0] == task_id)
+        keys.update(key for key in self._attempt_owners if key[0] == task_id)
+        batch_drops = sum(event.task_id == task_id for event in events)
+        retained = deque(event for event in self._events if event.task_id != task_id)
+        queued_drops = len(self._events) - len(retained)
+        self._events = retained
+        for summaries_by_task in (self._summaries, self._summary_overflow_markers):
+            summaries_by_task.pop(task_id, None)
+        for key in keys:
+            self._pending_ack.pop(key, None)
+            self._attempt_owners.pop(key, None)
+            self._incomplete_attempts[key] = None
+            self._incomplete_attempts.move_to_end(key)
+        while len(self._incomplete_attempts) > self._queue_capacity + self._terminal_capacity:
+            self._incomplete_attempts.popitem(last=False)
+        self._terminal_owners.pop(task_id, None)
+        dropped = batch_drops + queued_drops
+        self._dropped_events += dropped
+        record_stage_event_drop("missing_parent", dropped or int(bool(keys)))
+        self._remember_incomplete(task_id)
+        set_stage_event_queue_size(len(self._events))
+        self._drain_changed.set()
 
     async def _write_progress(
         self,
@@ -722,9 +875,12 @@ class StageEventWriter:
     ) -> Any:
         task_ids = [event.task_id for event in events] + [summary.task_id for summary in summaries]
         owners = self._owners_for(task_ids)
+        attempt_owners = self._owners_for_attempts(events, summaries)
         kwargs: dict[str, Any] = {"events": events, "summaries": summaries}
         if owners:
             kwargs["worker_owners"] = owners
+        if attempt_owners:
+            kwargs["worker_attempt_owners"] = attempt_owners
         return await self._job_repo.write_stage_progress(**kwargs)
 
         return False
@@ -824,6 +980,8 @@ class StageEventWriter:
     ) -> None:
         # Events popped for an in-flight batch no longer occupy queue slots.
         # Put them ahead of newer transitions so retries preserve task order.
+        events = [event for event in events if (event.task_id, event.attempt) not in self._abandoned_inflight_attempts]
+        summaries = [row for row in summaries if (row.task_id, row.attempt) not in self._abandoned_inflight_attempts]
         queued_events = [*events, *self._events]
         retained_events = queued_events[: self._queue_capacity]
         dropped_events = queued_events[self._queue_capacity :]
@@ -906,6 +1064,10 @@ class StageEventWriter:
         affected_attempts.update((summary.task_id, summary.attempt) for summary in summaries)
         for key in affected_attempts:
             self._pending_ack.pop(key, None)
+            self._incomplete_attempts[key] = None
+            self._incomplete_attempts.move_to_end(key)
+        while len(self._incomplete_attempts) > self._queue_capacity + self._terminal_capacity:
+            self._incomplete_attempts.popitem(last=False)
         for task_id in {event.task_id for event in events} | {summary.task_id for summary in summaries}:
             self._mark_snapshot_loss(task_id)
             self._remember_incomplete(task_id)
@@ -1027,9 +1189,15 @@ class StageEventWriter:
         self._pending_ack[key] = None
         self._pending_ack.move_to_end(key)
         while len(self._pending_ack) > self._queue_capacity + self._terminal_capacity:
-            (task_id, _), _ = self._pending_ack.popitem(last=False)
+            (task_id, attempt), _ = self._pending_ack.popitem(last=False)
+            incomplete_key = (task_id, attempt)
+            self._incomplete_attempts[incomplete_key] = None
+            self._incomplete_attempts.move_to_end(incomplete_key)
+            while len(self._incomplete_attempts) > self._queue_capacity + self._terminal_capacity:
+                self._incomplete_attempts.popitem(last=False)
             self._remember_incomplete(task_id)
             record_stage_event_drop("summary_overflow")
+            self._drain_changed.set()
 
 
 def _summary_order(summary: StageProgressSummary) -> tuple[int, int, int]:

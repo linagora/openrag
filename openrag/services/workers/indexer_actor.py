@@ -5,7 +5,7 @@ import traceback
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from core.models.catalog import (
     FILE_FENCE_RENEW_INTERVAL_SECONDS,
@@ -32,6 +32,9 @@ from services.workers.stage_event_writer import StageEventWriter
 from services.workers.stage_tracker import StageTracker
 from services.workers.stages._common import run_with_optional_timeout
 from services.workers.stages.store import INDEXING_ATTEMPT_METADATA_KEY, INDEXING_TASK_ID_METADATA_KEY
+
+if TYPE_CHECKING:
+    from services.storage.originals import OriginalsCleaner
 
 logger = get_logger()
 
@@ -73,6 +76,7 @@ class IndexerWorker:
         stage_snapshot_sink: Any = None,
         stage_writer_max_active_tasks: int = 1,
         file_fence_repo: Any = None,
+        originals_cleaner: OriginalsCleaner | None = None,
     ) -> None:
         self._pipeline = pipeline
         self._tsm = task_state_manager
@@ -82,6 +86,7 @@ class IndexerWorker:
         self._collection = collection
         self._job_repo = job_repo
         self._file_fence_repo = file_fence_repo
+        self._originals_cleaner = originals_cleaner
         initialize_stage_writer_counters()
         self._stage_writer = (
             StageEventWriter(
@@ -99,8 +104,6 @@ class IndexerWorker:
         partition: str,
         file_id: str,
         holder_id: str | None,
-        queue_attempt: int | None = None,
-        queue_owner: str | None = None,
     ) -> None:
         """Free the file after its last write (#1430).
 
@@ -112,16 +115,43 @@ class IndexerWorker:
         if self._file_fence_repo is None or not holder_id or not file_id:
             return
         try:
-            release_kwargs = {"partition": partition, "file_id": file_id, "holder_id": holder_id}
-            if queue_attempt is not None and queue_owner is not None:
-                release_kwargs.update(queue_attempt=queue_attempt, queue_owner=queue_owner)
-            await self._file_fence_repo.release(**release_kwargs)
+            await self._file_fence_repo.release(partition=partition, file_id=file_id, holder_id=holder_id)
         except Exception as exc:  # noqa: BLE001 - the pool releases it again, and the lease expires
             logger.bind(file_id=file_id, partition=partition).warning(
                 "Failed to release the file fence", error=str(exc)
             )
 
-    async def keep_file_fence_alive(self, *, partition: str, file_id: str, holder_id: str | None) -> None:
+    async def settle_queue_job(
+        self,
+        *,
+        job_id: str,
+        attempt: int,
+        owner: str,
+        status: str,
+        error: str | None = None,
+    ) -> bool:
+        """Settle a queue outcome only while the durable claim is still live."""
+        if self._job_repo is None:
+            return False
+        return bool(
+            await self._job_repo.settle_job(
+                job_id=job_id,
+                attempt=attempt,
+                owner=owner,
+                status=status,
+                error=error,
+            )
+        )
+
+    async def keep_file_fence_alive(
+        self,
+        *,
+        partition: str,
+        file_id: str,
+        holder_id: str | None,
+        queue_attempt: int | None = None,
+        queue_owner: str | None = None,
+    ) -> None:
         """Renew this task's fence while the worker runs it (#1430).
 
         The pool renews it too, but only while the pool actor lives; this
@@ -133,9 +163,15 @@ class IndexerWorker:
         while True:
             await asyncio.sleep(FILE_FENCE_RENEW_INTERVAL_SECONDS)
             try:
-                renewed = await self._file_fence_repo.renew(
-                    partition=partition, file_id=file_id, holder_id=holder_id, ttl_seconds=FILE_FENCE_TTL_SECONDS
-                )
+                renew_kwargs = {
+                    "partition": partition,
+                    "file_id": file_id,
+                    "holder_id": holder_id,
+                    "ttl_seconds": FILE_FENCE_TTL_SECONDS,
+                }
+                if queue_attempt is not None and queue_owner is not None:
+                    renew_kwargs.update(queue_attempt=queue_attempt, queue_owner=queue_owner)
+                renewed = await self._file_fence_repo.renew(**renew_kwargs)
             except Exception as exc:  # noqa: BLE001 - the next round retries, and the lease outlasts three misses
                 logger.bind(file_id=file_id, partition=partition).warning(
                     "Failed to renew the file fence; retrying.", error=str(exc)
@@ -167,6 +203,7 @@ class IndexerWorker:
         partition: str,
         metadata: dict[str, Any],
         user: dict[str, Any] | None,
+        queue_attempt: int | None = None,
     ) -> None:
         """Stamp the durable row with the moment the task left the queue.
 
@@ -175,7 +212,7 @@ class IndexerWorker:
         queued-to-running transition, and ``started_at`` is what makes queue
         wait separable from service time.
         """
-        if self._job_repo is None:
+        if self._job_repo is None or queue_attempt is not None:
             return
         try:
             await self._job_repo.upsert_job(
@@ -239,6 +276,8 @@ class IndexerWorker:
         on_failure_report: Callable[[], None] | None = None,
         fence_holder_id: str | None = None,
         before_success: Callable[[], Awaitable[None]] | None = None,
+        queue_attempt: int | None = None,
+        queue_owner: str | None = None,
     ) -> dict[str, Any]:
         """Run one file through the indexing pipeline.
 
@@ -262,9 +301,14 @@ class IndexerWorker:
         run fails like any other.
         """
         file_id = metadata.get("file_id", "")
+        if (queue_attempt is None) != (queue_owner is None):
+            raise ValueError("Queue attempt and owner must be supplied together.")
+        if queue_attempt is not None and (queue_attempt < 1 or fence_holder_id != task_id):
+            raise ValueError("Queue work requires a positive claim attempt and its job ID as fence holder.")
         log = logger.bind(file_id=file_id, partition=partition, task_id=task_id)
         row: dict[str, Any] | None = None
         catalog_written = False
+        catalog_commit_checked = queue_attempt is None
         stage_tracker: StageTracker | None = None
         stage_tracker_finalization_attempted = False
 
@@ -281,30 +325,52 @@ class IndexerWorker:
         try:
             if self._stage_writer is not None:
                 await self._stage_writer.wait_for_summary_capacity()
+
             # Inside the try so a TaskStateManager outage here still reaches
             # the except block below and sends the error callback.
-            accepted = await retry_idempotent_ray_actor_method(
-                lambda: self._tsm.set_state.remote(task_id, "SERIALIZING"),
-                task_description=f"set_state({task_id}, SERIALIZING)",
-            )
+            async def mark_serializing() -> Any:
+                return await retry_idempotent_ray_actor_method(
+                    lambda: self._tsm.set_state.remote(task_id, "SERIALIZING"),
+                    task_description=f"set_state({task_id}, SERIALIZING)",
+                )
+
+            if queue_attempt is not None and queue_owner is not None:
+                run_guarded = getattr(self._document_repo, "run_with_live_queue_attempt", None)
+                if not callable(run_guarded):
+                    raise RuntimeError("Queue workers require durable attempt validation before starting.")
+                accepted = await run_guarded(
+                    job_id=task_id,
+                    partition=partition,
+                    file_id=file_id,
+                    attempt=queue_attempt,
+                    owner=queue_owner,
+                    operation=mark_serializing,
+                )
+            else:
+                accepted = await mark_serializing()
             if accepted is False:
                 raise _TaskCancelledBeforeStart
             stage_tracker = StageTracker(
                 task_id,
-                attempt=int(metadata.get("attempt", 1)),
-                worker_owner=metadata.get("lease_owner"),
+                attempt=queue_attempt or 1,
+                worker_owner=queue_owner,
                 deliver=self._stage_writer.publish if self._stage_writer is not None else None,
             )
             if self._stage_writer is not None:
                 self._stage_writer.register_tracker(stage_tracker)
-            await self._record_started(task_id, partition=partition, metadata=metadata, user=user)
-            queue_attempt = metadata.get("attempt")
-            queue_owner = metadata.get("lease_owner")
+            await self._record_started(
+                task_id,
+                partition=partition,
+                metadata=metadata,
+                user=user,
+                queue_attempt=queue_attempt,
+            )
             commit = None
             if queue_attempt is not None and queue_owner is not None and self._document_repo is not None:
                 get_commit = getattr(self._document_repo, "get_queue_catalog_commit", None)
                 if callable(get_commit):
                     commit = await get_commit(file_id, partition)
+                    catalog_commit_checked = True
 
             if commit is not None and commit["indexed_by_job"] == task_id:
                 if int(commit["indexed_by_attempt"]) > int(queue_attempt):
@@ -321,6 +387,23 @@ class IndexerWorker:
                 }
                 degraded_stages = normalize_degraded_stages(row["degraded_stages"])
                 catalog_written = True
+                await _publish_committed_queue_vectors(
+                    doc_repo=self._document_repo,
+                    vector_store=self._vector_store or getattr(self._pipeline, "vector_store", None),
+                    collection=self._collection,
+                    partition=partition,
+                    file_id=file_id,
+                    task_id=task_id,
+                    attempt=int(commit["indexed_by_attempt"]),
+                    queue_attempt=queue_attempt,
+                    queue_owner=queue_owner,
+                )
+                await _replay_pending_queue_vector_cleanups(
+                    doc_repo=self._document_repo,
+                    vector_store=self._vector_store or getattr(self._pipeline, "vector_store", None),
+                    job_id=task_id,
+                    attempt=int(commit["indexed_by_attempt"]),
+                )
                 await _cleanup_abandoned_queue_vectors(
                     vector_store=self._vector_store or getattr(self._pipeline, "vector_store", None),
                     collection=self._collection,
@@ -375,6 +458,17 @@ class IndexerWorker:
                 degraded_stages = normalize_degraded_stages(row.get("degraded_stages"))
 
                 if self._document_repo is not None:
+                    cleaner = self._originals_cleaner
+                    replaced_source = (
+                        await cleaner.source_of(file_id, partition) if replace and cleaner is not None else None
+                    )
+                    cleanup_ids = row.get(REPLACE_OLD_CHUNK_IDS_ROW_KEY)
+                    queue_cleanup = None
+                    if queue_attempt is not None and isinstance(cleanup_ids, list) and cleanup_ids:
+                        queue_cleanup = {
+                            "collection": row.get(REPLACE_OLD_CHUNK_COLLECTION_ROW_KEY) or self._collection,
+                            "chunk_ids": cleanup_ids,
+                        }
                     wrote_catalog = await _write_catalog_record(
                         doc_repo=self._document_repo,
                         task_id=task_id,
@@ -391,15 +485,39 @@ class IndexerWorker:
                         degraded_stages=degraded_stages,
                         fence_holder_id=fence_holder_id,
                         indexed_topic_tags=list(row.get("topic_tags") or []),
+                        queue_attempt=queue_attempt,
+                        queue_owner=queue_owner,
+                        queue_vector_cleanup=queue_cleanup,
                     )
                     if not wrote_catalog:
                         raise RuntimeError("Catalog row was not written after vector indexing")
                     catalog_written = True
-                    await _delete_replaced_chunks_after_catalog(
-                        vector_store=self._vector_store or getattr(self._pipeline, "vector_store", None),
-                        row=row,
-                        timeout=getattr(getattr(self._pipeline, "timeouts", None), "store", None),
-                    )
+                    if queue_attempt is not None and queue_owner is not None:
+                        await _publish_committed_queue_vectors(
+                            doc_repo=self._document_repo,
+                            vector_store=self._vector_store or getattr(self._pipeline, "vector_store", None),
+                            collection=self._collection,
+                            partition=partition,
+                            file_id=file_id,
+                            task_id=task_id,
+                            attempt=queue_attempt,
+                            queue_attempt=queue_attempt,
+                            queue_owner=queue_owner,
+                        )
+                        await _replay_pending_queue_vector_cleanups(
+                            doc_repo=self._document_repo,
+                            vector_store=self._vector_store or getattr(self._pipeline, "vector_store", None),
+                            job_id=task_id,
+                            attempt=queue_attempt,
+                        )
+                    else:
+                        await _delete_replaced_chunks_after_catalog(
+                            vector_store=self._vector_store or getattr(self._pipeline, "vector_store", None),
+                            row=row,
+                            timeout=getattr(getattr(self._pipeline, "timeouts", None), "store", None),
+                        )
+                    if cleaner is not None and replaced_source is not None:
+                        await cleaner.delete_unreferenced([replaced_source])
             _safe_stage_tracker_call(stage_tracker, "set_phase", StageTaskPhase.FINALIZING)
             if self._topic_tag_repo is not None:
                 await _replace_topic_tags_if_needed(
@@ -409,39 +527,46 @@ class IndexerWorker:
                     partition=partition,
                     indexation_config=indexation_config,
                     task_id=task_id,
+                    queue_attempt=queue_attempt,
+                    queue_owner=queue_owner,
                 )
             if before_success is not None:
                 await before_success()
-            await self.release_file_fence(
-                partition=partition,
-                file_id=file_id,
-                holder_id=fence_holder_id,
-                queue_attempt=int(queue_attempt) if queue_attempt is not None and queue_owner is not None else None,
-                queue_owner=str(queue_owner) if queue_attempt is not None and queue_owner is not None else None,
-            )
             finish_stage_tracker_once()
-            completion_outcome = await retry_idempotent_ray_actor_method(
-                lambda: self._tsm.complete_with_degraded_stages.remote(task_id, degraded_stages),
-                task_description=f"complete_with_degraded_stages({task_id})",
-            )
-            if completion_outcome == "missing":
-                await self._record_completed(
-                    task_id,
-                    partition=partition,
-                    metadata=metadata,
-                    user=user,
-                    degraded_stages=degraded_stages,
+            if queue_attempt is not None and queue_owner is not None:
+                if self._stage_writer is not None:
+                    await self._stage_writer.drain_task(task_id, queue_attempt)
+                if not await self.settle_queue_job(
+                    job_id=task_id,
+                    attempt=queue_attempt,
+                    owner=queue_owner,
+                    status="COMPLETED",
+                ):
+                    raise FileFenceLostError(task_id, "queue-attempt")
+            else:
+                await self.release_file_fence(partition=partition, file_id=file_id, holder_id=fence_holder_id)
+                completion_outcome = await retry_idempotent_ray_actor_method(
+                    lambda: self._tsm.complete_with_degraded_stages.remote(task_id, degraded_stages),
+                    task_description=f"complete_with_degraded_stages({task_id})",
                 )
-                log.warning("Task receipt was missing after the catalog commit; durable history was repaired")
-            elif completion_outcome == "cancelled":
-                log.info("Task was cancelled after the catalog commit; suppressing terminal callback")
-                return {
-                    "stored_count": row.get("stored_count", 0),
-                    "stage": row.get("stage", ""),
-                    "degraded_stages": degraded_stages,
-                }
-            elif completion_outcome != "completed":
-                raise RuntimeError(f"Task state manager rejected completion for task {task_id}")
+                if completion_outcome == "missing":
+                    await self._record_completed(
+                        task_id,
+                        partition=partition,
+                        metadata=metadata,
+                        user=user,
+                        degraded_stages=degraded_stages,
+                    )
+                    log.warning("Task receipt was missing after the catalog commit; durable history was repaired")
+                elif completion_outcome == "cancelled":
+                    log.info("Task was cancelled after the catalog commit; suppressing terminal callback")
+                    return {
+                        "stored_count": row.get("stored_count", 0),
+                        "stage": row.get("stage", ""),
+                        "degraded_stages": degraded_stages,
+                    }
+                elif completion_outcome != "completed":
+                    raise RuntimeError(f"Task state manager rejected completion for task {task_id}")
         except _TaskCancelledBeforeStart:
             # The TSM already told us this task is fenced/cancelled — no need to
             # ask it again, and a cancellation must not fire an error callback.
@@ -460,38 +585,55 @@ class IndexerWorker:
                         metadata=metadata,
                         partition=partition,
                         task_id=task_id,
+                        queue_attempt=queue_attempt,
                     )
-                await self.release_file_fence(
-                    partition=partition,
-                    file_id=file_id,
-                    holder_id=fence_holder_id,
-                    queue_attempt=(
-                        int(metadata["attempt"])
-                        if metadata.get("attempt") is not None and metadata.get("lease_owner") is not None
-                        else None
-                    ),
-                    queue_owner=(
-                        str(metadata["lease_owner"])
-                        if metadata.get("attempt") is not None and metadata.get("lease_owner") is not None
-                        else None
-                    ),
-                )
                 tb = traceback.format_exc()
                 if on_failure_report is not None:
                     on_failure_report()
-                try:
-                    was_failed = await retry_idempotent_ray_actor_method(
-                        lambda: submit_task_failure(
-                            self._tsm,
-                            task_id,
-                            tb,
-                            error_reason,
-                        ),
-                        task_description=f"set_failed_if_not_cancelled({task_id})",
-                    )
-                except Exception:
-                    # TSM still unreachable: treat as failed so the callback still fires.
-                    was_failed = True
+                if queue_attempt is not None and queue_owner is not None:
+                    if self._stage_writer is not None:
+                        await self._stage_writer.drain_task(task_id, queue_attempt)
+                    # Once the catalog commit exists, leave the claim for expiry
+                    # recovery to finish its durable vector and tag cleanup.
+                    was_failed = False
+                    if catalog_commit_checked and not catalog_written:
+                        settled = await self.settle_queue_job(
+                            job_id=task_id,
+                            attempt=queue_attempt,
+                            owner=queue_owner,
+                            status="FAILED",
+                            error=tb,
+                        )
+                        if settled:
+                            try:
+                                was_failed = await retry_idempotent_ray_actor_method(
+                                    lambda: submit_task_failure(
+                                        self._tsm,
+                                        task_id,
+                                        tb,
+                                        error_reason,
+                                    ),
+                                    task_description=f"set_failed_if_not_cancelled({task_id})",
+                                )
+                            except Exception:
+                                # Durable queue settlement is authoritative; a
+                                # TSM outage cannot turn a stale claim into failure.
+                                was_failed = True
+                else:
+                    await self.release_file_fence(partition=partition, file_id=file_id, holder_id=fence_holder_id)
+                    try:
+                        was_failed = await retry_idempotent_ray_actor_method(
+                            lambda: submit_task_failure(
+                                self._tsm,
+                                task_id,
+                                tb,
+                                error_reason,
+                            ),
+                            task_description=f"set_failed_if_not_cancelled({task_id})",
+                        )
+                    except Exception:
+                        # TSM still unreachable: preserve the legacy callback behavior.
+                        was_failed = True
             except asyncio.CancelledError:
                 log_interrupted_failure(log, exc, error_reason)
                 raise
@@ -578,6 +720,9 @@ async def _write_catalog_record(
     degraded_stages: list[str] | None = None,
     fence_holder_id: str | None = None,
     indexed_topic_tags: list[str] | None = None,
+    queue_attempt: int | None = None,
+    queue_owner: str | None = None,
+    queue_vector_cleanup: dict[str, Any] | None = None,
 ) -> bool:
     """Record an indexed file in the catalog, which is what makes it visible.
 
@@ -597,9 +742,12 @@ async def _write_catalog_record(
         config_kwargs["embedder_fingerprint"] = embedder_fingerprint
     if fence_holder_id is not None:
         config_kwargs["fence_holder_id"] = fence_holder_id
-    if metadata.get("attempt") is not None and metadata.get("lease_owner") is not None:
-        config_kwargs["queue_attempt"] = int(metadata["attempt"])
-        config_kwargs["queue_owner"] = str(metadata["lease_owner"])
+    if (queue_attempt is None) != (queue_owner is None):
+        raise ValueError("Queue attempt and owner must be supplied together.")
+    if queue_attempt is not None and queue_owner is not None:
+        config_kwargs["queue_attempt"] = queue_attempt
+        config_kwargs["queue_owner"] = queue_owner
+        config_kwargs["queue_vector_cleanup"] = queue_vector_cleanup
         config_kwargs["indexed_topic_tags"] = list(indexed_topic_tags or [])
     if replace:
         return await doc_repo.update_file_in_partition(
@@ -639,6 +787,7 @@ async def _cleanup_indexed_vectors(
     metadata: dict[str, Any],
     partition: str,
     task_id: str,
+    queue_attempt: int | None = None,
 ) -> None:
     file_id = metadata.get("file_id")
     if vector_store is None or not file_id or not task_id:
@@ -650,8 +799,8 @@ async def _cleanup_indexed_vectors(
                 "file_id": file_id,
                 INDEXING_TASK_ID_METADATA_KEY: str(task_id),
             }
-            if metadata.get("attempt") is not None:
-                filters[INDEXING_ATTEMPT_METADATA_KEY] = int(metadata["attempt"])
+            if queue_attempt is not None:
+                filters[INDEXING_ATTEMPT_METADATA_KEY] = queue_attempt
             await vector_store.delete_by_filter(filters)
     except Exception:
         # Preserve the original indexing failure. A later file delete still runs
@@ -691,6 +840,70 @@ async def _cleanup_abandoned_queue_vectors(
         raise RuntimeError("Could not clean vectors from abandoned queue attempts") from exc
 
 
+async def _publish_committed_queue_vectors(
+    *,
+    doc_repo: Any,
+    vector_store: Any,
+    collection: str,
+    partition: str,
+    file_id: str,
+    task_id: str,
+    attempt: int,
+    queue_attempt: int,
+    queue_owner: str,
+) -> int:
+    if doc_repo is None or vector_store is None:
+        raise RuntimeError("Queue catalog recovery requires its document and vector stores.")
+    run_guarded = getattr(doc_repo, "run_with_live_queue_attempt", None)
+    publish = getattr(vector_store, "publish_staged_attempt", None)
+    if not callable(run_guarded) or not callable(publish):
+        raise RuntimeError("Queue vector publication is not supported by the configured repositories.")
+
+    async def publish_attempt() -> int:
+        return await publish(
+            partition=partition,
+            file_id=file_id,
+            task_id=task_id,
+            attempt=attempt,
+            collection=collection,
+        )
+
+    return int(
+        await run_guarded(
+            job_id=task_id,
+            partition=partition,
+            file_id=file_id,
+            attempt=queue_attempt,
+            owner=queue_owner,
+            operation=publish_attempt,
+        )
+    )
+
+
+async def _replay_pending_queue_vector_cleanups(
+    *,
+    doc_repo: Any,
+    vector_store: Any,
+    job_id: str,
+    attempt: int,
+) -> int:
+    get_pending = getattr(doc_repo, "get_pending_queue_vector_cleanups", None)
+    complete = getattr(doc_repo, "complete_queue_vector_cleanup", None)
+    if not callable(get_pending) or not callable(complete):
+        raise RuntimeError("Queue vector cleanup journal is not available.")
+    cleanups = await get_pending(job_id=job_id, attempt=attempt)
+    removed = 0
+    for cleanup in cleanups:
+        collection = cleanup["collection_name"]
+        chunk_ids = cleanup["chunk_ids"]
+        if vector_store is None:
+            raise RuntimeError("Cannot replay queue vector cleanup without a vector store.")
+        if await vector_store.collection_exists(collection):
+            removed += int(await vector_store.delete(chunk_ids, collection))
+        await complete(int(cleanup["id"]))
+    return removed
+
+
 async def _delete_replaced_chunks_after_catalog(
     *,
     vector_store: Any,
@@ -719,6 +932,8 @@ async def _replace_topic_tags_if_needed(
     partition: str,
     indexation_config: dict[str, Any] | None,
     task_id: str,
+    queue_attempt: int | None = None,
+    queue_owner: str | None = None,
 ) -> None:
     file_id = metadata.get("file_id", "")
     if not file_id:
@@ -737,10 +952,8 @@ async def _replace_topic_tags_if_needed(
         raise TypeError("topic_tags must be a list of strings")
 
     tags = [tag for tag in raw_tags if isinstance(tag, str) and tag.strip()]
-    attempt = metadata.get("attempt")
-    owner = metadata.get("lease_owner")
     replace_for_attempt = getattr(topic_tag_repo, "replace_for_queue_attempt", None)
-    if attempt is not None and owner is not None:
+    if queue_attempt is not None and queue_owner is not None:
         if not callable(replace_for_attempt):
             raise RuntimeError("Queue topic-tag writes require attempt-fenced persistence")
         replaced = await replace_for_attempt(
@@ -748,8 +961,8 @@ async def _replace_topic_tags_if_needed(
             partition=partition,
             tags=tags,
             job_id=task_id,
-            attempt=int(attempt),
-            owner=str(owner),
+            attempt=queue_attempt,
+            owner=queue_owner,
         )
         if not replaced:
             raise FileFenceLostError(task_id, "queue-attempt")

@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from core.config.model_endpoints import DEFAULT_ENDPOINT_ALIAS, embedder_fingerprint
@@ -105,6 +105,40 @@ async def _require_live_queue_attempt(conn: asyncpg.Connection, job_id: str, att
         raise FileFenceLostError(job_id, "queue-attempt")
 
 
+async def _persist_queue_vector_cleanup(
+    conn: asyncpg.Connection,
+    *,
+    job_id: str,
+    attempt: int,
+    partition: str,
+    file_id: str,
+    cleanup: Mapping[str, Any] | None,
+) -> None:
+    if not cleanup:
+        return
+    raw_ids = cleanup.get("chunk_ids")
+    if not isinstance(raw_ids, list):
+        raise ValueError("Queue vector cleanup requires a list of chunk IDs.")
+    chunk_ids = list(dict.fromkeys(str(chunk_id) for chunk_id in raw_ids if chunk_id is not None))
+    if not chunk_ids:
+        return
+    collection = cleanup.get("collection") or "default"
+    await conn.execute(
+        """
+        INSERT INTO queue_vector_cleanups (
+            job_id, attempt, partition_name, file_id, collection_name, chunk_ids
+        ) VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+        ON CONFLICT (job_id, attempt) DO NOTHING
+        """,
+        job_id,
+        attempt,
+        partition,
+        file_id,
+        str(collection),
+        chunk_ids,
+    )
+
+
 async def _refuse_if_embedder_changed(
     conn: asyncpg.Connection,
     partition: str,
@@ -141,6 +175,16 @@ async def _refuse_if_embedder_changed(
             "kept. Index the file again.",
             code="EMBEDDER_CHANGED_DURING_INDEXING",
         )
+
+
+async def fetch_partition_sources(executor: asyncpg.Pool | asyncpg.Connection, partition: str) -> list[str]:
+    """The distinct ``source`` paths of a partition's files, read on ``executor``."""
+    rows = await executor.fetch(
+        "SELECT DISTINCT file_metadata ->> 'source' AS source FROM files "
+        "WHERE partition_name = $1 AND file_metadata ->> 'source' IS NOT NULL",
+        partition,
+    )
+    return [row["source"] for row in rows]
 
 
 class PgDocumentRepository(DocumentRepository):
@@ -475,6 +519,21 @@ class PgDocumentRepository(DocumentRepository):
             "indexed_at": indexed_at.isoformat() if indexed_at else None,
         }
 
+    async def referenced_sources(self, sources: Iterable[str]) -> set[str]:
+        wanted = sorted({source for source in sources if source})
+        if not wanted:
+            return set()
+        # Matches the ``ix_files_source`` expression, so the lookup is an index scan.
+        rows = await self.pool.fetch(
+            "SELECT DISTINCT file_metadata ->> 'source' AS source FROM files "
+            "WHERE file_metadata ->> 'source' = ANY($1::text[])",
+            wanted,
+        )
+        return {row["source"] for row in rows}
+
+    async def list_partition_sources(self, partition: str) -> list[str]:
+        return await fetch_partition_sources(self.pool, partition)
+
     async def get_queue_catalog_commit(self, file_id: str, partition: str) -> dict[str, Any] | None:
         """Return the queue job and attempt that committed the catalog row."""
         row = await self.pool.fetchrow(
@@ -490,6 +549,43 @@ class PgDocumentRepository(DocumentRepository):
         if row is None or row["indexed_by_job"] is None or row["indexed_by_attempt"] is None:
             return None
         return dict(row)
+
+    async def get_pending_queue_vector_cleanups(self, *, job_id: str, attempt: int) -> list[dict[str, Any]]:
+        rows = await self.pool.fetch(
+            """
+            SELECT id, partition_name, file_id, collection_name, chunk_ids
+              FROM queue_vector_cleanups
+             WHERE job_id = $1 AND attempt = $2
+             ORDER BY id
+            """,
+            job_id,
+            attempt,
+        )
+        return [dict(row) for row in rows]
+
+    async def complete_queue_vector_cleanup(self, cleanup_id: int) -> bool:
+        deleted = await self.pool.fetchval(
+            "DELETE FROM queue_vector_cleanups WHERE id = $1 RETURNING 1",
+            cleanup_id,
+        )
+        return bool(deleted)
+
+    async def run_with_live_queue_attempt(
+        self,
+        *,
+        job_id: str,
+        partition: str,
+        file_id: str,
+        attempt: int,
+        owner: str,
+        operation: Callable[[], Awaitable[Any]],
+    ) -> Any:
+        """Run an external commit while replacement and settlement are fenced out."""
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                await _require_file_fence(conn, partition, file_id, job_id)
+                await _require_live_queue_attempt(conn, job_id, attempt, owner)
+                return await operation()
 
     async def get_indexation_config(self, file_id: str, partition: str) -> dict[str, Any] | None:
         config = await self.pool.fetchval(
@@ -695,6 +791,7 @@ class PgDocumentRepository(DocumentRepository):
         fence_holder_id: str | None = None,
         queue_attempt: int | None = None,
         queue_owner: str | None = None,
+        queue_vector_cleanup: Mapping[str, Any] | None = None,
         indexed_topic_tags: list[str] | None = None,
     ) -> bool:
         """TODO(phase-9): remove. Mirror of legacy ``add_file_to_partition``.
@@ -822,6 +919,15 @@ class PgDocumentRepository(DocumentRepository):
                     f"INSERT INTO files ({', '.join(columns)}) VALUES ({placeholders})",
                     *values,
                 )
+                if queue_attempt is not None and fence_holder_id is not None:
+                    await _persist_queue_vector_cleanup(
+                        conn,
+                        job_id=fence_holder_id,
+                        attempt=queue_attempt,
+                        partition=partition,
+                        file_id=file_id,
+                        cleanup=queue_vector_cleanup,
+                    )
                 if user_id is not None:
                     consumed = quota_reservation_id is not None and await conn.fetchval(
                         "DELETE FROM file_quota_reservations WHERE id = $1 AND user_id = $2 RETURNING 1",
@@ -979,6 +1085,7 @@ class PgDocumentRepository(DocumentRepository):
         fence_holder_id: str | None = None,
         queue_attempt: int | None = None,
         queue_owner: str | None = None,
+        queue_vector_cleanup: Mapping[str, Any] | None = None,
         indexed_topic_tags: list[str] | None = None,
     ) -> bool:
         """TODO(phase-9): remove. PUT-style in-place update.
@@ -1052,6 +1159,15 @@ class PgDocumentRepository(DocumentRepository):
                     if embedder_fingerprint is not None:
                         await _refuse_if_embedder_changed(conn, partition, embedder_fingerprint)
                     result = await conn.execute(sql, *params)
+                    if result.endswith(" 1") and queue_attempt is not None and fence_holder_id is not None:
+                        await _persist_queue_vector_cleanup(
+                            conn,
+                            job_id=fence_holder_id,
+                            attempt=queue_attempt,
+                            partition=partition,
+                            file_id=file_id,
+                            cleanup=queue_vector_cleanup,
+                        )
         return result.endswith(" 1")
 
     async def list_partition_files(

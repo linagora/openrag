@@ -51,6 +51,8 @@ SELECT partition_name, file_id, holder_kind, holder_id, acquired_at, expires_at
 # Each retry means the holder released the fence between the two statements;
 # a handful bounds a pathological loop without ever being reached in practice.
 _ACQUIRE_ATTEMPTS = 5
+# Coordinate inserts for a missing fence, where FOR UPDATE cannot lock a row.
+_CREATION_LOCK_KEY = "hashtextextended(json_build_array($1::text, $2::text)::text, 876326915)"
 
 
 class PgFileFenceRepository(FileFenceRepository):
@@ -78,9 +80,14 @@ class PgFileFenceRepository(FileFenceRepository):
         async with self.pool.acquire() as connection, connection.transaction(isolation="read_committed"):
             return await self._acquire_in_transaction(connection, args)
 
+    @staticmethod
+    async def try_lock_creation(connection: asyncpg.Connection, partition: str, file_id: str) -> bool:
+        return await connection.fetchval(f"SELECT pg_try_advisory_xact_lock({_CREATION_LOCK_KEY})", partition, file_id)
+
     async def _acquire_in_transaction(
         self, connection: asyncpg.Connection, args: tuple[str, str, str, str, float]
     ) -> FileFence:
+        await connection.execute(f"SELECT pg_advisory_xact_lock({_CREATION_LOCK_KEY})", *args[:2])
         for _ in range(_ACQUIRE_ATTEMPTS):
             inserted = await connection.fetchrow(_INSERT_SQL, *args)
             if inserted is not None:
@@ -123,39 +130,79 @@ class PgFileFenceRepository(FileFenceRepository):
         )
         return bool(taken)
 
-    async def renew(self, *, partition: str, file_id: str, holder_id: str, ttl_seconds: float) -> bool:
-        renewed = await self.pool.fetchval(
+    async def renew(
+        self,
+        *,
+        partition: str,
+        file_id: str,
+        holder_id: str,
+        ttl_seconds: float,
+        queue_attempt: int | None = None,
+        queue_owner: str | None = None,
+    ) -> bool:
+        if (queue_attempt is None) != (queue_owner is None):
+            raise ValueError("Queue attempt and owner must be supplied together.")
+        queue_guard = ""
+        params: list[Any] = [partition, file_id, holder_id, float(ttl_seconds)]
+        if queue_attempt is not None and queue_owner is not None:
+            params.extend([queue_attempt, queue_owner])
+            queue_guard = """
+                AND EXISTS (
+                    SELECT 1 FROM jobs
+                     WHERE id = $3 AND partition = $1 AND file_id = $2 AND lane IS NOT NULL
+                       AND attempt = $5 AND lease_owner = $6 AND status = 'SERIALIZING'
+                       AND lease_expires_at > clock_timestamp()
+                )
             """
+        renewed = await self.pool.fetchval(
+            f"""
             UPDATE file_fences
                SET expires_at = now() + make_interval(secs => $4)
              WHERE partition_name = $1 AND file_id = $2 AND holder_id = $3
+               {queue_guard}
             RETURNING 1
             """,
-            partition,
-            file_id,
-            holder_id,
-            float(ttl_seconds),
+            *params,
         )
         return bool(renewed)
 
-    async def renew_all(self, fences: list[tuple[str, str, str]], *, ttl_seconds: float) -> int:
+    async def renew_all(self, fences: list[tuple], *, ttl_seconds: float) -> int:
         if not fences:
             return 0
-        partitions, file_ids, holder_ids = (list(column) for column in zip(*fences, strict=True))
+        normalized = []
+        for fence in fences:
+            if len(fence) == 3:
+                partition, file_id, holder_id = fence
+                attempt, owner = None, None
+            elif len(fence) == 5:
+                partition, file_id, holder_id, attempt, owner = fence
+                if (attempt is None) != (owner is None):
+                    raise ValueError("Queue attempt and owner must be supplied together.")
+            else:
+                raise ValueError("Fences must contain three legacy fields or five queue-aware fields.")
+            normalized.append((partition, file_id, holder_id, attempt, owner))
+        partitions, file_ids, holder_ids, attempts, owners = (list(column) for column in zip(*normalized, strict=True))
         renewed = await self.pool.fetchval(
             """
             WITH lockable AS (
                 SELECT f.partition_name, f.file_id
                   FROM file_fences f
-                  JOIN unnest($1::text[], $2::text[], $3::text[]) AS held(partition_name, file_id, holder_id)
+                  JOIN unnest($1::text[], $2::text[], $3::text[], $4::int[], $5::text[])
+                    AS held(partition_name, file_id, holder_id, queue_attempt, queue_owner)
                     ON f.partition_name = held.partition_name
                    AND f.file_id = held.file_id
                    AND f.holder_id = held.holder_id
+                 WHERE held.queue_attempt IS NULL OR EXISTS (
+                    SELECT 1 FROM jobs
+                     WHERE id = held.holder_id AND partition = held.partition_name AND file_id = held.file_id
+                       AND lane IS NOT NULL AND attempt = held.queue_attempt AND lease_owner = held.queue_owner
+                       AND status = 'SERIALIZING' AND lease_expires_at > clock_timestamp()
+                 )
                    FOR NO KEY UPDATE OF f SKIP LOCKED
             ),
             renewed AS (
                 UPDATE file_fences
-                   SET expires_at = now() + make_interval(secs => $4)
+                   SET expires_at = now() + make_interval(secs => $6)
                   FROM lockable
                  WHERE file_fences.partition_name = lockable.partition_name
                    AND file_fences.file_id = lockable.file_id
@@ -166,6 +213,8 @@ class PgFileFenceRepository(FileFenceRepository):
             partitions,
             file_ids,
             holder_ids,
+            attempts,
+            owners,
             float(ttl_seconds),
         )
         return int(renewed)

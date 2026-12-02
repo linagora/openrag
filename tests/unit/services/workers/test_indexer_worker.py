@@ -10,9 +10,13 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from core.models.chunk import Chunk
 from core.models.document import Document, DocumentType, ProcessedDocument, TextBlock
-from core.models.stage_progress import StageEventStatus, StageProgressWriteResult
+from core.models.stage_progress import (
+    StageEventStatus,
+    StageProgressCoverage,
+    StageProgressWriteResult,
+)
 from core.utils.error_summary import failure_reason_from_exception
-from core.utils.exceptions import NoIndexableContentError, PipelineError
+from core.utils.exceptions import FileFenceLostError, NoIndexableContentError, PipelineError
 from loguru import logger
 from ray.exceptions import ActorUnavailableError
 from services.workers.indexer_actor import (
@@ -47,7 +51,33 @@ def _keep_unit_file_reads_inside_the_test_loop(monkeypatch: pytest.MonkeyPatch) 
 
 
 @pytest.mark.asyncio
-async def test_stale_attempt_cleanup_targets_only_its_own_vectors() -> None:
+async def test_stale_attempt_cleanup_uses_the_trusted_claim_not_metadata() -> None:
+    vector_store = SimpleNamespace(
+        collection_exists=AsyncMock(return_value=True),
+        delete_by_filter=AsyncMock(),
+    )
+
+    await _cleanup_indexed_vectors(
+        vector_store=vector_store,
+        collection="default",
+        metadata={"file_id": "file-1", "attempt": 99},
+        partition="tenant-a",
+        task_id="task-1",
+        queue_attempt=4,
+    )
+
+    vector_store.delete_by_filter.assert_awaited_once_with(
+        {
+            "partition": "tenant-a",
+            "file_id": "file-1",
+            "_openrag_indexing_task_id": "task-1",
+            "_openrag_indexing_attempt": 4,
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_legacy_cleanup_ignores_caller_supplied_attempt_metadata() -> None:
     vector_store = SimpleNamespace(
         collection_exists=AsyncMock(return_value=True),
         delete_by_filter=AsyncMock(),
@@ -66,7 +96,6 @@ async def test_stale_attempt_cleanup_targets_only_its_own_vectors() -> None:
             "partition": "tenant-a",
             "file_id": "file-1",
             "_openrag_indexing_task_id": "task-1",
-            "_openrag_indexing_attempt": 4,
         }
     )
 
@@ -354,7 +383,12 @@ async def test_process_file_success_completes_atomically_and_returns_count(tmp_p
 async def test_process_file_recovers_matching_catalog_commit_without_reindexing() -> None:
     pipeline = AsyncMock()
     tsm = _fake_tsm()
+
+    async def run_with_live_attempt(**kwargs):
+        return await kwargs["operation"]()
+
     document_repo = SimpleNamespace(
+        run_with_live_queue_attempt=AsyncMock(side_effect=run_with_live_attempt),
         get_queue_catalog_commit=AsyncMock(
             return_value={
                 "indexed_by_job": "job-1",
@@ -365,19 +399,49 @@ async def test_process_file_recovers_matching_catalog_commit_without_reindexing(
                 "indexation_config": {},
                 "indexed_topic_tags": ["finance"],
             }
-        )
+        ),
+        get_pending_queue_vector_cleanups=AsyncMock(
+            return_value=[
+                {
+                    "id": 8,
+                    "collection_name": "default",
+                    "chunk_ids": ["old-chunk-1", "old-chunk-2"],
+                }
+            ]
+        ),
+        complete_queue_vector_cleanup=AsyncMock(return_value=True),
     )
     topic_tag_repo = SimpleNamespace(replace_for_queue_attempt=AsyncMock(return_value=True))
     vector_store = SimpleNamespace(
         collection_exists=AsyncMock(return_value=True),
         delete_by_filter=AsyncMock(),
+        delete=AsyncMock(return_value=2),
+        publish_staged_attempt=AsyncMock(return_value=2),
     )
+
+    class QueueJobRepo:
+        async def settle_job(self, **_kwargs):
+            return True
+
+        async def write_stage_progress(self, *, events, summaries, **_kwargs):
+            return StageProgressWriteResult(
+                coverage=[
+                    StageProgressCoverage(
+                        task_id=summary.task_id,
+                        attempt=summary.attempt,
+                        persisted_through_sequence=summary.expected_final_sequence or 0,
+                    )
+                    for summary in summaries
+                ]
+            )
+
     worker = IndexerWorker(
         pipeline=pipeline,
         task_state_manager=tsm,
         document_repo=document_repo,
         topic_tag_repo=topic_tag_repo,
         vector_store=vector_store,
+        job_repo=QueueJobRepo(),
     )
 
     result = await worker.process_file(
@@ -385,12 +449,26 @@ async def test_process_file_recovers_matching_catalog_commit_without_reindexing(
         path="/path/that/is/not/needed/after/catalog-commit",
         metadata={"file_id": "file-1", "attempt": 2, "lease_owner": "worker-2"},
         partition="tenant-a",
+        fence_holder_id="job-1",
+        queue_attempt=2,
+        queue_owner="worker-2",
     )
 
     assert result["stored_count"] == 2
     assert result["stage"] == "catalog_recovered"
     pipeline.run.assert_not_called()
     document_repo.get_queue_catalog_commit.assert_awaited_once_with("file-1", "tenant-a")
+    assert document_repo.run_with_live_queue_attempt.await_count == 2
+    vector_store.publish_staged_attempt.assert_awaited_once_with(
+        partition="tenant-a",
+        file_id="file-1",
+        task_id="job-1",
+        attempt=1,
+        collection="default",
+    )
+    document_repo.get_pending_queue_vector_cleanups.assert_awaited_once_with(job_id="job-1", attempt=1)
+    vector_store.delete.assert_awaited_once_with(["old-chunk-1", "old-chunk-2"], "default")
+    document_repo.complete_queue_vector_cleanup.assert_awaited_once_with(8)
     vector_store.delete_by_filter.assert_awaited_once_with(
         {
             "partition": "tenant-a",
@@ -407,7 +485,51 @@ async def test_process_file_recovers_matching_catalog_commit_without_reindexing(
         attempt=2,
         owner="worker-2",
     )
-    tsm.complete_with_degraded_stages.remote.assert_awaited_once_with("job-1", [])
+    tsm.complete_with_degraded_stages.remote.assert_not_awaited()
+    await worker.close_stage_writer()
+
+
+@pytest.mark.asyncio
+async def test_stale_queue_attempt_does_not_change_task_state_or_send_error_callback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tsm = _fake_tsm()
+    document_repo = SimpleNamespace(
+        run_with_live_queue_attempt=AsyncMock(side_effect=FileFenceLostError("job-1", "queue-attempt")),
+    )
+
+    class QueueJobRepo:
+        async def settle_job(self, **_kwargs):
+            return False
+
+        async def write_stage_progress(self, *, events, summaries, **_kwargs):
+            return StageProgressWriteResult()
+
+    callback = AsyncMock()
+    monkeypatch.setattr("services.workers.indexer_actor.send_indexing_callback", callback)
+    worker = IndexerWorker(
+        pipeline=AsyncMock(),
+        task_state_manager=tsm,
+        document_repo=document_repo,
+        job_repo=QueueJobRepo(),
+    )
+
+    with pytest.raises(FileFenceLostError):
+        await worker.process_file(
+            task_id="job-1",
+            path="unused",
+            metadata={"file_id": "file-1"},
+            partition="tenant-a",
+            fence_holder_id="job-1",
+            queue_attempt=3,
+            queue_owner="stale-owner",
+            callback_url="https://callback.invalid",
+        )
+
+    tsm.set_state.remote.assert_not_awaited()
+    tsm.set_failed_if_not_cancelled.remote.assert_not_awaited()
+    callback.assert_not_awaited()
+    await worker.close_stage_writer()
 
 
 @pytest.mark.asyncio
@@ -2404,3 +2526,114 @@ async def test_holds_file_fence_without_fences_is_always_true() -> None:
     worker = IndexerWorker(pipeline=MagicMock(), task_state_manager=_fake_tsm())
 
     assert await worker.holds_file_fence(partition="p", file_id="f1", holder_id=None) is True
+
+
+# --- the original a replace leaves behind --------------------------------------------
+
+
+class _ReplacedOriginalCleaner:
+    """Stands in for OriginalsCleaner: names the row's current source, records the deletes."""
+
+    def __init__(self, events: list[str], source: str | None = "/data/1_old.pdf") -> None:
+        self.events = events
+        self.source = source
+        self.deleted: list[list[str]] = []
+
+    async def source_of(self, file_id: str, partition: str) -> str | None:
+        self.events.append("read source")
+        return self.source
+
+    async def delete_unreferenced(self, sources) -> int:
+        self.events.append("delete original")
+        self.deleted.append(list(sources))
+        return len(self.deleted[-1])
+
+
+def _replacing_worker(events: list[str], cleaner: Any, *, commits: bool = True) -> IndexerWorker:
+    class ReplacePipeline:
+        async def run(self, row: dict[str, Any]) -> dict[str, Any]:
+            row["stored_count"] = 1
+            row["stage"] = "stored"
+            row[REPLACE_OLD_CHUNK_COLLECTION_ROW_KEY] = "default"
+            row[REPLACE_OLD_CHUNK_IDS_ROW_KEY] = ["old-1"]
+            return row
+
+    class CatalogRepo:
+        async def update_file_in_partition(self, **kwargs: Any) -> bool:
+            events.append("commit")
+            return commits
+
+        async def add_file_to_partition(self, **kwargs: Any) -> bool:
+            events.append("commit")
+            return commits
+
+    class VectorStore(FakeVectorStore):
+        async def delete(self, ids: list[str], collection: str = "default") -> int:
+            events.append("delete old chunks")
+            return await super().delete(ids, collection)
+
+    worker = IndexerWorker(
+        pipeline=ReplacePipeline(),
+        task_state_manager=_fake_tsm(),
+        document_repo=CatalogRepo(),
+        vector_store=VectorStore(),
+        originals_cleaner=cleaner,
+    )
+    worker.release_file_fence = AsyncMock(side_effect=lambda **_: events.append("release fence"))
+    return worker
+
+
+@pytest.mark.asyncio
+async def test_a_replace_deletes_the_previous_original_before_it_releases_the_fence(tmp_path: Path) -> None:
+    path = tmp_path / "2_new.txt"
+    path.write_bytes(b"content")
+    events: list[str] = []
+    cleaner = _ReplacedOriginalCleaner(events)
+
+    async def attach() -> None:
+        events.append("attach")
+
+    await _replacing_worker(events, cleaner).process_file(
+        task_id="t",
+        path=str(path),
+        metadata={"file_id": "f1", "source": str(path)},
+        partition="p",
+        replace=True,
+        before_success=attach,
+    )
+
+    assert events == ["read source", "commit", "delete old chunks", "delete original", "attach", "release fence"]
+    assert cleaner.deleted == [["/data/1_old.pdf"]]
+
+
+@pytest.mark.asyncio
+async def test_a_replace_that_does_not_commit_keeps_the_previous_original(tmp_path: Path) -> None:
+    path = tmp_path / "2_new.txt"
+    path.write_bytes(b"content")
+    events: list[str] = []
+    cleaner = _ReplacedOriginalCleaner(events)
+
+    with pytest.raises(RuntimeError, match="Catalog row was not written"):
+        await _replacing_worker(events, cleaner, commits=False).process_file(
+            task_id="t", path=str(path), metadata={"file_id": "f1"}, partition="p", replace=True
+        )
+
+    assert cleaner.deleted == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("replace", "source"), [(False, "/data/1_old.pdf"), (True, None)], ids=["new-file", "no-previous-source"]
+)
+async def test_nothing_is_deleted_without_a_previous_original(tmp_path: Path, replace: bool, source) -> None:
+    path = tmp_path / "2_new.txt"
+    path.write_bytes(b"content")
+    events: list[str] = []
+    cleaner = _ReplacedOriginalCleaner(events, source=source)
+
+    await _replacing_worker(events, cleaner).process_file(
+        task_id="t", path=str(path), metadata={"file_id": "f1"}, partition="p", replace=replace
+    )
+
+    assert cleaner.deleted == []
+    assert ("read source" in events) is replace

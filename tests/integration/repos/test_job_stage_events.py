@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from uuid import uuid4
 
 import asyncpg
@@ -835,16 +835,20 @@ async def test_late_previous_attempt_is_retained_without_changing_current_summar
 async def test_queue_stage_writes_require_the_current_live_owner_and_attempt(postgres_store) -> None:
     repo = postgres_store.job_repo
     task_id = f"stage-queue-fence-{uuid4()}"
-    await repo.upsert_job(
-        IndexationJob(
-            id=task_id,
-            status=DocumentStatus.SERIALIZING,
-            partition="test",
-            lane="cpu",
-            attempt=2,
-            lease_owner="current-worker",
-            lease_expires_at=datetime.now(UTC) + timedelta(hours=1),
-        )
+    await postgres_store.partition_repo.create_partition("test")
+    await postgres_store.pool.execute(
+        """
+        INSERT INTO file_fences (partition_name, file_id, holder_kind, holder_id, expires_at)
+        VALUES ('test', $1, 'index', $1, clock_timestamp() + interval '1 hour')
+        """,
+        task_id,
+    )
+    await postgres_store.pool.execute(
+        """
+        INSERT INTO jobs (id, status, partition, file_id, lane, attempt, lease_owner, lease_expires_at)
+        VALUES ($1, 'SERIALIZING', 'test', $1, 'cpu', 2, 'current-worker', clock_timestamp() + interval '1 hour')
+        """,
+        task_id,
     )
 
     stale = await repo.write_stage_progress(

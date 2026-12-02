@@ -97,6 +97,20 @@ class PgTopicTagRepository(TopicTagRepository):
         """Replace tags only while this queue attempt still owns the live job."""
         rows = _normalize_rows([{"document_id": document_id, "partition": partition, "tag": tag} for tag in tags])
         async with self.pool.acquire() as connection, connection.transaction():
+            if not await connection.fetchval("SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE", partition):
+                return False
+            held_fence = await connection.fetchval(
+                """
+                SELECT 1 FROM file_fences
+                 WHERE partition_name = $1 AND file_id = $2 AND holder_id = $3
+                 FOR SHARE
+                """,
+                partition,
+                document_id,
+                job_id,
+            )
+            if not held_fence:
+                return False
             live_attempt = await connection.fetchval(
                 """
                 SELECT 1 FROM jobs

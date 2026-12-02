@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -197,7 +198,7 @@ def test_build_indexer_pool_uses_current_protocol_dispatcher_name(
     opts = options_calls[0]
     # A protocol-specific name prevents a rolling deployment from attaching to
     # a detached actor that still runs the previous claim implementation.
-    assert opts["name"] == "IndexerPoolDispatcher-v22"
+    assert opts["name"] == "IndexerPoolDispatcher-v23"
     assert opts["namespace"] == "openrag"
     assert opts["get_if_exists"] is True
     assert opts["lifetime"] == "detached"
@@ -238,9 +239,9 @@ def test_indexer_pool_actor_spawns_pool_size_detached_workers(
     # One detached worker actor per pool_size slot, each capped at max_tasks_per_worker.
     assert len(pool._workers) == 3
     assert {c["name"] for c in calls} == {
-        "IndexerWorker-v22-0",
-        "IndexerWorker-v22-1",
-        "IndexerWorker-v22-2",
+        "IndexerWorker-v23-0",
+        "IndexerWorker-v23-1",
+        "IndexerWorker-v23-2",
     }
     for c in calls:
         assert c["lifetime"] == "detached"
@@ -1370,7 +1371,7 @@ async def test_pool_drain_rejects_new_work_and_reports_accepted_work(monkeypatch
     await pool.submit(task_id="accepted-before-drain")
 
     assert await pool.begin_drain() == {
-        "protocol_version": "v22",
+        "protocol_version": "v23",
         "accepting_tasks": False,
         "inflight_jobs": 1,
         "worker_names": ["test-worker-0"],
@@ -1403,7 +1404,7 @@ async def test_pool_drain_rejects_new_work_and_reports_accepted_work(monkeypatch
 
     await _settle_pool_release_tasks(pool, worker.futures[0])
     assert await pool.status() == {
-        "protocol_version": "v22",
+        "protocol_version": "v23",
         "accepting_tasks": False,
         "inflight_jobs": 0,
         "worker_names": ["test-worker-0"],
@@ -1438,7 +1439,7 @@ async def test_pool_abort_drain_restores_acceptance() -> None:
         await pool.submit(task_id="rejected-while-draining")
 
     assert await pool.abort_drain() == {
-        "protocol_version": "v22",
+        "protocol_version": "v23",
         "accepting_tasks": True,
         "inflight_jobs": 0,
         "worker_names": ["test-worker-0"],
@@ -1453,7 +1454,7 @@ async def test_pool_abort_drain_restores_acceptance() -> None:
 async def test_pool_reports_current_protocol_version() -> None:
     pool = _bare_pool([_FakeWorker()])
 
-    assert await pool.protocol_version() == "v22"
+    assert await pool.protocol_version() == "v23"
 
 
 @pytest.mark.asyncio
@@ -1691,7 +1692,9 @@ def test_indexer_pool_wires_contextualizer_factory_and_worker_namespace(monkeypa
             batch_size=32,
             embed_concurrency=2,
         ),
-        loader=SimpleNamespace(parse_timeout=3600, save_uploaded_files=True, save_markdown=False),
+        loader=SimpleNamespace(
+            parse_timeout=3600, save_uploaded_files=True, save_markdown=False, file_fences="postgres"
+        ),
         paths=SimpleNamespace(data_dir="/tmp/data"),
         ray=SimpleNamespace(indexer=SimpleNamespace(max_tasks_per_worker=50)),
         semaphore=SimpleNamespace(vlm_semaphore=7),
@@ -1742,11 +1745,16 @@ def test_indexer_pool_wires_contextualizer_factory_and_worker_namespace(monkeypa
     monkeypatch.setattr(module, "IndexerWorker", Worker)
 
     actor_class = module.IndexerWorkerActor.__ray_metadata__.modified_class
-    actor_class(namespace="tenant-ray")
+    actor = actor_class(namespace="tenant-ray")
 
     assert actor_calls
     assert actor_calls[0][0][0] == "TaskStateManager"
     assert actor_calls[0][1].get("namespace") == "tenant-ray"
+    # One cleaner over the actor's own catalog, for the worker's replaces and
+    # the failed jobs this actor settles.
+    assert actor._worker.kwargs["originals_cleaner"] is actor._originals_cleaner
+    assert actor._originals_cleaner._document_repo is Store.document_repo
+    assert actor._originals_cleaner._data_dir == Path("/tmp/data").resolve()
     assert captured["contextualizer_factory"] is contextualizer_factory
     assert captured["topic_tagger_factory"] is topic_tagger_factory
     assert captured["vlm_factory"] is vlm_factory
@@ -1794,7 +1802,7 @@ def test_indexer_pool_loads_caption_prompt_without_global_vlm_default(monkeypatc
             batch_size=32,
             embed_concurrency=2,
         ),
-        loader=SimpleNamespace(parse_timeout=3600, save_uploaded_files=True, save_markdown=False),
+        loader=SimpleNamespace(parse_timeout=3600, save_uploaded_files=True, save_markdown=False, file_fences="ray"),
         paths=SimpleNamespace(data_dir="/tmp/data"),
         ray=SimpleNamespace(indexer=SimpleNamespace(max_tasks_per_worker=50)),
         semaphore=SimpleNamespace(vlm_semaphore=10),
@@ -1896,7 +1904,7 @@ def _AsyncReturn(value):
     return _call
 
 
-def _bare_worker_actor(*, save_uploaded_files: bool, worker: _RecordingWorker):
+def _bare_worker_actor(*, save_uploaded_files: bool, worker: _RecordingWorker, originals_cleaner=None):
     """Bare IndexerWorkerActor with only the attributes process_file touches."""
     from services.workers.indexer_pool import IndexerWorkerActor
 
@@ -1931,6 +1939,7 @@ def _bare_worker_actor(*, save_uploaded_files: bool, worker: _RecordingWorker):
         ),
     )
     actor._save_uploaded_files = save_uploaded_files
+    actor._originals_cleaner = originals_cleaner
     actor._logger = MagicMock()
     actor._tsm = SimpleNamespace(set_failed_if_not_cancelled=SimpleNamespace(remote=lambda *a: "ref"))
     actor._active_indexation_config = ContextVar("test_active_indexation_config", default=None)
@@ -2659,6 +2668,67 @@ async def test_actor_keeps_upload_on_pre_worker_failure_when_saving(tmp_path) ->
         await actor.process_file(task_id="t", path=str(path), metadata={"file_id": "f"}, partition="p")
 
     assert path.exists()
+
+
+class _FailedUploadCleaner:
+    """Stands in for OriginalsCleaner at the settle: records what a job asks it to delete."""
+
+    def __init__(self) -> None:
+        self.deleted: list[list[str]] = []
+
+    async def delete_unreferenced(self, sources) -> int:
+        self.deleted.append(list(sources))
+        return 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["worker", "pre-worker"])
+async def test_a_failed_job_deletes_its_upload_unless_referenced(tmp_path, where) -> None:
+    path = tmp_path / "doc.txt"
+    path.write_bytes(b"x")
+    cleaner = _FailedUploadCleaner()
+    worker = _RecordingWorker(error=RuntimeError("boom") if where == "worker" else None)
+    actor = _bare_worker_actor(save_uploaded_files=True, worker=worker, originals_cleaner=cleaner)
+    if where == "pre-worker":
+
+        async def _boom(*_a, **_k):
+            raise RuntimeError("boom")
+
+        actor._ensure_catalog = _boom
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await actor.process_file(task_id="t", path=str(path), metadata={"file_id": "f"}, partition="p")
+
+    # The cleaner keeps it if the job wrote its row before it failed.
+    assert cleaner.deleted == [[str(path)]]
+
+
+@pytest.mark.asyncio
+async def test_a_successful_job_keeps_its_upload(tmp_path) -> None:
+    path = tmp_path / "doc.txt"
+    path.write_bytes(b"x")
+    cleaner = _FailedUploadCleaner()
+    actor = _bare_worker_actor(save_uploaded_files=True, worker=_RecordingWorker(), originals_cleaner=cleaner)
+
+    await actor.process_file(task_id="t", path=str(path), metadata={"file_id": "f"}, partition="p")
+
+    assert cleaner.deleted == []
+    assert path.exists()
+
+
+@pytest.mark.asyncio
+async def test_without_saving_uploads_a_failed_job_is_purged_as_before(tmp_path) -> None:
+    path = tmp_path / "doc.txt"
+    path.write_bytes(b"x")
+    cleaner = _FailedUploadCleaner()
+    worker = _RecordingWorker(error=RuntimeError("boom"))
+    actor = _bare_worker_actor(save_uploaded_files=False, worker=worker, originals_cleaner=cleaner)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await actor.process_file(task_id="t", path=str(path), metadata={"file_id": "f"}, partition="p")
+
+    assert not path.exists()
+    assert cleaner.deleted == []
 
 
 @pytest.mark.asyncio
@@ -3563,6 +3633,69 @@ async def test_pool_renews_the_file_fence_until_the_task_settles_then_releases_i
     assert renewed_fences == [("tenant-a", "file-1", "task-1")]
     store.file_fence_repo.release.assert_awaited_once_with(partition="tenant-a", file_id="file-1", holder_id="task-1")
     assert pool._held_fences == {}
+
+
+@pytest.mark.asyncio
+async def test_pool_queue_fence_renewal_is_attempt_scoped_and_not_released_outside_settlement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import services.workers.indexer_pool as module
+
+    worker = _FakeWorker()
+    pool = _bare_pool([worker])
+    store = _fence_store()
+    renewed = asyncio.Event()
+    store.file_fence_repo.renew_all.side_effect = lambda *_args, **_kwargs: renewed.set() or 1
+    pool._claim_store = store
+    monkeypatch.setattr(module, "FILE_FENCE_RENEW_INTERVAL_SECONDS", 0.001)
+
+    await pool.submit(
+        task_id="queue-task",
+        partition="tenant-a",
+        metadata={"file_id": "file-1"},
+        fence_holder_id="queue-task",
+        queue_attempt=4,
+        queue_owner="claim-owner",
+    )
+    await asyncio.wait_for(renewed.wait(), timeout=1)
+    await _settle_pool_release_tasks(pool, worker.futures[0])
+
+    assert store.file_fence_repo.renew_all.await_args.args[0] == [
+        ("tenant-a", "file-1", "queue-task", 4, "claim-owner")
+    ]
+    store.file_fence_repo.release.assert_not_awaited()
+    assert pool._held_fences == {}
+
+
+@pytest.mark.asyncio
+async def test_rejected_queue_submission_updates_task_state_only_after_durable_settlement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import services.workers.indexer_pool as module
+
+    async def invoke(submit, **_kwargs):
+        return await submit()
+
+    monkeypatch.setattr(module, "retry_idempotent_ray_actor_method", invoke)
+    pool = _bare_pool([])
+    state_failure = pool._task_state_manager.finish_rejected_submission.remote
+    store = SimpleNamespace(job_repo=SimpleNamespace(settle_job=AsyncMock(return_value=False)))
+    pool._claim_store = store
+
+    await pool._finish_rejected_submission("queue-task", queue_attempt=2, queue_owner="stale-owner")
+
+    store.job_repo.settle_job.assert_awaited_once_with(
+        job_id="queue-task",
+        attempt=2,
+        owner="stale-owner",
+        status="FAILED",
+        error=module._REJECTED_SUBMISSION_ERROR,
+    )
+    state_failure.assert_not_awaited()
+
+    store.job_repo.settle_job.return_value = True
+    await pool._finish_rejected_submission("queue-task", queue_attempt=2, queue_owner="current-owner")
+    state_failure.assert_awaited_once_with("queue-task")
 
 
 @pytest.mark.asyncio

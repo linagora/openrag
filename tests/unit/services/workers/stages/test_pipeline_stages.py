@@ -14,6 +14,7 @@ from core.prompts.vlm_prompt_builder import wrap_caption
 from core.vector_stores.vector_store import VectorStore
 from core.vlm.vlm import VLM
 from services.inference import runtime as runtime_module
+from services.workers.stages import _common as common_module
 from services.workers.stages import caption as caption_module
 from services.workers.stages._common import resolve_language
 from services.workers.stages.caption import caption_stage
@@ -25,7 +26,15 @@ from services.workers.stages.store import store_stage
 
 @pytest.fixture(autouse=True)
 async def _noop_vlm_semaphore(monkeypatch):
-    """Stub the cluster-wide VLM semaphore so caption tests don't boot Ray."""
+    """Stub worker-wide resources so stage tests don't boot Ray or leak executors."""
+
+    async def _inline_to_thread(function, /, *args, **kwargs):
+        """Most stage tests don't exercise executor scheduling."""
+        return function(*args, **kwargs)
+
+    async def _detect_inline(text, *, min_confidence=0.0):
+        """Most language tests check sampling, not the detector's executor."""
+        return runtime_module.detect_language(text, min_confidence=min_confidence)
 
     @asynccontextmanager
     async def _noop():
@@ -36,7 +45,8 @@ async def _noop_vlm_semaphore(monkeypatch):
         return function(*args, **kwargs)
 
     monkeypatch.setattr(caption_module, "get_vlm_semaphore", _noop)
-    monkeypatch.setattr(asyncio, "to_thread", _to_thread)
+    monkeypatch.setattr(asyncio, "to_thread", _inline_to_thread)
+    monkeypatch.setattr(common_module, "detect_language_off_loop", _detect_inline)
 
 
 class FakeChunker(ChunkingStrategy):
@@ -514,16 +524,12 @@ async def test_caption_stage_encodes_deferred_images_off_the_event_loop(monkeypa
         window.append(ticks)
         return b"png:" + image.encode()
 
-    # The sandbox's default asyncio executor can complete work but hangs when
-    # the loop shuts it down. Use a test-owned executor so this still verifies
-    # real thread offloading and can be closed deterministically.
-    executor = ThreadPoolExecutor(max_workers=1)
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-image-encode")
 
     async def _to_thread(function, /, *args, **kwargs):
         return await asyncio.get_running_loop().run_in_executor(executor, partial(function, *args, **kwargs))
 
-    monkeypatch.setattr(caption_module.asyncio, "to_thread", _to_thread)
-
+    monkeypatch.setattr(asyncio, "to_thread", _to_thread)
     monkeypatch.setattr(caption_module, "pil_to_png_bytes", _slow_encode)
     processed = ProcessedDocument(
         document_id="doc-1",
@@ -704,15 +710,17 @@ async def test_resolve_language_detects_off_the_event_loop(monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 
     release = threading.Event()
-    executor = ThreadPoolExecutor(max_workers=1)
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-lang-detect-call")
 
     def blocking_detect(text, *, min_confidence=0.0):
         release.wait(2)
         return "fr"
 
     monkeypatch.setattr(runtime_module, "detect_language", blocking_detect)
-
     monkeypatch.setattr(runtime_module, "_lang_detect_executor", executor)
+    # The autouse fixture replaces this helper for ordinary stage tests.
+    # Restore the production helper here so the test covers its executor use.
+    monkeypatch.setattr(common_module, "detect_language_off_loop", runtime_module.detect_language_off_loop)
     try:
         task = asyncio.create_task(resolve_language({"chunks": [Chunk(id="c1", text="Les dossiers sont instruits.")]}))
         ticks = 0
@@ -723,7 +731,9 @@ async def test_resolve_language_detects_off_the_event_loop(monkeypatch):
         release.set()
 
         assert ticks == 5
-        assert await task == "fr"
+        done, _ = await asyncio.wait({task}, timeout=2)
+        assert task in done
+        assert task.result() == "fr"
     finally:
         release.set()
         executor.shutdown(wait=True)
@@ -786,6 +796,7 @@ async def test_store_stage_stamps_task_id_on_chunks_for_precise_cleanup():
 
     assert chunks[0].metadata["_openrag_indexing_task_id"] == "task-1"
     assert chunks[0].metadata["_openrag_indexing_attempt"] == 7
+    assert chunks[0].metadata["_openrag_indexing_visible"] is False
 
 
 @pytest.mark.asyncio

@@ -15,6 +15,7 @@ import asyncpg
 import pytest
 import pytest_asyncio
 from core.config.infrastructure import RDBConfig
+from core.models.catalog import IndexationJob
 from core.models.user import FileSlotGrant
 from core.utils.exceptions import OpenRAGError
 from services.persistence.user_repo import PgUserRepository
@@ -489,6 +490,37 @@ async def test_a_slot_taken_after_the_cutoff_is_spared_however_late_the_sweep_ru
     remaining = await postgres_store.pool.fetch("SELECT id FROM file_quota_reservations")
     assert [row["id"] for row in remaining] == ["after"]
     await _assert_counter_matches(postgres_store, user_id)
+
+
+async def test_stale_sweep_keeps_queued_job_reservation_across_retry(postgres_store):
+    user_id = await _create_user(postgres_store, file_quota=1)
+    partition = "quota-queued-job"
+    await postgres_store.partition_repo.create_partition(partition)
+    job = IndexationJob(
+        id="quota-queued-job-reservation",
+        partition=partition,
+        file_id="queued-file",
+        user_id=user_id,
+        lane="cpu",
+        object_key="uploads/queued-file",
+    )
+    repository = postgres_store.job_repo
+    admitted = await repository.enqueue(job, default_quota=-1)
+
+    await postgres_store.pool.execute(
+        "UPDATE file_quota_reservations SET created_at = now() - interval '1 hour' WHERE id = $1",
+        job.id,
+    )
+    released = await postgres_store.user_repo.release_stale_file_slots(
+        live_ids=[],
+        settled_ids=[],
+        created_before=await postgres_store.user_repo.file_slot_cutoff(300),
+    )
+
+    assert released == 0
+    assert await repository.enqueue(job, default_quota=-1) == admitted
+    assert await _reservations(postgres_store, user_id) == 1
+    assert await _file_count(postgres_store, user_id) == 1
 
 
 async def test_without_a_cutoff_the_sweep_releases_only_settled_slots(postgres_store):

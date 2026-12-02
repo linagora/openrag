@@ -694,6 +694,96 @@ async def test_conflicted_persisted_history_counts_as_incomplete_after_coverage_
 
 
 @pytest.mark.asyncio
+async def test_final_summary_keeps_attempt_owner_and_drain_waits_for_retry() -> None:
+    task_id = "owned-terminal-summary"
+
+    class RecoveringRepo:
+        def __init__(self) -> None:
+            self.remaining_failures = 1
+            self.owners = []
+
+        async def write_stage_progress(
+            self,
+            *,
+            events,
+            summaries,
+            worker_owners=None,
+            worker_attempt_owners=None,
+        ):
+            self.owners.append(worker_attempt_owners)
+            if self.remaining_failures:
+                self.remaining_failures -= 1
+                raise RuntimeError("temporary database failure")
+            return StageProgressWriteResult(
+                coverage=[
+                    StageProgressCoverage(
+                        task_id=summary.task_id,
+                        attempt=summary.attempt,
+                        persisted_through_sequence=summary.expected_final_sequence or 0,
+                    )
+                    for summary in summaries
+                ]
+            )
+
+    repo = RecoveringRepo()
+    writer = StageEventWriter(repo, retry_delay=0, retry_max_delay=0)
+    tracker = StageTracker(task_id, attempt=3, worker_owner="queue-owner", deliver=writer.publish)
+    writer.register_tracker(tracker)
+    writer.finish_task(tracker)
+
+    assert task_id not in writer._trackers
+    assert await writer.drain_task(task_id, 3) is True
+    assert repo.owners == [{(task_id, 3): "queue-owner"}, {(task_id, 3): "queue-owner"}]
+
+    await writer.close()
+
+
+@pytest.mark.asyncio
+async def test_conflicted_attempt_does_not_discard_successor_stage_writes() -> None:
+    task_id = "attempt-conflict"
+    successor_event = _transition(task_id, 2).model_copy(update={"attempt": 2})
+
+    class ConflictedRepo:
+        async def write_stage_progress(self, *, events, summaries, **_kwargs):
+            return StageProgressWriteResult(
+                coverage=[StageProgressCoverage(task_id=task_id, attempt=2, persisted_through_sequence=0)],
+                conflicted_attempts=[(task_id, 1)],
+            )
+
+    writer = StageEventWriter(ConflictedRepo())
+    writer._attempt_owners[(task_id, 1)] = "old-owner"
+    writer._attempt_owners[(task_id, 2)] = "new-owner"
+    writer._events.append(successor_event)
+
+    await writer._write_batch([_transition(task_id, 1)], [_summary(task_id, 1)])
+
+    assert [(event.task_id, event.attempt) for event in writer._events] == [(task_id, 2)]
+    assert (task_id, 1) not in writer._attempt_owners
+    assert writer._attempt_owners[(task_id, 2)] == "new-owner"
+    assert await writer.drain_task(task_id, 1) is False
+
+
+@pytest.mark.asyncio
+async def test_missing_parent_clears_attempt_ack_and_unblocks_drain() -> None:
+    task_id = "purged-stage-parent"
+
+    class MissingParentRepo:
+        async def write_stage_progress(self, *, events, summaries, **_kwargs):
+            return StageProgressWriteResult(missing_parent_task_ids=[task_id])
+
+    writer = StageEventWriter(MissingParentRepo())
+    tracker = StageTracker(task_id, attempt=2, worker_owner="queue-owner", deliver=writer.publish)
+    writer.register_tracker(tracker)
+    writer.finish_task(tracker)
+
+    assert await writer.drain_task(task_id, 2) is False
+    assert (task_id, 2) not in writer._pending_ack
+    assert await writer.drain_task(task_id, 2) is False
+
+    await writer.close()
+
+
+@pytest.mark.asyncio
 async def test_writer_marks_batch_lost_when_cancelled_during_retry_delay(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

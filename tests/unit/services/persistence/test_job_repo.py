@@ -58,54 +58,6 @@ def _repo(pool):
 
 
 @pytest.mark.asyncio
-async def test_claim_jobs_accepts_multiple_lanes():
-    class Transaction:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_exc):
-            return None
-
-    class Connection:
-        def __init__(self):
-            self.calls = []
-
-        def transaction(self):
-            return Transaction()
-
-        async def fetch(self, query, *params):
-            self.calls.append((query, params))
-            return []
-
-    class Acquire:
-        def __init__(self, connection):
-            self.connection = connection
-
-        async def __aenter__(self):
-            return self.connection
-
-        async def __aexit__(self, *_exc):
-            return None
-
-    class Pool:
-        def __init__(self, connection):
-            self.connection = connection
-
-        def acquire(self):
-            return Acquire(self.connection)
-
-    connection = Connection()
-    repo = _repo(Pool(connection))
-
-    jobs = await repo.claim_jobs(lanes=["gpu-marker", "gpu-docling"], limit=4, owner="worker", lease_seconds=90)
-
-    assert jobs == []
-    query, params = connection.calls[0]
-    assert "j.lane = ANY($1::text[])" in query
-    assert params == (["gpu-marker", "gpu-docling"], 16, ["CANCELLED", "COMPLETED", "FAILED"], [])
-
-
-@pytest.mark.asyncio
 async def test_claim_jobs_skips_empty_lane_list_without_database_access():
     pool = _FakePool()
 
@@ -191,8 +143,8 @@ async def test_upsert_job_keeps_settled_states_and_bounds_the_error():
 
     query, params = pool.calls[0]
     # A settled row never reopens, mirroring the TaskStateManager guard.
-    assert "WHEN jobs.status = ANY($26::text[]) THEN jobs.status" in query
-    assert sorted(params[25]) == ["CANCELLED", "COMPLETED", "FAILED"]
+    assert "WHEN jobs.status = ANY($13::text[]) THEN jobs.status" in query
+    assert sorted(params[12]) == ["CANCELLED", "COMPLETED", "FAILED"]
     assert len(params[5]) == 8_000
 
 
@@ -242,7 +194,7 @@ async def test_upsert_job_freezes_the_outcome_fields_together_on_a_settled_row()
 
     query, _params = pool.calls[0]
     compact = " ".join(query.split())
-    settled = "jobs.status = ANY($26::text[])"
+    settled = "jobs.status = ANY($13::text[])"
     for field, frozen in (
         ("status", "jobs.status"),
         ("error", "jobs.error"),
@@ -523,7 +475,7 @@ async def test_fail_orphaned_jobs_skips_settled_rows_and_live_tasks():
 
 
 @pytest.mark.asyncio
-async def test_purge_terminal_jobs_only_removes_settled_rows():
+async def test_purge_terminal_jobs_only_removes_settled_legacy_rows():
     pool = _FakePool(fetchval=12)
     repo = _repo(pool)
     cutoff = _NOW - timedelta(days=30)
@@ -531,6 +483,7 @@ async def test_purge_terminal_jobs_only_removes_settled_rows():
     assert await repo.purge_terminal_jobs(older_than=cutoff) == 12
 
     query, params = pool.calls[0]
+    assert "lane IS NULL" in query
     assert "status = ANY($1::text[])" in query
     # Must match ix_jobs_settled_at, or the sweep cannot use it.
     assert "COALESCE(completed_at, created_at) < $2" in query

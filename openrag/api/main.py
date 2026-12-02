@@ -249,9 +249,7 @@ async def lifespan(app: FastAPI):
     set_container(getattr(app.state, "container", None))
     queue_sweeper = None
     if container is not None:
-        from services.workers.queue_sweeper import QueueSweeper
-
-        queue_sweeper = QueueSweeper(container.job_repo)
+        queue_sweeper = container.create_queue_sweeper()
         await queue_sweeper.start()
     app.state.queue_sweeper = queue_sweeper
     # Prometheus only shows "403 Forbidden" on its targets page; name the

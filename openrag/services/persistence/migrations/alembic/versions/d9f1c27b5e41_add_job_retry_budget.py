@@ -1,7 +1,7 @@
 """Track retry budget separately from monotonic claim attempts.
 
 Revision ID: d9f1c27b5e41
-Revises: d9f1c27b5e40
+Revises: a9e3b2c4d5f6
 """
 
 from collections.abc import Sequence
@@ -11,7 +11,7 @@ from alembic import op
 from schema_helpers import column_exists
 
 revision: str = "d9f1c27b5e41"
-down_revision: str | Sequence[str] | None = "d9f1c27b5e40"
+down_revision: str | Sequence[str] | None = "a9e3b2c4d5f6"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

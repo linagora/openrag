@@ -40,6 +40,9 @@ async def test_api_starts_queue_recovery_without_worker_bootstrap(monkeypatch: p
         async def close(self) -> None:
             self.closed = True
 
+    create_sweeper = main.ServiceContainer.create_queue_sweeper
+    container.create_queue_sweeper = lambda: create_sweeper(container)
+
     monkeypatch.setattr(main.ray, "is_initialized", lambda: True)
     monkeypatch.setattr(main, "ensure_worker_bootstrap", Mock())
     monkeypatch.setattr(main, "ServiceContainer", lambda _settings: container)

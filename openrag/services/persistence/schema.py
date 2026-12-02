@@ -13,7 +13,7 @@ divergence as a pending schema change.
 
 from datetime import datetime
 
-from core.models.catalog import DocumentStatus, FileFenceKind
+from core.models.catalog import QUEUE_LANES, DocumentStatus, FileFenceKind
 from sqlalchemy import (
     JSON,
     BigInteger,
@@ -289,6 +289,9 @@ files = Table(
     Index("ix_partition_file", "partition_name", "file_id"),
     Index("ix_relationship_partition", "relationship_id", "partition_name"),
     Index("ix_parent_partition", "parent_id", "partition_name"),
+    # Before an uploaded original is deleted, a lookup by its path checks that
+    # no other row still references it (a copy keeps its source's ``source``).
+    Index("ix_files_source", text("(file_metadata ->> 'source')")),
     Index(
         "uix_files_partition_content_sha256",
         "partition_name",
@@ -364,6 +367,31 @@ file_fences = Table(
 )
 
 
+# A catalog replacement can commit before its old Milvus rows are deleted. Keep
+# that exact deletion target durable so a later queue attempt can replay it.
+# This table intentionally has no FK to files/jobs: both may be deleted before
+# a transient Milvus outage is repaired.
+queue_vector_cleanups = Table(
+    "queue_vector_cleanups",
+    metadata,
+    Column("id", BigInteger, primary_key=True, autoincrement=True),
+    Column("job_id", String, nullable=False),
+    Column("attempt", Integer, nullable=False),
+    Column("partition_name", String, nullable=False),
+    Column("file_id", String, nullable=False),
+    Column("collection_name", String, nullable=False),
+    Column("chunk_ids", JSONB, nullable=False),
+    Column("created_at", DateTime(timezone=True), server_default=text("now()"), nullable=False),
+    UniqueConstraint("job_id", "attempt", name="uq_queue_vector_cleanups_job_attempt"),
+    CheckConstraint("attempt > 0", name="ck_queue_vector_cleanups_attempt_positive"),
+    CheckConstraint(
+        "jsonb_typeof(chunk_ids) = 'array' AND jsonb_array_length(chunk_ids) > 0",
+        name="ck_queue_vector_cleanups_chunk_ids",
+    ),
+    Index("ix_queue_vector_cleanups_file", "partition_name", "file_id", "id"),
+)
+
+
 _JOB_STATUS_CHECK = "status IN ({})".format(",".join(f"'{status.value}'" for status in DocumentStatus))
 
 
@@ -429,7 +457,12 @@ jobs = Table(
     # excludes the legacy CHUNKING/INSERTING states, which #721 removed from the
     # public state machine and which no write path can produce.
     CheckConstraint(_JOB_STATUS_CHECK, name="ck_jobs_status"),
-    CheckConstraint("lane IS NULL OR lane IN ('cpu', 'gpu-marker', 'gpu-docling', 'remote')", name="ck_jobs_lane"),
+    CheckConstraint(
+        f"lane IS NULL OR lane IN ({', '.join(repr(lane) for lane in QUEUE_LANES)})",
+        name="ck_jobs_lane",
+    ),
+    CheckConstraint("attempt >= 0", name="ck_jobs_attempt"),
+    CheckConstraint("max_attempts >= 1", name="ck_jobs_max_attempts"),
     # Queue views filter by status and order by recency.
     Index("ix_jobs_status_created_at", "status", "created_at"),
     # Per-user task listing, which filters on user_id and often on status too.
@@ -439,6 +472,15 @@ jobs = Table(
         "lane",
         text("priority DESC"),
         "available_at",
+        postgresql_where=text("status = 'QUEUED' AND lane IS NOT NULL"),
+    ),
+    Index(
+        "ix_jobs_queue_user_claim",
+        "lane",
+        "user_id",
+        text("priority DESC"),
+        "created_at",
+        "id",
         postgresql_where=text("status = 'QUEUED'"),
     ),
     Index(
@@ -757,6 +799,7 @@ __all__ = [
     "partitions",
     "partition_embedder_swaps",
     "files",
+    "queue_vector_cleanups",
     "users",
     "oidc_sessions",
     "partition_memberships",
