@@ -458,7 +458,7 @@ async def test_process_file_recovers_matching_catalog_commit_without_reindexing(
     assert result["stage"] == "catalog_recovered"
     pipeline.run.assert_not_called()
     document_repo.get_queue_catalog_commit.assert_awaited_once_with("file-1", "tenant-a")
-    assert document_repo.run_with_live_queue_attempt.await_count == 2
+    assert document_repo.run_with_live_queue_attempt.await_count == 3
     vector_store.publish_staged_attempt.assert_awaited_once_with(
         partition="tenant-a",
         file_id="file-1",

@@ -308,6 +308,7 @@ class IndexerWorker:
         log = logger.bind(file_id=file_id, partition=partition, task_id=task_id)
         row: dict[str, Any] | None = None
         catalog_written = False
+        catalog_write_uncertain = False
         catalog_commit_checked = queue_attempt is None
         stage_tracker: StageTracker | None = None
         stage_tracker_finalization_attempted = False
@@ -325,6 +326,15 @@ class IndexerWorker:
         try:
             if self._stage_writer is not None:
                 await self._stage_writer.wait_for_summary_capacity()
+
+            commit = None
+            if queue_attempt is not None and queue_owner is not None and self._document_repo is not None:
+                get_commit = getattr(self._document_repo, "get_queue_catalog_commit", None)
+                if callable(get_commit):
+                    commit = await get_commit(file_id, partition)
+                    catalog_commit_checked = True
+
+            catalog_written = commit is not None and commit["indexed_by_job"] == task_id
 
             # Inside the try so a TaskStateManager outage here still reaches
             # the except block below and sends the error callback.
@@ -348,7 +358,7 @@ class IndexerWorker:
                 )
             else:
                 accepted = await mark_serializing()
-            if accepted is False:
+            if accepted is False and not catalog_written:
                 raise _TaskCancelledBeforeStart
             stage_tracker = StageTracker(
                 task_id,
@@ -365,14 +375,7 @@ class IndexerWorker:
                 user=user,
                 queue_attempt=queue_attempt,
             )
-            commit = None
-            if queue_attempt is not None and queue_owner is not None and self._document_repo is not None:
-                get_commit = getattr(self._document_repo, "get_queue_catalog_commit", None)
-                if callable(get_commit):
-                    commit = await get_commit(file_id, partition)
-                    catalog_commit_checked = True
-
-            if commit is not None and commit["indexed_by_job"] == task_id:
+            if commit is not None and catalog_written:
                 if int(commit["indexed_by_attempt"]) > int(queue_attempt):
                     raise FileFenceLostError(task_id, "queue-attempt")
                 # The prior attempt committed the catalog row before dying.
@@ -386,7 +389,6 @@ class IndexerWorker:
                     "topic_tags": commit.get("indexed_topic_tags") or [],
                 }
                 degraded_stages = normalize_degraded_stages(row["degraded_stages"])
-                catalog_written = True
                 await _publish_committed_queue_vectors(
                     doc_repo=self._document_repo,
                     vector_store=self._vector_store or getattr(self._pipeline, "vector_store", None),
@@ -397,12 +399,6 @@ class IndexerWorker:
                     attempt=int(commit["indexed_by_attempt"]),
                     queue_attempt=queue_attempt,
                     queue_owner=queue_owner,
-                )
-                await _replay_pending_queue_vector_cleanups(
-                    doc_repo=self._document_repo,
-                    vector_store=self._vector_store or getattr(self._pipeline, "vector_store", None),
-                    job_id=task_id,
-                    attempt=int(commit["indexed_by_attempt"]),
                 )
                 await _cleanup_abandoned_queue_vectors(
                     vector_store=self._vector_store or getattr(self._pipeline, "vector_store", None),
@@ -469,6 +465,8 @@ class IndexerWorker:
                             "collection": row.get(REPLACE_OLD_CHUNK_COLLECTION_ROW_KEY) or self._collection,
                             "chunk_ids": cleanup_ids,
                         }
+                    # An exception exiting the transaction can mean the commit succeeded.
+                    catalog_write_uncertain = queue_attempt is not None
                     wrote_catalog = await _write_catalog_record(
                         doc_repo=self._document_repo,
                         task_id=task_id,
@@ -489,6 +487,7 @@ class IndexerWorker:
                         queue_owner=queue_owner,
                         queue_vector_cleanup=queue_cleanup,
                     )
+                    catalog_write_uncertain = False
                     if not wrote_catalog:
                         raise RuntimeError("Catalog row was not written after vector indexing")
                     catalog_written = True
@@ -503,12 +502,6 @@ class IndexerWorker:
                             attempt=queue_attempt,
                             queue_attempt=queue_attempt,
                             queue_owner=queue_owner,
-                        )
-                        await _replay_pending_queue_vector_cleanups(
-                            doc_repo=self._document_repo,
-                            vector_store=self._vector_store or getattr(self._pipeline, "vector_store", None),
-                            job_id=task_id,
-                            attempt=queue_attempt,
                         )
                     else:
                         await _delete_replaced_chunks_after_catalog(
@@ -575,10 +568,24 @@ class IndexerWorker:
             error_reason = failure_reason_from_exception(exc)
             try:
                 finish_stage_tracker_once()
+                if catalog_write_uncertain and queue_attempt is not None and queue_owner is not None:
+                    try:
+                        catalog_written = await self._document_repo.queue_catalog_write_committed(
+                            job_id=task_id,
+                            partition=partition,
+                            file_id=file_id,
+                            attempt=queue_attempt,
+                            owner=queue_owner,
+                        )
+                        catalog_write_uncertain = False
+                    except Exception as readback_error:  # noqa: BLE001 - preserve vectors until recovery can verify
+                        log.warning(
+                            "Catalog write outcome will be checked by queue recovery", error=str(readback_error)
+                        )
                 should_cleanup_vectors = row is not None and (
                     row.get("stored_count", 0) > 0 or row.get("stage") == "store_failed"
                 )
-                if not catalog_written and should_cleanup_vectors:
+                if not catalog_written and not catalog_write_uncertain and should_cleanup_vectors:
                     await _cleanup_indexed_vectors(
                         vector_store=self._vector_store or getattr(self._pipeline, "vector_store", None),
                         collection=self._collection,
@@ -596,7 +603,7 @@ class IndexerWorker:
                     # Once the catalog commit exists, leave the claim for expiry
                     # recovery to finish its durable vector and tag cleanup.
                     was_failed = False
-                    if catalog_commit_checked and not catalog_written:
+                    if catalog_commit_checked and not catalog_written and not catalog_write_uncertain:
                         settled = await self.settle_queue_job(
                             job_id=task_id,
                             attempt=queue_attempt,
@@ -868,16 +875,26 @@ async def _publish_committed_queue_vectors(
             collection=collection,
         )
 
-    return int(
-        await run_guarded(
+    async def run_for_revision(operation: Callable[[], Awaitable[int]]) -> int:
+        return await run_guarded(
             job_id=task_id,
             partition=partition,
             file_id=file_id,
             attempt=queue_attempt,
             owner=queue_owner,
-            operation=publish_attempt,
+            catalog_attempt=attempt,
+            operation=operation,
         )
+
+    published = await run_for_revision(publish_attempt)
+    await _replay_pending_queue_vector_cleanups(
+        doc_repo=doc_repo,
+        vector_store=vector_store,
+        job_id=task_id,
+        attempt=attempt,
+        run_for_revision=run_for_revision,
     )
+    return int(published)
 
 
 async def _replay_pending_queue_vector_cleanups(
@@ -886,22 +903,19 @@ async def _replay_pending_queue_vector_cleanups(
     vector_store: Any,
     job_id: str,
     attempt: int,
-) -> int:
-    get_pending = getattr(doc_repo, "get_pending_queue_vector_cleanups", None)
-    complete = getattr(doc_repo, "complete_queue_vector_cleanup", None)
-    if not callable(get_pending) or not callable(complete):
-        raise RuntimeError("Queue vector cleanup journal is not available.")
-    cleanups = await get_pending(job_id=job_id, attempt=attempt)
-    removed = 0
+    run_for_revision: Callable[[Callable[[], Awaitable[int]]], Awaitable[int]],
+) -> None:
+    cleanups = await doc_repo.get_pending_queue_vector_cleanups(job_id=job_id, attempt=attempt)
     for cleanup in cleanups:
-        collection = cleanup["collection_name"]
-        chunk_ids = cleanup["chunk_ids"]
-        if vector_store is None:
-            raise RuntimeError("Cannot replay queue vector cleanup without a vector store.")
-        if await vector_store.collection_exists(collection):
-            removed += int(await vector_store.delete(chunk_ids, collection))
-        await complete(int(cleanup["id"]))
-    return removed
+
+        async def delete_superseded_vectors(cleanup: dict[str, Any] = cleanup) -> int:
+            collection = cleanup["collection_name"]
+            if await vector_store.collection_exists(collection):
+                return await vector_store.delete(cleanup["chunk_ids"], collection)
+            return 0
+
+        await run_for_revision(delete_superseded_vectors)
+        await doc_repo.complete_queue_vector_cleanup(int(cleanup["id"]))
 
 
 async def _delete_replaced_chunks_after_catalog(

@@ -157,6 +157,17 @@ async def test_catalog_marker_is_written_with_queue_add_and_replace(postgres_sto
     assert (cleanup["partition_name"], cleanup["file_id"]) == (second.partition, second.file_id)
     assert cleanup["collection_name"] == "default"
     assert cleanup["chunk_ids"] == ["old-chunk-1", "old-chunk-2"]
+    assert not await repository.settle_job(
+        job_id=second.id, attempt=second.attempt, owner="worker-b", status="COMPLETED"
+    )
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET status = 'FAILED', completed_at = now() - interval '1 day' WHERE id = $1", second.id
+    )
+    await repository.sweep_queue_jobs(retention_seconds=0)
+    assert await repository.get_job(second.id) is not None
+    assert await postgres_store.document_repo.complete_queue_vector_cleanup(cleanup["id"])
+    await repository.sweep_queue_jobs(retention_seconds=0)
+    assert await repository.get_job(second.id) is None
 
 
 async def test_topic_tag_commit_rejects_a_stale_queue_attempt(postgres_store, submission):
@@ -529,3 +540,81 @@ async def test_sweeper_skips_when_another_process_holds_the_advisory_lock(postgr
         result = await postgres_store.job_repo.sweep_queue_jobs()
 
     assert result.lock_acquired is False
+
+
+async def test_sweeper_advances_past_a_full_scan_of_locked_candidates(postgres_store, submission):
+    repo = postgres_store.job_repo
+    user_id = await _create_user(postgres_store)
+    submission = submission.model_copy(update={"user_id": user_id})
+    await postgres_store.partition_repo.create_partition("queue-recovery-unlocked")
+    unlocked = submission.model_copy(update={"id": "unlocked", "partition": "queue-recovery-unlocked"})
+    for index in range(4):
+        job = submission.model_copy(update={"id": f"locked-{index}", "file_id": f"file-{index}"})
+        await repo.enqueue(job, default_quota=-1)
+    await repo.enqueue(unlocked, default_quota=-1)
+    claims = await repo.claim_jobs(lanes=["cpu"], limit=5, owner="worker", lease_seconds=90)
+    assert len(claims) == 5
+    await postgres_store.pool.execute(
+        """
+        UPDATE jobs SET lease_expires_at = clock_timestamp() - CASE
+            WHEN id = 'unlocked' THEN interval '1 minute' ELSE interval '2 minutes' END
+        WHERE id = 'unlocked' OR id LIKE 'locked-%'
+        """
+    )
+
+    async with postgres_store.pool.acquire() as connection, connection.transaction():
+        await connection.execute("SELECT 1 FROM partitions WHERE partition = $1 FOR UPDATE", submission.partition)
+        assert (await repo.sweep_queue_jobs(batch_size=1)).requeued == 0
+        assert (await repo.sweep_queue_jobs(batch_size=1)).requeued == 1
+        assert (await repo.get_job(unlocked.id)).status.value == "QUEUED"
+
+    assert (await repo.sweep_queue_jobs(batch_size=1)).requeued == 1
+
+
+async def test_terminal_sweep_continues_past_a_locked_fence(postgres_store, submission):
+    repo = postgres_store.job_repo
+    second = submission.model_copy(update={"id": "second-terminal", "file_id": "second"})
+    for job in (submission, second):
+        await repo.enqueue(job, default_quota=-1)
+    await postgres_store.pool.execute(
+        """
+        UPDATE jobs
+           SET status = 'FAILED',
+               completed_at = now() - CASE WHEN id = $1 THEN interval '2 minutes' ELSE interval '1 minute' END
+         WHERE id = ANY($2::text[])
+        """,
+        submission.id,
+        [submission.id, second.id],
+    )
+
+    async with postgres_store.pool.acquire() as connection, connection.transaction():
+        await connection.execute("SELECT 1 FROM file_fences WHERE holder_id = $1 FOR UPDATE", submission.id)
+        assert (await repo.sweep_queue_jobs(batch_size=1)).released_slots == 1
+        assert await postgres_store.file_fence_repo.get(partition=second.partition, file_id=second.file_id) is None
+
+    assert (await repo.sweep_queue_jobs(batch_size=1)).released_slots == 1
+    assert await _reservations(postgres_store, submission.user_id) == 0
+
+
+async def test_cancellation_before_catalog_commit_prevents_publication(postgres_store, submission):
+    from core.utils.exceptions import FileFenceLostError
+
+    repo = postgres_store.job_repo
+    await repo.enqueue(submission, default_quota=-1)
+    [claim] = await repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+    await postgres_store.pool.execute("UPDATE jobs SET cancel_requested = true WHERE id = $1", claim.id)
+
+    with pytest.raises(FileFenceLostError):
+        await postgres_store.document_repo.add_file_to_partition(
+            file_id=claim.file_id,
+            partition=claim.partition,
+            user_id=claim.user_id,
+            file_metadata={},
+            chunk_count=1,
+            quota_reservation_id=claim.id,
+            fence_holder_id=claim.id,
+            queue_attempt=claim.attempt,
+            queue_owner="worker",
+        )
+    assert await postgres_store.document_repo.get_queue_catalog_commit(claim.file_id, claim.partition) is None
+    assert await repo.settle_job(job_id=claim.id, attempt=claim.attempt, owner="worker", status="CANCELLED")

@@ -596,7 +596,7 @@ class IndexerWorkerActor:
                 # while queued) is cancelled here, before any work; one it never
                 # answers fails the task.
                 await wait_for_worker_lease_start(lease_started, worker_lease)
-                await self._await_worker_ref_registration(task_id)
+                await self._await_worker_ref_registration(task_id, queued=bool(queue_fence_kwargs))
                 await self._ensure_catalog()
                 if fence_holder_id:
                     # The pool renews the fence too, but only while the pool
@@ -930,7 +930,7 @@ class IndexerWorkerActor:
                 callback_token=callback_token,
             )
 
-    async def _await_worker_ref_registration(self, task_id: str) -> None:
+    async def _await_worker_ref_registration(self, task_id: str, *, queued: bool = False) -> None:
         """Do not start indexing until cancellation can target this worker."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + _WORKER_REF_REGISTRATION_TIMEOUT_SECONDS
@@ -952,15 +952,16 @@ class IndexerWorkerActor:
                 return
             await asyncio.sleep(min(_WORKER_REF_REGISTRATION_POLL_SECONDS, remaining))
 
-        await retry_idempotent_ray_actor_method(
-            lambda: submit_task_failure(
-                self._task_state_manager,
-                task_id,
-                _MISSING_WORKER_REF_ERROR,
-                _MISSING_WORKER_REF_ERROR,
-            ),
-            task_description=f"set_failed_if_not_cancelled({task_id}) after missing worker ref",
-        )
+        if not queued:
+            await retry_idempotent_ray_actor_method(
+                lambda: submit_task_failure(
+                    self._task_state_manager,
+                    task_id,
+                    _MISSING_WORKER_REF_ERROR,
+                    _MISSING_WORKER_REF_ERROR,
+                ),
+                task_description=f"set_failed_if_not_cancelled({task_id}) after missing worker ref",
+            )
         raise RuntimeError(_MISSING_WORKER_REF_ERROR)
 
 

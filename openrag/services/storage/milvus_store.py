@@ -1866,7 +1866,7 @@ class MilvusVectorStore(VectorStore):
         """Run opt-in ANN legs after production ordering is already fixed."""
         scope_filters, file_scope, file_scope_kind = self._scope_relaxed_diagnostic_filters(filters)
         temporal_filters, temporal_relaxed = self._temporal_relaxed_diagnostic_filters(filters)
-        expr = self._build_filter_expr(filters)
+        expr = self._build_visible_filter_expr(filters)
         calls = [
             self._diagnostic_search(
                 data=[embedding],

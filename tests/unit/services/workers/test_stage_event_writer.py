@@ -938,3 +938,19 @@ async def test_shutdown_drain_is_bounded_when_repository_write_never_returns() -
 
 async def _append(target, value):
     target.append(value)
+
+
+@pytest.mark.asyncio
+async def test_single_event_timeout_does_not_restore_an_abandoned_summary(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(stage_event_writer_module, "_MAX_SINGLE_EVENT_TIMEOUTS", 1)
+    writer = StageEventWriter(_Repo(error=TimeoutError()), retry_delay=0)
+    writer._abandoned_inflight_attempts.add(("abandoned", 1))
+
+    done = await writer._write_batch(
+        [_transition("stuck", 1)],
+        [_summary("abandoned"), _summary("still-active")],
+    )
+
+    assert done
+    assert "abandoned" not in writer.pending_summaries
+    assert "still-active" in writer.pending_summaries

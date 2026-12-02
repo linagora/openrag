@@ -243,9 +243,9 @@ Durable history of indexing tasks, one row per task. The in-memory Ray `TaskStat
 - The dispatcher inserts the row as `QUEUED`, or writes `FAILED` if the task could not be submitted
 - Ray jobs keep `lane = NULL` and use the existing `TaskStateManager` and completion tracker
 - Queue claims set `SERIALIZING`, increment `attempt`, assign `lease_owner`, and set the lease deadline; heartbeats renew only the matching live attempt
-- The queue sweeper requeues expired leases with backoff while retry budget remains. Attempts never go backwards; only the separate `retries_used` counter determines when an expired job becomes `FAILED` as poison
-- A queue retry that finds its own catalog commit marker finishes the remaining work from the recorded attempt, instead of indexing the committed revision again
-- Terminal rows are retained for 30 days
+- Before the catalog commit, the sweeper requeues expired leases with backoff until the retry budget is exhausted. Attempts increase on each claim, while `retries_used` counts expired indexing attempts against the budget
+- After the catalog commit, recovery publishes the committed chunks and removes superseded chunks even if cancellation was requested or the indexing budget is exhausted
+- Terminal rows are retained for at least 30 days and while vector cleanup is pending
 
 Queue endpoints merge these rows with the live `TaskStateManager` state; while a task is still in memory, the live state wins.
 

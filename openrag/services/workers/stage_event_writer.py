@@ -686,7 +686,10 @@ class StageEventWriter:
                     if timeout_count >= _MAX_SINGLE_EVENT_TIMEOUTS:
                         task_summaries = [summary for summary in summaries if summary.task_id == event.task_id]
                         for summary in summaries:
-                            if summary.task_id != event.task_id:
+                            if (
+                                summary.task_id != event.task_id
+                                and (summary.task_id, summary.attempt) not in self._abandoned_inflight_attempts
+                            ):
                                 self._put_latest_summary(summary)
                         self._drop_permanently_failed_tasks(
                             {event.task_id},

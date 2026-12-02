@@ -2037,6 +2037,8 @@ class TestHybridDispatch:
         assert "radius" not in diagnostic_calls[0].kwargs["search_params"]["params"]
         assert "radius" in diagnostic_calls[3].kwargs["search_params"]["params"]
         for call in diagnostic_calls:
+            assert "_openrag_indexing_visible == true" in call.kwargs["filter"]
+            assert "_openrag_indexing_visible is null" in call.kwargs["filter"]
             assert 'partition in ["allowed"]' in call.kwargs["filter"]
             assert "forbidden" not in call.kwargs["filter"]
             assert call.kwargs["output_fields"] == ["file_id", "partition"]

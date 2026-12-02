@@ -89,17 +89,20 @@ async def _require_file_fence(conn: asyncpg.Connection, partition: str, file_id:
         raise FileFenceLostError(file_id, partition)
 
 
-async def _require_live_queue_attempt(conn: asyncpg.Connection, job_id: str, attempt: int, owner: str) -> None:
+async def _require_live_queue_attempt(
+    conn: asyncpg.Connection, job_id: str, attempt: int, owner: str, *, require_not_cancelled: bool = False
+) -> None:
     row = await conn.fetchrow(
         """
         SELECT lease_expires_at FROM jobs
          WHERE id = $1 AND lane IS NOT NULL AND attempt = $2 AND lease_owner = $3
-           AND status = 'SERIALIZING'
+           AND status = 'SERIALIZING' AND (NOT $4::boolean OR NOT cancel_requested)
          FOR SHARE
         """,
         job_id,
         attempt,
         owner,
+        require_not_cancelled,
     )
     if row is None or not await conn.fetchval("SELECT $1::timestamptz > clock_timestamp()", row["lease_expires_at"]):
         raise FileFenceLostError(job_id, "queue-attempt")
@@ -550,6 +553,25 @@ class PgDocumentRepository(DocumentRepository):
             return None
         return dict(row)
 
+    async def queue_catalog_write_committed(
+        self, *, job_id: str, partition: str, file_id: str, attempt: int, owner: str
+    ) -> bool:
+        """Resolve a lost commit acknowledgement while the caller still owns the file."""
+        async with self.pool.acquire() as conn, conn.transaction(isolation="read_committed"):
+            await _require_file_fence(conn, partition, file_id, job_id)
+            # Catalog writers hold a shared lock on this row. If the original
+            # transaction is still in flight, leave the outcome for recovery.
+            await conn.fetchval("SELECT 1 FROM jobs WHERE id = $1 FOR UPDATE NOWAIT", job_id)
+            await _require_live_queue_attempt(conn, job_id, attempt, owner)
+            return bool(
+                await conn.fetchval(
+                    "SELECT 1 FROM files WHERE partition_name = $1 AND file_id = $2 AND indexed_by_job = $3",
+                    partition,
+                    file_id,
+                    job_id,
+                )
+            )
+
     async def get_pending_queue_vector_cleanups(self, *, job_id: str, attempt: int) -> list[dict[str, Any]]:
         rows = await self.pool.fetch(
             """
@@ -579,12 +601,25 @@ class PgDocumentRepository(DocumentRepository):
         attempt: int,
         owner: str,
         operation: Callable[[], Awaitable[Any]],
+        catalog_attempt: int | None = None,
     ) -> Any:
         """Run an external commit while replacement and settlement are fenced out."""
         async with self.pool.acquire() as conn:
             async with conn.transaction():
                 await _require_file_fence(conn, partition, file_id, job_id)
                 await _require_live_queue_attempt(conn, job_id, attempt, owner)
+                if catalog_attempt is not None and not await conn.fetchval(
+                    """
+                    SELECT 1 FROM files
+                     WHERE partition_name = $1 AND file_id = $2
+                       AND indexed_by_job = $3 AND indexed_by_attempt = $4
+                    """,
+                    partition,
+                    file_id,
+                    job_id,
+                    catalog_attempt,
+                ):
+                    raise FileFenceLostError(file_id, partition)
                 return await operation()
 
     async def get_indexation_config(self, file_id: str, partition: str) -> dict[str, Any] | None:
@@ -831,7 +866,9 @@ class PgDocumentRepository(DocumentRepository):
                 if fence_holder_id is not None:
                     await _require_file_fence(conn, partition, file_id, fence_holder_id)
                 if queue_attempt is not None and queue_owner is not None:
-                    await _require_live_queue_attempt(conn, fence_holder_id or "", queue_attempt, queue_owner)
+                    await _require_live_queue_attempt(
+                        conn, fence_holder_id or "", queue_attempt, queue_owner, require_not_cancelled=True
+                    )
                 existing = await conn.fetchval(
                     "SELECT 1 FROM files WHERE file_id = $1 AND partition_name = $2",
                     file_id,
@@ -1155,7 +1192,9 @@ class PgDocumentRepository(DocumentRepository):
                     if fence_holder_id is not None:
                         await _require_file_fence(conn, partition, file_id, fence_holder_id)
                     if queue_attempt is not None and queue_owner is not None:
-                        await _require_live_queue_attempt(conn, fence_holder_id or "", queue_attempt, queue_owner)
+                        await _require_live_queue_attempt(
+                            conn, fence_holder_id or "", queue_attempt, queue_owner, require_not_cancelled=True
+                        )
                     if embedder_fingerprint is not None:
                         await _refuse_if_embedder_changed(conn, partition, embedder_fingerprint)
                     result = await conn.execute(sql, *params)

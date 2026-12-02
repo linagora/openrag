@@ -118,6 +118,8 @@ class PgJobRepository(JobRepository):
         self._max_unfinished_per_user = max_unfinished_per_user
         self._user_repo = PgUserRepository(pool_getter)
         self._file_fence_repo = PgFileFenceRepository(pool_getter)
+        self._expired_sweep_cursor: tuple[datetime, str] | None = None
+        self._terminal_sweep_cursor: tuple[datetime, str] | None = None
 
     @property
     def pool(self) -> asyncpg.Pool:
@@ -270,6 +272,10 @@ class PgJobRepository(JobRepository):
                            completed_at = clock_timestamp(), updated_at = clock_timestamp()
                      WHERE partition = $1 AND file_id = $2 AND lane IS NOT NULL
                        AND status = 'QUEUED' AND id <> $3
+                       AND NOT EXISTS (
+                           SELECT 1 FROM files f
+                            WHERE f.partition_name = $1 AND f.file_id = $2 AND f.indexed_by_job = jobs.id
+                       )
                     RETURNING id
                     """,
                     job.partition,
@@ -675,7 +681,15 @@ class PgJobRepository(JobRepository):
                        updated_at = clock_timestamp()
                  WHERE id = $1 AND lane IS NOT NULL AND attempt = $2 AND lease_owner = $3
                    AND lease_expires_at > clock_timestamp() AND status = 'SERIALIZING'
-                   AND ($4::text = 'CANCELLED' OR cancel_requested = false)
+                   AND CASE WHEN EXISTS (
+                       SELECT 1 FROM files f
+                        WHERE f.partition_name = jobs.partition AND f.file_id = jobs.file_id
+                          AND f.indexed_by_job = jobs.id
+                   ) THEN $4::text = 'COMPLETED'
+                   ELSE $4::text = 'CANCELLED' OR cancel_requested = false END
+                   AND ($4::text <> 'COMPLETED' OR NOT EXISTS (
+                       SELECT 1 FROM queue_vector_cleanups c WHERE c.job_id = jobs.id
+                   ))
                 RETURNING id
                 """,
                 job_id,
@@ -704,6 +718,7 @@ class PgJobRepository(JobRepository):
 
         requeued = poisoned = cancelled = released_slots = 0
         terminal_ids: set[str] = set()
+        scan_limit = batch_size * 4
         async with self.pool.acquire() as connection, connection.transaction():
             lock_acquired = await connection.fetchval(
                 "SELECT pg_try_advisory_xact_lock(hashtext('openrag.indexing.queue.sweeper'))"
@@ -713,16 +728,22 @@ class PgJobRepository(JobRepository):
 
             expired = await connection.fetch(
                 """
-                SELECT id, partition, file_id, attempt, lease_owner
+                SELECT id, partition, file_id, attempt, lease_owner, lease_expires_at AS sweep_at
                   FROM jobs
                  WHERE lane IS NOT NULL AND status = 'SERIALIZING'
                    AND lease_expires_at <= clock_timestamp()
+                   AND ($2::timestamptz IS NULL OR (lease_expires_at, id) > ($2, $3::text))
                  ORDER BY lease_expires_at, id
                  LIMIT $1
                 """,
-                batch_size,
+                scan_limit,
+                *(self._expired_sweep_cursor or (None, None)),
             )
+            expired_cursor = None
             for candidate in expired:
+                if requeued + poisoned + cancelled >= batch_size:
+                    break
+                expired_cursor = (candidate["sweep_at"], candidate["id"])
                 lost_fence = False
                 if candidate["file_id"] is not None:
                     locked = await connection.fetchval(
@@ -763,9 +784,19 @@ class PgJobRepository(JobRepository):
                 if row is None:
                     continue
 
-                is_cancelled = row["cancel_requested"]
-                next_retry = row["retries_used"] + (0 if is_cancelled or lost_fence else 1)
-                is_poisoned = not is_cancelled and not lost_fence and next_retry >= row["max_attempts"]
+                # The catalog marker is durable finalization work even for a
+                # first upload, where there are no superseded vectors to journal.
+                committed = not lost_fence and await connection.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM files WHERE partition_name = $1 AND file_id = $2 AND indexed_by_job = $3)",
+                    candidate["partition"],
+                    candidate["file_id"],
+                    candidate["id"],
+                )
+                is_cancelled = row["cancel_requested"] and not committed
+                next_retry = row["retries_used"] + (0 if committed or is_cancelled or lost_fence else 1)
+                is_poisoned = (
+                    not committed and not is_cancelled and not lost_fence and next_retry >= row["max_attempts"]
+                )
                 terminal_status = "CANCELLED" if is_cancelled or lost_fence else "FAILED" if is_poisoned else None
                 terminal_reason = "cancelled" if is_cancelled else "fence_lost" if lost_fence else "poison"
                 updated = await connection.fetchrow(
@@ -783,6 +814,7 @@ class PgJobRepository(JobRepository):
                                THEN clock_timestamp() + make_interval(secs => LEAST(300::double precision, 5 * power(2, LEAST($5, 6))))
                                ELSE available_at END,
                            completed_at = CASE WHEN $4::text IS NULL THEN NULL ELSE now() END,
+                           cancel_requested = CASE WHEN $7 THEN false ELSE cancel_requested END,
                            lease_owner = NULL, lease_expires_at = NULL, heartbeat_at = NULL,
                            updated_at = now()
                      WHERE id = $1 AND attempt = $2 AND lease_owner = $3 AND lease_expires_at <= clock_timestamp()
@@ -794,6 +826,7 @@ class PgJobRepository(JobRepository):
                     terminal_status,
                     next_retry,
                     terminal_reason,
+                    committed,
                 )
                 if updated is None:
                     continue
@@ -819,12 +852,18 @@ class PgJobRepository(JobRepository):
                     candidate["id"],
                 )
 
+            else:
+                if len(expired) < scan_limit:
+                    expired_cursor = None
+
             # Reconcile terminal rows before retention can erase their resource
             # ownership. Lock each fence before its job, matching claim/settle.
             terminal_rows = await connection.fetch(
                 """
-                SELECT j.id, j.partition, j.file_id FROM jobs j
+                SELECT j.id, j.partition, j.file_id, COALESCE(j.completed_at, j.created_at) AS sweep_at
+                  FROM jobs j
                  WHERE j.lane IS NOT NULL AND j.status = ANY($1::text[])
+                   AND ($3::timestamptz IS NULL OR (COALESCE(j.completed_at, j.created_at), j.id) > ($3, $4::text))
                    AND (
                        EXISTS (SELECT 1 FROM file_quota_reservations r WHERE r.id = j.id)
                        OR EXISTS (
@@ -837,9 +876,15 @@ class PgJobRepository(JobRepository):
                  LIMIT $2
                 """,
                 _TERMINAL_STATUSES,
-                batch_size,
+                scan_limit,
+                *(self._terminal_sweep_cursor or (None, None)),
             )
+            terminal_cursor = None
+            terminal_processed = 0
             for terminal in terminal_rows:
+                if terminal_processed >= batch_size:
+                    break
+                terminal_cursor = (terminal["sweep_at"], terminal["id"])
                 if terminal["file_id"] is not None:
                     owns_fence = await connection.fetchval(
                         "SELECT EXISTS (SELECT 1 FROM file_fences WHERE partition_name = $1 AND file_id = $2 AND holder_id = $3)",
@@ -867,7 +912,13 @@ class PgJobRepository(JobRepository):
                     terminal["id"],
                 )
                 terminal_ids.add(terminal["id"])
+                terminal_processed += 1
+            else:
+                if len(terminal_rows) < scan_limit:
+                    terminal_cursor = None
 
+        self._expired_sweep_cursor = expired_cursor
+        self._terminal_sweep_cursor = terminal_cursor
         for task_id in terminal_ids:
             released_slots += int(await self._user_repo.release_file_slot(task_id))
 
@@ -878,6 +929,7 @@ class PgJobRepository(JobRepository):
                  WHERE j.lane IS NOT NULL AND j.status = ANY($1::text[])
                    AND COALESCE(j.completed_at, j.created_at) < now() - make_interval(secs => $2)
                    AND NOT EXISTS (SELECT 1 FROM file_quota_reservations r WHERE r.id = j.id)
+                   AND NOT EXISTS (SELECT 1 FROM queue_vector_cleanups v WHERE v.job_id = j.id)
                    AND NOT EXISTS (SELECT 1 FROM file_fences f WHERE f.holder_id = j.id)
                    AND NOT EXISTS (SELECT 1 FROM file_content_claims c WHERE c.claim_token = 'task:' || j.id)
                 RETURNING 1
@@ -1029,6 +1081,7 @@ class PgJobRepository(JobRepository):
             SELECT {_QUALIFIED_COLUMNS} FROM jobs
             LEFT JOIN job_stage_state AS stage_progress
               ON stage_progress.task_id = jobs.id AND stage_progress.has_summary
+             AND (jobs.lane IS NULL OR stage_progress.attempt = jobs.attempt)
             WHERE ($1::text[] IS NULL OR jobs.status = ANY($1::text[]))
               AND ($2::int IS NULL OR jobs.user_id = $2)
               AND NOT EXISTS (
@@ -1116,6 +1169,7 @@ class PgJobRepository(JobRepository):
                 FROM jobs
                 LEFT JOIN job_stage_state AS stage_progress
                   ON stage_progress.task_id = jobs.id AND stage_progress.has_summary
+                 AND (jobs.lane IS NULL OR stage_progress.attempt = jobs.attempt)
                 WHERE ($1::text[] IS NULL OR jobs.status = ANY($1::text[]))
                   AND ($2::int IS NULL OR jobs.user_id = $2)
                   AND NOT EXISTS (
@@ -1130,6 +1184,7 @@ class PgJobRepository(JobRepository):
                 LEFT JOIN jobs ON jobs.id = actor.task_id
                 LEFT JOIN job_stage_state AS stage_progress
                   ON stage_progress.task_id = actor.task_id AND stage_progress.has_summary
+                 AND (jobs.lane IS NULL OR stage_progress.attempt = jobs.attempt)
                 WHERE ($1::text[] IS NULL OR actor.status = ANY($1::text[]))
             ),
             candidates AS (

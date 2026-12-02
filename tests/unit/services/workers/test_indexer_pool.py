@@ -3766,3 +3766,40 @@ async def test_preflight_failure_frees_the_file_before_reporting_it(tmp_path, mo
 
     assert events[:2] == ["released", "reported"]
     assert worker.released == [{"partition": "p", "file_id": "f", "holder_id": "t"}]
+
+
+@pytest.mark.asyncio
+async def test_stale_worker_ref_timeout_is_rejected_by_durable_settlement(tmp_path, monkeypatch) -> None:
+    import services.workers.indexer_pool as module
+
+    worker = _RecordingWorker()
+    worker.settle_queue_job = AsyncMock(return_value=False)
+    actor = _bare_worker_actor(save_uploaded_files=True, worker=worker)
+    actor._task_state_manager.get_object_ref.remote.return_value = None
+    monkeypatch.setattr(module, "_WORKER_REF_REGISTRATION_TIMEOUT_SECONDS", 0)
+    callback = AsyncMock()
+    monkeypatch.setattr(module, "send_indexing_callback", callback)
+
+    path = tmp_path / "doc.txt"
+    path.write_text("test")
+    with pytest.raises(RuntimeError, match=module._MISSING_WORKER_REF_ERROR):
+        await actor.process_file(
+            task_id="queue-job",
+            path=str(path),
+            partition="p",
+            metadata={"file_id": "f"},
+            fence_holder_id="queue-job",
+            queue_attempt=1,
+            queue_owner="expired-owner",
+        )
+
+    receipt = worker.settle_queue_job.await_args.kwargs
+    assert (receipt["job_id"], receipt["attempt"], receipt["owner"], receipt["status"]) == (
+        "queue-job",
+        1,
+        "expired-owner",
+        "FAILED",
+    )
+    actor._task_state_manager.set_failed_if_not_cancelled.remote.assert_not_called()
+    callback.assert_not_called()
+    assert worker.calls == 0
