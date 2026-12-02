@@ -157,7 +157,9 @@ def sanitize_text(
         text = re.sub(r" {2,}", " ", text)
         text = re.sub(r"\t+", " ", text)
         text = re.sub(r"(?m)^ +", "", text)
-        text = re.sub(r"(?m) +$", "", text)
+        # A match starts only where a space run starts, so a long run that does
+        # not end its line is scanned once instead of once per position.
+        text = re.sub(r"(?m)(?<! ) ++$", "", text)
 
     text = re.sub(r"\r\n", "\n", text)
     text = re.sub(r"\r", "\n", text)

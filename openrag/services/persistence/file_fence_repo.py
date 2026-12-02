@@ -27,7 +27,7 @@ WITH taken AS (
                WHEN file_fences.holder_id = EXCLUDED.holder_id THEN file_fences.acquired_at
                ELSE clock_timestamp()
            END,
-           expires_at = EXCLUDED.expires_at
+           expires_at = clock_timestamp() + make_interval(secs => $5)
      WHERE file_fences.holder_id = EXCLUDED.holder_id
         OR file_fences.expires_at <= clock_timestamp()
         OR (

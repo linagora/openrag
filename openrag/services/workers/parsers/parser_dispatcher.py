@@ -364,11 +364,6 @@ def lane_for(
     """Route to the lane that runs the selected parser."""
     content_type = Document.detect_content_type(filename, mimetype)
     if content_type in {DocumentType.AUDIO, DocumentType.VIDEO}:
-        audio_loader = _configured_audio_loader(settings, Document.type_extension(filename, mimetype))
-        if audio_loader == "OpenAIAudioLoader":
-            return "cpu"
-        if audio_loader == "LocalWhisperLoader":
-            return "cpu"
         return "cpu"
     if content_type not in {DocumentType.PDF, DocumentType.EML}:
         return "cpu"

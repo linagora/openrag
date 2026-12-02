@@ -82,8 +82,12 @@ async def test_enqueue_refuses_incompatible_fence(postgres_store, submission, ki
     await postgres_store.file_fence_repo.acquire(
         partition=submission.partition, file_id=submission.file_id, kind=kind, holder_id="other", ttl_seconds=120
     )
-    with pytest.raises(ConflictError, match=code):
+    with pytest.raises(ConflictError, match=code) as refusal:
         await postgres_store.job_repo.enqueue(submission, default_quota=-1, replace=replace)
+    if kind is FileFenceKind.INDEX:
+        assert refusal.value.extra["existing_task_id"] == "other"
+    else:
+        assert "existing_task_id" not in refusal.value.extra
     assert await postgres_store.job_repo.get_job(submission.id) is None
     assert await _reservations(postgres_store, submission.user_id) == 0
     assert await _file_count(postgres_store, submission.user_id) == 0
@@ -112,6 +116,31 @@ async def test_enqueue_waits_for_partition_delete_before_reserving_quota(postgre
             await _wait_until_blocked_by(postgres_store, conn)
             assert await _reservations(postgres_store, submission.user_id) == 0
         await asyncio.wait_for(task, timeout=5)
+
+
+async def test_partition_delete_wait_does_not_block_same_user_in_other_partition(postgres_store, submission):
+    blocked_partition = "queue-admission-blocked"
+    await postgres_store.partition_repo.create_partition(blocked_partition)
+    blocked = submission.model_copy(update={"id": "blocked-job", "partition": blocked_partition})
+    other = submission.model_copy(update={"id": "other-partition-job"})
+    async with postgres_store.pool.acquire() as connection:
+        async with connection.transaction():
+            await connection.execute("SELECT 1 FROM partitions WHERE partition = $1 FOR UPDATE", blocked_partition)
+            pending = asyncio.create_task(
+                postgres_store.job_repo.enqueue(blocked, default_quota=-1, max_unfinished_per_user=2)
+            )
+            try:
+                await _wait_until_blocked_by(postgres_store, connection)
+                admitted = await asyncio.wait_for(
+                    postgres_store.job_repo.enqueue(other, default_quota=-1, max_unfinished_per_user=2), timeout=2
+                )
+                assert admitted.id == other.id
+                assert not pending.done()
+            except BaseException:
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+                raise
+        assert (await asyncio.wait_for(pending, timeout=5)).id == blocked.id
 
 
 async def test_unfinished_queue_limit_ignores_ray_jobs(postgres_store, submission):
@@ -203,7 +232,8 @@ async def test_callback_tokens_use_dedicated_key_and_support_rotation(postgres_s
     assert replay == stored
     cipher = queue_callback_cipher()
     assert Fernet(new_key).decrypt(cipher.encrypt(b"new-token")) == b"new-token"
-    assert cipher.decrypt(Fernet(oidc_key).encrypt(b"legacy-token")) == b"legacy-token"
+    with pytest.raises(InvalidToken):
+        cipher.decrypt(Fernet(oidc_key).encrypt(b"legacy-token"))
     with pytest.raises(ConflictError, match="INDEXING_JOB_ID_CONFLICT"):
         await postgres_store.job_repo.enqueue(submission, default_quota=-1, callback_token="different-secret")
 
