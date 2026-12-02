@@ -21,11 +21,17 @@ export const releaseNotes: Release = {
   version: "2.3.7",
   date: "2026-12-02",
   summary:
-    "OpenRAG 2.3.7 lets the bundled Docker Compose reranker start again after it downloads its model, and stops Chainlit reporting workspace errors for partitions with older names.",
+    "OpenRAG 2.3.7 has the same features as 2.3.6: it indexes OpenDocument files (.odt, .odp) and legacy Excel workbooks (.xls), adds workspaces to the admin console, and makes large files, file quotas and the bundled proxy more reliable. It also ships additional fixes for the bundled reranker and Chainlit workspaces.",
 
   newFeatures: [
-    "With Docker Compose, the bundled reranker loads its default model at a revision Infinity 0.0.77 can read, so it starts again after downloading the model. RERANKER_REVISION picks another revision. On Kubernetes, see the 2.3.7 section of the upgrade guide.",
-    "Chainlit no longer reports a workspace loading error for partitions created before partition names were restricted. Such partitions cannot hold workspaces, so the selector skips them.",
+    "Workspaces can be created and managed in the admin console, and a chat can be scoped to one.",
+    "OpenDocument text and presentation files (.odt, .odp) and legacy Excel workbooks (.xls) can now be indexed, and charts in .xlsx workbooks become searchable text.",
+    "The model endpoint form lists the models the endpoint serves.",
+    "Large files no longer fail when their chunks are written to Milvus, and file quotas hold when several uploads arrive at once.",
+    "The Jobs page shows running jobs' stage in every tab, and a partial batch upload keeps its failed files listed.",
+    "A chat message or file containing a very long unbroken run of characters no longer slows down the API for other requests.",
+    "Fixed in 2.3.7: with Docker Compose, the bundled reranker loads its default model at a revision Infinity 0.0.77 can read, so it starts again after downloading the model. RERANKER_REVISION picks another revision. On Kubernetes, see the 2.3.7 section of the upgrade guide.",
+    "Fixed in 2.3.7: Chainlit no longer reports a workspace loading error for partitions created before partition names were restricted. Such partitions cannot hold workspaces, so the selector skips them.",
   ],
   breakingChange: {
     title: "From 2.3.5 or earlier: recreate the Docker Compose network and check credentials",
