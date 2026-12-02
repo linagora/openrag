@@ -10,7 +10,7 @@ from api.routers.admin.indexing import get_task_error, get_task_status, get_task
 from api.routers.admin.indexing import router as indexing_router
 from api.routers.admin.jobs import list_tasks
 from api.routers.admin.jobs import router as jobs_router
-from di.providers import get_auth_service, get_job_service
+from di.providers import get_auth_service, get_config, get_job_service
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
@@ -194,6 +194,7 @@ async def test_jobs_route_preserves_server_pagination_metadata() -> None:
 
     response = await list_tasks(
         _Request(),
+        config=SimpleNamespace(server=SimpleNamespace(preferred_url_scheme=None)),
         task_status="active",
         limit=10,
         offset=10,
@@ -220,6 +221,7 @@ def test_jobs_route_rejects_offset_outside_postgres_bigint_range() -> None:
     app.include_router(jobs_router)
     app.dependency_overrides[current_user] = lambda: {"id": 7, "is_admin": False}
     app.dependency_overrides[get_job_service] = lambda: service
+    app.dependency_overrides[get_config] = lambda: SimpleNamespace(server=SimpleNamespace(preferred_url_scheme=None))
 
     response = TestClient(app).get("/tasks?offset=9223372036854775808")
 
