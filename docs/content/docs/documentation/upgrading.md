@@ -34,7 +34,8 @@ reranker:
   extraArgs: ["--revision", "8215cf04918ba6f7b6a62bb44238ce2953d8831c"]
 ```
 
-If `reranker.extraArgs` already holds flags, append these two to the list.
+If `reranker.extraArgs` already holds flags, append these two to the list. If it
+already sets `--revision`, change that value instead of adding a second one.
 
 ## OpenRAG 2.3.6
 
