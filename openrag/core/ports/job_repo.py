@@ -45,6 +45,18 @@ class JobRepository(ABC):
     """Durable records for indexing tasks."""
 
     @abstractmethod
+    async def enqueue(
+        self,
+        job: IndexationJob,
+        *,
+        default_quota: int,
+        max_unfinished_per_user: int | None = None,
+        replace: bool = False,
+        callback_token: str | None = None,
+    ) -> IndexationJob:
+        """Create a job and reserve its quota and fence atomically."""
+
+    @abstractmethod
     async def upsert_job(self, job: IndexationJob) -> IndexationJob:
         """Create the record, or advance it. Terminal states never regress."""
 
@@ -166,7 +178,7 @@ class JobRepository(ABC):
 
     @abstractmethod
     async def fail_orphaned_jobs(self, *, active_ids: list[str], error: str, before: datetime) -> int:
-        """Fail unfinished records no live task owns, e.g. after a restart."""
+        """Fail unfinished Ray jobs no live actor task owns, e.g. after a restart."""
 
     @abstractmethod
     async def purge_terminal_jobs(self, *, older_than: datetime) -> int:
