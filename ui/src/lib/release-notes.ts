@@ -18,27 +18,25 @@ export interface Release {
  * dialog content are derived from it.
  */
 export const releaseNotes: Release = {
-  version: "2.3.3",
-  date: "2026-10-28",
+  version: "2.3.6",
+  date: "2026-11-30",
   summary:
-    "OpenRAG 2.3.3 improves indexing for CSV and multilingual documents, adds controls for image captioning, and tightens access to the Ray dashboard in Docker Compose.",
+    "OpenRAG 2.3.6 indexes OpenDocument files (.odt, .odp) and legacy Excel workbooks (.xls), adds workspaces to the admin console, and makes large files, file quotas and the bundled proxy more reliable.",
 
   newFeatures: [
-    "CSV files are indexed in batches, including wide rows and large cells, so their contents remain searchable without creating oversized chunks.",
-    "Indexing detects a document's language from text sampled across the file, improving language selection for multilingual and long documents.",
-    "VLM endpoints can set max_image_side to reduce image dimensions before captioning, helping limit the image sent to vision models.",
-    "Ollama embedding requests are batched for more efficient embedding generation.",
-    "Document details can display topic tags.",
-    "CSV parsing handles mixed encodings and stray bytes more reliably, and oversized chunks or metadata updates are handled without failing the whole file.",
-    "URL-encoded request bodies are bounded while they are read, and URL host checks normalize hostnames before applying the safety rules.",
+    "Workspaces can be created and managed in the admin console, and a chat can be scoped to one.",
+    "OpenDocument text and presentation files (.odt, .odp) and legacy Excel workbooks (.xls) can now be indexed, and charts in .xlsx workbooks become searchable text.",
+    "The model endpoint form lists the models the endpoint serves.",
+    "Large files no longer fail when their chunks are written to Milvus, and file quotas hold when several uploads arrive at once.",
+    "The Jobs page shows running jobs' stage in every tab, and a partial batch upload keeps its failed files listed.",
+    "A chat message or file containing a very long unbroken run of characters no longer slows down the API for other requests.",
   ],
-
   breakingChange: {
-    title: "Docker Compose no longer publishes the Ray dashboard port by default",
+    title: "Docker Compose: recreate the network and check credentials before upgrading",
     description:
-      "OpenRAG 2.3.3 removes the Docker Compose port mapping for 8265. With the default RAY_DASHBOARD_HOST, the mapping did not reach the dashboard, and the Ray dashboard API is unauthenticated.",
+      "Compose now trusts only the bundled admin UI proxy for forwarded client addresses, which requires recreating the project network once. Service credentials are checked before PostgreSQL, MinIO and Milvus start: an empty one stops the service, a published or too short one stops it unless ALLOW_INSECURE_SECRETS=true. Compose reads the API's environment file from OPENRAG_ENV_FILE and ignores SHARED_ENV. The default similarity threshold is now 0.2. Every Chainlit user logs in again once after the upgrade.",
     action:
-      "To access the dashboard with Docker Compose, add ray-dashboard.docker-compose.yaml last to the Compose command, after docker-compose.yaml and any other overlays. Expose it only on a private network or behind an authenticating proxy.",
+      "Read the 2.3.6 sections of the upgrade guide before upgrading. On Compose, run docker compose down then docker compose up -d once, with the same files and profiles and without -v. On a shared Ray cluster, stop uploads and wait for queued indexing to finish first. If Chainlit chat history is persisted, run the Chainlit migration from the upgrade guide after stopping the old release and before starting the new one.",
   },
 };
 

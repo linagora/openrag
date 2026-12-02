@@ -36,6 +36,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import numbers
 import re
 import secrets
 import time
@@ -137,9 +138,9 @@ _DENSE_VECTOR_TYPES = frozenset(
 #: Milvus caps a collection at ten vector fields, ``sparse`` included.
 MAX_VECTOR_FIELDS = 10
 
-#: Largest section ID. Section IDs live in the dynamic JSON field, where a
-#: Milvus partial upsert rewrites every number as a float64, and a float64
-#: rounds integers above 2**53 — so do JavaScript clients.
+#: Largest section ID. Keep section IDs below float64's exact-integer limit so
+#: older Milvus 3.0 builds can round-trip them without breaking neighbour
+#: links. OpenRAG keeps this folding on newer builds too, so IDs stay stable.
 MAX_SECTION_ID = 2**53 - 1
 SECTION_ID_KEYS = ("prev_section_id", "section_id", "next_section_id")
 
@@ -174,6 +175,24 @@ RRF_K = 100
 #: *unreachable* server is already handled — ``MilvusClient`` connects eagerly in
 #: ``__init__`` and raises :class:`VDBConnectionError` before the probe runs.
 _SCHEMA_PROBE_TIMEOUT = 5.0
+
+
+def _stored_schema_version(desc: dict[str, Any]) -> int:
+    """The schema version in a ``describe_collection`` result.
+
+    Missing or unparseable values read as ``0`` so existing pre-versioning
+    collections always look out of date rather than silently passing.
+    """
+    raw = desc.get("properties", {}).get(SCHEMA_VERSION_PROPERTY_KEY)
+    try:
+        return int(raw) if raw is not None else 0
+    except (ValueError, TypeError):
+        return 0
+
+
+# Avoid serial five-second version probes when a Milvus server's management
+# endpoint is temporarily unavailable. Retry after this short cooldown.
+_SERVER_VERSION_PROBE_FAILURE_TTL_SECONDS = 30.0
 
 #: How long :meth:`MilvusVectorStore.make_searchable` waits for a flushed field
 #: to answer, and how often it asks.
@@ -242,12 +261,32 @@ def _scalar_output_fields(description: dict[str, Any]) -> list[str]:
     return fields
 
 
-def _changed_by_float64(value: Any) -> bool:
-    """Whether a Milvus partial upsert changes *value*, or an integer in it at any depth.
+_MILVUS_EXACT_DYNAMIC_INT64_BUILDS = frozenset({"3.0-20261030-af15c80751"})
 
-    Milvus turns each number into a float64 and writes it back in its shortest
-    decimal form, so even 2**60, which a float64 holds exactly, comes back as
-    1152921504606847000.
+
+def _milvus_preserves_dynamic_int64(server_version: Any) -> bool:
+    """Whether this Milvus server build preserves large dynamic-field integers.
+
+    Milvus 3.0.5's tested build reports a date-based version string. Accept
+    normal semantic versions from 3.0.5 onward too; unrecognized build strings
+    remain conservative because intermediate or vendor builds are unverified.
+    """
+    if isinstance(server_version, Mapping):
+        server_version = server_version.get("version")
+    if not isinstance(server_version, str):
+        return False
+    if server_version in _MILVUS_EXACT_DYNAMIC_INT64_BUILDS:
+        return True
+    match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", server_version)
+    return bool(match and tuple(map(int, match.groups())) >= (3, 0, 5))
+
+
+def _changed_by_float64(value: Any) -> bool:
+    """Whether *value*, or an integer nested in it, would change via float64.
+
+    This models the dynamic-field round trip measured on Milvus 3.0.2. Milvus
+    3.0.5 preserves these integers; callers use this only for older or
+    unverified server builds.
     """
     if isinstance(value, bool):
         return False
@@ -263,6 +302,54 @@ def _changed_by_float64(value: Any) -> bool:
 def _json_bytes(value: Any) -> int:
     """Size of *value* using the serializer PyMilvus uses for dynamic fields."""
     return len(convert_to_json(value))
+
+
+def _is_dense_vector(value: Any) -> bool:
+    return isinstance(value, (list, tuple)) and (not value or isinstance(value[0], numbers.Real))
+
+
+def _estimated_row_bytes(entity: Mapping[str, Any]) -> int:
+    """A row's share of an insert or upsert request, erring high.
+
+    A dense vector travels as float32, four bytes a dimension. The rest is
+    counted as JSON, which is what the dynamic fields are sent as, and is larger
+    than the protobuf encoding of the static ones (key names, quotes). A value
+    under a vector field's name that is not a list of numbers is metadata:
+    rows indexed before 2.3.0 can carry such keys.
+    """
+    vector_bytes = 0
+    other: dict[str, Any] = {}
+    for key, value in entity.items():
+        if is_vector_field_key(key) and _is_dense_vector(value):
+            vector_bytes += 4 * len(value)
+        else:
+            other[key] = value
+    try:
+        return vector_bytes + len(convert_to_json(other))
+    except (MilvusException, TypeError, ValueError, RecursionError):
+        # The write reports the real problem; the estimate only has to be large enough.
+        return vector_bytes + len(str(other).encode("utf-8"))
+
+
+async def _finish_write(request: asyncio.Future[Any]) -> Any:
+    """Return the write's result; a cancelled caller waits for the request to finish first.
+
+    Milvus can apply a request whose caller gave up on it, after the caller has
+    deleted what it wrote. The deadline each write carries bounds the wait.
+    """
+    cancelled = False
+    while not request.done():
+        try:
+            await asyncio.shield(request)
+        except asyncio.CancelledError:
+            if request.cancelled():
+                raise  # the event loop is closing and cancelled the request itself
+            cancelled = True
+        except BaseException:
+            break  # the request failed: its error is read below
+    if cancelled:
+        raise asyncio.CancelledError
+    return request.result()
 
 
 def _json_string_bytes(value: str, *, ensure_ascii: bool = False) -> int:
@@ -605,6 +692,11 @@ class MilvusVectorStore(VectorStore):
         self._loaded = False
         self._load_lock = asyncio.Lock()
         self._search_schema_checked = False
+        self._health_schema_confirmed = False
+        self._server_version_checked = False
+        self._server_version: str | None = None
+        self._server_version_probe_failed_at: float | None = None
+        self._server_version_lock = asyncio.Lock()
         # Serializes adding and dropping dense fields.
         self._vector_field_lock = asyncio.Lock()
         # Dense fields this process added and has not flushed a write into yet.
@@ -960,8 +1052,6 @@ class MilvusVectorStore(VectorStore):
     def _read_schema_version(self, *, timeout: float | None = None) -> int:
         """The schema version stamped on the live collection.
 
-        Missing or unparseable values read as ``0`` so existing pre-versioning
-        collections always look out of date rather than silently passing.
         ``timeout`` overrides the client default for callers that must not
         block, such as the construction-time probe.
         """
@@ -973,11 +1063,7 @@ class MilvusVectorStore(VectorStore):
                 collection_name=self._collection_name,
                 operation="describe_collection",
             ) from e
-        raw = desc.get("properties", {}).get(SCHEMA_VERSION_PROPERTY_KEY)
-        try:
-            return int(raw) if raw is not None else 0
-        except (ValueError, TypeError):
-            return 0
+        return _stored_schema_version(desc)
 
     def _schema_mismatch_warning(self, stored_version: int, expected_version: int) -> str:
         """Operator-facing description of a schema-version mismatch."""
@@ -1369,6 +1455,81 @@ class MilvusVectorStore(VectorStore):
         )
         return entity
 
+    def _write_batches(self, entities: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+        """Split *entities* into requests Milvus accepts.
+
+        Milvus refuses a request larger than its ``proxy.grpc.serverMaxRecvSize``
+        (128 MiB by default), and a file's rows are not bounded: one worksheet
+        can make tens of thousands of chunks, about 10 KB each with a
+        1024-dimension vector. Well below that limit, a 56 MiB request put
+        Milvus 3.0.5's WAL rate limiter (``streaming.walRateLimit.recoveryStorage``)
+        into recovery, and the next write waited about a minute. A batch ends
+        before its estimated size passes ``insert_batch_max_bytes`` (16 MiB) or
+        its row count ``insert_batch_max_rows``. A row over the byte budget on
+        its own is sent alone.
+        """
+        max_bytes = self._config.insert_batch_max_bytes
+        max_rows = self._config.insert_batch_max_rows
+        batches: list[list[dict[str, Any]]] = []
+        batch: list[dict[str, Any]] = []
+        batch_bytes = 0
+        for entity in entities:
+            row_bytes = _estimated_row_bytes(entity)
+            if batch and (batch_bytes + row_bytes > max_bytes or len(batch) >= max_rows):
+                batches.append(batch)
+                batch, batch_bytes = [], 0
+            batch.append(entity)
+            batch_bytes += row_bytes
+        if batch:
+            batches.append(batch)
+        return batches
+
+    async def _write_in_batches(
+        self,
+        write: Callable[..., Awaitable[Any]],
+        entities: list[dict[str, Any]],
+        *,
+        operation: str,
+        count_key: str,
+        **kwargs: Any,
+    ) -> int:
+        """Send *entities* through *write*, one batch after the other; return the rows written.
+
+        A failed batch raises, and the batches before it stay written. Indexing
+        and copies mark their rows with the task and delete them by that mark
+        when the task fails, a metadata change writes the file's rows back as
+        they were, and a vector write is completed by sending it again. A cancel stops the write once the batch in flight has
+        finished, so no batch lands after that delete.
+
+        Each batch carries ``vectordb.timeout`` as its deadline: PyMilvus applies
+        the client's own timeout only when connecting, and a write without one
+        would keep a cancel waiting for as long as Milvus does not answer.
+        """
+        batches = self._write_batches(entities)
+        written = 0
+        for number, batch in enumerate(batches, 1):
+            where = f" (batch {number} of {len(batches)})" if len(batches) > 1 else ""
+            try:
+                result = await _finish_write(
+                    asyncio.ensure_future(
+                        write(collection_name=self._collection_name, data=batch, timeout=self._timeout, **kwargs)
+                    )
+                )
+            except MilvusException as e:
+                raise VDBInsertError(
+                    f"Milvus {operation} failed{where}: {e!s}",
+                    collection_name=self._collection_name,
+                ) from e
+            except Exception as e:
+                raise UnexpectedVDBError(
+                    f"Unexpected error during Milvus {operation}{where}: {e!s}",
+                    collection_name=self._collection_name,
+                ) from e
+            # Milvus 3.0 returns {"insert_count": N, "ids": [...], "cost": ...};
+            # count the batch if the server omits the count.
+            written += int(result.get(count_key, len(batch))) if isinstance(result, dict) else len(batch)
+        return written
+
     # ------------------------------------------------------------------
     # VectorStore ABC — writes
     # ------------------------------------------------------------------
@@ -1392,6 +1553,8 @@ class MilvusVectorStore(VectorStore):
         ``indexed_at`` lets the caller pin a single indexation timestamp so the
         Milvus chunks and the Postgres ``files`` row agree; when omitted it
         defaults to the current time (legacy behaviour).
+
+        Large inputs are written in several requests (:meth:`_write_batches`).
         """
         self._resolve_collection(collection)
         if not chunks:
@@ -1420,26 +1583,11 @@ class MilvusVectorStore(VectorStore):
             for c, o in zip(chunks, order_metadata, strict=True)
         ]
 
-        try:
-            result = await self._async_client.insert(
-                collection_name=self._collection_name,
-                data=entities,
-            )
-        except MilvusException as e:
-            raise VDBInsertError(
-                f"Milvus insert failed: {e!s}",
-                collection_name=self._collection_name,
-            ) from e
-        except Exception as e:
-            raise UnexpectedVDBError(
-                f"Unexpected error during Milvus insert: {e!s}",
-                collection_name=self._collection_name,
-            ) from e
-
+        inserted = await self._write_in_batches(
+            self._async_client.insert, entities, operation="insert", count_key="insert_count"
+        )
         await self._flush_new_fields([field])
-        # Milvus 3.0 returns {"insert_count": N, "ids": [...], "cost": ...}.
-        # Fall back to len(entities) if the server omits insert_count.
-        return int(result.get("insert_count", len(entities))) if isinstance(result, dict) else len(entities)
+        return inserted
 
     def _parse_search_response(self, response: Any) -> list[dict[str, Any]]:
         """Normalise a Milvus 3.0 search/hybrid_search response to raw dicts.
@@ -2357,27 +2505,11 @@ class MilvusVectorStore(VectorStore):
         if not entities:
             return 0
         fitted_entities = self._fit_raw_entities(entities, protected_metadata=protected_metadata)
-
-        try:
-            result = await self._async_client.upsert(
-                collection_name=self._collection_name,
-                data=fitted_entities,
-            )
-        except MilvusException as e:
-            raise VDBInsertError(
-                f"Milvus raw entity upsert failed: {e!s}",
-                collection_name=self._collection_name,
-            ) from e
-        except Exception as e:
-            raise UnexpectedVDBError(
-                f"Unexpected error during Milvus raw entity upsert: {e!s}",
-                collection_name=self._collection_name,
-            ) from e
-
-        await self._flush_new_fields(fitted_entities[0])
-        return (
-            int(result.get("upsert_count", len(fitted_entities))) if isinstance(result, dict) else len(fitted_entities)
+        upserted = await self._write_in_batches(
+            self._async_client.upsert, fitted_entities, operation="raw entity upsert", count_key="upsert_count"
         )
+        await self._flush_new_fields(fitted_entities[0])
+        return upserted
 
     async def write_vectors(self, field: str, vectors: dict[str, list[float] | None]) -> int:
         """Partial upsert of ``{_id, field}`` per chunk.
@@ -2389,16 +2521,16 @@ class MilvusVectorStore(VectorStore):
         concurrently fails the write instead of leaving a row holding only a
         vector (all verified on Milvus 3.0.1).
 
-        It does rewrite every number in the dynamic field as a float64, so an
-        integer beyond ±2**53 in a chunk's metadata comes back rounded, nested
-        ones too, even when the upsert passes the exact value back (verified
-        on Milvus 3.0.2). Section IDs above :data:`MAX_SECTION_ID` are written
-        back folded into their low 53 bits, as Milvus migration 3 does, which
-        keeps chunks linked to their neighbours. Any other integer the write
-        changes is logged as a warning, with its file and keys: Postgres keeps
-        each file's exact upload metadata, and search results now differ from
-        it. A full-row upsert would keep the numbers but reassign ``_id``, which
-        the collection auto-generates.
+        Milvus 3.0.2 rewrites dynamic-field numbers through float64, which can
+        round integers beyond ±2**53, including nested values. The tested
+        Milvus 3.0.5 build preserves them. On older or unverified builds, this
+        method warns when the 3.0.2 conversion would change a value. Section
+        IDs above :data:`MAX_SECTION_ID` remain deliberately folded so chunk
+        neighbour links are stable across server versions.
+
+        A partial upsert changes only the requested vector field and preserves
+        the other row fields. Full-row upserts can also preserve the existing
+        auto-generated ``_id`` on Milvus 3.0.5, but require sending the full row.
 
         Once Storage V3 is enabled, Milvus can generate a field from a function
         and backfill existing rows itself (``add_function_field``). Today that
@@ -2429,11 +2561,8 @@ class MilvusVectorStore(VectorStore):
                 }
                 if keys:
                     rounded.setdefault(str(row.get("file_id")), set()).update(keys)
-            result = await self._async_client.upsert(
-                collection_name=self._collection_name,
-                data=list(entities.values()),
-                partial_update=True,
-            )
+            if rounded and await self._server_preserves_dynamic_int64():
+                rounded.clear()
         except MilvusException as e:
             raise VDBInsertError(
                 f"Milvus partial upsert into `{field}` failed: {e!s}",
@@ -2444,14 +2573,63 @@ class MilvusVectorStore(VectorStore):
                 f"Unexpected error during Milvus partial upsert into `{field}`: {e!s}",
                 collection_name=self._collection_name,
             ) from e
+        # Rewriting a batch that went through is harmless: a retry after a
+        # refused batch sends the same vectors again.
+        written = await self._write_in_batches(
+            self._async_client.upsert,
+            list(entities.values()),
+            operation=f"partial upsert into `{field}`",
+            count_key="upsert_count",
+            partial_update=True,
+        )
 
         if rounded:
-            logger.bind(field=field, rounded={file_id: sorted(keys) for file_id, keys in rounded.items()}).warning(
-                "Milvus rounded integers beyond ±2**53 in these files' chunk metadata; "
-                "search results now show the rounded values, Postgres keeps the exact ones"
+            logger.bind(
+                field=field,
+                server_version=self._server_version or "unknown",
+                rounded={file_id: sorted(keys) for file_id, keys in rounded.items()},
+            ).warning(
+                "Milvus server version is older than 3.0.5 or unverified; large integers in these files' "
+                "chunk metadata may be rounded by partial upsert. Postgres keeps each file's exact upload metadata."
             )
         await self._flush_new_fields([field])
-        return int(result.get("upsert_count", len(entities))) if isinstance(result, dict) else len(entities)
+        return written
+
+    async def _server_preserves_dynamic_int64(self) -> bool:
+        """Probe Milvus's version; briefly cache failures to avoid serial retries."""
+        if self._server_version_checked:
+            return _milvus_preserves_dynamic_int64(self._server_version)
+        failed_at = self._server_version_probe_failed_at
+        if failed_at is not None and time.monotonic() - failed_at < _SERVER_VERSION_PROBE_FAILURE_TTL_SECONDS:
+            return False
+
+        if not self._server_version_checked:
+            async with self._server_version_lock:
+                if self._server_version_checked:
+                    return _milvus_preserves_dynamic_int64(self._server_version)
+                failed_at = self._server_version_probe_failed_at
+                if failed_at is not None and time.monotonic() - failed_at < _SERVER_VERSION_PROBE_FAILURE_TTL_SECONDS:
+                    return False
+                try:
+                    response = await asyncio.to_thread(
+                        self._client.get_server_version,
+                        timeout=_SCHEMA_PROBE_TIMEOUT,
+                        detail=True,
+                    )
+                except Exception:
+                    self._server_version_probe_failed_at = time.monotonic()
+                    return False
+                if isinstance(response, Mapping):
+                    version = response.get("version")
+                else:
+                    version = response
+                if not isinstance(version, str):
+                    self._server_version_probe_failed_at = time.monotonic()
+                    return False
+                self._server_version = version
+                self._server_version_checked = True
+                self._server_version_probe_failed_at = None
+        return _milvus_preserves_dynamic_int64(self._server_version)
 
     async def insert_entities(
         self,
@@ -2465,27 +2643,11 @@ class MilvusVectorStore(VectorStore):
         if not entities:
             return 0
         fitted_entities = self._fit_raw_entities(entities, protected_metadata=protected_metadata)
-
-        try:
-            result = await self._async_client.insert(
-                collection_name=self._collection_name,
-                data=fitted_entities,
-            )
-        except MilvusException as e:
-            raise VDBInsertError(
-                f"Milvus raw entity insert failed: {e!s}",
-                collection_name=self._collection_name,
-            ) from e
-        except Exception as e:
-            raise UnexpectedVDBError(
-                f"Unexpected error during Milvus raw entity insert: {e!s}",
-                collection_name=self._collection_name,
-            ) from e
-
-        await self._flush_new_fields(fitted_entities[0])
-        return (
-            int(result.get("insert_count", len(fitted_entities))) if isinstance(result, dict) else len(fitted_entities)
+        inserted = await self._write_in_batches(
+            self._async_client.insert, fitted_entities, operation="raw entity insert", count_key="insert_count"
         )
+        await self._flush_new_fields(fitted_entities[0])
+        return inserted
 
     async def make_searchable(self, field: str) -> None:
         """Flush, then wait until ``field`` answers a search.
@@ -2735,7 +2897,25 @@ class MilvusVectorStore(VectorStore):
     async def check_health(self) -> None:
         # A missing collection is normal before the first upload. A failed RPC
         # is not. Use the async data-plane client so cancellation stops the RPC.
-        await self._async_client.has_collection(self._collection_name, timeout=2.0)
+        if not await self._async_client.has_collection(self._collection_name, timeout=2.0):
+            return
+        if self._health_schema_confirmed:
+            return
+        # Searches and uploads refuse a collection at another schema version, so
+        # neither is this replica ready (#1064). Only a match is remembered: the
+        # migration runs while the pod is up, and readiness recovers once it ends.
+        desc = await self._async_client.describe_collection(self._collection_name, timeout=2.0)
+        stored_version = _stored_schema_version(desc)
+        expected_version = self._config.schema_version
+        if stored_version != expected_version:
+            raise VDBSchemaMigrationRequiredError(
+                f"Collection `{self._collection_name}` is at schema version {stored_version}, "
+                f"but this build expects {expected_version}.",
+                collection_name=self._collection_name,
+                stored_version=stored_version,
+                expected_version=expected_version,
+            )
+        self._health_schema_confirmed = True
 
     async def vector_dimension(self, vector_field: str | None = None) -> int | None:
         """Dimension of ``vector_field`` on the live schema, or ``None`` if it is not there.

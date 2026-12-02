@@ -12,13 +12,13 @@ via ``HTTPException``.
 import os
 from typing import Literal
 from urllib.parse import quote
-from api.dependencies.build_url import build_url
 
 from api.dependencies.auth import (
     partitions_with_details,
     require_partition_owner,
     require_partition_viewer,
 )
+from api.dependencies.build_url import build_url
 from api.dependencies.files import validate_file_id
 from api.schemas.admin.partition_schemas import (
     EmbedderSwapResponse,
@@ -29,7 +29,7 @@ from api.schemas.admin.partition_schemas import (
 from core.utils.exceptions import ConfigError
 from core.utils.logging import get_logger
 from core.utils.partition_limits import max_partitions_for_user
-from di.providers import get_embedder_swap_service, get_partition_service, get_config
+from di.providers import get_config, get_embedder_swap_service, get_partition_service
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 
@@ -78,7 +78,7 @@ async def list_existant_partitions(
     # partitions_with_details. Gate the all-expansion on the caller actually being
     # an admin, so a (legacy) partition literally named ``all`` owned by a regular
     # user cannot leak every partition. New ``all`` partitions are already rejected
-    # at creation (_RESERVED_PARTITION_NAMES).
+    # at creation (RESERVED_PARTITION_NAMES).
     is_admin = bool(request.state.user.get("is_admin"))
     summaries = await service.list_partition_summaries()
     if is_admin and len(partitions) == 1 and partitions[0]["partition"] == "all":
@@ -173,6 +173,7 @@ async def list_files(
         content={"files": list(map(process_file, file_dicts))},
     )
 
+
 @router.get(
     "/{partition}/file/{file_id}",
     description="""Get details and chunks for a specific file.
@@ -205,12 +206,17 @@ async def get_file(
     catalog_metadata = await service.get_file_metadata(partition=partition, file_id=file_id)
     topic_tags = await service.get_file_topic_tags(partition=partition, file_id=file_id)
     rows = await service.get_file_chunks(partition=partition, file_id=file_id, limit=limit) if limit else []
-    documents = [{"link": build_url(
-            request,
-            "get_extract",
-            preferred_url_scheme=config.server.preferred_url_scheme,
-            extract_id=row["_id"],
-        )} for row in rows]
+    documents = [
+        {
+            "link": build_url(
+                request,
+                "get_extract",
+                preferred_url_scheme=config.server.preferred_url_scheme,
+                extract_id=row["_id"],
+            )
+        }
+        for row in rows
+    ]
     # Preserve the legacy first-page hint, but do not merge an entire chunk
     # into file metadata: chunks also carry vectors, text and internal fields.
     first_page = {"page": rows[0]["page"]} if rows and "page" in rows[0] else {}
@@ -220,6 +226,7 @@ async def get_file(
         status_code=status.HTTP_200_OK,
         content={"metadata": metadata, "documents": documents, "topic_tags": topic_tags},
     )
+
 
 @router.get(
     "/{partition}/chunks",
@@ -276,6 +283,7 @@ async def list_all_chunks(
         for it in items
     ]
     return JSONResponse(status_code=status.HTTP_200_OK, content={"chunks": chunks})
+
 
 @router.post(
     "/{partition}",
@@ -617,7 +625,8 @@ async def add_partition_user(
 - Does not delete the user account itself
 
 **Response:**
-Returns 204 No Content on successful removal.
+Returns 204 No Content on successful removal, or 409 Conflict (`LAST_PARTITION_OWNER`)
+when the user is the partition's last owner.
 """,
 )
 async def remove_partition_user(
@@ -649,7 +658,8 @@ async def remove_partition_user(
 - `viewer`: Read-only access
 
 **Response:**
-Returns 200 OK on successful update.
+Returns 200 OK on successful update, or 409 Conflict (`LAST_PARTITION_OWNER`)
+when it would demote the partition's last owner.
 """,
 )
 async def update_partition_user_role(

@@ -34,6 +34,7 @@ without touching a parse running in another slot.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import ctypes
 import gc
 import os
@@ -56,7 +57,9 @@ from core.utils.logging import get_logger
 from core.utils.process_limits import apply_parse_memory_limit
 
 from ....models.document import Document, DocumentType, ImageBlock, ProcessedDocument, TextBlock
+from ...pdf_integrity import open_mupdf_document
 from ..document_parser import DocumentParser
+from ..progress import report_parser_substage
 from ..registry import parser_registry
 
 ParseMode = Literal["markdown", "text"]
@@ -529,7 +532,16 @@ class _ParsePool:
         try:
             executor = self._executor(slot)
             try:
-                parse = asyncio.get_running_loop().run_in_executor(executor, fn, *args)
+                loop = asyncio.get_running_loop()
+                if self.uses_processes:
+                    # Process workers cannot share the loop-bound progress reporter.
+                    # The dispatcher still reports that this backend is running.
+                    parse = loop.run_in_executor(executor, fn, *args)
+                else:
+                    # The default dedicated thread can report page checkpoints back
+                    # to the actor loop without calling the tracker from this thread.
+                    context = contextvars.copy_context()
+                    parse = loop.run_in_executor(executor, context.run, fn, *args)
             except Exception:
                 # ``submit()`` queues the parse before it starts the child, so a
                 # child that cannot start (no process slots or memory left) leaves
@@ -617,16 +629,28 @@ def _get_pool() -> _ParsePool:
 
 
 def _open_pdf(source: bytes | str) -> pymupdf.Document:
-    """Open *source*: the PDF's bytes, or the path of a file holding them."""
-    if isinstance(source, str):
-        return pymupdf.open(source, filetype="pdf")
-    return pymupdf.open(stream=source, filetype="pdf")
+    """Open *source*: the PDF's bytes, or the path of a file holding them.
+
+    ``InvalidDocumentError`` when MuPDF cannot open it even after repairing it,
+    or it needs a password: it survives pickling, so a pool child sends it back
+    as it is, and MuPDF's own error (which names the path) does not reach the
+    task. A failure that is not the file's (MuPDF could not read it) is raised
+    as MuPDF's ``FileDataError``, which another attempt may get past.
+    """
+    return open_mupdf_document(source)
 
 
 def _extract_text(source: bytes | str, filename: str) -> tuple[list[str], list[ImageBlock]]:
     """Return one stripped plain-text string per page; no images."""
     with _open_pdf(source) as doc:
-        return [page.get_text().strip() for page in doc], []
+        total = len(doc)
+        if total:
+            report_parser_substage("parse.text", "Extracting page text", progress=0, total=total)
+        pages = []
+        for index, page in enumerate(doc, start=1):
+            pages.append(page.get_text().strip())
+            report_parser_substage("parse.text", "Extracting page text", progress=index, total=total)
+        return pages, []
 
 
 def _to_markdown(doc: pymupdf.Document) -> list[dict]:
@@ -683,6 +707,7 @@ def _extract_markdown(source: bytes | str, filename: str) -> tuple[list[str], li
     """
     with _open_pdf(source) as doc:
         try:
+            report_parser_substage("parse.convert", "Converting PDF with PyMuPDF")
             chunks = _to_markdown(doc)
             pages = _pages_with_fallback(doc, chunks, filename)
             return pages, []
@@ -707,6 +732,7 @@ def _extract_markdown(source: bytes | str, filename: str) -> tuple[list[str], li
     # than held alongside the second. The source itself belongs to the caller's
     # Document and stays live either way (#846).
     with pymupdf.open(stream=cleaned, filetype="pdf") as clean_doc:
+        report_parser_substage("parse.convert", "Retrying conversion with a cleaned PDF")
         chunks = _to_markdown(clean_doc)
         pages = _pages_with_fallback(clean_doc, chunks, filename)
     return pages, []

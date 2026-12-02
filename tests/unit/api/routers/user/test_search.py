@@ -1,16 +1,22 @@
 from types import SimpleNamespace
-import pytest
-from core.config.root import Settings
-from api.routers.admin.partitions import router as partitions_router
 
+import pytest
 from api.dependencies.auth import (
     current_user,
     current_user_or_admin_partitions_list,
     current_user_partitions,
 )
 from api.error_handlers import register_error_handlers
+from api.routers.admin.partitions import router as partitions_router
 from api.routers.user.search import router as search_router
-from di.providers import get_config, get_auth_service, get_partition_service, get_retrieval_service, get_workspace_service
+from core.config.root import Settings
+from di.providers import (
+    get_auth_service,
+    get_config,
+    get_partition_service,
+    get_retrieval_service,
+    get_workspace_service,
+)
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -30,15 +36,13 @@ class _RetrievalService:
     async def search(self, **_kwargs):
         raise AssertionError("search must not run without an authorized partition scope")
 
+
 def _test_settings(*, preferred_scheme=None):
     settings = Settings()
     return settings.model_copy(
-        update={
-            "server": settings.server.model_copy(
-                update={"preferred_url_scheme": preferred_scheme}
-            )
-        }
+        update={"server": settings.server.model_copy(update={"preferred_url_scheme": preferred_scheme})}
     )
+
 
 def _client(*, user_partitions):
     app = FastAPI()
@@ -264,6 +268,7 @@ def test_search_one_partition_invalid_workspace_404s():
     assert resp.json()["detail"] == "Workspace not found"
     assert retrieval.calls == []
 
+
 @pytest.mark.parametrize(
     ("preferred_scheme", "request_scheme", "expected_scheme"),
     [
@@ -280,9 +285,7 @@ def test_search_one_partition_invalid_workspace_404s():
         "/search/partition/mine/file/abc123",
     ],
 )
-def test_search_source_urls_use_preferred_scheme(
-    preferred_scheme, request_scheme, expected_scheme, path
-):
+def test_search_source_urls_use_preferred_scheme(preferred_scheme, request_scheme, expected_scheme, path):
     from api.dependencies.auth import require_partition_viewer
     from api.dependencies.files import validate_file_id
 
@@ -290,9 +293,7 @@ def test_search_source_urls_use_preferred_scheme(
     chunk = SimpleNamespace(
         id="chunk-1",
         text="hello",
-        to_langchain=lambda: SimpleNamespace(
-            metadata={"_id": "chunk-1", "file_id": "file-1"}
-        ),
+        to_langchain=lambda: SimpleNamespace(metadata={"_id": "chunk-1", "file_id": "file-1"}),
     )
 
     class _SearchRetrieval:
@@ -303,10 +304,11 @@ def test_search_source_urls_use_preferred_scheme(
 
     app = FastAPI()
     register_error_handlers(app)
+
     @app.get("/extract/{extract_id}", name="get_extract")
     async def fake_get_extract(extract_id: str):
         return {"extract_id": extract_id}
-    
+
     @app.middleware("http")
     async def set_request_scheme(request, call_next):
         request.scope["scheme"] = request_scheme
@@ -315,9 +317,7 @@ def test_search_source_urls_use_preferred_scheme(
     app.include_router(search_router, prefix="/search")
     app.include_router(partitions_router)
 
-    settings = _test_settings(
-        preferred_scheme=preferred_scheme
-    )
+    settings = _test_settings(preferred_scheme=preferred_scheme)
 
     app.dependency_overrides[require_partition_viewer] = lambda: None
     app.dependency_overrides[validate_file_id] = lambda: "abc123"
@@ -325,9 +325,7 @@ def test_search_source_urls_use_preferred_scheme(
     app.dependency_overrides[get_config] = lambda: settings
     app.dependency_overrides[get_workspace_service] = lambda: _FakeWorkspaces()
     app.dependency_overrides[current_user] = lambda: {"id": 7, "is_admin": False}
-    app.dependency_overrides[current_user_partitions] = lambda: [
-        {"partition": "mine", "role": "viewer"}
-    ]
+    app.dependency_overrides[current_user_partitions] = lambda: [{"partition": "mine", "role": "viewer"}]
     app.dependency_overrides[current_user_or_admin_partitions_list] = lambda: ["mine"]
     app.dependency_overrides[get_auth_service] = lambda: _AuthService
     app.dependency_overrides[get_partition_service] = lambda: _PartitionService()
@@ -345,6 +343,7 @@ def test_search_source_urls_use_preferred_scheme(
     links = [document["link"] for document in response.json()["documents"]]
     assert links
     assert all(link.startswith(f"{expected_scheme}://") for link in links)
+
 
 # --------------------------------------------------------------------------- #
 # Reranking

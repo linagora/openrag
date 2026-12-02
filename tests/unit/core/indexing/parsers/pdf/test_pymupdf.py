@@ -26,8 +26,10 @@ from core.indexing.parsers.pdf.pymupdf import (
     _is_allocation_failure,
     _pages_with_fallback,
 )
+from core.indexing.pdf_integrity import CORRUPT_PDF_MESSAGE
 from core.models.document import Document, DocumentType, ImageBlock
 from core.utils import process_limits
+from core.utils.exceptions import InvalidDocumentError
 
 _TO_MARKDOWN = "core.indexing.parsers.pdf.pymupdf.pymupdf4llm.to_markdown"
 
@@ -200,8 +202,29 @@ class TestParsesRunInChildProcesses:
             filename="report.pdf", content_type=DocumentType.PDF, raw_bytes=b"not a pdf", source_path=str(path)
         )
 
-        with pytest.raises(pymupdf.FileDataError):
+        with pytest.raises(InvalidDocumentError):
             await PyMuPDFParser().parse(document)
+
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads a file whatever its mode")
+    async def test_a_file_the_child_could_not_read_is_not_an_invalid_pdf(self, tmp_path):
+        """The child opens the file itself. Failing to read it says nothing about
+        the PDF, so MuPDF's own error crosses, not INVALID_PDF."""
+        path = tmp_path / "report.pdf"
+        path.write_bytes(_minimal_pdf_bytes())
+        path.chmod(0)
+        document = Document(
+            filename="report.pdf",
+            content_type=DocumentType.PDF,
+            raw_bytes=_minimal_pdf_bytes(),
+            source_path=str(path),
+        )
+
+        try:
+            with pytest.raises(pymupdf.FileDataError):
+                await PyMuPDFParser().parse(document)
+        finally:
+            path.chmod(0o600)
 
     @pytest.mark.asyncio
     async def test_extracted_images_survive_the_process_boundary(self):
@@ -652,10 +675,17 @@ class TestFailuresTheParentCanActOn:
 
     @pytest.mark.asyncio
     async def test_an_ordinary_error_crosses_unchanged(self):
-        with pytest.raises(pymupdf.FileDataError):
+        """A PDF MuPDF cannot open fails in the child as ``InvalidDocumentError``,
+        and reaches the parent as raised: the code read once, not prefixed again
+        when it was unpickled."""
+        with pytest.raises(InvalidDocumentError) as raised:
             await PyMuPDFParser().parse(
                 Document(filename="x.pdf", content_type=DocumentType.PDF, raw_bytes=b"%PDF-1.7\n" + b"\x00" * 512)
             )
+
+        assert raised.value.code == "INVALID_PDF"
+        assert raised.value.message == CORRUPT_PDF_MESSAGE
+        assert str(raised.value) == f"INVALID_PDF: {CORRUPT_PDF_MESSAGE}"
 
     @pytest.mark.parametrize("message", [_MUPDF_CALLOC_FAILURE, _MUPDF_FREETYPE_FAILURE], ids=["allocator", "FreeType"])
     def test_an_allocation_failure_is_not_retried_on_a_cleaned_copy(self, message):
@@ -1086,6 +1116,28 @@ class TestPagesWithFallback:
             return doc.tobytes()
         finally:
             doc.close()
+
+    def test_reports_progress_for_pages_checked(self, monkeypatch):
+        reports = []
+        monkeypatch.setattr(
+            pymupdf_mod, "report_parser_substage", lambda *args, **kwargs: reports.append((args, kwargs))
+        )
+        pdf_doc = pymupdf.open()
+        try:
+            first = pdf_doc.new_page()
+            first.insert_text((72, 72), "first page")
+            second = pdf_doc.new_page()
+            second.insert_text((72, 72), "second page")
+            raw = pdf_doc.tobytes()
+        finally:
+            pdf_doc.close()
+
+        with pymupdf.open(stream=raw, filetype="pdf") as doc:
+            pages = _pages_with_fallback(doc, [{"text": "first page"}, {"text": "second page"}], "pages.pdf")
+
+        assert len(pages) == 2
+        assert reports[0] == (("parse.text", "Extracting page text"), {"progress": 0, "total": 2})
+        assert reports[-1] == (("parse.text", "Extracting page text"), {"progress": 2, "total": 2})
 
     def test_keeps_markdown_when_text_is_retained(self):
         """No fallback when markdown length is at least the threshold fraction."""

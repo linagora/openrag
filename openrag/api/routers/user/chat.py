@@ -14,14 +14,14 @@ handed to the service as a callable), and ``StreamingResponse`` /
 import asyncio
 import json
 import traceback
-from typing import TYPE_CHECKING
-from api.dependencies.build_url import build_url
+from typing import TYPE_CHECKING, NamedTuple
 
 from api.dependencies.auth import (
     current_user,
     current_user_or_admin_partitions,
     current_user_or_admin_partitions_list,
 )
+from api.dependencies.build_url import build_url
 from api.dependencies.llm import (
     get_openai_models,
     get_partition_name,
@@ -29,10 +29,9 @@ from api.dependencies.llm import (
 )
 from api.dependencies.retrieval_diagnostics import get_retrieval_diagnostics_guard
 from api.routers.user.source_links import build_document_source_link
-from api.schemas.user.chat import OpenAIChatCompletionRequest, OpenAICompletionRequest
+from api.schemas.user.chat import OpenAIChatCompletionRequest, OpenAICompletionRequest, requested_output_tokens
 from core.config import load_config
 from core.config.endpoints import client_llm_override, custom_endpoint_override_enabled
-from core.models.preset import resolve_partition_chat_llm
 from core.prompts import message_tokens, tool_definition_tokens
 from core.utils import consts
 from core.utils.exceptions import OpenRAGError, ServiceUnavailableError
@@ -52,7 +51,7 @@ if TYPE_CHECKING:
 # Auto-probed max model token limits, keyed by LLM endpoint registry name.
 # Populated by ``prime_max_model_tokens`` which the application lifespan
 # invokes during startup, once the model-endpoint registry is loaded. It is
-# only the *middle* tier of ``get_max_model_tokens``: an admin-configured
+# only the *middle* tier of ``_context_window``: an admin-configured
 # context size on the resolved LLM endpoint takes precedence, and
 # ``config.llm_context`` is the final fallback.
 _max_model_tokens_by_name: dict[str, int] = {}
@@ -108,7 +107,7 @@ def invalidate_max_model_tokens() -> None:
     endpoint costs its full timeout).
 
     Clearing here collapses that window: until the refresh lands,
-    ``get_max_model_tokens`` falls through to the endpoint's admin-configured
+    ``_context_window`` falls through to the endpoint's admin-configured
     size (still read live from the registry, so unaffected) or the global
     ``llm_context`` fallback — an intentionally conservative "not probed yet",
     the same state the cache is in before startup priming, rather than a
@@ -246,19 +245,19 @@ def __prepare_sources(request: Request, docs: list, config, web_results: list | 
         # Authorized, partition-checked download keyed by chunk id (replaces the
         # open /static mount). The file is resolved server-side from the chunk.
         return build_url(
-                    request,
-                    "download_source",
-                    preferred_url_scheme=config.server.preferred_url_scheme,
-                    extract_id=extract_id,
-                )
+            request,
+            "download_source",
+            preferred_url_scheme=config.server.preferred_url_scheme,
+            extract_id=extract_id,
+        )
 
     def chunk_url(extract_id) -> str:
         return build_url(
-                        request,
-                        "get_extract",
-                        preferred_url_scheme=config.server.preferred_url_scheme,
-                        extract_id=extract_id,
-                    )
+            request,
+            "get_extract",
+            preferred_url_scheme=config.server.preferred_url_scheme,
+            extract_id=extract_id,
+        )
 
     links = []
     for doc in docs:
@@ -296,7 +295,7 @@ async def _fetch_max_model_tokens(
     Returns ``None`` — not a fallback value — when the endpoint is
     unreachable, doesn't serve ``model_id``, or doesn't report
     ``max_model_len``: this probes a single endpoint among potentially many,
-    so the fallback decision belongs to the caller (``get_max_model_tokens``),
+    so the fallback decision belongs to the caller (``_context_window``),
     not this helper.
 
     *timeout* defaults to ``get_openai_models``' own when omitted; callers that
@@ -328,55 +327,25 @@ async def _fetch_max_model_tokens(
         return None
 
 
-def _resolve_llm_endpoint_name(config: "Settings", partitions: list[str] | None) -> str:
-    """Effective LLM endpoint registry name for *partitions*.
-
-    Delegates to ``resolve_partition_chat_llm`` — the same consensus rule
-    ``QueryService._resolve_llm`` uses to pick the LLM that actually answers
-    the request — so the token preflight is checked against the budget of the
-    model that will really be called, not always the global default. Falls
-    back to the ``"default"`` alias (see ``ModelEndpointService``) when no
-    single partition-scoped endpoint applies.
-
-    A partition's ``chat_llm`` can also go **stale** — the endpoint it names
-    may have been deleted or renamed after assignment (nothing cascades the
-    reference). ``QueryService._resolve_llm`` handles that by catching the
-    factory ``KeyError`` and answering with the catalog default; the preflight
-    must converge on the same endpoint, otherwise it would check the request
-    against the global budget while a differently-sized default endpoint
-    answers it. So an unresolvable name falls back to ``"default"`` here too.
-    """
-    name = resolve_partition_chat_llm(partitions, config.partitions)
-    if name is None or name not in config.models.llm:
-        return "default"
-    return name
+def _context_window(config: "Settings", endpoint_name: str | None) -> int:
+    if endpoint_name is not None:
+        configured = config.models.llm_context_size(endpoint_name)
+        if configured is not None:
+            return configured
+        probed = _max_model_tokens_by_name.get(endpoint_name)
+        if probed is not None and probed > 0:
+            return probed
+    return int(config.llm_context.max_llm_context_size)
 
 
-def _effective_max_output_tokens(config: "Settings", partitions: list[str] | None = None) -> int:
-    """Default output-token budget: the resolved LLM endpoint's admin-configured
-    value when set, else the global ``llm_context`` fallback."""
-    configured = config.models.llm_output_tokens(_resolve_llm_endpoint_name(config, partitions))
-    return configured or int(config.llm_context.max_output_tokens)
+class _TokenBudget(NamedTuple):
+    context_window: int
+    default_output_tokens: int
 
 
-def get_max_model_tokens(partitions: list[str] | None = None, settings: "Settings | None" = None) -> int:
-    """Effective max context size for the token preflight.
-
-    Precedence: the resolved LLM endpoint's admin-configured
-    ``max_llm_context_size`` (editable in the admin UI; resolved from the
-    partition's ``chat_llm`` endpoint when the request is scoped to partitions
-    that agree on one, else the "default" endpoint) > the value auto-probed
-    from that same endpoint's ``/v1/models`` at startup (see
-    ``prime_max_model_tokens`` — cached per endpoint name, not just the
-    default) > the global ``llm_context`` fallback.
-    """
-    config = _runtime_config(settings)
-    name = _resolve_llm_endpoint_name(config, partitions)
-    configured = config.models.llm_context_size(name)
-    if configured is not None:
-        return configured
-    probed = _max_model_tokens_by_name.get(name)
-    return probed or int(config.llm_context.max_llm_context_size)
+def _token_budget(config: "Settings", endpoint_name: str | None) -> _TokenBudget:
+    configured = config.models.llm_output_tokens(endpoint_name) if endpoint_name is not None else None
+    return _TokenBudget(_context_window(config, endpoint_name), configured or int(config.llm_context.max_output_tokens))
 
 
 def _token_validation_unavailable(error: Exception) -> ServiceUnavailableError:
@@ -398,11 +367,11 @@ def _token_validation_unavailable(error: Exception) -> ServiceUnavailableError:
 def validate_tokens_limit(
     request: OpenAIChatCompletionRequest | OpenAICompletionRequest,
     max_tokens_allowed: int,
-    settings: "Settings | None" = None,
-    partitions: list[str] | None = None,
+    *,
+    default_output_tokens: int,
 ) -> tuple[bool, str]:
     """Validate the token budget, raising 503 if counting is unavailable."""
-    config = _runtime_config(settings)
+    requested_tokens = requested_output_tokens(request) or default_output_tokens
     try:
         counter = get_num_tokens()
     except Exception as error:
@@ -418,8 +387,6 @@ def validate_tokens_limit(
         body = request.model_dump(exclude_none=True)
         messages_tokens = sum(message_tokens(m, _length_function) for m in body["messages"])
         tools_tokens = tool_definition_tokens(body, _length_function)
-        default_output_tokens = _effective_max_output_tokens(config, partitions)
-        requested_tokens = request.max_tokens or default_output_tokens
         total_tokens_needed = messages_tokens + tools_tokens + requested_tokens
         if total_tokens_needed > max_tokens_allowed:
             tools_part = f"Tool definitions: {tools_tokens} tokens + " if tools_tokens else ""
@@ -434,8 +401,6 @@ def validate_tokens_limit(
 
     elif isinstance(request, OpenAICompletionRequest):
         prompt_tokens = _length_function(request.prompt)
-        default_output_tokens = _effective_max_output_tokens(config, partitions)
-        requested_tokens = request.max_tokens or default_output_tokens
         total_tokens_needed = prompt_tokens + requested_tokens
         if total_tokens_needed > max_tokens_allowed:
             return False, (
@@ -451,8 +416,7 @@ def validate_tokens_limit(
 
 def _apply_default_max_tokens(
     request: OpenAIChatCompletionRequest | OpenAICompletionRequest,
-    config: "Settings",
-    partitions: list[str] | None,
+    budget: _TokenBudget,
 ) -> None:
     """Fill an omitted ``max_tokens`` from the endpoint that will actually answer.
 
@@ -477,43 +441,43 @@ def _apply_default_max_tokens(
     llm_override = client_llm_override(getattr(request, "metadata", None))
     if llm_override.get("base_url") and custom_endpoint_override_enabled():
         return
-    request.max_tokens = _effective_max_output_tokens(config, partitions)
+    request.max_tokens = budget.default_output_tokens
 
 
 def _max_prompt_tokens(
     request: OpenAIChatCompletionRequest | OpenAICompletionRequest,
-    config: "Settings",
-    partitions: list[str] | None,
+    budget: _TokenBudget,
 ) -> int | None:
     """Tokens the prompt may take on the endpoint answering this request.
 
-    Its context window (``get_max_model_tokens``: admin-set, else probed, else
+    Its context window (``_context_window``: admin-set, else probed, else
     the global fallback) minus the output budget. ``QueryService`` caps the
     retrieved context to what is left of it once the instructions and the
     conversation are in. ``None`` for a client-supplied endpoint, whose window
     is unknown here.
 
     Called after ``_apply_default_max_tokens``, which fills ``max_tokens`` for
-    every request this function doesn't return ``None`` for.
+    every request this function doesn't return ``None`` for, so an output budget
+    is always set.
     """
     llm_override = client_llm_override(getattr(request, "metadata", None))
     if llm_override.get("base_url") and custom_endpoint_override_enabled():
         return None
-    return get_max_model_tokens(partitions=partitions, settings=config) - request.max_tokens
+    # The same output budget the preflight checks: max_completion_tokens and
+    # extra_body may ask for more than max_tokens, and the context is cut for it.
+    return budget.context_window - requested_output_tokens(request)
 
 
 def check_tokens_limit(
     request: OpenAIChatCompletionRequest | OpenAICompletionRequest,
     log,
-    settings: "Settings | None" = None,
-    partitions: list[str] | None = None,
+    budget: _TokenBudget,
 ):
     """Validate token limit and raise HTTPException(413) if exceeded."""
     is_valid, error_message = validate_tokens_limit(
         request,
-        max_tokens_allowed=get_max_model_tokens(partitions=partitions, settings=settings),
-        settings=settings,
-        partitions=partitions,
+        max_tokens_allowed=budget.context_window,
+        default_output_tokens=budget.default_output_tokens,
     )
     if not is_valid:
         log.info("Request exceeds token limit", detail=error_message)
@@ -535,7 +499,7 @@ def check_tokens_limit(
 
 **Request Format:**
 Accepts OpenAI-compatible chat completion requests with:
-- `messages`: Array of chat messages (last must be from user)
+- `messages`: Array of chat messages (the last one must be a non-empty user message, or a tool result the client sends back)
 - `model`: Model/partition to use
 - `stream`: Optional streaming response (true/false)
 - Standard OpenAI parameters (temperature, max_tokens, etc.)
@@ -580,11 +544,18 @@ async def openai_chat_completion(
     model_name = request.model or config.llm.model
     log = logger.bind(model=model_name, endpoint="/chat/completions")
 
-    if not request.messages or request.messages[-1].role != "user" or not request.messages[-1].content:
-        log.warning("Invalid request: missing or malformed user message.")
+    # The conversation ends with a message of the user, or with the result
+    # of a tool call of the assistant that the client ran. A tool may return
+    # nothing, but the result names the call it answers.
+    last = request.messages[-1] if request.messages else None
+    if last is None or not (
+        (last.role == "user" and last.content)
+        or (last.role == "tool" and last.content is not None and (last.model_extra or {}).get("tool_call_id"))
+    ):
+        log.warning("Invalid request: missing or malformed last message.")
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="The last message must be a non-empty user message",
+            detail="The last message must be a non-empty user message or a tool result with its tool_call_id",
         )
 
     metadata = request.metadata or {}
@@ -609,6 +580,19 @@ async def openai_chat_completion(
         await service.refresh_partition_configs()
         log.debug(f"Using partitions: {partitions}")
 
+    # The search runs on the latest message of the user: a tool result alone
+    # gives it nothing to look for.
+    latest_user = next((m for m in reversed(request.messages) if m.role == "user"), None)
+    if (
+        (partitions is not None or metadata.get("websearch"))
+        and last.role == "tool"
+        and not (latest_user and latest_user.content)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="A search needs the latest user message to be non-empty",
+        )
+
     # Bound the caller's input size in every mode, against the resolved
     # partition's chat_llm endpoint budget when one applies (else the default
     # LLM endpoint). RAG-injected context is added server-side and separately
@@ -617,9 +601,13 @@ async def openai_chat_completion(
     # Resolve the output budget now that the answering endpoint is known, so the
     # preflight below and the payload sent downstream both use the resolved
     # endpoint's budget rather than the default endpoint's.
-    _apply_default_max_tokens(request, config, partitions)
-    check_tokens_limit(request, log, config, partitions=partitions)
-    max_prompt_tokens = _max_prompt_tokens(request, config, partitions)
+    resolved = service.resolve_chat_request(partitions)
+    budget = _token_budget(config, resolved.endpoint_name)
+    _apply_default_max_tokens(request, budget)
+    # Counting tokens is CPU work on text of the caller's choosing: run it off
+    # the event loop so a slow count delays only this request.
+    await asyncio.to_thread(check_tokens_limit, request, log, budget)
+    max_prompt_tokens = _max_prompt_tokens(request, budget)
 
     def prep(docs, web):
         return __prepare_sources(request2, docs, config, web)
@@ -635,6 +623,7 @@ async def openai_chat_completion(
                     model_name=model_name,
                     request_id=getattr(request2.state, "request_id", None),
                     max_prompt_tokens=max_prompt_tokens,
+                    resolved_request=resolved,
                 ):
                     yield sse_line
             except asyncio.CancelledError:
@@ -659,6 +648,7 @@ async def openai_chat_completion(
         model_name=model_name,
         request_id=getattr(request2.state, "request_id", None),
         max_prompt_tokens=max_prompt_tokens,
+        resolved_request=resolved,
     )
     log.debug("Returning non-streaming completion chunk.")
     return JSONResponse(content=chunk)
@@ -757,14 +747,18 @@ async def openai_completion(
     # Resolve the output budget now that the answering endpoint is known, so the
     # preflight below and the payload sent downstream both use the resolved
     # endpoint's budget rather than the default endpoint's.
-    _apply_default_max_tokens(request, config, partitions)
-    check_tokens_limit(request, log, config, partitions=partitions)
+    resolved = service.resolve_chat_request(partitions)
+    budget = _token_budget(config, resolved.endpoint_name)
+    _apply_default_max_tokens(request, budget)
+    # Off the event loop, as in openai_chat_completion.
+    await asyncio.to_thread(check_tokens_limit, request, log, budget)
 
     resp = await service.complete(
         partitions=partitions,
         payload=request.model_dump(exclude_none=True),
         prepare_sources=lambda docs, _web: __prepare_sources(request2, docs, config),
-        max_prompt_tokens=_max_prompt_tokens(request, config, partitions),
+        max_prompt_tokens=_max_prompt_tokens(request, budget),
+        resolved_request=resolved,
     )
     log.debug("Returning completion response.")
-    return JSONResponse(content=resp)   
+    return JSONResponse(content=resp)

@@ -10,14 +10,14 @@ every partition.
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from api.dependencies.auth import partitions_with_details, require_partition_viewer
 from api.routers.admin import partitions
 from core.utils.exceptions import NotFoundError
-from di.providers import get_partition_service, get_config
+from di.providers import get_config, get_partition_service
 from fastapi import FastAPI, HTTPException
 from services.orchestrators.partition_service import PartitionService
 from services.persistence.document_repo import PgDocumentRepository
@@ -94,8 +94,10 @@ def _build_app(
     app.dependency_overrides[partitions_with_details] = lambda: principal_partitions
     app.dependency_overrides[get_partition_service] = lambda: service
     app.dependency_overrides[require_partition_viewer] = lambda: {"partition": "legal", "role": "viewer"}
-    app.dependency_overrides[get_config] = lambda: SimpleNamespace(server=SimpleNamespace(preferred_url_scheme=preferred_url_scheme))
-    
+    app.dependency_overrides[get_config] = lambda: SimpleNamespace(
+        server=SimpleNamespace(preferred_url_scheme=preferred_url_scheme)
+    )
+
     return app
 
 
@@ -184,7 +186,8 @@ async def test_file_list_rejects_an_unbounded_degraded_stage(async_client_factor
         (None, "http"),
     ],
 )
-async def test_file_detail_uses_authoritative_catalog_metadata(async_client_factory,
+async def test_file_detail_uses_authoritative_catalog_metadata(
+    async_client_factory,
     preferred_url_scheme: str | None,
     expected_scheme: str,
 ) -> None:
@@ -198,7 +201,11 @@ async def test_file_detail_uses_authoritative_catalog_metadata(async_client_fact
             "text": "private chunk text",
         }
     ]
-    app = _build_app(service, [], preferred_url_scheme=preferred_url_scheme,)
+    app = _build_app(
+        service,
+        [],
+        preferred_url_scheme=preferred_url_scheme,
+    )
 
     async with async_client_factory(app) as client:
         response = await client.get("/partition/legal/file/file-1")
@@ -281,6 +288,7 @@ async def test_file_detail_preserves_catalog_columns(async_client_factory, limit
     if not limit:
         vector_store.query_chunks_by_filter.assert_not_awaited()
 
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("preferred_url_scheme", "expected_scheme"),
@@ -297,9 +305,7 @@ async def test_file_list_link_uses_configured_or_request_scheme(
     service = _FakeService({})
     # The list route generates links for each returned file.
     service.list_files = AsyncMock(
-        return_value=[
-            {"partition": "legal", "file_id": "file-1", "filename": "catalog.pdf"}
-        ]
+        return_value=[{"partition": "legal", "file_id": "file-1", "filename": "catalog.pdf"}]
     )
     app = _build_app(
         service,
@@ -313,10 +319,9 @@ async def test_file_list_link_uses_configured_or_request_scheme(
     assert response.status_code == 200, response.text
     body = response.json()
 
-    assert body["files"][0]["link"] == (
-    f"{expected_scheme}://testserver/partition/legal/file/file-1"
-    )
-    
+    assert body["files"][0]["link"] == (f"{expected_scheme}://testserver/partition/legal/file/file-1")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("preferred_url_scheme", "expected_scheme"),
@@ -351,9 +356,8 @@ async def test_list_all_chunks_link_uses_configured_or_request_scheme(
     assert response.status_code == 200, response.text
     body = response.json()
 
-    assert body["chunks"][0]["link"] == (
-        f"{expected_scheme}://testserver/extract/chunk-1"
-    )
+    assert body["chunks"][0]["link"] == (f"{expected_scheme}://testserver/extract/chunk-1")
+
 
 @pytest.mark.asyncio
 async def test_file_detail_includes_stored_topic_tags(async_client_factory) -> None:

@@ -4,15 +4,15 @@ import json
 from types import SimpleNamespace
 
 import pytest
-from starlette.datastructures import URL
 from api.dependencies.auth import current_user, require_task_owner
-from api.routers.admin.indexing import get_task_error, get_task_status, get_task_stage_progress
+from api.routers.admin.indexing import get_task_error, get_task_stage_progress, get_task_status
 from api.routers.admin.indexing import router as indexing_router
 from api.routers.admin.jobs import list_tasks
 from api.routers.admin.jobs import router as jobs_router
 from di.providers import get_auth_service, get_config, get_job_service
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from starlette.datastructures import URL
 
 
 class _Request:
@@ -294,24 +294,17 @@ async def test_task_status_error_url_uses_configured_or_request_scheme(
     request_scheme: str,
     expected_scheme: str,
 ) -> None:
-
     response = await get_task_status(
         request=_Request(scheme=request_scheme),
         task_id="task-failed",
         task_details={},
-        config=SimpleNamespace(
-            server=SimpleNamespace(
-                preferred_url_scheme=preferred_url_scheme
-            )
-        ),
+        config=SimpleNamespace(server=SimpleNamespace(preferred_url_scheme=preferred_url_scheme)),
         service=_TaskStatusService(),
     )
 
     payload = json.loads(response.body)
 
-    assert payload["error_url"] == (
-        f"{expected_scheme}://openrag.test/indexer/task/task-failed/error"
-    )
+    assert payload["error_url"] == (f"{expected_scheme}://openrag.test/indexer/task/task-failed/error")
 
 
 @pytest.mark.asyncio

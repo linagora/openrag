@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 
 import pytest
 from core.models.workspace import Workspace
@@ -16,15 +17,18 @@ class FakeWorkspaceRepo:
     async def cleanup_session(self, file_id, partition):
         yield self
 
-    def __init__(self, *, workspaces=None, orphaned=None, files=None):
+    def __init__(self, *, workspaces=None, orphaned=None, files=None, version_mismatch=False):
         # ``workspaces``: every workspace the fake knows about, across partitions.
         self._workspaces: list[Workspace] = list(workspaces or [])
         self._orphaned = orphaned if orphaned is not None else []
-        self._files = files if files is not None else ["f1", "f2"]
+        self._version_mismatch = version_mismatch
+        self._files = ["f1", "f2"] if files is None else files
         self.created: list[tuple] = []
-        self.added: list[tuple[str, str, list[str]]] = []
+        self.added: list[tuple[str, str, list[str], datetime | None, bool]] = []
         self.removed: list[tuple[str, str, str]] = []
+        self.remove_generation: tuple[datetime | None, bool] | None = None
         self.listed: list[tuple[str, str]] = []
+        self.list_generation: tuple[datetime | None, bool] | None = None
         self.find_calls: list[tuple[str, list[str] | None]] = []
         self.removed_from_all: list[tuple[str, str]] = []
         self.finalized: list[tuple[str, str]] = []
@@ -57,23 +61,64 @@ class FakeWorkspaceRepo:
     async def get_existing_file_ids(self, partition: str, file_ids):
         return [f for f in file_ids if f != "ghost"]
 
-    async def add_files_to_workspace(self, partition: str, workspace_id: str, file_ids):
-        self.added.append((partition, workspace_id, file_ids))
+    async def add_files_to_workspace(
+        self,
+        partition: str,
+        workspace_id: str,
+        file_ids,
+        *,
+        expected_created_at=None,
+        expected_created_at_is_null=False,
+    ):
+        self.added.append((partition, workspace_id, file_ids, expected_created_at, expected_created_at_is_null))
+        if (expected_created_at is not None or expected_created_at_is_null) and self._version_mismatch:
+            return None
         return []
 
-    async def remove_file_from_workspace(self, partition: str, workspace_id: str, file_id: str) -> bool:
+    async def remove_file_from_workspace(
+        self,
+        partition: str,
+        workspace_id: str,
+        file_id: str,
+        *,
+        expected_created_at=None,
+        expected_created_at_is_null=False,
+    ) -> bool | None:
         self.removed.append((partition, workspace_id, file_id))
+        self.remove_generation = (expected_created_at, expected_created_at_is_null)
+        if (expected_created_at is not None or expected_created_at_is_null) and self._version_mismatch:
+            return None
         return True
 
-    async def list_workspace_files(self, partition: str, workspace_id: str) -> list[str]:
+    async def list_workspace_files(
+        self,
+        partition: str,
+        workspace_id: str,
+        *,
+        expected_created_at=None,
+        expected_created_at_is_null=False,
+    ) -> list[str] | None:
         self.listed.append((partition, workspace_id))
-        return list(self._files)
+        self.list_generation = (expected_created_at, expected_created_at_is_null)
+        if (expected_created_at is not None or expected_created_at_is_null) and self._version_mismatch:
+            return None
+        return list(self._files) if self._files is not None else None
 
     async def get_file_workspaces(self, file_id: str, partition: str) -> list[str]:
         return ["w1", "w2"]
 
-    async def delete_workspace(self, partition: str, workspace_id: str, *, keep_files: bool = False) -> list[str]:
+    async def delete_workspace(
+        self,
+        partition: str,
+        workspace_id: str,
+        *,
+        keep_files: bool = False,
+        expected_created_at=None,
+        expected_created_at_is_null=False,
+    ) -> list[str] | None:
         self.deleted.append((partition, workspace_id, keep_files))
+        if (expected_created_at is not None or expected_created_at_is_null) and self._version_mismatch:
+            return None
         return list(self._orphaned)
 
     async def remove_file_from_all_workspaces(self, file_id: str, partition: str) -> None:
@@ -171,14 +216,24 @@ async def test_remove_file_and_list_and_workspaces():
     assert await svc.list_files("p", "w1") == ["f1", "f2"]
     assert await svc.get_file_workspaces("f1", "p") == ["w1", "w2"]
     assert wrepo.removed == [("p", "w1", "f1")]
+    assert wrepo.remove_generation == (None, False)
     assert wrepo.listed == [("p", "w1")]
+
+
+async def test_list_files_forwards_the_expected_workspace_generation():
+    expected_created_at = datetime(2025, 1, 10, 9, 0, tzinfo=UTC)
+    wrepo = FakeWorkspaceRepo()
+
+    assert await _svc(wrepo=wrepo).list_files("p", "w1", expected_created_at=expected_created_at) == ["f1", "f2"]
+    assert wrepo.listed == [("p", "w1")]
+    assert wrepo.list_generation == (expected_created_at, False)
 
 
 @pytest.mark.asyncio
 async def test_add_files_forwards_partition():
     wrepo = FakeWorkspaceRepo()
     assert await _svc(wrepo=wrepo).add_files("p", "w1", ["f1"]) == []
-    assert wrepo.added == [("p", "w1", ["f1"])]
+    assert wrepo.added == [("p", "w1", ["f1"], None, False)]
 
 
 # --------------------------------------------------------------------------- #
@@ -196,6 +251,23 @@ async def test_delete_workspace_no_orphans():
     assert wrepo.deleted == [("p", "w1", False)]
     assert vstore.deleted == []
     assert drepo.removed == []
+
+
+@pytest.mark.asyncio
+async def test_delete_workspace_stops_when_confirmation_is_stale():
+    wrepo = FakeWorkspaceRepo(orphaned=["fA"], version_mismatch=True)
+    vstore = FakeVectorStore(ids_by_file={"fA": ["c1"]})
+    expected_created_at = datetime(2025, 1, 10, 9, 0, tzinfo=UTC)
+
+    result = await _svc(wrepo=wrepo, vstore=vstore).delete_workspace(
+        "p",
+        "w1",
+        expected_created_at=expected_created_at,
+    )
+
+    assert result is None
+    assert wrepo.deleted == [("p", "w1", False)]
+    assert vstore.deleted == []
 
 
 @pytest.mark.asyncio
@@ -392,6 +464,15 @@ async def test_resolve_scope_none_when_workspace_missing():
 
 
 @pytest.mark.asyncio
+async def test_resolve_scope_fails_if_workspace_disappears_before_membership_read():
+    wrepo = FakeWorkspaceRepo(workspaces=[Workspace(workspace_id="w1", partition="p1")])
+    wrepo._files = None
+
+    assert await _svc(wrepo=wrepo).resolve_scope("w1", ["p1"]) is None
+    assert wrepo.listed == [("p1", "w1")]
+
+
+@pytest.mark.asyncio
 async def test_resolve_scope_none_when_partition_not_allowed():
     # Workspace exists but belongs to a partition the caller has no access
     # to — must look identical to "not found", never reveal the partition.
@@ -449,3 +530,118 @@ async def test_resolve_scope_raises_when_id_matches_several_searchable_partition
     assert "p1, p2" in str(excinfo.value)
     # Never silently picks one.
     assert wrepo.listed == []
+
+
+# --------------------------------------------------------------------------- #
+# uploaded originals of orphaned files
+# --------------------------------------------------------------------------- #
+
+
+class RecordingCleaner:
+    """Stands for OriginalsCleaner: each file's source is ``/data/<file_id>``."""
+
+    def __init__(self, wrepo: FakeWorkspaceRepo | None = None):
+        self.wrepo = wrepo
+        self.deleted: list[list[str]] = []
+        self.finalized_before: list[list[tuple[str, str]]] = []
+
+    async def source_of(self, file_id: str, partition: str) -> str | None:
+        return f"/data/{file_id}"
+
+    async def delete_unreferenced(self, sources) -> int:
+        self.deleted.append(list(sources))
+        if self.wrepo is not None:
+            self.finalized_before.append(list(self.wrepo.finalized))
+        return len(self.deleted[-1])
+
+
+def _svc_with_cleaner(cleaner, **kwargs) -> WorkspaceService:
+    svc = _svc(**kwargs)
+    svc._originals_cleaner = cleaner
+    return svc
+
+
+@pytest.mark.asyncio
+async def test_an_orphaned_files_original_goes_once_its_row_is_finalized():
+    wrepo = FakeWorkspaceRepo(orphaned=["fA"])
+    cleaner = RecordingCleaner(wrepo)
+    out = await _svc_with_cleaner(cleaner, wrepo=wrepo).delete_workspace("p", "w1")
+    assert out["orphaned_files_deleted"] == 1
+    assert cleaner.deleted == [["/data/fA"]]
+    assert cleaner.finalized_before == [[("fA", "p")]]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_finalization_keeps_the_original():
+    class FinalizeFailureRepo(FakeWorkspaceRepo):
+        async def finalize_claimed_file_cleanup(self, file_id: str, partition: str) -> bool:
+            raise RuntimeError("database unavailable")
+
+    cleaner = RecordingCleaner()
+    out = await _svc_with_cleaner(cleaner, wrepo=FinalizeFailureRepo(orphaned=["bad"])).delete_workspace("p", "w1")
+    assert out["orphaned_files_failed"] == ["bad"]
+    assert cleaner.deleted == []
+
+
+@pytest.mark.asyncio
+async def test_keep_files_keeps_the_originals():
+    cleaner = RecordingCleaner()
+    await _svc_with_cleaner(cleaner, wrepo=FakeWorkspaceRepo(orphaned=["fA"])).delete_workspace(
+        "p", "w1", keep_files=True
+    )
+    assert cleaner.deleted == []
+
+
+@pytest.mark.asyncio
+async def test_a_retried_cleanup_deletes_the_original():
+    wrepo = FakeWorkspaceRepo(orphaned=["bad"])
+    cleaner = RecordingCleaner(wrepo)
+    svc = _svc_with_cleaner(cleaner, wrepo=wrepo)
+    assert await svc.retry_failed_file_cleanup("bad", "p")
+    assert cleaner.deleted == [["/data/bad"]]
+
+
+class SessionTrackingRepo(FakeWorkspaceRepo):
+    """Counts the cleanup sessions open: each holds a pool connection."""
+
+    open_sessions = 0
+
+    @asynccontextmanager
+    async def cleanup_session(self, file_id, partition):
+        self.open_sessions += 1
+        try:
+            yield self
+        finally:
+            self.open_sessions -= 1
+
+
+class SessionCheckingCleaner(RecordingCleaner):
+    """Records how many cleanup sessions were open at each catalog read."""
+
+    def __init__(self, wrepo):
+        super().__init__(wrepo)
+        self.sessions_open_at: list[int] = []
+
+    async def source_of(self, file_id, partition):
+        self.sessions_open_at.append(self.wrepo.open_sessions)
+        return await super().source_of(file_id, partition)
+
+    async def delete_unreferenced(self, sources):
+        self.sessions_open_at.append(self.wrepo.open_sessions)
+        return await super().delete_unreferenced(sources)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry", [False, True])
+async def test_the_originals_catalog_reads_run_outside_the_cleanup_session(retry):
+    # Inside it, a read would wait for a second pool connection: with as
+    # many orphans as the pool holds, every session waits on another.
+    wrepo = SessionTrackingRepo(orphaned=["fA", "fB"])
+    cleaner = SessionCheckingCleaner(wrepo)
+    svc = _svc_with_cleaner(cleaner, wrepo=wrepo)
+    if retry:
+        assert await svc.retry_failed_file_cleanup("fA", "p")
+    else:
+        await svc.delete_workspace("p", "w1")
+    assert cleaner.sessions_open_at and set(cleaner.sessions_open_at) == {0}
+    assert sorted(sum(cleaner.deleted, [])) == (["/data/fA"] if retry else ["/data/fA", "/data/fB"])

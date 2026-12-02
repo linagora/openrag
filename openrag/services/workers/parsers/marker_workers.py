@@ -4,13 +4,14 @@ import os
 import re
 import threading
 import time
+from pathlib import Path
 
-import pypdfium2
 import ray
 import torch
 from core.config import load_config
-from core.indexing.image_preprocessor import pil_to_png_bytes
 from core.indexing.parsers.document_parser import BasePooledParser
+from core.indexing.parsers.progress import report_parser_substage
+from core.indexing.pdf_integrity import pdfium_page_count
 from core.models.document import (
     Document,
     DocumentType,
@@ -19,12 +20,13 @@ from core.models.document import (
     TextBlock,
 )
 from core.utils.child_process import kill_process_group, tie_to_parent
+from core.utils.exceptions import InvalidDocumentError
 from core.utils.logging import get_logger
 from core.utils.process_limits import apply_parse_memory_limit
 from marker.converters.pdf import PdfConverter
 from ray.exceptions import TaskCancelledError
 
-from ..ray_utils import call_ray_actor_with_timeout, caused_by, retry_with_backoff
+from ..ray_utils import call_ray_actor_with_timeout, caused_by, find_cause, retry_with_backoff
 
 logger = get_logger()
 
@@ -193,6 +195,10 @@ class MarkerWorker:
             # and each get a full memory ceiling (#1167). The slots already
             # parse chunks in parallel.
             "pdftext_workers": 1,
+            # Surya passes disable= explicitly, which beats TQDM_DISABLE: honor
+            # it here (non-empty = off, as tqdm reads it), and turn the bars
+            # off with JSON logs even when TQDM_DISABLE was not set (#1297).
+            "disable_tqdm": bool(os.environ.get("TQDM_DISABLE")) or self.config.verbose.format == "json",
         }
         if self.config.loader.marker_pdftext_workers > 1:
             self.logger.warning(
@@ -409,11 +415,10 @@ class MarkerPool:
 
     @staticmethod
     def _get_page_count(file_path: str) -> int:
-        pdf = pypdfium2.PdfDocument(file_path)
-        try:
-            return len(pdf)
-        finally:
-            pdf.close()
+        """Raises ``InvalidDocumentError`` for a file pdfium cannot open, which
+        Marker could not parse either: before a slot is taken and outside the
+        retries, since the same bytes fail the same way every time."""
+        return pdfium_page_count(file_path)
 
     @staticmethod
     def _create_chunks(page_count: int, chunk_size: int) -> list[tuple[list[int], str]]:
@@ -453,7 +458,7 @@ class MarkerPool:
         return await call_ray_actor_with_timeout(
             actor.process_pdf.remote(file_path, page_range=page_range, slot=slot),
             timeout=self.config.loader.marker_timeout,
-            task_description=f"MarkerPool PDF {label} ({file_path})",
+            task_description=f"MarkerPool PDF {label} ({Path(file_path).name})",
         )
 
     async def _recycle_and_release(self, worker, label: str):
@@ -557,7 +562,7 @@ class MarkerPool:
                 attempt,
                 max_retries=self.config.loader.marker_max_task_retry,
                 base_delay=self.config.loader.marker_retry_base_delay,
-                task_description=f"MarkerPool PDF {label} ({file_path})",
+                task_description=f"MarkerPool PDF {label} ({Path(file_path).name})",
                 # A chunk over the ceiling is over it again every time, so retrying
                 # costs ~4x the parse plus backoff and ends with the same error.
                 no_retry=(MemoryError,),
@@ -574,7 +579,8 @@ class MarkerPool:
     async def process_pdf(self, file_path: str):
         chunk_size = self.config.loader.marker_chunk_size
 
-        total_pages = self._get_page_count(file_path)
+        # Off the loop, which every other chunk's bookkeeping runs on.
+        total_pages = await asyncio.to_thread(self._get_page_count, file_path)
         capped = _MAX_PDF_PAGES > 0 and total_pages > _MAX_PDF_PAGES
         if capped:
             self.logger.warning(
@@ -658,7 +664,10 @@ class MarkerLoader(BasePooledParser):
     """
 
     PAGE_SEP = "[PAGE_SEP]"
-    _PAGE_MARKER_RE = re.compile(r"\{(\d+)\}" + re.escape(PAGE_SEP))
+    # The page is read with int(), which refuses more than 4,300 digits, and the
+    # PDF's own text can contain ``{N}[PAGE_SEP]``: a number no page count reaches
+    # leaves it plain text, as ``PAGE_RE`` does for ``[PAGE_N]``.
+    _PAGE_MARKER_RE = re.compile(r"\{(\d{1,9})\}" + re.escape(PAGE_SEP))
 
     def __init__(self) -> None:
         self.config = load_config()
@@ -690,11 +699,14 @@ class MarkerLoader(BasePooledParser):
                 metadata=dict(document.metadata),
             )
 
+        report_parser_substage("parse.convert", "Converting PDF with Marker")
         async with document.as_temporary_file() as path:
             markdown, images = await self._dispatch(str(path))
 
-        pages = self._split_pages(markdown)
-        image_blocks = self._build_image_blocks(images)
+        # The figures are handed over unencoded (see ``_build_image_blocks``);
+        # splitting the markdown of a long PDF still runs off the loop, which
+        # also renews the leases of every other file on this worker.
+        pages, image_blocks = await asyncio.to_thread(self._postprocess, markdown, images)
         text_blocks = [TextBlock(text=text, page_number=page) for page, text in pages]
 
         return ProcessedDocument(
@@ -707,15 +719,25 @@ class MarkerLoader(BasePooledParser):
 
     # ----- helpers -----
 
+    def _postprocess(self, markdown: str, images: dict) -> tuple[list[tuple[int, str]], list[ImageBlock]]:
+        return self._split_pages(markdown), self._build_image_blocks(images)
+
     async def _convert_pdf(self, file_path: str):
         pool = self._pool()
         try:
             return await call_ray_actor_with_timeout(
                 pool.process_pdf.remote(file_path),
                 timeout=self.config.loader.marker_timeout,
-                task_description=f"MarkerLoader PDF loading ({file_path})",
+                # The name, not the path: this ends up in the task's error.
+                task_description=f"MarkerLoader PDF loading ({Path(file_path).name})",
             )
         except Exception as exc:
+            # The pool found the file unreadable. Raise that error itself, not
+            # the Ray wrapper around it: a RuntimeError a client cannot tell from
+            # an outage, which re-sending the same bytes would never get past.
+            invalid = find_cause(exc, InvalidDocumentError)
+            if invalid is not None:
+                raise InvalidDocumentError(invalid.message, code=invalid.code) from exc
             # The Ray wrapper's message names the remote cause, but only as
             # "MemoryError" at the end of a chain of task names. Name the memory
             # failure up front, and the setting that decides it, so an admin
@@ -738,10 +760,14 @@ class MarkerLoader(BasePooledParser):
         try:
             markdown, images = await self._convert_pdf(file_path)
             if not markdown:
-                raise RuntimeError(f"Conversion failed for {file_path}")
+                raise RuntimeError("Marker returned no Markdown for this PDF.")
             duration = time.time() - start
             logger.info(f"Processed {file_path} in {duration:.2f}s")
             return markdown, images or {}
+        except InvalidDocumentError:
+            # The file's outcome, not an error of the parser: the task's failure
+            # report logs it, without a traceback.
+            raise
         except Exception:
             logger.exception("Error in MarkerLoader.parse", path=file_path)
             raise
@@ -756,17 +782,16 @@ class MarkerLoader(BasePooledParser):
         number is parsed from Marker's key format
         (``_page_{N}_Picture_{i}.{ext}``) and stored 1-indexed to match
         the ``[PAGE_N]`` markers in the post-processed markdown.
+
+        Each image is kept decoded in ``pil_image``: the caption stage
+        PNG-encodes it only when it captions the document, so a partition
+        without captioning never pays for it.
         """
         blocks: list[ImageBlock] = []
         for key, pil_image in images.items():
-            try:
-                png_bytes = pil_to_png_bytes(pil_image)
-            except Exception as exc:
-                logger.warning(f"Failed to encode Marker image {key}: {exc}")
-                continue
             blocks.append(
                 ImageBlock(
-                    image_bytes=png_bytes,
+                    pil_image=pil_image,
                     page_number=_marker_key_to_page(str(key)),
                     mime_type="image/png",
                     metadata={"markdown_ref": f"![]({key})", "marker_key": str(key)},
@@ -795,18 +820,28 @@ class MarkerLoader(BasePooledParser):
             markdown = markdown.split(cls.PAGE_SEP, 1)[1]
         markdown = markdown.replace("<br>", "")
 
+        matches = list(cls._PAGE_MARKER_RE.finditer(markdown))
+        has_trailing_page = bool(markdown[matches[-1].end() :].strip()) if matches else bool(markdown.strip())
+        total_pages = len(matches) + int(has_trailing_page and bool(matches))
+        if not matches and markdown.strip():
+            total_pages = 1
+        if total_pages:
+            report_parser_substage("parse.text", "Extracting page text", progress=0, total=total_pages)
+
         pairs: list[tuple[int, str]] = []
         cursor = 0
         last_page = 0
-        for match in cls._PAGE_MARKER_RE.finditer(markdown):
+        for index, match in enumerate(matches, start=1):
             page = int(match.group(1))
             text = markdown[cursor : match.start()].strip()
             pairs.append((page, text))
             cursor = match.end()
             last_page = page
+            report_parser_substage("parse.text", "Extracting page text", progress=index, total=total_pages)
         tail = markdown[cursor:].strip()
         if tail:
             pairs.append((last_page + 1, tail))
+            report_parser_substage("parse.text", "Extracting page text", progress=len(pairs), total=total_pages)
         elif not pairs and markdown.strip():
             pairs.append((1, markdown.strip()))
         return pairs

@@ -19,6 +19,7 @@ import services.orchestrators.query_service as qs
 from core.config import load_config
 from core.config.retrieval_pipeline import RetrievalPipelineConfig
 from core.models.chunk import Chunk
+from core.models.query import Query, SearchQueries
 from core.models.retrieval_trace import TraceCandidate
 from core.models.workspace import WorkspaceScope
 from core.prompts import EMPTY_CONTEXT_MESSAGE
@@ -334,7 +335,7 @@ def test_resolve_llm_uses_partition_preset():
     factory = RecordingFactory({"mistral": preset_llm})
     svc = _svc(llm_factory=factory)
     svc._config.partitions = {"p": _partition(chat_llm="mistral")}
-    assert svc._resolve_llm(["p"]) is preset_llm
+    assert svc.resolve_chat_request(["p"]).llm is preset_llm
     assert factory.calls == ["mistral"]
 
 
@@ -347,10 +348,10 @@ def test_resolve_llm_default_paths_use_the_catalog_default_endpoint():
     factory = RecordingFactory({"default": catalog_default, "mistral": FakeLLM()})
     svc = _svc(llm=static_llm, llm_factory=factory)
     svc._config.partitions = {"p": _partition(chat_llm=None), "q": _partition(chat_llm="mistral")}
-    assert svc._resolve_llm(None) is catalog_default  # direct/web-only mode
-    assert svc._resolve_llm(["all"]) is catalog_default  # cross-partition sentinel
-    assert svc._resolve_llm(["p"]) is catalog_default  # partition without a preset
-    assert svc._resolve_llm(["missing"]) is catalog_default  # unknown partition
+    assert svc.resolve_chat_request(None).llm is catalog_default  # direct/web-only mode
+    assert svc.resolve_chat_request(["all"]).llm is catalog_default  # cross-partition sentinel
+    assert svc.resolve_chat_request(["p"]).llm is catalog_default  # partition without a preset
+    assert svc.resolve_chat_request(["missing"]).llm is catalog_default  # unknown partition
     assert factory.calls == ["default", "default", "default", "default"]
 
 
@@ -360,13 +361,13 @@ def test_resolve_llm_falls_back_to_static_llm_without_factory_or_catalog_default
     static_llm = FakeLLM()
     no_factory = _svc(llm=static_llm)
     no_factory._config.partitions = {"q": _partition(chat_llm="mistral")}
-    assert no_factory._resolve_llm(["q"]) is static_llm
-    assert no_factory._resolve_llm(None) is static_llm
+    assert no_factory.resolve_chat_request(["q"]).llm is static_llm
+    assert no_factory.resolve_chat_request(None).llm is static_llm
 
     empty_catalog = RecordingFactory()  # raises KeyError for "default"
     svc = _svc(llm=static_llm, llm_factory=empty_catalog)
     svc._config.partitions = {"p": _partition(chat_llm=None)}
-    assert svc._resolve_llm(["p"]) is static_llm
+    assert svc.resolve_chat_request(["p"]).llm is static_llm
     assert empty_catalog.calls == ["default"]
 
 
@@ -380,8 +381,8 @@ def test_resolve_llm_multi_partition_uses_preset_only_when_unanimous():
         "c": _partition(chat_llm=None),  # unset → doesn't veto
         "d": _partition(chat_llm="llama"),
     }
-    assert svc._resolve_llm(["a", "b", "c"]) is preset_llm  # unanimous among setters
-    assert svc._resolve_llm(["a", "d"]) is catalog_default  # conflicting presets → catalog default
+    assert svc.resolve_chat_request(["a", "b", "c"]).llm is preset_llm  # unanimous among setters
+    assert svc.resolve_chat_request(["a", "d"]).llm is catalog_default  # conflicting presets → catalog default
 
 
 def test_default_llm_name_recovers_the_is_default_endpoint_name():
@@ -409,7 +410,7 @@ def test_resolve_llm_unknown_preset_falls_through_to_catalog_default():
     factory = RecordingFactory({"default": catalog_default})  # "deleted" raises KeyError
     svc = _svc(llm=static_llm, llm_factory=factory)
     svc._config.partitions = {"p": _partition(chat_llm="deleted")}
-    assert svc._resolve_llm(["p"]) is catalog_default
+    assert svc.resolve_chat_request(["p"]).llm is catalog_default
     assert factory.calls == ["deleted", "default"]
 
 
@@ -1472,6 +1473,7 @@ async def test_chat_trace_persists_exact_contextualized_query():
                         "value": "2026-01-01T00:00:00+00:00",
                     }
                 ],
+                "date_order": "newest",
             }
         ],
     }
@@ -1494,6 +1496,7 @@ async def test_chat_trace_persists_exact_contextualized_query():
         {
             "query": "exact generated legal query",
             "temporal_filters": [{"operator": ">=", "value": "2026-01-01T00:00:00+00:00"}],
+            "date_order": "newest",
         }
     ]
     assert trace["contextualization"]["intent"] == "other"
@@ -2833,6 +2836,73 @@ async def test_generation_prompt_name_from_partition_reaches_resolver():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("entry_point", ["chat", "chat_stream", "complete"])
+async def test_chat_keeps_partition_settings_when_the_cache_refreshes(entry_point):
+    query_json = json.dumps({"query_list": [{"query": "rewritten"}]})
+    old_llm = FakeLLM(chat_responses=[query_json])
+    new_llm = FakeLLM(chat_responses=[query_json])
+    factory = RecordingFactory({"old-model": old_llm, "new-model": new_llm})
+    chunks = [Chunk(id=name, text=name, metadata={"_id": name}) for name in ("c1", "c2")]
+    svc = _svc(mode="ChatBotRag", llm_factory=factory, retrieval=FakeRetrieval(chunks))
+    old = _partition_cfg(top_n=1, chat_llm="old-model", generation_prompt_names={"sys_prompt": "old-answer"})
+    new = _partition_cfg(
+        top_n=2, chat_llm="new-model", chat_history_depth=1, generation_prompt_names={"sys_prompt": "new-answer"}
+    )
+    old.retrieval.query_contextualizer_prompt_name = "old-query"
+    new.retrieval.query_contextualizer_prompt_name = "new-query"
+    svc._config.partitions = {"p": old}
+
+    prompt_names = []
+    source_counts = []
+
+    class RefreshingPromptService:
+        async def resolve_prompt(self, prompt_type, names):
+            prompt_names.append((prompt_type, names[0]))
+            if prompt_type == "query_contextualizer":
+                svc._config.partitions["p"] = new
+                return "Rewrite the question"
+            return "Answer from {context}"
+
+    svc._prompt_service = RefreshingPromptService()
+
+    def prepare_sources(docs, _web):
+        source_counts.append(len(docs))
+        return []
+
+    async def request():
+        kwargs = {"partitions": ["p"], "prepare_sources": prepare_sources}
+        if entry_point == "complete":
+            await svc.complete(payload={"prompt": "What did we agree?"}, **kwargs)
+            return
+        payload = {
+            "messages": [
+                {"role": "user", "content": "Earlier question"},
+                {"role": "user", "content": "What did we agree?"},
+            ]
+        }
+        if entry_point == "chat":
+            await svc.chat(payload=payload, model_name="openrag-p", **kwargs)
+        else:
+            async for _ in svc.chat_stream(payload=payload, model_name="openrag-p", **kwargs):
+                pass
+
+    await request()
+    await request()
+
+    assert factory.calls == ["old-model", "new-model"]
+    assert prompt_names == [
+        ("query_contextualizer", "old-query"),
+        ("sys_prompt", "old-answer"),
+        ("query_contextualizer", "new-query"),
+        ("sys_prompt", "new-answer"),
+    ]
+    assert source_counts == [1, 2]
+    if entry_point != "complete":
+        assert "Earlier question" in old_llm.chat_calls[0][0][-1]["content"]
+        assert "Earlier question" not in new_llm.chat_calls[0][0][-1]["content"]
+
+
+@pytest.mark.asyncio
 async def test_spoken_style_metadata_swaps_the_answer_prompt():
     """`metadata.spoken_style_answer` is a public API flag (and a Chainlit
     command) that swaps the answer prompt for a voice-friendly one. Nothing
@@ -4108,3 +4178,229 @@ async def test_generate_query_reads_the_clock_in_utc(monkeypatch):
     assert "Current date: Wednesday, September 16, 2026, 23:30:00" in system
     assert "- today 2026-09-16T00:00:00+00:00, tomorrow 2026-09-17T00:00:00+00:00" in system
     assert "- last week [2026-09-07, 2026-09-14)" in system
+
+
+# --------------------------------------------------------------------------- #
+# a conversation ending with the results of tool calls (an agentic loop)
+# --------------------------------------------------------------------------- #
+
+_TOOL_TURN = [
+    {"role": "user", "content": "Reply to the last email of Claire"},
+    {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function"}]},
+    {"role": "tool", "tool_call_id": "c1", "content": "2 emails: ..."},
+]
+
+
+def test_history_window_keeps_the_latest_message_of_the_user():
+    messages = [{"role": "user", "content": "old"}, {"role": "assistant", "content": "ok"}, *_TOOL_TURN]
+    assert qs._history_window(messages, 2) == _TOOL_TURN, "widened to the request the results serve"
+    assert qs._history_window(messages, 10) == messages
+    assert qs._history_window(messages, 3) == _TOOL_TURN
+
+
+def test_history_window_never_opens_on_a_tool_result():
+    messages = [*_TOOL_TURN, {"role": "assistant", "content": "Claire wrote..."}, {"role": "user", "content": "thanks"}]
+    assert qs._history_window(messages, 3) == messages[3:], "the result cut from its call is dropped"
+    assert qs._history_window([{"role": "tool", "content": "x"}], 4) == []
+
+
+@pytest.mark.asyncio
+async def test_generate_query_searches_the_request_of_the_user_not_the_tool_result():
+    svc = _svc(mode="SimpleRag")
+    sq = await svc.generate_query(_TOOL_TURN)
+    assert sq.query_list[0].query == "Reply to the last email of Claire"
+
+
+@pytest.mark.asyncio
+async def test_generate_query_leaves_the_tool_results_out_of_the_history():
+    llm = FakeLLM(chat_responses=['{"requires_retrieval": true, "query_list": [{"query": "q"}]}'])
+    svc = _svc(llm=llm, mode="ChatBotRag")
+    await svc.generate_query(_TOOL_TURN)
+    history = llm.chat_calls[0][0][1]["content"]
+    assert "2 emails" not in history, "the data the app gave do not shape the search"
+    assert "user: Reply to the last email of Claire" in history
+
+
+@pytest.mark.asyncio
+async def test_chat_after_a_tool_result_retrieves_for_a_short_request():
+    retrieval = FakeRetrieval()
+    llm = FakeLLM(chat_responses=["Claire asks..."])
+    svc = _svc(retrieval=retrieval, llm=llm, mode="SimpleRag")
+    # "thanks" alone is a casual message answered without retrieval; the result
+    # of a tool call is not a casual turn
+    messages = [{"role": "user", "content": "thanks"}, *_TOOL_TURN[1:]]
+    out = await svc.chat(
+        partitions=["p"],
+        payload={"messages": messages, "metadata": {}},
+        prepare_sources=lambda d, w: [{"source_type": "document"}] if d or w else [],
+        model_name="m1",
+    )
+    assert len(retrieval.retrieve_multi_calls) == 1
+    sent = llm.chat_calls[-1][0]
+    assert sent[-1]["role"] == "tool"
+    assert out["choices"][0]["message"]["content"].startswith("Claire asks")
+
+
+# --------------------------------------------------------------------------- #
+# Temporal answers: the model sees each source's creation date
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_chat_context_carries_each_sources_file_and_creation_date():
+    """ "Summarize the last meeting I had" is only answerable if the model can
+    tell yesterday's notes from last year's: every dated source gets a
+    provenance line under its ``[Source N]`` marker; an undated one gets none."""
+    chunks = [
+        Chunk(
+            id="new",
+            text="notes of the 22nd",
+            metadata={"_id": "new", "filename": "Résumé.md", "created_at": "2026-09-22T14:51:30Z"},
+        ),
+        Chunk(id="bare", text="undated text", metadata={"_id": "bare"}),
+    ]
+    llm = FakeLLM(chat_responses=["answer [Sources: 1]"])
+    svc = _svc(retrieval=FakeRetrieval(chunks=chunks), llm=llm)
+    await svc.chat(
+        partitions=["p"],
+        payload={"messages": [{"role": "user", "content": "summarize the last meeting"}]},
+        prepare_sources=lambda d, w: [],
+        model_name="m",
+    )
+    system = llm.chat_calls[-1][0][0]["content"]
+    assert "[Source 1]\nCreated: 2026-09-22 14:51 UTC | File: Résumé.md\nnotes of the 22nd" in system
+    assert "[Source 2]\nundated text" in system
+
+
+@pytest.mark.asyncio
+async def test_generate_query_keeps_the_contextualizers_date_order():
+    payload = json.dumps(
+        {
+            "intent": "other",
+            "requires_retrieval": True,
+            "query_list": [{"query": "meeting notes", "temporal_filters": None, "date_order": "newest"}],
+        }
+    )
+    svc = _svc(llm=FakeLLM(chat_responses=[payload]), mode="ChatBotRag")
+    out = await svc.generate_query([{"role": "user", "content": "résume le dernier meeting que j'ai eu"}])
+    assert out.query_list[0].date_order == "newest"
+    assert out.date_order == "newest"
+
+
+def test_query_json_hint_leaves_the_temporal_fields_open():
+    """The hint is the last thing the model reads; a literal ``null`` there was
+    copied verbatim and the date rules never fired."""
+    assert '"temporal_filters": null' not in qs._QUERY_JSON_HINT
+    assert '"date_order"' in qs._QUERY_JSON_HINT
+
+
+def _dated(cid: str, created_at: str) -> Chunk:
+    return Chunk(id=cid, text=f"text of {cid}", metadata={"_id": cid, "created_at": created_at})
+
+
+# In relevance order: the best match is the oldest, the loosest one the newest.
+_BY_RELEVANCE = [
+    _dated("best", "2026-01-10T00:00:00Z"),
+    _dated("mid", "2026-06-10T00:00:00Z"),
+    _dated("loose", "2026-10-01T00:00:00Z"),
+]
+
+
+def _service_with_orders(orders):
+    svc = _svc(retrieval=FakeRetrieval(chunks=_BY_RELEVANCE))
+    svc._config.partitions = {"p": _partition_cfg(top_n=2)}
+
+    async def generate_query(*_args, **_kwargs):
+        return SearchQueries(query_list=[Query(query=f"q{i}", date_order=order) for i, order in enumerate(orders)])
+
+    svc.generate_query = generate_query
+    return svc
+
+
+def _in_reading_order(text: str, ids: list[str]) -> bool:
+    positions = [text.index(f"text of {cid}") for cid in ids]
+    return positions == sorted(positions)
+
+
+@pytest.mark.parametrize(
+    ("orders", "shown"),
+    [(["newest"], ["mid", "best"]), (["oldest"], ["best", "mid"]), (["newest", "oldest"], ["best", "mid"])],
+)
+@pytest.mark.asyncio
+async def test_prepare_chat_selects_sources_by_relevance_and_shows_them_by_date(orders, shown):
+    out = await _service_with_orders(orders)._prepare_chat(
+        ["p"], {"messages": [{"role": "user", "content": "q"}], "metadata": {}}
+    )
+    assert [doc.metadata["_id"] for doc in out.docs] == shown, "the citation numbers index into this order"
+    system = out.payload["messages"][0]["content"]
+    assert _in_reading_order(system, shown)
+    assert "text of loose" not in system, "a newer but looser match never takes a better one's place"
+
+
+@pytest.mark.asyncio
+async def test_prepare_completions_selects_sources_by_relevance_and_shows_them_by_date():
+    payload, docs, _retrieved = await _service_with_orders(["newest"])._prepare_completions(
+        ["p"], {"prompt": "q", "metadata": {}}
+    )
+    assert [doc.metadata["_id"] for doc in docs] == ["mid", "best"]
+    assert _in_reading_order(payload["prompt"], ["mid", "best"])
+    assert "text of loose" not in payload["prompt"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("entry_point", "trace_enabled"),
+    [("chat", False), ("chat", True), ("chat_stream", False), ("chat_stream", True), ("complete", False)],
+)
+async def test_chat_retrieval_keeps_the_partition_settings_from_request_start(entry_point, trace_enabled):
+    from test_retrieval_service import _grouping_svc
+    from test_retrieval_service import _partition as retrieval_partition
+
+    retrieval, searchers = _grouping_svc(
+        [retrieval_partition(name="support", embedder="embed-a", retrieval=RetrievalPipelineConfig(top_n=1))],
+        {"embed-a": "vector_embed_a", "embed-b": "vector_embed_b"},
+    )
+    built_top_ns = []
+    build_pipeline = retrieval._pipeline_from_settings
+
+    async def record_pipeline_top_n(*args, **kwargs):
+        result = await build_pipeline(*args, **kwargs)
+        built_top_ns.append(result[0].reranker_top_k)
+        return result
+
+    retrieval._pipeline_from_settings = record_pipeline_top_n
+    query_json = json.dumps({"query_list": [{"query": "project schedule"}]})
+
+    class RefreshingLLM(FakeLLM):
+        async def chat(self, messages, **kwargs):
+            if kwargs.get("response_format"):
+                retrieval._config.partitions["support"] = retrieval_partition(
+                    name="support", embedder="embed-b", retrieval=RetrievalPipelineConfig(top_n=3)
+                )
+            return await super().chat(messages, **kwargs)
+
+    service = _svc(llm=RefreshingLLM(chat_responses=[query_json]), retrieval=retrieval, mode="ChatBotRag")
+    service._config.partitions = retrieval._config.partitions
+    args = {"partitions": ["support"], "prepare_sources": lambda *_: []}
+
+    async def request():
+        if entry_point == "complete":
+            await service.complete(payload={"prompt": "What is the project schedule?"}, **args)
+        else:
+            payload = {
+                "messages": [{"role": "user", "content": "What is the project schedule?"}],
+                "metadata": {"include_retrieval_trace": trace_enabled},
+            }
+            if entry_point == "chat":
+                await service.chat(payload=payload, model_name="openrag-support", **args)
+            else:
+                async for _ in service.chat_stream(payload=payload, model_name="openrag-support", **args):
+                    pass
+
+    await request()
+    assert searchers["embed-a"].search_calls
+    assert "embed-b" not in searchers
+
+    await request()
+    assert searchers["embed-b"].search_calls
+    assert built_top_ns == [1, 3]

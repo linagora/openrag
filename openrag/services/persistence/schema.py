@@ -13,7 +13,7 @@ divergence as a pending schema change.
 
 from datetime import datetime
 
-from core.models.catalog import DocumentStatus
+from core.models.catalog import QUEUE_LANES, DocumentStatus, FileFenceKind
 from sqlalchemy import (
     JSON,
     BigInteger,
@@ -28,13 +28,15 @@ from sqlalchemy import (
     Integer,
     LargeBinary,
     MetaData,
+    SmallInteger,
     String,
     Table,
+    Text,
     UniqueConstraint,
     func,
     text,
 )
-from sqlalchemy.dialects.postgresql import ARRAY, JSONB
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 
 metadata = MetaData()
 
@@ -265,6 +267,8 @@ files = Table(
     Column("relationship_id", String, nullable=True, index=True),
     Column("parent_id", String, nullable=True, index=True),
     Column("content_sha256", String(64), nullable=True),
+    # A retry can recognize the catalog row committed by its own job.
+    Column("indexed_by_job", Text, nullable=True),
     Column("chunk_count", Integer, nullable=True),
     Column(
         "indexed_at",
@@ -277,12 +281,20 @@ files = Table(
     Index("ix_partition_file", "partition_name", "file_id"),
     Index("ix_relationship_partition", "relationship_id", "partition_name"),
     Index("ix_parent_partition", "parent_id", "partition_name"),
+    # Before an uploaded original is deleted, a lookup by its path checks that
+    # no other row still references it (a copy keeps its source's ``source``).
+    Index("ix_files_source", text("(file_metadata ->> 'source')")),
     Index(
         "uix_files_partition_content_sha256",
         "partition_name",
         "content_sha256",
         unique=True,
         postgresql_where=text("content_sha256 IS NOT NULL"),
+    ),
+    Index(
+        "ix_files_embedder_vector_field",
+        text("(indexation_config->>'embedder_vector_field')"),
+        postgresql_where=text("indexation_config->>'embedder_vector_field' IS NOT NULL"),
     ),
 )
 
@@ -310,6 +322,39 @@ file_content_claims = Table(
         server_default=text("now() + interval '24 hours'"),
         nullable=False,
     ),
+)
+
+
+_FILE_FENCE_KIND_CHECK = "holder_kind IN ({})".format(",".join(f"'{kind.value}'" for kind in FileFenceKind))
+
+
+# One row per file an operation is changing right now (#1430): indexing (a new
+# file or a replace) or a delete; metadata updates and copies don't take one
+# yet. The primary key is what makes it exclusive. ``holder_id`` is the fencing token:
+# the indexing task id, or a fresh id for a request. A row rather than an
+# advisory lock, because the process that takes an indexing fence (the API at
+# admission) is not the one that releases it (whatever settles the task).
+#
+# ``expires_at`` is the last resort for a holder that died; an indexing fence
+# whose ``jobs`` row is terminal is free before that. The catalog write checks
+# the fence in its own transaction (``PgDocumentRepository``), so an operation
+# that lost it never makes a file visible. Deleting the partition drops its
+# fences, as it does its content claims.
+file_fences = Table(
+    "file_fences",
+    metadata,
+    Column(
+        "partition_name",
+        String,
+        ForeignKey("partitions.partition", ondelete="CASCADE"),
+        primary_key=True,
+    ),
+    Column("file_id", String, primary_key=True),
+    Column("holder_kind", String, nullable=False),
+    Column("holder_id", String, nullable=False),
+    Column("acquired_at", DateTime(timezone=True), server_default=text("now()"), nullable=False),
+    Column("expires_at", DateTime(timezone=True), nullable=False),
+    CheckConstraint(_FILE_FENCE_KIND_CHECK, name="ck_file_fences_holder_kind"),
 )
 
 
@@ -344,6 +389,24 @@ jobs = Table(
         server_default=text("ARRAY[]::text[]"),
         nullable=False,
     ),
+    Column("stage_tracking_version", Integer, nullable=True),
+    # Orphan reconciliation can fail a job without proving its worker stopped.
+    # This records the attempt whose settlement was confirmed before marking
+    # an open stage as interrupted.
+    Column("stage_interruption_confirmed_attempt", Integer, nullable=True),
+    # A null lane identifies a Ray job, including rows from before the queue.
+    Column("lane", Text),
+    Column("payload", JSONB),
+    Column("object_key", Text),
+    Column("attempt", Integer, server_default=text("0"), nullable=False),
+    Column("max_attempts", Integer, server_default=text("3"), nullable=False),
+    Column("lease_owner", Text),
+    Column("lease_expires_at", DateTime(timezone=True)),
+    Column("heartbeat_at", DateTime(timezone=True)),
+    Column("cancel_requested", Boolean, server_default=text("false"), nullable=False),
+    Column("available_at", DateTime(timezone=True), server_default=text("now()"), nullable=False),
+    Column("priority", SmallInteger, server_default=text("0"), nullable=False),
+    Column("superseded_by", Text),
     Column("created_at", DateTime(timezone=True), server_default=text("now()"), nullable=False),
     Column("updated_at", DateTime(timezone=True), server_default=text("now()"), nullable=False),
     # Queue wait is ``started_at - created_at`` and service time is
@@ -359,10 +422,28 @@ jobs = Table(
     # excludes the legacy CHUNKING/INSERTING states, which #721 removed from the
     # public state machine and which no write path can produce.
     CheckConstraint(_JOB_STATUS_CHECK, name="ck_jobs_status"),
+    CheckConstraint(
+        f"lane IS NULL OR lane IN ({', '.join(repr(lane) for lane in QUEUE_LANES)})",
+        name="ck_jobs_lane",
+    ),
+    CheckConstraint("attempt >= 0", name="ck_jobs_attempt"),
+    CheckConstraint("max_attempts >= 1", name="ck_jobs_max_attempts"),
     # Queue views filter by status and order by recency.
     Index("ix_jobs_status_created_at", "status", "created_at"),
     # Per-user task listing, which filters on user_id and often on status too.
     Index("ix_jobs_user_status", "user_id", "status"),
+    Index(
+        "ix_jobs_queue_claim",
+        "lane",
+        text("priority DESC"),
+        "available_at",
+        postgresql_where=text("status = 'QUEUED' AND lane IS NOT NULL"),
+    ),
+    Index(
+        "ix_jobs_queue_running_user",
+        "user_id",
+        postgresql_where=text("status = 'SERIALIZING' AND lane IS NOT NULL"),
+    ),
     # Retention sweeps terminal rows by settle time, which is
     # ``COALESCE(completed_at, created_at)``: a row whose terminal write raced a
     # failure has no completed_at and ages out on created_at instead. The index
@@ -371,6 +452,110 @@ jobs = Table(
     Index("ix_jobs_settled_at", text("COALESCE(completed_at, created_at)")),
     # Incident lookups start from a file, not a task id.
     Index("ix_jobs_partition_file_id", "partition", "file_id"),
+    CheckConstraint(
+        "stage_tracking_version IS NULL OR stage_tracking_version IN (0, 1)",
+        name="ck_jobs_stage_tracking_version",
+    ),
+)
+
+
+job_stage_events = Table(
+    "job_stage_events",
+    metadata,
+    Column("event_id", UUID(as_uuid=True), primary_key=True),
+    Column("task_id", String, ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False),
+    Column("attempt", Integer, nullable=False),
+    Column("sequence", BigInteger, nullable=False),
+    Column("invocation_id", UUID(as_uuid=True), nullable=False),
+    Column("stage_id", String(64), nullable=False),
+    Column("stage_rank", Integer, nullable=True),
+    Column("status", String(16), nullable=False),
+    Column("occurred_at", DateTime(timezone=True), nullable=False),
+    Column("duration_ms", BigInteger, nullable=True),
+    Column("failure_effect", String(32), nullable=True),
+    UniqueConstraint("task_id", "attempt", "sequence", name="uq_job_stage_events_task_attempt_sequence"),
+    CheckConstraint("attempt > 0", name="ck_job_stage_events_attempt_positive"),
+    CheckConstraint("sequence > 0", name="ck_job_stage_events_sequence_positive"),
+    CheckConstraint(
+        "status IN ('started', 'completed', 'failed', 'cancelled')",
+        name="ck_job_stage_events_status",
+    ),
+    CheckConstraint("stage_rank IS NULL OR stage_rank >= 0", name="ck_job_stage_events_rank_nonnegative"),
+    CheckConstraint("duration_ms IS NULL OR duration_ms >= 0", name="ck_job_stage_events_duration_nonnegative"),
+    CheckConstraint(
+        "status <> 'started' OR duration_ms IS NULL",
+        name="ck_job_stage_events_started_duration_null",
+    ),
+    CheckConstraint(
+        "failure_effect IS NULL OR failure_effect IN ('continued_degraded', 'task_failed')",
+        name="ck_job_stage_events_failure_effect",
+    ),
+    CheckConstraint("failure_effect IS NULL OR status = 'failed'", name="ck_job_stage_events_failure_status"),
+    Index(
+        "uq_job_stage_events_one_start",
+        "task_id",
+        "attempt",
+        "invocation_id",
+        unique=True,
+        postgresql_where=text("status = 'started'"),
+    ),
+    Index(
+        "uq_job_stage_events_one_terminal",
+        "task_id",
+        "attempt",
+        "invocation_id",
+        unique=True,
+        postgresql_where=text("status IN ('completed', 'failed', 'cancelled')"),
+    ),
+)
+
+
+job_stage_state = Table(
+    "job_stage_state",
+    metadata,
+    Column("task_id", String, ForeignKey("jobs.id", ondelete="CASCADE"), primary_key=True),
+    Column("attempt", Integer, nullable=False, server_default="1"),
+    Column("latest_sequence", BigInteger, nullable=False, server_default="0"),
+    Column("snapshot_revision", BigInteger, nullable=False, server_default="0"),
+    Column("tracking_version", Integer, nullable=True),
+    Column("phase", String(24), nullable=False, server_default="preparing"),
+    Column("current_stage_id", String(64), nullable=True),
+    Column("current_stage_rank", Integer, nullable=True),
+    Column("current_substage_id", String(64), nullable=True),
+    Column("current_substage_label", String(160), nullable=True),
+    Column("current_substage_progress", BigInteger, nullable=True),
+    Column("current_substage_total", BigInteger, nullable=True),
+    Column("position_score", Integer, nullable=False, server_default="0"),
+    Column("stage_started_at", DateTime(timezone=True), nullable=True),
+    Column("current_invocation_id", UUID(as_uuid=True), nullable=True),
+    Column("interrupted_invocation_id", UUID(as_uuid=True), nullable=True),
+    Column("persisted_through_sequence", BigInteger, nullable=False, server_default="0"),
+    Column("expected_final_sequence", BigInteger, nullable=True),
+    Column("known_loss", Boolean, nullable=False, server_default="false"),
+    Column("known_conflict", Boolean, nullable=False, server_default="false"),
+    Column("has_open_invocation", Boolean, nullable=False, server_default="false"),
+    Column("history_truncated", Boolean, nullable=False, server_default="false"),
+    Column("has_summary", Boolean, nullable=False, server_default="true"),
+    Column("updated_at", DateTime(timezone=True), server_default=text("now()"), nullable=False),
+    CheckConstraint("attempt > 0", name="ck_job_stage_state_attempt_positive"),
+    CheckConstraint("latest_sequence >= 0", name="ck_job_stage_state_sequence_nonnegative"),
+    CheckConstraint("snapshot_revision >= 0", name="ck_job_stage_state_revision_nonnegative"),
+    CheckConstraint(
+        "tracking_version IS NULL OR tracking_version = 1",
+        name="ck_job_stage_state_tracking_version",
+    ),
+    CheckConstraint(
+        "phase IN ('queued', 'preparing', 'stage', 'between_stages', 'finalizing')",
+        name="ck_job_stage_state_phase",
+    ),
+    CheckConstraint(
+        "persisted_through_sequence >= 0",
+        name="ck_job_stage_state_persisted_sequence_nonnegative",
+    ),
+    CheckConstraint(
+        "expected_final_sequence IS NULL OR expected_final_sequence >= 0",
+        name="ck_job_stage_state_expected_final_nonnegative",
+    ),
 )
 
 
@@ -421,6 +606,29 @@ Index(
     "ix_users_lower_display_name_pattern",
     func.lower(users.c.display_name).label("display_name_lower"),
     postgresql_ops={"display_name_lower": "text_pattern_ops"},
+)
+
+
+# One row per file slot a quota-capped upload holds before its file exists
+# (#664). Admission bumps ``users.file_count`` and inserts the row in one
+# transaction; the catalog insert deletes it instead of bumping the count, and
+# every path that gives the slot back deletes it and decrements the count in one
+# statement. So ``file_count`` is always the uploader's files plus their rows
+# here, and a release that finds no row is a no-op rather than a double count.
+#
+# ``id`` is the indexing task id for an upload, and a fresh id for a copy.
+# Deleting the user deletes their reservations, as it does their counter.
+file_quota_reservations = Table(
+    "file_quota_reservations",
+    metadata,
+    Column("id", String, primary_key=True),
+    Column("user_id", Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
+    # ``clock_timestamp()``, not ``now()``: the reservation is inserted after the
+    # quota UPDATE, which can wait on the user's row lock, and ``now()`` is the
+    # transaction start, so a long wait would stamp a row already past the
+    # sweep's grace window.
+    Column("created_at", DateTime(timezone=True), server_default=text("clock_timestamp()"), nullable=False),
+    Index("ix_file_quota_reservations_user_id", "user_id"),
 )
 
 
