@@ -145,7 +145,74 @@ who did go over their quota can upload again once their file count is below the
 limit: they delete enough files to get below it, or an administrator raises the
 quota above their current count.
 
-## UNRELEASED: credential checks and embedder sync
+## OpenRAG 2.3.6: Chainlit identifies users by account id
+
+Chainlit now identifies each user as `openrag-user:<id>`, the OpenRAG account id,
+instead of the display name, the email or `User #<id>`. Display names can be shared
+by several accounts, and Chainlit keys its persisted users, and so the ownership
+of chat threads, on that identifier. The name a user sees is unchanged.
+
+Every chat user logs in again once after the upgrade: Chainlit sessions from the
+previous release still name the old identifier, so they are refused.
+
+The rest only matters if Chainlit chat history is persisted (`CHAINLIT_DATALAYER_COMPOSE`
+set, see [Chainlit data persistency](/openrag/documentation/chainlit_data_persistency/)).
+After the upgrade, each user gets a new Chainlit user on first login, and threads
+created before the upgrade no longer appear in their history. They are not
+deleted. To keep them, rename the existing Chainlit users once, in the Chainlit
+data-layer database, after stopping the previous release and before starting
+this one: a login creates the user's new Chainlit user, and the rename would then
+fail.
+
+First, move aside any Chainlit user already named like the new identifiers. The
+previous release named users after their display name, so such a row was made by
+an account whose display name read `openrag-user:<id>`. Left in place, it would
+go to account `<id>`, threads included:
+
+```sql
+UPDATE "User" SET identifier = 'pre-2.3.6:' || identifier WHERE identifier LIKE 'openrag-user:%';
+```
+
+Then rename each account's Chainlit user. This query, run on the OpenRAG
+database, writes one statement per account, from what Chainlit used before (the
+display name, else the email, else `User #<id>`). It quotes the values and leaves
+out a value several accounts share: before this release those accounts were the
+same Chainlit user, so their threads cannot be told apart and should not be handed
+to either one.
+
+```sql
+SELECT format('UPDATE "User" SET identifier = %L WHERE identifier = %L;', 'openrag-user:' || id, old)
+FROM (SELECT id, old, count(*) OVER (PARTITION BY old) AS n
+      FROM (SELECT id, COALESCE(NULLIF(display_name, ''), NULLIF(email, ''), 'User #' || id) AS old
+            FROM users) u) s
+WHERE n = 1 ORDER BY id;
+```
+
+Before running the statements in the Chainlit data-layer database, remove the one
+of an account whose display name or email changed since its threads were created,
+for example through `OIDC_CLAIM_MAPPING`, which rewrites the display name at each
+login, or an administrator renaming it. The query reads today's values, and a value
+another account used before belongs to that account's threads.
+
+In every authentication mode, also regenerate the API token of every account whose
+value was shared (`POST /users/{id}/regenerate_token`): a PDF, image or media
+source in a chat thread links to a URL carrying its owner's API token whenever the
+chat was signed in with that token, which is always the case in token mode and, in
+OIDC mode, a sign-in with an API token instead of the identity provider. These
+accounts could open each other's threads. They are the ones the query above leaves
+out:
+
+```sql
+SELECT id, old
+FROM (SELECT id, old, count(*) OVER (PARTITION BY old) AS n
+      FROM (SELECT id, COALESCE(NULLIF(display_name, ''), NULLIF(email, ''), 'User #' || id) AS old
+            FROM users) u) s
+WHERE n > 1 ORDER BY old, id;
+```
+
+Skipped accounts start a new history; their old threads stay in the database.
+
+## OpenRAG 2.3.6: credential checks and embedder sync
 
 Compose now checks service credentials before PostgreSQL, MinIO, Milvus initialization,
 and bundled Grafana start. The first startup may need to download the `python:3.12-slim`
