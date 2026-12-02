@@ -871,6 +871,7 @@ class PgJobRepository(JobRepository):
                             WHERE f.partition_name = j.partition AND f.file_id = j.file_id AND f.holder_id = j.id
                        )
                        OR EXISTS (SELECT 1 FROM file_content_claims c WHERE c.claim_token = 'task:' || j.id)
+                       OR EXISTS (SELECT 1 FROM queue_vector_cleanups v WHERE v.job_id = j.id)
                    )
                  ORDER BY COALESCE(j.completed_at, j.created_at), j.id
                  LIMIT $2
@@ -885,6 +886,29 @@ class PgJobRepository(JobRepository):
                 if terminal_processed >= batch_size:
                     break
                 terminal_cursor = (terminal["sweep_at"], terminal["id"])
+                pending_cleanup = await connection.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM queue_vector_cleanups WHERE job_id = $1)", terminal["id"]
+                )
+                if pending_cleanup:
+                    # Keep committed replacements claimable until a worker can
+                    # publish their revision and drain the durable cleanup journal.
+                    resumed = await connection.fetchrow(
+                        """
+                        UPDATE jobs
+                           SET status = 'QUEUED', cancel_requested = false, completed_at = NULL,
+                               lease_owner = NULL, lease_expires_at = NULL, heartbeat_at = NULL,
+                               error = NULL, error_reason = NULL, available_at = clock_timestamp(),
+                               updated_at = clock_timestamp()
+                         WHERE id = $1 AND status = ANY($2::text[])
+                        RETURNING id
+                        """,
+                        terminal["id"],
+                        _TERMINAL_STATUSES,
+                    )
+                    if resumed is not None:
+                        terminal_ids.add(terminal["id"])
+                        terminal_processed += 1
+                    continue
                 if terminal["file_id"] is not None:
                     owns_fence = await connection.fetchval(
                         "SELECT EXISTS (SELECT 1 FROM file_fences WHERE partition_name = $1 AND file_id = $2 AND holder_id = $3)",

@@ -759,6 +759,24 @@ class IndexerWorkerActor:
             lost = worker_lease_loss(worker_lease)
             if lost is None:
                 raise
+            if queue_attempt is not None and queue_owner is not None:
+                try:
+                    committed = await self._worker.queue_catalog_write_committed(
+                        job_id=task_id,
+                        partition=partition,
+                        file_id=str(metadata.get("file_id") or ""),
+                        attempt=queue_attempt,
+                        owner=queue_owner,
+                    )
+                except Exception as exc:
+                    self._logger.warning(
+                        "Could not verify catalog commit after worker lease loss; queue recovery will check it",
+                        task_id=task_id,
+                        error=str(exc),
+                    )
+                    committed = True
+                if committed:
+                    raise lost from None
             asyncio.current_task().uncancel()
             if not queue_fence_kwargs:
                 await self._worker.release_file_fence(

@@ -143,6 +143,22 @@ class IndexerWorker:
             )
         )
 
+    async def queue_catalog_write_committed(
+        self, *, job_id: str, partition: str, file_id: str, attempt: int, owner: str
+    ) -> bool:
+        """Resolve whether a queue attempt committed its catalog revision."""
+        if self._document_repo is None:
+            return False
+        return bool(
+            await self._document_repo.queue_catalog_write_committed(
+                job_id=job_id,
+                partition=partition,
+                file_id=file_id,
+                attempt=attempt,
+                owner=owner,
+            )
+        )
+
     async def keep_file_fence_alive(
         self,
         *,

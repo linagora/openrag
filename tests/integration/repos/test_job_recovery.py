@@ -30,8 +30,30 @@ async def test_settlement_requires_current_attempt_and_owner(postgres_store, sub
     assert not await postgres_store.job_repo.settle_job(
         job_id=job.id, attempt=job.attempt, owner="other-worker", status="COMPLETED"
     )
+    await postgres_store.document_repo.add_file_to_partition(
+        file_id=job.file_id,
+        partition=job.partition,
+        user_id=job.user_id,
+        file_metadata={},
+        chunk_count=1,
+        quota_reservation_id=job.id,
+        fence_holder_id=job.id,
+        queue_attempt=job.attempt,
+        queue_owner="worker",
+    )
+    assert not await postgres_store.job_repo.settle_job(
+        job_id=job.id, attempt=job.attempt, owner="worker", status="FAILED", error="lease lost"
+    )
+    assert (await postgres_store.job_repo.get_job(job.id)).status.value == "SERIALIZING"
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1", job.id
+    )
+    assert (await postgres_store.job_repo.sweep_queue_jobs()).requeued == 1
+    await postgres_store.pool.execute("UPDATE jobs SET available_at = clock_timestamp() WHERE id = $1", job.id)
+    [job] = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="recovery", lease_seconds=90)
+    assert job.attempt == 2
     assert await postgres_store.job_repo.settle_job(
-        job_id=job.id, attempt=job.attempt, owner="worker", status="COMPLETED"
+        job_id=job.id, attempt=job.attempt, owner="recovery", status="COMPLETED"
     )
     assert (await postgres_store.job_repo.get_job(job.id)).status.value == "COMPLETED"
     assert await postgres_store.file_fence_repo.get(partition=job.partition, file_id=job.file_id) is None
@@ -164,8 +186,17 @@ async def test_catalog_marker_is_written_with_queue_add_and_replace(postgres_sto
         "UPDATE jobs SET status = 'FAILED', completed_at = now() - interval '1 day' WHERE id = $1", second.id
     )
     await repository.sweep_queue_jobs(retention_seconds=0)
-    assert await repository.get_job(second.id) is not None
+    resumed = await repository.get_job(second.id)
+    assert resumed is not None
+    assert resumed.status.value == "QUEUED"
+    assert resumed.cancel_requested is False
+    [recovered] = await repository.claim_jobs(lanes=["cpu"], limit=1, owner="recovery", lease_seconds=90)
+    assert recovered.id == second.id
+    assert recovered.attempt == second.attempt + 1
     assert await postgres_store.document_repo.complete_queue_vector_cleanup(cleanup["id"])
+    assert await repository.settle_job(
+        job_id=second.id, attempt=recovered.attempt, owner="recovery", status="COMPLETED"
+    )
     await repository.sweep_queue_jobs(retention_seconds=0)
     assert await repository.get_job(second.id) is None
 
