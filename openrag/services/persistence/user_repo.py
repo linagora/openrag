@@ -452,7 +452,8 @@ class PgUserRepository(UserRepository):
                 await conn.execute("SELECT 1 FROM partitions WHERE partition = $1 FOR UPDATE", source["partition"])
                 await conn.fetchrow(
                     "SELECT holder_id FROM file_fences WHERE partition_name = $1 AND file_id = $2 FOR UPDATE",
-                    source["partition"], source["file_id"],
+                    source["partition"],
+                    source["file_id"],
                 )
                 successor = await conn.fetchval(
                     """
@@ -464,15 +465,20 @@ class PgUserRepository(UserRepository):
                       AND NOT EXISTS (SELECT 1 FROM files f WHERE f.partition_name = j.partition AND f.file_id = j.file_id)
                     ORDER BY j.created_at DESC, j.id DESC LIMIT 1 FOR UPDATE OF j
                     """,
-                    reservation_id, source["partition"], source["file_id"],
+                    reservation_id,
+                    source["partition"],
+                    source["file_id"],
                 )
                 if successor is not None:
-                    user_id = await conn.fetchval("SELECT user_id FROM file_quota_reservations WHERE id = $1", reservation_id)
+                    user_id = await conn.fetchval(
+                        "SELECT user_id FROM file_quota_reservations WHERE id = $1", reservation_id
+                    )
                     if user_id is not None:
                         await conn.execute("SELECT id FROM users WHERE id = $1 FOR UPDATE", user_id)
                         moved = await conn.fetchval(
                             "UPDATE file_quota_reservations SET id = $2, created_at = clock_timestamp() WHERE id = $1 RETURNING 1",
-                            reservation_id, successor,
+                            reservation_id,
+                            successor,
                         )
                         if moved:
                             return False

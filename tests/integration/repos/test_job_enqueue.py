@@ -78,6 +78,61 @@ async def test_enqueue_supersedes_queued_replacement_behind_running_holder(postg
     assert fence.holder_id == holder.id
 
 
+@pytest.mark.parametrize("release_fence", [False, True])
+@pytest.mark.parametrize("terminal_status", ["COMPLETED", "FAILED"])
+async def test_waiting_replacement_blocks_metadata_and_new_upload(
+    postgres_store, submission, terminal_status, release_fence
+):
+    repository = postgres_store.job_repo
+    fences = postgres_store.file_fence_repo
+    file = {"partition": submission.partition, "file_id": submission.file_id}
+    await repository.enqueue(submission, default_quota=-1)
+    await postgres_store.pool.execute("UPDATE jobs SET status = 'SERIALIZING' WHERE id = $1", submission.id)
+    replacement = submission.model_copy(update={"id": "waiting-replacement", "object_key": "uploads/replacement"})
+    await repository.enqueue(replacement, default_quota=-1, replace=True)
+
+    await postgres_store.pool.execute("UPDATE jobs SET status = $2 WHERE id = $1", submission.id, terminal_status)
+    if release_fence:
+        assert await fences.release(**file, holder_id=submission.id)
+
+    new_upload = submission.model_copy(update={"id": "new-upload", "object_key": "uploads/new"})
+    with pytest.raises(ConflictError, match="DOCUMENT_INDEXING_IN_PROGRESS") as refused:
+        await repository.enqueue(new_upload, default_quota=-1)
+    assert refused.value.extra["existing_task_id"] == replacement.id
+    assert await repository.get_job(new_upload.id) is None
+    assert await _reservations(postgres_store, submission.user_id) == 1
+
+    fence = await fences.acquire(**file, kind=FileFenceKind.METADATA, holder_id="metadata", ttl_seconds=60)
+    assert fence.kind is FileFenceKind.INDEX
+    assert fence.holder_id == replacement.id
+    assert await fences.get(**file) == fence
+
+    await repository.enqueue(new_upload, default_quota=-1, replace=True)
+    assert (await repository.get_job(replacement.id)).superseded_by == new_upload.id
+    assert (await fences.get(**file)).holder_id == new_upload.id
+    assert await _reservations(postgres_store, submission.user_id) == 1
+
+    await postgres_store.pool.execute("UPDATE jobs SET status = 'CANCELLED' WHERE id = $1", new_upload.id)
+    fence = await fences.acquire(**file, kind=FileFenceKind.METADATA, holder_id="metadata", ttl_seconds=60)
+    assert fence.holder_id == "metadata"
+
+
+async def test_acquire_does_not_restore_a_running_jobs_lost_fence(postgres_store, submission):
+    fences = postgres_store.file_fence_repo
+    file = {"partition": submission.partition, "file_id": submission.file_id}
+    await postgres_store.job_repo.enqueue(submission, default_quota=-1)
+    await postgres_store.pool.execute("UPDATE jobs SET status = 'SERIALIZING' WHERE id = $1", submission.id)
+    assert await fences.take_over(
+        **file, kind=FileFenceKind.DELETE, holder_id="delete", expected_holder_id=submission.id, ttl_seconds=60
+    )
+    assert await fences.release(**file, holder_id="delete")
+
+    fence = await fences.acquire(**file, kind=FileFenceKind.METADATA, holder_id="metadata", ttl_seconds=60)
+
+    assert fence.holder_id == "metadata"
+    assert await fences.get(**file) == fence
+
+
 async def test_newest_replacement_shares_running_upload_slot_at_quota(postgres_store, submission):
     await postgres_store.pool.execute("UPDATE users SET file_quota = 1 WHERE id = $1", submission.user_id)
     await postgres_store.job_repo.enqueue(submission, default_quota=-1)
@@ -128,9 +183,12 @@ async def test_concurrent_replacements_lock_user_before_inserting_jobs(postgres_
         second_task = asyncio.create_task(repo.enqueue(second, default_quota=-1, replace=True))
         await asyncio.wait_for(second_attempting.wait(), timeout=5)
         await _wait_until_blocked_by(postgres_store, first_connection[0])
-        assert await postgres_store.pool.fetchval(
-            "SELECT count(*) FROM jobs WHERE id = ANY($1::text[])", [first.id, second.id]
-        ) == 0
+        assert (
+            await postgres_store.pool.fetchval(
+                "SELECT count(*) FROM jobs WHERE id = ANY($1::text[])", [first.id, second.id]
+            )
+            == 0
+        )
     finally:
         release_first.set()
         results = await asyncio.gather(
@@ -151,8 +209,11 @@ async def test_running_upload_success_consumes_shared_slot_once(postgres_store, 
     replacement = submission.model_copy(update={"id": "waiting-success", "object_key": "uploads/replacement"})
     await postgres_store.job_repo.enqueue(replacement, default_quota=-1, replace=True)
     assert await postgres_store.document_repo.add_file_to_partition(
-        submission.file_id, submission.partition, user_id=submission.user_id,
-        quota_reservation_id=submission.id, fence_holder_id=submission.id,
+        submission.file_id,
+        submission.partition,
+        user_id=submission.user_id,
+        quota_reservation_id=submission.id,
+        fence_holder_id=submission.id,
     )
     await postgres_store.user_repo.release_file_slot(submission.id)
     assert await _reservations(postgres_store, submission.user_id) == 0

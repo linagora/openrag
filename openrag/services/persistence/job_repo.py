@@ -236,9 +236,7 @@ class PgJobRepository(JobRepository):
                 raise ConflictError("Another operation holds the file fence.", code=codes[fence.kind], **extra)
 
             if replace:
-                await self._user_repo.lock_replacement_quota_users(
-                    conn, job.partition, job.file_id, job.user_id
-                )
+                await self._user_repo.lock_replacement_quota_users(conn, job.partition, job.file_id, job.user_id)
 
             if not replace:
                 grant = await self._user_repo.try_reserve_file_slot(
@@ -319,8 +317,13 @@ class PgJobRepository(JobRepository):
                         superseded_ids,
                     )
                     grant = await self._user_repo.transfer_replacement_file_slot(
-                        conn, superseded_ids, job.id, job.user_id, default_quota,
-                        file_exists=file_exists, shared_existing_slot=shared_existing_slot,
+                        conn,
+                        superseded_ids,
+                        job.id,
+                        job.user_id,
+                        default_quota,
+                        file_exists=file_exists,
+                        shared_existing_slot=shared_existing_slot,
                     )
                     if grant is FileSlotGrant.DENIED:
                         raise AuthError("The user has reached their file quota.", code="FILE_QUOTA_EXCEEDED")
