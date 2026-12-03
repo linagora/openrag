@@ -4,8 +4,10 @@ survive multimodal payloads and stay bounded on a context-stuffed chat.
 """
 
 import base64
+import time
 from contextlib import contextmanager
 
+import pytest
 from core.utils.logging import get_logger
 from loguru import logger
 from services.inference._call_log import (
@@ -15,6 +17,7 @@ from services.inference._call_log import (
     PREVIEW_CHARS,
     _clip,
     _describe,
+    _redact,
     _render_content,
     log_llm_call,
 )
@@ -150,6 +153,29 @@ def test_email_addresses_are_pseudonymized():
     rendered = _describe({"role": "user", "content": "forward it to alice.smith@example.com please"})
     assert "alice.smith@example.com" not in rendered
     assert "<email>" in rendered
+
+
+@pytest.mark.parametrize(
+    ("text", "redacted"),
+    [
+        ("mail a@b.co now", "mail <email> now"),
+        ("x a@b@c.d", "x a@<email>"),
+        ("a@b.c@d.e", "<email>@d.e"),
+        ("(bob@example.org)", "<email>"),
+        ("no address here", "no address here"),
+        ("a@b", "a@b"),
+    ],
+)
+def test_email_redaction_matches_where_an_address_is_found(text, redacted):
+    assert _redact(text) == redacted
+
+
+def test_email_redaction_scans_a_long_run_once():
+    # The whole message is redacted before it is clipped, and a match tried from
+    # each position of a long run with no "@" would take quadratic time on it.
+    start = time.perf_counter()
+    _describe({"role": "user", "content": "1," * 20_000})
+    assert time.perf_counter() - start < 1.0
 
 
 def test_a_long_conversation_cannot_produce_an_unbounded_line():
