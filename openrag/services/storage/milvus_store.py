@@ -34,13 +34,16 @@ Hybrid BM25:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import math
 import numbers
 import re
 import secrets
+import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -350,6 +353,49 @@ async def _finish_write(request: asyncio.Future[Any]) -> Any:
     if cancelled:
         raise asyncio.CancelledError
     return request.result()
+
+
+class _PreparationCancelled(Exception):
+    """The caller gave up while its rows were being prepared; nothing was written."""
+
+
+def _stop_if_cancelled(cancelled: threading.Event | None) -> None:
+    if cancelled is not None and cancelled.is_set():
+        raise _PreparationCancelled
+
+
+# Preparing a large spreadsheet's rows takes minutes of a thread. Its own
+# threads keep several of them from filling the event loop's default executor,
+# which the chunk stage and the store's other reads use. Preparation is pure
+# Python and holds the GIL, so a third thread would add no throughput; the
+# second keeps a small write from waiting behind one large file.
+_PREPARATION_THREADS = 2
+_preparation_executor = ThreadPoolExecutor(max_workers=_PREPARATION_THREADS, thread_name_prefix="milvus-prepare")
+
+
+async def _prepare_off_loop[T](prepare: Callable[[threading.Event], T]) -> T:
+    """Run *prepare* on the preparation threads, and tell it to stop when the caller is cancelled.
+
+    Fitting a row to Milvus's limits and estimating its share of a request
+    cost about 0.1 s for a spreadsheet row with large metadata. On the event
+    loop, one 10k-row batch held it for minutes, and every worker lease on the
+    actor lapsed meanwhile (#1489). A thread cannot be interrupted, so
+    *prepare* checks the event between rows; a caller cancelled while its
+    preparation still waits for a thread drops it unrun. Preparation ends
+    before the first write, so a row Milvus would refuse fails the call before
+    any batch lands.
+
+    *prepare* runs in a copy of the caller's context, as under
+    :func:`asyncio.to_thread`, so the truncation warnings it logs keep the
+    caller's bound values (the request id, for one).
+    """
+    cancelled = threading.Event()
+    context = contextvars.copy_context()
+    try:
+        return await asyncio.get_running_loop().run_in_executor(_preparation_executor, context.run, prepare, cancelled)
+    except asyncio.CancelledError:
+        cancelled.set()
+        raise
 
 
 def _json_string_bytes(value: str, *, ensure_ascii: bool = False) -> int:
@@ -1455,7 +1501,9 @@ class MilvusVectorStore(VectorStore):
         )
         return entity
 
-    def _write_batches(self, entities: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    def _write_batches(
+        self, entities: list[dict[str, Any]], cancelled: threading.Event | None = None
+    ) -> list[list[dict[str, Any]]]:
         """Split *entities* into requests Milvus accepts.
 
         Milvus refuses a request larger than its ``proxy.grpc.serverMaxRecvSize``
@@ -1467,6 +1515,9 @@ class MilvusVectorStore(VectorStore):
         before its estimated size passes ``insert_batch_max_bytes`` (16 MiB) or
         its row count ``insert_batch_max_rows``. A row over the byte budget on
         its own is sent alone.
+
+        Synchronous and proportional to the rows' size; call it through
+        :meth:`_prepare_batches`, which stops it with *cancelled*.
         """
         max_bytes = self._config.insert_batch_max_bytes
         max_rows = self._config.insert_batch_max_rows
@@ -1474,6 +1525,7 @@ class MilvusVectorStore(VectorStore):
         batch: list[dict[str, Any]] = []
         batch_bytes = 0
         for entity in entities:
+            _stop_if_cancelled(cancelled)
             row_bytes = _estimated_row_bytes(entity)
             if batch and (batch_bytes + row_bytes > max_bytes or len(batch) >= max_rows):
                 batches.append(batch)
@@ -1484,16 +1536,27 @@ class MilvusVectorStore(VectorStore):
             batches.append(batch)
         return batches
 
+    async def _prepare_batches(
+        self, rows: Callable[[threading.Event], list[dict[str, Any]]]
+    ) -> list[list[dict[str, Any]]]:
+        """Build the rows with *rows* and split them into requests, off the event loop.
+
+        *rows* receives the cancellation event and checks it between rows with
+        :func:`_stop_if_cancelled`. PyMilvus still builds each request on the
+        loop, about 2 s for a full 16 MiB batch, and yields at the RPC.
+        """
+        return await _prepare_off_loop(lambda cancelled: self._write_batches(rows(cancelled), cancelled))
+
     async def _write_in_batches(
         self,
         write: Callable[..., Awaitable[Any]],
-        entities: list[dict[str, Any]],
+        batches: list[list[dict[str, Any]]],
         *,
         operation: str,
         count_key: str,
         **kwargs: Any,
     ) -> int:
-        """Send *entities* through *write*, one batch after the other; return the rows written.
+        """Send *batches* (from :meth:`_prepare_batches`) through *write*, in order; return the rows written.
 
         A failed batch raises, and the batches before it stay written. Indexing
         and copies mark their rows with the task and delete them by that mark
@@ -1505,7 +1568,6 @@ class MilvusVectorStore(VectorStore):
         the client's own timeout only when connecting, and a write without one
         would keep a cancel waiting for as long as Milvus does not answer.
         """
-        batches = self._write_batches(entities)
         written = 0
         for number, batch in enumerate(batches, 1):
             where = f" (batch {number} of {len(batches)})" if len(batches) > 1 else ""
@@ -1554,7 +1616,8 @@ class MilvusVectorStore(VectorStore):
         Milvus chunks and the Postgres ``files`` row agree; when omitted it
         defaults to the current time (legacy behaviour).
 
-        Large inputs are written in several requests (:meth:`_write_batches`).
+        Large inputs are written in several requests (:meth:`_write_batches`),
+        once every row is prepared (:meth:`_prepare_batches`).
         """
         self._resolve_collection(collection)
         if not chunks:
@@ -1570,21 +1633,27 @@ class MilvusVectorStore(VectorStore):
         indexed_at = (indexed_at or datetime.now(UTC)).isoformat()
         order_metadata = self._gen_chunk_order_metadata(len(chunks))
         field = resolve_vector_field(vector_field)
-        entities = [
-            self._chunk_to_entity(
-                c,
-                indexed_at=indexed_at,
-                order=o,
-                vector_field=field,
-                json_max_length=self._config.json_max_length,
-                json_safety_margin_bytes=self._config.json_safety_margin_bytes,
-                protected_metadata=protected_metadata,
-            )
-            for c, o in zip(chunks, order_metadata, strict=True)
-        ]
 
+        def rows(cancelled: threading.Event) -> list[dict[str, Any]]:
+            entities = []
+            for c, o in zip(chunks, order_metadata, strict=True):
+                _stop_if_cancelled(cancelled)
+                entities.append(
+                    self._chunk_to_entity(
+                        c,
+                        indexed_at=indexed_at,
+                        order=o,
+                        vector_field=field,
+                        json_max_length=self._config.json_max_length,
+                        json_safety_margin_bytes=self._config.json_safety_margin_bytes,
+                        protected_metadata=protected_metadata,
+                    )
+                )
+            return entities
+
+        batches = await self._prepare_batches(rows)
         inserted = await self._write_in_batches(
-            self._async_client.insert, entities, operation="insert", count_key="insert_count"
+            self._async_client.insert, batches, operation="insert", count_key="insert_count"
         )
         await self._flush_new_fields([field])
         return inserted
@@ -2469,14 +2538,21 @@ class MilvusVectorStore(VectorStore):
         entities: list[dict[str, Any]],
         *,
         protected_metadata: Mapping[str, Any] | None = None,
+        cancelled: threading.Event | None = None,
     ) -> list[dict[str, Any]]:
-        """Fit dynamic metadata in raw rows before metadata updates or copies are written."""
+        """Fit dynamic metadata in raw rows before metadata updates or copies are written.
+
+        Synchronous; call it through :meth:`_prepare_batches`, which stops it with *cancelled*.
+        """
         static_fields = {"_id", "text", "partition", "file_id", *INDEXED_TIME_FIELDS}
         if self._hybrid:
             static_fields.add("sparse")
-        static_fields.update(key for entity in entities for key in entity if is_vector_field_key(key))
+        for entity in entities:
+            _stop_if_cancelled(cancelled)
+            static_fields.update(key for key in entity if is_vector_field_key(key))
         fitted_entities = []
         for entity in entities:
+            _stop_if_cancelled(cancelled)
             fitted = dict(entity)
             _fit_milvus_row_limits(
                 fitted,
@@ -2504,11 +2580,15 @@ class MilvusVectorStore(VectorStore):
         self._resolve_collection(collection)
         if not entities:
             return 0
-        fitted_entities = self._fit_raw_entities(entities, protected_metadata=protected_metadata)
-        upserted = await self._write_in_batches(
-            self._async_client.upsert, fitted_entities, operation="raw entity upsert", count_key="upsert_count"
+        batches = await self._prepare_batches(
+            lambda cancelled: self._fit_raw_entities(
+                entities, protected_metadata=protected_metadata, cancelled=cancelled
+            )
         )
-        await self._flush_new_fields(fitted_entities[0])
+        upserted = await self._write_in_batches(
+            self._async_client.upsert, batches, operation="raw entity upsert", count_key="upsert_count"
+        )
+        await self._flush_new_fields(batches[0][0])
         return upserted
 
     async def write_vectors(self, field: str, vectors: dict[str, list[float] | None]) -> int:
@@ -2575,9 +2655,13 @@ class MilvusVectorStore(VectorStore):
             ) from e
         # Rewriting a batch that went through is harmless: a retry after a
         # refused batch sends the same vectors again.
+        # Only the sizing moves off the loop: the rows are small, and the
+        # metadata scan above belongs to the embedder swap, not to indexing.
+        vector_rows = list(entities.values())
+        batches = await self._prepare_batches(lambda _cancelled: vector_rows)
         written = await self._write_in_batches(
             self._async_client.upsert,
-            list(entities.values()),
+            batches,
             operation=f"partial upsert into `{field}`",
             count_key="upsert_count",
             partial_update=True,
@@ -2642,11 +2726,15 @@ class MilvusVectorStore(VectorStore):
         self._resolve_collection(collection)
         if not entities:
             return 0
-        fitted_entities = self._fit_raw_entities(entities, protected_metadata=protected_metadata)
-        inserted = await self._write_in_batches(
-            self._async_client.insert, fitted_entities, operation="raw entity insert", count_key="insert_count"
+        batches = await self._prepare_batches(
+            lambda cancelled: self._fit_raw_entities(
+                entities, protected_metadata=protected_metadata, cancelled=cancelled
+            )
         )
-        await self._flush_new_fields(fitted_entities[0])
+        inserted = await self._write_in_batches(
+            self._async_client.insert, batches, operation="raw entity insert", count_key="insert_count"
+        )
+        await self._flush_new_fields(batches[0][0])
         return inserted
 
     async def make_searchable(self, field: str) -> None:
