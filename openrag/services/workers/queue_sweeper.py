@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from typing import Any
 from uuid import uuid4
 
 from core.ports.job_repo import JobRepository, QueueSweepResult
@@ -33,6 +34,7 @@ class QueueSweeper:
         collection: str = "default",
         callback_retry_limit: int = 10,
         sleep: Callable[[float], object] = asyncio.sleep,
+        originals_cleaner: Any = None,
     ) -> None:
         if (
             interval_seconds <= 0
@@ -52,6 +54,7 @@ class QueueSweeper:
         self._callback_retry_limit = callback_retry_limit
         self._callback_owner = uuid4().hex
         self._sleep = sleep
+        self._originals_cleaner = originals_cleaner
         self._task: asyncio.Task[None] | None = None
 
     async def start(self) -> None:
@@ -77,6 +80,7 @@ class QueueSweeper:
         await self._publish_committed_queue_revisions()
         await self._drain_vector_cleanups()
         await self._deliver_terminal_callbacks()
+        await self._replay_external_cleanups()
         return result
 
     async def _publish_committed_queue_revisions(self) -> None:
@@ -158,6 +162,46 @@ class QueueSweeper:
                 delivered=delivered,
                 max_attempts=self._callback_retry_limit,
             )
+    async def _replay_external_cleanups(self) -> None:
+        claim = getattr(self._job_repo, "claim_external_cleanups", None)
+        complete = getattr(self._job_repo, "complete_external_cleanup", None)
+        retry = getattr(self._job_repo, "retry_external_cleanup", None)
+        if not callable(claim) or not callable(complete) or not callable(retry):
+            return
+        kinds = []
+        if self._originals_cleaner is not None:
+            kinds.append("uploaded_object")
+        if self._vector_store is not None:
+            kinds.append("staged_vectors")
+        if not kinds:
+            return
+        owner = f"queue-sweeper:{uuid4().hex}"
+        cleanups = await claim(owner=owner, limit=self._batch_size, kinds=kinds)
+        for cleanup in cleanups:
+            cleanup_id = cleanup["id"]
+            try:
+                kind = cleanup["kind"]
+                target = cleanup["target"]
+                if kind == "uploaded_object":
+                    object_key = target.get("object_key")
+                    if object_key:
+                        await self._originals_cleaner.delete_unreferenced([object_key], strict=True, strict_delete=True)
+                else:
+                    collection = cleanup["collection_name"] or self._collection
+                    if await self._vector_store.collection_exists(collection):
+                        await self._vector_store.delete_by_filter(target)
+                await complete(cleanup_id=cleanup_id, owner=owner)
+            except asyncio.CancelledError:
+                await retry(cleanup_id=cleanup_id, owner=owner)
+                raise
+            except Exception as exc:  # noqa: BLE001 - a later elected round retries the durable handoff
+                await retry(cleanup_id=cleanup_id, owner=owner)
+                logger.warning(
+                    "Queue external cleanup failed; it will be replayed on a later round",
+                    cleanup_id=cleanup_id,
+                    kind=cleanup["kind"],
+                    error=str(exc),
+                )
 
     async def _run(self) -> None:
         while True:

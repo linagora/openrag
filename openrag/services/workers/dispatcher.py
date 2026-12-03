@@ -363,6 +363,16 @@ class WorkerDispatcher(IndexingDispatcher):
             return
         deadline = monotonic() + self._timeout
         while True:
+            cancel_queue_jobs = getattr(self._job_repo, "cancel_file_queue_jobs", None)
+            if callable(cancel_queue_jobs):
+                queue_delete = await cancel_queue_jobs(
+                    partition=partition,
+                    file_id=file_id,
+                    delete_holder_id=fence_id,
+                    ttl_seconds=FILE_FENCE_TTL_SECONDS,
+                )
+                if queue_delete == "acquired":
+                    return
             fence = await self._file_fences.acquire(
                 partition=partition,
                 file_id=file_id,
@@ -1199,6 +1209,12 @@ class WorkerDispatcher(IndexingDispatcher):
         return extract_task_error_reason(error) or (job.error_reason if job is not None else None)
 
     async def cancel_task(self, task_id: str) -> bool:
+        cancel_queue_job = getattr(self._job_repo, "cancel_queue_job", None)
+        if callable(cancel_queue_job):
+            queue_result = await cancel_queue_job(task_id)
+            if queue_result is not None:
+                return queue_result in {"cancelled", "requested"}
+
         import ray
 
         obj_ref = await self._call_method(

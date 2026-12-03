@@ -17,6 +17,91 @@ class _JobRepo:
         return QueueSweepResult(lock_acquired=True, requeued=1)
 
 
+class _CleanupJobRepo(_JobRepo):
+    def __init__(self) -> None:
+        super().__init__()
+        self.completed = []
+        self.retried = []
+        self.kinds = []
+
+    async def claim_external_cleanups(self, *, owner, limit, kinds):
+        self.kinds = kinds
+        return [
+            {"id": 1, "kind": "uploaded_object", "target": {"object_key": "/data/upload"}, "collection_name": None},
+            {
+                "id": 2,
+                "kind": "staged_vectors",
+                "target": {"partition": "p", "file_id": "f"},
+                "collection_name": "default",
+            },
+        ]
+
+    async def complete_external_cleanup(self, *, cleanup_id, owner):
+        self.completed.append(cleanup_id)
+        return True
+
+    async def retry_external_cleanup(self, *, cleanup_id, owner):
+        self.retried.append(cleanup_id)
+        return True
+
+
+@pytest.mark.asyncio
+async def test_sweeper_replays_durable_upload_and_vector_cleanup_handoffs() -> None:
+    repo = _CleanupJobRepo()
+    removed = []
+
+    class _Cleaner:
+        async def delete_unreferenced(self, sources, *, strict, strict_delete):
+            removed.extend(sources)
+
+    class _VectorStore:
+        async def collection_exists(self, collection):
+            return True
+
+        async def delete_by_filter(self, filters):
+            removed.append(filters)
+
+    result = await QueueSweeper(
+        repo,
+        originals_cleaner=_Cleaner(),
+        vector_store=_VectorStore(),
+    ).run_once()
+
+    assert result.requeued == 1
+    assert removed == ["/data/upload", {"partition": "p", "file_id": "f"}]
+    assert repo.completed == [1, 2]
+    assert repo.retried == []
+    assert repo.kinds == ["uploaded_object", "staged_vectors"]
+
+
+@pytest.mark.asyncio
+async def test_failed_external_cleanup_releases_its_lease_for_retry() -> None:
+    repo = _CleanupJobRepo()
+
+    async def claim(**_kwargs):
+        return [{"id": 9, "kind": "staged_vectors", "target": {"file_id": "f"}, "collection_name": "default"}]
+
+    repo.claim_external_cleanups = claim
+
+    class _VectorStore:
+        async def collection_exists(self, collection):
+            return True
+
+        async def delete_by_filter(self, filters):
+            raise RuntimeError("temporary vector store outage")
+
+    async def _no_uploads(sources, *, strict, strict_delete):
+        return 0
+
+    class _Cleaner:
+        delete_unreferenced = staticmethod(_no_uploads)
+
+    await QueueSweeper(repo, originals_cleaner=_Cleaner(), vector_store=_VectorStore()).run_once()
+
+    assert repo.retried == [9]
+    assert repo.completed == []
+
+
 @pytest.mark.asyncio
 async def test_run_once_calls_the_bounded_repository_sweep() -> None:
     repo = _JobRepo()

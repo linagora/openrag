@@ -1424,6 +1424,72 @@ async def test_process_file_success_sends_callback_with_status_and_metadata(
     )
 
 
+@pytest.mark.parametrize("holder_outcome", ["cancelled", "failed"])
+@pytest.mark.asyncio
+async def test_replacement_callback_handoff_suppresses_cancelled_holder_and_reports_replacement_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, holder_outcome: str
+) -> None:
+    path = tmp_path / "doc.txt"
+    path.write_bytes(b"content")
+    processed = ProcessedDocument(document_id="d1", text_blocks=[TextBlock(text="content")])
+    chunks = [Chunk(id="c1", text="content", partition="p")]
+    callback = AsyncMock()
+    monkeypatch.setattr("services.workers.indexer_actor.send_indexing_callback", callback)
+
+    holder_tsm = _fake_tsm()
+    if holder_outcome == "cancelled":
+        holder_tsm.complete_with_degraded_stages.remote.return_value = "cancelled"
+        holder = IndexerWorker(pipeline=_make_pipeline(processed, chunks), task_state_manager=holder_tsm)
+        await holder.process_file(
+            task_id="holder-job",
+            path=str(path),
+            metadata={"file_id": "f1"},
+            partition="p",
+            callback_url="https://old.example/callback",
+            callback_token="old-token",
+        )
+        callback.assert_not_awaited()
+    else:
+
+        class FailingPipeline:
+            async def run(self, _row: dict[str, Any]) -> dict[str, Any]:
+                raise RuntimeError("holder failed")
+
+        holder = IndexerWorker(pipeline=FailingPipeline(), task_state_manager=holder_tsm)
+        with pytest.raises(RuntimeError, match="holder failed"):
+            await holder.process_file(
+                task_id="holder-job",
+                path=str(path),
+                metadata={"file_id": "f1"},
+                partition="p",
+                callback_url="https://old.example/callback",
+                callback_token="old-token",
+            )
+        callback.assert_awaited_once_with(
+            "https://old.example/callback", "p", "f1", "error", {"file_id": "f1"}, callback_token="old-token"
+        )
+
+    replacement = IndexerWorker(pipeline=_make_pipeline(processed, chunks), task_state_manager=_fake_tsm())
+    await replacement.process_file(
+        task_id="replacement-job",
+        path=str(path),
+        metadata={"file_id": "f1"},
+        partition="p",
+        callback_url="https://new.example/callback",
+        callback_token="new-token",
+    )
+
+    assert callback.await_count == (1 if holder_outcome == "cancelled" else 2)
+    assert callback.await_args_list[-1].args == (
+        "https://new.example/callback",
+        "p",
+        "f1",
+        "success",
+        {"file_id": "f1"},
+    )
+    assert callback.await_args_list[-1].kwargs == {"callback_token": "new-token"}
+
+
 @pytest.mark.asyncio
 async def test_a_broken_success_callback_does_not_flip_a_completed_task_to_failed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

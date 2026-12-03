@@ -102,11 +102,14 @@ class ServiceContainer:
     def create_queue_sweeper(self) -> QueueSweeper:
         from services.workers.queue_sweeper import QueueSweeper
 
+        settings = self._require_settings()
         return QueueSweeper(
             self.job_repo,
             document_repo=self.document_repo,
+            originals_cleaner=self.originals_cleaner,
             vector_store=self.vector_store,
-            collection=self._require_settings().vectordb.collection_name,
+            collection=settings.vectordb.collection_name,
+
         )
 
     def __init__(self, settings: Settings | None = None) -> None:

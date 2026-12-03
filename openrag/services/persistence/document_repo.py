@@ -812,6 +812,11 @@ class PgDocumentRepository(DocumentRepository):
                     """
                     DELETE FROM file_content_claims
                     WHERE partition_name = $1 AND content_sha256 = $2 AND expires_at <= NOW()
+                      AND NOT EXISTS (
+                          SELECT 1 FROM jobs
+                           WHERE file_content_claims.claim_token = 'task:' || jobs.id
+                             AND jobs.lane IS NOT NULL AND jobs.status IN ('QUEUED', 'SERIALIZING')
+                      )
                     """,
                     partition,
                     content_sha256,
@@ -852,6 +857,11 @@ class PgDocumentRepository(DocumentRepository):
             WHERE partition_name = $1 AND content_sha256 = $2
               AND claim_token LIKE $3
               AND expires_at <= NOW() + interval '23 hours 59 minutes'
+              AND NOT EXISTS (
+                  SELECT 1 FROM jobs
+                   WHERE file_content_claims.claim_token = 'task:' || jobs.id
+                     AND jobs.lane IS NOT NULL AND jobs.status IN ('QUEUED', 'SERIALIZING')
+              )
             """,
             partition,
             content_sha256,
@@ -883,6 +893,11 @@ class PgDocumentRepository(DocumentRepository):
                       AND expires_at = $5
                       AND claim_token LIKE $6
                       AND expires_at <= NOW() + interval '23 hours 59 minutes'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM jobs
+                           WHERE file_content_claims.claim_token = 'task:' || jobs.id
+                             AND jobs.lane IS NOT NULL AND jobs.status IN ('QUEUED', 'SERIALIZING')
+                      )
                     """,
                     lease.partition,
                     lease.content_sha256,
@@ -1196,6 +1211,39 @@ class PgDocumentRepository(DocumentRepository):
         """TODO(phase-9): remove. Mirror of legacy ``remove_file_from_partition``."""
         async with self.pool.acquire() as conn:
             async with conn.transaction():
+                await conn.execute(
+                    """INSERT INTO queue_external_cleanups (
+                           kind, dedupe_key, partition_name, file_id, target
+                       )
+                       SELECT 'uploaded_object', 'catalog-source:' || partition_name || ':' || file_id,
+                              partition_name, file_id,
+                              jsonb_build_object('object_key', file_metadata ->> 'source')
+                         FROM files
+                        WHERE file_id = $1 AND partition_name = $2
+                          AND NULLIF(file_metadata ->> 'source', '') IS NOT NULL
+                       ON CONFLICT (dedupe_key) DO NOTHING""",
+                    file_id,
+                    partition,
+                )
+                await conn.execute(
+                    """INSERT INTO queue_external_cleanups (
+                           kind, dedupe_key, job_id, partition_name, file_id, attempt, collection_name, target
+                       )
+                       SELECT 'staged_vectors',
+                              'staged-vectors:' || indexed_by_job || ':' || indexed_by_attempt,
+                              indexed_by_job, partition_name, file_id, indexed_by_attempt, 'default',
+                              jsonb_build_object(
+                                  'partition', partition_name, 'file_id', file_id,
+                                  '_openrag_indexing_task_id', indexed_by_job,
+                                  '_openrag_indexing_attempt', indexed_by_attempt
+                              )
+                         FROM files
+                        WHERE file_id = $1 AND partition_name = $2
+                          AND indexed_by_job IS NOT NULL AND indexed_by_attempt IS NOT NULL
+                       ON CONFLICT (dedupe_key) DO NOTHING""",
+                    file_id,
+                    partition,
+                )
                 row = await conn.fetchrow(
                     """
                     DELETE FROM files
