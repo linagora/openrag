@@ -9,6 +9,9 @@ characterization snapshots.
 
 from __future__ import annotations
 
+import os
+from unittest.mock import patch
+
 import pytest
 from core.chat.routing import Route
 from core.chat.scope import Scope
@@ -237,3 +240,42 @@ async def test_a_step_error_reaches_the_caller_unchanged():
     with pytest.raises(ContextWindowExceededError):
         await _run(steps, _context())
     assert "prompt" not in steps.ran
+
+
+_TRACING_VARIABLES = ("LANGSMITH_TRACING", "LANGSMITH_TRACING_V2", "LANGCHAIN_TRACING", "LANGCHAIN_TRACING_V2")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("variable", ["LANGSMITH_TRACING", "LANGCHAIN_TRACING_V2"])
+async def test_a_request_is_never_traced_to_langsmith(monkeypatch, variable):
+    # With either variable set, LangChain attaches LangSmith's tracer to a run,
+    # which sends the request's messages, sources and prompt to LangSmith.
+    from langchain_core.callbacks.manager import AsyncCallbackManager
+    from langchain_core.tracers.langchain import LangChainTracer
+    from langsmith import utils as langsmith_utils
+
+    tracers: list[dict] = []
+
+    def no_tracer(self, **kwargs):
+        tracers.append(kwargs)
+        raise RuntimeError("no tracer in a test")  # LangChain logs it and runs untraced
+
+    monkeypatch.setattr(LangChainTracer, "__init__", no_tracer)
+    steps = RecordingSteps(route=_NOT_CASUAL, contextualize={"queries": _QUERIES}, retrieve=_FOUND)
+    try:
+        with patch.dict(os.environ):
+            for name in _TRACING_VARIABLES:
+                os.environ.pop(name, None)
+            os.environ[variable] = "true"
+            langsmith_utils.get_env_var.cache_clear()  # langsmith caches what it read
+
+            AsyncCallbackManager.configure()  # what LangGraph calls for each run
+            assert tracers, "the variable doesn't turn tracing on: this test checks nothing"
+            tracers.clear()
+
+            await _run(steps, _context())
+    finally:
+        langsmith_utils.get_env_var.cache_clear()
+
+    assert steps.ran[-1] == "prompt"
+    assert tracers == []

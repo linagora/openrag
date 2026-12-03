@@ -86,7 +86,7 @@ flowchart TD
     ports --> backends[(Retrieval · web search provider · LLM · prompt library)]
 ```
 
-- **Graph wiring.** The edges between the steps, and nothing else. It is the only code that imports LangGraph, and the layer import check fails the build if anything else does.
+- **Graph wiring.** The edges between the steps, and nothing else. It is the only code that imports LangGraph, and the layer import check fails the build if anything else does. It runs the graph with LangSmith tracing off: LangChain would otherwise send each request's messages, sources and prompt to LangSmith whenever `LANGSMITH_TRACING` or `LANGCHAIN_TRACING_V2` is `true` in the environment.
 - **Steps.** Plain functions that read the request's state and return what they change. They have no LangGraph code, so they can be tested without a graph.
 - **Capabilities.** Each one does a single job and knows nothing about the graph. The completions endpoint uses some of them too.
 - **Core rules.** Decisions made without I/O, such as whether a message is small talk, how much history to keep, or which sources fit.

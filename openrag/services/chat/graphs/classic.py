@@ -5,7 +5,8 @@ calls its step in ``services.chat.classic``; the edges decide which step comes
 next. Every path ends with the answer's prompt ready (or, for a request with
 nothing to search, or a web-only one whose search found nothing, the request
 left as it was), and ``ChatService`` then asks ``AnswerService`` for the
-answer, outside the graph.
+answer, outside the graph. The graph runs with LangSmith tracing off
+(``_UntracedGraph``).
 
     START ─┬─ no partition, no web search → direct → END
            └─ scope → route ─┬─ small talk ───────────────┐
@@ -29,6 +30,7 @@ import warnings
 from typing import TYPE_CHECKING
 
 from core.chat.state import ClassicState
+from langsmith import tracing_context
 from services.chat.classic import ChatContext, ClassicSteps
 from services.chat.graphs.step_log import log_step
 
@@ -49,7 +51,25 @@ if TYPE_CHECKING:
     from langgraph.graph.state import CompiledStateGraph
 
 
-def build_classic_graph(steps: ClassicSteps) -> CompiledStateGraph:
+class _UntracedGraph:
+    """The compiled graph, run with LangSmith tracing off.
+
+    LangGraph runs a graph through LangChain's callbacks, which attach
+    LangSmith's tracer whenever ``LANGSMITH_TRACING`` or
+    ``LANGCHAIN_TRACING_V2`` is ``true`` in the environment: each request's
+    messages, retrieved sources and prompt would then be sent to LangSmith.
+    The tracing context takes precedence over those variables.
+    """
+
+    def __init__(self, graph: CompiledStateGraph) -> None:
+        self._graph = graph
+
+    async def ainvoke(self, input: ClassicState, *, context: ChatContext) -> ClassicState:
+        with tracing_context(enabled=False):
+            return await self._graph.ainvoke(input, context=context)
+
+
+def build_classic_graph(steps: ClassicSteps) -> _UntracedGraph:
     """Compile the ``classic`` graph over *steps*; compiled once, run for every chat request."""
 
     async def direct(state: ClassicState, runtime: Runtime[ChatContext]) -> dict:
@@ -123,7 +143,7 @@ def build_classic_graph(steps: ClassicSteps) -> CompiledStateGraph:
     graph.add_conditional_edges("budget", after_budget, ["summarize", "prompt"])
     graph.add_edge("summarize", "prompt")
     graph.add_edge("prompt", END)
-    return graph.compile(name="classic")
+    return _UntracedGraph(graph.compile(name="classic"))
 
 
 __all__ = ["build_classic_graph"]
