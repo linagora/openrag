@@ -609,3 +609,51 @@ async def test_filesystem_calls_run_off_the_event_loop(store, monkeypatch):
     await store.delete(key)
     assert {name for name, _ in calls} == {"resolve", "open", "read", "write", "replace"}
     assert [name for name, on_loop in calls if on_loop] == []
+
+
+# --- listing ---------------------------------------------------------------------------
+
+
+async def test_a_listing_of_legacy_is_every_file_outside_the_prefixes(store, root):
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "1713700000000_a1b2_report.pdf").write_bytes(b"old")
+    (root / "older" / "dir").mkdir(parents=True)
+    (root / "older" / "dir" / "b.pdf").write_bytes(b"older")
+    # The store's metadata beside a file, and a stray hidden file.
+    (root / ".1713700000000_a1b2_report.pdf.meta").write_text("{}")
+    (root / ".hidden").write_bytes(b"x")
+    await store.put_bytes(original(), b"new")
+
+    listed = sorted([item.key async for item in store.list_objects("legacy")])
+
+    assert listed == ["legacy/1713700000000_a1b2_report.pdf", "legacy/older/dir/b.pdf"]
+
+
+async def test_a_listing_follows_no_symlink(store, root, tmp_path):
+    outside = tmp_path / "outside"
+    (outside / "dir").mkdir(parents=True)
+    (outside / "secret.pdf").write_bytes(b"secret")
+    (outside / "dir" / "x.pdf").write_bytes(b"secret")
+    key = original()
+    await store.put_bytes(key, b"mine")
+    directory = (root / key).parent
+    (directory / "link.pdf").symlink_to(outside / "secret.pdf")
+    (directory / "linked-dir").symlink_to(outside / "dir")
+    (root / "1713700000000_a1b2_link.pdf").symlink_to(outside / "secret.pdf")
+
+    assert [item.key async for item in store.list_objects("originals")] == [key]
+    assert [item async for item in store.list_objects("legacy")] == []
+
+
+async def test_a_symlinked_prefix_is_not_listed(store, root, tmp_path):
+    outside = tmp_path / "outside-tmp"
+    outside.mkdir()
+    (outside / "x.pdf").write_bytes(b"x")
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "tmp").symlink_to(outside)
+
+    assert [item async for item in store.list_objects("tmp")] == []
+
+
+async def test_nothing_is_listed_before_the_first_write(store):
+    assert [item async for item in store.list_objects("legacy")] == []

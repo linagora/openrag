@@ -74,11 +74,16 @@ class ConversionService:
         file_path: str,
         filename: str | None,
         metadata: dict,
+        object_key: str | None = None,
     ) -> str:
-        """Serialize ``file_path`` to sanitized raw text (``extractText``)."""
+        """Serialize ``file_path`` to sanitized raw text (``extractText``).
+
+        ``object_key``: the object of the upload store ``file_path`` is a local
+        copy of, which a parser pool on another node reads instead.
+        """
         metadata = dict(metadata or {})
         metadata.update({"source": str(file_path), "filename": filename})
-        content = await self._serializer.serialize(file_path, metadata)
+        content = await self._serializer.serialize(file_path, metadata, object_key=object_key)
         return sanitize_extracted_text(content)
 
     async def get_chunk(self, chunk_id: str) -> dict | None:

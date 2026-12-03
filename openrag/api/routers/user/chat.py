@@ -27,7 +27,7 @@ from api.dependencies.llm import (
     truncate,
 )
 from api.dependencies.retrieval_diagnostics import get_retrieval_diagnostics_guard
-from api.routers.user.source_links import build_document_source_link
+from api.routers.user.source_links import build_document_source_link, original_may_be_kept
 from api.schemas.user.chat import OpenAIChatCompletionRequest, OpenAICompletionRequest, requested_output_tokens
 from core.config import load_config
 from core.config.endpoints import client_llm_override, custom_endpoint_override_enabled
@@ -37,7 +37,7 @@ from core.utils.exceptions import OpenRAGError, ServiceUnavailableError
 from core.utils.logging import get_logger
 from core.utils.text import get_num_tokens, sanitize_text
 from core.utils.web_url import normalize_web_url
-from di.providers import get_config, get_partition_service, get_query_service
+from di.providers import get_config, get_partition_service, get_query_service, get_upload_store
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse, StreamingResponse
 
@@ -248,10 +248,11 @@ def __prepare_sources(request: Request, docs: list, web_results: list | None = N
     def chunk_url(extract_id) -> str:
         return str(request.url_for("get_extract", extract_id=extract_id))
 
+    original_kept = _original_kept(request)
     links = []
     for doc in docs:
         doc_metadata = dict(doc.metadata)
-        links.append(build_document_source_link(doc_metadata, static_url, chunk_url))
+        links.append(build_document_source_link(doc_metadata, static_url, chunk_url, original_kept))
     for result in web_results or []:
         url = normalize_web_url(result.url)
         if url is None:
@@ -265,6 +266,15 @@ def __prepare_sources(request: Request, docs: list, web_results: list | None = N
             }
         )
     return links
+
+
+def _original_kept(request: Request):
+    """Whether a chunk's original is kept, for its ``file_url``: every one when the store can't be read."""
+    try:
+        store = get_upload_store(request)
+    except Exception:  # noqa: BLE001 - a degraded container still answers, with the links as before
+        return lambda source: True
+    return lambda source: original_may_be_kept(store, source)
 
 
 def is_direct_llm_model(

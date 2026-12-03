@@ -165,6 +165,13 @@ paths:
   data_dir: ../data
   db_dir: /app/db
 
+# --- Where uploaded files are kept ---
+# Env: UPLOAD_STORE (fs | s3), and for s3 S3_BUCKET, S3_ENDPOINT_URL, S3_REGION,
+#      S3_PRESIGN_DOWNLOADS, and the tuning in env_vars.md. Credentials come from
+#      AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY (or the node's role), never from here.
+upload_store:
+  type: fs
+
 # --- Prompt template filenames ---
 prompts:
   # Refresh saved defaults only when they still match an older bundled version.

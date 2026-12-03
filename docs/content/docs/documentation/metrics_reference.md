@@ -103,6 +103,10 @@ Supporting metrics:
 | `openrag_ingest_stage_history_pending` | gauge | — | Ray | Task histories waiting for a durable acknowledgement |
 | `openrag_ingest_stage_history_incomplete` | gauge | — | Ray | Surviving histories known to have lost or conflicting stage observations |
 | `openrag_circuit_breaker_state` | gauge | `name` | both | 0 closed, 1 open, 2 half-open, -1 unknown |
+| `openrag_object_store_requests_total` | counter | `store`, `method`, `outcome` | both | Is the store of uploaded files healthy |
+| `openrag_object_store_request_duration_seconds` | histogram | `store`, `method` | both | Is it slow: a write or a delete, opening a read, downloading a local copy |
+| `openrag_object_store_bytes_total` | counter | `store`, `direction` | both | How much is written to and read from it |
+| `openrag_object_store_temp_bytes` | gauge | `store` | both | Local copies and spooled writes on the process's temporary disk (S3 only) |
 
 `both` means each process exports its own calls, under the same name once the
 Ray series are renamed. Neither side is limited to one kind of call: the API
@@ -130,6 +134,12 @@ Label values:
 - `kind` — `prompt`, `completion`
 - `pool` — `marker`, `docling`, `pymupdf`, `pdf_client`, `local_whisper`, `audio_client` for PDF and audio; any other format is labelled by its document type (`text`, `docx`, `eml`, `image`, ...)
 - `name` — `llm`, `embedder`, `vlm`, `reranker`
+- `store` — `fs`, `s3`
+- `method` — `put_stream`, `open_stream`, `local_copy`, `stat`, `exists`, `delete`, `delete_many`, `copy`, `presign_get`, `list_objects`
+- `outcome` on `openrag_object_store_requests_total` — `success`, `not_found`, `invalid` (a
+  key, range or argument the store refuses), `aborted` (the caller's stream failed: a client
+  that went away, the upload size cap; not the store), `error`, `cancelled`
+- `direction` — `in` (written to the store), `out` (read from it, local copies included)
 
 ## No metric carries `partition`
 

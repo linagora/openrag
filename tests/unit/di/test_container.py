@@ -400,7 +400,7 @@ class TestVectorStoreWiring:
 
 
 class TestUploadStoreWiring:
-    """The store of uploaded files: the filesystem one, under ``paths.data_dir``."""
+    """The store of uploaded files: the filesystem one under ``paths.data_dir``, or a bucket, measured either way."""
 
     @staticmethod
     def _settings_with_data_dir(data_dir) -> Settings:
@@ -411,16 +411,37 @@ class TestUploadStoreWiring:
         """Root the store at the resolved ``paths.data_dir``."""
         from core.ports.object_store import ObjectStore
         from services.storage.fs_object_store import FsObjectStore
+        from services.storage.instrumented_object_store import InstrumentedObjectStore
 
         store = create_upload_store(self._settings_with_data_dir(tmp_path / "data"))
         assert isinstance(store, ObjectStore)
-        assert isinstance(store, FsObjectStore)
-        assert store.root == (tmp_path / "data").resolve()
+        assert isinstance(store, InstrumentedObjectStore)
+        assert isinstance(store.inner, FsObjectStore)
+        assert store.inner.root == (tmp_path / "data").resolve()
+
+    def test_upload_store_s3_builds_a_bucket_store_that_still_reads_data_dir_paths(self, tmp_path):
+        """No request at construction; a path recorded under ``data_dir`` names the key its file was copied to."""
+        from services.storage.instrumented_object_store import InstrumentedObjectStore
+        from services.storage.s3_object_store import S3ObjectStore
+
+        settings = self._settings_with_data_dir(tmp_path / "data")
+        upload_store = settings.upload_store.model_validate(
+            {
+                "type": "s3",
+                "s3": {"bucket": "uploads", "endpoint_url": "http://127.0.0.1:1", "temp_dir": str(tmp_path / "tmp")},
+            }
+        )
+        store = create_upload_store(settings.model_copy(update={"upload_store": upload_store}))
+
+        assert isinstance(store, InstrumentedObjectStore)
+        assert isinstance(store.inner, S3ObjectStore) and store.inner.bucket == "uploads"
+        legacy = (tmp_path / "data").resolve() / "1713700000000_a1b2_report.pdf"
+        assert store.key_for_source(str(legacy)) == "legacy/1713700000000_a1b2_report.pdf"
 
     def test_building_the_container_creates_nothing_on_disk(self, tmp_path):
         """Leave ``data_dir`` alone until something is written."""
         c = ServiceContainer(self._settings_with_data_dir(tmp_path / "data"))
-        assert c.upload_store.root == (tmp_path / "data").resolve()
+        assert c.upload_store.inner.root == (tmp_path / "data").resolve()
         assert not (tmp_path / "data").exists()
 
     def test_container_caches_the_upload_store(self, tmp_path):

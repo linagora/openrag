@@ -108,6 +108,57 @@ class PathsConfig(ConfigMixin):
 
 
 # ---------------------------------------------------------------------------
+# Upload store
+# ---------------------------------------------------------------------------
+
+
+class S3StoreConfig(ConfigMixin):
+    """The bucket of an S3-compatible store. Credentials come from the environment only
+    (``AWS_ACCESS_KEY_ID`` and ``AWS_SECRET_ACCESS_KEY``, or the role of the node), never from here."""
+
+    # Operator configuration, never taken from a request.
+    endpoint_url: str | None = None
+    bucket: str = ""
+    region: str | None = None
+    addressing_style: Literal["auto", "path", "virtual"] = "auto"
+    max_pool_connections: int = Field(default=10, ge=1)
+    connect_timeout: float = Field(default=5.0, gt=0)
+    read_timeout: float = Field(default=60.0, gt=0)
+    max_attempts: int = Field(default=5, ge=1)
+    # S3's smallest part is 5 MiB.
+    part_size_mb: int = Field(default=8, ge=5)
+    # Local copies and spooled writes; the system's temporary directory by default.
+    temp_dir: Path | None = None
+    # ``/static`` answers with a redirect to a signed URL of the bucket instead
+    # of streaming the file: browsers must reach ``presign_endpoint_url`` (else
+    # ``endpoint_url``), and the bucket's CORS must allow the app's origin.
+    presign_downloads: bool = False
+    # SigV4 signs for 7 days at most.
+    presign_ttl_seconds: int = Field(default=900, ge=1, le=604800)
+    presign_endpoint_url: str | None = None
+
+    model_config = {**ConfigMixin.model_config, "arbitrary_types_allowed": True}
+
+    @field_validator("endpoint_url", "region", "presign_endpoint_url", mode="before")
+    @classmethod
+    def _blank_is_unset(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value.strip() else value
+
+
+class UploadStoreConfig(ConfigMixin):
+    """Where uploaded files are kept: ``fs`` (``paths.data_dir``) or ``s3`` (a bucket)."""
+
+    type: Literal["fs", "s3"] = "fs"
+    s3: S3StoreConfig = Field(default_factory=S3StoreConfig)
+
+    @model_validator(mode="after")
+    def _s3_needs_a_bucket(self) -> Self:
+        if self.type == "s3" and not self.s3.bucket.strip():
+            raise ValueError("UPLOAD_STORE=s3 needs S3_BUCKET.")
+        return self
+
+
+# ---------------------------------------------------------------------------
 # Server
 # ---------------------------------------------------------------------------
 

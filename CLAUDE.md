@@ -162,7 +162,9 @@ Each document source entry (`build_document_source_link`) is shaped:
 it. Two consequences worth knowing: `source_type`, `chunk_url` and `file_url` are
 authoritative and are scrubbed from `chunk` as well as overridden at the top level, so
 metadata can't spoof them in either place (the guard is structural now, not a manual
-overwrite); and `file_url` is still omitted entirely when the chunk has no `source`.
+overwrite); and `file_url` is still omitted entirely when the chunk has no `source`, or when that
+`source` is an upload deleted once indexed (`uploads/`, with `SAVE_UPLOADED_FILES=false`, or `tmp/`:
+`original_may_be_kept` in `source_links.py`).
 
 Web entries (`source_type: "web"`) are unchanged and flat — `url`, `title`, `snippet`,
 no `chunk`. Clients switch on `source_type`, as before.

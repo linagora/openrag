@@ -58,9 +58,11 @@ class _RecordingConversion:
     def __init__(self, error: Exception | None = None) -> None:
         self.error = error
         self.seen: list[tuple[str, bytes]] = []
+        self.keys: list[str | None] = []
 
-    async def serialize_file(self, *, file_path, filename, metadata):
+    async def serialize_file(self, *, file_path, filename, metadata, object_key=None):
         self.seen.append((file_path, Path(file_path).read_bytes()))
+        self.keys.append(object_key)
         if self.error is not None:
             raise self.error
         return "extracted text"
@@ -100,6 +102,10 @@ async def test_extract_text_reads_the_file_once_through_the_store(async_client_f
     ((path, content),) = conversion.seen
     assert content == b"%PDF-1 body"
     assert Path(path).relative_to((tmp_path / "data").resolve()).parts[0] == "tmp"
+    # The key of the object the path is a copy of: a parser pool on another
+    # node reads it there.
+    (key,) = conversion.keys
+    assert FsObjectStore(tmp_path / "data").source_for(key) == path
     assert _left_in(tmp_path) == []
 
 

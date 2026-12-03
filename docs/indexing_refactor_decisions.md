@@ -195,3 +195,48 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Why:** one code path for the filesystem and for an S3 store that can't presign, through the port. Starlette's `FileResponse` needs a path, which another store doesn't have.
 - **Rejected:** `FileResponse` on the filesystem only: two paths to test, and the route would build the path itself.
 - **Impact:** like `FileResponse`, a malformed `Range` is 400 and one past the end 416. Several ranges now get the whole file instead of a multipart body, which `FileResponse` sent cut short (HTTP allows it; media players ask for one range), and there is no `Last-Modified`. An `If-Range` gets the range only with the strong ETag served: a weak tag, a date (no `Last-Modified` to match) or a file without an ETag gets the whole file, as RFC 9110 requires. A release from before this route serves a file uploaded after it under its stored name (`<upload id>.pdf`).
+
+## D17. An S3 write is held until its SHA-256 is known, then sent
+
+**#1429**, `S3ObjectStore.put_stream` (`services/storage/s3_object_store.py`). Status: taken.
+
+- **Decision:** up to one part (8 MiB by default) the bytes stay in memory and go in one `PutObject`. Above that, they are spooled to the process's temporary directory while hashed, then uploaded in parts, with the SHA-256 in the object's metadata. The spool is deleted once sent, when the stream fails, or when the call is cancelled before the stream ends.
+- **Why:** S3 fixes an object's metadata when its upload starts, and the SHA-256 `stat` returns is known only at the end of the stream. A reader then sees the object whole with its metadata, as on the filesystem.
+- **Rejected:** parts sent while streaming, then the SHA-256 added by copying the object onto itself: a second write of every large object, and a moment without its SHA-256. Parts sent to a temporary key, then copied: the same second write, and temporary objects left by a crash.
+- **Impact:** a large upload reaches the bucket only once received whole, and takes its size on the node's temporary disk, next to the request body the API already spools.
+
+## D18. On S3, `/static` redirects to a signed URL only when asked
+
+**#1429**, `api/routers/user/download.py`. Status: taken.
+
+- **Decision:** with `S3_PRESIGN_DOWNLOADS=true`, the route checks access and that the object exists as before, then answers 302 to a URL signed for `S3_PRESIGN_TTL_SECONDS` (900 by default) with the type and `Content-Disposition` it would have sent, and `Cache-Control: private, no-store`. Off by default: the route streams as in D16. A store that signs no URL (the filesystem), or a signing error, is streamed too. URLs are signed for `S3_PRESIGN_ENDPOINT_URL` when set.
+- **Why:** the endpoint the API reaches the store by is often one no browser reaches (`http://silo:9000`), and Chainlit's PDF viewer fetches with script, which needs CORS on the bucket. Neither is true of a default install, so the redirect is an opt-in. SigV4 signs the host, so the public endpoint has to be the one signed, not swapped in afterwards.
+- **Rejected:** on by default; rewriting the host of a signed URL; a 307 (the request is a GET either way).
+- **Impact:** the store's answer has no `X-Content-Type-Options: nosniff`. It comes from the store's origin, so an HTML file can't run script in the app's, and it stays an attachment. A deployment that proxies the bucket under the app's own origin sets the header at the proxy. Access is checked when the URL is signed: a membership removed later still reads the file until the URL expires.
+
+## D19. A parser pool reads the upload by its key, on its own node
+
+**#1429**, `services/workers/parsers/pooled_input.py`. Status: taken.
+
+- **Decision:** the Marker, Docling and Whisper pools are handed a `PooledFile`: the upload's key with the dispatcher's local path. Every actor that reads the file takes its own local copy from the store (on the filesystem, the stored file itself): `MarkerPool` to count the pages, `DoclingPool` to check the PDF opens, each `MarkerWorker` for its pages, `DoclingWorker`, `WhisperActor` for a transcription or a language detection. The key goes along only when the path is the upload's local copy; a document derived from it (a converted `.doc`, an attachment) is still handed its path. The pools' names carry a protocol version (`MarkerPool-v2`, ...).
+- **Why:** with S3 the dispatcher's copy is on its own node, and a pool may run on another. A named, detached pool of the previous release takes only a path, so a new name keeps a rolling deploy from handing it a key.
+- **Rejected:** one copy shared by the actors of a parse (needs a disk every node sees, which is what the store removes); keeping a path when the store is the filesystem (two protocols for the pools).
+- **Impact:** with S3, a PDF split in page chunks is downloaded by the pool, to count its pages, and once by each worker process that parses some of its chunks: the reads of an object that overlap in a process share one copy (`local_path`), which goes when the last of them ends. A worker parsing 7 chunks of a 38 MB PDF at once held 7 copies before that. Each copy is in the actor's temporary directory (`S3_TEMP_DIR`). A shared Ray cluster keeps the old pools until they are killed (upgrade notes).
+
+## D20. The orphan script lists the store, and an object counts under each of its sources
+
+**#1429**, `ObjectStore.list_objects` / `sources_for`, `services/storage/orphan_originals.py`. Status: taken.
+
+- **Decision:** the port lists the objects under one key prefix (`originals`, `uploads`, `tmp`, `legacy`), with size and modification time, and names every `source` a row may record for an object: its own, and on S3 the `data_dir` path it was copied from. The orphan scan lists the configured store and counts an object as referenced when a row names any of them; `OriginalsCleaner` checks all of them again before deleting. On the filesystem an object has one source, so nothing changes there.
+- **Why:** with `UPLOAD_STORE=s3` the scan walked `DATA_DIR`, which no longer holds the uploads, and a file copied into the bucket is named by its old path in the rows written before the switch (D14): a check on the key alone would take it for an orphan.
+- **Rejected:** a listing of any key prefix (the filesystem would have to walk the whole `DATA_DIR`); rewriting old rows' `source` to the key (a migration over every chunk, which D14 avoids).
+- **Impact:** the summary names the store (`store`: the directory or `s3://bucket`) instead of `data_dir`, and each orphan line carries its `key`. A listing reads the bucket one page of 1,000 keys at a time.
+
+## D21. `file_url` is left out only for an upload known to be deleted
+
+**#1429**, `original_may_be_kept` (`api/routers/user/source_links.py`). Status: taken.
+
+- **Decision:** a chat source gets no `file_url` when its chunk's `source` maps to an `uploads/` or `tmp/` key: the upload of a `SAVE_UPLOADED_FILES=false` file, deleted once indexed, or a file read once. Any other `source` keeps its link, one the store can't map included.
+- **Why:** the key tells it without I/O while the answer is built. A spreadsheet's chunks name only the file name, which maps to no key, yet `/static` serves them from the catalog row (D16): dropping the link for every unmapped `source` would take it from them.
+- **Rejected:** a `stat` or a catalog read per source (one more round trip per answer); an `originals/` or `legacy/` key as the only kept case (the spreadsheets above).
+- **Impact:** a file stored before this release with `SAVE_UPLOADED_FILES=false` (a path directly under `DATA_DIR`) still gets a link, which answers 404 once its upload is gone, as before. So does a spreadsheet uploaded with `SAVE_UPLOADED_FILES=false`.

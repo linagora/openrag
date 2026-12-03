@@ -200,6 +200,10 @@ def _use_ray_backend() -> bool:
     try:
         import ray
 
+        # Not running: not an actor either. Asking for the runtime context
+        # would start a local Ray instance in a process that never meant to.
+        if not ray.is_initialized():
+            return False
         return ray.get_runtime_context().get_actor_id() is not None
     except Exception:  # noqa: BLE001 - absence of Ray is an answer, not a failure
         return False

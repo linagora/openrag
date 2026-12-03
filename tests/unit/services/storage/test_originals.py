@@ -360,3 +360,33 @@ def test_a_cleaner_only_with_postgres_fences(data_dir, file_fences):
         assert cleaner is None
     else:
         assert cleaner._store is store and cleaner._document_repo is repo
+
+
+def _named_by_its_old_path_too(store, monkeypatch, data_dir="/data"):
+    """``store`` names each object by its key or by the data_dir path it was copied from, as S3 does."""
+    by_key = store.key_for_source
+    monkeypatch.setattr(store, "sources_for", lambda key: [key, str(object_keys.path_for_key(key, data_dir))])
+    monkeypatch.setattr(
+        store,
+        "key_for_source",
+        lambda source: object_keys.key_for_path(source, data_dir) if source.startswith(data_dir) else by_key(source),
+    )
+
+
+async def test_keeps_an_object_a_row_names_by_another_of_its_sources(memory_object_store, monkeypatch):
+    store = memory_object_store
+    _named_by_its_old_path_too(store, monkeypatch)
+    key = object_keys.legacy_key("1713700000000_a1b2_report.pdf")
+    sidecar = object_keys.markdown_sidecar_key(key)
+    await store.put_bytes(key, b"x")
+    await store.put_bytes(sidecar, b"# parsed")
+    old_path = "/data/1713700000000_a1b2_report.pdf"
+
+    kept = OriginalsCleaner(FakeDocumentRepo(referenced={old_path}), store)
+    assert await kept.delete_unreferenced([key]) == 0
+    assert await store.exists(key) and await store.exists(sidecar)
+
+    # Its .md copy too: a row names the copy by its old path.
+    only_original = OriginalsCleaner(FakeDocumentRepo(referenced={f"{old_path}.md"}), store)
+    assert await only_original.delete_unreferenced([key]) == 1
+    assert not await store.exists(key) and await store.exists(sidecar)

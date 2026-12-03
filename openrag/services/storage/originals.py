@@ -14,6 +14,9 @@ Two rules make that safe:
   :meth:`DocumentRepository.referenced_sources` no longer names it, checked
   just before the delete. That holds for each object deleted: an original,
   its ``.md`` copy, and a ``.md`` copy whose upload a row still references.
+  Every ``source`` a row may name the object by counts
+  (:meth:`ObjectStore.sources_for`): on S3, its key and the ``data_dir`` path
+  it was copied from.
 * **Only what the store keeps.** A ``source`` is deleted through the store,
   under the key :meth:`ObjectStore.key_for_source` gives. One it doesn't keep
   (a row from an older ``DATA_DIR``, or a URL MCP indexed before its
@@ -131,10 +134,19 @@ class OriginalsCleaner:
         deleted = 0
         for start in range(0, len(candidates), self._batch_size):
             batch = candidates[start : start + self._batch_size]
-            sidecars = {source: str(markdown_sidecar_path(source)) for source in batch} if with_sidecars else {}
-            parsed_from = [_parsed_from(source) for source in batch if _parsed_from(source)]
+            names = {source: self._names_of(source) for source in batch}
+            sidecars = (
+                {source: [str(markdown_sidecar_path(name)) for name in names[source]] for source in batch}
+                if with_sidecars
+                else {}
+            )
+            parsed_from = [parent for each in names.values() for name in each if (parent := _parsed_from(name))]
+            checked = [
+                *(name for each in names.values() for name in each),
+                *(s for each in sidecars.values() for s in each),
+            ]
             try:
-                referenced = await self._document_repo.referenced_sources([*batch, *sidecars.values(), *parsed_from])
+                referenced = await self._document_repo.referenced_sources(list(dict.fromkeys([*checked, *parsed_from])))
             except Exception as exc:  # noqa: BLE001 - best effort, after the user's operation committed
                 if strict:
                     raise
@@ -143,18 +155,32 @@ class OriginalsCleaner:
                 )
                 continue
             unreferenced = [
-                source for source in batch if source not in referenced and _parsed_from(source) not in referenced
+                source
+                for source in batch
+                if not any(name in referenced or _parsed_from(name) in referenced for name in names[source])
             ]
             if len(unreferenced) < len(batch):
                 logger.bind(count=len(batch) - len(unreferenced)).debug(
                     "Kept uploaded originals that another catalog row still references."
                 )
             with_sidecar = {
-                source for source in unreferenced if source in sidecars and sidecars[source] not in referenced
+                source
+                for source in unreferenced
+                if source in sidecars and not any(sidecar in referenced for sidecar in sidecars[source])
             }
             if unreferenced:
                 deleted += await self._delete(unreferenced, with_sidecar)
         return deleted
+
+    def _names_of(self, source: str) -> list[str]:
+        """``source`` and every other ``source`` a row may name its object by."""
+        key = self._store.key_for_source(source)
+        if key is None:
+            return [source]
+        try:
+            return list(dict.fromkeys([source, *self._store.sources_for(key)]))
+        except InvalidObjectKeyError:
+            return [source]
 
     async def _delete(self, sources: list[str], with_sidecar: set[str]) -> int:
         """Delete ``sources``, and the sidecar of those in ``with_sidecar``, in one call to the store."""

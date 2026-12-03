@@ -104,3 +104,45 @@ def test_metadata_file_url_is_removed_when_source_is_missing():
     link = _build({"_id": "42", "file_url": "https://attacker.example/file"})
 
     assert "file_url" not in link
+
+
+# --- file_url only when the original is kept (SAVE_UPLOADED_FILES) --------------------------
+
+
+def _store(tmp_path):
+    from services.storage.fs_object_store import FsObjectStore
+
+    return FsObjectStore(tmp_path / "data")
+
+
+def _kept_link(tmp_path, source: str) -> dict:
+    from api.routers.user.source_links import original_may_be_kept
+
+    store = _store(tmp_path)
+    return build_document_source_link(
+        {"_id": "x", "source": source}, _static, _chunk, lambda s: original_may_be_kept(store, s)
+    )
+
+
+def test_an_upload_deleted_once_indexed_gets_no_file_url(tmp_path):
+    from core.utils import object_keys
+
+    for key in (object_keys.upload_key(object_keys.new_upload_id(), ".pdf"), object_keys.tmp_key(".pdf")):
+        link = _kept_link(tmp_path, _store(tmp_path).source_for(key))
+        assert "file_url" not in link and link["chunk_url"] == "https://host/extract/x"
+
+
+def test_a_kept_original_gets_its_file_url(tmp_path):
+    from core.utils import object_keys
+
+    store = _store(tmp_path)
+    for key in (
+        object_keys.original_key("p", "f", object_keys.new_upload_id(), ".pdf"),
+        object_keys.legacy_key("1713700000000_a1b2_report.pdf"),
+    ):
+        assert _kept_link(tmp_path, store.source_for(key))["file_url"] == "https://host/static/x"
+
+
+def test_a_source_the_store_cannot_map_keeps_its_file_url(tmp_path):
+    # A spreadsheet's chunks name only the file name: /static reads the file's row.
+    assert _kept_link(tmp_path, "report.xlsx")["file_url"] == "https://host/static/x"
