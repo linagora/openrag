@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -37,3 +40,28 @@ class Prompt(BaseModel):
     is_default: bool = False
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedPrompt:
+    """Prompt text plus stable, content-free provenance for diagnostics."""
+
+    content: str
+    name: str | None
+    source: Literal["named", "default", "disk-seed", "native"]
+    content_hash: str
+
+    @classmethod
+    def create(
+        cls,
+        content: str,
+        *,
+        name: str | None,
+        source: Literal["named", "default", "disk-seed", "native"],
+    ) -> ResolvedPrompt:
+        return cls(
+            content=content,
+            name=name,
+            source=source,
+            content_hash=hashlib.sha256(content.encode()).hexdigest(),
+        )

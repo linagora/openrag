@@ -15,11 +15,12 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Awaitable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from core.models.retrieval_trace import TraceRemovalReason
 from core.retrieval.pipeline import _rerank_chunks, _safe_trace, _with_removal_reasons
+from core.retrieval.plan import ResolvedRetrievalPlan
 from core.retrieval.retriever import _expand_with_related_chunks
 from core.retrieval.rrf import rrf_reranking
 from core.retrieval.searcher import file_id_restriction
@@ -51,20 +52,6 @@ logger = get_logger()
 
 def _chunk_key(c: Chunk):
     return c.id or id(c)
-
-
-@dataclass(frozen=True, slots=True)
-class ResolvedRetrievalPlan:
-    """The pipelines a request retrieves with, and the description of the settings they were built from.
-
-    *vector_fields* maps each concrete partition to the vector field it is
-    searched on, read from the same partition settings as the pipelines.
-    """
-
-    groups: tuple[PipelineGroup, ...]
-    public_configuration: dict[str, object]
-    configuration_fingerprint: str
-    vector_fields: dict[str, str | None]
 
 
 class RetrievalService:
@@ -814,4 +801,4 @@ class RetrievalService:
         return fused
 
 
-__all__ = ["ResolvedRetrievalPlan", "RetrievalService"]
+__all__ = ["RetrievalService"]

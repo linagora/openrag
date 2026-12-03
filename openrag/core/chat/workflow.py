@@ -10,14 +10,13 @@ of how the workflow finds the sources. The ``classic`` graph
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
     from core.llm.llm import LLM
     from core.models.chat import ChatOptions
     from core.models.preset import PartitionConfig
-    from services.orchestrators.answer_service import PreparedAnswer
 
 #: Builds the client's source entries from the documents and the web results
 #: the answer is given (``api.routers.user.chat``: request-bound links).
@@ -50,10 +49,30 @@ class ChatRequest:
     max_prompt_tokens: int | None = None
 
 
+@dataclass
+class PreparedAnswer:
+    """What the answering step (``AnswerService``) needs once the sources are known."""
+
+    #: The request body as the model gets it: ``messages`` for chat, ``prompt`` for completions.
+    payload: dict
+    #: The source links presented to the model, numbered as in the prompt.
+    sources: list
+    #: Every retrieved source, when the request asked for ``include_all_retrieved_sources``.
+    all_sources: list | None = None
+    include_all_retrieved: bool = False
+    #: The prompt asked the model to report its sources with a ``[Sources: N]`` tag.
+    citation_protocol_active: bool = False
+    retry_empty_response: bool = True
+    #: Added to ``extra`` as they are, e.g. ``{"attachments": [...]}``.
+    extra_fields: dict = field(default_factory=dict)
+    #: Called once the answer is complete; its result is added to ``extra`` (the retrieval trace).
+    finish_trace: Callable[[], dict] | None = None
+
+
 class ChatWorkflow(Protocol):
     """Finds a chat request's sources and prepares what ``AnswerService`` answers from."""
 
     async def prepare(self, request: ChatRequest) -> PreparedAnswer: ...
 
 
-__all__ = ["ChatRequest", "ChatWorkflow", "PrepareSources"]
+__all__ = ["ChatRequest", "ChatWorkflow", "PrepareSources", "PreparedAnswer"]

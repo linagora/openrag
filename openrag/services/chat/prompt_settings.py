@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING
 from core.chat.budget import fit_sources
 from core.utils.logging import get_logger
 from core.utils.text import get_num_tokens
-from services.orchestrators.partition_service import PartitionService
 
 if TYPE_CHECKING:
     from core.config.root import Settings
@@ -67,8 +66,7 @@ class PartitionPromptSettings:
             explicit = [
                 cfg.chat_history_depth
                 for name in partition
-                if (cfg := PartitionService.lookup_cached_config(configs, name)) is not None
-                and cfg.chat_history_depth > 0
+                if (cfg := configs.get(name)) is not None and cfg.chat_history_depth > 0
             ]
             if explicit:
                 return max(explicit)
@@ -89,9 +87,7 @@ class PartitionPromptSettings:
         if partition and configs:
             names = list(configs) if "all" in partition else partition
             top_ns = [
-                cfg.retrieval.effective_top_n(default)
-                for name in names
-                if (cfg := PartitionService.lookup_cached_config(configs, name)) is not None
+                cfg.retrieval.effective_top_n(default) for name in names if (cfg := configs.get(name)) is not None
             ]
             if top_ns:
                 return max(top_ns)
@@ -132,7 +128,7 @@ class PartitionPromptSettings:
         """
         if not partition or "all" in partition or len(partition) != 1:
             return None
-        cfg = PartitionService.lookup_cached_config(configs, partition[0])
+        cfg = configs.get(partition[0])
         if cfg is None:
             return None
         return getattr(cfg, "generation_prompt_names", {}).get(prompt_type)

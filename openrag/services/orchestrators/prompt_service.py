@@ -15,15 +15,13 @@ user's prompt name ahead of the partition's without changing this signature.
 
 from __future__ import annotations
 
-import hashlib
 import string
-from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from core.config.infrastructure import _DEFAULT_PROMPTS_DIR
-from core.models.prompt import RETIRED_PROMPT_TYPES, Prompt, PromptType
+from core.models.prompt import RETIRED_PROMPT_TYPES, Prompt, PromptType, ResolvedPrompt
 from core.prompts.template_loader import load_template_by_key
 from core.utils.exceptions import ConfigError, NotFoundError, ServiceUnavailableError, ValidationError
 from core.utils.logging import get_logger
@@ -38,31 +36,6 @@ if TYPE_CHECKING:
     from services.orchestrators.preset_service import PresetService
 
 logger = get_logger()
-
-
-@dataclass(frozen=True, slots=True)
-class ResolvedPrompt:
-    """Prompt text plus stable, content-free provenance for diagnostics."""
-
-    content: str
-    name: str | None
-    source: Literal["named", "default", "disk-seed", "native"]
-    content_hash: str
-
-    @classmethod
-    def create(
-        cls,
-        content: str,
-        *,
-        name: str | None,
-        source: Literal["named", "default", "disk-seed", "native"],
-    ) -> ResolvedPrompt:
-        return cls(
-            content=content,
-            name=name,
-            source=source,
-            content_hash=hashlib.sha256(content.encode()).hexdigest(),
-        )
 
 
 _VALID_TYPES = frozenset(t.value for t in PromptType)

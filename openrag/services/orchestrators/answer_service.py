@@ -11,7 +11,6 @@ the pure functions of ``core.chat.answer``.
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from core.chat.answer import (
@@ -27,29 +26,10 @@ from core.utils.logging import get_logger
 from core.utils.source_filtering import extract_and_strip_sources_block, stream_with_source_filtering
 
 if TYPE_CHECKING:
+    from core.chat.workflow import PreparedAnswer
     from core.llm.llm import LLM
 
 logger = get_logger()
-
-
-@dataclass
-class PreparedAnswer:
-    """What the answering step needs once the sources are known."""
-
-    #: The request body as the model gets it: ``messages`` for chat, ``prompt`` for completions.
-    payload: dict
-    #: The source links presented to the model, numbered as in the prompt.
-    sources: list
-    #: Every retrieved source, when the request asked for ``include_all_retrieved_sources``.
-    all_sources: list | None = None
-    include_all_retrieved: bool = False
-    #: The prompt asked the model to report its sources with a ``[Sources: N]`` tag.
-    citation_protocol_active: bool = False
-    retry_empty_response: bool = True
-    #: Added to ``extra`` as they are, e.g. ``{"attachments": [...]}``.
-    extra_fields: dict = field(default_factory=dict)
-    #: Called once the answer is complete; its result is added to ``extra`` (the retrieval trace).
-    finish_trace: Callable[[], dict] | None = None
 
 
 class AnswerService:
@@ -190,4 +170,4 @@ class AnswerService:
         return resp
 
 
-__all__ = ["AnswerService", "PreparedAnswer"]
+__all__ = ["AnswerService"]

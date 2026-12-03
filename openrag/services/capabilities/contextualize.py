@@ -16,6 +16,7 @@ from enum import Enum
 from typing import TYPE_CHECKING
 
 from core.chat.history import latest_user_query
+from core.models.prompt import ResolvedPrompt
 from core.models.query import Query, SearchQueries
 from core.models.retrieval_trace import (
     ContextualizationTrace,
@@ -27,8 +28,6 @@ from core.models.retrieval_trace import (
 from core.prompts.query_contextualizer import build_contextualizer_messages, parse_search_queries
 from core.retrieval.trace import RetrievalTraceBuilder
 from core.utils.logging import get_logger
-from services.orchestrators.partition_service import PartitionService
-from services.orchestrators.prompt_service import ResolvedPrompt
 
 if TYPE_CHECKING:
     from core.config.root import Settings
@@ -83,7 +82,7 @@ class QueryContextualizer:
         """
         if not partitions or "all" in partitions or len(partitions) != 1 or not configs:
             return None
-        cfg = PartitionService.lookup_cached_config(configs, partitions[0])
+        cfg = configs.get(partitions[0])
         if cfg is None:
             return None
         return getattr(getattr(cfg, "retrieval", None), "query_contextualizer_prompt_name", None)

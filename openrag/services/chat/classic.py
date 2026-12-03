@@ -23,6 +23,7 @@ from core.chat.budget import fit_prompt
 from core.chat.history import history_window, latest_user_query, sanitize_messages, split_leading_system_prompt
 from core.chat.routing import resolve_route
 from core.chat.smalltalk import CasualMessagePolicy, acknowledgement_language, classify_latest_message
+from core.chat.workflow import PreparedAnswer
 from core.models.query import Query, SearchQueries
 from core.models.retrieval_trace import ContextualizationTrace
 from core.prompts import (
@@ -39,11 +40,11 @@ from core.retrieval.trace import RetrievalDiagnosticsContext, RetrievalTraceBuil
 from core.utils.exceptions import ContextWindowExceededError, ValidationError
 from core.utils.text import get_num_tokens
 from services.capabilities.contextualize import mark_fallback, record_bypass, record_contextualization, record_not_run
-from services.orchestrators.answer_service import PreparedAnswer
 
 if TYPE_CHECKING:
     from core.chat.routing import Route
     from core.chat.state import ClassicState
+    from core.chat.workflow import ChatRequest
     from core.config.root import Settings
     from core.llm.llm import LLM
     from core.models.chat import ChatOptions
@@ -54,7 +55,6 @@ if TYPE_CHECKING:
     from services.capabilities.summarize import Summarizer
     from services.capabilities.web_search import WebSearch
     from services.chat.prompt_settings import PartitionPromptSettings
-    from services.chat.workflow import ChatRequest
     from services.orchestrators.prompt_service import PromptService
     from services.orchestrators.retrieval_service import RetrievalService
 

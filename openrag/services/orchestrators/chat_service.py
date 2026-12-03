@@ -8,7 +8,7 @@ This module finds the sources and renders them into the prompt;
 ``AnswerService`` (``answer_service.py``) then calls the model, strips the
 ``[Sources: N]`` tag, retries an empty answer and builds ``extra``, the same
 way for ``chat``, ``chat_stream`` and ``complete``. Every chat request runs a
-workflow (``services.chat.workflow``): today the ``classic`` graph
+workflow (``core.chat.workflow``): today the ``classic`` graph
 (``services.chat.classic.ClassicWorkflow``), whose steps settle the history
 window and the scope, then call the capabilities in ``services.capabilities``:
 the contextualized queries, the documents and web results, the map-reduce
@@ -44,6 +44,7 @@ from typing import TYPE_CHECKING, NamedTuple
 from core.chat.budget import fit_prompt
 from core.chat.routing import Route
 from core.chat.scope import Scope
+from core.chat.workflow import ChatRequest, ChatWorkflow, PreparedAnswer, PrepareSources
 from core.models.chat import ChatOptions
 from core.models.preset import resolve_partition_chat_llm
 from core.models.query import Query, SearchQueries
@@ -52,8 +53,6 @@ from core.retrieval.date_order import order_chunks_by_date
 from core.utils.exceptions import ContextWindowExceededError
 from core.utils.logging import get_logger
 from core.utils.text import get_num_tokens
-from services.chat.workflow import ChatRequest, ChatWorkflow, PrepareSources
-from services.orchestrators.answer_service import PreparedAnswer
 
 if TYPE_CHECKING:
     from core.config.root import Settings

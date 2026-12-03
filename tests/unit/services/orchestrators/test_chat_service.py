@@ -20,6 +20,7 @@ import pytest
 import services.chat.classic as classic_steps
 import services.orchestrators.chat_service as qs
 from core.chat import smalltalk
+from core.chat.workflow import ChatRequest
 from core.config import load_config
 from core.config.retrieval_pipeline import RetrievalPipelineConfig
 from core.models.chat import ChatOptions
@@ -29,7 +30,6 @@ from core.models.workspace import WorkspaceScope
 from core.prompts import EMPTY_CONTEXT_MESSAGE
 from core.utils.exceptions import ContextWindowExceededError, WorkspaceNotFoundError
 from di.chat import create_chat_service
-from services.chat.workflow import ChatRequest
 from services.orchestrators.chat_service import ChatService
 
 # Real prompt-template config (dir + key->filename mapping) so ChatService

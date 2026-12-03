@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 
 import pytest
-from services.orchestrators.answer_service import AnswerService, PreparedAnswer
+from core.chat.workflow import PreparedAnswer
+from services.orchestrators.answer_service import AnswerService
 
 
 class FakeLLM:
