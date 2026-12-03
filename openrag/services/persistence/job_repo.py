@@ -266,6 +266,11 @@ class PgJobRepository(JobRepository):
                 job.priority,
             )
             if replace:
+                file_exists = await conn.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM files WHERE partition_name = $1 AND file_id = $2)",
+                    job.partition,
+                    job.file_id,
+                )
                 superseded = await conn.fetch(
                     """
                     UPDATE jobs
@@ -293,7 +298,7 @@ class PgJobRepository(JobRepository):
                     job.file_id,
                     job.user_id,
                 )
-                if not superseded_ids and not shared_existing_slot:
+                if not superseded_ids and not file_exists and not shared_existing_slot:
                     grant = await self._user_repo.try_reserve_file_slot(
                         job.user_id, job.id, default_quota=default_quota, _connection=conn
                     )
@@ -317,6 +322,7 @@ class PgJobRepository(JobRepository):
                         job.id,
                         job.user_id,
                         default_quota,
+                        file_exists=file_exists,
                         shared_existing_slot=shared_existing_slot,
                     )
                     if grant is FileSlotGrant.DENIED:
