@@ -18,10 +18,10 @@ export interface Release {
  * dialog content are derived from it.
  */
 export const releaseNotes: Release = {
-  version: "2.3.6",
-  date: "2026-11-30",
+  version: "2.3.7",
+  date: "2026-12-02",
   summary:
-    "OpenRAG 2.3.6 indexes OpenDocument files (.odt, .odp) and legacy Excel workbooks (.xls), adds workspaces to the admin console, and makes large files, file quotas and the bundled proxy more reliable.",
+    "OpenRAG 2.3.7 has the same features as 2.3.6: it indexes OpenDocument files (.odt, .odp) and legacy Excel workbooks (.xls), adds workspaces to the admin console, and makes large files, file quotas and the bundled proxy more reliable. It also ships additional fixes for the bundled reranker and Chainlit workspaces.",
 
   newFeatures: [
     "Workspaces can be created and managed in the admin console, and a chat can be scoped to one.",
@@ -30,9 +30,11 @@ export const releaseNotes: Release = {
     "Large files no longer fail when their chunks are written to Milvus, and file quotas hold when several uploads arrive at once.",
     "The Jobs page shows running jobs' stage in every tab, and a partial batch upload keeps its failed files listed.",
     "A chat message or file containing a very long unbroken run of characters no longer slows down the API for other requests.",
+    "Fixed in 2.3.7: with Docker Compose, the bundled reranker loads its default model at a revision Infinity 0.0.77 can read, so it starts again after downloading the model. RERANKER_REVISION picks another revision. On Kubernetes, see the 2.3.7 section of the upgrade guide.",
+    "Fixed in 2.3.7: Chainlit no longer reports a workspace loading error for partitions created before partition names were restricted. Such partitions cannot hold workspaces, so the selector skips them.",
   ],
   breakingChange: {
-    title: "Docker Compose: recreate the network and check credentials before upgrading",
+    title: "From 2.3.5 or earlier: recreate the Docker Compose network and check credentials",
     description:
       "Compose now trusts only the bundled admin UI proxy for forwarded client addresses, which requires recreating the project network once. Service credentials are checked before PostgreSQL, MinIO and Milvus start: an empty one stops the service, a published or too short one stops it unless ALLOW_INSECURE_SECRETS=true. Compose reads the API's environment file from OPENRAG_ENV_FILE and ignores SHARED_ENV. The default similarity threshold is now 0.2. Every Chainlit user logs in again once after the upgrade.",
     action:
