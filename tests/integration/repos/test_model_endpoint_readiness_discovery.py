@@ -50,7 +50,7 @@ async def test_discovery_follows_only_defaults_and_references_used_by_partitions
         (names["context"], "llm", False),
         (names["metadata"], "llm", False),
         (names["topic"], "llm", False),
-        (names["unused"], "llm", False),
+        (names["unused"], "reranker", False),
     ]
     preset_rows = [
         (
@@ -67,10 +67,11 @@ async def test_discovery_follows_only_defaults_and_references_used_by_partitions
         (
             names["retrieval-preset"],
             "retrieval",
+            # A retrieval preset's `llm` (its retriever's, removed in 2.4.0) names no endpoint.
             {"llm": names["retrieval"], "reranker": names["reranker"]},
         ),
-        (names["unused-preset"], "retrieval", {"llm": names["unused"]}),
-        (names["broken-endpoint-preset"], "retrieval", {"llm": names["missing"]}),
+        (names["unused-preset"], "retrieval", {"reranker": names["unused"]}),
+        (names["broken-endpoint-preset"], "retrieval", {"reranker": names["missing"]}),
     ]
     partition_rows = [
         (
@@ -140,16 +141,16 @@ async def test_discovery_follows_only_defaults_and_references_used_by_partitions
                 assert {
                     ("embedder", names["embedder"]),
                     ("llm", names["chat"]),
-                    ("llm", names["retrieval"]),
                     ("reranker", names["reranker"]),
                     ("vlm", names["vlm"]),
                     ("stt", names["stt"]),
                     ("llm", names["context"]),
                     ("llm", names["metadata"]),
                     ("llm", names["topic"]),
-                    ("llm", names["missing"]),
+                    ("reranker", names["missing"]),
                 } <= identities
-                assert ("llm", names["unused"]) not in identities
+                assert ("llm", names["retrieval"]) not in identities
+                assert ("reranker", names["unused"]) not in identities
                 assert ("embedder", "default") not in identities
                 assert next(target for target in result.targets if target.provider == names["missing"]).config is None
                 assert ("indexation_preset", names["deleted-preset"]) in {

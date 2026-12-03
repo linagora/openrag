@@ -630,9 +630,9 @@ async def test_rename_embedder_cascades_to_partitions_embedder_only():
 
 
 @pytest.mark.asyncio
-async def test_rename_llm_cascades_to_chat_llm_and_both_preset_types():
-    """Renaming an LLM endpoint must update `partitions.chat_llm`, the
-    retrieval preset's `llm` key, and every indexation-preset LLM field."""
+async def test_rename_llm_cascades_to_chat_llm_and_the_indexation_preset_fields():
+    """Renaming an LLM endpoint must update `partitions.chat_llm` and every
+    indexation-preset LLM field. A retrieval preset has no `llm` since 2.4.0."""
     from services.persistence.model_endpoint_repo import PgModelEndpointRepository
 
     pool = _FakePool()
@@ -649,11 +649,10 @@ async def test_rename_llm_cascades_to_chat_llm_and_both_preset_types():
     assert p == ("old-llm", "new-llm")
 
     preset_updates = [(q, p) for q, p in queries if "pipeline_presets" in q]
-    # retrieval.llm + indexation.{contextualization_llm, metadata_extraction_llm, topic_tagging_llm}
-    assert len(preset_updates) == 4
+    # indexation.{contextualization_llm, metadata_extraction_llm, topic_tagging_llm}
+    assert len(preset_updates) == 3
     keys_by_preset_type = {(p[2], p[3]) for _, p in preset_updates}
     assert keys_by_preset_type == {
-        ("retrieval", "llm"),
         ("indexation", "contextualization_llm"),
         ("indexation", "metadata_extraction_llm"),
         ("indexation", "topic_tagging_llm"),
@@ -1227,7 +1226,7 @@ async def test_delete_clears_preset_selections_naming_the_endpoint():
 
 @pytest.mark.asyncio
 async def test_delete_clears_every_preset_key_for_multi_key_types():
-    """An 'llm' endpoint is referenced by several preset keys across both types."""
+    """An 'llm' endpoint is referenced by several indexation-preset keys; a retrieval preset has none since 2.4.0."""
     from services.persistence.model_endpoint_repo import PgModelEndpointRepository
 
     pool = _FakePool()
@@ -1239,7 +1238,6 @@ async def test_delete_clears_every_preset_key_for_multi_key_types():
 
     cleared = {p[0] for q, p in pool.conn.executed if "config - $1::text" in q}
     assert cleared == {
-        "llm",
         "contextualization_llm",
         "metadata_extraction_llm",
         "topic_tagging_llm",

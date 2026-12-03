@@ -131,7 +131,7 @@ class PresetService:
                 # config load via ChunkerConfig's bounds; a bad CHUNKER *name* is
                 # an unvalidated string here but fails fast at chunker build — this
                 # call is defense-in-depth over both.)
-                self._validate_config(preset_type, finalized)
+                finalized = self._validate_config(preset_type, finalized)
                 await self._repo.upsert(name, preset_type, finalized)
                 logger.info(f"Seeded default {preset_type} preset '{name}'.")
 
@@ -259,7 +259,7 @@ class PresetService:
                 status_code=409,
                 code="PRESET_EXISTS",
             )
-        self._validate_config(preset_type, config)
+        config = self._validate_config(preset_type, config)
         result = await self._repo.upsert(name, preset_type, config)
         await self.load_all()
         return result
@@ -295,7 +295,7 @@ class PresetService:
         new_config: dict | None = fields.pop("config", None)  # type: ignore[assignment]
 
         if new_config is not None:
-            self._validate_config(preset_type, new_config)
+            new_config = self._validate_config(preset_type, new_config)
 
         effective_config = new_config if new_config is not None else existing["config"]
         effective_name = name
@@ -343,15 +343,22 @@ class PresetService:
     # Validation
     # ------------------------------------------------------------------
 
-    def _validate_config(self, preset_type: str, config: dict[str, Any]) -> None:
-        """Instantiate the Pydantic pipeline model to validate the config dict."""
+    def _validate_config(self, preset_type: str, config: dict[str, Any]) -> dict[str, Any]:
+        """Validate *config* with the preset type's Pydantic model; return the config to store.
+
+        A retrieval preset is stored as the model's dump of the fields the
+        request set. A key the model doesn't have is dropped, not written
+        back: the removed retrievers' ``type``, ``llm``, ``hyde_prompt_name``
+        and ``multi_query_prompt_name`` among them, which the 2.4.0 migration
+        cleared. An indexation preset is stored as sent.
+        """
         indexation_model: IndexationPipelineConfig | None = None
         try:
             match preset_type:
                 case "indexation":
                     indexation_model = IndexationPipelineConfig(**config)
                 case "retrieval":
-                    RetrievalPipelineConfig(**config)
+                    config = RetrievalPipelineConfig(**config).model_dump(mode="json", exclude_unset=True)
         except Exception as exc:
             raise ValidationError(f"Invalid {preset_type} preset config: {exc}") from exc
 
@@ -363,6 +370,7 @@ class PresetService:
         # preset, so a bad env value now reaches this seed instead of being ignored.
         if indexation_model is not None:
             self._ensure_chunker_registered(indexation_model.chunking.name)
+        return config
 
     @staticmethod
     def _ensure_chunker_registered(name: str) -> None:
