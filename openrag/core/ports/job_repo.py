@@ -107,6 +107,7 @@ class JobRepository(ABC):
         """Recover expired claims and clean terminal queue resources."""
 
     @abstractmethod
+    @abstractmethod
     async def claim_terminal_queue_callbacks(
         self, *, owner: str, limit: int, lease_seconds: int = 60
     ) -> list[QueueCallbackDelivery]:
@@ -117,6 +118,44 @@ class JobRepository(ABC):
         self, *, job_id: str, owner: str, delivered: bool, max_attempts: int = 10
     ) -> bool:
         """Record callback delivery or release the claim for a bounded retry."""
+
+    @abstractmethod
+    async def cancel_queue_job(self, job_id: str) -> str | None:
+        """Cancel a queued job or request cancellation of its live attempt.
+
+        Returns ``cancelled`` for an immediately settled queued job,
+        ``requested`` for a live attempt, ``terminal`` for an already settled
+        queue job, or ``None`` when the ID is not a queue job.
+        """
+
+    @abstractmethod
+    async def cancel_file_queue_jobs(
+        self, *, partition: str, file_id: str, delete_holder_id: str, ttl_seconds: float
+    ) -> str:
+        """Take over a file fence and cancel/request cancellation for its jobs.
+
+        Returns ``acquired`` when the delete fence is held, ``busy`` when a
+        different delete or metadata operation owns it, or ``missing`` when
+        the partition no longer exists.
+        """
+
+    @abstractmethod
+    async def cancel_partition_queue_jobs(self, connection: Any, partition: str) -> None:
+        """Cancel queued queue jobs and flag running ones in a partition transaction."""
+
+    @abstractmethod
+    async def claim_external_cleanups(
+        self, *, owner: str, limit: int, kinds: Sequence[str] | None = None, lease_seconds: int = 300
+    ) -> list[dict[str, Any]]:
+        """Lease exact external cleanup targets for replay by one process."""
+
+    @abstractmethod
+    async def complete_external_cleanup(self, *, cleanup_id: int, owner: str) -> bool:
+        """Delete a cleanup handoff after its external effect succeeds."""
+
+    @abstractmethod
+    async def retry_external_cleanup(self, *, cleanup_id: int, owner: str) -> bool:
+        """Make a failed cleanup handoff available for a later sweep."""
 
     @abstractmethod
     async def upsert_job(self, job: IndexationJob) -> IndexationJob:

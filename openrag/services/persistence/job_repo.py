@@ -216,6 +216,14 @@ class PgJobRepository(JobRepository):
                     return existing.model_copy(update={"payload": None})
                 raise ConflictError("The job ID belongs to a different submission.", code="INDEXING_JOB_ID_CONFLICT")
 
+            partition_exists = await conn.fetchval(
+                "SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE", job.partition
+            )
+            if not partition_exists:
+                raise OpenRAGError(
+                    "The target partition no longer exists.", code="PARTITION_NOT_FOUND", status_code=404
+                )
+
             if max_unfinished_per_user is not None:
                 # Hold the lock until commit so the next submission counts
                 # this job, including when quota admission takes no row lock.
@@ -293,13 +301,21 @@ class PgJobRepository(JobRepository):
                            SELECT 1 FROM files f
                             WHERE f.partition_name = $1 AND f.file_id = $2 AND f.indexed_by_job = jobs.id
                        )
-                    RETURNING id
+                    RETURNING id, partition, file_id, object_key
                     """,
                     job.partition,
                     job.file_id,
                     job.id,
                 )
                 superseded_ids = [old_job["id"] for old_job in superseded]
+                for old_job in superseded:
+                    await self._record_uploaded_object_cleanup(
+                        conn,
+                        job_id=old_job["id"],
+                        partition=old_job["partition"],
+                        file_id=old_job["file_id"],
+                        object_key=old_job["object_key"],
+                    )
                 file_exists = await conn.fetchval(
                     "SELECT EXISTS (SELECT 1 FROM files WHERE partition_name = $1 AND file_id = $2)",
                     job.partition,
@@ -348,6 +364,309 @@ class PgJobRepository(JobRepository):
                     if grant is FileSlotGrant.DENIED:
                         raise AuthError("The user has reached their file quota.", code="FILE_QUOTA_EXCEEDED")
             return self._row_to_job(row).model_copy(update={"payload": None})
+
+    @staticmethod
+    async def _record_external_cleanup(
+        connection: asyncpg.Connection,
+        *,
+        kind: str,
+        dedupe_key: str,
+        target: dict[str, Any],
+        job_id: str | None = None,
+        partition: str | None = None,
+        file_id: str | None = None,
+        attempt: int | None = None,
+        collection: str | None = None,
+    ) -> None:
+        await connection.execute(
+            """
+            INSERT INTO queue_external_cleanups (
+                kind, dedupe_key, job_id, partition_name, file_id, attempt,
+                collection_name, target
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)
+            ON CONFLICT (dedupe_key) DO NOTHING
+            """,
+            kind,
+            dedupe_key,
+            job_id,
+            partition,
+            file_id,
+            attempt,
+            collection,
+            target,
+        )
+
+    @classmethod
+    async def _record_uploaded_object_cleanup(
+        cls,
+        connection: asyncpg.Connection,
+        *,
+        job_id: str | None,
+        partition: str | None,
+        file_id: str | None,
+        object_key: str | None,
+    ) -> None:
+        if not object_key:
+            return
+        await cls._record_external_cleanup(
+            connection,
+            kind="uploaded_object",
+            dedupe_key=f"uploaded-object:{job_id or ''}:{object_key}",
+            target={"object_key": object_key},
+            job_id=job_id,
+            partition=partition,
+            file_id=file_id,
+        )
+
+    @classmethod
+    async def _record_staged_vector_cleanup(
+        cls,
+        connection: asyncpg.Connection,
+        *,
+        job_id: str,
+        partition: str,
+        file_id: str,
+        attempt: int,
+    ) -> None:
+        if attempt < 1:
+            return
+        from services.workers.stages.store import INDEXING_ATTEMPT_METADATA_KEY, INDEXING_TASK_ID_METADATA_KEY
+
+        await cls._record_external_cleanup(
+            connection,
+            kind="staged_vectors",
+            dedupe_key=f"staged-vectors:{job_id}:{attempt}",
+            target={
+                "partition": partition,
+                "file_id": file_id,
+                INDEXING_TASK_ID_METADATA_KEY: job_id,
+                INDEXING_ATTEMPT_METADATA_KEY: attempt,
+            },
+            job_id=job_id,
+            partition=partition,
+            file_id=file_id,
+            attempt=attempt,
+            collection="default",
+        )
+
+    async def cancel_queue_job(self, job_id: str) -> str | None:
+        """Cancel queued work immediately or set the live attempt's cancel flag."""
+        async with self.pool.acquire() as connection, connection.transaction():
+            identity = await connection.fetchrow(
+                "SELECT partition, file_id FROM jobs WHERE id = $1 AND lane IS NOT NULL", job_id
+            )
+            if identity is None:
+                return None
+            partition = await connection.fetchval(
+                "SELECT 1 FROM partitions WHERE partition = $1 FOR UPDATE", identity["partition"]
+            )
+            # Partition deletion may already have removed the parent row. Its
+            # transition is still cancellable, but there can no longer be a
+            # catalog write or a fence owned by this attempt.
+            if partition:
+                await connection.fetchrow(
+                    "SELECT holder_id FROM file_fences WHERE partition_name = $1 AND file_id = $2 FOR UPDATE",
+                    identity["partition"],
+                    identity["file_id"],
+                )
+            row = await connection.fetchrow(
+                "SELECT status, lane, attempt, object_key FROM jobs WHERE id = $1 FOR UPDATE", job_id
+            )
+            if row is None or row["lane"] is None:
+                return None
+            if row["status"] in _TERMINAL_STATUSES:
+                return "terminal"
+            if row["status"] == "SERIALIZING":
+                await connection.execute(
+                    "UPDATE jobs SET cancel_requested = true, updated_at = clock_timestamp() WHERE id = $1 AND status = 'SERIALIZING'",
+                    job_id,
+                )
+                return "requested"
+            if row["status"] != "QUEUED":
+                return "terminal"
+            updated = await connection.fetchrow(
+                """
+                UPDATE jobs
+                   SET status = 'CANCELLED', error_reason = 'cancelled', completed_at = clock_timestamp(),
+                       cancel_requested = false, lease_owner = NULL, lease_expires_at = NULL,
+                       heartbeat_at = NULL, updated_at = clock_timestamp()
+                 WHERE id = $1 AND lane IS NOT NULL AND status = 'QUEUED'
+                RETURNING partition, file_id, object_key, attempt
+                """,
+                job_id,
+            )
+            if updated is None:
+                return "requested"
+            await self._user_repo.release_file_slot(job_id, _connection=connection)
+            await connection.execute("DELETE FROM file_content_claims WHERE claim_token = 'task:' || $1", job_id)
+            if updated["file_id"] is not None:
+                await connection.execute(
+                    "DELETE FROM file_fences WHERE partition_name = $1 AND file_id = $2 AND holder_id = $3",
+                    updated["partition"],
+                    updated["file_id"],
+                    job_id,
+                )
+            await self._record_uploaded_object_cleanup(
+                connection,
+                job_id=job_id,
+                partition=updated["partition"],
+                file_id=updated["file_id"],
+                object_key=updated["object_key"],
+            )
+            return "cancelled"
+
+    async def cancel_file_queue_jobs(
+        self, *, partition: str, file_id: str, delete_holder_id: str, ttl_seconds: float
+    ) -> str:
+        """Atomically hand the file fence to delete and cancel its queued jobs."""
+        async with self.pool.acquire() as connection, connection.transaction():
+            partition_exists = await connection.fetchval(
+                "SELECT 1 FROM partitions WHERE partition = $1 FOR UPDATE", partition
+            )
+            if not partition_exists:
+                return "missing"
+            await self._file_fence_repo.lock_creation(connection, partition, file_id)
+            fence = await connection.fetchrow(
+                "SELECT holder_id, holder_kind FROM file_fences WHERE partition_name = $1 AND file_id = $2 FOR UPDATE",
+                partition,
+                file_id,
+            )
+            if fence is None:
+                await connection.execute(
+                    """INSERT INTO file_fences (partition_name, file_id, holder_kind, holder_id, expires_at)
+                       VALUES ($1, $2, 'delete', $3, clock_timestamp() + make_interval(secs => $4))""",
+                    partition,
+                    file_id,
+                    delete_holder_id,
+                    float(ttl_seconds),
+                )
+            elif fence["holder_kind"] in {"delete", "metadata"} and fence["holder_id"] != delete_holder_id:
+                return "busy"
+            else:
+                await connection.execute(
+                    """UPDATE file_fences SET holder_kind = 'delete', holder_id = $3,
+                               acquired_at = clock_timestamp(),
+                               expires_at = clock_timestamp() + make_interval(secs => $4)
+                         WHERE partition_name = $1 AND file_id = $2""",
+                    partition,
+                    file_id,
+                    delete_holder_id,
+                    float(ttl_seconds),
+                )
+
+            jobs = await connection.fetch(
+                """SELECT id, status, attempt, object_key FROM jobs
+                     WHERE lane IS NOT NULL AND partition = $1 AND file_id = $2
+                       AND status IN ('QUEUED', 'SERIALIZING')
+                     ORDER BY id FOR UPDATE""",
+                partition,
+                file_id,
+            )
+            queued_ids = [job["id"] for job in jobs if job["status"] == "QUEUED"]
+            running_ids = [job["id"] for job in jobs if job["status"] == "SERIALIZING"]
+            if queued_ids:
+                queued = await connection.fetch(
+                    """UPDATE jobs SET status = 'CANCELLED', error_reason = 'deleted',
+                               completed_at = clock_timestamp(), cancel_requested = false,
+                               lease_owner = NULL, lease_expires_at = NULL, heartbeat_at = NULL,
+                               updated_at = clock_timestamp()
+                         WHERE id = ANY($1::text[]) AND status = 'QUEUED'
+                         RETURNING id, partition, file_id, object_key""",
+                    queued_ids,
+                )
+                for job in queued:
+                    await self._user_repo.release_file_slot(job["id"], _connection=connection)
+                    await connection.execute(
+                        "DELETE FROM file_content_claims WHERE claim_token = 'task:' || $1", job["id"]
+                    )
+                    await self._record_uploaded_object_cleanup(
+                        connection,
+                        job_id=job["id"],
+                        partition=job["partition"],
+                        file_id=job["file_id"],
+                        object_key=job["object_key"],
+                    )
+            if running_ids:
+                await connection.execute(
+                    "UPDATE jobs SET cancel_requested = true, updated_at = clock_timestamp() WHERE id = ANY($1::text[]) AND status = 'SERIALIZING'",
+                    running_ids,
+                )
+            return "acquired"
+
+    async def cancel_partition_queue_jobs(self, connection: asyncpg.Connection, partition: str) -> None:
+        """Settle queued jobs before partition cascade and flag any live workers."""
+        jobs = await connection.fetch(
+            """SELECT id, status, partition, file_id, object_key FROM jobs
+                 WHERE lane IS NOT NULL AND partition = $1 AND status IN ('QUEUED', 'SERIALIZING')
+                 ORDER BY id FOR UPDATE""",
+            partition,
+        )
+        queued_ids = [job["id"] for job in jobs if job["status"] == "QUEUED"]
+        running_ids = [job["id"] for job in jobs if job["status"] == "SERIALIZING"]
+        if queued_ids:
+            queued = await connection.fetch(
+                """UPDATE jobs SET status = 'CANCELLED', error_reason = 'deleted',
+                           completed_at = clock_timestamp(), cancel_requested = false,
+                           lease_owner = NULL, lease_expires_at = NULL, heartbeat_at = NULL,
+                           updated_at = clock_timestamp()
+                     WHERE id = ANY($1::text[]) AND status = 'QUEUED'
+                     RETURNING id, partition, file_id, object_key""",
+                queued_ids,
+            )
+            for job in queued:
+                await self._user_repo.release_file_slot(job["id"], _connection=connection)
+                await connection.execute("DELETE FROM file_content_claims WHERE claim_token = 'task:' || $1", job["id"])
+                await self._record_uploaded_object_cleanup(
+                    connection,
+                    job_id=job["id"],
+                    partition=job["partition"],
+                    file_id=job["file_id"],
+                    object_key=job["object_key"],
+                )
+        if running_ids:
+            await connection.execute(
+                "UPDATE jobs SET cancel_requested = true, updated_at = clock_timestamp() WHERE id = ANY($1::text[]) AND status = 'SERIALIZING'",
+                running_ids,
+            )
+
+    async def claim_external_cleanups(
+        self, *, owner: str, limit: int, kinds: Sequence[str] | None = None, lease_seconds: int = 300
+    ) -> list[dict[str, Any]]:
+        if limit < 1 or lease_seconds < 1:
+            raise ValueError("Cleanup batch size and lease must be positive.")
+        return await self.pool.fetch(
+            """WITH selected AS (
+                   SELECT id FROM queue_external_cleanups
+                    WHERE (lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp())
+                      AND ($4::text[] IS NULL OR kind = ANY($4::text[]))
+                    ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED
+               )
+               UPDATE queue_external_cleanups c
+                  SET lease_owner = $2,
+                      lease_expires_at = clock_timestamp() + make_interval(secs => $3)
+                 FROM selected WHERE c.id = selected.id
+               RETURNING c.id, c.kind, c.job_id, c.partition_name, c.file_id,
+                         c.attempt, c.collection_name, c.target""",
+            limit,
+            owner,
+            lease_seconds,
+            list(kinds) if kinds is not None else None,
+        )
+
+    async def complete_external_cleanup(self, *, cleanup_id: int, owner: str) -> bool:
+        deleted = await self.pool.fetchval(
+            "DELETE FROM queue_external_cleanups WHERE id = $1 AND lease_owner = $2 RETURNING 1", cleanup_id, owner
+        )
+        return bool(deleted)
+
+    async def retry_external_cleanup(self, *, cleanup_id: int, owner: str) -> bool:
+        released = await self.pool.fetchval(
+            """UPDATE queue_external_cleanups SET lease_owner = NULL, lease_expires_at = NULL
+                 WHERE id = $1 AND lease_owner = $2 RETURNING 1""",
+            cleanup_id,
+            owner,
+        )
+        return bool(released)
 
     async def claim_jobs(
         self, *, lanes: Sequence[str], limit: int, owner: str, lease_seconds: int
@@ -490,8 +809,14 @@ class PgJobRepository(JobRepository):
                     )
                     pending.remove(candidate)
                     attempted_ids.add(candidate["id"])
-                    # Lock order is file fence, then job row. Delete and settlement
-                    # use the same order, preventing a job/fence lock inversion.
+                    partition_ready = await connection.fetchval(
+                        "SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE SKIP LOCKED",
+                        candidate["partition"],
+                    )
+                    if not partition_ready:
+                        continue
+                    # The partition is locked before the file fence and job row,
+                    # matching catalog commit and delete lock order.
                     fence = await connection.fetchrow(
                         """
                         SELECT holder_id, holder_kind, expires_at <= clock_timestamp() AS expired FROM file_fences
@@ -676,7 +1001,10 @@ class PgJobRepository(JobRepository):
             partition_locked = await connection.fetchval(
                 "SELECT 1 FROM partitions WHERE partition = $1 FOR UPDATE SKIP LOCKED", identity["partition"]
             )
-            if not partition_locked:
+            partition_exists = bool(partition_locked) or await connection.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM partitions WHERE partition = $1)", identity["partition"]
+            )
+            if partition_exists and not partition_locked:
                 return False
             fence = await connection.fetchrow(
                 """
@@ -687,8 +1015,29 @@ class PgJobRepository(JobRepository):
                 identity["partition"],
                 identity["file_id"],
             )
-            if fence is None or fence["holder_id"] != job_id:
+            if fence is None:
+                fence_exists = await connection.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM file_fences WHERE partition_name = $1 AND file_id = $2)",
+                    identity["partition"],
+                    identity["file_id"],
+                )
+                if fence_exists:
+                    return False
+            current = await connection.fetchrow(
+                "SELECT cancel_requested FROM jobs WHERE id = $1 AND lane IS NOT NULL AND status = 'SERIALIZING' FOR UPDATE",
+                job_id,
+            )
+            if current is None:
                 return False
+            cancellation_handoff = status == "CANCELLED" and current["cancel_requested"]
+            if (fence is None or fence["holder_id"] != job_id) and not cancellation_handoff:
+                return False
+            committed = await connection.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM files WHERE partition_name = $1 AND file_id = $2 AND indexed_by_job = $3)",
+                identity["partition"],
+                identity["file_id"],
+                job_id,
+            )
             row = await connection.fetchrow(
                 """
                 UPDATE jobs
@@ -717,13 +1066,31 @@ class PgJobRepository(JobRepository):
             )
             if row is None:
                 return False
+            if status == "CANCELLED" and not committed:
+                await self._record_staged_vector_cleanup(
+                    connection,
+                    job_id=job_id,
+                    partition=identity["partition"],
+                    file_id=identity["file_id"],
+                    attempt=attempt,
+                )
             await self._user_repo.release_file_slot(job_id, _connection=connection)
+            await connection.execute("DELETE FROM file_content_claims WHERE claim_token = 'task:' || $1", job_id)
             await connection.execute(
                 "DELETE FROM file_fences WHERE partition_name = $1 AND file_id = $2 AND holder_id = $3",
                 identity["partition"],
                 identity["file_id"],
                 job_id,
             )
+            if status == "CANCELLED" and not committed:
+                object_key = await connection.fetchval("SELECT object_key FROM jobs WHERE id = $1", job_id)
+                await self._record_uploaded_object_cleanup(
+                    connection,
+                    job_id=job_id,
+                    partition=identity["partition"],
+                    file_id=identity["file_id"],
+                    object_key=object_key,
+                )
             return True
 
     async def sweep_queue_jobs(
@@ -745,7 +1112,7 @@ class PgJobRepository(JobRepository):
 
             expired = await connection.fetch(
                 """
-                SELECT id, partition, file_id, attempt, lease_owner, lease_expires_at AS sweep_at
+                SELECT id, partition, file_id, object_key, attempt, lease_owner, lease_expires_at AS sweep_at
                   FROM jobs
                  WHERE lane IS NOT NULL AND status = 'SERIALIZING'
                    AND lease_expires_at <= clock_timestamp()
@@ -776,29 +1143,30 @@ class PgJobRepository(JobRepository):
                         # cannot resume indexing; only an existing locked row
                         # is transient contention.
                         lost_fence = True
-                    fence = await connection.fetchrow(
-                        """
-                        SELECT holder_id FROM file_fences
-                         WHERE partition_name = $1 AND file_id = $2
-                         FOR UPDATE SKIP LOCKED
-                        """,
-                        candidate["partition"],
-                        candidate["file_id"],
-                    )
-                    if fence is None:
-                        fence_exists = await connection.fetchval(
-                            "SELECT EXISTS (SELECT 1 FROM file_fences WHERE partition_name = $1 AND file_id = $2)",
+                    else:
+                        fence = await connection.fetchrow(
+                            """
+                            SELECT holder_id FROM file_fences
+                             WHERE partition_name = $1 AND file_id = $2
+                             FOR UPDATE SKIP LOCKED
+                            """,
                             candidate["partition"],
                             candidate["file_id"],
                         )
-                        # A locked row is transient contention; a missing row or
-                        # a fence transferred to another operation means this
-                        # expired attempt can no longer safely resume.
-                        if fence_exists:
-                            continue
-                        lost_fence = True
-                    elif fence["holder_id"] != candidate["id"]:
-                        lost_fence = True
+                        if fence is None:
+                            fence_exists = await connection.fetchval(
+                                "SELECT EXISTS (SELECT 1 FROM file_fences WHERE partition_name = $1 AND file_id = $2)",
+                                candidate["partition"],
+                                candidate["file_id"],
+                            )
+                            # A locked row is transient contention; a missing row or
+                            # a fence transferred to another operation means this
+                            # expired attempt can no longer safely resume.
+                            if fence_exists:
+                                continue
+                            lost_fence = True
+                        elif fence["holder_id"] != candidate["id"]:
+                            lost_fence = True
 
                 row = await connection.fetchrow(
                     "SELECT retries_used, max_attempts, cancel_requested FROM jobs WHERE id = $1 AND lane IS NOT NULL AND status = 'SERIALIZING' AND attempt = $2 AND lease_owner = $3 AND lease_expires_at <= clock_timestamp() FOR UPDATE SKIP LOCKED",
@@ -887,6 +1255,24 @@ class PgJobRepository(JobRepository):
 
                 terminal_ids.add(candidate["id"])
                 released_slots += int(await self._user_repo.release_file_slot(candidate["id"], _connection=connection))
+                await connection.execute(
+                    "DELETE FROM file_content_claims WHERE claim_token = 'task:' || $1", candidate["id"]
+                )
+                if terminal_status == "CANCELLED":
+                    await self._record_staged_vector_cleanup(
+                        connection,
+                        job_id=candidate["id"],
+                        partition=candidate["partition"],
+                        file_id=candidate["file_id"],
+                        attempt=candidate["attempt"],
+                    )
+                    await self._record_uploaded_object_cleanup(
+                        connection,
+                        job_id=candidate["id"],
+                        partition=candidate["partition"],
+                        file_id=candidate["file_id"],
+                        object_key=candidate["object_key"],
+                    )
                 if is_cancelled or lost_fence:
                     cancelled += 1
                 else:
@@ -923,6 +1309,7 @@ class PgJobRepository(JobRepository):
                        )
                        OR EXISTS (SELECT 1 FROM file_content_claims c WHERE c.claim_token = 'task:' || j.id)
                        OR EXISTS (SELECT 1 FROM queue_vector_cleanups v WHERE v.job_id = j.id)
+                       OR EXISTS (SELECT 1 FROM queue_external_cleanups x WHERE x.job_id = j.id)
                    )
                  ORDER BY COALESCE(j.completed_at, j.created_at), j.id
                  LIMIT $2
@@ -982,6 +1369,7 @@ class PgJobRepository(JobRepository):
                    AND COALESCE(j.completed_at, j.created_at) < now() - make_interval(secs => $2)
                    AND NOT EXISTS (SELECT 1 FROM file_quota_reservations r WHERE r.id = j.id)
                    AND NOT EXISTS (SELECT 1 FROM queue_vector_cleanups v WHERE v.job_id = j.id)
+                   AND NOT EXISTS (SELECT 1 FROM queue_external_cleanups x WHERE x.job_id = j.id)
                    AND NOT EXISTS (SELECT 1 FROM file_fences f WHERE f.holder_id = j.id)
                    AND NOT EXISTS (SELECT 1 FROM file_content_claims c WHERE c.claim_token = 'task:' || j.id)
                    AND NOT EXISTS (

@@ -19,7 +19,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from core.models.embedder_swap import EmbedderSwapStatus
 from core.ports.partition_repo import PartitionRepository
@@ -304,8 +304,10 @@ class PgPartitionRepository(PartitionRepository):
         self,
         pool_getter: Callable[[], asyncpg.Pool],
         connect: Callable[[], Awaitable[asyncpg.Connection]] | None = None,
+        job_repo: Any = None,
     ) -> None:
         self._pool_getter = pool_getter
+        self._job_repo = job_repo
         # Opens the connection the locks of long jobs live on, outside the pool.
         self._session_locks = _SessionLocks(connect) if connect is not None else None
 
@@ -515,6 +517,38 @@ class PgPartitionRepository(PartitionRepository):
                     counters_adjusted=0,
                 ).debug("Catalog partition deletion accounted")
                 return False
+            if self._job_repo is not None:
+                await self._job_repo.cancel_partition_queue_jobs(conn, name)
+            await conn.execute(
+                """INSERT INTO queue_external_cleanups (
+                       kind, dedupe_key, partition_name, file_id, target
+                   )
+                   SELECT 'uploaded_object', 'catalog-source:' || files.partition_name || ':' || files.file_id,
+                          files.partition_name, files.file_id,
+                          jsonb_build_object('object_key', files.file_metadata ->> 'source')
+                     FROM files
+                    WHERE files.partition_name = $1 AND NULLIF(files.file_metadata ->> 'source', '') IS NOT NULL
+                   ON CONFLICT (dedupe_key) DO NOTHING""",
+                name,
+            )
+            await conn.execute(
+                """INSERT INTO queue_external_cleanups (
+                       kind, dedupe_key, job_id, partition_name, file_id, attempt, collection_name, target
+                   )
+                   SELECT 'staged_vectors',
+                          'staged-vectors:' || indexed_by_job || ':' || indexed_by_attempt,
+                          indexed_by_job, partition_name, file_id, indexed_by_attempt, 'default',
+                          jsonb_build_object(
+                              'partition', partition_name, 'file_id', file_id,
+                              '_openrag_indexing_task_id', indexed_by_job,
+                              '_openrag_indexing_attempt', indexed_by_attempt
+                          )
+                     FROM files
+                    WHERE partition_name = $1
+                      AND indexed_by_job IS NOT NULL AND indexed_by_attempt IS NOT NULL
+                   ON CONFLICT (dedupe_key) DO NOTHING""",
+                name,
+            )
             deleted_rows = await conn.fetch(
                 "DELETE FROM files WHERE partition_name = $1 RETURNING created_by",
                 name,

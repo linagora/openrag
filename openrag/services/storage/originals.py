@@ -106,7 +106,12 @@ class OriginalsCleaner:
             return []
 
     async def delete_unreferenced(
-        self, sources: Iterable[str | None], *, with_sidecars: bool = True, strict: bool = False
+        self,
+        sources: Iterable[str | None],
+        *,
+        with_sidecars: bool = True,
+        strict: bool = False,
+        strict_delete: bool = False,
     ) -> int:
         """Delete each of ``sources`` that no catalog row references. Returns how many of them went.
 
@@ -144,18 +149,18 @@ class OriginalsCleaner:
             extra = [sidecars[source] for source in unreferenced if source in sidecars]
             extra = [sidecar for sidecar in extra if sidecar not in referenced]
             if unreferenced:
-                deleted += await asyncio.to_thread(self._delete_files, unreferenced, extra)
+                deleted += await asyncio.to_thread(self._delete_files, unreferenced, extra, strict_delete)
         return deleted
 
-    def _delete_files(self, sources: list[str], sidecars: list[str]) -> int:
-        deleted = sum(self._delete_file(source) for source in sources)
+    def _delete_files(self, sources: list[str], sidecars: list[str], strict_delete: bool = False) -> int:
+        deleted = sum(self._delete_file(source, strict=strict_delete) for source in sources)
         for sidecar in sidecars:
-            self._delete_file(sidecar)
+            self._delete_file(sidecar, strict=strict_delete)
         if deleted:
             logger.bind(count=deleted).info("Deleted uploaded originals no catalog row references.")
         return deleted
 
-    def _delete_file(self, source: str) -> bool:
+    def _delete_file(self, source: str, *, strict: bool = False) -> bool:
         path = Path(source)
         if not self._is_under_data_dir(path):
             logger.bind(source=source).debug("Not deleting an original outside the data directory.")
@@ -168,6 +173,8 @@ class OriginalsCleaner:
             logger.bind(path=source, error=str(exc)).warning(
                 "Could not delete an uploaded original; it stays until the orphan script removes it."
             )
+            if strict:
+                raise
         return False
 
     def _is_under_data_dir(self, path: Path) -> bool:

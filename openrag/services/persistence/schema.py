@@ -402,6 +402,35 @@ queue_vector_cleanups = Table(
 )
 
 
+# External effects initiated by queue transitions are committed here first so
+# an API or worker process can replay them after a restart. Targets are exact:
+# an uploaded object key, an attempt's staged vectors, or a file/partition's
+# vectors. No FK is intentional because cleanup must survive catalog deletion.
+queue_external_cleanups = Table(
+    "queue_external_cleanups",
+    metadata,
+    Column("id", BigInteger, primary_key=True, autoincrement=True),
+    Column("kind", Text, nullable=False),
+    Column("dedupe_key", Text, nullable=False),
+    Column("job_id", Text),
+    Column("partition_name", Text),
+    Column("file_id", Text),
+    Column("attempt", Integer),
+    Column("collection_name", Text),
+    Column("target", JSONB, nullable=False),
+    Column("lease_owner", Text),
+    Column("lease_expires_at", DateTime(timezone=True)),
+    Column("created_at", DateTime(timezone=True), server_default=text("clock_timestamp()"), nullable=False),
+    CheckConstraint(
+        "kind IN ('uploaded_object', 'staged_vectors')",
+        name="ck_queue_external_cleanups_kind",
+    ),
+    CheckConstraint("jsonb_typeof(target) = 'object'", name="ck_queue_external_cleanups_target"),
+    UniqueConstraint("dedupe_key", name="uq_queue_external_cleanups_dedupe_key"),
+    Index("ix_queue_external_cleanups_claim", "lease_expires_at", "id"),
+)
+
+
 _JOB_STATUS_CHECK = "status IN ({})".format(",".join(f"'{status.value}'" for status in DocumentStatus))
 
 
@@ -827,6 +856,7 @@ __all__ = [
     "partition_embedder_swaps",
     "files",
     "queue_vector_cleanups",
+    "queue_external_cleanups",
     "users",
     "oidc_sessions",
     "partition_memberships",

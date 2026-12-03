@@ -84,6 +84,11 @@ class PgFileFenceRepository(FileFenceRepository):
     async def try_lock_creation(connection: asyncpg.Connection, partition: str, file_id: str) -> bool:
         return await connection.fetchval(f"SELECT pg_try_advisory_xact_lock({_CREATION_LOCK_KEY})", partition, file_id)
 
+    @staticmethod
+    async def lock_creation(connection: asyncpg.Connection, partition: str, file_id: str) -> None:
+        """Serialize creation or takeover when no fence row exists yet."""
+        await connection.execute(f"SELECT pg_advisory_xact_lock({_CREATION_LOCK_KEY})", partition, file_id)
+
     async def _acquire_in_transaction(
         self, connection: asyncpg.Connection, args: tuple[str, str, str, str, float]
     ) -> FileFence:
