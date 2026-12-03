@@ -13,6 +13,7 @@ from core.utils.exceptions import (
     DocumentNotFoundError,
     FileFenceLostError,
     InvalidObjectKeyError,
+    ObjectStoreError,
     OpenRAGError,
     PostgresError,
     ServiceUnavailableError,
@@ -4030,6 +4031,32 @@ async def test_a_copy_that_fails_before_its_row_is_written_deletes_its_object_an
 
     assert set(memory_object_store.objects) == {source_key}
     vector_store.delete_by_filter.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "interruption",
+    [asyncio.CancelledError(), ObjectStoreError("Filesystem error on the copy.")],
+    ids=["cancelled", "failed"],
+)
+@pytest.mark.asyncio
+async def test_a_copy_interrupted_once_its_object_is_written_deletes_it(memory_object_store, interruption) -> None:
+    # A filesystem copy cancelled midway runs to its end in its thread, then
+    # raises: the object is written, and copy_file never learns its key.
+    document_repo = _document_repo()
+    source_key = await _source_row(memory_object_store, document_repo)
+    copy = memory_object_store.copy
+
+    async def copy_then_interrupt(src: str, dst: str) -> Any:
+        await copy(src, dst)
+        raise interruption
+
+    memory_object_store.copy = copy_then_interrupt
+
+    with pytest.raises(type(interruption)):
+        await _copy_into_tenant_b(_copying_dispatcher(memory_object_store, document_repo=document_repo))
+
+    assert set(memory_object_store.objects) == {source_key}
+    document_repo.add_file_to_partition.assert_not_awaited()
 
 
 @pytest.mark.parametrize(

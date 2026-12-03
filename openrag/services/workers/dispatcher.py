@@ -1071,6 +1071,12 @@ class WorkerDispatcher(IndexingDispatcher):
             await store.copy(source_key, key)
         except ObjectNotFoundError:
             return None
+        except BaseException:
+            # A copy cancelled once its object is written (a filesystem copy
+            # runs to its end in a thread) raises before copy_file learns the
+            # key, so the object goes here.
+            await store.discard(key)
+            raise
         return key
 
     async def _discard_copied_original(self, key: str) -> None:

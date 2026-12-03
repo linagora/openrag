@@ -6,7 +6,7 @@ from typing import Any
 
 from core.indexing import validators as core_validators
 from core.models.document import Document
-from core.ports.object_store import ObjectStore
+from core.ports.object_store import ObjectInfo, ObjectStore
 from core.utils import consts, object_keys
 from core.utils.exceptions import ValidationError
 from di.providers import get_config
@@ -114,7 +114,7 @@ async def store_upload(
     # SAVE_UPLOADED_FILES says: a copy of the file would need one.
     original = object_keys.original_key(partition, file_id, upload_id, suffix)
     key = original if keep_original else object_keys.upload_key(upload_id, suffix)
-    info = await store.put_stream(key, _bounded_chunks(file, chunk_size))
+    info = await _put_upload(store, key, file, chunk_size)
     return StoredUpload(key=key, source=store.source_for(key), sha256=info.sha256, size_bytes=info.size)
 
 
@@ -132,8 +132,22 @@ async def store_upload_to_read_once(
     """
     suffix = object_keys.storable_suffix(Document.type_suffix(_upload_basename(file), mimetype))
     key = object_keys.tmp_key(suffix)
-    info = await store.put_stream(key, _bounded_chunks(file, chunk_size))
+    info = await _put_upload(store, key, file, chunk_size)
     return StoredUpload(key=key, source=store.source_for(key), sha256=info.sha256, size_bytes=info.size)
+
+
+async def _put_upload(store: ObjectStore, key: str, file: UploadFile, chunk_size: int) -> ObjectInfo:
+    """Write the body of ``file`` under ``key``, leaving nothing there if the write fails.
+
+    A write cancelled once the store has committed it (a filesystem write
+    runs to its end in a thread) raises with the object stored, and the
+    caller never learns its key: it is discarded here, as ``index_url`` does.
+    """
+    try:
+        return await store.put_stream(key, _bounded_chunks(file, chunk_size))
+    except BaseException:
+        await store.discard(key)
+        raise
 
 
 def _upload_basename(file: UploadFile) -> str:

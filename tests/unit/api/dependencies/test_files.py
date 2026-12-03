@@ -327,6 +327,31 @@ async def test_store_upload_cancelled_mid_body_stores_nothing(tmp_path: Path):
     assert _stored_files(tmp_path / "data") == []
 
 
+@pytest.mark.parametrize("read_once", [False, True], ids=["upload", "read-once"])
+@pytest.mark.asyncio
+async def test_store_upload_cancelled_once_its_object_is_written_leaves_nothing(memory_object_store, read_once):
+    # A filesystem write cancelled during its commit runs to its end in its
+    # thread, then raises: the object is stored, and no caller learns its key.
+    put_stream = memory_object_store.put_stream
+
+    async def write_then_cancel(key, stream, metadata=None):
+        await put_stream(key, stream, metadata)
+        raise asyncio.CancelledError
+
+    memory_object_store.put_stream = write_then_cancel
+    upload = UploadFile(file=io.BytesIO(b"hello world"), filename="report.pdf")
+
+    with pytest.raises(asyncio.CancelledError):
+        if read_once:
+            await files_dep.store_upload_to_read_once(upload, memory_object_store)
+        else:
+            await files_dep.store_upload(
+                upload, memory_object_store, partition="docs", file_id="f1", keep_original=True
+            )
+
+    assert memory_object_store.objects == {}
+
+
 @pytest.mark.parametrize(
     ("filename", "partition", "file_id"),
     [
