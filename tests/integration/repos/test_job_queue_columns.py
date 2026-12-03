@@ -139,6 +139,8 @@ async def test_upgrade_after_metadata_created_columns_and_indexes(migration_data
             "ix_jobs_queue_claim",
             "ix_jobs_queue_running_user",
             "ix_jobs_queue_user_claim",
+            "ix_jobs_queue_partition_turn",
+            "ix_jobs_queue_running_partition",
         }
         await conn.execute(
             "INSERT INTO jobs (id, partition, status, lane) VALUES ('existing', 'default', 'QUEUED', 'cpu')"

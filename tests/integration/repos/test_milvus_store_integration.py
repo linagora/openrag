@@ -765,7 +765,7 @@ async def test_queue_recovers_committed_revision_with_real_stores(
     await postgres_store.pool.execute("UPDATE jobs SET available_at = clock_timestamp() WHERE id = $1", job.id)
     [recovered] = await jobs.claim_jobs(lanes=["cpu"], limit=1, owner="recovery", lease_seconds=90)
     assert recovered.id == job.id
-    assert recovered.retries_used == 0
+    assert recovered.retries_used == 1
     assert not await jobs.settle_job(job_id=job.id, attempt=first.attempt, owner="first", status="FAILED")
     source.unlink()
     tsm.set_state.remote.return_value = False

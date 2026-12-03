@@ -50,7 +50,8 @@ logger = get_logger()
 
 _COLUMNS = (
     "id, partition, file_id, filename, user_id, status, error, error_reason, degraded_stages, stage_tracking_version, "
-    "created_at, updated_at, started_at, completed_at, lane, object_key, attempt, retries_used, max_attempts, "
+    "created_at, updated_at, started_at, completed_at, lane, object_key, attempt, failures, first_failed_at, "
+    "run_alone, error_code, claimed_at, retries_used, max_attempts, "
     "lease_owner, lease_expires_at, heartbeat_at, cancel_requested, available_at, priority, superseded_by"
 )
 _QUALIFIED_COLUMNS = ", ".join(f"jobs.{column}" for column in _COLUMNS.split(", "))
@@ -494,7 +495,12 @@ class PgJobRepository(JobRepository):
                 ),
                 claimed AS (
                     UPDATE jobs j
-                       SET attempt = j.attempt + 1, status = 'SERIALIZING', lease_owner = $6,
+                       SET attempt = j.attempt + 1, claimed_at = grant_time.granted_at,
+                           run_alone = $8 AND NOT EXISTS (
+                               SELECT 1 FROM jobs running
+                                WHERE running.lease_owner = $6 AND running.status = 'SERIALIZING'
+                           ),
+                           status = 'SERIALIZING', lease_owner = $6,
                            lease_expires_at = grant_time.granted_at + make_interval(secs => $7),
                            heartbeat_at = grant_time.granted_at,
                            started_at = COALESCE(j.started_at, grant_time.granted_at),
@@ -554,6 +560,7 @@ class PgJobRepository(JobRepository):
                     _TERMINAL_STATUSES,
                     owner,
                     lease_seconds,
+                    limit == 1,
                 )
                 result = await connection.fetchrow(claim_sql, *args)
                 inserted_fence = False
@@ -883,7 +890,7 @@ class PgJobRepository(JobRepository):
                         lost_fence = True
 
                 row = await connection.fetchrow(
-                    "SELECT retries_used, max_attempts, cancel_requested FROM jobs WHERE id = $1 AND lane IS NOT NULL AND status = 'SERIALIZING' AND attempt = $2 AND lease_owner = $3 AND lease_expires_at <= clock_timestamp() FOR UPDATE SKIP LOCKED",
+                    "SELECT retries_used, failures, run_alone, max_attempts, cancel_requested FROM jobs WHERE id = $1 AND lane IS NOT NULL AND status = 'SERIALIZING' AND attempt = $2 AND lease_owner = $3 AND lease_expires_at <= clock_timestamp() FOR UPDATE SKIP LOCKED",
                     candidate["id"],
                     candidate["attempt"],
                     candidate["lease_owner"],
@@ -903,8 +910,10 @@ class PgJobRepository(JobRepository):
                 # Finalization after a catalog commit consumes the same bounded
                 # retry budget as indexing; otherwise a permanently failing
                 # post-commit step could leave the job non-terminal forever.
-                next_retry = row["retries_used"] + (0 if is_cancelled or lost_fence else 1)
-                is_poisoned = not is_cancelled and not lost_fence and next_retry >= row["max_attempts"]
+                charged = bool(row["run_alone"]) and not is_cancelled and not lost_fence
+                next_failures = row["failures"] + int(charged)
+                next_retry = row["retries_used"] + int(charged)
+                is_poisoned = not is_cancelled and not lost_fence and next_failures >= row["max_attempts"]
                 terminal_status = "CANCELLED" if is_cancelled or lost_fence else "FAILED" if is_poisoned else None
                 terminal_reason = (
                     "cancelled"
@@ -919,6 +928,10 @@ class PgJobRepository(JobRepository):
                     """
                     UPDATE jobs
                        SET status = COALESCE($4::text, 'QUEUED'), retries_used = $5,
+                           failures = failures + $8,
+                           first_failed_at = CASE WHEN $8 = 1 THEN COALESCE(first_failed_at, clock_timestamp())
+                                                  ELSE first_failed_at END,
+                           run_alone = CASE WHEN $4::text IS NULL AND $8 = 0 THEN true ELSE run_alone END,
                            error = CASE WHEN $4::text = 'FAILED' AND $7
                                             THEN 'Queue post-commit recovery exhausted its retry budget.'
                                         WHEN $4::text = 'FAILED' THEN 'Queue lease expired after retry budget was exhausted.'
@@ -960,6 +973,7 @@ class PgJobRepository(JobRepository):
                     next_retry,
                     terminal_reason,
                     committed,
+                    int(charged),
                 )
                 if updated is None:
                     continue
