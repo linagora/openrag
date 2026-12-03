@@ -22,12 +22,23 @@ def _load_app_front(monkeypatch, *, auth_mode: str, module_name: str):
     monkeypatch.setenv("AUTH_TOKEN", "test-token")
     monkeypatch.setenv("AUTH_MODE", auth_mode)
     monkeypatch.setenv("CHAINLIT_AUTH_SECRET", "x" * 32)
+    # Importing app_front replaces the secret with the derived signing key; this
+    # puts both variables back after the test.
+    monkeypatch.delenv("OPENRAG_CHAINLIT_TOKEN_SECRET", raising=False)
     monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **kw: None)
     monkeypatch.syspath_prepend(str(_OPENRAG_RUNTIME_PATH))
 
-    spec = importlib.util.spec_from_file_location(module_name, _FIX_SOURCE)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    from chainlit.config import CodeSettings, config
+
+    saved_code = config.code
+    config.code = CodeSettings(action_callbacks={})
+    try:
+        spec = importlib.util.spec_from_file_location(module_name, _FIX_SOURCE)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module._registered_chainlit_code = config.code
+    finally:
+        config.code = saved_code
     return module
 
 
@@ -111,6 +122,10 @@ async def test_chainlit_forwards_the_complete_message_to_the_shared_streaming_ch
         return [], []
 
     module.cl = SimpleNamespace(user_session=UserSession(), Step=Step, Message=Message)
+    runtime_session = SimpleNamespace(id="shared-chat-policy-test")
+    monkeypatch.setitem(module.user_sessions, runtime_session.id, module.cl.user_session.values)
+    monkeypatch.setattr(module, "get_context", lambda: SimpleNamespace(session=runtime_session))
+    setattr(runtime_session, module._WORKSPACE_RUNTIME_READY_ATTRIBUTE, module._workspace_runtime_state())
     monkeypatch.setattr(module, "AsyncOpenAI", FakeAsyncOpenAI)
     monkeypatch.setattr(module, "_format_sources", capture_sources)
 
@@ -149,26 +164,29 @@ def test_token_mode_keeps_chainlit_password_login(monkeypatch):
     """Token mode keeps manual login while allowing Admin UI handoff."""
     from chainlit.config import config
 
-    monkeypatch.setattr(config.code, "header_auth_callback", None)
-    monkeypatch.setattr(config.code, "password_auth_callback", None)
+    original_code = config.code
 
-    _load_app_front(monkeypatch, auth_mode="token", module_name="app_front_token_mode_test")
+    def existing_callback(_headers):
+        return None
 
-    assert config.code.header_auth_callback is not None
-    assert config.code.password_auth_callback is not None
+    monkeypatch.setattr(original_code, "header_auth_callback", existing_callback)
+
+    module = _load_app_front(monkeypatch, auth_mode="token", module_name="app_front_token_mode_test")
+
+    assert config.code is original_code
+    assert config.code.header_auth_callback is existing_callback
+    assert callable(module._registered_chainlit_code.header_auth_callback)
+    assert callable(module._registered_chainlit_code.password_auth_callback)
 
 
 @pytest.mark.asyncio
 async def test_token_mode_header_auth_accepts_chainlit_handoff_cookie(monkeypatch):
-    from chainlit.config import config
-
-    monkeypatch.setattr(config.code, "header_auth_callback", None)
-    monkeypatch.setattr(config.code, "password_auth_callback", None)
     module = _load_app_front(monkeypatch, auth_mode="token", module_name="app_front_token_handoff_test")
 
     async def fake_load_user_info(_client, api_key):
         assert api_key == "or-user-token"
         return {
+            "id": 12,
             "display_name": "Token User",
             "email": "token@example.test",
             "is_admin": True,
@@ -181,9 +199,12 @@ async def test_token_mode_header_auth_accepts_chainlit_handoff_cookie(monkeypatc
     monkeypatch.setattr(module, "_load_user_info", fake_load_user_info)
     monkeypatch.setattr(module, "_load_openrag_model_ids_for_metadata", fake_load_model_ids)
 
-    user = await config.code.header_auth_callback({"cookie": f"{module.CHAINLIT_TOKEN_COOKIE_NAME}=or-user-token"})
+    user = await module._registered_chainlit_code.header_auth_callback(
+        {"cookie": f"{module.CHAINLIT_TOKEN_COOKIE_NAME}=or-user-token"}
+    )
 
-    assert user.identifier == "Token User"
+    assert user.identifier == "openrag-user:12"
+    assert user.display_name == "Token User"
     assert user.metadata["provider"] == "credentials"
     assert user.metadata["role"] == "admin"
     assert user.metadata[module.OPENRAG_CHAT_PROFILES_METADATA_KEY] == ["openrag-default", "openrag-all"]
@@ -337,6 +358,9 @@ async def test_chat_start_handles_expired_handoff_without_exception_log(monkeypa
     )
     module.logger = logger
     module.cl = SimpleNamespace(user_session=UserSession(), Message=Message)
+    runtime_session = SimpleNamespace(id="chat-start-expired-handoff-test")
+    monkeypatch.setitem(module.user_sessions, runtime_session.id, module.cl.user_session.values)
+    monkeypatch.setattr(module, "get_context", lambda: SimpleNamespace(session=runtime_session))
     monkeypatch.setattr(
         module,
         "_current_openrag_api_key",
@@ -353,7 +377,7 @@ def test_chainlit_user_metadata_keeps_chat_profiles_but_not_bearer(monkeypatch):
     module = _load_app_front(monkeypatch, auth_mode="token", module_name="app_front_profile_metadata_test")
 
     user = module._chainlit_user_from_info(
-        {"display_name": "Token User", "is_admin": False},
+        {"id": 12, "display_name": "Token User", "is_admin": False},
         provider="credentials",
         api_key="or-user-token",
         model_ids=["openrag-default", "openrag-all"],
@@ -363,6 +387,65 @@ def test_chainlit_user_metadata_keeps_chat_profiles_but_not_bearer(monkeypatch):
     assert user.metadata["provider"] == "credentials"
     assert "api_key" not in user.metadata
     assert "or-user-token" not in str(user.metadata)
+
+
+def test_users_sharing_a_display_name_get_distinct_chainlit_identities(monkeypatch):
+    """Chainlit keys persisted users and thread ownership on the identifier.
+
+    Two accounts with the same display name (or email fallback) must never map
+    to the same Chainlit user, or each would read the other's threads.
+    """
+    module = _load_app_front(monkeypatch, auth_mode="token", module_name="app_front_identity_collision_test")
+
+    alice = module._chainlit_user_from_info(
+        {"id": 7, "display_name": "Alice Martin", "is_admin": True}, provider="credentials", api_key="or-alice"
+    )
+    mallory = module._chainlit_user_from_info(
+        {"id": 9, "display_name": "Alice Martin", "is_admin": False}, provider="credentials", api_key="or-mallory"
+    )
+
+    assert alice.identifier == "openrag-user:7"
+    assert mallory.identifier == "openrag-user:9"
+    assert alice.display_name == mallory.display_name == "Alice Martin"
+
+
+def test_stored_api_key_is_only_released_to_the_account_it_was_issued_to(monkeypatch):
+    """The auth handle sits in user metadata, which Chainlit persists and can
+    return in another session; the key behind it must stay with its owner."""
+    module = _load_app_front(monkeypatch, auth_mode="token", module_name="app_front_handle_owner_test")
+    alice = module._chainlit_user_from_info(
+        {"id": 7, "display_name": "Alice"}, provider="credentials", api_key="or-alice"
+    )
+    handle = alice.metadata[module.OPENRAG_AUTH_HANDLE_METADATA_KEY]
+
+    other = SimpleNamespace(identifier="openrag-user:9", metadata={module.OPENRAG_AUTH_HANDLE_METADATA_KEY: handle})
+    legacy = SimpleNamespace(identifier="Alice", metadata={module.OPENRAG_AUTH_HANDLE_METADATA_KEY: handle})
+
+    assert module._openrag_api_key_from_user(alice) == "or-alice"
+    assert module._openrag_api_key_from_user(other) is None
+    assert module._openrag_api_key_from_user(legacy) is None
+
+
+def test_chainlit_user_requires_the_openrag_account_id(monkeypatch):
+    module = _load_app_front(monkeypatch, auth_mode="token", module_name="app_front_identity_requires_id_test")
+
+    assert module._chainlit_user_from_info({"display_name": "No Id"}, provider="credentials", api_key="or-x") is None
+
+
+@pytest.mark.asyncio
+async def test_cookie_login_without_an_account_id_is_refused(monkeypatch):
+    module = _load_app_front(monkeypatch, auth_mode="oidc", module_name="app_front_cookie_requires_id_test")
+
+    async def fake_load_user_info(_client, _api_key):
+        return {"display_name": "No Id"}
+
+    async def fake_load_model_ids(_client, _api_key):
+        return []
+
+    monkeypatch.setattr(module, "_load_user_info", fake_load_user_info)
+    monkeypatch.setattr(module, "_load_openrag_model_ids_for_metadata", fake_load_model_ids)
+
+    assert await module._chainlit_user_from_browser_cookies({"cookie": "openrag_session=session-token"}) is None
 
 
 @pytest.mark.asyncio
@@ -469,6 +552,7 @@ async def test_chainlit_cookie_auth_retries_handoff_after_stale_oidc_session(mon
             response = httpx.Response(stale_status, request=request)
             raise httpx.HTTPStatusError("Unauthorized", request=request, response=response)
         return {
+            "id": 21,
             "display_name": "Handoff User",
             "email": "handoff@example.test",
             "is_admin": False,
@@ -486,7 +570,8 @@ async def test_chainlit_cookie_auth_retries_handoff_after_stale_oidc_session(mon
     )
 
     assert attempts == ["stale-session-token", "handoff-token"]
-    assert user.identifier == "Handoff User"
+    assert user.identifier == "openrag-user:21"
+    assert user.display_name == "Handoff User"
     assert user.metadata["provider"] == "credentials"
     assert user.metadata[module.OPENRAG_CHAT_PROFILES_METADATA_KEY] == ["openrag-handoff", "openrag-all"]
     auth_handle = user.metadata[module.OPENRAG_AUTH_HANDLE_METADATA_KEY]
@@ -991,7 +1076,73 @@ def test_app_front_raises_when_secret_missing(monkeypatch):
     for mod in [m for m in sys.modules if m == "app_front" or m.endswith(".app_front")]:
         sys.modules.pop(mod, None)
 
-    spec = importlib.util.spec_from_file_location("app_front_test", _FIX_SOURCE)
-    module = importlib.util.module_from_spec(spec)
-    with pytest.raises(RuntimeError, match="CHAINLIT_AUTH_SECRET"):
+    from chainlit.config import CodeSettings, config
+
+    saved_code = config.code
+    config.code = CodeSettings(action_callbacks={})
+    try:
+        spec = importlib.util.spec_from_file_location("app_front_test", _FIX_SOURCE)
+        module = importlib.util.module_from_spec(spec)
+        with pytest.raises(RuntimeError, match="CHAINLIT_AUTH_SECRET"):
+            spec.loader.exec_module(module)
+    finally:
+        config.code = saved_code
+
+
+def test_a_chainlit_token_signed_before_account_ids_is_refused(monkeypatch):
+    """Chainlit trusts a token's identifier for 15 days; one from before the upgrade names a display name."""
+    import jwt as pyjwt
+    from chainlit.auth.jwt import create_jwt, decode_jwt
+    from chainlit.user import User
+
+    # What the previous release signed: the operator's secret as it is.
+    legacy = create_jwt_with_secret("x" * 32, identifier="openrag-user:7")
+    _load_app_front(monkeypatch, auth_mode="token", module_name="app_front_token_scheme_test")
+
+    with pytest.raises(pyjwt.InvalidSignatureError):
+        decode_jwt(legacy)
+    current = create_jwt(User(identifier="openrag-user:7", metadata={}))
+    assert decode_jwt(current).identifier == "openrag-user:7"
+
+
+def test_the_derived_signing_key_survives_a_reload(monkeypatch):
+    import os
+
+    module = _load_app_front(monkeypatch, auth_mode="token", module_name="app_front_token_scheme_reload_a")
+    derived = os.environ["CHAINLIT_AUTH_SECRET"]
+    assert derived != "x" * 32
+    module._sign_chainlit_tokens_for_scheme()
+    _load_app_front_keeping_secret(monkeypatch, module_name="app_front_token_scheme_reload_b")
+    assert os.environ["CHAINLIT_AUTH_SECRET"] == derived
+
+
+def create_jwt_with_secret(secret, *, identifier):
+    import os
+
+    from chainlit.auth.jwt import create_jwt
+    from chainlit.user import User
+
+    previous = os.environ.get("CHAINLIT_AUTH_SECRET")
+    os.environ["CHAINLIT_AUTH_SECRET"] = secret
+    try:
+        return create_jwt(User(identifier=identifier, metadata={}))
+    finally:
+        if previous is None:
+            os.environ.pop("CHAINLIT_AUTH_SECRET", None)
+        else:
+            os.environ["CHAINLIT_AUTH_SECRET"] = previous
+
+
+def _load_app_front_keeping_secret(monkeypatch, *, module_name):
+    """Import app_front again in the same process, without resetting the secret."""
+    from chainlit.config import CodeSettings, config
+
+    saved_code = config.code
+    config.code = CodeSettings(action_callbacks={})
+    try:
+        spec = importlib.util.spec_from_file_location(module_name, _FIX_SOURCE)
+        module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
+    finally:
+        config.code = saved_code
+    return module

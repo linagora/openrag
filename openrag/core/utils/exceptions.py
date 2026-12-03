@@ -13,12 +13,16 @@ The hierarchy is organised by concern:
     +-- AuthError
     |   +-- AuthenticationError          (401)
     +-- ValidationError                  (422)
+    |   +-- InvalidDocumentError
     |   +-- AmbiguousWorkspaceError
+    |   +-- InvalidObjectKeyError        (400)
+    |   +-- InvalidByteRangeError        (416)
     +-- NotFoundError                    (404)
     |   +-- DocumentNotFoundError
     |   +-- PartitionNotFoundError
     |   +-- UserNotFoundError
     |   +-- WorkspaceNotFoundError
+    |   +-- ObjectNotFoundError
     +-- ConflictError                    (409)
     +-- QuotaExceededError               (429)
     +-- ServiceUnavailableError          (503)
@@ -30,6 +34,7 @@ The hierarchy is organised by concern:
     +-- StorageError                     (500)
     |   +-- MilvusError
     |   +-- PostgresError
+    |   +-- ObjectStoreError
     +-- EmbeddingError                   (500)
     |   +-- EmbeddingAPIError
     |   +-- EmbeddingResponseError       (422)
@@ -50,6 +55,8 @@ The hierarchy is organised by concern:
 """
 
 from __future__ import annotations
+
+import functools
 
 # ---------------------------------------------------------------------------
 # Root
@@ -157,6 +164,25 @@ class ValidationError(OpenRAGError):
         super().__init__(message, code=code, status_code=status_code, **kwargs)
 
 
+class InvalidDocumentError(ValidationError):
+    """A file that is not a readable document of its type: corrupt, truncated or encrypted.
+
+    The file's own outcome, not a failure of the service: the same bytes fail
+    the same way on every attempt, so nothing retries them. ``code`` says what
+    is wrong (``INVALID_PDF``, ``ENCRYPTED_PDF``), and the message is written
+    for the client, so it never names a server path.
+    """
+
+    def __init__(self, message: str, *, code: str = "INVALID_DOCUMENT", **kwargs):
+        super().__init__(message, status_code=422, code=code, **kwargs)
+
+    def __reduce__(self):
+        # Rebuilt from its fields, not from ``args``: those hold "CODE: message",
+        # which ``__init__`` would prefix with a code again once the error is
+        # unpickled in another process (a Ray actor, a PyMuPDF pool child).
+        return functools.partial(type(self), code=self.code, **self.extra), (self.message,)
+
+
 class AmbiguousWorkspaceError(ValidationError):
     """A workspace id matched several partitions the caller may search.
 
@@ -173,6 +199,24 @@ class AmbiguousWorkspaceError(ValidationError):
             partitions=list(partitions),
             **kwargs,
         )
+
+
+class InvalidObjectKeyError(ValidationError):
+    """An object key, or a part of one, that ``core.utils.object_keys`` would not build.
+
+    400: the parts come from the request (partition, file id, suffix), so a
+    refusal is the caller's input, never a server fault.
+    """
+
+    def __init__(self, message: str, **kwargs):
+        super().__init__(message, status_code=400, code="INVALID_OBJECT_KEY", **kwargs)
+
+
+class InvalidByteRangeError(ValidationError):
+    """A byte range that starts past the end of the object it reads (HTTP 416)."""
+
+    def __init__(self, message: str, **kwargs):
+        super().__init__(message, status_code=416, code="INVALID_BYTE_RANGE", **kwargs)
 
 
 class ContextWindowExceededError(ValidationError):
@@ -232,6 +276,13 @@ class WorkspaceNotFoundError(NotFoundError):
 
     def __init__(self, message: str, **kwargs):
         super().__init__(message, code="WORKSPACE_NOT_FOUND", **kwargs)
+
+
+class ObjectNotFoundError(NotFoundError):
+    """No object is stored under the key."""
+
+    def __init__(self, message: str, **kwargs):
+        super().__init__(message, code="OBJECT_NOT_FOUND", **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -379,6 +430,13 @@ class PostgresError(StorageError):
 
     def __init__(self, message: str, **kwargs):
         super().__init__(message, code="POSTGRES_ERROR", **kwargs)
+
+
+class ObjectStoreError(StorageError):
+    """An object store that failed to read, write or delete an object."""
+
+    def __init__(self, message: str, **kwargs):
+        super().__init__(message, code="OBJECT_STORE_ERROR", **kwargs)
 
 
 # ---------------------------------------------------------------------------

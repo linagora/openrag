@@ -88,14 +88,16 @@ class PostgresStore(CatalogStore):
         # reinitialised between tests.
         pool_getter = self._pool_getter
 
-        self._document_repo = PgDocumentRepository(pool_getter)
+        self._document_repo = PgDocumentRepository(pool_getter, default_file_quota=config.default_file_quota)
         self._user_repo = PgUserRepository(pool_getter)
         self._partition_repo = PgPartitionRepository(pool_getter, connect=self._conn.connect)
         self._membership_repo = PgPartitionMembershipRepository(pool_getter)
         self._oidc_session_repo = PgOIDCSessionRepository(pool_getter)
         self._workspace_repo = PgWorkspaceRepository(pool_getter)
 
-        self._job_repo = PgJobRepository(pool_getter)
+        self._job_repo = PgJobRepository(
+            pool_getter, max_unfinished_per_user=config.indexing_max_unfinished_jobs_per_user
+        )
         self._file_fence_repo = PgFileFenceRepository(pool_getter)
 
         # Stubs — every method raises StubRepositoryError until the matching
