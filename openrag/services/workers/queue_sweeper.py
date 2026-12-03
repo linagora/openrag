@@ -151,6 +151,8 @@ class QueueSweeper:
                 delivery.metadata,
                 callback_token=delivery.callback_token,
                 idempotency_key=f"queue-job-terminal:{delivery.job_id}",
+                error_code=delivery.error_code,
+                retryable=delivery.retryable,
             )
             await settle(
                 job_id=delivery.job_id,

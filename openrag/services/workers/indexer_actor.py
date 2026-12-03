@@ -19,6 +19,7 @@ from core.models.stage_progress import StageProgressWorkerSnapshot, StageTaskPha
 from core.observability.ray_metrics import initialize_stage_writer_counters
 from core.utils.error_summary import failure_reason_from_exception
 from core.utils.exceptions import FileFenceLostError, NoIndexableContentError
+from core.utils.failure_kind import classify_failure
 from core.utils.logging import get_logger
 from services.workers.failure_reporting import log_interrupted_failure, log_task_failure, submit_task_failure
 from services.workers.indexing_callback import send_indexing_callback
@@ -129,6 +130,7 @@ class IndexerWorker:
         owner: str,
         status: str,
         error: str | None = None,
+        error_code: str | None = None,
     ) -> bool:
         """Settle a queue outcome only while the durable claim is still live."""
         if self._job_repo is None:
@@ -140,7 +142,18 @@ class IndexerWorker:
                 owner=owner,
                 status=status,
                 error=error,
+                error_code=error_code,
             )
+        )
+
+    async def retry_queue_job(
+        self, *, job_id: str, attempt: int, owner: str, error: str, error_code: str, kind: str
+    ) -> str:
+        if self._job_repo is None:
+            return "stale"
+        return await self._job_repo.retry_job(
+            job_id=job_id, attempt=attempt, owner=owner, error=error,
+            error_code=error_code, kind=kind,
         )
 
     async def queue_catalog_write_committed(
@@ -582,6 +595,7 @@ class IndexerWorker:
             raise RuntimeError(f"Task {task_id} was cancelled before indexing started") from None
         except Exception as exc:
             error_reason = failure_reason_from_exception(exc)
+            failure = classify_failure(exc)
             try:
                 finish_stage_tracker_once()
                 if catalog_write_uncertain and queue_attempt is not None and queue_owner is not None:
@@ -619,13 +633,20 @@ class IndexerWorker:
                     # Once the catalog commit exists, leave the claim for expiry
                     # recovery to finish its durable vector and tag cleanup.
                     was_failed = False
-                    if catalog_commit_checked and not catalog_written and not catalog_write_uncertain:
+                    if failure.kind in {"dependency", "retryable", "contended"}:
+                        outcome = await self.retry_queue_job(
+                            job_id=task_id, attempt=queue_attempt, owner=queue_owner,
+                            error=tb, error_code=failure.error_code, kind=failure.kind,
+                        )
+                        was_failed = outcome == "failed"
+                    elif catalog_commit_checked and not catalog_written and not catalog_write_uncertain:
                         settled = await self.settle_queue_job(
                             job_id=task_id,
                             attempt=queue_attempt,
                             owner=queue_owner,
                             status="FAILED",
                             error=tb,
+                            error_code=failure.error_code,
                         )
                         if settled:
                             try:
@@ -670,7 +691,14 @@ class IndexerWorker:
                 # so an error raised in between belongs to a cancelled task.
                 log_task_failure(log, exc, error_reason)
                 await send_indexing_callback(
-                    callback_url, partition, file_id, "error", metadata, callback_token=callback_token
+                    callback_url,
+                    partition,
+                    file_id,
+                    "error",
+                    metadata,
+                    callback_token=callback_token,
+                    error_code=failure.error_code,
+                    retryable=failure.retryable,
                 )
             raise
         else:

@@ -13,6 +13,7 @@ not fail indexing.
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -753,7 +754,10 @@ class PgJobRepository(JobRepository):
         )
         return {row["id"]: row["cancel_requested"] for row in rows}
 
-    async def settle_job(self, *, job_id: str, attempt: int, owner: str, status: str, error: str | None = None) -> bool:
+    async def settle_job(
+        self, *, job_id: str, attempt: int, owner: str, status: str, error: str | None = None,
+        error_code: str | None = None,
+    ) -> bool:
         if status not in {"COMPLETED", "FAILED", "CANCELLED"}:
             raise ValueError("Queue settlement requires a terminal status.")
         async with self.pool.acquire() as connection, connection.transaction():
@@ -782,6 +786,7 @@ class PgJobRepository(JobRepository):
                 """
                 UPDATE jobs
                    SET status = $4::text, error = $5,
+                       error_code = CASE WHEN $4::text = 'FAILED' THEN $6 ELSE error_code END,
                        error_reason = CASE WHEN $4::text = 'FAILED' THEN error_reason END,
                        completed_at = clock_timestamp(), lease_owner = NULL, lease_expires_at = NULL,
                        updated_at = clock_timestamp()
@@ -803,6 +808,7 @@ class PgJobRepository(JobRepository):
                 owner,
                 status,
                 error[:_MAX_ERROR_CHARS] if error else None,
+                error_code,
             )
             if row is None:
                 return False
@@ -814,6 +820,72 @@ class PgJobRepository(JobRepository):
                 job_id,
             )
             return True
+
+    async def retry_job(
+        self, *, job_id: str, attempt: int, owner: str, error: str, error_code: str,
+        kind: str, dependency_budget_seconds: int = 24 * 60 * 60,
+    ) -> str:
+        """Apply T6 for a live queue attempt."""
+        if kind not in {"dependency", "retryable", "contended"}:
+            raise ValueError(f"Unsupported retry kind: {kind}")
+        async with self.pool.acquire() as connection, connection.transaction():
+            row = await connection.fetchrow(
+                """
+                SELECT partition, file_id, failures, first_failed_at, max_attempts, cancel_requested
+                  FROM jobs
+                 WHERE id = $1 AND lane IS NOT NULL AND attempt = $2 AND lease_owner = $3
+                   AND status = 'SERIALIZING' AND lease_expires_at > clock_timestamp()
+                 FOR UPDATE
+                """,
+                job_id, attempt, owner,
+            )
+            if row is None:
+                return "stale"
+            now = await connection.fetchval("SELECT clock_timestamp()")
+            first_failed_at = row["first_failed_at"] or now
+            elapsed = max(0.0, (now - first_failed_at).total_seconds())
+            charged = kind == "retryable"
+            dependency_exhausted = kind == "dependency" and elapsed >= dependency_budget_seconds
+            next_failures = row["failures"] + int(charged)
+            exhausted = dependency_exhausted or (charged and next_failures >= row["max_attempts"])
+            status = "CANCELLED" if row["cancel_requested"] else "FAILED" if exhausted else "QUEUED"
+            delay = (
+                0.0 if kind == "contended" else
+                min(600.0, max(30.0, elapsed)) if kind == "dependency" else
+                min(300.0, 5.0 * math.pow(2.0, min(next_failures, 6)))
+            )
+            updated = await connection.fetchrow(
+                """
+                UPDATE jobs
+                   SET status = $4::text,
+                       failures = failures + $5,
+                       retries_used = retries_used + $5,
+                       first_failed_at = CASE WHEN $6 THEN COALESCE(first_failed_at, $7) ELSE first_failed_at END,
+                       run_alone = CASE WHEN $4::text = 'QUEUED' THEN ($8 = 'contended') ELSE false END,
+                       error = $9, error_reason = $9, error_code = $10,
+                       available_at = CASE WHEN $4::text = 'QUEUED' THEN $7 + make_interval(secs => $11) ELSE available_at END,
+                       completed_at = CASE WHEN $4::text = 'QUEUED' THEN NULL ELSE $7 END,
+                       lease_owner = NULL, lease_expires_at = NULL, heartbeat_at = NULL,
+                       queue_callback_state = CASE WHEN $4::text = 'FAILED' AND payload->>'queue_callback_url' IS NOT NULL THEN 'PENDING' ELSE queue_callback_state END,
+                       queue_callback_attempts = CASE WHEN $4::text = 'FAILED' AND payload->>'queue_callback_url' IS NOT NULL THEN 0 ELSE queue_callback_attempts END,
+                       queue_callback_available_at = CASE WHEN $4::text = 'FAILED' AND payload->>'queue_callback_url' IS NOT NULL THEN $7 ELSE queue_callback_available_at END,
+                       updated_at = $7
+                 WHERE id = $1 AND attempt = $2 AND lease_owner = $3 AND status = 'SERIALIZING'
+                RETURNING status
+                """,
+                job_id, attempt, owner, status, int(charged), kind == "dependency", first_failed_at,
+                kind, error[:_MAX_ERROR_CHARS], error_code, delay,
+            )
+            if updated is None:
+                return "stale"
+            if status == "QUEUED":
+                return "requeued"
+            await self._user_repo.release_file_slot(job_id, _connection=connection)
+            await connection.execute(
+                "DELETE FROM file_fences WHERE partition_name = $1 AND file_id = $2 AND holder_id = $3",
+                row["partition"], row["file_id"], job_id,
+            )
+            return "failed" if status == "FAILED" else "cancelled"
 
     async def sweep_queue_jobs(
         self, *, batch_size: int = 100, retention_seconds: int = 30 * 24 * 60 * 60
@@ -1127,7 +1199,7 @@ class PgJobRepository(JobRepository):
                        updated_at = clock_timestamp()
                   FROM due
                  WHERE j.id = due.id
-                RETURNING j.id, j.partition, j.file_id, j.payload, j.queue_callback_attempts
+                RETURNING j.id, j.partition, j.file_id, j.payload, j.queue_callback_attempts, j.error_code
                 """,
                 limit,
                 owner,
@@ -1183,6 +1255,8 @@ class PgJobRepository(JobRepository):
                         metadata=callback_metadata if isinstance(callback_metadata, dict) else {},
                         callback_token=callback_token,
                         attempts=row["queue_callback_attempts"],
+                        error_code=row.get("error_code"),
+                        retryable=row.get("error_code") in {"dependency_unavailable", "transient"},
                     )
                 )
             return deliveries

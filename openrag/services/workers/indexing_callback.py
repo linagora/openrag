@@ -64,6 +64,8 @@ async def send_indexing_callback(
     metadata: dict[str, Any] | None = None,
     callback_token: str | None = None,
     idempotency_key: str | None = None,
+    error_code: str | None = None,
+    retryable: bool | None = None,
 ) -> bool:
     """POST the indexing outcome to *callback_url*.
 
@@ -117,6 +119,11 @@ async def send_indexing_callback(
         "status": status,
         "metadata": echoed_metadata,
     }
+    if status == "error":
+        if error_code is not None:
+            payload["error_code"] = error_code
+        if retryable is not None:
+            payload["retryable"] = retryable
 
     # Header only — a query-string token would land in the target's access logs.
     headers = {"Authorization": f"Bearer {callback_token}"} if callback_token else {}

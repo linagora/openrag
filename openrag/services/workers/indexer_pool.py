@@ -18,6 +18,7 @@ from core.models.catalog import (
 )
 from core.observability.inference_metrics import DEFAULT_PROVIDER, set_provider_name
 from core.utils.error_summary import failure_reason_from_exception
+from core.utils.failure_kind import classify_failure
 from core.utils.exceptions import ConfigError, NotFoundError
 from services.storage.originals import originals_cleaner_for
 from services.workers.failure_reporting import log_interrupted_failure, log_task_failure, submit_task_failure
@@ -885,16 +886,26 @@ class IndexerWorkerActor:
         queue_owner: str | None = None,
     ) -> None:
         error_reason = failure_reason_from_exception(exc)
+        failure = classify_failure(exc)
         log = self._logger.bind(file_id=worker_metadata.get("file_id", ""), partition=partition, task_id=task_id)
         if queue_attempt is not None and queue_owner is not None:
             try:
-                was_failed = await self._worker.settle_queue_job(
-                    job_id=task_id,
-                    attempt=queue_attempt,
-                    owner=queue_owner,
-                    status="FAILED",
-                    error=tb,
-                )
+                if failure.kind in {"dependency", "retryable", "contended"}:
+                    store = await self._catalog_claim_store()
+                    outcome = await store.job_repo.retry_job(
+                        job_id=task_id, attempt=queue_attempt, owner=queue_owner,
+                        error=tb, error_code=failure.error_code, kind=failure.kind,
+                    )
+                    was_failed = outcome == "failed"
+                else:
+                    was_failed = await self._worker.settle_queue_job(
+                        job_id=task_id,
+                        attempt=queue_attempt,
+                        owner=queue_owner,
+                        status="FAILED",
+                        error=tb,
+                        error_code=failure.error_code,
+                    )
             except asyncio.CancelledError:
                 log_interrupted_failure(log, exc, error_reason)
                 raise
@@ -946,6 +957,8 @@ class IndexerWorkerActor:
                 "error",
                 worker_metadata,
                 callback_token=callback_token,
+                error_code=failure.error_code,
+                retryable=failure.retryable,
             )
 
     async def _await_worker_ref_registration(self, task_id: str, *, queued: bool = False) -> None:

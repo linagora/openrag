@@ -59,6 +59,32 @@ async def test_settlement_requires_current_attempt_and_owner(postgres_store, sub
     assert await postgres_store.file_fence_repo.get(partition=job.partition, file_id=job.file_id) is None
 
 
+async def test_worker_retry_keeps_dependency_uncharged_and_marks_shared_run_solo(postgres_store, submission):
+    await postgres_store.job_repo.enqueue(submission, default_quota=-1)
+    [job] = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+
+    outcome = await postgres_store.job_repo.retry_job(
+        job_id=job.id,
+        attempt=job.attempt,
+        owner="worker",
+        error="dependency unavailable",
+        error_code="dependency_unavailable",
+        kind="dependency",
+        dependency_budget_seconds=24 * 60 * 60,
+    )
+    assert outcome == "requeued"
+    queued = await postgres_store.job_repo.get_job(job.id)
+    assert queued is not None
+    assert queued.status.value == "QUEUED"
+    assert queued.failures == 0
+    assert queued.first_failed_at is not None
+    assert queued.error_code == "dependency_unavailable"
+
+    await postgres_store.pool.execute("UPDATE jobs SET available_at = clock_timestamp() WHERE id = $1", job.id)
+    [retried] = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+    assert retried.attempt == job.attempt + 1
+
+
 async def test_fence_release_requires_current_queue_attempt(postgres_store, submission):
     await postgres_store.job_repo.enqueue(submission, default_quota=-1)
     [job] = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
