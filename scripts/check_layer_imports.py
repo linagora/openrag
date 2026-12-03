@@ -26,8 +26,10 @@ Two third-party rules apply inside openrag/ as well:
 
 LangGraph only wires the chat workflows; the nodes call OpenRag's own LLM
 port with OpenAI-style message dicts, never LangChain's model layer.
-langgraph-sdk, the LangGraph Platform client langgraph depends on, is never
-loaded. langchain-openai is a dev dependency (the evaluation scripts under
+langgraph-sdk, the LangGraph Platform client, is loaded with langgraph
+(langgraph.runtime imports its auth types), but OpenRag never calls it:
+nothing imports the SDK or langgraph.pregel.remote, the remote graph built on
+its client. langchain-openai is a dev dependency (the evaluation scripts under
 tests/load/), absent from the image.
 
 Absolute application imports must use the bare layer root, not ``openrag.``:
@@ -79,8 +81,10 @@ BANNED_THIRD_PARTY: dict[str, tuple[str, ...]] = {
     "services": ("langchain_core.messages",),
 }
 
-#: Third-party modules nothing in openrag/ may import. langgraph.pregel.remote
-#: is langgraph's only importer of langgraph_sdk; langchain_openai is only in
+#: Third-party modules nothing in openrag/ may import. langgraph_sdk is the
+#: LangGraph Platform client and langgraph.pregel.remote the remote graph built
+#: on it. langgraph loads the SDK anyway (langgraph.runtime imports its auth
+#: types); the rule keeps OpenRag from calling it. langchain_openai is only in
 #: the dev dependencies, so the image doesn't have it.
 UNUSED_THIRD_PARTY: tuple[str, ...] = ("langgraph_sdk", "langgraph.pregel.remote", "langchain_openai")
 
