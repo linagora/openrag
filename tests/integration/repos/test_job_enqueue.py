@@ -1,0 +1,250 @@
+"""Postgres coverage for atomic indexing admission."""
+
+import asyncio
+
+import asyncpg
+import pytest
+import pytest_asyncio
+from core.models.catalog import FileFenceKind, IndexationJob
+from core.utils.exceptions import ConfigError, ConflictError, OpenRAGError
+from cryptography.fernet import Fernet, InvalidToken
+from services.persistence.queue_callback import queue_callback_cipher
+
+from .test_file_fences import _wait_until_blocked_by
+from .test_file_quota_reservations import _create_user, _file_count, _reservations
+
+pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")]
+
+
+@pytest_asyncio.fixture(loop_scope="session")
+async def submission(postgres_store):
+    partition = "queue-admission"
+    await postgres_store.partition_repo.create_partition(partition)
+    user_id = await _create_user(postgres_store, file_quota=2)
+    return IndexationJob(partition=partition, file_id="file", user_id=user_id, lane="cpu", object_key="uploads/file")
+
+
+async def test_enqueue_rolls_back_quota_and_fence_if_insert_fails(postgres_store, submission):
+    # PostgreSQL rejects a NUL in a text value during the INSERT. The filename
+    # is first sent to the database after taking the quota slot and the fence.
+    invalid_job = submission.model_copy(update={"filename": "invalid\x00filename"})
+    with pytest.raises(asyncpg.CharacterNotInRepertoireError):
+        await postgres_store.job_repo.enqueue(invalid_job, default_quota=-1)
+
+    assert await postgres_store.job_repo.get_job(submission.id) is None
+    assert await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id) is None
+    assert await _file_count(postgres_store, submission.user_id) == 0
+    assert await _reservations(postgres_store, submission.user_id) == 0
+
+
+async def test_concurrent_retries_return_the_same_job_and_reserve_one_slot(postgres_store, submission):
+    async def enqueue():
+        return await postgres_store.job_repo.enqueue(submission, default_quota=-1)
+
+    rows = await asyncio.gather(*(enqueue() for _ in range(4)))
+    assert rows == [rows[0]] * 4
+    assert rows[0].available_at is not None
+    assert await _reservations(postgres_store, submission.user_id) == 1
+    assert await _file_count(postgres_store, submission.user_id) == 1
+    fence = await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id)
+    assert fence.holder_id == submission.id
+
+    with pytest.raises(ConflictError, match="INDEXING_JOB_ID_CONFLICT"):
+        await postgres_store.job_repo.enqueue(submission.model_copy(update={"lane": "gpu-marker"}), default_quota=-1)
+
+
+async def test_retry_payload_ignores_object_key_order_but_preserves_json_types(postgres_store, submission):
+    repository = postgres_store.job_repo
+    first = submission.model_copy(update={"payload": {"options": {"flag": True, "items": [False, 1]}}})
+    stored = await repository.enqueue(first, default_quota=-1)
+
+    reordered = first.model_copy(update={"payload": {"options": {"items": [False, 1.0], "flag": True}}})
+    assert await repository.enqueue(reordered, default_quota=-1) == stored
+
+    for options in ({"flag": 1, "items": [False, 1]}, {"flag": True, "items": [0, 1]}):
+        changed = first.model_copy(update={"payload": {"options": options}})
+        with pytest.raises(ConflictError, match="INDEXING_JOB_ID_CONFLICT"):
+            await repository.enqueue(changed, default_quota=-1)
+
+    assert await repository.get_job(first.id) == stored
+    assert await _reservations(postgres_store, first.user_id) == 1
+
+
+@pytest.mark.parametrize(
+    ("kind", "replace", "code"),
+    [
+        (FileFenceKind.INDEX, False, "DOCUMENT_INDEXING_IN_PROGRESS"),
+        (FileFenceKind.DELETE, True, "DOCUMENT_DELETE_IN_PROGRESS"),
+        (FileFenceKind.METADATA, True, "DOCUMENT_METADATA_UPDATE_IN_PROGRESS"),
+    ],
+)
+async def test_enqueue_refuses_incompatible_fence(postgres_store, submission, kind, replace, code):
+    await postgres_store.file_fence_repo.acquire(
+        partition=submission.partition, file_id=submission.file_id, kind=kind, holder_id="other", ttl_seconds=120
+    )
+    with pytest.raises(ConflictError, match=code) as refusal:
+        await postgres_store.job_repo.enqueue(submission, default_quota=-1, replace=replace)
+    if kind is FileFenceKind.INDEX:
+        assert refusal.value.extra["existing_task_id"] == "other"
+    else:
+        assert "existing_task_id" not in refusal.value.extra
+    assert await postgres_store.job_repo.get_job(submission.id) is None
+    assert await _reservations(postgres_store, submission.user_id) == 0
+    assert await _file_count(postgres_store, submission.user_id) == 0
+
+
+async def test_replacement_queues_behind_index_holder_without_reserving_quota(postgres_store, submission):
+    await postgres_store.file_fence_repo.acquire(
+        partition=submission.partition,
+        file_id=submission.file_id,
+        kind=FileFenceKind.INDEX,
+        holder_id="other",
+        ttl_seconds=120,
+    )
+    row = await postgres_store.job_repo.enqueue(submission, default_quota=-1, replace=True)
+    assert row.status == "QUEUED"
+    assert await _reservations(postgres_store, submission.user_id) == 0
+    fence = await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id)
+    assert fence.holder_id == "other"
+
+
+async def test_enqueue_waits_for_partition_delete_before_reserving_quota(postgres_store, submission):
+    async with postgres_store.pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT 1 FROM partitions WHERE partition = $1 FOR UPDATE", submission.partition)
+            task = asyncio.create_task(postgres_store.job_repo.enqueue(submission, default_quota=-1))
+            await _wait_until_blocked_by(postgres_store, conn)
+            assert await _reservations(postgres_store, submission.user_id) == 0
+        await asyncio.wait_for(task, timeout=5)
+
+
+async def test_partition_delete_wait_does_not_block_same_user_in_other_partition(postgres_store, submission):
+    blocked_partition = "queue-admission-blocked"
+    await postgres_store.partition_repo.create_partition(blocked_partition)
+    blocked = submission.model_copy(update={"id": "blocked-job", "partition": blocked_partition})
+    other = submission.model_copy(update={"id": "other-partition-job"})
+    async with postgres_store.pool.acquire() as connection:
+        async with connection.transaction():
+            await connection.execute("SELECT 1 FROM partitions WHERE partition = $1 FOR UPDATE", blocked_partition)
+            pending = asyncio.create_task(
+                postgres_store.job_repo.enqueue(blocked, default_quota=-1, max_unfinished_per_user=2)
+            )
+            try:
+                await _wait_until_blocked_by(postgres_store, connection)
+                admitted = await asyncio.wait_for(
+                    postgres_store.job_repo.enqueue(other, default_quota=-1, max_unfinished_per_user=2), timeout=2
+                )
+                assert admitted.id == other.id
+                assert not pending.done()
+            except BaseException:
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+                raise
+        assert (await asyncio.wait_for(pending, timeout=5)).id == blocked.id
+
+
+async def test_unfinished_queue_limit_ignores_ray_jobs(postgres_store, submission):
+    ray_job = submission.model_copy(update={"id": "ray-active", "lane": None, "file_id": "ray-file"})
+    await postgres_store.job_repo.upsert_job(ray_job)
+    admitted = await postgres_store.job_repo.enqueue(submission, default_quota=-1, max_unfinished_per_user=1)
+    assert admitted.id == submission.id
+
+
+async def test_unfinished_job_cap_applies_to_admin_and_unlimited_users(postgres_store, submission):
+    admin = await _create_user(postgres_store, is_admin=True)
+    first = submission.model_copy(update={"user_id": admin})
+    second = first.model_copy(update={"id": "second", "file_id": "other"})
+    await postgres_store.job_repo.enqueue(first, default_quota=-1, max_unfinished_per_user=1)
+    with pytest.raises(OpenRAGError, match="INDEXING_QUEUE_LIMIT_REACHED") as refusal:
+        await postgres_store.job_repo.enqueue(second, default_quota=-1, max_unfinished_per_user=1)
+    assert refusal.value.status_code == 429
+    assert refusal.value.extra["retry_after"] == 60
+    assert await postgres_store.job_repo.get_job(second.id) is None
+    assert await _reservations(postgres_store, admin) == 0
+    await postgres_store.job_repo.enqueue(second, default_quota=-1)
+
+
+@pytest.mark.parametrize("is_admin", [False, True])
+async def test_unfinished_job_cap_serializes_concurrent_submissions(postgres_store, submission, monkeypatch, is_admin):
+    user_id = await _create_user(postgres_store, is_admin=is_admin)
+    first = submission.model_copy(update={"user_id": user_id})
+    second = first.model_copy(update={"id": "second", "file_id": "other"})
+    repository = postgres_store.job_repo
+    acquire_fence = repository._file_fence_repo.acquire
+    fence_reached = asyncio.get_running_loop().create_future()
+    release_first = asyncio.Event()
+
+    async def pause_first_before_insert(**kwargs):
+        if kwargs["holder_id"] == first.id:
+            fence_reached.set_result(kwargs["_connection"])
+            await release_first.wait()
+        return await acquire_fence(**kwargs)
+
+    monkeypatch.setattr(repository._file_fence_repo, "acquire", pause_first_before_insert)
+
+    async def enqueue(job):
+        return await repository.enqueue(job, default_quota=-1, max_unfinished_per_user=1)
+
+    first_task = asyncio.create_task(enqueue(first))
+    second_task = None
+    try:
+        connection = await asyncio.wait_for(fence_reached, timeout=5)
+        second_task = asyncio.create_task(enqueue(second))
+        await _wait_until_blocked_by(postgres_store, connection)
+    finally:
+        release_first.set()
+        results = await asyncio.gather(*(task for task in (first_task, second_task) if task), return_exceptions=True)
+
+    accepted, refused = results
+    assert accepted.id == first.id
+    assert isinstance(refused, OpenRAGError)
+    assert refused.code == "INDEXING_QUEUE_LIMIT_REACHED"
+    assert await repository.get_job(second.id) is None
+    assert await postgres_store.file_fence_repo.get(partition=second.partition, file_id=second.file_id) is None
+
+
+async def test_quota_refusal_leaves_no_job_or_fence(postgres_store, submission):
+    user_id = await _create_user(postgres_store, file_quota=0)
+    job = submission.model_copy(update={"user_id": user_id})
+    with pytest.raises(OpenRAGError, match="FILE_QUOTA_EXCEEDED") as refusal:
+        await postgres_store.job_repo.enqueue(job, default_quota=-1)
+    assert refusal.value.status_code == 403
+    assert await postgres_store.job_repo.get_job(job.id) is None
+    assert await postgres_store.file_fence_repo.get(partition=job.partition, file_id=job.file_id) is None
+    assert await _reservations(postgres_store, user_id) == 0
+
+
+async def test_callback_tokens_use_dedicated_key_and_support_rotation(postgres_store, submission, monkeypatch):
+    old_key, new_key, oidc_key = (Fernet.generate_key().decode() for _ in range(3))
+    monkeypatch.setenv("INDEXING_SECRETS_KEY", old_key)
+    monkeypatch.setenv("OIDC_TOKEN_ENCRYPTION_KEY", oidc_key)
+    stored = await postgres_store.job_repo.enqueue(submission, default_quota=-1, callback_token="callback-secret")
+    persisted_payload = await postgres_store.pool.fetchval("SELECT payload FROM jobs WHERE id = $1", submission.id)
+    assert stored.payload is None
+    assert "callback-secret" not in str(stored.model_dump())
+    ciphertext = persisted_payload["callback_token_encrypted"].encode()
+    assert Fernet(old_key).decrypt(ciphertext) == b"callback-secret"
+    with pytest.raises(InvalidToken):
+        Fernet(oidc_key).decrypt(ciphertext)
+
+    monkeypatch.setenv("INDEXING_SECRETS_KEY", f"{new_key},{old_key}")
+    replay = await postgres_store.job_repo.enqueue(submission, default_quota=-1, callback_token="callback-secret")
+    assert replay == stored
+    cipher = queue_callback_cipher()
+    assert Fernet(new_key).decrypt(cipher.encrypt(b"new-token")) == b"new-token"
+    with pytest.raises(InvalidToken):
+        cipher.decrypt(Fernet(oidc_key).encrypt(b"legacy-token"))
+    with pytest.raises(ConflictError, match="INDEXING_JOB_ID_CONFLICT"):
+        await postgres_store.job_repo.enqueue(submission, default_quota=-1, callback_token="different-secret")
+
+
+async def test_callback_token_requires_encryption_key_before_admission(postgres_store, submission, monkeypatch):
+    monkeypatch.delenv("INDEXING_SECRETS_KEY", raising=False)
+    monkeypatch.delenv("OIDC_TOKEN_ENCRYPTION_KEY", raising=False)
+
+    with pytest.raises(ConfigError, match="INDEXING_SECRETS_KEY is required"):
+        await postgres_store.job_repo.enqueue(submission, default_quota=-1, callback_token="callback-secret")
+
+    assert await postgres_store.job_repo.get_job(submission.id) is None
+    assert await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id) is None
+    assert await _reservations(postgres_store, submission.user_id) == 0
