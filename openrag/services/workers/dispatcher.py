@@ -1020,17 +1020,17 @@ class WorkerDispatcher(IndexingDispatcher):
                     **catalog_kwargs,
                 )
             except Exception as exc:
-                # Not on a cancellation: the catalog row may have been committed
-                # all the same, and a registered copy must keep its chunks.
-                # The original goes only on a refusal the catalog raises itself,
-                # which rolls the insert back. Any other failure, a connection
-                # lost during the COMMIT, may come once the row is written: the
-                # original stays, and the orphan script removes it if no row
-                # names it.
-                row_may_exist = not _catalog_refused(exc)
-                await self._cleanup_submitted_vectors(
-                    claim_token, metadata={"file_id": target_file_id}, partition=target_partition
-                )
+                # The chunks and the original go only on a refusal the catalog
+                # raises itself, which rolls the insert back. Any other failure,
+                # a connection lost during the COMMIT, may come once the row is
+                # written, and a registered copy must keep both, as it does on a
+                # cancellation. If no row names them, retrieval skips the chunks
+                # and the orphan tools remove them and the original.
+                if _catalog_refused(exc):
+                    row_may_exist = False
+                    await self._cleanup_submitted_vectors(
+                        claim_token, metadata={"file_id": target_file_id}, partition=target_partition
+                    )
                 raise
         except BaseException:
             if own_object is not None and not row_may_exist:

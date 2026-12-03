@@ -4009,7 +4009,9 @@ async def test_a_copy_of_a_file_with_no_original_keeps_its_source(memory_object_
 
 @pytest.mark.parametrize("where", ["chunks", "fence-lost", "quota"])
 @pytest.mark.asyncio
-async def test_a_copy_that_fails_before_its_row_is_written_deletes_its_object(memory_object_store, where) -> None:
+async def test_a_copy_that_fails_before_its_row_is_written_deletes_its_object_and_chunks(
+    memory_object_store, where
+) -> None:
     document_repo, vector_store = _document_repo(), _vector_store()
     source_key = await _source_row(memory_object_store, document_repo)
     if where == "chunks":
@@ -4027,6 +4029,7 @@ async def test_a_copy_that_fails_before_its_row_is_written_deletes_its_object(me
         )
 
     assert set(memory_object_store.objects) == {source_key}
+    vector_store.delete_by_filter.assert_awaited_once()
 
 
 @pytest.mark.parametrize(
@@ -4042,13 +4045,14 @@ async def test_a_copy_that_fails_before_its_row_is_written_deletes_its_object(me
     ids=["socket", "asyncpg-closed", "asyncpg-interface", "wrapped-500", "wrapped-503"],
 )
 @pytest.mark.asyncio
-async def test_a_copy_whose_commit_applied_before_its_connection_failed_keeps_its_object(
+async def test_a_copy_whose_commit_applied_before_its_connection_failed_keeps_its_object_and_chunks(
     memory_object_store, lost
 ) -> None:
     # The database applied the COMMIT, then the connection failed before its
-    # answer came back: the row is written, and must not name a deleted object.
-    # Had it not been applied, the orphan script removes the object.
-    document_repo = _document_repo()
+    # answer came back: the row is written, and must not name a deleted object
+    # nor count chunks that are gone. Had it not been applied, retrieval skips
+    # the chunks and the orphan tools remove them and the object.
+    document_repo, vector_store = _document_repo(), _vector_store()
     source_key = await _source_row(memory_object_store, document_repo)
     committed: dict[str, Any] = {}
 
@@ -4059,11 +4063,15 @@ async def test_a_copy_whose_commit_applied_before_its_connection_failed_keeps_it
     document_repo.add_file_to_partition.side_effect = commit_then_lose_the_connection
 
     with pytest.raises(type(lost)):
-        await _copy_into_tenant_b(_copying_dispatcher(memory_object_store, document_repo=document_repo))
+        await _copy_into_tenant_b(
+            _copying_dispatcher(memory_object_store, document_repo=document_repo, vector_store=vector_store)
+        )
 
     copy_key = memory_object_store.key_for_source(committed["file_metadata"]["source"])
     assert copy_key not in (None, source_key)
     assert set(memory_object_store.objects) == {source_key, copy_key}
+    assert committed["chunk_count"] == len(vector_store.insert_entities.await_args.args[0])
+    vector_store.delete_by_filter.assert_not_awaited()
 
 
 @pytest.mark.asyncio
