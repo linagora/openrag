@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useMemo, useState, type KeyboardEvent } from "react";
 import { CheckIcon, ChevronDownIcon } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -41,18 +41,16 @@ export function PartitionCombobox({
   const sorted = useMemo(() => [...partitions].sort((a, b) => a.name.localeCompare(b.name)), [partitions]);
   const selected = partitions.find((p) => p.partition === value);
 
-  const listRef = useRef<HTMLDivElement | null>(null);
+  // A state, not a callback ref: cmdk passes the list a new ref on each render, so a callback ref
+  // would run again on every highlight change, and a new observer reports, and scrolls, at once.
+  const [list, setList] = useState<HTMLDivElement | null>(null);
   // Scroll back whenever Radix resizes the list (on open, and when the window is resized).
-  const observeList = useCallback((list: HTMLDivElement | null) => {
-    listRef.current = list;
+  useEffect(() => {
     if (!list) return;
     const observer = new ResizeObserver(() => scrollHighlightedIntoView(list));
     observer.observe(list);
-    return () => {
-      observer.disconnect();
-      listRef.current = null;
-    };
-  }, []);
+    return () => observer.disconnect();
+  }, [list]);
 
   // A Select opens on the arrow keys; PopoverTrigger only handles Enter and Space.
   const handleTriggerKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
@@ -85,13 +83,13 @@ export function PartitionCombobox({
         <Command defaultValue={value}>
           <CommandInput
             placeholder="Search partitions..."
-            onValueChange={() => requestAnimationFrame(() => scrollHighlightedIntoView(listRef.current))}
+            onValueChange={() => requestAnimationFrame(() => scrollHighlightedIntoView(list))}
           />
           {/* Fixed height, so filtering can't resize the popover and flip it to the other side.
               The var() fallback keeps the cap valid on the first frame, before Radix sets the variable,
               so cmdk's scroll to the selected partition is not lost when the list shrinks. */}
           <CommandList
-            ref={observeList}
+            ref={setList}
             style={{
               height: `min(${Math.max(sorted.length * ROW_HEIGHT + GROUP_PADDING, MIN_LIST_HEIGHT)}px, calc(var(--radix-popover-content-available-height, 348px) - ${SEARCH_INPUT_HEIGHT}px))`,
             }}
