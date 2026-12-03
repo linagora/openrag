@@ -1360,6 +1360,15 @@ async def test_a_small_pdf_is_not_parsed_after_every_chunk_of_a_large_one(monkey
     pool.config.loader.marker_chunk_size = 10
     pages = {"large.pdf": 500, "small.pdf": 1}
     monkeypatch.setattr(pool, "_get_page_count", lambda path: pages[path])
+
+    # The page count runs in a thread, which takes milliseconds, against
+    # seconds for a real chunk. These fake chunks take a few loop turns, so a
+    # thread hop would let the large PDF run several of them meanwhile: count
+    # the pages inline, as their cost compares to a chunk's.
+    async def inline(func, /, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", inline)
     monkeypatch.setattr(pool, "ensure_worker_pool_healthy", lambda worker: _noop())
     finished: list[str] = []
 
