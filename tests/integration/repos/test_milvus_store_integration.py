@@ -655,7 +655,7 @@ async def test_queue_recovers_committed_revision_with_real_stores(
         await vectors.upsert([_chunk("old revision", partition, 0.1, document_id=file_id)], vector_field=_FIELD)
     old_ids = await vectors.query_ids_by_filter("default", filters)
     job = IndexationJob(
-        partition=partition, file_id=file_id, user_id=user_id, lane="cpu", object_key="uploads/file", max_attempts=1
+        partition=partition, file_id=file_id, user_id=user_id, lane="cpu", object_key="uploads/file", max_attempts=2
     )
     await jobs.enqueue(job, default_quota=-1, replace=replacement)
     [first] = await jobs.claim_jobs(lanes=["cpu"], limit=1, owner="first", lease_seconds=90)
