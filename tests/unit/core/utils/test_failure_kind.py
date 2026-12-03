@@ -1,4 +1,10 @@
-from core.utils.exceptions import EmbeddingAPIError, ObjectNotFoundError, ServiceUnavailableError
+from core.utils.exceptions import (
+    EmbeddingAPIError,
+    ObjectNotFoundError,
+    ObjectStoreUnavailableError,
+    ServiceUnavailableError,
+    VDBUnavailableError,
+)
 from core.utils.failure_kind import ChunkTimeoutError, ParseTimeoutError, classify_failure
 
 
@@ -11,6 +17,12 @@ def test_status_based_dependency_classification_covers_embedding_503():
     result = classify_failure(EmbeddingAPIError("upstream", status_code=503))
     assert result.kind == "dependency"
     assert result.error_code == "dependency_unavailable"
+
+
+def test_storage_adapters_mark_temporary_outages_as_dependencies():
+    for error in (ObjectStoreUnavailableError("store down"), VDBUnavailableError("milvus throttled")):
+        result = classify_failure(error)
+        assert (result.kind, result.error_code, result.retryable) == ("dependency", "dependency_unavailable", True)
 
 
 def test_missing_objects_are_not_found_and_not_retryable():

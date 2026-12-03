@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -369,7 +370,18 @@ class PgJobRepository(JobRepository):
             candidate_sql = """
                     WITH RECURSIVE requested_lanes AS MATERIALIZED (
                         SELECT DISTINCT lane FROM unnest($1::text[]) AS requested(lane)
-                         WHERE NOT $4 OR lane = $5
+                         WHERE (NOT $4 OR lane = $5)
+                           AND NOT EXISTS (
+                               SELECT 1 FROM jobs solo
+                                WHERE solo.status = 'QUEUED' AND solo.lane = requested.lane
+                                  AND solo.available_at <= now() AND solo.run_alone
+                                  AND NOT solo.cancel_requested
+                                  AND EXISTS (
+                                      SELECT 1 FROM jobs active
+                                       WHERE active.lease_owner = $10
+                                         AND active.status = 'SERIALIZING'
+                                  )
+                           )
                     ),
                     queued_users(lane, user_id) AS (
                         SELECT requested.lane, first_user.user_id
@@ -427,6 +439,11 @@ class PgJobRepository(JobRepository):
                                   AND j.status = 'QUEUED' AND j.lane = queued_users.lane
                                   AND j.user_id = queued_users.user_id AND j.available_at <= now()
                                   AND NOT j.cancel_requested
+                                  AND (NOT j.run_alone OR NOT EXISTS (
+                                      SELECT 1 FROM jobs active
+                                       WHERE active.lease_owner = $10
+                                         AND active.status = 'SERIALIZING'
+                                  ))
                                   AND ($7::integer IS NULL OR j.priority < $7 OR (
                                       j.priority = $7 AND (j.created_at, j.id) > ($8::timestamptz, $9::text)
                                   ))
@@ -445,6 +462,11 @@ class PgJobRepository(JobRepository):
                                 WHERE j.status = 'QUEUED' AND j.lane = null_user_lanes.lane
                                   AND j.user_id IS NULL AND j.available_at <= now()
                                   AND NOT j.cancel_requested
+                                  AND (NOT j.run_alone OR NOT EXISTS (
+                                      SELECT 1 FROM jobs active
+                                       WHERE active.lease_owner = $10
+                                         AND active.status = 'SERIALIZING'
+                                  ))
                                   AND ($7::integer IS NULL OR j.priority < $7 OR (
                                       j.priority = $7 AND (j.created_at, j.id) > ($8::timestamptz, $9::text)
                                   ))
@@ -497,10 +519,10 @@ class PgJobRepository(JobRepository):
                 claimed AS (
                     UPDATE jobs j
                        SET attempt = j.attempt + 1, claimed_at = grant_time.granted_at,
-                           run_alone = $8 AND NOT EXISTS (
+                           run_alone = j.run_alone OR ($8 AND NOT EXISTS (
                                SELECT 1 FROM jobs running
                                 WHERE running.lease_owner = $6 AND running.status = 'SERIALIZING'
-                           ),
+                           )),
                            status = 'SERIALIZING', lease_owner = $6,
                            lease_expires_at = grant_time.granted_at + make_interval(secs => $7),
                            heartbeat_at = grant_time.granted_at,
@@ -550,6 +572,7 @@ class PgJobRepository(JobRepository):
                     cursor["priority"] if cursor is not None else None,
                     cursor["created_at"] if cursor is not None else None,
                     cursor["id"] if cursor is not None else None,
+                    owner,
                 )
 
             async def claim_candidate(candidate: asyncpg.Record) -> IndexationJob | None:
@@ -660,6 +683,8 @@ class PgJobRepository(JobRepository):
                         user_id = job.user_id
                         selected_counts[user_id] = selected_counts.get(user_id, 0) + 1
                         selected_ids.add(job.id)
+                        if job.run_alone:
+                            break
 
                 if not candidates_by_group[group] and has_more_by_group[group]:
                     next_window = await fetch_candidates(group, candidate, refill_candidate_window)
@@ -828,6 +853,10 @@ class PgJobRepository(JobRepository):
         """Apply T6 for a live queue attempt."""
         if kind not in {"dependency", "retryable", "contended"}:
             raise ValueError(f"Unsupported retry kind: {kind}")
+        if dependency_budget_seconds == 24 * 60 * 60:
+            dependency_budget_seconds = int(
+                os.getenv("INDEXING_DEPENDENCY_RETRY_BUDGET", str(24 * 60 * 60))
+            )
         async with self.pool.acquire() as connection, connection.transaction():
             row = await connection.fetchrow(
                 """
@@ -1013,6 +1042,9 @@ class PgJobRepository(JobRepository):
                            error_reason = CASE WHEN $4::text = 'FAILED' THEN $6
                                                WHEN $4::text = 'CANCELLED' THEN $6
                                                ELSE error_reason END,
+                           error_code = CASE WHEN $4::text = 'FAILED' THEN 'poison'
+                                             WHEN $4::text = 'CANCELLED' AND $6 = 'fence_lost' THEN 'fence_lost'
+                                             ELSE error_code END,
                            queue_callback_state = CASE
                                WHEN $4::text = 'FAILED' AND payload->>'queue_callback_url' IS NOT NULL
                                    THEN 'PENDING'
@@ -1137,6 +1169,20 @@ class PgJobRepository(JobRepository):
                 if len(terminal_rows) < scan_limit:
                     terminal_cursor = None
 
+            # A dead sender must not leave the encrypted callback credential
+            # indefinitely on a settled row.
+            await connection.execute(
+                """
+                UPDATE jobs
+                   SET payload = payload - 'callback_token_encrypted'
+                 WHERE lane IS NOT NULL AND status = ANY($1::text[])
+                   AND completed_at IS NOT NULL
+                   AND completed_at < clock_timestamp() - interval '1 hour'
+                   AND payload ? 'callback_token_encrypted'
+                """,
+                _TERMINAL_STATUSES,
+            )
+
         self._expired_sweep_cursor = expired_cursor
         self._terminal_sweep_cursor = terminal_cursor
         for task_id in terminal_ids:
@@ -1255,8 +1301,8 @@ class PgJobRepository(JobRepository):
                         metadata=callback_metadata if isinstance(callback_metadata, dict) else {},
                         callback_token=callback_token,
                         attempts=row["queue_callback_attempts"],
-                        error_code=row.get("error_code"),
-                        retryable=row.get("error_code") in {"dependency_unavailable", "transient"},
+                        error_code=row["error_code"],
+                        retryable=row["error_code"] in {"dependency_unavailable", "transient"},
                     )
                 )
             return deliveries
@@ -1280,6 +1326,7 @@ class PgJobRepository(JobRepository):
                        ) END,
                    queue_callback_lease_owner = NULL,
                    queue_callback_lease_expires_at = NULL,
+                   payload = CASE WHEN $3 THEN payload - 'callback_token_encrypted' ELSE payload END,
                    updated_at = clock_timestamp()
              WHERE id = $1 AND queue_callback_state = 'PENDING' AND queue_callback_lease_owner = $2
             RETURNING queue_callback_state

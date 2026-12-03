@@ -85,6 +85,30 @@ async def test_worker_retry_keeps_dependency_uncharged_and_marks_shared_run_solo
     assert retried.attempt == job.attempt + 1
 
 
+async def test_claim_drains_solo_jobs_and_blocks_workers_with_active_work(postgres_store, submission):
+    anchor_user = await _create_user(postgres_store, file_quota=1)
+    anchor = submission.model_copy(
+        update={"id": "solo-drain-anchor", "file_id": "solo-drain-anchor-file", "user_id": anchor_user}
+    )
+    first = submission.model_copy(update={"id": "solo-drain-first", "file_id": "solo-drain-first-file"})
+    second = submission.model_copy(update={"id": "solo-drain-second", "file_id": "solo-drain-second-file"})
+    for job in (anchor, first, second):
+        await postgres_store.job_repo.enqueue(job, default_quota=-1)
+
+    [active] = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker-a", lease_seconds=90)
+    assert active.id == anchor.id
+    [shared] = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker-a", lease_seconds=90)
+    assert shared.id == first.id
+    assert shared.run_alone is False
+
+    await postgres_store.pool.execute("UPDATE jobs SET status = 'QUEUED', run_alone = true WHERE id = $1", second.id)
+    assert await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=2, owner="worker-a", lease_seconds=90) == []
+
+    claimed = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=2, owner="worker-b", lease_seconds=90)
+    assert [job.id for job in claimed] == [second.id]
+    assert claimed[0].run_alone is True
+
+
 async def test_fence_release_requires_current_queue_attempt(postgres_store, submission):
     await postgres_store.job_repo.enqueue(submission, default_quota=-1)
     [job] = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)

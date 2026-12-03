@@ -11,7 +11,7 @@ from core.utils.exceptions import (
     EmbeddingConnectionError, EmbeddingTimeoutError, FileFenceLostError,
     InferenceConnectionError, InferenceTimeoutError, NoIndexableContentError,
     ObjectNotFoundError, PartitionNotFoundError, PostgresError, QuotaExceededError,
-    ServiceUnavailableError, ValidationError, VDBConnectionError,
+    ServiceUnavailableError, ValidationError, VDBConnectionError, VDBUnavailableError,
 )
 
 
@@ -73,7 +73,7 @@ def classify_failure(exc: BaseException, *, run_alone: bool = False) -> Failure:
         if isinstance(item, (ServiceUnavailableError, CircuitBreakerOpenError,
                              InferenceConnectionError, InferenceTimeoutError,
                              EmbeddingConnectionError, EmbeddingTimeoutError,
-                             VDBConnectionError)):
+                             VDBConnectionError, VDBUnavailableError)):
             return Failure("dependency", "dependency_unavailable", True)
         if isinstance(item, PostgresError):
             return Failure("retryable", "transient", True)

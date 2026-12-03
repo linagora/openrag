@@ -58,6 +58,7 @@ from core.utils.exceptions import (
     VDBDeleteError,
     VDBError,
     VDBInsertError,
+    VDBUnavailableError,
     VDBSchemaMigrationRequiredError,
     VDBSearchError,
 )
@@ -77,6 +78,14 @@ from pymilvus import (
 from pymilvus.client.entity_helper import convert_to_json
 
 logger = get_logger()
+
+
+def _is_milvus_rate_limit(error: MilvusException) -> bool:
+    """Recognize Milvus's typed write throttling without matching its message."""
+    for code in (getattr(error, "code", None), getattr(error, "compatible_code", None)):
+        if getattr(code, "value", code) == 8:
+            return True
+    return False
 
 # ---------------------------------------------------------------------------
 # Module constants — lifted verbatim from the legacy MilvusDB so the schema
@@ -1528,7 +1537,8 @@ class MilvusVectorStore(VectorStore):
                     )
                 )
             except MilvusException as e:
-                raise VDBInsertError(
+                error_type = VDBUnavailableError if _is_milvus_rate_limit(e) else VDBInsertError
+                raise error_type(
                     f"Milvus {operation} failed{where}: {e!s}",
                     collection_name=self._collection_name,
                 ) from e
@@ -2576,7 +2586,8 @@ class MilvusVectorStore(VectorStore):
             if rounded and await self._server_preserves_dynamic_int64():
                 rounded.clear()
         except MilvusException as e:
-            raise VDBInsertError(
+            error_type = VDBUnavailableError if _is_milvus_rate_limit(e) else VDBInsertError
+            raise error_type(
                 f"Milvus partial upsert into `{field}` failed: {e!s}",
                 collection_name=self._collection_name,
             ) from e
@@ -2673,7 +2684,8 @@ class MilvusVectorStore(VectorStore):
         try:
             await asyncio.to_thread(self._client.flush, self._collection_name)
         except MilvusException as e:
-            raise VDBInsertError(f"Milvus flush failed: {e!s}", collection_name=self._collection_name) from e
+            error_type = VDBUnavailableError if _is_milvus_rate_limit(e) else VDBInsertError
+            raise error_type(f"Milvus flush failed: {e!s}", collection_name=self._collection_name) from e
         dimension = await self.vector_dimension(field)
         if not dimension:
             return
