@@ -782,7 +782,7 @@ The API pod requests `nvidia.com/gpu: 1` by default (`openrag.resources`), for M
         value: all
   ```
 
-  The scheduler no longer sees the GPU use, so the node selector is what keeps the pod on the GPU node.
+  The scheduler no longer sees the GPU use, so the node selector is what keeps the pod on the GPU node. On a node with several GPUs, `all` also exposes cards the scheduler gave to other pods: set `NVIDIA_VISIBLE_DEVICES` in `openrag.extraEnv` to the card to share (for example `"0"`).
 
   This relies on the NVIDIA Container Toolkit honouring `NVIDIA_VISIBLE_DEVICES` in an unprivileged container. A node configured with `accept-nvidia-visible-devices-envvar-when-unprivileged = false` ignores it, and the container then starts without a GPU and with no error. Check that setting on your nodes, or use time-slicing.
 
