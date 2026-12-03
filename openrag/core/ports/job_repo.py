@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Protocol
+from typing import Any, Protocol
 
 from core.models.catalog import IndexationJob
 from core.models.stage_progress import (
@@ -54,6 +54,19 @@ class QueueSweepResult:
     purged: int = 0
 
 
+@dataclass(frozen=True)
+class QueueCallbackDelivery:
+    """One terminal queue callback claimed for best-effort delivery."""
+
+    job_id: str
+    callback_url: str
+    partition: str
+    file_id: str
+    metadata: dict[str, Any]
+    callback_token: str | None
+    attempts: int
+
+
 class JobRepository(ABC):
     """Durable records for indexing tasks."""
 
@@ -65,7 +78,9 @@ class JobRepository(ABC):
         default_quota: int,
         max_unfinished_per_user: int | None = None,
         replace: bool = False,
+        callback_url: str | None = None,
         callback_token: str | None = None,
+        callback_metadata: Mapping[str, Any] | None = None,
     ) -> IndexationJob:
         """Create a job and reserve its quota and fence atomically."""
 
@@ -90,6 +105,18 @@ class JobRepository(ABC):
         self, *, batch_size: int = 100, retention_seconds: int = 30 * 24 * 60 * 60
     ) -> QueueSweepResult:
         """Recover expired claims and clean terminal queue resources."""
+
+    @abstractmethod
+    async def claim_terminal_queue_callbacks(
+        self, *, owner: str, limit: int, lease_seconds: int = 60
+    ) -> list[QueueCallbackDelivery]:
+        """Claim due terminal callbacks without exposing callback data in job reads."""
+
+    @abstractmethod
+    async def settle_terminal_queue_callback(
+        self, *, job_id: str, owner: str, delivered: bool, max_attempts: int = 10
+    ) -> bool:
+        """Record callback delivery or release the claim for a bounded retry."""
 
     @abstractmethod
     async def upsert_job(self, job: IndexationJob) -> IndexationJob:

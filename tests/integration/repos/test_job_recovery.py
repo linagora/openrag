@@ -173,6 +173,14 @@ async def test_catalog_marker_is_written_with_queue_add_and_replace(postgres_sto
     assert marker is not None
     assert (marker["indexed_by_job"], marker["indexed_by_attempt"], marker["chunk_count"]) == (second.id, 1, 3)
     assert marker["indexed_topic_tags"] == ["legal"]
+    assert (
+        await postgres_store.pool.fetchval(
+            "SELECT indexed_published FROM files WHERE partition_name = $1 AND file_id = $2",
+            second.partition,
+            second.file_id,
+        )
+        is False
+    )
     [cleanup] = await postgres_store.document_repo.get_pending_queue_vector_cleanups(
         job_id=second.id, attempt=second.attempt
     )
@@ -183,19 +191,54 @@ async def test_catalog_marker_is_written_with_queue_add_and_replace(postgres_sto
         job_id=second.id, attempt=second.attempt, owner="worker-b", status="COMPLETED"
     )
     await postgres_store.pool.execute(
-        "UPDATE jobs SET status = 'FAILED', completed_at = now() - interval '1 day' WHERE id = $1", second.id
+        "UPDATE jobs SET status = 'FAILED', error_reason = 'poison', completed_at = now() - interval '1 day' WHERE id = $1",
+        second.id,
     )
     await repository.sweep_queue_jobs(retention_seconds=0)
-    resumed = await repository.get_job(second.id)
-    assert resumed is not None
-    assert resumed.status.value == "QUEUED"
-    assert resumed.cancel_requested is False
-    [recovered] = await repository.claim_jobs(lanes=["cpu"], limit=1, owner="recovery", lease_seconds=90)
-    assert recovered.id == second.id
-    assert recovered.attempt == second.attempt + 1
-    assert await postgres_store.document_repo.complete_queue_vector_cleanup(cleanup["id"])
-    assert await repository.settle_job(
-        job_id=second.id, attempt=recovered.attempt, owner="recovery", status="COMPLETED"
+    terminal = await repository.get_job(second.id)
+    assert terminal is not None
+    assert terminal.status.value == "FAILED"
+    assert terminal.error_reason == "poison"
+    assert await postgres_store.file_fence_repo.get(partition=second.partition, file_id=second.file_id) is None
+    assert (
+        await postgres_store.pool.fetchval("SELECT 1 FROM jobs WHERE id = $1 AND status = 'QUEUED'", second.id) is None
+    )
+
+    class VectorStore:
+        def __init__(self) -> None:
+            self.deleted = []
+            self.published = []
+
+        async def collection_exists(self, collection: str) -> bool:
+            return collection == "default"
+
+        async def delete(self, chunk_ids, collection: str) -> int:
+            self.deleted.append((list(chunk_ids), collection))
+            return len(chunk_ids)
+
+        async def publish_staged_attempt(self, **kwargs) -> int:
+            self.published.append(kwargs)
+            return 1
+
+    vector_store = VectorStore()
+    await QueueSweeper(
+        repository,
+        document_repo=postgres_store.document_repo,
+        vector_store=vector_store,
+    ).run_once()
+    assert vector_store.published == [
+        {
+            "partition": second.partition,
+            "file_id": second.file_id,
+            "task_id": second.id,
+            "attempt": second.attempt,
+            "collection": "default",
+        }
+    ]
+    assert vector_store.deleted == [(["old-chunk-1", "old-chunk-2"], "default")]
+    assert (
+        await postgres_store.document_repo.get_pending_queue_vector_cleanups(job_id=second.id, attempt=second.attempt)
+        == []
     )
     await repository.sweep_queue_jobs(retention_seconds=0)
     assert await repository.get_job(second.id) is None
@@ -372,6 +415,86 @@ async def test_sweeper_skips_an_expired_job_while_its_fence_is_locked(postgres_s
     assert (await repository.get_job(claim.id)).status.value == "QUEUED"
 
 
+async def test_sweeper_terminalizes_expired_job_when_its_partition_was_deleted(postgres_store, submission):
+    repository = postgres_store.job_repo
+    await repository.enqueue(submission, default_quota=-1)
+    [claim] = await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1", claim.id
+    )
+    assert await postgres_store.partition_repo.delete_partition(submission.partition)
+
+    result = await repository.sweep_queue_jobs()
+
+    recovered = await repository.get_job(claim.id)
+    assert result.cancelled == 1
+    assert recovered.status.value == "CANCELLED"
+    assert recovered.error_reason == "fence_lost"
+    assert await _reservations(postgres_store, submission.user_id) == 0
+    assert (
+        await postgres_store.pool.fetchval("SELECT 1 FROM jobs WHERE id = $1 AND status = 'SERIALIZING'", claim.id)
+        is None
+    )
+
+
+async def test_fence_lost_job_with_cleanup_journal_stays_terminal_and_drains(postgres_store, submission):
+    repository = postgres_store.job_repo
+    await repository.enqueue(submission, default_quota=-1)
+    [claim] = await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+    await postgres_store.pool.execute(
+        """
+        INSERT INTO queue_vector_cleanups (
+            job_id, attempt, partition_name, file_id, collection_name, chunk_ids
+        ) VALUES ($1, $2, $3, $4, 'default', jsonb_build_array($5::text))
+        """,
+        claim.id,
+        claim.attempt,
+        claim.partition,
+        claim.file_id,
+        "superseded-chunk",
+    )
+    await postgres_store.pool.execute(
+        "DELETE FROM file_fences WHERE partition_name = $1 AND file_id = $2 AND holder_id = $3",
+        claim.partition,
+        claim.file_id,
+        claim.id,
+    )
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1", claim.id
+    )
+
+    class VectorStore:
+        def __init__(self) -> None:
+            self.deleted = []
+
+        async def collection_exists(self, collection):
+            return collection == "default"
+
+        async def delete(self, chunk_ids, collection):
+            self.deleted.append((list(chunk_ids), collection))
+            return len(chunk_ids)
+
+    vectors = VectorStore()
+    result = await QueueSweeper(
+        repository,
+        document_repo=postgres_store.document_repo,
+        vector_store=vectors,
+    ).run_once()
+
+    terminal = await repository.get_job(claim.id)
+    assert result.cancelled == 1
+    assert terminal.status.value == "CANCELLED"
+    assert terminal.error_reason == "fence_lost"
+    assert vectors.deleted == [(["superseded-chunk"], "default")]
+    assert (
+        await postgres_store.document_repo.get_pending_queue_vector_cleanups(job_id=claim.id, attempt=claim.attempt)
+        == []
+    )
+    assert (
+        await postgres_store.pool.fetchval("SELECT 1 FROM jobs WHERE id = $1 AND status = 'QUEUED'", claim.id) is None
+    )
+
+
 async def test_sweeper_poison_and_cancel_release_file_resources(postgres_store, submission):
     repository = postgres_store.job_repo
     poison = submission.model_copy(update={"max_attempts": 1, "file_id": "poison-file"})
@@ -415,6 +538,123 @@ async def test_sweeper_poison_and_cancel_release_file_resources(postgres_store, 
     assert (await repository.get_job(cancel_claim.id)).status.value == "CANCELLED"
     assert await postgres_store.file_fence_repo.get(partition=cancelled.partition, file_id=cancelled.file_id) is None
     assert await _reservations(postgres_store, cancelled.user_id) == 0
+
+
+async def test_committed_recovery_exhaustion_is_terminal_and_retains_its_callback(
+    postgres_store, submission, monkeypatch
+):
+    from cryptography.fernet import Fernet
+    from services.workers import queue_sweeper as queue_sweeper_module
+
+    monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
+    job = submission.model_copy(update={"id": "committed-recovery-exhausted", "max_attempts": 2})
+    repository = postgres_store.job_repo
+    await repository.enqueue(
+        job,
+        default_quota=-1,
+        callback_url="https://callback.example/indexed",
+        callback_token="callback-secret",
+        callback_metadata={"filename": "report.pdf"},
+    )
+    [first] = await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker-a", lease_seconds=90)
+    assert await postgres_store.document_repo.add_file_to_partition(
+        file_id=first.file_id,
+        partition=first.partition,
+        user_id=first.user_id,
+        file_metadata={"filename": "report.pdf"},
+        chunk_count=1,
+        quota_reservation_id=first.id,
+        fence_holder_id=first.id,
+        queue_attempt=first.attempt,
+        queue_owner="worker-a",
+    )
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1", first.id
+    )
+    assert (await repository.sweep_queue_jobs()).requeued == 1
+    assert (await repository.get_job(first.id)).retries_used == 1
+
+    await postgres_store.pool.execute("UPDATE jobs SET available_at = clock_timestamp() WHERE id = $1", first.id)
+    [second] = await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker-b", lease_seconds=90)
+    assert second.attempt == first.attempt + 1
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1", second.id
+    )
+    exhausted = await repository.sweep_queue_jobs(retention_seconds=0)
+
+    failed = await repository.get_job(job.id)
+    assert exhausted.poisoned == 1
+    assert failed is not None
+    assert failed.status.value == "FAILED"
+    assert failed.error_reason == "finalization_exhausted"
+    assert failed.retries_used == 2
+    assert (
+        await postgres_store.pool.fetchval("SELECT queue_callback_state FROM jobs WHERE id = $1", job.id) == "PENDING"
+    )
+    retained = await repository.sweep_queue_jobs(retention_seconds=0)
+    assert retained.purged == 0
+
+    callbacks = []
+
+    async def send_callback(*args, **kwargs):
+        callbacks.append((args, kwargs))
+        return True
+
+    monkeypatch.setattr(queue_sweeper_module, "send_indexing_callback", send_callback)
+
+    class VectorStore:
+        def __init__(self) -> None:
+            self.published = []
+
+        async def collection_exists(self, collection: str) -> bool:
+            return collection == "default"
+
+        async def publish_staged_attempt(self, **kwargs) -> int:
+            self.published.append(kwargs)
+            return 1
+
+        async def delete(self, _chunk_ids, _collection: str) -> int:
+            return 0
+
+    vector_store = VectorStore()
+    sweeper = QueueSweeper(
+        repository,
+        document_repo=postgres_store.document_repo,
+        vector_store=vector_store,
+        retention_seconds=0,
+    )
+    await sweeper.run_once()
+    assert vector_store.published == [
+        {
+            "partition": job.partition,
+            "file_id": job.file_id,
+            "task_id": job.id,
+            "attempt": 1,
+            "collection": "default",
+        }
+    ]
+    assert (
+        await postgres_store.pool.fetchval(
+            "SELECT indexed_published FROM files WHERE partition_name = $1 AND file_id = $2",
+            job.partition,
+            job.file_id,
+        )
+        is True
+    )
+    assert callbacks[0][0][:4] == (
+        "https://callback.example/indexed",
+        job.partition,
+        job.file_id,
+        "error",
+    )
+    assert callbacks[0][1]["callback_token"] == "callback-secret"
+    assert callbacks[0][1]["idempotency_key"] == f"queue-job-terminal:{job.id}"
+    assert (
+        await postgres_store.pool.fetchval("SELECT queue_callback_state FROM jobs WHERE id = $1", job.id) == "DELIVERED"
+    )
+    purged = await repository.sweep_queue_jobs(retention_seconds=0)
+    assert purged.purged == 1
+    assert await repository.get_job(job.id) is None
 
 
 @pytest.mark.parametrize("cancel_requested", [False, True])

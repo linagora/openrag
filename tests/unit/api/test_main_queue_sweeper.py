@@ -15,7 +15,17 @@ async def test_api_starts_queue_recovery_without_worker_bootstrap(monkeypatch: p
     from api import main
 
     repo = object()
-    container = SimpleNamespace(job_repo=repo, initialize=Mock(), shutdown=Mock())
+    documents = object()
+    vectors = object()
+    settings = SimpleNamespace(vectordb=SimpleNamespace(collection_name="docs"))
+    container = SimpleNamespace(
+        job_repo=repo,
+        document_repo=documents,
+        vector_store=vectors,
+        _require_settings=lambda: settings,
+        initialize=Mock(),
+        shutdown=Mock(),
+    )
 
     async def initialize(*, seed_users: bool) -> None:
         assert seed_users is True
@@ -28,8 +38,11 @@ async def test_api_starts_queue_recovery_without_worker_bootstrap(monkeypatch: p
     sweepers: list[SimpleNamespace] = []
 
     class TestSweeper:
-        def __init__(self, job_repo) -> None:
+        def __init__(self, job_repo, *, document_repo, vector_store, collection) -> None:
             assert job_repo is repo
+            assert document_repo is documents
+            assert vector_store is vectors
+            assert collection == "docs"
             self.started = False
             self.closed = False
             sweepers.append(self)

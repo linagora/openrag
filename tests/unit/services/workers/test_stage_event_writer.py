@@ -954,3 +954,22 @@ async def test_single_event_timeout_does_not_restore_an_abandoned_summary(monkey
     assert done
     assert "abandoned" not in writer.pending_summaries
     assert "still-active" in writer.pending_summaries
+
+
+@pytest.mark.asyncio
+async def test_single_event_timeout_drops_only_the_failing_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(stage_event_writer_module, "_MAX_SINGLE_EVENT_TIMEOUTS", 1)
+    writer = StageEventWriter(_Repo(error=TimeoutError()), retry_delay=0)
+    failed_event = _transition("same-task", 1)
+    later_event = _transition("same-task", 2).model_copy(update={"attempt": 2})
+    later_summary = _summary("same-task", 1).model_copy(update={"attempt": 2})
+    writer._events.append(later_event)
+
+    done = await writer._write_batch([failed_event], [later_summary])
+
+    assert done
+    assert list(writer._events) == [later_event]
+    assert writer.pending_summaries["same-task"].attempt == 2
+    assert writer.pending_summaries["same-task"].known_loss is False
+    assert ("same-task", 1) in writer._incomplete_attempts
+    assert ("same-task", 2) not in writer._incomplete_attempts

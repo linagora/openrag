@@ -28,12 +28,18 @@ from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from core.config.model_endpoints import DEFAULT_ENDPOINT_ALIAS, embedder_fingerprint
-from core.models.catalog import INDEXING_CONTENT_CLAIM_TOKEN_PREFIX, DocumentRecord, DocumentStatus
+from core.models.catalog import (
+    INDEXING_CONTENT_CLAIM_TOKEN_PREFIX,
+    TERMINAL_TASK_STATES,
+    DocumentRecord,
+    DocumentStatus,
+)
 from core.ports.document_repo import ContentClaimLease, DocumentRepository, IndexedCorpusState
 from core.utils.consts import is_reserved_partition_name
 from core.utils.exceptions import ConflictError, FileFenceLostError, OpenRAGError, ValidationError
 from core.utils.logging import get_logger
 from services.persistence.file_count import decrement_file_counts
+from services.persistence.file_fence_repo import PgFileFenceRepository
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -585,6 +591,45 @@ class PgDocumentRepository(DocumentRepository):
         )
         return [dict(row) for row in rows]
 
+    async def get_pending_queue_vector_cleanups_batch(self, *, limit: int) -> list[dict[str, Any]]:
+        if limit < 1:
+            raise ValueError("Queue vector cleanup batch size must be positive.")
+        rows = await self.pool.fetch(
+            """
+            SELECT id, job_id, attempt, partition_name, file_id, collection_name, chunk_ids
+              FROM queue_vector_cleanups c
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM files f
+                  WHERE f.partition_name = c.partition_name AND f.file_id = c.file_id
+                    AND f.indexed_published = false
+             )
+             ORDER BY id
+             LIMIT $1
+            """,
+            limit,
+        )
+        return [dict(row) for row in rows]
+
+    async def get_pending_queue_catalog_publications_batch(self, *, limit: int) -> list[dict[str, Any]]:
+        if limit < 1:
+            raise ValueError("Queue catalog publication batch size must be positive.")
+        terminal_statuses = sorted(status.value for status in TERMINAL_TASK_STATES)
+        rows = await self.pool.fetch(
+            """
+            SELECT f.indexed_by_job AS job_id, f.partition_name, f.file_id,
+                   f.indexed_by_attempt AS attempt
+              FROM files f
+              JOIN jobs j ON j.id = f.indexed_by_job
+             WHERE f.indexed_published = false AND j.lane IS NOT NULL
+               AND j.status = ANY($1::text[])
+             ORDER BY j.updated_at, f.partition_name, f.file_id
+             LIMIT $2
+            """,
+            terminal_statuses,
+            limit,
+        )
+        return [dict(row) for row in rows]
+
     async def complete_queue_vector_cleanup(self, cleanup_id: int) -> bool:
         deleted = await self.pool.fetchval(
             "DELETE FROM queue_vector_cleanups WHERE id = $1 RETURNING 1",
@@ -620,7 +665,104 @@ class PgDocumentRepository(DocumentRepository):
                     catalog_attempt,
                 ):
                     raise FileFenceLostError(file_id, partition)
-                return await operation()
+                result = await operation()
+                if catalog_attempt is not None:
+                    published = await conn.fetchval(
+                        """
+                        UPDATE files SET indexed_published = true
+                         WHERE partition_name = $1 AND file_id = $2
+                           AND indexed_by_job = $3 AND indexed_by_attempt = $4
+                         RETURNING 1
+                        """,
+                        partition,
+                        file_id,
+                        job_id,
+                        catalog_attempt,
+                    )
+                    if not published:
+                        raise FileFenceLostError(file_id, partition)
+                return result
+
+    async def run_with_committed_queue_revision(
+        self,
+        *,
+        job_id: str,
+        partition: str,
+        file_id: str,
+        attempt: int,
+        operation: Callable[[], Awaitable[Any]],
+    ) -> Any | None:
+        """Publish a terminal job's still-current catalog revision under its file lock."""
+        terminal_statuses = sorted(status.value for status in TERMINAL_TASK_STATES)
+        async with self.pool.acquire() as conn, conn.transaction():
+            if not await conn.fetchval("SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE", partition):
+                return None
+            if not await PgFileFenceRepository.try_lock_creation(conn, partition, file_id):
+                return None
+            job = await conn.fetchrow(
+                """
+                SELECT id FROM jobs
+                 WHERE id = $1 AND partition = $2 AND file_id = $3 AND lane IS NOT NULL
+                   AND status = ANY($4::text[])
+                 FOR UPDATE SKIP LOCKED
+                """,
+                job_id,
+                partition,
+                file_id,
+                terminal_statuses,
+            )
+            if job is None:
+                return None
+
+            fence = await conn.fetchrow(
+                """
+                SELECT holder_id FROM file_fences
+                 WHERE partition_name = $1 AND file_id = $2
+                 FOR UPDATE SKIP LOCKED
+                """,
+                partition,
+                file_id,
+            )
+            if fence is not None or await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM file_fences WHERE partition_name = $1 AND file_id = $2)",
+                partition,
+                file_id,
+            ):
+                return None
+
+            revision = await conn.fetchrow(
+                """
+                SELECT 1 FROM files
+                 WHERE partition_name = $1 AND file_id = $2
+                   AND indexed_by_job = $3 AND indexed_by_attempt = $4
+                   AND indexed_published = false
+                 FOR UPDATE SKIP LOCKED
+                """,
+                partition,
+                file_id,
+                job_id,
+                attempt,
+            )
+            if revision is None:
+                return None
+
+            result = await operation()
+            published = await conn.fetchval(
+                """
+                UPDATE files SET indexed_published = true
+                 WHERE partition_name = $1 AND file_id = $2
+                   AND indexed_by_job = $3 AND indexed_by_attempt = $4
+                   AND indexed_published = false
+                 RETURNING 1
+                """,
+                partition,
+                file_id,
+                job_id,
+                attempt,
+            )
+            if not published:
+                raise FileFenceLostError(file_id, partition)
+            return result
 
     async def get_indexation_config(self, file_id: str, partition: str) -> dict[str, Any] | None:
         config = await self.pool.fetchval(
@@ -947,8 +1089,8 @@ class PgDocumentRepository(DocumentRepository):
                     columns.append("indexed_at")
                     values.append(indexed_at)
                 if queue_attempt is not None:
-                    columns.extend(["indexed_by_job", "indexed_by_attempt", "indexed_topic_tags"])
-                    values.extend([fence_holder_id, queue_attempt, indexed_topic_tags])
+                    columns.extend(["indexed_by_job", "indexed_by_attempt", "indexed_topic_tags", "indexed_published"])
+                    values.extend([fence_holder_id, queue_attempt, indexed_topic_tags, False])
                 # file_metadata is JSON, indexation_config is JSONB; the rest bind directly.
                 casts = {"file_metadata": "::json", "indexation_config": "::jsonb"}
                 placeholders = ", ".join(f"${i}{casts.get(col, '')}" for i, col in enumerate(columns, start=1))
@@ -1170,6 +1312,7 @@ class PgDocumentRepository(DocumentRepository):
                     f"indexed_by_job = ${len(params) - 2}",
                     f"indexed_by_attempt = ${len(params) - 1}",
                     f"indexed_topic_tags = ${len(params)}::jsonb",
+                    "indexed_published = false",
                 ]
             )
         if not sets:

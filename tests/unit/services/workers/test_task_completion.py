@@ -133,7 +133,7 @@ def test_tracker_reports_degraded_stage_history_capability() -> None:
 
 
 @pytest.mark.asyncio
-async def test_completion_tracker_starts_worker_side_queue_sweeper() -> None:
+async def test_completion_tracker_starts_worker_side_queue_sweeper(monkeypatch) -> None:
     from core.ports.job_repo import QueueSweepResult
     from services.workers.task_completion import TaskCompletionTracker
 
@@ -144,8 +144,20 @@ async def test_completion_tracker_starts_worker_side_queue_sweeper() -> None:
             sweep_started.set()
             return QueueSweepResult(lock_acquired=True)
 
+    class _DocumentRepo:
+        async def get_pending_queue_vector_cleanups_batch(self, *, limit):
+            return []
+
+    class _VectorStore:
+        pass
+
     tracker = TaskCompletionTracker()
-    tracker._job_repo = AsyncMock(return_value=_QueueRepo())
+    tracker._catalog = AsyncMock(return_value=SimpleNamespace(job_repo=_QueueRepo(), document_repo=_DocumentRepo()))
+    tracker._vector_store = _VectorStore()
+    monkeypatch.setattr(
+        "core.config.load_config",
+        lambda: SimpleNamespace(vectordb=SimpleNamespace(collection_name="default")),
+    )
 
     await tracker._start_queue_sweeper()
     await asyncio.wait_for(sweep_started.wait(), timeout=1)
@@ -163,8 +175,17 @@ async def test_recover_starts_sweeper_before_task_state_recovery(monkeypatch) ->
         async def sweep_queue_jobs(self, *, batch_size, retention_seconds):
             return QueueSweepResult(lock_acquired=True)
 
+    class _DocumentRepo:
+        async def get_pending_queue_vector_cleanups_batch(self, *, limit):
+            return []
+
     tracker = task_completion.TaskCompletionTracker()
-    tracker._job_repo = AsyncMock(return_value=_QueueRepo())
+    tracker._catalog = AsyncMock(return_value=SimpleNamespace(job_repo=_QueueRepo(), document_repo=_DocumentRepo()))
+    tracker._vector_store = object()
+    monkeypatch.setattr(
+        "core.config.load_config",
+        lambda: SimpleNamespace(vectordb=SimpleNamespace(collection_name="default")),
+    )
 
     def _task_state_unavailable():
         raise RuntimeError("task state unavailable")

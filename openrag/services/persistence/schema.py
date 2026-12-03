@@ -273,6 +273,9 @@ files = Table(
     # Durable proof that a queue job committed this exact catalog revision.
     Column("indexed_by_attempt", Integer, nullable=True),
     Column("indexed_topic_tags", JSONB, nullable=True),
+    # Queue vectors are hidden until publication completes; terminal recovery
+    # keeps older visible vectors until the committed revision is published.
+    Column("indexed_published", Boolean, server_default=text("true"), nullable=False),
     Column(
         "indexed_at",
         DateTime(timezone=True),
@@ -303,6 +306,13 @@ files = Table(
         "ix_files_embedder_vector_field",
         text("(indexation_config->>'embedder_vector_field')"),
         postgresql_where=text("indexation_config->>'embedder_vector_field' IS NOT NULL"),
+    ),
+    Index(
+        "ix_files_queue_publication_pending",
+        "indexed_by_job",
+        "partition_name",
+        "file_id",
+        postgresql_where=text("indexed_by_job IS NOT NULL AND indexed_published = false"),
     ),
 )
 
@@ -431,6 +441,13 @@ jobs = Table(
     # A null lane identifies a Ray job, including rows from before the queue.
     Column("lane", Text),
     Column("payload", JSONB),
+    # Recovery failures need a durable callback because the worker that held
+    # the original URL and token may already be gone.
+    Column("queue_callback_state", Text),
+    Column("queue_callback_attempts", Integer, server_default=text("0"), nullable=False),
+    Column("queue_callback_available_at", DateTime(timezone=True), server_default=text("now()"), nullable=False),
+    Column("queue_callback_lease_owner", Text),
+    Column("queue_callback_lease_expires_at", DateTime(timezone=True)),
     Column("object_key", Text),
     Column("attempt", Integer, server_default=text("0"), nullable=False),
     Column("retries_used", Integer, server_default=text("0"), nullable=False),
@@ -463,6 +480,10 @@ jobs = Table(
     ),
     CheckConstraint("attempt >= 0", name="ck_jobs_attempt"),
     CheckConstraint("max_attempts >= 1", name="ck_jobs_max_attempts"),
+    CheckConstraint(
+        "queue_callback_state IS NULL OR queue_callback_state IN ('PENDING', 'DELIVERED', 'ABANDONED')",
+        name="ck_jobs_queue_callback_state",
+    ),
     # Queue views filter by status and order by recency.
     Index("ix_jobs_status_created_at", "status", "created_at"),
     # Per-user task listing, which filters on user_id and often on status too.
@@ -487,6 +508,12 @@ jobs = Table(
         "ix_jobs_queue_running_user",
         "user_id",
         postgresql_where=text("status = 'SERIALIZING' AND lane IS NOT NULL"),
+    ),
+    Index(
+        "ix_jobs_queue_callback_due",
+        "queue_callback_available_at",
+        "id",
+        postgresql_where=text("queue_callback_state = 'PENDING'"),
     ),
     # Retention sweeps terminal rows by settle time, which is
     # ``COALESCE(completed_at, created_at)``: a row whose terminal write raced a

@@ -16,6 +16,7 @@ import json
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime
+from typing import Any
 
 import asyncpg
 from core.models.catalog import (
@@ -37,12 +38,15 @@ from core.models.stage_progress import (
 )
 from core.models.user import FileSlotGrant
 from core.observability.metric_specs import STAGE_VALUES
-from core.ports.job_repo import JobListSnapshot, JobRepository, QueueSweepResult
+from core.ports.job_repo import JobListSnapshot, JobRepository, QueueCallbackDelivery, QueueSweepResult
 from core.utils.exceptions import AuthError, ConflictError, OpenRAGError
+from core.utils.logging import get_logger
 from cryptography.fernet import InvalidToken
 from services.persistence.file_fence_repo import PgFileFenceRepository
 from services.persistence.queue_callback import queue_callback_cipher
 from services.persistence.user_repo import PgUserRepository
+
+logger = get_logger()
 
 _COLUMNS = (
     "id, partition, file_id, filename, user_id, status, error, error_reason, degraded_stages, stage_tracking_version, "
@@ -143,7 +147,9 @@ class PgJobRepository(JobRepository):
         default_quota: int,
         max_unfinished_per_user: int | None = None,
         replace: bool = False,
+        callback_url: str | None = None,
         callback_token: str | None = None,
+        callback_metadata: Mapping[str, Any] | None = None,
     ) -> IndexationJob:
         """Admit a prepared indexing submission in one Postgres transaction."""
         if job.status != DocumentStatus.QUEUED or not job.lane or not job.file_id or not job.object_key:
@@ -156,11 +162,22 @@ class PgJobRepository(JobRepository):
             raise ValueError("The unfinished-job limit must be positive.")
 
         payload = job.payload or {}
-        reserved_keys = {"callback_token", "callback_token_encrypted", "replace"}
+        reserved_keys = {
+            "callback_token",
+            "callback_token_encrypted",
+            "queue_callback_url",
+            "queue_callback_metadata",
+            "replace",
+        }
         if reserved_keys.intersection(payload):
-            raise ValueError("Pass the callback token and replace flag as enqueue arguments.")
+            raise ValueError("Pass callback details and the replace flag as enqueue arguments.")
+        if callback_metadata is not None and callback_url is None:
+            raise ValueError("Queue callback metadata requires a callback URL.")
         # Compare the same JSON representation that asyncpg reads back.
         payload = json.loads(json.dumps({**payload, "replace": replace}, allow_nan=False))
+        if callback_url is not None:
+            payload["queue_callback_url"] = callback_url
+            payload["queue_callback_metadata"] = json.loads(json.dumps(dict(callback_metadata or {}), allow_nan=False))
         cipher = queue_callback_cipher() if callback_token is not None else None
 
         async with self.pool.acquire() as conn, conn.transaction(isolation="read_committed"):
@@ -750,7 +767,15 @@ class PgJobRepository(JobRepository):
                         "SELECT 1 FROM partitions WHERE partition = $1 FOR UPDATE SKIP LOCKED", candidate["partition"]
                     )
                     if not locked:
-                        continue
+                        partition_exists = await connection.fetchval(
+                            "SELECT EXISTS (SELECT 1 FROM partitions WHERE partition = $1)", candidate["partition"]
+                        )
+                        if partition_exists:
+                            continue
+                        # A missing partition has already lost its fence and
+                        # cannot resume indexing; only an existing locked row
+                        # is transient contention.
+                        lost_fence = True
                     fence = await connection.fetchrow(
                         """
                         SELECT holder_id FROM file_fences
@@ -793,23 +818,49 @@ class PgJobRepository(JobRepository):
                     candidate["id"],
                 )
                 is_cancelled = row["cancel_requested"] and not committed
-                next_retry = row["retries_used"] + (0 if committed or is_cancelled or lost_fence else 1)
-                is_poisoned = (
-                    not committed and not is_cancelled and not lost_fence and next_retry >= row["max_attempts"]
-                )
+                # Finalization after a catalog commit consumes the same bounded
+                # retry budget as indexing; otherwise a permanently failing
+                # post-commit step could leave the job non-terminal forever.
+                next_retry = row["retries_used"] + (0 if is_cancelled or lost_fence else 1)
+                is_poisoned = not is_cancelled and not lost_fence and next_retry >= row["max_attempts"]
                 terminal_status = "CANCELLED" if is_cancelled or lost_fence else "FAILED" if is_poisoned else None
-                terminal_reason = "cancelled" if is_cancelled else "fence_lost" if lost_fence else "poison"
+                terminal_reason = (
+                    "cancelled"
+                    if is_cancelled
+                    else "fence_lost"
+                    if lost_fence
+                    else "finalization_exhausted"
+                    if committed
+                    else "poison"
+                )
                 updated = await connection.fetchrow(
                     """
                     UPDATE jobs
                        SET status = COALESCE($4::text, 'QUEUED'), retries_used = $5,
-                           error = CASE WHEN $4::text = 'FAILED' THEN 'Queue lease expired after retry budget was exhausted.'
+                           error = CASE WHEN $4::text = 'FAILED' AND $7
+                                            THEN 'Queue post-commit recovery exhausted its retry budget.'
+                                        WHEN $4::text = 'FAILED' THEN 'Queue lease expired after retry budget was exhausted.'
                                         WHEN $4::text = 'CANCELLED' AND $6 = 'fence_lost'
                                             THEN 'Queue lease expired after its file fence was lost.'
                                         WHEN $4::text = 'CANCELLED' THEN 'Cancellation was requested before the worker lease expired.' END,
-                           error_reason = CASE WHEN $4::text = 'FAILED' THEN 'poison'
+                           error_reason = CASE WHEN $4::text = 'FAILED' THEN $6
                                                WHEN $4::text = 'CANCELLED' THEN $6
                                                ELSE error_reason END,
+                           queue_callback_state = CASE
+                               WHEN $4::text = 'FAILED' AND payload->>'queue_callback_url' IS NOT NULL
+                                   THEN 'PENDING'
+                               ELSE queue_callback_state END,
+                           queue_callback_attempts = CASE
+                               WHEN $4::text = 'FAILED' AND payload->>'queue_callback_url' IS NOT NULL THEN 0
+                               ELSE queue_callback_attempts END,
+                           queue_callback_available_at = CASE
+                               WHEN $4::text = 'FAILED' AND payload->>'queue_callback_url' IS NOT NULL
+                                   THEN clock_timestamp()
+                               ELSE queue_callback_available_at END,
+                           queue_callback_lease_owner = CASE
+                               WHEN $4::text = 'FAILED' THEN NULL ELSE queue_callback_lease_owner END,
+                           queue_callback_lease_expires_at = CASE
+                               WHEN $4::text = 'FAILED' THEN NULL ELSE queue_callback_lease_expires_at END,
                            available_at = CASE WHEN $4::text IS NULL
                                THEN clock_timestamp() + make_interval(secs => LEAST(300::double precision, 5 * power(2, LEAST($5, 6))))
                                ELSE available_at END,
@@ -886,29 +937,6 @@ class PgJobRepository(JobRepository):
                 if terminal_processed >= batch_size:
                     break
                 terminal_cursor = (terminal["sweep_at"], terminal["id"])
-                pending_cleanup = await connection.fetchval(
-                    "SELECT EXISTS (SELECT 1 FROM queue_vector_cleanups WHERE job_id = $1)", terminal["id"]
-                )
-                if pending_cleanup:
-                    # Keep committed replacements claimable until a worker can
-                    # publish their revision and drain the durable cleanup journal.
-                    resumed = await connection.fetchrow(
-                        """
-                        UPDATE jobs
-                           SET status = 'QUEUED', cancel_requested = false, completed_at = NULL,
-                               lease_owner = NULL, lease_expires_at = NULL, heartbeat_at = NULL,
-                               error = NULL, error_reason = NULL, available_at = clock_timestamp(),
-                               updated_at = clock_timestamp()
-                         WHERE id = $1 AND status = ANY($2::text[])
-                        RETURNING id
-                        """,
-                        terminal["id"],
-                        _TERMINAL_STATUSES,
-                    )
-                    if resumed is not None:
-                        terminal_ids.add(terminal["id"])
-                        terminal_processed += 1
-                    continue
                 if terminal["file_id"] is not None:
                     owns_fence = await connection.fetchval(
                         "SELECT EXISTS (SELECT 1 FROM file_fences WHERE partition_name = $1 AND file_id = $2 AND holder_id = $3)",
@@ -956,6 +984,11 @@ class PgJobRepository(JobRepository):
                    AND NOT EXISTS (SELECT 1 FROM queue_vector_cleanups v WHERE v.job_id = j.id)
                    AND NOT EXISTS (SELECT 1 FROM file_fences f WHERE f.holder_id = j.id)
                    AND NOT EXISTS (SELECT 1 FROM file_content_claims c WHERE c.claim_token = 'task:' || j.id)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM files f
+                        WHERE f.indexed_by_job = j.id AND f.indexed_published = false
+                   )
+                   AND j.queue_callback_state IS DISTINCT FROM 'PENDING'
                 RETURNING 1
             )
             SELECT count(*)::int FROM purged
@@ -971,6 +1004,126 @@ class PgJobRepository(JobRepository):
             released_slots=released_slots,
             purged=purged,
         )
+
+    async def claim_terminal_queue_callbacks(
+        self, *, owner: str, limit: int, lease_seconds: int = 60
+    ) -> list[QueueCallbackDelivery]:
+        if not owner or limit < 1 or lease_seconds < 1:
+            raise ValueError("Queue callback claims require an owner and positive limits.")
+        async with self.pool.acquire() as connection, connection.transaction():
+            rows = await connection.fetch(
+                """
+                WITH due AS (
+                    SELECT id
+                      FROM jobs
+                     WHERE queue_callback_state = 'PENDING'
+                       AND queue_callback_available_at <= clock_timestamp()
+                       AND (queue_callback_lease_expires_at IS NULL
+                            OR queue_callback_lease_expires_at <= clock_timestamp())
+                     ORDER BY queue_callback_available_at, id
+                     LIMIT $1
+                     FOR UPDATE SKIP LOCKED
+                )
+                UPDATE jobs j
+                   SET queue_callback_attempts = queue_callback_attempts + 1,
+                       queue_callback_lease_owner = $2,
+                       queue_callback_lease_expires_at = clock_timestamp() + make_interval(secs => $3),
+                       updated_at = clock_timestamp()
+                  FROM due
+                 WHERE j.id = due.id
+                RETURNING j.id, j.partition, j.file_id, j.payload, j.queue_callback_attempts
+                """,
+                limit,
+                owner,
+                lease_seconds,
+            )
+            deliveries = []
+            cipher = None
+            for row in rows:
+                payload = row["payload"] or {}
+                callback_url = payload.get("queue_callback_url") if isinstance(payload, dict) else None
+                callback_metadata = payload.get("queue_callback_metadata", {}) if isinstance(payload, dict) else {}
+                encrypted_token = payload.get("callback_token_encrypted") if isinstance(payload, dict) else None
+                if not isinstance(callback_url, str) or not callback_url:
+                    await connection.execute(
+                        """
+                        UPDATE jobs SET queue_callback_state = 'ABANDONED',
+                                        queue_callback_lease_owner = NULL,
+                                        queue_callback_lease_expires_at = NULL
+                         WHERE id = $1 AND queue_callback_lease_owner = $2
+                        """,
+                        row["id"],
+                        owner,
+                    )
+                    continue
+                callback_token = None
+                if encrypted_token is not None:
+                    try:
+                        if cipher is None:
+                            cipher = queue_callback_cipher()
+                        callback_token = cipher.decrypt(str(encrypted_token).encode()).decode()
+                    except (InvalidToken, ValueError, UnicodeDecodeError):
+                        await connection.execute(
+                            """
+                            UPDATE jobs SET queue_callback_state = 'ABANDONED',
+                                            queue_callback_lease_owner = NULL,
+                                            queue_callback_lease_expires_at = NULL
+                             WHERE id = $1 AND queue_callback_lease_owner = $2
+                            """,
+                            row["id"],
+                            owner,
+                        )
+                        logger.warning(
+                            "Abandoned a queue failure callback whose token could not be decrypted",
+                            task_id=row["id"],
+                        )
+                        continue
+                deliveries.append(
+                    QueueCallbackDelivery(
+                        job_id=row["id"],
+                        callback_url=callback_url,
+                        partition=row["partition"],
+                        file_id=row["file_id"] or "",
+                        metadata=callback_metadata if isinstance(callback_metadata, dict) else {},
+                        callback_token=callback_token,
+                        attempts=row["queue_callback_attempts"],
+                    )
+                )
+            return deliveries
+
+    async def settle_terminal_queue_callback(
+        self, *, job_id: str, owner: str, delivered: bool, max_attempts: int = 10
+    ) -> bool:
+        if not owner or max_attempts < 1:
+            raise ValueError("Queue callback settlement requires an owner and positive retry limit.")
+        row = await self.pool.fetchrow(
+            """
+            UPDATE jobs
+               SET queue_callback_state = CASE
+                       WHEN $3 THEN 'DELIVERED'
+                       WHEN queue_callback_attempts >= $4 THEN 'ABANDONED'
+                       ELSE 'PENDING' END,
+                   queue_callback_available_at = CASE
+                       WHEN $3 OR queue_callback_attempts >= $4 THEN queue_callback_available_at
+                       ELSE clock_timestamp() + make_interval(
+                           secs => LEAST(3600::double precision, 5 * power(2, LEAST(queue_callback_attempts, 9)))
+                       ) END,
+                   queue_callback_lease_owner = NULL,
+                   queue_callback_lease_expires_at = NULL,
+                   updated_at = clock_timestamp()
+             WHERE id = $1 AND queue_callback_state = 'PENDING' AND queue_callback_lease_owner = $2
+            RETURNING queue_callback_state
+            """,
+            job_id,
+            owner,
+            delivered,
+            max_attempts,
+        )
+        if row is None:
+            return False
+        if not delivered and row["queue_callback_state"] == "ABANDONED":
+            logger.warning("Abandoned a queue failure callback after its delivery retry budget", task_id=job_id)
+        return True
 
     async def upsert_job(self, job: IndexationJob) -> IndexationJob:
         if job.lane is not None:

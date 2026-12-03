@@ -138,6 +138,7 @@ Represents an indexed file belonging to a partition.
 | `indexed_by_job`  | String (nullable) | Queue job that committed this catalog revision |
 | `indexed_by_attempt` | Integer (nullable) | Monotonic attempt that committed the revision; paired with `indexed_by_job` |
 | `indexed_topic_tags` | JSONB (nullable) | Topic-tag snapshot used to finish a catalog commit after worker recovery |
+| `indexed_published` | Boolean | Whether the committed queue revision is visible in the vector store |
 
 **Indexes:**
 - `ix_relationship_partition (relationship_id, partition_name)` — enables efficient relationship queries
@@ -221,6 +222,8 @@ Durable history of indexing tasks, one row per task. The in-memory Ray `TaskStat
 | `retries_used`   | Integer | Retry-budget usage, kept separate from the monotonic `attempt` |
 | `max_attempts`   | Integer | Retry budget after which an expired lease is settled as poison |
 | `payload`        | JSONB (nullable) | Queue submission data; callback credentials are stored encrypted |
+| `queue_callback_state` | String (nullable) | Terminal callback delivery state: `PENDING`, `DELIVERED` or `ABANDONED` |
+| `queue_callback_attempts` | Integer | Bounded terminal callback delivery attempts |
 | `object_key`     | String (nullable) | Upload location for workers using shared object storage |
 | `lease_owner`    | String (nullable) | Worker identity holding the current queue attempt |
 | `lease_expires_at` | DateTime (tz, nullable) | Deadline for the worker's current queue lease |
@@ -243,9 +246,10 @@ Durable history of indexing tasks, one row per task. The in-memory Ray `TaskStat
 - The dispatcher inserts the row as `QUEUED`, or writes `FAILED` if the task could not be submitted
 - Ray jobs keep `lane = NULL` and use the existing `TaskStateManager` and completion tracker
 - Queue claims set `SERIALIZING`, increment `attempt`, assign `lease_owner`, and set the lease deadline; heartbeats renew only the matching live attempt
-- Before the catalog commit, the sweeper requeues expired leases with backoff until the retry budget is exhausted. Attempts increase on each claim, while `retries_used` counts expired indexing attempts against the budget
-- After the catalog commit, recovery publishes the committed chunks and removes superseded chunks even if cancellation was requested or the indexing budget is exhausted
-- Terminal rows are retained for at least 30 days and while vector cleanup is pending
+- Expired attempts are requeued with backoff until `max_attempts` is exhausted; both indexing and post-commit recovery consume this budget
+- A committed revision remains hidden until its staged vectors are published. If its job reaches a terminal state first, the sweeper retries publication and preserves the previous visible vectors until it succeeds
+- Superseded vectors are deleted only after the current revision is published. Terminal jobs stay available while publication, vector cleanup or a pending callback needs recovery
+- Terminal callback retries use a stable idempotency key and stop after the configured retry limit; terminal rows are retained for at least 30 days and while recovery work remains
 
 Queue endpoints merge these rows with the live `TaskStateManager` state; while a task is still in memory, the live state wins.
 

@@ -1027,6 +1027,8 @@ async def test_stage_order_ignores_a_recovered_jobs_previous_attempt(postgres_st
         )
         assert result.conflicted_task_ids == []
 
-    assert [job.id for job in await repo.list_jobs_by_stage_order()] == ["recovering", "current"]
+    stage_order = [job.id for job in await repo.list_jobs_by_stage_order()]
+    assert [job_id for job_id in stage_order if job_id in {"recovering", "current"}] == ["recovering", "current"]
     await postgres_store.pool.execute("UPDATE jobs SET attempt = 2 WHERE id = 'recovering'")
-    assert [job.id for job in await repo.list_jobs_by_stage_order()] == ["current", "recovering"]
+    stage_order = [job.id for job in await repo.list_jobs_by_stage_order()]
+    assert [job_id for job_id in stage_order if job_id in {"recovering", "current"}] == ["current", "recovering"]

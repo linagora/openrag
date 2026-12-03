@@ -684,15 +684,18 @@ class StageEventWriter:
                     timeout_count = self._single_event_timeouts.get(event.event_id, 0) + 1
                     self._single_event_timeouts[event.event_id] = timeout_count
                     if timeout_count >= _MAX_SINGLE_EVENT_TIMEOUTS:
-                        task_summaries = [summary for summary in summaries if summary.task_id == event.task_id]
+                        failed_attempt = (event.task_id, event.attempt)
+                        task_summaries = [
+                            summary for summary in summaries if (summary.task_id, summary.attempt) == failed_attempt
+                        ]
                         for summary in summaries:
-                            if (
-                                summary.task_id != event.task_id
-                                and (summary.task_id, summary.attempt) not in self._abandoned_inflight_attempts
-                            ):
+                            if (summary.task_id, summary.attempt) != failed_attempt and (
+                                summary.task_id,
+                                summary.attempt,
+                            ) not in self._abandoned_inflight_attempts:
                                 self._put_latest_summary(summary)
-                        self._drop_permanently_failed_tasks(
-                            {event.task_id},
+                        self._drop_permanently_failed_attempts(
+                            {failed_attempt},
                             events,
                             task_summaries,
                             reason="write_timeout",
@@ -1057,6 +1060,7 @@ class StageEventWriter:
         summaries: Sequence[StageProgressSummary],
         *,
         reason: str,
+        mark_task_loss: bool = True,
     ) -> None:
         if events:
             self._dropped_events += len(events)
@@ -1071,9 +1075,52 @@ class StageEventWriter:
             self._incomplete_attempts.move_to_end(key)
         while len(self._incomplete_attempts) > self._queue_capacity + self._terminal_capacity:
             self._incomplete_attempts.popitem(last=False)
-        for task_id in {event.task_id for event in events} | {summary.task_id for summary in summaries}:
-            self._mark_snapshot_loss(task_id)
+        for task_id, attempt in affected_attempts:
+            if mark_task_loss:
+                self._mark_snapshot_loss(task_id)
+            else:
+                self._mark_attempt_snapshot_loss(task_id, attempt)
             self._remember_incomplete(task_id)
+
+    def _drop_permanently_failed_attempts(
+        self,
+        attempts: set[tuple[str, int]],
+        events: Sequence[StageProgressEvent],
+        summaries: Sequence[StageProgressSummary],
+        *,
+        reason: str,
+    ) -> None:
+        """Drop only the timed-out attempt while retaining later history for its task."""
+        failed_events = [event for event in events if (event.task_id, event.attempt) in attempts]
+        failed_summaries = [summary for summary in summaries if (summary.task_id, summary.attempt) in attempts]
+        if not failed_events and not failed_summaries:
+            return
+
+        retained = deque(event for event in self._events if (event.task_id, event.attempt) not in attempts)
+        queued_drops = len(self._events) - len(retained)
+        self._events = retained
+        if queued_drops:
+            self._dropped_events += queued_drops
+            record_stage_event_drop(reason, queued_drops)
+        for summaries_by_task in (self._summaries, self._summary_overflow_markers):
+            for task_id, attempt in attempts:
+                summary = summaries_by_task.get(task_id)
+                if summary is not None and summary.attempt == attempt:
+                    summaries_by_task.pop(task_id, None)
+
+        self._drop_failed_batch(failed_events, failed_summaries, reason=reason, mark_task_loss=False)
+        if failed_events and not failed_summaries:
+            latest = max(failed_events, key=lambda event: event.sequence)
+            self._put_latest_summary(
+                StageProgressSummary(
+                    task_id=latest.task_id,
+                    attempt=latest.attempt,
+                    phase=StageTaskPhase.PREPARING,
+                    known_loss=True,
+                )
+            )
+        set_stage_event_queue_size(len(self._events))
+        self._event_ready.set()
 
     def _record_cancelled_batch_loss(
         self,
@@ -1114,6 +1161,42 @@ class StageEventWriter:
                 snapshot = snapshot.model_copy(update={"summary": summary})
                 self._terminal[task_id] = (expires_at, snapshot)
                 self._put_live(snapshot)
+
+    def _mark_attempt_snapshot_loss(self, task_id: str, attempt: int) -> None:
+        """Mark one attempt incomplete without changing a newer task snapshot."""
+        tracker = self._trackers.get(task_id)
+        if tracker is not None and tracker.attempt == attempt:
+            tracker.mark_loss()
+        for summaries in (self._summaries, self._summary_overflow_markers):
+            summary = summaries.get(task_id)
+            if summary is not None and summary.attempt == attempt and not summary.known_loss:
+                summaries[task_id] = summary.model_copy(
+                    update={
+                        "known_loss": True,
+                        "snapshot_revision": min(summary.snapshot_revision + 1, _MAX_POSTGRES_BIGINT),
+                    }
+                )
+        live = self._live_pending.get(task_id)
+        if live is not None and live.summary.attempt == attempt and not live.summary.known_loss:
+            summary = live.summary.model_copy(
+                update={
+                    "known_loss": True,
+                    "snapshot_revision": min(live.summary.snapshot_revision + 1, _MAX_POSTGRES_BIGINT),
+                }
+            )
+            self._live_pending[task_id] = live.model_copy(update={"summary": summary})
+        terminal = self._terminal.get(task_id)
+        if terminal is not None and terminal[1].summary.attempt == attempt and not terminal[1].summary.known_loss:
+            expires_at, snapshot = terminal
+            summary = snapshot.summary.model_copy(
+                update={
+                    "known_loss": True,
+                    "snapshot_revision": min(snapshot.summary.snapshot_revision + 1, _MAX_POSTGRES_BIGINT),
+                }
+            )
+            snapshot = snapshot.model_copy(update={"summary": summary})
+            self._terminal[task_id] = (expires_at, snapshot)
+            self._put_live(snapshot)
 
     async def _run_live_mailbox(self) -> None:
         semaphore = asyncio.Semaphore(self._max_live_calls)

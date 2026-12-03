@@ -3803,3 +3803,46 @@ async def test_stale_worker_ref_timeout_is_rejected_by_durable_settlement(tmp_pa
     actor._task_state_manager.set_failed_if_not_cancelled.remote.assert_not_called()
     callback.assert_not_called()
     assert worker.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_lost_worker_lease_after_catalog_commit_leaves_claim_for_recovery(tmp_path, monkeypatch) -> None:
+    import services.workers.indexer_pool as module
+    from services.workers.worker_lease import WorkerLeaseLostError
+
+    async def lose_lease(_task_state_manager, _task_id, *, started, **_kwargs):
+        started.set()
+        raise WorkerLeaseLostError("lease lost")
+
+    monkeypatch.setattr(module, "keep_worker_lease", lose_lease)
+    worker = _RecordingWorker(error=asyncio.CancelledError())
+    worker.queue_catalog_write_committed = AsyncMock(return_value=True)
+    worker.settle_queue_job = AsyncMock()
+    actor = _bare_worker_actor(save_uploaded_files=True, worker=worker)
+    actor._await_worker_ref_registration = AsyncMock(return_value=None)
+    callback = AsyncMock()
+    monkeypatch.setattr(module, "send_indexing_callback", callback)
+    monkeypatch.setattr(module, "worker_lease_loss", lambda _lease: WorkerLeaseLostError("lease lost"))
+
+    path = tmp_path / "doc.txt"
+    path.write_text("indexed")
+    with pytest.raises(WorkerLeaseLostError, match="lease lost"):
+        await actor.process_file(
+            task_id="committed-queue-job",
+            path=str(path),
+            partition="tenant-a",
+            metadata={"file_id": "file-1"},
+            fence_holder_id="committed-queue-job",
+            queue_attempt=1,
+            queue_owner="worker-a",
+        )
+
+    worker.queue_catalog_write_committed.assert_awaited_once_with(
+        job_id="committed-queue-job",
+        partition="tenant-a",
+        file_id="file-1",
+        attempt=1,
+        owner="worker-a",
+    )
+    worker.settle_queue_job.assert_not_awaited()
+    callback.assert_not_awaited()

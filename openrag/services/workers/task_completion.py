@@ -46,6 +46,7 @@ class TaskCompletionTracker:
         self._background_tasks: set[asyncio.Task[None]] = set()
         self._recovery_lock = asyncio.Lock()
         self._catalog_store: Any = None
+        self._vector_store: Any = None
         self._catalog_lock = asyncio.Lock()
         self._queue_sweeper: Any = None
         # Outcomes Postgres has not taken yet, oldest first.
@@ -161,7 +162,20 @@ class TaskCompletionTracker:
         try:
             from services.workers.queue_sweeper import QueueSweeper
 
-            sweeper = QueueSweeper(await self._job_repo())
+            store = await self._catalog()
+            from core.config import load_config
+
+            config = load_config()
+            if self._vector_store is None:
+                from di.vector_stores import create_vector_store
+
+                self._vector_store = create_vector_store(config)
+            sweeper = QueueSweeper(
+                store.job_repo,
+                document_repo=store.document_repo,
+                vector_store=self._vector_store,
+                collection=config.vectordb.collection_name,
+            )
             await sweeper.start()
             self._queue_sweeper = sweeper
         except Exception as exc:
