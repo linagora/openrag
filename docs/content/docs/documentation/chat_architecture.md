@@ -90,7 +90,7 @@ flowchart TD
 - **Steps.** Plain functions that read the request's state and return what they change. They have no LangGraph code, so they can be tested without a graph.
 - **Capabilities.** Each one does a single job and knows nothing about the graph. The completions endpoint uses some of them too.
 - **Core rules.** Decisions made without I/O, such as whether a message is small talk, how much history to keep, or which sources fit.
-- **Ports.** The steps and the capabilities reach the backends through small interfaces in `core/`, which say only what the chat calls. The services implement them, and a test can pass fakes instead.
+- **Ports.** The steps and the capabilities reach the backends through small interfaces in `core/`, which say only what the chat calls. The services implement them, and a test can pass fakes instead. The layer import check fails the build if a step or a capability imports one of those services directly.
 - Everything is built and wired in one place at startup (`di/`), and the graph is compiled there.
 
 ## Outside the graph

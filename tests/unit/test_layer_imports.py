@@ -101,3 +101,44 @@ def test_third_party_import_rules(tmp_path, monkeypatch, capsys, relative_path, 
     assert guard.main() == (1 if rejected else 0)
     if rejected:
         assert relative_path in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("relative_path", "source", "rejected"),
+    [
+        # The chat steps and the capabilities reach the other services through core's ports.
+        (
+            "openrag/services/chat/classic.py",
+            "from services.orchestrators.retrieval_service import RetrievalService",
+            True,
+        ),
+        (
+            "openrag/services/chat/classic.py",
+            "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from services.orchestrators import prompt_service\n",
+            True,
+        ),
+        ("openrag/services/chat/graphs/classic.py", "import services.orchestrators.answer_service", True),
+        ("openrag/services/capabilities/scope.py", "from ..orchestrators import workspace_service", True),
+        ("openrag/services/capabilities/web_search.py", "from services.websearch import WebSearchService", True),
+        ("openrag/services/capabilities/retrieve.py", "from services.chat.classic import ClassicSteps", True),
+        ("openrag/services/chat/classic.py", "from services.capabilities.retrieve import SourceRetriever", False),
+        ("openrag/services/chat/graphs/classic.py", "from services.chat.classic import ClassicSteps", False),
+        ("openrag/services/capabilities/retrieve.py", "from .web_search import WebSearch", False),
+        ("openrag/services/chat/classic.py", "from core.chat.ports import DocumentRetrieval", False),
+        # The rest of services/ is not confined.
+        ("openrag/services/orchestrators/chat_service.py", "from services.chat.classic import ClassicWorkflow", False),
+    ],
+)
+def test_chat_steps_import_other_services_only_through_ports(
+    tmp_path, monkeypatch, capsys, relative_path, source, rejected
+):
+    monkeypatch.setattr(guard, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(guard, "OPENRAG", tmp_path / "openrag")
+    guard.OPENRAG.mkdir()
+    path = tmp_path / relative_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(source)
+
+    assert guard.main() == (1 if rejected else 0)
+    if rejected:
+        assert relative_path in capsys.readouterr().out

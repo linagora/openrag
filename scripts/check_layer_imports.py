@@ -10,6 +10,12 @@ violate the dependency rule:
 
 Layer boundaries are checked only inside openrag/{core,services,api,di}/.
 
+Inside services/, the chat steps and the capabilities reach the other
+services through core's ports (core.chat.ports), never directly:
+
+    services/chat         -> services.chat, services.capabilities
+    services/capabilities -> services.capabilities
+
 Two third-party rules apply inside openrag/ as well:
 
     langgraph               -> only in openrag/services/chat/graphs/
@@ -51,6 +57,15 @@ FORBIDDEN: dict[str, set[str]] = {
     "services": {"api", "di"},
     "api": {"services"},
     "di": set(),
+}
+
+
+#: services/ packages whose modules may import only these services packages.
+#: The chat steps and the capabilities reach the other services through core's
+#: ports (core.chat.ports); di/ passes the services in.
+CONFINED_SERVICES: dict[str, tuple[str, ...]] = {
+    "services/chat": ("services.chat", "services.capabilities"),
+    "services/capabilities": ("services.capabilities",),
 }
 
 
@@ -154,6 +169,17 @@ def check_third_party(path: Path, tree: ast.AST) -> list[str]:
     return violations
 
 
+def confined_services_violation(path: Path, lineno: int, dotted: str) -> str | None:
+    """The violation of CONFINED_SERVICES by *path* importing the services module *dotted*, if any."""
+    within = path.relative_to(OPENRAG).as_posix()
+    module = dotted.removeprefix("openrag.")
+    for package, allowed in CONFINED_SERVICES.items():
+        if within.startswith(package + "/") and not any(_is_module_or_submodule(module, a) for a in allowed):
+            rel = path.relative_to(REPO_ROOT)
+            return f"{rel}:{lineno}  {package}/ may import only {', '.join(allowed)} from services  ({dotted})"
+    return None
+
+
 def resolve_relative(file_path: Path, level: int, module: str) -> str:
     """Turn `from ..foo import bar` into an absolute dotted module."""
     rel = file_path.relative_to(REPO_ROOT).with_suffix("")
@@ -190,6 +216,10 @@ def check_file(path: Path) -> list[str]:
                 violations.append(f"{rel}:{lineno}  use the bare import root, not {dotted} (#885)")
                 continue
         tgt_layer = layer_of(dotted)
+        if src_layer == "services" and tgt_layer == "services":
+            violation = confined_services_violation(path, lineno, dotted)
+            if violation is not None:
+                violations.append(violation)
         if tgt_layer is None or tgt_layer == src_layer:
             continue
         if tgt_layer in forbidden:
