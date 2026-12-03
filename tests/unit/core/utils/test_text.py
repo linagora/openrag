@@ -346,11 +346,38 @@ class TestChatSamplingBounds:
         assert request.model_dump(exclude_none=True)["n"] == 2
 
 
+# The encoding ChatOpenAI chose when it counted tokens (langchain-openai 0.3.28's
+# _get_encoding_model): tiktoken's for a model it knows, o200k_base for a gpt-4o
+# or gpt-4.1 name it doesn't (tiktoken 0.9.0 has no gpt-4.1), else cl100k_base.
+@pytest.mark.parametrize(
+    ("model", "encoding"),
+    [
+        ("gpt-4o-mini", "o200k_base"),
+        ("gpt-4", "cl100k_base"),
+        ("gpt-4.1", "o200k_base"),
+        ("gpt-4.1-nano", "o200k_base"),
+        ("gpt-4o2", "o200k_base"),
+        ("Mistral-Small-3.2-24B-Instruct-2506", "cl100k_base"),
+        ("", "cl100k_base"),
+    ],
+)
+def test_a_model_is_counted_with_the_encoding_chatopenai_chose(model, encoding):
+    from core.utils.text import _encoding_for
+
+    assert _encoding_for(model).name == encoding
+
+
 # An OpenAI model is counted with its own encoding (o200k_base for gpt-4o-mini);
-# a model tiktoken doesn't know, or none, with cl100k_base.
+# a gpt-4o or gpt-4.1 name tiktoken doesn't know with o200k_base too; any other
+# model tiktoken doesn't know, or none, with cl100k_base.
 @pytest.mark.parametrize(
     ("model", "expected_tokens"),
-    [("gpt-4o-mini", 11), ("Mistral-Small-3.2-24B-Instruct-2506", 10), ("", 10)],
+    [
+        ("gpt-4o-mini", 11),
+        ("gpt-4.1-mini", 11),
+        ("Mistral-Small-3.2-24B-Instruct-2506", 10),
+        ("", 10),
+    ],
 )
 @pytest.mark.parametrize("request_type", ["chat", "completion"])
 def test_literal_special_token_text_is_counted_and_budgeted(monkeypatch, model, expected_tokens, request_type):

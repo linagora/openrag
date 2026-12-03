@@ -54,20 +54,34 @@ def _count_long_runs_in_slices(count):
     return counter
 
 
-def get_num_tokens():
-    """Return the token counter: tiktoken's encoding for the configured model.
+#: Model-name prefixes counted with ``o200k_base`` when tiktoken doesn't know
+#: the name (tiktoken 0.9.0 has no ``gpt-4.1``), as ``ChatOpenAI`` counted them.
+_O200K_PREFIXES = ("gpt-4o", "gpt-4.1")
 
-    A model tiktoken doesn't know (any non-OpenAI one) is counted with
-    ``cl100k_base``. Literal control-token spellings count as ordinary text.
+
+def _encoding_for(model: str):
+    """tiktoken's encoding for *model*.
+
+    A name tiktoken doesn't know is counted with ``o200k_base`` when it starts
+    with a prefix of ``_O200K_PREFIXES``, and with ``cl100k_base`` otherwise
+    (any non-OpenAI model), as ``ChatOpenAI._get_encoding_model`` chose.
+    """
+    import tiktoken
+
+    try:
+        return tiktoken.encoding_for_model(model)
+    except KeyError:
+        return tiktoken.get_encoding("o200k_base" if model.startswith(_O200K_PREFIXES) else "cl100k_base")
+
+
+def get_num_tokens():
+    """Return the token counter: tiktoken's encoding for the configured model (``_encoding_for``).
+
+    Literal control-token spellings count as ordinary text.
     """
     global _cached_length_function
     if _cached_length_function is None:
-        import tiktoken
-
-        try:
-            encoding = tiktoken.encoding_for_model(load_config().llm.model or "")
-        except KeyError:
-            encoding = tiktoken.get_encoding("cl100k_base")
+        encoding = _encoding_for(load_config().llm.model or "")
         _cached_length_function = _count_long_runs_in_slices(lambda text: len(encoding.encode_ordinary(text)))
     return _cached_length_function
 
