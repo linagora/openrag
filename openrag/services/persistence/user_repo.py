@@ -397,7 +397,6 @@ class PgUserRepository(UserRepository):
         replacement_user_id: int,
         default_quota: int,
         *,
-        file_exists: bool,
         shared_existing_slot: bool = False,
     ) -> FileSlotGrant:
         """Keep a pending-file charge across supersession in the caller's transaction."""

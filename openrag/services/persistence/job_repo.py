@@ -280,11 +280,6 @@ class PgJobRepository(JobRepository):
                     job.id,
                 )
                 superseded_ids = [old_job["id"] for old_job in superseded]
-                file_exists = await conn.fetchval(
-                    "SELECT EXISTS (SELECT 1 FROM files WHERE partition_name = $1 AND file_id = $2)",
-                    job.partition,
-                    job.file_id,
-                )
                 shared_existing_slot = await conn.fetchval(
                     """
                     SELECT EXISTS (
@@ -322,7 +317,6 @@ class PgJobRepository(JobRepository):
                         job.id,
                         job.user_id,
                         default_quota,
-                        file_exists=file_exists,
                         shared_existing_slot=shared_existing_slot,
                     )
                     if grant is FileSlotGrant.DENIED:

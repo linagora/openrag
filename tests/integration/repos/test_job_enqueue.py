@@ -166,6 +166,7 @@ async def test_concurrent_replacements_lock_user_before_inserting_jobs(postgres_
 
     async def hold_first_replacement_lock(conn, partition, file_id, replacement_user_id):
         if file_id == first.file_id:
+            assert await conn.fetchval("SELECT 1 FROM jobs WHERE id = $1", first.id) is None
             await original_lock(conn, partition, file_id, replacement_user_id)
             first_connection.append(conn)
             first_locked.set()
