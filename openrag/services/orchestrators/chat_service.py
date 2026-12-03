@@ -55,6 +55,7 @@ from core.utils.logging import get_logger
 from core.utils.text import get_num_tokens
 
 if TYPE_CHECKING:
+    from core.chat.ports import DocumentRetrieval, PromptLibrary
     from core.config.root import Settings
     from core.llm.llm import LLM
     from core.models.preset import PartitionConfig
@@ -63,8 +64,6 @@ if TYPE_CHECKING:
     from services.chat.classic import ClassicWorkflow
     from services.chat.prompt_settings import PartitionPromptSettings
     from services.orchestrators.answer_service import AnswerService
-    from services.orchestrators.prompt_service import PromptService
-    from services.orchestrators.retrieval_service import RetrievalService
 
 logger = get_logger()
 
@@ -93,8 +92,8 @@ class ChatService:
         *,
         config: Settings,
         llm: LLM,
-        retrieval_service: RetrievalService,
-        prompt_service: PromptService,
+        retrieval_service: DocumentRetrieval,
+        prompt_service: PromptLibrary,
         contextualizer: QueryContextualizer,
         retriever: SourceRetriever,
         prompt_settings: PartitionPromptSettings,

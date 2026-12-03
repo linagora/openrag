@@ -9,8 +9,8 @@ from typing import TYPE_CHECKING
 from core.utils.web_url import normalize_web_url
 
 if TYPE_CHECKING:
+    from core.chat.ports import WebSearchBackend
     from core.websearch import WebResult
-    from services.websearch import WebSearchService
 
 
 class WebSearch:
@@ -19,7 +19,7 @@ class WebSearch:
     The service never raises: a failed or unconfigured search returns no results.
     """
 
-    def __init__(self, service: WebSearchService) -> None:
+    def __init__(self, service: WebSearchBackend) -> None:
         self._service = service
 
     @property

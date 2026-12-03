@@ -30,10 +30,10 @@ from core.retrieval.trace import RetrievalTraceBuilder
 from core.utils.logging import get_logger
 
 if TYPE_CHECKING:
+    from core.chat.ports import PromptLibrary
     from core.config.root import Settings
     from core.llm.llm import LLM
     from core.models.preset import PartitionConfig
-    from services.orchestrators.prompt_service import PromptService
 
 logger = get_logger()
 
@@ -55,7 +55,7 @@ class QueryContextualizer:
         self,
         *,
         config: Settings,
-        prompt_service: PromptService,
+        prompt_service: PromptLibrary,
         llm: LLM,
         detect_language: Callable[[str], str | None],
         clock: Callable[[], datetime],

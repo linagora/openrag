@@ -9,13 +9,13 @@ from core.chat.scope import Scope, within_workspace
 from core.utils.exceptions import WorkspaceNotFoundError
 
 if TYPE_CHECKING:
-    from services.orchestrators.workspace_service import WorkspaceService
+    from core.chat.ports import WorkspaceLookup
 
 
 class ScopeResolver:
     """Resolves ``metadata.workspace`` and ``metadata.attachments`` against the request's partitions."""
 
-    def __init__(self, workspace_service: WorkspaceService) -> None:
+    def __init__(self, workspace_service: WorkspaceLookup) -> None:
         self._workspaces = workspace_service
 
     async def resolve(self, partitions: list[str] | None, *, workspace: str | None, attachment_ids: list[str]) -> Scope:

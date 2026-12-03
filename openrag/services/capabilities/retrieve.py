@@ -19,18 +19,19 @@ from core.models.query import Query, SearchQueries
 from core.retrieval.trace import RetrievalDiagnosticsContext, RetrievalTraceBuilder
 
 if TYPE_CHECKING:
+    from core.chat.ports import DocumentRetrieval
     from core.chat.scope import Scope
     from core.models.chunk import Chunk
     from core.models.preset import PartitionConfig
+    from core.retrieval.plan import ResolvedRetrievalPlan
     from core.websearch import WebResult
     from services.capabilities.web_search import WebSearch
-    from services.orchestrators.retrieval_service import RetrievalService
 
 
 class SourceRetriever:
     """Searches the documents of a scope and, when the route says so, the web."""
 
-    def __init__(self, *, retrieval_service: RetrievalService, web_search: WebSearch) -> None:
+    def __init__(self, *, retrieval_service: DocumentRetrieval, web_search: WebSearch) -> None:
         self._retrieval = retrieval_service
         self._web = web_search
 
@@ -44,7 +45,7 @@ class SourceRetriever:
         retrieval_top_k: Any,
         overrides: dict[str, Any],
         trace: RetrievalTraceBuilder | None = None,
-        resolved_plan: Any = None,
+        resolved_plan: ResolvedRetrievalPlan | None = None,
         partition_configs: Mapping[str, PartitionConfig] | None = None,
     ) -> tuple[list[Chunk], list[WebResult]]:
         """The chunks and the web results, each empty when the route doesn't search it.
@@ -80,7 +81,7 @@ class SourceRetriever:
         retrieval_top_k: Any,
         overrides: dict[str, Any],
         trace: RetrievalTraceBuilder | None,
-        resolved_plan: Any,
+        resolved_plan: ResolvedRetrievalPlan | None,
         partition_configs: Mapping[str, PartitionConfig] | None,
     ):
         return self._retrieval.retrieve_multi(
@@ -105,7 +106,7 @@ class SourceRetriever:
         retrieval_top_k: Any,
         overrides: dict[str, Any],
         configuration_fingerprint: str,
-        resolved_plan: Any = None,
+        resolved_plan: ResolvedRetrievalPlan | None = None,
         partition_configs: Mapping[str, PartitionConfig] | None = None,
     ) -> None:
         """Retrieve the original query into a separate trace, recorded under ``trace.comparisons``."""

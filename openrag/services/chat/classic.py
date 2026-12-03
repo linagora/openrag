@@ -42,6 +42,7 @@ from core.utils.text import get_num_tokens
 from services.capabilities.contextualize import mark_fallback, record_bypass, record_contextualization, record_not_run
 
 if TYPE_CHECKING:
+    from core.chat.ports import DocumentRetrieval, PromptLibrary
     from core.chat.routing import Route
     from core.chat.state import ClassicState
     from core.chat.workflow import ChatRequest
@@ -55,8 +56,6 @@ if TYPE_CHECKING:
     from services.capabilities.summarize import Summarizer
     from services.capabilities.web_search import WebSearch
     from services.chat.prompt_settings import PartitionPromptSettings
-    from services.orchestrators.prompt_service import PromptService
-    from services.orchestrators.retrieval_service import RetrievalService
 
 _DATE_FORMAT = "%A, %B %d, %Y, %H:%M:%S"
 
@@ -108,8 +107,8 @@ class ClassicSteps:
         self,
         *,
         config: Settings,
-        retrieval_service: RetrievalService,
-        prompt_service: PromptService,
+        retrieval_service: DocumentRetrieval,
+        prompt_service: PromptLibrary,
         contextualizer: QueryContextualizer,
         scope_resolver: ScopeResolver,
         retriever: SourceRetriever,

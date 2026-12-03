@@ -82,13 +82,15 @@ flowchart TD
     wiring[Graph wiring<br/>which step runs next] --> steps[Steps<br/>one per node]
     steps --> capabilities[Capabilities<br/>contextualize · scope · retrieve · web search · summarize]
     steps --> rules[Core rules, no I/O<br/>small talk · history window · route · source fitting]
-    capabilities --> backends[(Retrieval · web search provider · LLM · prompt library)]
+    capabilities --> ports[Ports<br/>retrieval · prompt library · workspaces · web search · LLM]
+    ports --> backends[(Retrieval · web search provider · LLM · prompt library)]
 ```
 
 - **Graph wiring.** The edges between the steps, and nothing else. It is the only code that imports LangGraph, and the layer import check fails the build if anything else does.
 - **Steps.** Plain functions that read the request's state and return what they change. They have no LangGraph code, so they can be tested without a graph.
 - **Capabilities.** Each one does a single job and knows nothing about the graph. The completions endpoint uses some of them too.
 - **Core rules.** Decisions made without I/O, such as whether a message is small talk, how much history to keep, or which sources fit.
+- **Ports.** The steps and the capabilities reach the backends through small interfaces in `core/`, which say only what the chat calls. The services implement them, and a test can pass fakes instead.
 - Everything is built and wired in one place at startup (`di/`), and the graph is compiled there.
 
 ## Outside the graph

@@ -2,7 +2,8 @@
 
 Each one takes what it needs from outside (the LLM, the prompt library,
 retrieval, web search, the clock, the language detector) in its constructor,
-so it is testable on its own. ``di.chat.create_chat_service`` builds them, and
+typed against the ports of ``core.chat.ports`` rather than the services
+behind them, so it is testable on its own. ``di.chat.create_chat_service`` builds them, and
 ``ChatService`` calls them in order.
 
 - ``contextualize``: the conversation rewritten into search queries.
