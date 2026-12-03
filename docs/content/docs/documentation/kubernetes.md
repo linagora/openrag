@@ -746,6 +746,17 @@ Before turning it on:
   cert-manager issues the certificate instead of the hooks, and validation
   works from the first sync.
 
+## Bundled PostgreSQL image
+
+With `postgresql.enabled: true` (the default), the bitnami sub-chart runs
+PostgreSQL 18, pinned by digest in `postgresql.image`. The sub-chart's own
+default, `bitnami/postgresql:latest`, follows each new PostgreSQL release,
+majors included, and PostgreSQL does not start on a data directory that another
+major initialised. Bitnami publishes only `latest` under `bitnami/`, so the
+digest is the pin and the tag is ignored. A new 18.x is a digest change in your
+values. A new major is not: dump the database with `pg_dumpall`, install the
+new major on an empty volume, and restore into it.
+
 ## Managed PostgreSQL
 
 The chart can run against a database that is provisioned outside OpenRAG, which is the recommended setup on OpenShift or cloud-managed PostgreSQL.
