@@ -1129,6 +1129,7 @@ class PgJobRepository(JobRepository):
                     break
                 expired_cursor = (candidate["sweep_at"], candidate["id"])
                 lost_fence = False
+                partition_deleted = False
                 if candidate["file_id"] is not None:
                     locked = await connection.fetchval(
                         "SELECT 1 FROM partitions WHERE partition = $1 FOR UPDATE SKIP LOCKED", candidate["partition"]
@@ -1143,6 +1144,7 @@ class PgJobRepository(JobRepository):
                         # cannot resume indexing; only an existing locked row
                         # is transient contention.
                         lost_fence = True
+                        partition_deleted = True
                     else:
                         fence = await connection.fetchrow(
                             """
@@ -1193,7 +1195,9 @@ class PgJobRepository(JobRepository):
                 is_poisoned = not is_cancelled and not lost_fence and next_retry >= row["max_attempts"]
                 terminal_status = "CANCELLED" if is_cancelled or lost_fence else "FAILED" if is_poisoned else None
                 terminal_reason = (
-                    "cancelled"
+                    "fence_lost"
+                    if partition_deleted
+                    else "cancelled"
                     if is_cancelled
                     else "fence_lost"
                     if lost_fence

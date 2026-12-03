@@ -774,7 +774,10 @@ class IndexerWorkerActor:
                         task_id=task_id,
                         error=str(exc),
                     )
-                    committed = True
+                    # An inconclusive read must not turn a possibly committed
+                    # revision into a terminal failure. The lease expiry sweeper
+                    # owns this decision and retains the fence while it retries.
+                    raise lost from None
                 if committed:
                     raise lost from None
             asyncio.current_task().uncancel()

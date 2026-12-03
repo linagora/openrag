@@ -37,9 +37,13 @@ async def test_api_starts_queue_recovery_without_worker_bootstrap(monkeypatch: p
     container.shutdown = shutdown
     sweepers: list[SimpleNamespace] = []
 
+    cleaner = object()
+    container.originals_cleaner = cleaner
+
     class TestSweeper:
-        def __init__(self, job_repo, *, document_repo, vector_store, collection) -> None:
+        def __init__(self, job_repo, *, document_repo, originals_cleaner, vector_store, collection) -> None:
             assert job_repo is repo
+            assert originals_cleaner is cleaner
             assert document_repo is documents
             assert vector_store is vectors
             assert collection == "docs"

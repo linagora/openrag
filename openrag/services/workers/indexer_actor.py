@@ -619,7 +619,7 @@ class IndexerWorker:
                     # Once the catalog commit exists, leave the claim for expiry
                     # recovery to finish its durable vector and tag cleanup.
                     was_failed = False
-                    if catalog_commit_checked and not catalog_written and not catalog_write_uncertain:
+                    if catalog_commit_checked and not catalog_written:
                         settled = await self.settle_queue_job(
                             job_id=task_id,
                             attempt=queue_attempt,

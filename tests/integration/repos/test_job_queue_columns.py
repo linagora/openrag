@@ -135,6 +135,7 @@ async def test_upgrade_after_metadata_created_columns_and_indexes(migration_data
     try:
         indexes_before = await _queue_indexes(conn)
         assert set(indexes_before) == {
+            "ix_jobs_queue_callback_due",
             "ix_jobs_queue_claim",
             "ix_jobs_queue_running_user",
             "ix_jobs_queue_user_claim",

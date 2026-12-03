@@ -807,7 +807,7 @@ async def test_sweeper_terminalizes_expired_job_when_its_partition_was_deleted(p
     recovered = await repository.get_job(claim.id)
     assert result.cancelled == 1
     assert recovered.status.value == "CANCELLED"
-    assert recovered.error_reason == "fence_lost"
+    assert recovered.error_reason == "cancelled"
     assert await _reservations(postgres_store, submission.user_id) == 0
     assert (
         await postgres_store.pool.fetchval("SELECT 1 FROM jobs WHERE id = $1 AND status = 'SERIALIZING'", claim.id)

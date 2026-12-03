@@ -107,13 +107,15 @@ class QueueSweeper:
                         collection=self._collection,
                     )
 
-                await publish_guarded(
+                result = await publish_guarded(
                     job_id=revision["job_id"],
                     partition=revision["partition_name"],
                     file_id=revision["file_id"],
                     attempt=int(revision["attempt"]),
                     operation=publish_revision,
                 )
+                if result is None:
+                    continue
             except Exception as exc:  # noqa: BLE001 - retain pending publication for the next sweep
                 logger.warning(
                     "Committed queue vectors remain unpublished after a failed recovery attempt",
