@@ -42,7 +42,9 @@ The contract, for every adapter:
   (:func:`validate_metadata` has the rules). ``copy`` carries it over.
 * **Failures.** Anything else the backend reports is an ``ObjectStoreError``.
   Its message can reach the client: it names the key and the reason, never a
-  path or an address of the backend.
+  path or an address of the backend. An outage, one that trying again later
+  may clear (backend unreachable, timeout, 5xx answer, throttling), is its
+  subclass ``ObjectStoreUnavailableError`` (503), which a job is retried on.
 * **Sources.** A catalog row names its upload by ``source``, which
   :meth:`ObjectStore.source_for` gives for a key and
   :meth:`ObjectStore.key_for_source` reads back, without I/O. The two are

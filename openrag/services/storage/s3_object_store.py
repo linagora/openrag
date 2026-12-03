@@ -56,7 +56,15 @@ from urllib.parse import quote, unquote
 import boto3
 import botocore.config
 from boto3.s3.transfer import TransferConfig
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import (
+    BotoCoreError,
+    ClientError,
+    ConnectionClosedError,
+    ConnectTimeoutError,
+    EndpointConnectionError,
+    ReadTimeoutError,
+    ResponseStreamingError,
+)
 from core.observability.object_store_metrics import set_object_store_temp_bytes
 from core.ports.object_store import (
     RESERVED_METADATA_PREFIX,
@@ -68,7 +76,13 @@ from core.ports.object_store import (
     validate_metadata,
 )
 from core.utils import consts
-from core.utils.exceptions import InvalidByteRangeError, InvalidObjectKeyError, ObjectNotFoundError, ObjectStoreError
+from core.utils.exceptions import (
+    InvalidByteRangeError,
+    InvalidObjectKeyError,
+    ObjectNotFoundError,
+    ObjectStoreError,
+    ObjectStoreUnavailableError,
+)
 from core.utils.logging import get_logger
 from core.utils.object_keys import LEGACY, key_for_path, parse_key, path_for_key, validate_key, validate_suffix
 
@@ -81,6 +95,17 @@ MIN_PART_BYTES = 5 * 1024 * 1024
 DELETE_BATCH = 1000
 _SHA256_META = f"{RESERVED_METADATA_PREFIX}sha256"
 _NOT_FOUND_CODES = frozenset({"404", "NoSuchKey", "NotFound"})
+# An outage, not a refusal: the call may succeed if tried again later.
+_UNAVAILABLE_STATUSES = frozenset({500, 502, 503, 504})
+_UNAVAILABLE_CODES = frozenset({"SlowDown", "ServiceUnavailable", "InternalError", "RequestTimeout"})
+# The endpoint couldn't be reached, or the connection dropped mid-request or mid-download.
+_UNREACHABLE = (
+    EndpointConnectionError,
+    ConnectTimeoutError,
+    ReadTimeoutError,
+    ConnectionClosedError,
+    ResponseStreamingError,
+)
 # Spooled bytes go to disk in writes of about this size.
 _SPOOL_FLUSH_BYTES = 1024 * 1024
 _LOCAL_DIR_NAME = "openrag-object-store"
@@ -464,20 +489,29 @@ class S3ObjectStore(ObjectStore):
 
 
 def _port_error(key: str, exc: ClientError | BotoCoreError) -> Exception:
-    """The port's error for a boto one. The message names the key and the reason, not the endpoint."""
+    """The port's error for a boto one. The message names the key and the reason, not the endpoint.
+
+    An outage (unreachable endpoint, timeout, 5xx answer, throttling) is an
+    ``ObjectStoreUnavailableError``, a 503 a job is retried on. Anything else,
+    a refused credential or a missing bucket, is a plain ``ObjectStoreError``.
+    """
     if isinstance(exc, ClientError):
-        code = str(
-            exc.response.get("Error", {}).get("Code") or exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
-        )
+        status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+        code = str(exc.response.get("Error", {}).get("Code") or status)
         if code in _NOT_FOUND_CODES:
             return ObjectNotFoundError(f"No object under {key!r}.")
         if code == "InvalidRange":
             return InvalidByteRangeError(f"The byte range asked of {key!r} starts past its end.")
         logger.bind(key=key, error=str(exc)).warning("S3 error in the object store.")
+        if code in _UNAVAILABLE_CODES or status in _UNAVAILABLE_STATUSES:
+            return ObjectStoreUnavailableError(f"Object store unavailable for {key!r}: {code}.", key=key)
         return ObjectStoreError(f"Object store error on {key!r}: {code}.", key=key)
     # Connection and timeout errors name the endpoint: the log only.
-    logger.bind(key=key, error=str(exc)).warning("Could not reach the S3 object store.")
-    return ObjectStoreError(f"Object store unreachable for {key!r}: {type(exc).__name__}.", key=key)
+    if isinstance(exc, _UNREACHABLE):
+        logger.bind(key=key, error=str(exc)).warning("Could not reach the S3 object store.")
+        return ObjectStoreUnavailableError(f"Object store unreachable for {key!r}: {type(exc).__name__}.", key=key)
+    logger.bind(key=key, error=str(exc)).warning("S3 client error in the object store.")
+    return ObjectStoreError(f"Object store error on {key!r}: {type(exc).__name__}.", key=key)
 
 
 def _stored_metadata(digest: str, metadata: Mapping[str, str]) -> dict[str, str]:

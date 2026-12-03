@@ -20,8 +20,18 @@ import boto3
 import botocore.config
 import httpx
 import pytest
+from botocore.exceptions import (
+    ClientError,
+    ConnectionClosedError,
+    ConnectTimeoutError,
+    EndpointConnectionError,
+    NoCredentialsError,
+    ReadTimeoutError,
+    ResponseStreamingError,
+    SSLError,
+)
 from core.utils import object_keys as keys
-from core.utils.exceptions import ObjectNotFoundError, ObjectStoreError
+from core.utils.exceptions import ObjectNotFoundError, ObjectStoreError, ObjectStoreUnavailableError
 from object_store_conformance import ObjectStoreConformance, StreamFailed, chunks, failing, original
 from services.storage import s3_object_store
 from services.storage.s3_object_store import (
@@ -273,8 +283,10 @@ async def test_an_unreachable_store_is_an_error_that_names_no_endpoint(s3_sessio
     key = original()
 
     for call in (store.stat(key), store.put_bytes(key, b"x"), store.delete(key)):
-        with pytest.raises(ObjectStoreError) as raised:
+        # An outage, which a job is retried on.
+        with pytest.raises(ObjectStoreUnavailableError) as raised:
             await call
+        assert raised.value.status_code == 503
         assert "127.0.0.1" not in str(raised.value) and key in str(raised.value)
 
 
@@ -284,7 +296,73 @@ async def test_a_missing_bucket_is_an_error_not_a_missing_object(s3_session, tmp
     with pytest.raises(ObjectStoreError) as raised:
         await store.put_bytes(original(), b"x")
 
-    assert not isinstance(raised.value, ObjectNotFoundError)
+    assert not isinstance(raised.value, ObjectNotFoundError | ObjectStoreUnavailableError)
+
+
+async def test_a_refused_credential_is_an_error_not_an_outage(bucket, tmp_path):
+    wrong = boto3.session.Session(aws_access_key_id=ACCESS_KEY, aws_secret_access_key=f"{SECRET_KEY}-wrong")
+    store = make_store(wrong, bucket, tmp_path)
+
+    with pytest.raises(ObjectStoreError) as raised:
+        await store.put_bytes(original(), b"x")
+
+    assert not isinstance(raised.value, ObjectStoreUnavailableError)
+    assert raised.value.status_code == 500
+
+
+def _client_error(code: str, status: int) -> ClientError:
+    return ClientError({"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}}, "PutObject")
+
+
+_ENDPOINT = {"endpoint_url": "http://s3.internal:9000"}
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        EndpointConnectionError(**_ENDPOINT),
+        ConnectTimeoutError(**_ENDPOINT),
+        ReadTimeoutError(**_ENDPOINT),
+        ConnectionClosedError(**_ENDPOINT),
+        ResponseStreamingError(error="connection reset"),
+        _client_error("InternalError", 500),
+        _client_error("BadGateway", 502),
+        _client_error("ServiceUnavailable", 503),
+        _client_error("SlowDown", 503),
+        _client_error("GatewayTimeout", 504),
+        _client_error("RequestTimeout", 400),
+    ],
+    ids=lambda error: type(error).__name__ if not isinstance(error, ClientError) else error.response["Error"]["Code"],
+)
+def test_an_outage_is_a_503_a_job_is_retried_on(error):
+    raised = s3_object_store._port_error("k", error)
+
+    assert isinstance(raised, ObjectStoreUnavailableError)
+    assert raised.status_code == 503
+    assert "s3.internal" not in str(raised)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        _client_error("AccessDenied", 403),
+        _client_error("InvalidAccessKeyId", 403),
+        _client_error("SignatureDoesNotMatch", 403),
+        _client_error("NoSuchBucket", 404),
+        NoCredentialsError(),
+        SSLError(endpoint_url="https://s3.internal", error="certificate verify failed"),
+    ],
+    ids=lambda error: type(error).__name__ if not isinstance(error, ClientError) else error.response["Error"]["Code"],
+)
+def test_what_retrying_wont_change_stays_a_plain_object_store_error(error):
+    raised = s3_object_store._port_error("k", error)
+
+    assert type(raised) is ObjectStoreError
+    assert raised.status_code == 500
+
+
+def test_a_missing_object_is_still_not_found():
+    assert isinstance(s3_object_store._port_error("k", _client_error("NoSuchKey", 404)), ObjectNotFoundError)
 
 
 # --- sources -----------------------------------------------------------------------------
