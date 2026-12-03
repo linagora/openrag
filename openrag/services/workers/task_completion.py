@@ -167,7 +167,7 @@ class TaskCompletionTracker:
 
             config = load_config()
             if self._vector_store is None:
-                from di.vector_stores import create_vector_store
+                from services.storage.vector_store_factory import create_vector_store
 
                 self._vector_store = create_vector_store(config)
             sweeper = QueueSweeper(
