@@ -109,7 +109,6 @@ class ServiceContainer:
             originals_cleaner=self.originals_cleaner,
             vector_store=self.vector_store,
             collection=settings.vectordb.collection_name,
-
         )
 
     def __init__(self, settings: Settings | None = None) -> None:

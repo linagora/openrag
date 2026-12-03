@@ -1167,23 +1167,6 @@ class PgJobRepository(JobRepository):
                             lost_fence = True
                         elif fence["holder_id"] != candidate["id"]:
                             lost_fence = True
-                            candidate["partition"],
-                            candidate["file_id"],
-                        )
-                        if fence is None:
-                            fence_exists = await connection.fetchval(
-                                "SELECT EXISTS (SELECT 1 FROM file_fences WHERE partition_name = $1 AND file_id = $2)",
-                                candidate["partition"],
-                                candidate["file_id"],
-                            )
-                            # A locked row is transient contention; a missing row or
-                            # a fence transferred to another operation means this
-                            # expired attempt can no longer safely resume.
-                            if fence_exists:
-                                continue
-                            lost_fence = True
-                        elif fence["holder_id"] != candidate["id"]:
-                            lost_fence = True
 
                 row = await connection.fetchrow(
                     "SELECT retries_used, max_attempts, cancel_requested FROM jobs WHERE id = $1 AND lane IS NOT NULL AND status = 'SERIALIZING' AND attempt = $2 AND lease_owner = $3 AND lease_expires_at <= clock_timestamp() FOR UPDATE SKIP LOCKED",

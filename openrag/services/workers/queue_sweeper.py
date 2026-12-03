@@ -162,6 +162,7 @@ class QueueSweeper:
                 delivered=delivered,
                 max_attempts=self._callback_retry_limit,
             )
+
     async def _replay_external_cleanups(self) -> None:
         claim = getattr(self._job_repo, "claim_external_cleanups", None)
         complete = getattr(self._job_repo, "complete_external_cleanup", None)
