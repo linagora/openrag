@@ -13,7 +13,7 @@ The commands are written for bash. In zsh, run `setopt interactive_comments sh_w
 first. Without it, zsh does not treat `#` as the start of a comment and does not
 split `$DC` into `docker compose`, so the commands below fail.
 
-## OpenRAG 2.3.8: the bundled PostgreSQL image
+## OpenRAG UNRELEASED: the bundled PostgreSQL image
 
 The Helm chart now pins the bundled PostgreSQL image to PostgreSQL 18.7.0 by
 digest, instead of the bitnami sub-chart's `latest`
