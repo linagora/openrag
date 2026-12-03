@@ -1,7 +1,7 @@
 """Persist queue-owned external cleanup handoffs.
 
-Revision ID: d9f1c27b5e44
-Revises: d9f1c27b5e43
+Revision ID: d9f1c27b5e46
+Revises: d9f1c27b5e45
 """
 
 from collections.abc import Sequence
@@ -10,8 +10,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-revision: str = "d9f1c27b5e44"
-down_revision: str | Sequence[str] | None = "d9f1c27b5e43"
+revision: str = "d9f1c27b5e46"
+down_revision: str | Sequence[str] | None = "d9f1c27b5e45"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
