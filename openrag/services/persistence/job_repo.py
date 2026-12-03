@@ -240,6 +240,17 @@ class PgJobRepository(JobRepository):
                         retry_after=60,
                     )
 
+            partition_locked = await conn.fetchval(
+                "SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE",
+                job.partition,
+            )
+            if partition_locked is None:
+                raise OpenRAGError(
+                    "The requested partition does not exist.",
+                    code="PARTITION_NOT_FOUND",
+                    status_code=404,
+                )
+
             fence = await self._file_fence_repo.acquire(
                 partition=job.partition,
                 file_id=job.file_id,
@@ -357,6 +368,8 @@ class PgJobRepository(JobRepository):
     async def claim_jobs(
         self, *, lanes: Sequence[str], limit: int, owner: str, lease_seconds: int
     ) -> list[IndexationJob]:
+        if lease_seconds <= 0:
+            raise ValueError("Queue claim lease_seconds must be positive.")
         if limit <= 0 or not lanes:
             return []
         async with self.pool.acquire() as connection, connection.transaction():
@@ -444,6 +457,10 @@ class PgJobRepository(JobRepository):
                                        WHERE active.lease_owner = $10
                                          AND active.status = 'SERIALIZING'
                                   ))
+                                  AND EXISTS (
+                                      SELECT 1 FROM partitions p
+                                       WHERE p.partition = j.partition AND p.created_at <= j.created_at
+                                  )
                                   AND ($7::integer IS NULL OR j.priority < $7 OR (
                                       j.priority = $7 AND (j.created_at, j.id) > ($8::timestamptz, $9::text)
                                   ))
@@ -467,6 +484,10 @@ class PgJobRepository(JobRepository):
                                        WHERE active.lease_owner = $10
                                          AND active.status = 'SERIALIZING'
                                   ))
+                                  AND EXISTS (
+                                      SELECT 1 FROM partitions p
+                                       WHERE p.partition = j.partition AND p.created_at <= j.created_at
+                                  )
                                   AND ($7::integer IS NULL OR j.priority < $7 OR (
                                       j.priority = $7 AND (j.created_at, j.id) > ($8::timestamptz, $9::text)
                                   ))
@@ -491,11 +512,15 @@ class PgJobRepository(JobRepository):
                      WHERE j.id = $1 AND j.status = 'QUEUED' AND j.lane = ANY($2::text[])
                        AND j.available_at <= now() AND NOT j.cancel_requested
                        AND j.partition = $3 AND j.file_id = $4
+                       AND EXISTS (
+                           SELECT 1 FROM partitions p
+                            WHERE p.partition = j.partition AND p.created_at <= j.created_at
+                       )
                        AND EXISTS (SELECT 1 FROM fence_lock)
                      FOR UPDATE OF j SKIP LOCKED
                 ),
                 holder AS MATERIALIZED (
-                    SELECT old.status, old.lane
+                    SELECT old.id, old.status, old.lane
                       FROM fence_lock fence
                       JOIN jobs old ON old.id = fence.holder_id
                      WHERE fence.holder_id <> $1
@@ -508,9 +533,10 @@ class PgJobRepository(JobRepository):
                       LEFT JOIN holder old ON TRUE
                      WHERE fence.holder_id = candidate.id
                         OR (fence.holder_kind = 'index' AND old.status = ANY($5::text[]))
-                        OR (fence.expired AND NOT (
+                       OR (fence.expired AND old.id IS NOT NULL AND NOT (
                             old.lane IS NOT NULL AND old.status <> ALL($5::text[])
                         ))
+                       OR (fence.expired AND old.id IS NULL AND $8::boolean)
                 ),
                 grant_time AS MATERIALIZED (
                     SELECT clock_timestamp() AS granted_at
@@ -542,13 +568,15 @@ class PgJobRepository(JobRepository):
                 ),
                 outcome AS MATERIALIZED (
                     SELECT (SELECT count(*)::integer FROM fence_lock) AS fence_locked,
+                           (SELECT holder_id FROM fence_lock LIMIT 1) AS fence_holder_id,
+                           (SELECT expired FROM fence_lock LIMIT 1) AS fence_expired,
                            EXISTS (
                                SELECT 1 FROM file_fences WHERE partition_name = $3 AND file_id = $4
                            ) AS fence_exists,
                            (SELECT count(*)::integer FROM candidate_lock) AS job_locked,
                            (SELECT count(*)::integer FROM fence_update) AS fence_updates
                 )
-                SELECT claimed.*, outcome.fence_locked, outcome.fence_exists,
+                SELECT claimed.*, outcome.fence_locked, outcome.fence_holder_id, outcome.fence_expired, outcome.fence_exists,
                        outcome.job_locked, outcome.fence_updates
                   FROM (VALUES (1)) AS one(row_id)
                   LEFT JOIN claimed ON TRUE
@@ -587,6 +615,15 @@ class PgJobRepository(JobRepository):
                     limit == 1,
                 )
                 result = await connection.fetchrow(claim_sql, *args)
+                if (
+                    result["id"] is None
+                    and result["fence_expired"]
+                    and result["fence_holder_id"] not in {None, candidate["id"]}
+                ):
+                    holder_exists = await connection.fetchval(
+                        "SELECT EXISTS (SELECT 1 FROM jobs WHERE id = $1)", result["fence_holder_id"]
+                    )
+                    result = await connection.fetchrow(claim_sql, *args[:-1], not holder_exists)
                 inserted_fence = False
                 if result["id"] is None and not result["fence_locked"] and not result["fence_exists"]:
                     partition, file_id = candidate["partition"], candidate["file_id"]

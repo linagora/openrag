@@ -110,6 +110,27 @@ async def test_claim_jobs_only_takes_over_expired_foreign_fences(
     assert fence.holder_id == (submission.id if expected_claims else "missing-holder")
 
 
+async def test_claim_jobs_rejects_nonpositive_lease(postgres_store, submission):
+    with pytest.raises(ValueError, match="lease_seconds must be positive"):
+        await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=0)
+
+
+async def test_claim_jobs_does_not_claim_a_job_from_a_recreated_partition(postgres_store, submission):
+    repository = postgres_store.job_repo
+    old_job = submission.model_copy(update={"id": "old-partition-job"})
+    await repository.enqueue(old_job, default_quota=-1)
+    await postgres_store.partition_repo.delete_partition(submission.partition)
+    await postgres_store.partition_repo.create_partition(submission.partition)
+
+    new_job = submission.model_copy(update={"id": "new-partition-job", "file_id": "new-file"})
+    await repository.enqueue(new_job, default_quota=-1)
+
+    claimed = await repository.claim_jobs(lanes=["cpu"], limit=2, owner="worker", lease_seconds=90)
+
+    assert [job.id for job in claimed] == [new_job.id]
+    assert (await repository.get_job(old_job.id)).status is DocumentStatus.QUEUED
+
+
 async def test_claim_refreshes_the_fence_already_held_by_the_job(postgres_store, submission):
     repository = postgres_store.job_repo
     await repository.enqueue(submission, default_quota=-1)
