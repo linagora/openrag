@@ -233,9 +233,11 @@ also run `kubectl rollout restart -n <release namespace> deployment/<fullname>-o
 Then check that account 1's old token is refused.
 
 Every chat user signs in again. In token mode, the chat login takes the account's API
-token as its password, so every account other than account 1 needs a regenerated
-token (`POST /users/{id}/regenerate_token`, as an administrator) before its user can
-sign in to the chat, as does any API client.
+token as its password. An account in `auth.seed_users` signs in with the new token
+configured above; do not regenerate it, since the next start writes the configured
+one back. Every other account but account 1 needs a regenerated token
+(`POST /users/{id}/regenerate_token`, as an administrator) before its user can sign in
+to the chat, as does any API client.
 
 ## OpenRAG 2.3.6: credential checks and embedder sync
 
