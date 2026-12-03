@@ -14,6 +14,7 @@ from core.prompts.vlm_prompt_builder import wrap_caption
 from core.vector_stores.vector_store import VectorStore
 from core.vlm.vlm import VLM
 from services.inference import runtime as runtime_module
+from services.workers.stages import _common as common_module
 from services.workers.stages import caption as caption_module
 from services.workers.stages._common import resolve_language
 from services.workers.stages.caption import caption_stage
@@ -25,13 +26,23 @@ from services.workers.stages.store import store_stage
 
 @pytest.fixture(autouse=True)
 async def _noop_vlm_semaphore(monkeypatch):
-    """Stub the cluster-wide VLM semaphore so caption tests don't boot Ray."""
+    """Stub worker-wide resources so stage tests don't boot Ray or leak executors."""
+
+    async def _inline_to_thread(function, /, *args, **kwargs):
+        """Most stage tests don't exercise executor scheduling."""
+        return function(*args, **kwargs)
+
+    async def _detect_inline(text, *, min_confidence=0.0):
+        """Most language tests check sampling, not the detector's executor."""
+        return runtime_module.detect_language(text, min_confidence=min_confidence)
 
     @asynccontextmanager
     async def _noop():
         yield
 
     monkeypatch.setattr(caption_module, "get_vlm_semaphore", _noop)
+    monkeypatch.setattr(asyncio, "to_thread", _inline_to_thread)
+    monkeypatch.setattr(common_module, "detect_language_off_loop", _detect_inline)
 
 
 class FakeChunker(ChunkingStrategy):
@@ -492,6 +503,89 @@ async def test_caption_stage_keeps_other_captions_when_one_image_fails():
 
 
 @pytest.mark.asyncio
+async def test_caption_stage_encodes_deferred_images_off_the_event_loop(monkeypatch):
+    """Encoding a figure-heavy PDF must not starve other coroutines (worker
+    lease renewals) running on the same loop."""
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from functools import partial
+
+    ticks = 0
+    # Ticks seen when the encoding starts and ends: only that span counts.
+    window: list[int] = []
+
+    def _slow_encode(image):
+        window.append(ticks)
+        time.sleep(0.5)
+        window.append(ticks)
+        return b"png:" + image.encode()
+
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-image-encode")
+
+    async def _to_thread(function, /, *args, **kwargs):
+        return await asyncio.get_running_loop().run_in_executor(executor, partial(function, *args, **kwargs))
+
+    monkeypatch.setattr(asyncio, "to_thread", _to_thread)
+    monkeypatch.setattr(caption_module, "pil_to_png_bytes", _slow_encode)
+    processed = ProcessedDocument(
+        document_id="doc-1",
+        text_blocks=[TextBlock(text="a ![](ref)", page_number=1)],
+        images=[ImageBlock(pil_image="figure", page_number=1, metadata={"markdown_ref": "![](ref)"})],
+    )
+    vlm = FakeVLM(["a chart"])
+
+    async def _ticker():
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.01)
+            ticks += 1
+
+    task = asyncio.create_task(_ticker())
+    try:
+        await caption_stage({"processed_document": processed}, vlm)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        executor.shutdown(wait=True)
+
+    during_encode = window[1] - window[0]
+    assert during_encode >= 20, f"event loop was blocked while encoding the images (ticks={during_encode})"
+    assert vlm.calls == [(b"png:figure", None)]
+
+
+@pytest.mark.asyncio
+async def test_caption_stage_leaves_a_figure_it_cannot_encode_uncaptioned(monkeypatch):
+    """Like a remote image, it is skipped: the others keep their captions and the
+    stage is not reported degraded, as when the parser used to drop it."""
+
+    def _encode(image):
+        if image == "broken":
+            raise OSError("truncated image")
+        return image.encode()
+
+    monkeypatch.setattr(caption_module, "pil_to_png_bytes", _encode)
+    processed = ProcessedDocument(
+        document_id="doc-1",
+        text_blocks=[TextBlock(text="a ![](ref-ok) b ![](ref-broken)", page_number=1)],
+        images=[
+            ImageBlock(pil_image="ok", page_number=1, metadata={"markdown_ref": "![](ref-ok)"}),
+            ImageBlock(pil_image="broken", page_number=1, metadata={"markdown_ref": "![](ref-broken)"}),
+        ],
+    )
+    row = {"processed_document": processed}
+    vlm = FakeVLM(["caption:ok"])
+
+    await caption_stage(row, vlm)
+
+    out = row["processed_document"]
+    assert vlm.calls == [(b"ok", None)]
+    assert [image.caption for image in out.images] == ["caption:ok", None]
+    assert "![](ref-broken)" in out.text_blocks[0].text
+    assert row["stage"] == "captioned"
+    assert "degraded_stages" not in row
+
+
+@pytest.mark.asyncio
 async def test_caption_stage_raises_when_every_image_fails():
     """All images failed: the stage fails as a whole so the #702 fallback applies."""
     processed = ProcessedDocument(
@@ -601,24 +695,36 @@ async def test_resolve_language_prefers_the_upload_metadata(monkeypatch):
 async def test_resolve_language_detects_off_the_event_loop(monkeypatch):
     import threading
     import time
+    from concurrent.futures import ThreadPoolExecutor
 
     release = threading.Event()
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-lang-detect-call")
 
     def blocking_detect(text, *, min_confidence=0.0):
         release.wait(2)
         return "fr"
 
     monkeypatch.setattr(runtime_module, "detect_language", blocking_detect)
-    task = asyncio.create_task(resolve_language({"chunks": [Chunk(id="c1", text="Les dossiers sont instruits.")]}))
-    ticks = 0
-    deadline = time.monotonic() + 1
-    while ticks < 5 and time.monotonic() < deadline:
-        await asyncio.sleep(0.01)
-        ticks += 1
-    release.set()
+    monkeypatch.setattr(runtime_module, "_lang_detect_executor", executor)
+    # The autouse fixture replaces this helper for ordinary stage tests.
+    # Restore the production helper here so the test covers its executor use.
+    monkeypatch.setattr(common_module, "detect_language_off_loop", runtime_module.detect_language_off_loop)
+    try:
+        task = asyncio.create_task(resolve_language({"chunks": [Chunk(id="c1", text="Les dossiers sont instruits.")]}))
+        ticks = 0
+        deadline = time.monotonic() + 1
+        while ticks < 5 and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+            ticks += 1
+        release.set()
 
-    assert ticks == 5
-    assert await task == "fr"
+        assert ticks == 5
+        done, _ = await asyncio.wait({task}, timeout=2)
+        assert task in done
+        assert task.result() == "fr"
+    finally:
+        release.set()
+        executor.shutdown(wait=True)
 
 
 async def test_resolve_language_falls_back_to_english_when_detection_is_unsure(monkeypatch):
@@ -1188,3 +1294,34 @@ async def test_caption_stage_succeeds_on_a_document_with_only_remote_images():
     assert vlm.calls == []
     assert row["stage"] == "captioned"
     assert "degraded_stages" not in row
+
+
+def test_drop_uncaptioned_image_refs_keeps_only_text_that_still_means_something():
+    """An uncaptioned image's ref points at bytes nothing reads any more: it
+    goes, leaving its alt text if any. A captioned image's ref is already gone,
+    and a remote image keeps its link, which still resolves."""
+    from services.workers.stages.caption import drop_uncaptioned_image_refs
+
+    processed = ProcessedDocument(
+        document_id="d",
+        text_blocks=[
+            TextBlock(text="a ![](docling_img_0) b ![chart](data-0) c", page_number=1),
+            TextBlock(text="d ![](https://example.com/x.png) e <image_description>cap</image_description>"),
+        ],
+        images=[
+            ImageBlock(metadata={"markdown_ref": "![](docling_img_0)"}),
+            ImageBlock(metadata={"markdown_ref": "![chart](data-0)", "alt": "chart"}),
+            ImageBlock(
+                source_url="https://example.com/x.png", metadata={"markdown_ref": "![](https://example.com/x.png)"}
+            ),
+            ImageBlock(caption="cap", metadata={"markdown_ref": "![](docling_img_9)"}),
+        ],
+    )
+
+    out = drop_uncaptioned_image_refs(processed)
+
+    assert [block.text for block in out.text_blocks] == [
+        "a  b chart c",
+        "d ![](https://example.com/x.png) e <image_description>cap</image_description>",
+    ]
+    assert out.text_blocks[0].page_number == 1

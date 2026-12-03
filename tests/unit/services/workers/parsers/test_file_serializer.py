@@ -31,6 +31,16 @@ def _noop_vlm_semaphore(monkeypatch):
     monkeypatch.setattr(caption_module, "get_vlm_semaphore", _noop)
 
 
+@pytest.fixture(autouse=True)
+def _run_test_file_reads_inline(monkeypatch):
+    """Serializer tests check content, not the scheduling of local file reads."""
+
+    async def _inline(function, /, *args, **kwargs):
+        return function(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", _inline)
+
+
 class PeakTrackingVLM:
     """Records the peak number of caption calls running at once."""
 
@@ -126,3 +136,20 @@ async def test_serialize_carries_the_files_own_path_on_the_document(monkeypatch,
     dispatcher = serializer._dispatcher
     assert len(dispatcher.calls) == 1, "guard: the dispatcher must have been handed a document"
     assert dispatcher.calls[0].source_path == str(path)
+
+
+@pytest.mark.asyncio
+async def test_serialize_leaves_out_the_refs_of_images_it_did_not_caption(monkeypatch, tmp_path):
+    """extractText returned ``![](docling_img_0)`` as if it were the document's text."""
+    serializer, _ = _build_serializer(monkeypatch, None, vlm_semaphore=None)
+    serializer._dispatcher = FakeDispatcher(
+        ProcessedDocument(
+            document_id="doc",
+            text_blocks=[TextBlock(text="before ![](docling_img_0) after")],
+            images=[ImageBlock(image_bytes=b"png", metadata={"markdown_ref": "![](docling_img_0)"})],
+        )
+    )
+    path = tmp_path / "doc.pdf"
+    path.write_bytes(b"%PDF")
+
+    assert await serializer.serialize(str(path), {}) == "before  after"
