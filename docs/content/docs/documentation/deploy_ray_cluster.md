@@ -11,6 +11,11 @@ This guide explains how to deploy **OpenRAG** across multiple machines using **R
 ## ✅ 1. Set Environment Variables
 
 Ensure your `.env` file includes the standard app variables **plus Ray-specific ones** listed below:
+The Ray container gets these values directly from Docker's `--env-file /ray_mount/.env`
+in `infra/cluster.yaml`; keep that file available at the same path on the Docker hosts.
+No `SHARED_ENV` variable is needed. When starting the Compose app, use that same file
+for Compose interpolation and the API/preflight env file so database and storage
+credentials match across services.
 
 ```bash 
 // .env
@@ -25,7 +30,6 @@ MARKER_MAX_PROCESSES=5 # Number of subprocesses <-> Number of concurrent pdfs pe
 MARKER_POOL_SIZE=1 # Number of workers (typically 1 worker per cluster node)
 MARKER_NUM_GPUS=0.6
 
-SHARED_ENV=/ray_mount/.env
 RAY_DASHBOARD_PORT=8265
 RAY_ADDRESS=ray://X.X.X.X:10001
 HEAD_NODE_IP=X.X.X.X
@@ -126,7 +130,7 @@ uv run ray up -y cluster.yaml
 Use the Docker Compose setup:
 
 ```bash
-docker compose up -d
+OPENRAG_ENV_FILE=/ray_mount/.env docker compose --env-file /ray_mount/.env up -d
 ```
 
 Once running, **OpenRAG will auto-connect** to the Ray cluster using `RAY_ADDRESS` from `.env`.
@@ -158,6 +162,8 @@ PYTHONPATH=openrag uv run python -m services.workers.retire_indexer_generation \
 ```
 
 If the timeout expires, the command leaves the actors running. Do not use the legacy confirmation while old API replicas can still submit indexing work. A complete Ray cluster restart also removes all detached generations.
+
+After jobs settle, stage-history writer shutdown has a separate deadline. If a writer does not respond, the command logs the affected worker and continues removing the idle generation; its remaining history may be incomplete.
 
 :::caution
 Some upgrades also replace the shared `TaskStateManager` actor: the first replica of the new release kills it at startup when it lacks a method the new release needs, and creates a new one. 2.3.x (`v13`) does this to a 2.2.x deployment (`v7`). Old-generation workers keep a handle to the killed actor, so the jobs they are still running lose their state writes, and their tasks stay `SERIALIZING` in the status API. For such an upgrade, drain the old generation before the first new replica starts: stop traffic to the old replicas, run the retirement command above for the old generation (it waits for accepted jobs to settle), then start the new release.

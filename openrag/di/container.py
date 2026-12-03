@@ -6,8 +6,9 @@ three things:
 1. Populates the inference registries (Phase 6) so factory helpers can spin
    up embedders, LLMs, rerankers and VLMs by name.
 2. Builds the storage adapters (Phase 7E) when a :class:`Settings` instance
-   is supplied — a :class:`~core.ports.catalog_store.CatalogStore` and a
-   :class:`~core.vector_stores.VectorStore`.
+   is supplied — a :class:`~core.ports.catalog_store.CatalogStore`, a
+   :class:`~core.vector_stores.VectorStore` and the
+   :class:`~core.ports.object_store.ObjectStore` of uploaded files.
 3. Owns the async :meth:`initialize` / :meth:`shutdown` lifecycle that opens
    and closes the asyncpg pool.
 
@@ -35,6 +36,7 @@ from core.vlm import vlm_registry
 from di.embedders import register_embedders
 from di.factories import make_component_factory
 from di.llms import register_llms
+from di.object_stores import create_upload_store
 from di.repositories import create_catalog_store
 from di.rerankers import register_rerankers
 from di.vector_stores import create_vector_store
@@ -51,6 +53,7 @@ if TYPE_CHECKING:
     from core.ports.idempotency_repo import IdempotencyRepository
     from core.ports.job_repo import JobRepository
     from core.ports.model_endpoint_repo import ModelEndpointRepository
+    from core.ports.object_store import ObjectStore
     from core.ports.oidc_session_repo import OIDCSessionRepository
     from core.ports.partition_membership_repo import PartitionMembershipRepository
     from core.ports.partition_repo import PartitionRepository
@@ -75,6 +78,7 @@ if TYPE_CHECKING:
     from services.orchestrators.retrieval_snapshot_service import RetrievalSnapshotService
     from services.orchestrators.user_service import UserService
     from services.orchestrators.workspace_service import WorkspaceService
+    from services.storage.originals import OriginalsCleaner
 
 
 logger = get_logger()
@@ -123,6 +127,7 @@ class ServiceContainer:
         self.vlm_factory = self._missing_named_factory("vlm")
         self._catalog_store: CatalogStore | None = create_catalog_store(settings) if settings is not None else None
         self._vector_store: VectorStore | None = create_vector_store(settings) if settings is not None else None
+        self._upload_store: ObjectStore | None = create_upload_store(settings) if settings is not None else None
         self._auth_service: AuthService | None = None
         self._user_service: UserService | None = None
         self._partition_service: PartitionService | None = None
@@ -131,6 +136,7 @@ class ServiceContainer:
         self._preset_service: PresetService | None = None
         self._prompt_service: PromptService | None = None
         self._workspace_service: WorkspaceService | None = None
+        self._originals_cleaner: OriginalsCleaner | None = None
         self._retrieval_service: RetrievalService | None = None
         self._retrieval_snapshot_service: RetrievalSnapshotService | None = None
         self._query_service: QueryService | None = None
@@ -341,6 +347,13 @@ class ServiceContainer:
             raise RuntimeError(_NO_SETTINGS_MESSAGE)
         return self._vector_store
 
+    @property
+    def upload_store(self) -> ObjectStore:
+        """The :class:`ObjectStore` that holds uploaded files, built from settings."""
+        if self._upload_store is None:
+            raise RuntimeError(_NO_SETTINGS_MESSAGE)
+        return self._upload_store
+
     # ------------------------------------------------------------------
     # Per-repo accessors (Phase 8 orchestrators take one repo, not the
     # whole store). All fifteen repos are exposed for symmetry and
@@ -479,6 +492,7 @@ class ServiceContainer:
                 task_state_manager_factory=get_task_state_manager,
                 prompt_repo=self.prompt_repo,
                 topic_tag_repo=self.topic_tag_repo,
+                originals_cleaner=self.originals_cleaner,
             )
         return self._partition_service
 
@@ -555,6 +569,19 @@ class ServiceContainer:
         return self._prompt_service
 
     @property
+    def originals_cleaner(self) -> OriginalsCleaner | None:
+        """Deletes uploaded originals under ``paths.data_dir`` once no row references them.
+
+        ``None`` unless ``FILE_FENCES=postgres`` (``originals_cleaner_for``).
+        """
+        settings = self._require_settings()
+        if self._originals_cleaner is None:
+            from services.storage.originals import originals_cleaner_for
+
+            self._originals_cleaner = originals_cleaner_for(settings, self.document_repo)
+        return self._originals_cleaner
+
+    @property
     def workspace_service(self) -> WorkspaceService:
         """WorkspaceService — lazily built, cached for the container's lifetime."""
         if self._workspace_service is None:
@@ -566,6 +593,7 @@ class ServiceContainer:
                 document_repo=self.document_repo,
                 vector_store=self.vector_store,
                 collection=settings.vectordb.collection_name,
+                originals_cleaner=self.originals_cleaner,
             )
         return self._workspace_service
 
@@ -613,7 +641,7 @@ class ServiceContainer:
                         embedder=self.embedder_factory(embedder_name),
                         document_repo=self.document_repo,
                         collection=settings.vectordb.collection_name,
-                        vector_field=lambda: _vector_field_for(embedder_name),
+                        vector_field=_vector_field_for(embedder_name),
                     ),
                     self.document_repo,
                 )
@@ -728,6 +756,10 @@ class ServiceContainer:
                     workspace_repo=self.workspace_repo,
                     collection=settings.vectordb.collection_name,
                     job_repo=self.job_repo,
+                    file_fence_repo=(
+                        self.catalog_store.file_fence_repo if settings.loader.file_fences == "postgres" else None
+                    ),
+                    originals_cleaner=self.originals_cleaner,
                 ),
                 config=settings,
                 partition_service=self.partition_service,
@@ -746,9 +778,13 @@ class ServiceContainer:
         """
         if self._job_service is None:
             from services.orchestrators.job_service import JobService
-            from services.workers.bootstrap import get_task_state_manager
+            from services.workers.bootstrap import get_stage_progress_manager, get_task_state_manager
 
-            self._job_service = JobService(task_state_manager=get_task_state_manager(), job_repo=self.job_repo)
+            self._job_service = JobService(
+                task_state_manager=get_task_state_manager(),
+                job_repo=self.job_repo,
+                stage_progress_manager=get_stage_progress_manager(),
+            )
         return self._job_service
 
     @property
@@ -812,6 +848,7 @@ class ServiceContainer:
                 conversion_service=self.conversion_service,
                 vector_store=self.vector_store,
                 collection=settings.vectordb.collection_name,
+                data_dir=settings.paths.data_dir,
                 default_top_k=mcp_cfg.default_top_k,
                 max_top_k=mcp_cfg.max_top_k,
                 similarity_threshold=mcp_cfg.similarity_threshold,

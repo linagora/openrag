@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import pytest
+from core.models.preset import PartitionConfig
 from core.utils.exceptions import (
     ConflictError,
     NotFoundError,
@@ -15,6 +16,23 @@ from core.utils.exceptions import (
     ValidationError,
 )
 from services.orchestrators.partition_service import PartitionService
+
+
+def test_cached_config_lookup_returns_the_captured_configuration():
+    config = PartitionConfig(name="support", indexation={}, retrieval={})
+    cache = {"support": config}
+
+    assert PartitionService.lookup_cached_config(cache, "support") is config
+    assert PartitionService.require_cached_config(cache, "support") is config
+
+
+def test_cached_config_lookup_reports_an_unknown_partition():
+    config = PartitionConfig(name="support", indexation={}, retrieval={})
+    cache = {"support": config}
+
+    assert PartitionService.lookup_cached_config(cache, "suport") is None
+    with pytest.raises(PartitionNotFoundError, match="Partition 'suport' does not exist"):
+        PartitionService.require_cached_config(cache, "suport")
 
 
 class FakePartitionRepo:
@@ -149,8 +167,10 @@ class FakeMembershipRepo:
         owned: dict[int, int] | None = None,
         candidate_rows: list[dict] | None = None,
         add_result: bool = True,
+        owners: set[tuple[int, str]] | None = None,
     ):
         self._members = members or set()
+        self._owners = owners or set()
         self._owned = owned or {}  # user_id -> number of partitions owned
         self._candidate_rows = candidate_rows or []
         self._add_result = add_result
@@ -207,13 +227,20 @@ class FakeMembershipRepo:
         self.added.append((partition, user_id, role))
         return self._add_result
 
-    async def remove_partition_member(self, partition: str, user_id: int) -> bool:
-        self.removed.append((partition, user_id))
-        return True
+    def _is_last_owner(self, partition: str, user_id: int) -> bool:
+        return {u for (u, p) in self._owners if p == partition} == {user_id}
 
-    async def update_partition_member_role(self, partition: str, user_id: int, new_role: str) -> bool:
+    async def remove_partition_member(self, partition: str, user_id: int) -> str:
+        if self._is_last_owner(partition, user_id):
+            return "last_owner"
+        self.removed.append((partition, user_id))
+        return "ok"
+
+    async def update_partition_member_role(self, partition: str, user_id: int, new_role: str) -> str:
+        if new_role != "owner" and self._is_last_owner(partition, user_id):
+            return "last_owner"
         self.role_updates.append((partition, user_id, new_role))
-        return True
+        return "ok"
 
 
 class FakeDocumentRepo:
@@ -341,6 +368,7 @@ def _svc(
     task_cancel_timeout=60.0,
     config=None,
     trepo=None,
+    cleaner=None,
 ) -> PartitionService:
     """Build a service over fake repos with an optional topic-tag repo."""
     return PartitionService(
@@ -354,6 +382,7 @@ def _svc(
         task_cancel_timeout=task_cancel_timeout,
         config=config,
         topic_tag_repo=trepo,
+        originals_cleaner=cleaner,
     )
 
 
@@ -714,6 +743,8 @@ async def test_delete_partition_cancels_active_indexing_tasks_before_cleanup():
     tsm.get_matching_active_task_refs_v2.remote = AsyncMock(return_value={"task-1": {"ref": ref}})
     tsm.set_state = MagicMock()
     tsm.set_state.remote = AsyncMock(return_value=None)
+    tsm.set_cancelled_if_active = MagicMock()
+    tsm.set_cancelled_if_active.remote = AsyncMock(return_value=True)
     tsm.finish_cancellation = MagicMock()
     tsm.finish_cancellation.remote = AsyncMock(return_value=True)
 
@@ -722,7 +753,7 @@ async def test_delete_partition_cancels_active_indexing_tasks_before_cleanup():
 
     tsm.get_matching_active_task_refs_v2.remote.assert_called_once_with(partition="p1", file_id=None)
     cancel.assert_called_once_with(ref, recursive=True)
-    tsm.set_state.remote.assert_any_call("task-1", "CANCELLED")
+    tsm.set_cancelled_if_active.remote.assert_any_call("task-1")
     tsm.finish_cancellation.remote.assert_awaited_once_with("task-1")
 
 
@@ -753,6 +784,8 @@ async def test_delete_partition_uses_legacy_task_state_lookup_when_matching_api_
     tsm.get_object_ref.remote = AsyncMock(return_value={"ref": ref})
     tsm.set_state = MagicMock()
     tsm.set_state.remote = AsyncMock(return_value=None)
+    tsm.set_cancelled_if_active = MagicMock()
+    tsm.set_cancelled_if_active.remote = AsyncMock(return_value=True)
     tsm.finish_cancellation = MagicMock()
     tsm.finish_cancellation.remote = AsyncMock(return_value=True)
 
@@ -762,7 +795,7 @@ async def test_delete_partition_uses_legacy_task_state_lookup_when_matching_api_
     tsm.get_all_info.remote.assert_called_once_with()
     tsm.get_object_ref.remote.assert_called_once_with("task-1")
     cancel.assert_called_once_with(ref, recursive=True)
-    tsm.set_state.remote.assert_any_call("task-1", "CANCELLED")
+    tsm.set_cancelled_if_active.remote.assert_any_call("task-1")
     tsm.finish_cancellation.remote.assert_awaited_once_with("task-1")
     assert vstore.deleted_filters == [{"partition": "p1"}, {"partition": "p1"}]
     assert prepo.deleted == ["p1"]
@@ -848,6 +881,160 @@ async def test_delete_partition_reports_failure_when_post_delete_cleanup_fails()
 
     assert prepo.deleted == ["p1"]
     assert vstore.deleted_filters == [{"partition": "p1"}, {"partition": "p1"}]
+
+
+# --------------------------------------------------------------------------- #
+# delete_partition: uploaded originals
+# --------------------------------------------------------------------------- #
+
+
+class RecordingCleaner:
+    """Stands in for OriginalsCleaner: lists a partition's sources, records the deletes."""
+
+    def __init__(self, sources=("/data/1_a.pdf", "/data/2_b.pdf"), *, events=None, release=None):
+        self.sources = list(sources)
+        self.events = events if events is not None else []
+        self.release = release
+        self.deleted: list[list[str]] = []
+
+    async def sources_in_partition(self, partition, list_sources=None):
+        self.events.append("sources")
+        if list_sources is not None:
+            return await list_sources(partition)
+        return list(self.sources)
+
+    async def delete_unreferenced(self, sources):
+        if self.release is not None:
+            await self.release.wait()
+        self.deleted.append(list(sources))
+        self.events.append("originals")
+        return len(sources)
+
+
+class RecordingPartitionRepo(FakePartitionRepo):
+    def __init__(self, existing, events, *, fail=False):
+        super().__init__(existing)
+        self.events = events
+        self.fail = fail
+
+    async def delete_partition(self, name: str) -> bool:
+        if self.fail:
+            raise ConnectionError("catalog down")
+        self.events.append("rows")
+        return await super().delete_partition(name)
+
+
+async def _cleanups_settle(svc: PartitionService) -> None:
+    await asyncio.gather(*list(svc._original_cleanups))
+
+
+@pytest.mark.asyncio
+async def test_delete_partition_reads_its_originals_before_the_rows_and_deletes_them_after():
+    events: list[str] = []
+    cleaner = RecordingCleaner(events=events)
+    svc = _svc(prepo=RecordingPartitionRepo({"p1"}, events), cleaner=cleaner)
+
+    await svc.delete_partition("p1")
+    await _cleanups_settle(svc)
+
+    assert events == ["sources", "rows", "originals"]
+    assert cleaner.deleted == [["/data/1_a.pdf", "/data/2_b.pdf"]]
+    assert svc._original_cleanups == set()
+
+
+@pytest.mark.asyncio
+async def test_delete_partition_reads_its_originals_on_the_lock_connection():
+    class Guard:
+        """The operation lock's connection: a read on the pool could wait for ever while it's held."""
+
+        def __init__(self):
+            self.listed: list[str] = []
+
+        async def list_partition_sources(self, name):
+            self.listed.append(name)
+            return ["/data/held.pdf"]
+
+    guard = Guard()
+
+    class LockingRepo(FakePartitionRepo):
+        @asynccontextmanager
+        async def partition_operation_lock(self, name):
+            yield guard
+
+    cleaner = RecordingCleaner()
+    svc = _svc(prepo=LockingRepo({"p1"}), cleaner=cleaner)
+
+    await svc.delete_partition("p1")
+    await _cleanups_settle(svc)
+
+    assert guard.listed == ["p1"]
+    assert cleaner.deleted == [["/data/held.pdf"]]
+
+
+@pytest.mark.asyncio
+async def test_delete_partition_does_not_wait_for_its_originals():
+    release = asyncio.Event()
+    cleaner = RecordingCleaner(release=release)
+    svc = _svc(prepo=FakePartitionRepo({"p1"}), cleaner=cleaner)
+
+    # Times out, rather than hangs, if the delete waits for the cleanup.
+    await asyncio.wait_for(svc.delete_partition("p1"), timeout=5)
+
+    assert cleaner.deleted == [] and len(svc._original_cleanups) == 1
+    release.set()
+    await _cleanups_settle(svc)
+    assert cleaner.deleted == [["/data/1_a.pdf", "/data/2_b.pdf"]]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_row_delete_keeps_the_originals():
+    events: list[str] = []
+    cleaner = RecordingCleaner(events=events)
+    svc = _svc(prepo=RecordingPartitionRepo({"p1"}, events, fail=True), cleaner=cleaner)
+
+    with pytest.raises(ConnectionError):
+        await svc.delete_partition("p1")
+
+    assert svc._original_cleanups == set()
+    assert cleaner.deleted == []
+
+
+@pytest.mark.asyncio
+async def test_the_originals_go_even_when_the_leftover_vector_cleanup_fails():
+    class FailingSecondSweepVectorStore(FakeVectorStore):
+        async def delete_by_filter(self, filters) -> int:
+            self.deleted_filters.append(dict(filters))
+            if len(self.deleted_filters) == 2:
+                raise Exception("Milvus connection failed")
+            return 1
+
+    cleaner = RecordingCleaner()
+    svc = _svc(prepo=FakePartitionRepo({"p1"}), vstore=FailingSecondSweepVectorStore(), cleaner=cleaner)
+
+    with pytest.raises(Exception, match="Milvus connection failed"):
+        await svc.delete_partition("p1")
+    await _cleanups_settle(svc)
+
+    assert cleaner.deleted == [["/data/1_a.pdf", "/data/2_b.pdf"]]
+
+
+@pytest.mark.asyncio
+async def test_a_partition_without_originals_starts_no_cleanup():
+    cleaner = RecordingCleaner(sources=())
+    svc = _svc(prepo=FakePartitionRepo({"p1"}), cleaner=cleaner)
+
+    await svc.delete_partition("p1")
+
+    assert svc._original_cleanups == set()
+    assert cleaner.deleted == []
+
+
+@pytest.mark.asyncio
+async def test_the_refused_default_partition_reads_no_originals():
+    cleaner = RecordingCleaner()
+    with pytest.raises(ConflictError):
+        await _svc(prepo=FakePartitionRepo({"default"}), cleaner=cleaner).delete_partition("default")
+    assert cleaner.events == []
 
 
 # --------------------------------------------------------------------------- #
@@ -1330,6 +1517,53 @@ async def test_update_role_success():
     svc = _svc(prepo=FakePartitionRepo({"p"}), mrepo=mrepo, urepo=FakeUserRepo({9}))
     await svc.update_role("p", 9, "owner")
     assert mrepo.role_updates == [("p", 9, "owner")]
+
+
+@pytest.mark.asyncio
+async def test_remove_last_owner_is_refused_with_409():
+    # Without an owner nobody can manage the partition's members any more
+    # (short of SUPER_ADMIN_MODE), so the last owner cannot leave.
+    mrepo = FakeMembershipRepo(members={(1, "default"), (9, "default")}, owners={(1, "default")})
+    svc = _svc(prepo=FakePartitionRepo({"default"}), mrepo=mrepo, urepo=FakeUserRepo({1, 9}))
+
+    with pytest.raises(ConflictError) as ei:
+        await svc.remove_member("default", 1)
+
+    assert ei.value.status_code == 409
+    assert ei.value.code == "LAST_PARTITION_OWNER"
+    assert mrepo.removed == []
+
+
+@pytest.mark.asyncio
+async def test_remove_owner_when_another_owner_remains():
+    mrepo = FakeMembershipRepo(members={(1, "p"), (9, "p")}, owners={(1, "p"), (9, "p")})
+    svc = _svc(prepo=FakePartitionRepo({"p"}), mrepo=mrepo, urepo=FakeUserRepo({1, 9}))
+
+    await svc.remove_member("p", 1)
+
+    assert mrepo.removed == [("p", 1)]
+
+
+@pytest.mark.asyncio
+async def test_demote_last_owner_is_refused_with_409():
+    mrepo = FakeMembershipRepo(members={(1, "p")}, owners={(1, "p")})
+    svc = _svc(prepo=FakePartitionRepo({"p"}), mrepo=mrepo, urepo=FakeUserRepo({1}))
+
+    with pytest.raises(ConflictError) as ei:
+        await svc.update_role("p", 1, "editor")
+
+    assert ei.value.code == "LAST_PARTITION_OWNER"
+    assert mrepo.role_updates == []
+
+
+@pytest.mark.asyncio
+async def test_demote_owner_when_another_owner_remains():
+    mrepo = FakeMembershipRepo(members={(1, "p"), (9, "p")}, owners={(1, "p"), (9, "p")})
+    svc = _svc(prepo=FakePartitionRepo({"p"}), mrepo=mrepo, urepo=FakeUserRepo({1, 9}))
+
+    await svc.update_role("p", 1, "viewer")
+
+    assert mrepo.role_updates == [("p", 1, "viewer")]
 
 
 # --------------------------------------------------------------------------- #

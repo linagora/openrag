@@ -65,12 +65,15 @@ _ENV_OVERRIDES: list[tuple[str, str, type]] = [
     ("VDB_TIMEOUT", "vectordb.timeout", float),
     ("VDB_JSON_MAX_LENGTH", "vectordb.json_max_length", int),
     ("VDB_JSON_SAFETY_MARGIN_BYTES", "vectordb.json_safety_margin_bytes", int),
+    ("VDB_INSERT_BATCH_MAX_BYTES", "vectordb.insert_batch_max_bytes", int),
+    ("VDB_INSERT_BATCH_MAX_ROWS", "vectordb.insert_batch_max_rows", int),
     # RDB (Postgres)
     ("POSTGRES_HOST", "rdb.host", str),
     ("POSTGRES_PORT", "rdb.port", int),
     ("POSTGRES_USER", "rdb.user", str),
     ("POSTGRES_PASSWORD", "rdb.password", str),
     ("DEFAULT_FILE_QUOTA", "rdb.default_file_quota", int),
+    ("INDEXING_MAX_UNFINISHED_JOBS_PER_USER", "rdb.indexing_max_unfinished_jobs_per_user", int),
     ("POSTGRES_DATABASE", "rdb.database", str),
     ("POSTGRES_AUTO_CREATE_DB", "rdb.auto_create_database", bool),
     ("POSTGRES_RUN_MIGRATIONS", "rdb.run_migrations", bool),
@@ -94,6 +97,7 @@ _ENV_OVERRIDES: list[tuple[str, str, type]] = [
     # Verbose
     ("LOG_LEVEL", "verbose.level", str),
     ("LOG_FORMAT", "verbose.format", str),
+    ("LOG_PERSONAL_DATA", "verbose.personal_data", bool),
     # Server
     ("PREFERRED_URL_SCHEME", "server.preferred_url_scheme", str),
     ("METRICS_TOKEN", "server.metrics_token", str),
@@ -108,12 +112,14 @@ _ENV_OVERRIDES: list[tuple[str, str, type]] = [
     ("DB_DIR", "paths.db_dir", str),
     # Loader
     ("IMAGE_CAPTIONING", "loader.image_captioning", bool),
-    ("IMAGE_CAPTIONING_URL", "loader.image_captioning_url", bool),
     ("SAVE_MARKDOWN", "loader.save_markdown", bool),
     ("SAVE_UPLOADED_FILES", "loader.save_uploaded_files", bool),
     ("CONTENT_DEDUPLICATION_ENABLED", "loader.content_deduplication_enabled", bool),
+    ("FILE_FENCES", "loader.file_fences", str),
     ("CSV_BATCH_SIZE", "loader.csv_batch_size", int),
     ("CSV_DELIMITER", "loader.csv_delimiter", str),
+    ("XLSX_BATCH_SIZE", "loader.xlsx_batch_size", int),
+    ("XLSX_CHARTS", "loader.xlsx_charts", str),
     # Indexing callback
     ("INDEXING_CALLBACK_ALLOW_PRIVATE_URLS", "indexing_callback.allow_private_urls", bool),
     ("PDFLOADER", "loader.file_loaders.pdf", str),

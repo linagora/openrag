@@ -26,8 +26,10 @@ from core.indexing.parsers.pdf.pymupdf import (
     _is_allocation_failure,
     _pages_with_fallback,
 )
+from core.indexing.pdf_integrity import CORRUPT_PDF_MESSAGE
 from core.models.document import Document, DocumentType, ImageBlock
 from core.utils import process_limits
+from core.utils.exceptions import InvalidDocumentError
 
 _TO_MARKDOWN = "core.indexing.parsers.pdf.pymupdf.pymupdf4llm.to_markdown"
 
@@ -37,6 +39,16 @@ def _minimal_pdf_bytes() -> bytes:
     try:
         page = doc.new_page()
         page.insert_text((72, 72), "hello world")
+        return doc.tobytes()
+    finally:
+        doc.close()
+
+
+def _pdf_with_text(text: str) -> bytes:
+    doc = pymupdf.open()
+    try:
+        page = doc.new_page()
+        page.insert_text((72, 72), text)
         return doc.tobytes()
     finally:
         doc.close()
@@ -72,6 +84,20 @@ class TestExtractMarkdownFallback:
 
         assert pages == ["hello world"]
         assert mock.call_count == 1
+
+    def test_retries_once_against_cleaned_copy_on_runtime_error_and_falls_back_to_plain_text_when_markdown_is_nearly_empty(
+        self,
+    ):
+        raw = _pdf_with_text("hello world this is a longer sentence to exceed the threshold")
+        # Simulate pymupdf4llm returning nearly nothing
+        good_chunks = [{"text": "x"}]
+
+        with patch(_TO_MARKDOWN, side_effect=[RuntimeError("code=4: no font file for digest"), good_chunks]) as mock:
+            pages, images = _extract_markdown(raw, "broken.pdf")
+
+        assert pages == ["hello world this is a longer sentence to exceed the threshold"]
+        assert images == []
+        assert mock.call_count == 2
 
 
 class TestPyMuPDFParserRecovery:
@@ -200,8 +226,29 @@ class TestParsesRunInChildProcesses:
             filename="report.pdf", content_type=DocumentType.PDF, raw_bytes=b"not a pdf", source_path=str(path)
         )
 
-        with pytest.raises(pymupdf.FileDataError):
+        with pytest.raises(InvalidDocumentError):
             await PyMuPDFParser().parse(document)
+
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads a file whatever its mode")
+    async def test_a_file_the_child_could_not_read_is_not_an_invalid_pdf(self, tmp_path):
+        """The child opens the file itself. Failing to read it says nothing about
+        the PDF, so MuPDF's own error crosses, not INVALID_PDF."""
+        path = tmp_path / "report.pdf"
+        path.write_bytes(_minimal_pdf_bytes())
+        path.chmod(0)
+        document = Document(
+            filename="report.pdf",
+            content_type=DocumentType.PDF,
+            raw_bytes=_minimal_pdf_bytes(),
+            source_path=str(path),
+        )
+
+        try:
+            with pytest.raises(pymupdf.FileDataError):
+                await PyMuPDFParser().parse(document)
+        finally:
+            path.chmod(0o600)
 
     @pytest.mark.asyncio
     async def test_extracted_images_survive_the_process_boundary(self):
@@ -652,10 +699,17 @@ class TestFailuresTheParentCanActOn:
 
     @pytest.mark.asyncio
     async def test_an_ordinary_error_crosses_unchanged(self):
-        with pytest.raises(pymupdf.FileDataError):
+        """A PDF MuPDF cannot open fails in the child as ``InvalidDocumentError``,
+        and reaches the parent as raised: the code read once, not prefixed again
+        when it was unpickled."""
+        with pytest.raises(InvalidDocumentError) as raised:
             await PyMuPDFParser().parse(
                 Document(filename="x.pdf", content_type=DocumentType.PDF, raw_bytes=b"%PDF-1.7\n" + b"\x00" * 512)
             )
+
+        assert raised.value.code == "INVALID_PDF"
+        assert raised.value.message == CORRUPT_PDF_MESSAGE
+        assert str(raised.value) == f"INVALID_PDF: {CORRUPT_PDF_MESSAGE}"
 
     @pytest.mark.parametrize("message", [_MUPDF_CALLOC_FAILURE, _MUPDF_FREETYPE_FAILURE], ids=["allocator", "FreeType"])
     def test_an_allocation_failure_is_not_retried_on_a_cleaned_copy(self, message):
@@ -1078,18 +1132,31 @@ def _bounded_mmap(headroom_mb: int) -> str:
 class TestPagesWithFallback:
     """Per-page plain-text fallback when pymupdf4llm drops text (issue #1102)."""
 
-    def _pdf_with_text(self, text: str) -> bytes:
-        doc = pymupdf.open()
+    def test_reports_progress_for_pages_checked(self, monkeypatch):
+        reports = []
+        monkeypatch.setattr(
+            pymupdf_mod, "report_parser_substage", lambda *args, **kwargs: reports.append((args, kwargs))
+        )
+        pdf_doc = pymupdf.open()
         try:
-            page = doc.new_page()
-            page.insert_text((72, 72), text)
-            return doc.tobytes()
+            first = pdf_doc.new_page()
+            first.insert_text((72, 72), "first page")
+            second = pdf_doc.new_page()
+            second.insert_text((72, 72), "second page")
+            raw = pdf_doc.tobytes()
         finally:
-            doc.close()
+            pdf_doc.close()
+
+        with pymupdf.open(stream=raw, filetype="pdf") as doc:
+            pages = _pages_with_fallback(doc, [{"text": "first page"}, {"text": "second page"}], "pages.pdf")
+
+        assert len(pages) == 2
+        assert reports[0] == (("parse.text", "Extracting page text"), {"progress": 0, "total": 2})
+        assert reports[-1] == (("parse.text", "Extracting page text"), {"progress": 2, "total": 2})
 
     def test_keeps_markdown_when_text_is_retained(self):
         """No fallback when markdown length is at least the threshold fraction."""
-        raw = self._pdf_with_text("hello world")
+        raw = _pdf_with_text("hello world")
         with pymupdf.open(stream=raw, filetype="pdf") as doc:
             chunks = [{"text": "hello world"}]
             pages = _pages_with_fallback(doc, chunks, "ok.pdf")
@@ -1097,7 +1164,7 @@ class TestPagesWithFallback:
 
     def test_falls_back_to_plain_text_when_markdown_is_nearly_empty(self):
         """Markdown returning almost no text is replaced with page.get_text()."""
-        raw = self._pdf_with_text("hello world this is a longer sentence to exceed the threshold")
+        raw = _pdf_with_text("hello world this is a longer sentence to exceed the threshold")
         with pymupdf.open(stream=raw, filetype="pdf") as doc:
             plain_text = doc[0].get_text().strip()
             # Simulate pymupdf4llm returning nearly nothing
@@ -1144,6 +1211,43 @@ class TestPagesWithFallback:
     def test_threshold_constant_is_below_one(self):
         """Sanity check: the threshold must be a fraction in (0, 1)."""
         assert 0 < _MARKDOWN_TEXT_RATIO_THRESHOLD < 1
+
+    def test_only_one_warning_for_two_pages_that_fallback(self):
+        """Two pages falling back log one warning listing both."""
+        from loguru import logger
+
+        records = []
+        sink_id = logger.add(lambda m: records.append(m.record))
+
+        try:
+            pdf_doc = pymupdf.open()
+            try:
+                page0 = pdf_doc.new_page()
+                page0.insert_text((72, 72), "hello world this is a long sentence")
+                page1 = pdf_doc.new_page()
+                page1.insert_text((72, 72), "another page with text")
+                raw = pdf_doc.tobytes()
+            finally:
+                pdf_doc.close()
+
+            with pymupdf.open(stream=raw, filetype="pdf") as doc:
+                plain0 = doc[0].get_text().strip()
+                plain1 = doc[1].get_text().strip()
+                chunks = [{"text": "y"}, {"text": "z"}]
+                pages = _pages_with_fallback(doc, chunks, "two_pages_fallback.pdf")
+
+        finally:
+            logger.remove(sink_id)
+
+        warnings = [record for record in records if record["level"].name == "WARNING"]
+
+        assert len(warnings) == 1
+        extra = warnings[0]["extra"]
+        assert extra["fallen_back_pages"] == [1, 2]
+        assert extra["fallen_back_pages_count"] == 2
+
+        assert pages[0] == plain0
+        assert pages[1] == plain1
 
 
 class TestExtractMarkdownPerPageFallback:

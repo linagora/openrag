@@ -18,31 +18,27 @@ export interface Release {
  * dialog content are derived from it.
  */
 export const releaseNotes: Release = {
-  version: "2.3.2",
-  date: "2026-10-20",
+  version: "2.3.7",
+  date: "2026-12-02",
   summary:
-    "OpenRAG 2.3.2 lets a partition move to another embedding model without re-uploading its files, adds reranking to search and operator-managed accounts, and keeps a single bad parse from taking indexing down with it.",
+    "OpenRAG 2.3.7 has the same features as 2.3.6: it indexes OpenDocument files (.odt, .odp) and legacy Excel workbooks (.xls), adds workspaces to the admin console, and makes large files, file quotas and the bundled proxy more reliable. It also ships additional fixes for the bundled reranker and Chainlit workspaces.",
 
   newFeatures: [
-    "A partition can be re-embedded into another embedder from its page, without re-uploading its files, and files indexed with another model can be re-embedded in place.",
-    "The search endpoints can rerank their results with rerank=true, and return each document's rerank score.",
-    "Service accounts and their tokens can be declared in the configuration (auth.seed_users, or openrag.seedUsers in the Helm chart) and are provisioned at startup.",
-    "Default prompts that were never edited are refreshed to the bundled template at startup; edited defaults and named prompts are kept.",
-    "An experimental, admin-only diagnostics endpoint traces contextualization, retrieval and reranking without generating an answer.",
-    "PDFs can be parsed in parallel child processes, and a PyMuPDF or Marker parse can be given a memory ceiling, so an oversized file fails on its own instead of stopping the worker.",
-    "A failed indexing job names the underlying error, and a file that stores nothing says which stage left it empty.",
-    "The default partition can no longer be deleted.",
-    "The sign-in page keeps the entered token and offers a retry when the service is unreachable, instead of reporting the token as invalid.",
-    "Docker Compose has an opt-in TLS reverse proxy overlay, proxy.docker-compose.yaml.",
-    "Tracebacks in the logs no longer print local variables, which could expose tokens and other secrets.",
+    "Workspaces can be created and managed in the admin console, and a chat can be scoped to one.",
+    "OpenDocument text and presentation files (.odt, .odp) and legacy Excel workbooks (.xls) can now be indexed, and charts in .xlsx workbooks become searchable text.",
+    "The model endpoint form lists the models the endpoint serves.",
+    "Large files no longer fail when their chunks are written to Milvus, and file quotas hold when several uploads arrive at once.",
+    "The Jobs page shows running jobs' stage in every tab, and a partial batch upload keeps its failed files listed.",
+    "A chat message or file containing a very long unbroken run of characters no longer slows down the API for other requests.",
+    "Fixed in 2.3.7: with Docker Compose, the bundled reranker loads its default model at a revision Infinity 0.0.77 can read, so it starts again after downloading the model. RERANKER_REVISION picks another revision. On Kubernetes, see the 2.3.7 section of the upgrade guide.",
+    "Fixed in 2.3.7: Chainlit no longer reports a workspace loading error for partitions created before partition names were restricted. Such partitions cannot hold workspaces, so the selector skips them.",
   ],
-
   breakingChange: {
-    title: "Object storage, prompt and model setting changes",
+    title: "From 2.3.5 or earlier: recreate the Docker Compose network and check credentials",
     description:
-      "OpenRAG 2.3.2 replaces the bundled MinIO with SILO, a switch that cannot be undone, and the Helm chart now requires MinIO credentials. Untouched default prompts are refreshed at startup. enable_thinking: false now reaches the model, and a model with a Mistral tokenizer rejects it. The Helm chart refuses PostgreSQL migration settings that apply no migrations, and the reranker's model and port each take a single value.",
+      "Compose now trusts only the bundled admin UI proxy for forwarded client addresses, which requires recreating the project network once. Service credentials are checked before PostgreSQL, MinIO and Milvus start: an empty one stops the service, a published or too short one stops it unless ALLOW_INSECURE_SECRETS=true. Compose reads the API's environment file from OPENRAG_ENV_FILE and ignores SHARED_ENV. The default similarity threshold is now 0.2. Every Chainlit user logs in again once after the upgrade.",
     action:
-      "Back up the MinIO, etcd and Milvus data, then follow the 2.3.0 or 2.3.1 to a later 2.3.x section of the Upgrading OpenRAG guide before starting OpenRAG 2.3.2. From 2.2.x, follow the 2.2.x to 2.3.0 guide first.",
+      "Read the 2.3.6 sections of the upgrade guide before upgrading. On Compose, run docker compose down then docker compose up -d once, with the same files and profiles and without -v. On a shared Ray cluster, stop uploads and wait for queued indexing to finish first. If Chainlit chat history is persisted, run the Chainlit migration from the upgrade guide after stopping the old release and before starting the new one.",
   },
 };
 
