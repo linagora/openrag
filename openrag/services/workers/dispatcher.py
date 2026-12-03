@@ -1022,12 +1022,12 @@ class WorkerDispatcher(IndexingDispatcher):
             except Exception as exc:
                 # Not on a cancellation: the catalog row may have been committed
                 # all the same, and a registered copy must keep its chunks.
-                # The original goes only on a refusal the catalog raises itself
-                # (quota, fence, embedder), which rolls the insert back. Any
-                # other failure, a connection lost during the COMMIT, may come
-                # once the row is written: the original stays, and the orphan
-                # script removes it if no row names it.
-                row_may_exist = not isinstance(exc, OpenRAGError)
+                # The original goes only on a refusal the catalog raises itself,
+                # which rolls the insert back. Any other failure, a connection
+                # lost during the COMMIT, may come once the row is written: the
+                # original stays, and the orphan script removes it if no row
+                # names it.
+                row_may_exist = not _catalog_refused(exc)
                 await self._cleanup_submitted_vectors(
                     claim_token, metadata={"file_id": target_file_id}, partition=target_partition
                 )
@@ -1331,6 +1331,18 @@ def _is_legacy_require_existing_partition_rejection(exc: BaseException) -> bool:
         if _REQUIRE_EXISTING_PARTITION_KWARG in message and "unexpected keyword" in message:
             return True
     return False
+
+
+def _catalog_refused(exc: BaseException) -> bool:
+    """Whether a catalog write failed on a refusal of the catalog's own, which rolls it back.
+
+    Those refusals are 4xx: reserved partition name 400, quota 403, fence lost
+    409, embedder changed 409, all raised inside the transaction, before its
+    COMMIT. A 5xx is not one, even as an ``OpenRAGError``: a lost connection
+    wrapped as a ``PostgresError`` (500) or a ``ServiceUnavailableError`` (503)
+    may come once the COMMIT is applied.
+    """
+    return isinstance(exc, OpenRAGError) and 400 <= exc.status_code < 500
 
 
 def _exception_chain(exc: BaseException):
