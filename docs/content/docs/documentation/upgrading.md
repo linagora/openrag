@@ -155,9 +155,9 @@ of chat threads, on that identifier. The name a user sees is unchanged.
 Every chat user logs in again once after the upgrade: Chainlit sessions from the
 previous release still name the old identifier, so they are refused.
 
-The rest only matters if Chainlit chat history is persisted: `DATABASE_URL` is set
-for OpenRAG, as [Chainlit data persistency](/openrag/documentation/chainlit_data_persistency/)
-sets it up.
+The rest only matters if Chainlit chat history is persisted: `CHAINLIT_DATALAYER_COMPOSE`
+or `DATABASE_URL` is set for OpenRAG, as
+[Chainlit data persistency](/openrag/documentation/chainlit_data_persistency/) sets it up.
 Under the previous release, accounts that shared a Chainlit user could open each
 other's threads, and the source links in those threads carry the API token, or in
 OIDC mode the session, they were signed in with. The database does not record
@@ -227,10 +227,15 @@ Start or recreate OpenRAG, so that it reads the new values: with Compose,
 `ray.enabled: true` on Kubernetes, also delete the Ray pods, which run the API
 under Ray Serve and keep the old values until recreated
 (`kubectl delete pod -n <release namespace> -l ray.io/cluster=<fullname>-raycluster`).
+With `env.existingSecret` or an external secrets provider, changing the Secret does
+not restart the API pod (the chart's `checksum/secret` only covers chart values):
+also run `kubectl rollout restart -n <release namespace> deployment/<fullname>-openrag`.
 Then check that account 1's old token is refused.
 
-Every chat user signs in again. Regenerate the token of any other account when it
-needs one (`POST /users/{id}/regenerate_token`, as an administrator).
+Every chat user signs in again. In token mode, the chat login takes the account's API
+token as its password, so every account other than account 1 needs a regenerated
+token (`POST /users/{id}/regenerate_token`, as an administrator) before its user can
+sign in to the chat, as does any API client.
 
 ## OpenRAG 2.3.6: credential checks and embedder sync
 
@@ -265,7 +270,9 @@ elsewhere, replace a relative `SHARED_ENV` with its absolute path first. If
 `SHARED_ENV` before running the script, so that the steps below apply to one file.
 The API read its settings from that file: where both files set the same setting,
 such as `AUTH_TOKEN`, keep that file's value.
-Restore your previous `SHARED_ENV` setting if you roll back to 2.3.5 Compose.
+If you roll back to 2.3.5 Compose, point `SHARED_ENV` at the merged file, not the
+file it named before: that one still holds the old values, such as the `AUTH_TOKEN`
+replaced in the Chainlit section above.
 
 Keep the environment file private. For any custom file, set `OPENRAG_ENV_FILE`
 in that file to its own absolute path and pass the same path to Compose with
