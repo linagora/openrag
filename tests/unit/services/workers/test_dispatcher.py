@@ -6,12 +6,15 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
+import asyncpg
 import pytest
 from core.utils import object_keys
 from core.utils.exceptions import (
     DocumentNotFoundError,
     FileFenceLostError,
     InvalidObjectKeyError,
+    OpenRAGError,
+    PostgresError,
     ServiceUnavailableError,
     VDBInsertError,
 )
@@ -4004,7 +4007,7 @@ async def test_a_copy_of_a_file_with_no_original_keeps_its_source(memory_object_
     assert all("source" not in entity for entity in vector_store.insert_entities.call_args.args[0])
 
 
-@pytest.mark.parametrize("where", ["chunks", "catalog-refusal"])
+@pytest.mark.parametrize("where", ["chunks", "fence-lost", "quota"])
 @pytest.mark.asyncio
 async def test_a_copy_that_fails_before_its_row_is_written_deletes_its_object(memory_object_store, where) -> None:
     document_repo, vector_store = _document_repo(), _vector_store()
@@ -4013,7 +4016,10 @@ async def test_a_copy_that_fails_before_its_row_is_written_deletes_its_object(me
         failure = vector_store.insert_entities.side_effect = RuntimeError("milvus down")
     else:
         # Refused inside the catalog's transaction, which rolls the insert back.
-        failure = document_repo.add_file_to_partition.side_effect = FileFenceLostError("copy-1", "tenant-b")
+        failure = document_repo.add_file_to_partition.side_effect = {
+            "fence-lost": FileFenceLostError("copy-1", "tenant-b"),
+            "quota": OpenRAGError("File quota exceeded.", code="FILE_QUOTA_EXCEEDED", status_code=403),
+        }[where]
 
     with pytest.raises(type(failure)):
         await _copy_into_tenant_b(
@@ -4023,18 +4029,41 @@ async def test_a_copy_that_fails_before_its_row_is_written_deletes_its_object(me
     assert set(memory_object_store.objects) == {source_key}
 
 
+@pytest.mark.parametrize(
+    "lost",
+    [
+        ConnectionResetError("connection lost"),
+        asyncpg.ConnectionDoesNotExistError("connection was closed in the middle of operation"),
+        asyncpg.InterfaceError("connection is closed"),
+        # The same loss, should a layer ever wrap it.
+        PostgresError("connection lost"),
+        ServiceUnavailableError("catalog unavailable"),
+    ],
+    ids=["socket", "asyncpg-closed", "asyncpg-interface", "wrapped-500", "wrapped-503"],
+)
 @pytest.mark.asyncio
-async def test_a_copy_whose_row_write_may_have_committed_keeps_its_object(memory_object_store) -> None:
-    # A connection lost during the COMMIT: the row may be written, and must not
-    # name a deleted object. The orphan script removes the object if it isn't.
+async def test_a_copy_whose_commit_applied_before_its_connection_failed_keeps_its_object(
+    memory_object_store, lost
+) -> None:
+    # The database applied the COMMIT, then the connection failed before its
+    # answer came back: the row is written, and must not name a deleted object.
+    # Had it not been applied, the orphan script removes the object.
     document_repo = _document_repo()
     source_key = await _source_row(memory_object_store, document_repo)
-    document_repo.add_file_to_partition.side_effect = ConnectionResetError("connection lost")
+    committed: dict[str, Any] = {}
 
-    with pytest.raises(ConnectionResetError):
+    async def commit_then_lose_the_connection(**row: Any) -> bool:
+        committed.update(row)
+        raise lost
+
+    document_repo.add_file_to_partition.side_effect = commit_then_lose_the_connection
+
+    with pytest.raises(type(lost)):
         await _copy_into_tenant_b(_copying_dispatcher(memory_object_store, document_repo=document_repo))
 
-    assert len(set(memory_object_store.objects) - {source_key}) == 1
+    copy_key = memory_object_store.key_for_source(committed["file_metadata"]["source"])
+    assert copy_key not in (None, source_key)
+    assert set(memory_object_store.objects) == {source_key, copy_key}
 
 
 @pytest.mark.asyncio
