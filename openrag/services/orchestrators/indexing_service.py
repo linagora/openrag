@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 from core.config.model_endpoints import embedder_fingerprint
 from core.indexing.pdf_integrity import check_pdf_opens
 from core.models.preset import PartitionConfig
+from core.utils import object_keys
 from core.utils.consts import is_reserved_partition_name, strip_protected_metadata
 from core.utils.exceptions import (
     AuthError,
@@ -453,6 +454,9 @@ class IndexingService:
         """
         _refuse_reserved_partition(source_partition)
         _refuse_reserved_partition(target_partition)
+        # An id too long for a key is refused before the target partition is
+        # made, as index_url does; the dispatcher builds the key itself.
+        object_keys.original_key(target_partition, target_file_id, object_keys.new_upload_id())
         # Refuse a missing source before creating or pinning the destination.
         if not await self._document_repo.file_exists_in_partition(file_id=source_file_id, partition=source_partition):
             raise DocumentNotFoundError(f"File '{source_file_id}' not found in partition '{source_partition}'.")

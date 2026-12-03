@@ -15,6 +15,7 @@ from core.utils.exceptions import (
     ConfigError,
     ConflictError,
     InvalidDocumentError,
+    InvalidObjectKeyError,
     PartitionNotFoundError,
     ValidationError,
 )
@@ -1409,6 +1410,31 @@ async def test_a_copy_into_a_missing_partition_creates_it_like_an_upload():
     assert partition_service.created == [("p-new", 2)]
     # Created on the `default` alias, then pinned to the embedder it resolves to.
     assert disp.copy_destination == _copy_destination("vector_jina", "jina")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("target_partition", "target_file_id"), [("p-new", "f" * 200), ("p" * 200, "dst")], ids=["file-id", "partition"]
+)
+async def test_a_copy_no_key_can_hold_is_refused_before_its_partition_is_made(target_partition, target_file_id):
+    # As at upload and index_url: a 400 must not leave an empty partition behind.
+    config = _copy_config({"jina": "vector_jina"})
+    partition_service = _PinningPartitionService(config, db_partitions={"p-dst"})
+    disp = FakeDispatcher()
+
+    with pytest.raises(InvalidObjectKeyError) as exc:
+        await _copy_service(config, disp, partition_service).copy_file(
+            source_file_id="src",
+            source_partition="p-src",
+            target_file_id=target_file_id,
+            target_partition=target_partition,
+            metadata={},
+            user={"id": 2},
+        )
+
+    assert exc.value.status_code == 400
+    assert partition_service.created == []
+    assert disp.copied == []
 
 
 @pytest.mark.asyncio
