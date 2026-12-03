@@ -298,7 +298,7 @@ class PgJobRepository(JobRepository):
                     job.file_id,
                     job.user_id,
                 )
-                if not superseded_ids and not file_exists and not shared_existing_slot:
+                if not superseded_ids and not shared_existing_slot:
                     grant = await self._user_repo.try_reserve_file_slot(
                         job.user_id, job.id, default_quota=default_quota, _connection=conn
                     )

@@ -409,7 +409,7 @@ class PgUserRepository(UserRepository):
             )
         ]
         if not user_ids:
-            if file_exists or shared_existing_slot:
+            if shared_existing_slot:
                 return FileSlotGrant.UNLIMITED
             return await self._reserve_file_slot_on(conn, replacement_user_id, replacement_id, default_quota)
 
@@ -433,15 +433,24 @@ class PgUserRepository(UserRepository):
             replacement_id,
             replacement_user_id,
         )
-        released = await self._release_locked(conn, user_ids, "id = ANY($1::text[])", superseded_ids)
+        await self._release_locked(conn, user_ids, "id = ANY($1::text[])", superseded_ids)
         if inherited:
             return FileSlotGrant.RESERVED
-        if not shared_existing_slot and (released or not file_exists):
+        if not shared_existing_slot:
             return await self._reserve_file_slot_on(conn, replacement_user_id, replacement_id, default_quota)
         return FileSlotGrant.UNLIMITED
 
     async def release_file_slot(self, reservation_id: str) -> bool:
         async with self.pool.acquire() as conn, conn.transaction():
+            reservation_user_id = await conn.fetchval(
+                "SELECT user_id FROM file_quota_reservations WHERE id = $1", reservation_id
+            )
+            if reservation_user_id is None:
+                return False
+            # Deletion updates reservations through the user row. Lock the user
+            # before selecting a successor job, which can otherwise invert the
+            # users-first order and deadlock with deletion.
+            await conn.execute("SELECT id FROM users WHERE id = $1 FOR UPDATE", reservation_user_id)
             source = await conn.fetchrow(
                 "SELECT partition, file_id FROM jobs WHERE id = $1 AND lane IS NOT NULL AND status = ANY($2::text[])",
                 reservation_id,
@@ -449,7 +458,7 @@ class PgUserRepository(UserRepository):
             )
             if source and source["file_id"]:
                 # Serialize the handoff with admission, catalog writes and partition deletion.
-                await conn.execute("SELECT 1 FROM partitions WHERE partition = $1 FOR UPDATE", source["partition"])
+                await conn.execute("SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE", source["partition"])
                 await conn.fetchrow(
                     "SELECT holder_id FROM file_fences WHERE partition_name = $1 AND file_id = $2 FOR UPDATE",
                     source["partition"],
@@ -470,22 +479,14 @@ class PgUserRepository(UserRepository):
                     source["file_id"],
                 )
                 if successor is not None:
-                    user_id = await conn.fetchval(
-                        "SELECT user_id FROM file_quota_reservations WHERE id = $1", reservation_id
+                    moved = await conn.fetchval(
+                        "UPDATE file_quota_reservations SET id = $2, created_at = clock_timestamp() WHERE id = $1 RETURNING 1",
+                        reservation_id,
+                        successor,
                     )
-                    if user_id is not None:
-                        await conn.execute("SELECT id FROM users WHERE id = $1 FOR UPDATE", user_id)
-                        moved = await conn.fetchval(
-                            "UPDATE file_quota_reservations SET id = $2, created_at = clock_timestamp() WHERE id = $1 RETURNING 1",
-                            reservation_id,
-                            successor,
-                        )
-                        if moved:
-                            return False
-            user_id = await conn.fetchval("SELECT user_id FROM file_quota_reservations WHERE id = $1", reservation_id)
-            if user_id is None:
-                return False
-            return bool(await self._release_locked(conn, [user_id], "id = $1", reservation_id))
+                    if moved:
+                        return False
+            return bool(await self._release_locked(conn, [reservation_user_id], "id = $1", reservation_id))
 
     async def file_slot_cutoff(self, grace_seconds: float) -> datetime:
         # ``clock_timestamp()``, the clock that stamps ``created_at``.

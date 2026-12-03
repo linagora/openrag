@@ -352,6 +352,24 @@ async def test_replacement_by_another_user_respects_their_quota(postgres_store, 
     assert await _file_count(postgres_store, other_user) == 0
 
 
+async def test_replacement_of_existing_file_still_checks_replacement_quota(postgres_store, submission):
+    repository = postgres_store.job_repo
+    await postgres_store.pool.execute(
+        "INSERT INTO files (file_id, partition_name, file_metadata, created_by) VALUES ($1, $2, '{}'::jsonb, $3)",
+        submission.file_id,
+        submission.partition,
+        submission.user_id,
+    )
+    other_user = await _create_user(postgres_store, file_quota=0)
+    replacement = submission.model_copy(update={"id": "existing-file-replacement", "user_id": other_user})
+
+    with pytest.raises(OpenRAGError, match="FILE_QUOTA_EXCEEDED"):
+        await repository.enqueue(replacement, default_quota=-1, replace=True)
+
+    assert await repository.get_job(replacement.id) is None
+    assert await _file_count(postgres_store, other_user) == 0
+
+
 async def test_unfinished_job_cap_applies_to_admin_and_unlimited_users(postgres_store, submission):
     admin = await _create_user(postgres_store, is_admin=True)
     first = submission.model_copy(update={"user_id": admin})
