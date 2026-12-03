@@ -168,18 +168,23 @@ async def test_discard_deletes_the_object():
     assert store.deleted == ["uploads/x.pdf"]
 
 
-async def test_discard_finishes_when_its_caller_is_cancelled():
-    # A client that goes away cancels the request while its upload is deleted.
-    store = _SlowDeleteStore()
+@pytest.mark.parametrize("fail", [False, True], ids=["deleted", "delete-failed"])
+async def test_discard_finishes_its_delete_then_passes_its_callers_cancellation_on(fail):
+    # A client that goes away cancels the request while its upload is deleted:
+    # the delete still runs to its end, and the request still ends cancelled,
+    # the delete's own failure notwithstanding.
+    store = _SlowDeleteStore(fail=fail)
     request = asyncio.ensure_future(store.discard("uploads/x.pdf"))
     await asyncio.sleep(0)
     request.cancel()
-    await asyncio.gather(request, return_exceptions=True)
-    store.release.set()
     for _ in range(5):
         await asyncio.sleep(0)
+    assert not request.done()
 
-    assert store.deleted == ["uploads/x.pdf"]
+    store.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await request
+    assert store.deleted == ([] if fail else ["uploads/x.pdf"])
 
 
 async def test_discard_logs_a_failed_delete_instead_of_raising(monkeypatch):

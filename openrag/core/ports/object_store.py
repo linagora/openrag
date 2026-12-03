@@ -251,18 +251,22 @@ class ObjectStore(ABC):
             return None
 
     async def discard(self, key: str) -> None:
-        """Delete an object no one will read, best effort. Never raises.
+        """Delete an object no one will read, best effort. Raises only its caller's cancellation.
 
         For a write whose job never takes it (a rejected upload, a failed
         download). Shielded: a caller cancelled meanwhile, a client that went
-        away, still deletes it. A failure is logged, and what stays is the
-        orphan script's to find.
+        away, still deletes it, and is cancelled once the delete has settled.
+        A failure is logged, and what stays is the orphan script's to find.
         """
         deleting = asyncio.ensure_future(self.delete(key))
         deleting.add_done_callback(lambda task: _log_discard_failure(task, key))
         try:
             await asyncio.shield(deleting)
-        except (Exception, asyncio.CancelledError):  # noqa: BLE001 - logged by the callback; the caller's error wins
+        except asyncio.CancelledError:
+            # The caller's: the delete runs to its end, then the caller stops.
+            await asyncio.wait({deleting})
+            raise
+        except Exception:  # noqa: BLE001 - logged by the callback; the caller's error wins
             pass
 
     async def put_bytes(self, key: str, data: bytes, metadata: Mapping[str, str] | None = None) -> ObjectInfo:
