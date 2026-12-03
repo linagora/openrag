@@ -27,7 +27,7 @@ to find out before the upgrade.
 |---|---|
 | `POSTGRES_AUTO_CREATE_DB` in `env.config` or `env.secrets` that disagrees with `postgresProvisioning.autoCreateDatabase`. This includes `POSTGRES_AUTO_CREATE_DB: "false"` set for a managed PostgreSQL while `autoCreateDatabase` is left at its default, `true`. | Remove `POSTGRES_AUTO_CREATE_DB` and set `autoCreateDatabase`, which the chart turns into that variable. |
 | `POSTGRES_AUTO_CREATE_DB` in `env.config` or `env.secrets` with a value the app rejects at startup: anything but `true`, `1`, `yes`, `false`, `0`, `no` (in any case), or blank. | The same. |
-| `autoCreateDatabase` set to anything but `true`, `1`, `yes`, `false`, `0` or `no`. Such a value used to render and stop the app at startup. | Set it to `true` or `false`. |
+| `autoCreateDatabase` set to anything but `true`, `1`, `yes`, `false`, `0` or `no`. A value such as `on` used to render and stop the app at startup; a blank one used to render and leave database creation on. | Set it to `true` or `false`. |
 
 As for `POSTGRES_RUN_MIGRATIONS`, the chart can check `env.secrets` only when it
 renders the Secret itself: a `POSTGRES_AUTO_CREATE_DB` in an `env.existingSecret` or
