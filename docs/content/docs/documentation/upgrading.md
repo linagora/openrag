@@ -26,8 +26,11 @@ and starts on the pinned image. To check before upgrading:
 kubectl exec -n <release namespace> <fullname>-postgresql-0 -- cat /bitnami/postgresql/data/PG_VERSION
 ```
 
-If it prints anything other than `18`, set `postgresql.image` to an image of
-that major in your values, or dump and restore into PostgreSQL 18. Docker
+The chart's digest takes precedence over any tag, so if your values already set
+`postgresql.image` (check with `helm get values <release> -n <release namespace>`),
+the upgrade replaces that image with 18.7.0. If `PG_VERSION` prints anything other
+than `18`, set `postgresql.image.repository` and `tag` to an image of that major and
+`postgresql.image.digest: ""`, or dump and restore into PostgreSQL 18. Docker
 Compose is not affected.
 
 ## OpenRAG 2.3.7: the reranker model revision
