@@ -67,7 +67,7 @@ async def test_discovery_follows_only_defaults_and_references_used_by_partitions
         (
             names["retrieval-preset"],
             "retrieval",
-            # A retrieval preset's `llm` (its retriever's, removed in 2.4.0) names no endpoint.
+            # A retrieval preset's `llm` (the removed retrievers' model) names no endpoint.
             {"llm": names["retrieval"], "reranker": names["reranker"]},
         ),
         (names["unused-preset"], "retrieval", {"reranker": names["unused"]}),

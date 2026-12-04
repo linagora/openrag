@@ -349,8 +349,8 @@ class PresetService:
         A retrieval preset is stored as the model's dump of the fields the
         request set. A key the model doesn't have is dropped, not written
         back: the removed retrievers' ``type``, ``llm``, ``hyde_prompt_name``
-        and ``multi_query_prompt_name`` among them, which the 2.4.0 migration
-        cleared. An indexation preset is stored as sent.
+        and ``multi_query_prompt_name`` among them, which migration
+        ``d9e2e59a7a4e`` cleared. An indexation preset is stored as sent.
         """
         indexation_model: IndexationPipelineConfig | None = None
         try:

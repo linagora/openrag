@@ -520,8 +520,8 @@ async def test_create_preset_inserts_and_returns_row():
     assert any(c[0] == "upsert" for c in repo.calls)
 
 
-# The fields of the removed multiQuery and HyDE retrievers, which the 2.4.0
-# migration strips from the stored presets.
+# The fields of the removed multiQuery and HyDE retrievers, which migration
+# d9e2e59a7a4e strips from the stored presets.
 _REMOVED_RETRIEVER_FIELDS = {
     "type": "hyde",
     "llm": "some-llm",

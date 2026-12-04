@@ -632,7 +632,7 @@ async def test_rename_embedder_cascades_to_partitions_embedder_only():
 @pytest.mark.asyncio
 async def test_rename_llm_cascades_to_chat_llm_and_the_indexation_preset_fields():
     """Renaming an LLM endpoint must update `partitions.chat_llm` and every
-    indexation-preset LLM field. A retrieval preset has no `llm` since 2.4.0."""
+    indexation-preset LLM field. A retrieval preset has no `llm` any more."""
     from services.persistence.model_endpoint_repo import PgModelEndpointRepository
 
     pool = _FakePool()
@@ -1226,7 +1226,7 @@ async def test_delete_clears_preset_selections_naming_the_endpoint():
 
 @pytest.mark.asyncio
 async def test_delete_clears_every_preset_key_for_multi_key_types():
-    """An 'llm' endpoint is referenced by several indexation-preset keys; a retrieval preset has none since 2.4.0."""
+    """An 'llm' endpoint is referenced by several indexation-preset keys; a retrieval preset has none any more."""
     from services.persistence.model_endpoint_repo import PgModelEndpointRepository
 
     pool = _FakePool()

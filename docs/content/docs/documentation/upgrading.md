@@ -13,7 +13,7 @@ The commands are written for bash. In zsh, run `setopt interactive_comments sh_w
 first. Without it, zsh does not treat `#` as the start of a comment and does not
 split `$DC` into `docker compose`, so the commands below fail.
 
-## 2.3.x to 2.4.0
+## OpenRAG UNRELEASED: query expansion removed
 
 The `multiQuery` and `hyde` retrievers are removed: retrieval searches each query
 once, and a retrieval preset has no `type` any more. The upgrade deletes the
