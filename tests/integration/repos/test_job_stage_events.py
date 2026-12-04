@@ -832,6 +832,63 @@ async def test_late_previous_attempt_is_retained_without_changing_current_summar
     await postgres_store.pool.execute("DELETE FROM jobs WHERE id = $1", task_id)
 
 
+async def test_queue_stage_writes_require_the_current_live_owner_and_attempt(postgres_store) -> None:
+    repo = postgres_store.job_repo
+    task_id = f"stage-queue-fence-{uuid4()}"
+    await postgres_store.partition_repo.create_partition("test")
+    await postgres_store.pool.execute(
+        """
+        INSERT INTO file_fences (partition_name, file_id, holder_kind, holder_id, expires_at)
+        VALUES ('test', $1, 'index', $1, clock_timestamp() + interval '1 hour')
+        """,
+        task_id,
+    )
+    await postgres_store.pool.execute(
+        """
+        INSERT INTO jobs (id, status, partition, file_id, lane, attempt, lease_owner, lease_expires_at)
+        VALUES ($1, 'SERIALIZING', 'test', $1, 'cpu', 2, 'current-worker', clock_timestamp() + interval '1 hour')
+        """,
+        task_id,
+    )
+
+    for attempt, owner in ((1, "current-worker"), (2, "old-worker")):
+        stale = await repo.write_stage_progress(
+            events=_events(task_id, attempt=attempt),
+            summaries=[_summary(task_id, attempt=attempt)],
+            worker_owners={task_id: owner},
+        )
+        assert stale.conflicted_task_ids == [task_id]
+        assert (await repo.get_stage_progress_events(task_id, limit=100)).events == []
+
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1", task_id
+    )
+    expired = await repo.write_stage_progress(
+        events=_events(task_id, attempt=2),
+        summaries=[_summary(task_id, attempt=2)],
+        worker_owners={task_id: "current-worker"},
+    )
+    assert expired.conflicted_task_ids == [task_id]
+    assert (await repo.get_stage_progress_events(task_id, limit=100)).events == []
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET lease_expires_at = clock_timestamp() + interval '1 hour' WHERE id = $1", task_id
+    )
+    current = await repo.write_stage_progress(
+        events=_events(task_id, attempt=2),
+        summaries=[_summary(task_id, attempt=2)],
+        worker_owners={task_id: "current-worker"},
+    )
+    assert current.conflicted_task_ids == []
+    assert [
+        (event.attempt, event.sequence) for event in (await repo.get_stage_progress_events(task_id, limit=100)).events
+    ] == [
+        (2, 1),
+        (2, 2),
+    ]
+
+    await postgres_store.pool.execute("DELETE FROM jobs WHERE id = $1", task_id)
+
+
 async def test_event_history_pages_are_bounded_and_stay_in_execution_order(postgres_store) -> None:
     repo = postgres_store.job_repo
     task_id = f"stage-history-{uuid4()}"
@@ -935,3 +992,43 @@ async def test_followup_migration_backfills_jobs_settled_after_stage_history_upg
         ("legacy-complete", 0),
         ("tracked-complete", 1),
     ]
+
+
+async def test_stage_order_ignores_a_recovered_jobs_previous_attempt(postgres_store) -> None:
+    repo = postgres_store.job_repo
+    await postgres_store.partition_repo.create_partition("stage-order")
+    await postgres_store.pool.execute(
+        """
+        INSERT INTO jobs (id, status, partition, file_id, lane, attempt, lease_owner, lease_expires_at)
+        VALUES ('recovering', 'SERIALIZING', 'stage-order', 'file', 'cpu', 1, 'worker', now() + interval '1 hour')
+        """
+    )
+    await postgres_store.pool.execute(
+        """
+        INSERT INTO file_fences (partition_name, file_id, holder_kind, holder_id, expires_at)
+        VALUES ('stage-order', 'file', 'index', 'recovering', now() + interval '1 hour')
+        """
+    )
+    await repo.upsert_job(IndexationJob(id="current", status=DocumentStatus.SERIALIZING, partition="stage-order"))
+    for job_id, score in (("recovering", 900), ("current", 500)):
+        result = await repo.write_stage_progress(
+            events=[],
+            summaries=[
+                StageProgressSummary(
+                    task_id=job_id,
+                    attempt=1,
+                    latest_sequence=0,
+                    snapshot_revision=1,
+                    phase=StageTaskPhase.FINALIZING,
+                    position_score=score,
+                )
+            ],
+            worker_owners={"recovering": "worker"} if job_id == "recovering" else {},
+        )
+        assert result.conflicted_task_ids == []
+
+    stage_order = [job.id for job in await repo.list_jobs_by_stage_order()]
+    assert [job_id for job_id in stage_order if job_id in {"recovering", "current"}] == ["recovering", "current"]
+    await postgres_store.pool.execute("UPDATE jobs SET attempt = 2 WHERE id = 'recovering'")
+    stage_order = [job.id for job in await repo.list_jobs_by_stage_order()]
+    assert [job_id for job_id in stage_order if job_id in {"recovering", "current"}] == ["current", "recovering"]

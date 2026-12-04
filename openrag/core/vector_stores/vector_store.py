@@ -101,6 +101,18 @@ class VectorStore(ABC):
         """
         return None
 
+    async def publish_staged_attempt(
+        self,
+        *,
+        partition: str,
+        file_id: str,
+        task_id: str,
+        attempt: int,
+        collection: str = "default",
+    ) -> int:
+        """Make one queue attempt's staged chunks visible to retrieval."""
+        raise NotImplementedError("This vector store does not support queue-attempt visibility.")
+
     @abstractmethod
     async def delete(self, ids: list[str], collection: str = "default") -> int:
         """Delete chunks by ID. Returns count of deleted items."""
