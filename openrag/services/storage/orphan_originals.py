@@ -15,12 +15,14 @@ objects), and, from before the store, the regular files directly under
 
 Four rules keep the delete safe:
 
-* **Old enough.** An upload is on disk before its job writes its row, so a
-  file younger than ``min_age_seconds`` is skipped.
+* **Old enough.** An upload is on disk before its job writes its row, and a
+  copy's object before the copy writes its, so a file younger than
+  ``min_age_seconds`` is skipped.
 * **No job left behind.** A job still queued or running past that age would
   lose its upload, and a job's record doesn't name its file, so nothing is
   deleted while a job created before the cutoff hasn't settled. Job records
-  are written best effort: one whose write failed isn't seen.
+  are written best effort: one whose write failed isn't seen. A copy has no
+  job: only the age spares one still running.
 * **The catalog must know this directory.** When no upload under
   ``data_dir``, young ones included, is referenced at all, the scan most
   likely runs with another ``DATA_DIR`` or database than the API, and nothing

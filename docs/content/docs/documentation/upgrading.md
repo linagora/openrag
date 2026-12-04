@@ -54,7 +54,9 @@ A partition name or file id longer than 191 bytes is now refused with `400` at
 upload, copy and `index_url`: it cannot be stored under its own directory.
 
 A copy of a file gets its own original, so deleting either no longer takes the
-other's. It is made from the source's original when the copy starts. A copy of a
+other's. It takes as much space as its source's, and with the default
+`FILE_FENCES=ray` neither is deleted with its file:
+`scripts/find_orphan_originals.py --delete` removes those no file uses. It is made from the source's original when the copy starts. A copy of a
 file uploaded with `SAVE_UPLOADED_FILES=false`, whose upload is deleted once
 indexed, gets none, and neither does one that starts while its source is being
 deleted: the copy names its source's, as copies did before, and `/static` answers
