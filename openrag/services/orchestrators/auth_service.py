@@ -351,6 +351,23 @@ class AuthService:
             return False
         return await self._oidc_session_repo.revoke_session(session.id)
 
+    async def is_chat_logout_pending(self, handoff_cookie_value: str) -> bool:
+        """Whether Chat logout's hand-off cookie names a session it just ended.
+
+        A session that is live (Chat logout couldn't revoke it) or was
+        revoked in the last ``_CHAT_LOGOUT_HINT_WINDOW``. Any other value was
+        not set by Chat logout: a page on a sibling subdomain can set a cookie
+        for the parent domain, and must not send the browser into logout. A
+        storage failure is raised to the caller.
+        """
+        token_hash = hash_session_token(handoff_cookie_value)
+        if await self._oidc_session_repo.get_by_token_hash(token_hash) is not None:
+            return True
+        revoked = await self._oidc_session_repo.get_recently_revoked_by_token_hash(
+            token_hash, within=_CHAT_LOGOUT_HINT_WINDOW
+        )
+        return revoked is not None
+
     async def _session_to_log_out(self, session_cookie_value: str) -> OIDCSession | None:
         """Revoke the session behind the cookie and return it, for the IdP hint.
 

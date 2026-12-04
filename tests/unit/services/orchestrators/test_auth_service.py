@@ -882,6 +882,24 @@ async def test_end_oidc_session_without_a_live_session_revokes_nothing():
 
 
 @pytest.mark.asyncio
+async def test_a_chat_logout_is_pending_for_the_session_it_ended_and_no_other():
+    user = User(id=5, external_user_id="kc-d")
+    srepo = FakeSessionRepo()
+    client = FakeOIDCClient(bundle=_bundle(claims={"sub": "kc-d", "sid": "z"}))
+    svc = _service(user_repo=FakeUserRepo({"kc-d": user}), session_repo=srepo, client=client)
+    state, cookie = await _login_and_get_state(svc)
+    cb = await svc.handle_oidc_callback(code="abc", state=state, state_cookie_raw=cookie)
+
+    # Live: Chat logout could not revoke it, /auth/logout retries.
+    assert await svc.is_chat_logout_pending(cb.session_cookie_value) is True
+    await svc.end_oidc_session(cb.session_cookie_value)
+    assert await svc.is_chat_logout_pending(cb.session_cookie_value) is True
+    assert srepo.revoked_lookup_windows == [timedelta(seconds=2 * CHAINLIT_IDP_LOGOUT_MAX_AGE_SECONDS)]
+    # A value Chat logout never set, e.g. planted by a sibling subdomain.
+    assert await svc.is_chat_logout_pending("planted-value") is False
+
+
+@pytest.mark.asyncio
 async def test_logout_no_end_session_returns_none():
     svc = _service(client=FakeOIDCClient(meta={}))
     assert await svc.logout(None) is None

@@ -121,6 +121,26 @@ def _idp_logout_redirect() -> RedirectResponse:
     return RedirectResponse(url="/auth/logout", status_code=302)
 
 
+async def _is_chat_logout_pending(request: Request, auth_service_for) -> bool:
+    """Whether this page load follows a Chat logout and must go on to the IdP.
+
+    Only when the browser no longer holds a session cookie, which Chat logout
+    deletes, and the hand-off cookie names a session Chat logout just ended. A
+    page on a sibling subdomain can set the hand-off cookie for the parent
+    domain, where our deletions never reach it: followed as is, it would log
+    the user out on every Chat load. A lookup failure follows nothing, and
+    the browser is sent to log in as without the cookie.
+    """
+    handoff = request.cookies.get(CHAINLIT_IDP_LOGOUT_COOKIE_NAME)
+    if not handoff or request.cookies.get(SESSION_COOKIE_NAME):
+        return False
+    try:
+        return await auth_service_for(request).is_chat_logout_pending(handoff)
+    except Exception as e:
+        logger.bind(error=str(e)).warning("Chat logout hand-off check failed; not following it")
+        return False
+
+
 def _allow_no_auth() -> bool:
     """Whether the no-auth dev bypass (AUTH_TOKEN unset → admin) is allowed.
 
@@ -690,7 +710,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 and "text/html" in request.headers.get("accept", "").lower()
                 and not request.headers.get("authorization", "").lower().startswith("bearer ")
             ):
-                if request.cookies.get(CHAINLIT_IDP_LOGOUT_COOKIE_NAME):
+                if await _is_chat_logout_pending(request, self._get_auth_service):
                     return _idp_logout_redirect()
                 cookie_token = request.cookies.get(SESSION_COOKIE_NAME)
                 session_valid = False
