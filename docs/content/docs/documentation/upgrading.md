@@ -13,6 +13,48 @@ The commands are written for bash. In zsh, run `setopt interactive_comments sh_w
 first. Without it, zsh does not treat `#` as the start of a comment and does not
 split `$DC` into `docker compose`, so the commands below fail.
 
+## OpenRAG UNRELEASED: the bundled PostgreSQL image
+
+The Helm chart now pins the bundled PostgreSQL image to PostgreSQL 18.7.0 by
+digest, instead of the bitnami sub-chart's `latest`
+(see [Bundled PostgreSQL image](/openrag/documentation/kubernetes/#bundled-postgresql-image)).
+The image reference changes, so the upgrade restarts the PostgreSQL pod, which
+starts only if its data directory is PostgreSQL 18. A release installed from chart
+0.4.0 or later with the default image has one, but an image override may have left
+an older major. To check before upgrading:
+
+```sh
+kubectl exec -n <release namespace> <fullname>-postgresql-0 -- cat /bitnami/postgresql/data/PG_VERSION
+```
+
+The chart's digest takes precedence over any tag, so if your values already set
+`postgresql.image` (check with `helm get values <release> -n <release namespace>`),
+the upgrade replaces that image with 18.7.0. If `PG_VERSION` prints anything other
+than `18`, set `postgresql.image.repository` and `tag` to an image of that major and
+`postgresql.image.digest: ""`, or dump and restore into PostgreSQL 18. Docker
+Compose is not affected.
+
+## OpenRAG UNRELEASED on Kubernetes: `POSTGRES_AUTO_CREATE_DB` the chart refuses
+
+From OpenRAG UNRELEASED, the chart checks `POSTGRES_AUTO_CREATE_DB` as it checks
+`POSTGRES_RUN_MIGRATIONS` (see
+[OpenRAG 2.3.2 on Kubernetes: migration settings the chart refuses](#openrag-232-on-kubernetes-migration-settings-the-chart-refuses)).
+Values that rendered before can now stop `helm upgrade`, before it changes anything
+in the cluster; the error names the setting to change. Render the new chart with
+your values first, as in [Render the new chart offline](#render-the-new-chart-offline),
+to find out before the upgrade.
+
+| The chart refuses | What to change |
+|---|---|
+| `POSTGRES_AUTO_CREATE_DB` in `env.config` or `env.secrets` that disagrees with `postgresProvisioning.autoCreateDatabase`. This includes `POSTGRES_AUTO_CREATE_DB: "false"` set for a managed PostgreSQL while `autoCreateDatabase` is left at its default, `true`. | Remove `POSTGRES_AUTO_CREATE_DB` and set `autoCreateDatabase`, which the chart turns into that variable. |
+| `POSTGRES_AUTO_CREATE_DB` in `env.config` or `env.secrets` with a value the app rejects at startup: anything but `true`, `1`, `yes`, `false`, `0`, `no` (in any case), or blank. | The same. |
+| `autoCreateDatabase` set to anything but `true`, `1`, `yes`, `false`, `0` or `no`. A value such as `on` used to render and stop the app at startup; a blank one used to render and leave database creation on. | Set it to `true` or `false`. |
+
+As for `POSTGRES_RUN_MIGRATIONS`, the chart can check `env.secrets` only when it
+renders the Secret itself: a `POSTGRES_AUTO_CREATE_DB` in an `env.existingSecret` or
+in a secret from an external secrets operator replaces `autoCreateDatabase`
+unchecked.
+
 ## OpenRAG 2.3.7: the reranker model revision
 
 On 2026-11-21, `Alibaba-NLP/gte-multilingual-reranker-base`, the default reranker

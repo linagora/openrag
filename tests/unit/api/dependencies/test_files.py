@@ -1,4 +1,5 @@
 import asyncio
+import errno
 import io
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -7,8 +8,9 @@ import pytest
 from api.dependencies import files as files_dep
 from api.dependencies.files import save_file_to_disk, save_file_to_disk_with_sha256
 from core.utils.exceptions import ValidationError
-from core.utils.filename import extract_temporal_fields, sanitize_filename
+from core.utils.filename import extract_temporal_fields, sanitize_filename, truncate_filename
 from fastapi import UploadFile
+from services.storage.orphan_originals import UPLOAD_NAME
 
 
 @pytest.mark.asyncio
@@ -130,6 +132,123 @@ async def test_save_file_to_disk_stores_the_upload_under_the_suffix_it_is_parsed
 
     assert saved_path.name == saved_name
     assert saved_path.read_bytes() == b"content"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("filename", "mimetype", "suffix"),
+    [
+        # 150 Cyrillic letters: 300 bytes of UTF-8 for 150 characters.
+        ("Д" * 150 + ".pdf", None, ".pdf"),
+        # 4-byte characters, so a cut at a byte count can fall inside one.
+        ("\U0001f600" * 70 + ".docx", None, ".docx"),
+        # No suffix of its own: the one it is parsed as is added after the cut.
+        ("é" * 200, "application/pdf", ".pdf"),
+    ],
+)
+async def test_save_file_to_disk_fits_a_long_name_in_255_bytes(tmp_path, filename, mimetype, suffix):
+    """A name over 255 bytes of UTF-8 was refused by the file system with a 500 (#1532)."""
+    upload = UploadFile(filename=filename, file=io.BytesIO(b"content"))
+
+    saved_path = await save_file_to_disk(file=upload, dest_dir=tmp_path, with_random_prefix=True, mimetype=mimetype)
+
+    assert saved_path.read_bytes() == b"content"
+    assert saved_path.name.endswith(suffix)
+    assert UPLOAD_NAME.match(saved_path.name), "the orphan scan must still recognise the upload"
+    assert filename.removesuffix(suffix).startswith(saved_path.name[files_dep._RANDOM_PREFIX_BYTES : -len(suffix)])
+    # SAVE_MARKDOWN's copy, the upload's name plus ``.md``, fits as well.
+    Path(f"{saved_path}.md").write_text("parsed")
+
+
+@pytest.mark.asyncio
+async def test_save_file_to_disk_never_cuts_the_random_prefix(tmp_path):
+    """The random prefix is never cut, however long an unknown extension a client
+    sends: two uploads of the same name always get two paths."""
+    name = "a." + "x" * 240  # an extension format validation lets through with a mimetype
+
+    paths = [
+        await save_file_to_disk(
+            file=UploadFile(filename=name, file=io.BytesIO(content)),
+            dest_dir=tmp_path,
+            with_random_prefix=True,
+            mimetype="application/pdf",
+        )
+        for content in (b"first", b"second")
+    ]
+
+    assert paths[0] != paths[1]
+    assert [p.read_bytes() for p in paths] == [b"first", b"second"]
+    for path in paths:
+        assert UPLOAD_NAME.match(path.name)
+        assert path.name.endswith(".pdf")
+        assert len(path.name.encode()) <= 252
+
+
+@pytest.mark.asyncio
+async def test_save_file_to_disk_keeps_a_name_that_fits(tmp_path):
+    name = "Д" * 113 + ".pdf"  # 230 bytes: with the prefix, 249 of the 252 allowed
+
+    saved_path = await save_file_to_disk(
+        file=UploadFile(filename=name, file=io.BytesIO(b"x")), dest_dir=tmp_path, with_random_prefix=True
+    )
+
+    assert saved_path.name.endswith("_" + name)
+
+
+@pytest.mark.asyncio
+async def test_save_file_to_disk_answers_400_when_the_file_system_refuses_the_name(tmp_path, monkeypatch):
+    """A file system with shorter names than 255 bytes: a 400, not a 500 the client retries."""
+
+    def refuse(*_args, **_kwargs):
+        raise OSError(errno.ENAMETOOLONG, "File name too long")
+
+    monkeypatch.setattr(files_dep.aiofiles, "open", refuse)
+    upload = UploadFile(filename="report.pdf", file=io.BytesIO(b"x"))
+
+    with pytest.raises(ValidationError) as exc:
+        await save_file_to_disk(file=upload, dest_dir=tmp_path)
+
+    assert exc.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_save_file_to_disk_lets_other_open_errors_through(tmp_path, monkeypatch):
+    def refuse(*_args, **_kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(files_dep.aiofiles, "open", refuse)
+    upload = UploadFile(filename="report.pdf", file=io.BytesIO(b"x"))
+
+    with pytest.raises(OSError) as exc:
+        await save_file_to_disk(file=upload, dest_dir=tmp_path)
+
+    assert exc.value.errno == errno.ENOSPC
+
+
+@pytest.mark.parametrize(
+    ("filename", "max_bytes", "expected"),
+    [
+        ("report.pdf", 10, "report.pdf"),
+        ("report.pdf", 8, "repo.pdf"),
+        # The cut never splits a character: "é" is 2 bytes, so 5 bytes keep 2 of them.
+        ("éééé.md", 8, "éé.md"),
+        # A suffix that leaves no room for a stem is cut with the rest of the name.
+        ("a." + "x" * 20, 5, "a.xxx"),
+        ("no_suffix_at_all", 4, "no_s"),
+        # A suffix exactly as long as the limit leaves no room: cut with the rest.
+        ("a.pdfx", 5, "a.pdf"),
+        # 3- and 4-byte characters are never split.
+        ("\u20ac\u20ac\u20ac.md", 8, "\u20ac.md"),
+        ("\U0001f600\U0001f600.md", 9, "\U0001f600.md"),
+        # A stem that would be cut to nothing is not left as a dotfile.
+        ("\U0001f600." + "x" * 10, 4, "\U0001f600"),
+    ],
+)
+def test_truncate_filename(filename, max_bytes, expected):
+    result = truncate_filename(filename, max_bytes)
+
+    assert result == expected
+    assert len(result.encode()) <= max_bytes
 
 
 @pytest.mark.asyncio
@@ -341,3 +460,8 @@ async def test_validate_file_format_rejects_a_zip_renamed_docx():
         await files_dep.validate_file_format(file=upload, metadata={}, config=_StubConfig)
 
     assert exc_info.value.status_code == 415
+
+
+def test_truncate_filename_refuses_a_limit_below_one_byte():
+    with pytest.raises(ValueError):
+        truncate_filename("abc", 0)
