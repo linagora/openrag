@@ -375,13 +375,13 @@ class PgJobRepository(JobRepository):
         async with self.pool.acquire() as connection, connection.transaction():
             await connection.execute("SET LOCAL jit = off")
             claimed: list[IndexationJob] = []
-            selected_counts: dict[int | None, int] = {}
+            selected_counts: dict[tuple[str, str], int] = {}
             selected_ids: set[str] = set()
             partition_lock_results: dict[str, bool] = {}
             candidate_window = max(limit, _CLAIM_CANDIDATE_WINDOW)
             refill_candidate_window = max(candidate_window, _CLAIM_REFILL_CANDIDATE_WINDOW)
             candidate_sql = """
-                    WITH RECURSIVE requested_lanes AS MATERIALIZED (
+                    WITH requested_lanes AS MATERIALIZED (
                         SELECT DISTINCT lane FROM unnest($1::text[]) AS requested(lane)
                          WHERE (NOT $4 OR lane = $5)
                            AND NOT EXISTS (
@@ -396,88 +396,53 @@ class PgJobRepository(JobRepository):
                                   )
                            )
                     ),
-                    queued_users(lane, user_id) AS (
-                        SELECT requested.lane, first_user.user_id
-                          FROM requested_lanes requested
-                         CROSS JOIN LATERAL (
-                               SELECT j.user_id
-                                 FROM jobs j
-                                WHERE j.status = 'QUEUED' AND j.lane = requested.lane
-                                  AND j.user_id IS NOT NULL
-                                  AND (NOT $4 OR j.user_id = $6)
-                                ORDER BY j.user_id
-                                LIMIT 1
-                           ) first_user
-                        UNION ALL
-                        SELECT queued_users.lane, next_user.user_id
-                          FROM queued_users
-                         CROSS JOIN LATERAL (
-                               SELECT j.user_id
-                                 FROM jobs j
-                                WHERE j.status = 'QUEUED' AND j.lane = queued_users.lane
-                                  AND j.user_id > queued_users.user_id
-                                  AND NOT $4
-                                ORDER BY j.user_id
-                                LIMIT 1
-                           ) next_user
-                         WHERE NOT $4
-                    ),
-                    null_user_lanes AS MATERIALIZED (
-                        SELECT requested.lane
-                          FROM requested_lanes requested
-                         WHERE (NOT $4 OR $6 IS NULL)
-                           AND EXISTS (
-                               SELECT 1 FROM jobs j
-                                WHERE j.status = 'QUEUED' AND j.lane = requested.lane AND j.user_id IS NULL
-                           )
+                    queued_partitions AS MATERIALIZED (
+                        SELECT DISTINCT j.lane, j.partition
+                          FROM jobs j
+                          JOIN requested_lanes requested ON requested.lane = j.lane
+                         WHERE j.status = 'QUEUED'
+                           AND j.available_at <= now()
+                           AND NOT j.cancel_requested
+                           AND (NOT j.run_alone OR NOT EXISTS (
+                               SELECT 1 FROM jobs active
+                                WHERE active.lease_owner = $10
+                                  AND active.status = 'SERIALIZING'
+                           ))
+                           AND (NOT $4 OR (j.lane = $5 AND j.partition = $6))
                     ),
                     running AS (
-                        SELECT j.user_id, count(*) AS count
+                        SELECT j.lane, j.partition, count(*) AS count
                           FROM jobs j
-                         WHERE j.lane IS NOT NULL AND j.lease_expires_at > clock_timestamp()
+                         WHERE j.lane = ANY($1::text[]) AND j.lease_expires_at > clock_timestamp()
                            AND j.status = 'SERIALIZING'
                            AND NOT (j.id = ANY($3::text[]))
-                         GROUP BY j.user_id
+                         GROUP BY j.lane, j.partition
                     ),
-                    user_candidates AS (
-                        SELECT queued_users.lane, candidate.id, candidate.partition, candidate.file_id,
+                    turns AS (
+                        SELECT j.lane, j.partition,
+                               COALESCE(MAX(j.claimed_at), MIN(j.created_at)) AS turn
+                          FROM jobs j
+                         WHERE j.lane = ANY($1::text[])
+                           AND (j.claimed_at IS NOT NULL OR j.status = 'QUEUED')
+                         GROUP BY j.lane, j.partition
+                    ),
+                    partition_candidates AS (
+                        SELECT queued_partitions.lane, candidate.id, candidate.partition, candidate.file_id,
                                candidate.user_id, candidate.priority, candidate.created_at,
-                               COALESCE(running.count, 0) AS running
-                          FROM queued_users
-                          LEFT JOIN running ON running.user_id = queued_users.user_id
+                               COALESCE(running.count, 0) AS running,
+                               turns.turn
+                          FROM queued_partitions
+                          LEFT JOIN running
+                            ON running.lane = queued_partitions.lane
+                           AND running.partition = queued_partitions.partition
+                          LEFT JOIN turns
+                            ON turns.lane = queued_partitions.lane
+                           AND turns.partition = queued_partitions.partition
                          CROSS JOIN LATERAL (
                                SELECT j.id, j.partition, j.file_id, j.user_id, j.priority, j.created_at
                                  FROM jobs j
-                                WHERE queued_users.user_id IS NOT NULL
-                                  AND j.status = 'QUEUED' AND j.lane = queued_users.lane
-                                  AND j.user_id = queued_users.user_id AND j.available_at <= now()
-                                  AND NOT j.cancel_requested
-                                  AND (NOT j.run_alone OR NOT EXISTS (
-                                      SELECT 1 FROM jobs active
-                                       WHERE active.lease_owner = $10
-                                         AND active.status = 'SERIALIZING'
-                                  ))
-                                  AND EXISTS (
-                                      SELECT 1 FROM partitions p
-                                       WHERE p.partition = j.partition AND p.created_at <= j.created_at
-                                  )
-                                  AND ($7::integer IS NULL OR j.priority < $7 OR (
-                                      j.priority = $7 AND (j.created_at, j.id) > ($8::timestamptz, $9::text)
-                                  ))
-                                ORDER BY j.priority DESC, j.created_at, j.id
-                                LIMIT $2
-                           ) candidate
-                        UNION ALL
-                        SELECT null_user_lanes.lane, candidate.id, candidate.partition, candidate.file_id,
-                               candidate.user_id, candidate.priority, candidate.created_at,
-                               COALESCE(running.count, 0) AS running
-                          FROM null_user_lanes
-                          LEFT JOIN running ON running.user_id IS NULL
-                         CROSS JOIN LATERAL (
-                               SELECT j.id, j.partition, j.file_id, j.user_id, j.priority, j.created_at
-                                 FROM jobs j
-                                WHERE j.status = 'QUEUED' AND j.lane = null_user_lanes.lane
-                                  AND j.user_id IS NULL AND j.available_at <= now()
+                                WHERE j.status = 'QUEUED' AND j.lane = queued_partitions.lane
+                                  AND j.partition = queued_partitions.partition AND j.available_at <= now()
                                   AND NOT j.cancel_requested
                                   AND (NOT j.run_alone OR NOT EXISTS (
                                       SELECT 1 FROM jobs active
@@ -495,9 +460,10 @@ class PgJobRepository(JobRepository):
                                 LIMIT $2
                            ) candidate
                     )
-                    SELECT lane, id, partition, file_id, user_id, priority, created_at, running
-                      FROM user_candidates
-                    ORDER BY lane, user_id NULLS FIRST, priority DESC, created_at, id
+                    SELECT lane, id, partition, file_id, user_id, priority, created_at, running, turn,
+                           row_number() OVER (PARTITION BY lane, partition ORDER BY priority DESC, created_at, id) AS rank
+                      FROM partition_candidates
+                    ORDER BY lane, priority DESC, running, rank, turn, created_at, id
             """
             claim_sql = """
                 WITH fence_lock AS MATERIALIZED (
@@ -584,7 +550,7 @@ class PgJobRepository(JobRepository):
             """
 
             async def fetch_candidates(
-                group: tuple[str, int | None] | None = None,
+                group: tuple[str, str] | None = None,
                 cursor: asyncpg.Record | None = None,
                 window_size: int = candidate_window,
             ) -> list[asyncpg.Record]:
@@ -664,13 +630,15 @@ class PgJobRepository(JobRepository):
                     raise RuntimeError(f"Claimed job {result['id']} without updating its file fence")
                 return self._row_to_job(result)
 
-            candidates_by_group: dict[tuple[str, int | None], list[asyncpg.Record]] = {}
-            running_counts: dict[int | None, int] = {}
+            candidates_by_group: dict[tuple[str, str], list[asyncpg.Record]] = {}
+            running_counts: dict[tuple[str, str], int] = {}
+            turns: dict[tuple[str, str], datetime] = {}
             first_window = await fetch_candidates()
             for candidate in first_window:
-                group = (candidate["lane"], candidate["user_id"])
+                group = (candidate["lane"], candidate["partition"])
                 candidates_by_group.setdefault(group, []).append(candidate)
-                running_counts[candidate["user_id"]] = candidate["running"]
+                running_counts[group] = candidate["running"]
+                turns[group] = candidate["turn"]
             has_more_by_group = {
                 group: len(candidates) == candidate_window for group, candidates in candidates_by_group.items()
             }
@@ -691,7 +659,9 @@ class PgJobRepository(JobRepository):
                     group_heads,
                     key=lambda item: (
                         -item[1]["priority"],
-                        running_counts.get(item[1]["user_id"], 0) + selected_counts.get(item[1]["user_id"], 0),
+                        running_counts.get(item[0], 0) + selected_counts.get(item[0], 0),
+                        selected_counts.get(item[0], 0) > 0,
+                        turns[item[0]],
                         item[1]["created_at"],
                         item[1]["id"],
                     ),
@@ -717,8 +687,7 @@ class PgJobRepository(JobRepository):
                     job = await claim_candidate(candidate)
                     if job is not None:
                         claimed.append(job)
-                        user_id = job.user_id
-                        selected_counts[user_id] = selected_counts.get(user_id, 0) + 1
+                        selected_counts[group] = selected_counts.get(group, 0) + 1
                         selected_ids.add(job.id)
                         if job.run_alone:
                             break
@@ -730,16 +699,17 @@ class PgJobRepository(JobRepository):
                     has_more_by_group[group] = len(next_window) == refill_candidate_window
                     running_rows = await connection.fetch(
                         """
-                        SELECT j.user_id, count(*) AS count
+                        SELECT j.lane, j.partition, count(*) AS count
                           FROM jobs j
-                         WHERE j.lane IS NOT NULL AND j.lease_expires_at > clock_timestamp()
+                         WHERE j.lane = ANY($1::text[]) AND j.lease_expires_at > clock_timestamp()
                            AND j.status = 'SERIALIZING'
-                           AND NOT (j.id = ANY($1::text[]))
-                         GROUP BY j.user_id
+                           AND NOT (j.id = ANY($2::text[]))
+                         GROUP BY j.lane, j.partition
                         """,
+                        list(lanes),
                         list(selected_ids),
                     )
-                    running_counts = {row["user_id"]: row["count"] for row in running_rows}
+                    running_counts = {(row["lane"], row["partition"]): row["count"] for row in running_rows}
             if not claimed:
                 return []
             # Stamp every returned lease after the batch has acquired its locks.

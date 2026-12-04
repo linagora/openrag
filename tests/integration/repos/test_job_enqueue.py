@@ -1,6 +1,7 @@
 """Postgres coverage for atomic indexing admission."""
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 
 import asyncpg
 import pytest
@@ -551,22 +552,199 @@ async def test_claim_refills_the_priority_window_after_skipping_locked_fence(pos
     assert claimed.id == second.id
 
 
-async def test_claim_batch_visits_other_users_before_second_job(postgres_store, submission):
-    submission.user_id = await _create_user(postgres_store, file_quota=10)
-    other_user = await _create_user(postgres_store, file_quota=10)
-    same_user_jobs = [
-        submission.model_copy(update={"id": f"same-{index}", "file_id": f"same-file-{index}"}) for index in range(8)
-    ]
-    other_user_job = submission.model_copy(
-        update={"id": "other-user-job", "file_id": "other-file", "user_id": other_user}
+async def test_r17a_partition_turn_prevents_batch_drain(postgres_store, submission):
+    repository = postgres_store.job_repo
+    user_id = await _create_user(postgres_store, file_quota=200)
+    now = datetime.now(UTC)
+    partitions = {name: f"r17a-{name}" for name in ("a", "b", "c")}
+    for partition in partitions.values():
+        await postgres_store.partition_repo.create_partition(partition)
+    for name in ("a", "b"):
+        await postgres_store.pool.execute(
+            """
+            INSERT INTO jobs (id, partition, file_id, user_id, lane, status, lease_owner,
+                              lease_expires_at, claimed_at, created_at)
+            VALUES ($1, $2, $3, $4, 'cpu', 'SERIALIZING', 'running',
+                    clock_timestamp() + interval '1 hour', $5, $5)
+            """,
+            f"r17a-running-{name}",
+            partitions[name],
+            f"r17a-running-file-{name}",
+            user_id,
+            now - timedelta(minutes=3 if name == "a" else 2),
+        )
+    jobs = []
+    for name, count in (("a", 50), ("b", 50), ("c", 1)):
+        for index in range(count):
+            job = submission.model_copy(
+                update={
+                    "id": f"r17a-{name}-{index}",
+                    "partition": partitions[name],
+                    "file_id": f"r17a-file-{name}-{index}",
+                    "user_id": user_id,
+                }
+            )
+            jobs.append(job)
+            await repository.enqueue(job, default_quota=-1)
+
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET status = 'COMPLETED', lease_expires_at = NULL WHERE id = 'r17a-running-a'"
     )
-    for job in [*same_user_jobs, other_user_job]:
-        await postgres_store.job_repo.enqueue(job, default_quota=-1)
+    [first] = await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET status = 'COMPLETED', lease_expires_at = NULL WHERE id = 'r17a-running-b'"
+    )
+    [second] = await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+    [third] = await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
 
-    claimed = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=2, owner="worker", lease_seconds=90)
+    assert [job.partition for job in (first, second, third)] == [partitions["a"], partitions["b"], partitions["c"]]
 
-    assert len(claimed) == 2
-    assert [job.user_id for job in claimed] == [submission.user_id, other_user]
+
+async def test_r17b_new_partitions_do_not_starve_a_large_partition(postgres_store, submission):
+    repository = postgres_store.job_repo
+    user_id = await _create_user(postgres_store, file_quota=60)
+    large_partition = "r17b-large"
+    await postgres_store.partition_repo.create_partition(large_partition)
+    for index in range(50):
+        job = submission.model_copy(
+            update={
+                "id": f"r17b-large-{index}",
+                "partition": large_partition,
+                "file_id": f"r17b-large-file-{index}",
+                "user_id": user_id,
+            }
+        )
+        await repository.enqueue(job, default_quota=-1)
+
+    claimed_partitions = []
+    for index in range(6):
+        partition = f"r17b-new-{index}"
+        await postgres_store.partition_repo.create_partition(partition)
+        job = submission.model_copy(
+            update={
+                "id": f"r17b-new-job-{index}",
+                "partition": partition,
+                "file_id": f"r17b-new-file-{index}",
+                "user_id": user_id,
+            }
+        )
+        await repository.enqueue(job, default_quota=-1)
+        [claimed] = await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+        claimed_partitions.append(claimed.partition)
+        await postgres_store.pool.execute(
+            "UPDATE jobs SET status = 'COMPLETED', lease_expires_at = NULL WHERE id = $1", claimed.id
+        )
+
+    assert claimed_partitions.count(large_partition) >= 3
+
+
+async def test_r17c_running_count_is_scoped_to_the_lane(postgres_store, submission):
+    repository = postgres_store.job_repo
+    now = datetime.now(UTC)
+    partitions = {name: f"r17c-{name}" for name in ("a", "b")}
+    for partition in partitions.values():
+        await postgres_store.partition_repo.create_partition(partition)
+    running = [
+        ("r17c-cpu-a", partitions["a"], "cpu", now - timedelta(minutes=3)),
+        ("r17c-cpu-b", partitions["b"], "cpu", now - timedelta(minutes=2)),
+        ("r17c-gpu-a-1", partitions["a"], "gpu-marker", now - timedelta(minutes=5)),
+        ("r17c-gpu-a-2", partitions["a"], "gpu-marker", now - timedelta(minutes=4)),
+        ("r17c-gpu-a-3", partitions["a"], "gpu-marker", now - timedelta(minutes=3, seconds=30)),
+    ]
+    for job_id, partition, lane, claimed_at in running:
+        await postgres_store.pool.execute(
+            """
+            INSERT INTO jobs (id, partition, file_id, user_id, lane, status, lease_owner,
+                              lease_expires_at, claimed_at, created_at)
+            VALUES ($1, $2, $3, $4, $5, 'SERIALIZING', 'running',
+                    clock_timestamp() + interval '1 hour', $6, $6)
+            """,
+            job_id,
+            partition,
+            f"{job_id}-file",
+            submission.user_id,
+            lane,
+            claimed_at,
+        )
+    for name in partitions:
+        job = submission.model_copy(
+            update={
+                "id": f"r17c-queued-{name}",
+                "partition": partitions[name],
+                "file_id": f"r17c-queued-file-{name}",
+            }
+        )
+        await repository.enqueue(job, default_quota=-1)
+
+    [claimed] = await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+
+    assert claimed.partition == partitions["a"]
+
+
+async def test_r17d_batch_claim_spreads_across_partitions(postgres_store, submission):
+    repository = postgres_store.job_repo
+    user_id = await _create_user(postgres_store, file_quota=50)
+    partitions = [f"r17d-{name}" for name in ("a", "b", "c", "d")]
+    for partition in partitions:
+        await postgres_store.partition_repo.create_partition(partition)
+        for index in range(10):
+            job = submission.model_copy(
+                update={
+                    "id": f"{partition}-{index}",
+                    "partition": partition,
+                    "file_id": f"{partition}-file-{index}",
+                    "user_id": user_id,
+                }
+            )
+            await repository.enqueue(job, default_quota=-1)
+
+    claimed = await repository.claim_jobs(lanes=["cpu"], limit=4, owner="worker", lease_seconds=90)
+
+    assert {job.partition for job in claimed} == set(partitions)
+
+
+async def test_r17e_batch_uses_each_partition_before_a_second_job(postgres_store, submission):
+    repository = postgres_store.job_repo
+    user_id = await _create_user(postgres_store, file_quota=20)
+    now = datetime.now(UTC)
+    partitions = [f"r17e-{name}" for name in ("a", "b", "c")]
+    for partition in partitions:
+        await postgres_store.partition_repo.create_partition(partition)
+        for index in range(5):
+            job = submission.model_copy(
+                update={
+                    "id": f"{partition}-{index}",
+                    "partition": partition,
+                    "file_id": f"{partition}-file-{index}",
+                    "user_id": user_id,
+                }
+            )
+            await repository.enqueue(job, default_quota=-1)
+    await postgres_store.pool.execute(
+        """
+        INSERT INTO jobs (id, partition, file_id, user_id, lane, status, lease_owner,
+                          lease_expires_at, claimed_at, created_at)
+        VALUES ('r17e-running-c', $1, 'r17e-running-file-c', $2, 'cpu', 'SERIALIZING',
+                'running', clock_timestamp() + interval '1 hour', $3, $3)
+        """,
+        partitions[2],
+        submission.user_id,
+        now - timedelta(minutes=1),
+    )
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET claimed_at = $2 WHERE partition = $1 AND status = 'QUEUED'",
+        partitions[0],
+        now - timedelta(minutes=3),
+    )
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET claimed_at = $2 WHERE partition = $1 AND status = 'QUEUED'",
+        partitions[1],
+        now - timedelta(minutes=2),
+    )
+
+    claimed = await repository.claim_jobs(lanes=["cpu"], limit=3, owner="worker", lease_seconds=90)
+
+    assert [job.partition for job in claimed] == partitions
 
 
 async def test_claim_refill_keeps_selected_counts_when_the_first_lease_expires(postgres_store, submission):
@@ -632,24 +810,31 @@ async def test_claim_refill_keeps_selected_counts_when_the_first_lease_expires(p
     assert [job.id for job in claimed] == [jobs[0].id, other_queued.id]
 
 
-async def test_claim_batch_keeps_null_users_in_their_own_fairness_group(postgres_store, submission):
-    null_user_jobs = [
-        submission.model_copy(update={"id": f"null-user-{index}", "file_id": f"null-file-{index}"})
-        for index in range(2)
-    ]
-    for job in null_user_jobs:
-        await postgres_store.job_repo.enqueue(job, default_quota=-1)
+async def test_r17g_deleted_users_do_not_change_partition_fairness(postgres_store, submission):
+    null_partition = "r17g-null"
+    live_partition = "r17g-live"
+    await postgres_store.partition_repo.create_partition(null_partition)
+    await postgres_store.partition_repo.create_partition(live_partition)
+    null_user_job = submission.model_copy(
+        update={"id": "r17g-null-job", "partition": null_partition, "file_id": "r17g-null-file"}
+    )
+    await postgres_store.job_repo.enqueue(null_user_job, default_quota=-1)
     await postgres_store.pool.execute("DELETE FROM users WHERE id = $1", submission.user_id)
     other_user = await _create_user(postgres_store, file_quota=10)
     other_user_job = submission.model_copy(
-        update={"id": "other-user-job", "file_id": "other-file", "user_id": other_user}
+        update={
+            "id": "r17g-live-job",
+            "partition": live_partition,
+            "file_id": "r17g-live-file",
+            "user_id": other_user,
+        }
     )
     await postgres_store.job_repo.enqueue(other_user_job, default_quota=-1)
 
     claimed = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=2, owner="worker", lease_seconds=90)
 
     assert len(claimed) == 2
-    assert [job.user_id for job in claimed] == [None, other_user]
+    assert {job.partition for job in claimed} == {null_partition, live_partition}
 
 
 async def test_claim_skips_fence_locked_by_concurrent_delete(postgres_store, submission):
