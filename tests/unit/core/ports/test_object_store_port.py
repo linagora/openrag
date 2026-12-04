@@ -1,16 +1,19 @@
 """The pure parts of the ObjectStore port: byte ranges, metadata rules, put_bytes."""
 
+import asyncio
 from collections.abc import AsyncIterable
+from types import SimpleNamespace
 
 import pytest
 from core.ports import ObjectStore
+from core.ports import object_store as object_store_module
 from core.ports.object_store import (
     MAX_METADATA_BYTES,
     ByteRange,
     ObjectInfo,
     validate_metadata,
 )
-from core.utils.exceptions import InvalidByteRangeError, ValidationError
+from core.utils.exceptions import InvalidByteRangeError, ObjectStoreError, ValidationError
 
 # --- ByteRange -----------------------------------------------------------------
 
@@ -137,3 +140,60 @@ def test_object_info_metadata_defaults_to_empty_and_read_only():
     assert dict(info.metadata) == {}
     with pytest.raises(TypeError):
         info.metadata["x"] = "y"  # type: ignore[index]
+
+
+# --- discard -------------------------------------------------------------------------
+
+
+class _SlowDeleteStore(_RecordingStore):
+    """A store whose delete waits until released, recording what it deleted."""
+
+    def __init__(self, *, fail: bool = False):
+        super().__init__()
+        self.release = asyncio.Event()
+        self.deleted: list[str] = []
+        self.fail = fail
+
+    async def delete(self, key):
+        await self.release.wait()
+        if self.fail:
+            raise ObjectStoreError(f"Could not delete {key!r}.")
+        self.deleted.append(key)
+
+
+async def test_discard_deletes_the_object():
+    store = _SlowDeleteStore()
+    store.release.set()
+    await store.discard("uploads/x.pdf")
+    assert store.deleted == ["uploads/x.pdf"]
+
+
+@pytest.mark.parametrize("fail", [False, True], ids=["deleted", "delete-failed"])
+async def test_discard_finishes_its_delete_then_passes_its_callers_cancellation_on(fail):
+    # A client that goes away cancels the request while its upload is deleted:
+    # the delete still runs to its end, and the request still ends cancelled,
+    # the delete's own failure notwithstanding.
+    store = _SlowDeleteStore(fail=fail)
+    request = asyncio.ensure_future(store.discard("uploads/x.pdf"))
+    await asyncio.sleep(0)
+    request.cancel()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not request.done()
+
+    store.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await request
+    assert store.deleted == ([] if fail else ["uploads/x.pdf"])
+
+
+async def test_discard_logs_a_failed_delete_instead_of_raising(monkeypatch):
+    warnings = []
+    monkeypatch.setattr(object_store_module.logger, "bind", lambda **extra: SimpleNamespace(warning=warnings.append))
+    store = _SlowDeleteStore(fail=True)
+    store.release.set()
+
+    await store.discard("uploads/x.pdf")
+    await asyncio.sleep(0)
+
+    assert len(warnings) == 1

@@ -33,6 +33,10 @@ How a key is made safe:
 
 A key can also name the markdown copy of a parse: ``{key}.md``
 (:func:`markdown_sidecar_key`).
+
+Under a filesystem root, the object of ``originals/…`` is the file at
+``{root}/originals/…`` and the object of ``legacy/{path}`` the file at
+``{root}/{path}``. :func:`key_for_path` reads a key back from such a path.
 """
 
 from __future__ import annotations
@@ -152,6 +156,31 @@ def legacy_key_for_source(source: str | PurePath, data_dir: str | PurePath) -> s
         return None
 
 
+def key_for_path(path: str | PurePath, root: str | PurePath) -> str | None:
+    """The key of the object a filesystem store under ``root`` keeps at ``path``, or ``None``.
+
+    A path under ``originals/``, ``uploads/`` or ``tmp/`` is that key, if this
+    module could have built it. Any other path under ``root`` is a file stored
+    before the object store: its ``legacy/`` key. ``None`` for a path outside
+    ``root``, one under ``legacy/`` (which holds no file: ``legacy/x`` is the
+    file at ``x``), or one no key names. Lexical, like
+    :func:`legacy_key_for_source`.
+    """
+    try:
+        relative = PurePosixPath(path).relative_to(PurePosixPath(root))
+    except ValueError:
+        return None
+    if not relative.parts:
+        return None
+    if relative.parts[0] in PREFIXES - {LEGACY}:
+        try:
+            return validate_key(relative.as_posix())
+        except InvalidObjectKeyError:
+            return None
+    # legacy_key refuses a path under any prefix, legacy/ included.
+    return legacy_key_for_source(path, root)
+
+
 def markdown_sidecar_key(key: str) -> str:
     """The key of the markdown copy of an upload's parse."""
     parsed = parse_key(key)
@@ -162,6 +191,28 @@ def markdown_sidecar_key(key: str) -> str:
         raise InvalidObjectKeyError("Only an object stored under a suffix has a markdown sidecar.")
     # Checked whole: a legacy name near 255 bytes has no room for ``.md``.
     return validate_key(key + MARKDOWN_SIDECAR_SUFFIX)
+
+
+def suffix_of(key: str) -> str:
+    """The suffix the object under ``key`` is parsed as.
+
+    The key's own suffix; for a ``legacy/`` key, its file name's, if it could
+    end a key (``""`` otherwise). What a copy of the object is stored under.
+    """
+    parsed = parse_key(key)
+    if parsed.prefix != LEGACY:
+        return parsed.suffix
+    suffix = PurePosixPath(parsed.relative_path).suffix
+    return suffix if _SUFFIX_RE.fullmatch(suffix) else ""
+
+
+def storable_suffix(suffix: str) -> str:
+    """The suffix to store a file under: ``suffix`` if a key can end with it, else none.
+
+    A name's suffix can be anything (``minutes.cozy-note``); one no key can
+    hold is left out, and a parser that needs it gets a copy under it.
+    """
+    return suffix if isinstance(suffix, str) and (not suffix or _SUFFIX_RE.fullmatch(suffix)) else ""
 
 
 def validate_suffix(suffix: str) -> str:
@@ -280,12 +331,15 @@ __all__ = [
     "ParsedKey",
     "decode_component",
     "encode_component",
+    "key_for_path",
     "legacy_key",
     "legacy_key_for_source",
     "markdown_sidecar_key",
     "new_upload_id",
     "original_key",
     "parse_key",
+    "storable_suffix",
+    "suffix_of",
     "tmp_key",
     "upload_key",
     "validate_key",

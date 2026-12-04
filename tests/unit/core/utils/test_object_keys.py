@@ -207,9 +207,66 @@ def test_a_lone_surrogate_is_an_invalid_key(build):
         build()
 
 
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: keys.original_key("docs", "report", UPLOAD_ID, ".pdf"),
+        lambda: keys.original_key("..", "a/b", UPLOAD_ID, ".pdf"),
+        lambda: keys.markdown_sidecar_key(keys.original_key("docs", "report", UPLOAD_ID, ".pdf")),
+        lambda: keys.upload_key(UPLOAD_ID, ".docx"),
+        lambda: keys.upload_key(UPLOAD_ID),
+        lambda: keys.tmp_key(".pdf"),
+    ],
+)
+def test_key_for_path_reads_back_a_key_stored_under_its_own_path(build):
+    key = build()
+    assert keys.key_for_path(f"/app/data/{key}", "/app/data") == key
+    assert keys.key_for_path(PurePosixPath("/app/data", key), PurePosixPath("/app/data")) == key
+
+
+def test_key_for_path_of_a_file_stored_before_the_object_store_is_its_legacy_key():
+    assert keys.key_for_path("/app/data/1713700000000_a1b2_report.pdf", "/app/data") == (
+        "legacy/1713700000000_a1b2_report.pdf"
+    )
+    assert keys.key_for_path("/app/data/1713700000000_a1b2_report.pdf.md", "/app/data") == (
+        "legacy/1713700000000_a1b2_report.pdf.md"
+    )
+    assert keys.key_for_path("/app/data/x/y.pdf", "/app/data") == "legacy/x/y.pdf"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        # Outside the root.
+        "/tmp/index_url_abc.pdf",
+        "/app/database/x.pdf",
+        "relative.pdf",
+        # The root itself, and paths that climb out of it.
+        "/app/data",
+        "/app/data/../etc/passwd",
+        "/app/data/originals/../../etc/passwd",
+        # legacy/x is the file at x: nothing is stored under legacy/.
+        "/app/data/legacy/x.pdf",
+        # Under a prefix, but not a key the builders make.
+        "/app/data/originals/x.pdf",
+        "/app/data/uploads/report.pdf",
+        "/app/data/tmp/a/b.pdf",
+        f"/app/data/originals/ZG9jcw/cmVwb3J0/{UPLOAD_ID}.pdf/extra",
+        # The store's own hidden files.
+        f"/app/data/originals/ZG9jcw/cmVwb3J0/.{UPLOAD_ID}.pdf.meta",
+        "/app/data/.part-0123",
+        "/app/data/a/.hidden.pdf",
+    ],
+)
+def test_key_for_path_of_a_path_no_key_names_is_none(path):
+    assert keys.key_for_path(path, "/app/data") is None
+
+
 def test_a_name_on_disk_that_isnt_utf8_has_no_legacy_key():
     source = "/app/data/" + os.fsdecode(b"\xff_report.pdf")
     assert keys.legacy_key_for_source(source, "/app/data") is None
+    assert keys.key_for_path(source, "/app/data") is None
+    assert keys.key_for_path("/app/data/uploads/" + os.fsdecode(b"\xff.pdf"), "/app/data") is None
 
 
 # --- markdown sidecars -----------------------------------------------------------
@@ -303,3 +360,37 @@ def test_validate_key_returns_the_key():
     assert keys.validate_key(key) == key
     with pytest.raises(InvalidObjectKeyError):
         keys.validate_key("../etc/passwd")
+
+
+# --- the suffix an object is parsed as -----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("key", "suffix"),
+    [
+        (keys.original_key("p", "f", UPLOAD_ID, ".pdf"), ".pdf"),
+        (keys.upload_key(UPLOAD_ID), ""),
+        (keys.tmp_key(".TXT"), ".TXT"),
+        ("legacy/1713700000000_a1b2_report.docx", ".docx"),
+        ("legacy/x/notes", ""),
+        ("legacy/1713700000000_a1b2_archive.tar-gz", ""),
+    ],
+)
+def test_suffix_of(key, suffix):
+    assert keys.suffix_of(key) == suffix
+
+
+@pytest.mark.parametrize(
+    ("suffix", "stored"),
+    [
+        (".pdf", ".pdf"),
+        (".PDF", ".PDF"),
+        ("", ""),
+        (".cozy-note", ""),
+        (".tar.gz", ""),
+        ("." + "x" * 17, ""),
+        ("pdf", ""),
+    ],
+)
+def test_storable_suffix(suffix, stored):
+    assert keys.storable_suffix(suffix) == stored

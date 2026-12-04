@@ -6,7 +6,7 @@ import uuid
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from time import monotonic
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from core.indexing.dispatcher import IndexingDispatcher
 from core.models.catalog import (
@@ -22,11 +22,15 @@ from core.models.catalog import (
     IndexationJob,
     reconcile_task_state,
 )
+from core.utils import object_keys
 from core.utils.consts import is_internal_metadata_key, strip_internal_metadata
 from core.utils.error_summary import extract_task_error_reason, failure_reason_from_exception
 from core.utils.exceptions import (
+    CatalogWriteNotStartedError,
     ConflictError,
     DocumentNotFoundError,
+    ObjectNotFoundError,
+    OpenRAGError,
     ServiceUnavailableError,
     mark_indexing_worker_may_be_running,
 )
@@ -43,6 +47,9 @@ from services.workers.ray_utils import (
 )
 from services.workers.stages.store import INDEXING_TASK_ID_METADATA_KEY
 from services.workers.task_cancellation import cancel_active_indexing_tasks
+
+if TYPE_CHECKING:
+    from core.ports.object_store import ObjectStore
 from services.workers.task_state import (
     QUEUE_REFUSED_CANCELLED,
     QUEUE_REFUSED_FILE_DELETING,
@@ -80,6 +87,7 @@ class WorkerDispatcher(IndexingDispatcher):
         job_repo: Any = None,
         file_fence_repo: Any = None,
         originals_cleaner: OriginalsCleaner | None = None,
+        upload_store: ObjectStore | None = None,
         timeout: float = DEFAULT_TIMEOUT,
     ) -> None:
         self._pool = pool
@@ -96,6 +104,9 @@ class WorkerDispatcher(IndexingDispatcher):
         self._timeout = timeout
         # Deletes a deleted file's uploaded original; ``None`` keeps it.
         self._originals_cleaner = originals_cleaner
+        # Where a copy gets its own object of the original; ``None`` (tests)
+        # leaves the copy on its source's ``source``.
+        self._upload_store = upload_store
 
     async def _call(self, future: Any, task_description: str) -> Any:
         from services.workers.ray_utils import call_ray_actor_with_timeout
@@ -931,6 +942,10 @@ class WorkerDispatcher(IndexingDispatcher):
                 )
             claimed_content = True
 
+        # The copy's own object of the original, once made, and whether its
+        # catalog row may exist: until then, a failure deletes the object.
+        own_object: str | None = None
+        row_may_exist = False
         try:
             rows = await self._vector_store.query_chunks_by_filter(
                 self._collection,
@@ -945,11 +960,17 @@ class WorkerDispatcher(IndexingDispatcher):
             file_metadata = dict(source_file_metadata)
             file_metadata.update(public_metadata)
             file_metadata["indexed_at"] = indexed_at.isoformat()
+            own_object = await self._copy_original(source_file_metadata.get("source"), target_partition, target_file_id)
+            if own_object is not None:
+                # So deleting either file never takes the other's original.
+                file_metadata["source"] = self._upload_store.source_for(own_object)
             entities = []
             for row in rows:
                 entity = strip_internal_metadata(row)
                 entity.pop("_id", None)
                 entity.update(public_metadata)
+                if own_object is not None:
+                    entity["source"] = file_metadata["source"]
                 entity["indexed_at"] = indexed_at.isoformat()
                 # Marks this copy's chunks, so a copy that fails removes exactly them.
                 entity[INDEXING_TASK_ID_METADATA_KEY] = claim_token
@@ -981,6 +1002,7 @@ class WorkerDispatcher(IndexingDispatcher):
                     claim_token, metadata={"file_id": target_file_id}, partition=target_partition
                 )
                 raise
+            row_may_exist = True
             try:
                 await self._document_repo.add_file_to_partition(
                     file_id=target_file_id,
@@ -998,13 +1020,23 @@ class WorkerDispatcher(IndexingDispatcher):
                     recheck_quota_if_slot_gone=True,
                     **catalog_kwargs,
                 )
-            except Exception:
-                # Not on a cancellation: the catalog row may have been committed
-                # all the same, and a registered copy must keep its chunks.
-                await self._cleanup_submitted_vectors(
-                    claim_token, metadata={"file_id": target_file_id}, partition=target_partition
-                )
+            except Exception as exc:
+                # The chunks and the original go only on a failure that proves
+                # the catalog wrote nothing. Any other, a connection lost during
+                # the COMMIT, may come once the row is written, and a registered
+                # copy must keep both, as it does on a cancellation. If no row
+                # names them, retrieval skips the chunks and the orphan tools
+                # remove them and the original.
+                if _catalog_wrote_nothing(exc):
+                    row_may_exist = False
+                    await self._cleanup_submitted_vectors(
+                        claim_token, metadata={"file_id": target_file_id}, partition=target_partition
+                    )
                 raise
+        except BaseException:
+            if own_object is not None and not row_may_exist:
+                await self._upload_store.discard(own_object)
+            raise
         finally:
             if claimed_content:
                 await self._document_repo.release_content_sha256_claim(
@@ -1013,6 +1045,41 @@ class WorkerDispatcher(IndexingDispatcher):
                     content_sha256=content_sha256,
                     claim_token=claim_token,
                 )
+
+    async def _copy_original(self, source: Any, partition: str, file_id: str) -> str | None:
+        """Copy the source file's original to the copy's own key, and return that key.
+
+        ``None`` when there is nothing to copy: no store, a ``source`` the
+        store doesn't keep (a row from an older ``DATA_DIR``), an upload
+        stored with ``SAVE_UPLOADED_FILES=false`` (deleted once indexed, gone
+        or about to be), or an original already gone. The copy then keeps its
+        source's ``source``, as copies always did.
+        A target partition or file id too long for a key is refused (400)
+        before anything is written.
+        """
+        store = self._upload_store
+        if store is None:
+            return None
+        # Checked whatever the source holds, as at upload: an id too long for
+        # a key is refused even when there is no original to copy.
+        object_keys.original_key(partition, file_id, object_keys.new_upload_id())
+        source_key = store.key_for_source(source) if isinstance(source, str) else None
+        if source_key is None or object_keys.parse_key(source_key).prefix == object_keys.UPLOADS:
+            return None
+        key = object_keys.original_key(
+            partition, file_id, object_keys.new_upload_id(), object_keys.suffix_of(source_key)
+        )
+        try:
+            await store.copy(source_key, key)
+        except ObjectNotFoundError:
+            return None
+        except BaseException:
+            # A copy cancelled once its object is written (a filesystem copy
+            # runs to its end in a thread) raises before copy_file learns the
+            # key, so the object goes here.
+            await store.discard(key)
+            raise
+        return key
 
     async def _move_to_vector_field(
         self,
@@ -1238,6 +1305,7 @@ def from_ray_namespace(
     job_repo: Any = None,
     file_fence_repo: Any = None,
     originals_cleaner: OriginalsCleaner | None = None,
+    upload_store: ObjectStore | None = None,
 ) -> WorkerDispatcher:
     import ray
     from services.workers.indexer_pool import build_indexer_pool
@@ -1253,6 +1321,7 @@ def from_ray_namespace(
         job_repo=job_repo,
         file_fence_repo=file_fence_repo,
         originals_cleaner=originals_cleaner,
+        upload_store=upload_store,
         timeout=timeout,
     )
 
@@ -1263,6 +1332,44 @@ def _is_legacy_require_existing_partition_rejection(exc: BaseException) -> bool:
         if _REQUIRE_EXISTING_PARTITION_KWARG in message and "unexpected keyword" in message:
             return True
     return False
+
+
+# SQLSTATE classes that prove the transaction rolled back. 22 (data, an
+# argument asyncpg can't encode included), 23 (a constraint, such as another
+# writer's row under the same id) and 42 (an undefined column, a missing
+# privilege) come from a statement, which aborts the transaction. The COMMIT
+# raises none of them, as the schema defers no constraint and no trigger, and
+# neither does the reset the pool runs once the connection is released
+# (advisory unlock, CLOSE ALL, UNLISTEN, RESET ALL). 40 (a serialization
+# failure, a deadlock) comes once Postgres has rolled back, at the COMMIT too.
+# Not 40003, "statement completion unknown".
+_ROLLED_BACK_SQLSTATE_CLASSES = frozenset({"22", "23", "40", "42"})
+_COMPLETION_UNKNOWN_SQLSTATE = "40003"
+
+
+def _catalog_wrote_nothing(exc: BaseException) -> bool:
+    """Whether a catalog write failed in a way that proves it wrote nothing.
+
+    - ``CatalogWriteNotStartedError``: no connection, or no BEGIN.
+    - A refusal of the catalog's own, a 4xx raised inside the transaction:
+      reserved partition name 400, quota 403, fence lost 409, embedder changed 409.
+    - A database error of a rolled-back SQLSTATE above.
+    - A ``ValueError`` or ``TypeError``: the repository's own checks and a
+      call it can't take raise them, and a COMMIT never does.
+
+    Anything else may come once the COMMIT is applied: a connection lost or
+    timed out once the transaction began, and a 5xx even as an
+    ``OpenRAGError`` (a lost connection wrapped as a ``PostgresError``, a
+    ``ServiceUnavailableError``).
+    """
+    if isinstance(exc, CatalogWriteNotStartedError):
+        return True
+    if isinstance(exc, OpenRAGError):
+        return 400 <= exc.status_code < 500
+    sqlstate = getattr(exc, "sqlstate", None)
+    if isinstance(sqlstate, str):
+        return sqlstate[:2] in _ROLLED_BACK_SQLSTATE_CLASSES and sqlstate != _COMPLETION_UNKNOWN_SQLSTATE
+    return isinstance(exc, ValueError | TypeError)
 
 
 def _exception_chain(exc: BaseException):

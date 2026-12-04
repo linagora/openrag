@@ -11,12 +11,14 @@ import pytest
 from core.models.chunk import Chunk
 from core.models.document import Document, DocumentType, ProcessedDocument, TextBlock
 from core.models.stage_progress import StageEventStatus, StageProgressWriteResult
+from core.utils import object_keys
 from core.utils.error_summary import failure_reason_from_exception
-from core.utils.exceptions import NoIndexableContentError, PipelineError
+from core.utils.exceptions import NoIndexableContentError, ObjectNotFoundError, ObjectStoreError, PipelineError
 from core.utils.failure_kind import Failure
 from loguru import logger
 from ray.exceptions import ActorUnavailableError
-from services.workers.indexer_actor import IndexerWorker, _load_document
+from services.storage.fs_object_store import FsObjectStore
+from services.workers.indexer_actor import IndexerWorker, _load_document, delete_uploaded_file
 from services.workers.pipeline_builder import (
     REPLACE_OLD_CHUNK_COLLECTION_ROW_KEY,
     REPLACE_OLD_CHUNK_IDS_ROW_KEY,
@@ -366,6 +368,145 @@ async def test_process_file_passes_task_id_to_pipeline_row(tmp_path: Path) -> No
     )
 
     assert captured["task_id"] == "t1"
+
+
+class _ReadingPipeline:
+    """Records what the pipeline sees of the upload while it runs; raises if told to."""
+
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error = error
+        self.source_path: str | None = None
+        self.content: bytes | None = None
+        self.raw_bytes: bytes | None = None
+
+    async def run(self, row: dict[str, Any]) -> dict[str, Any]:
+        document = row["document"]
+        self.source_path = document.source_path
+        self.content = Path(document.source_path).read_bytes()
+        self.raw_bytes = document.raw_bytes
+        if self.error is not None:
+            raise self.error
+        row["stored_count"] = 1
+        row["stage"] = "stored"
+        return row
+
+
+async def _stored_upload(store, data: bytes = b"%PDF-1.4 body") -> str:
+    key = object_keys.original_key("p", "f1", object_keys.new_upload_id(), ".pdf")
+    await store.put_bytes(key, data)
+    return store.source_for(key)
+
+
+@pytest.mark.asyncio
+async def test_process_file_reads_the_upload_through_its_store_for_the_whole_run(memory_object_store) -> None:
+    source = await _stored_upload(memory_object_store)
+    pipeline = _ReadingPipeline()
+    worker = IndexerWorker(pipeline=pipeline, task_state_manager=_fake_tsm(), upload_store=memory_object_store)
+
+    await worker.process_file(task_id="t1", path=source, metadata={"file_id": "f1", "filename": "a.pdf"}, partition="p")
+
+    # A local copy, read while the pipeline ran, gone once it is done.
+    assert pipeline.content == pipeline.raw_bytes == b"%PDF-1.4 body"
+    assert pipeline.source_path != source and pipeline.source_path.endswith(".pdf")
+    assert not Path(pipeline.source_path).exists()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_run_releases_the_uploads_local_copy(memory_object_store) -> None:
+    source = await _stored_upload(memory_object_store)
+    pipeline = _ReadingPipeline(error=RuntimeError("parser exploded"))
+    worker = IndexerWorker(pipeline=pipeline, task_state_manager=_fake_tsm(), upload_store=memory_object_store)
+
+    with pytest.raises(RuntimeError, match="parser exploded"):
+        await worker.process_file(
+            task_id="t1", path=source, metadata={"file_id": "f1", "filename": "a.pdf"}, partition="p"
+        )
+
+    assert pipeline.content == b"%PDF-1.4 body"
+    assert not Path(pipeline.source_path).exists()
+
+
+@pytest.mark.asyncio
+async def test_a_missing_upload_fails_the_task_before_the_pipeline_runs(memory_object_store) -> None:
+    key = object_keys.original_key("p", "f1", object_keys.new_upload_id(), ".pdf")
+    pipeline = _ReadingPipeline()
+    tsm = _fake_tsm()
+    worker = IndexerWorker(pipeline=pipeline, task_state_manager=tsm, upload_store=memory_object_store)
+
+    with pytest.raises(ObjectNotFoundError):
+        await worker.process_file(
+            task_id="t1",
+            path=memory_object_store.source_for(key),
+            metadata={"file_id": "f1", "filename": "a.pdf"},
+            partition="p",
+        )
+
+    assert pipeline.source_path is None
+    tsm.set_failed_if_not_cancelled.remote.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_on_the_filesystem_the_pipeline_reads_the_stored_file_itself(tmp_path: Path) -> None:
+    store = FsObjectStore(tmp_path / "data")
+    source = await _stored_upload(store)
+    pipeline = _ReadingPipeline()
+    worker = IndexerWorker(pipeline=pipeline, task_state_manager=_fake_tsm(), upload_store=store)
+
+    await worker.process_file(task_id="t1", path=source, metadata={"file_id": "f1", "filename": "a.pdf"}, partition="p")
+
+    # No copy: the path handed to parsers on other nodes is the shared file.
+    assert pipeline.source_path == source
+    assert Path(source).read_bytes() == b"%PDF-1.4 body"
+
+
+@pytest.mark.asyncio
+async def test_a_source_the_store_does_not_keep_is_read_where_it_is(tmp_path: Path) -> None:
+    elsewhere = tmp_path / "elsewhere" / "a.pdf"
+    elsewhere.parent.mkdir()
+    elsewhere.write_bytes(b"%PDF old")
+    pipeline = _ReadingPipeline()
+    worker = IndexerWorker(
+        pipeline=pipeline, task_state_manager=_fake_tsm(), upload_store=FsObjectStore(tmp_path / "data")
+    )
+
+    await worker.process_file(
+        task_id="t1", path=str(elsewhere), metadata={"file_id": "f1", "filename": "a.pdf"}, partition="p"
+    )
+
+    assert pipeline.source_path == str(elsewhere)
+    assert elsewhere.read_bytes() == b"%PDF old"
+
+
+@pytest.mark.asyncio
+async def test_delete_uploaded_file_deletes_through_the_store(memory_object_store) -> None:
+    source = await _stored_upload(memory_object_store)
+    log = MagicMock()
+
+    await delete_uploaded_file(memory_object_store, source, log)
+
+    assert memory_object_store.objects == {}
+    log.warning.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_delete_uploaded_file_leaves_a_source_the_store_does_not_keep(tmp_path: Path) -> None:
+    elsewhere = tmp_path / "elsewhere.pdf"
+    elsewhere.write_bytes(b"x")
+
+    await delete_uploaded_file(FsObjectStore(tmp_path / "data"), str(elsewhere), MagicMock())
+
+    assert elsewhere.exists()
+
+
+@pytest.mark.asyncio
+async def test_delete_uploaded_file_logs_a_failed_delete(memory_object_store) -> None:
+    source = await _stored_upload(memory_object_store)
+    memory_object_store.delete = AsyncMock(side_effect=ObjectStoreError("Could not delete."))
+    log = MagicMock()
+
+    await delete_uploaded_file(memory_object_store, source, log)
+
+    log.warning.assert_called_once()
 
 
 @pytest.mark.asyncio

@@ -8,25 +8,22 @@ fuzzy ranking, task assembly and URL-indexation guards in isolation.
 from __future__ import annotations
 
 import asyncio
-import re
-import threading
 from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
 import pytest
+from core.utils import object_keys
 from core.utils.exceptions import ValidationError, mark_indexing_worker_may_be_running
-from services.orchestrators.mcp_service import MCPService, _download_name
+from services.orchestrators.mcp_service import MCPService
+from services.storage.fs_object_store import FsObjectStore
 
 #: index_url verifies downloaded bytes against the URL extension; these
 #: fixtures use .pdf URLs, so their payloads must carry a PDF signature.
 _PDF_HEADER = b"%PDF-1.7\n"
 
-#: The data_dir ``_service()`` hands the service; set per test by ``data_dir``.
+#: The data_dir of the store ``_service()`` hands the service; set per test by ``data_dir``.
 _DATA_DIR: Path | None = None
-
-#: How the upload routes name a stored file (``make_unique_filename``).
-_UPLOAD_NAME = re.compile(r"\d{13}_[0-9a-f]{4}_")
 
 
 @pytest.fixture(autouse=True)
@@ -35,6 +32,17 @@ def data_dir(tmp_path, monkeypatch) -> Path:
     path = tmp_path / "data"
     monkeypatch.setitem(globals(), "_DATA_DIR", path)
     return path
+
+
+def _stored_files(root: Path) -> list[str]:
+    """Objects under a filesystem store's root, its hidden metadata files left out."""
+    if not root.exists():
+        return []
+    return sorted(
+        str(p.relative_to(root))
+        for p in root.rglob("*")
+        if p.is_file() and not any(part.startswith(".") for part in p.relative_to(root).parts)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -183,7 +191,8 @@ def _service(
     default_top_k=5,
     max_top_k=50,
     similarity_threshold=0.8,
-    data_dir=None,
+    store=None,
+    save_uploaded_files=True,
 ):
     return MCPService(
         retrieval_service=retrieval or FakeRetrieval(),
@@ -193,7 +202,8 @@ def _service(
         conversion_service=conversion or FakeConversion(),
         vector_store=vector_store or FakeVectorStore(),
         collection="chunks",
-        data_dir=data_dir or _DATA_DIR,
+        upload_store=store or FsObjectStore(_DATA_DIR),
+        save_uploaded_files=save_uploaded_files,
         default_top_k=default_top_k,
         max_top_k=max_top_k,
         similarity_threshold=similarity_threshold,
@@ -629,6 +639,17 @@ async def test_index_url_rejects_non_http_scheme():
 
 
 @pytest.mark.asyncio
+async def test_index_url_refuses_an_id_too_long_for_a_key_before_making_the_partition():
+    parts = FakePartitions(exists=False, partition_exists=False)
+    with pytest.raises(ValidationError) as raised:
+        await _service(partitions=parts).index_url(
+            url="https://x/y.pdf", partition="newpart", file_id="x" * 192, allowed_partitions=["other"], user_id=7
+        )
+    assert raised.value.status_code == 400
+    assert parts.created == []
+
+
+@pytest.mark.asyncio
 async def test_index_url_existing_file_raises(monkeypatch):
     parts = FakePartitions(exists=True)
     with pytest.raises(FileExistsError):
@@ -689,7 +710,7 @@ async def test_index_url_auto_creates_partition_and_indexes(monkeypatch):
     svc = _service(partitions=parts, indexing=indexing)
 
     async def fake_download(url, dest):
-        dest.write_bytes(_PDF_HEADER + b"data")
+        return await svc._upload_store.put_bytes(dest, _PDF_HEADER + b"data")
 
     monkeypatch.setattr(svc, "_safe_download", fake_download)
 
@@ -730,12 +751,12 @@ async def test_index_url_removes_download_when_content_is_duplicate(monkeypatch)
         )
     )
     svc = _service(partitions=parts, indexing=indexing)
-    downloaded_path = None
+    downloaded_key = None
 
     async def fake_download(url, dest):
-        nonlocal downloaded_path
-        downloaded_path = dest
-        dest.write_bytes(_PDF_HEADER + b"duplicate")
+        nonlocal downloaded_key
+        downloaded_key = dest
+        return await svc._upload_store.put_bytes(dest, _PDF_HEADER + b"duplicate")
 
     monkeypatch.setattr(svc, "_safe_download", fake_download)
 
@@ -748,8 +769,8 @@ async def test_index_url_removes_download_when_content_is_duplicate(monkeypatch)
             user_id=7,
         )
 
-    assert downloaded_path is not None
-    assert not downloaded_path.exists()
+    assert downloaded_key is not None
+    assert not await svc._upload_store.exists(downloaded_key)
 
 
 @pytest.mark.asyncio
@@ -765,12 +786,12 @@ async def test_index_url_names_the_running_task_when_the_file_is_already_indexin
         )
     )
     svc = _service(partitions=parts, indexing=indexing)
-    downloaded_path = None
+    downloaded_key = None
 
     async def fake_download(url, dest):
-        nonlocal downloaded_path
-        downloaded_path = dest
-        dest.write_bytes(_PDF_HEADER + b"retry")
+        nonlocal downloaded_key
+        downloaded_key = dest
+        return await svc._upload_store.put_bytes(dest, _PDF_HEADER + b"retry")
 
     monkeypatch.setattr(svc, "_safe_download", fake_download)
 
@@ -786,8 +807,8 @@ async def test_index_url_names_the_running_task_when_the_file_is_already_indexin
     assert caught.value.code == "DOCUMENT_INDEXING_IN_PROGRESS"
     assert caught.value.extra == {"existing_task_id": "task-running"}
     assert "get_indexation_task_status with task_id='task-running'" in str(caught.value)
-    assert downloaded_path is not None
-    assert not downloaded_path.exists()
+    assert downloaded_key is not None
+    assert not await svc._upload_store.exists(downloaded_key)
 
 
 @pytest.mark.asyncio
@@ -795,12 +816,12 @@ async def test_index_url_removes_download_when_dispatch_is_cancelled(monkeypatch
     parts = FakePartitions(exists=False, partition_exists=True, members=[{"user_id": 7, "role": "editor"}])
     indexing = FakeIndexing(add_error=asyncio.CancelledError())
     svc = _service(partitions=parts, indexing=indexing)
-    downloaded_path = None
+    downloaded_key = None
 
     async def fake_download(url, dest):
-        nonlocal downloaded_path
-        downloaded_path = dest
-        dest.write_bytes(_PDF_HEADER + b"partial")
+        nonlocal downloaded_key
+        downloaded_key = dest
+        return await svc._upload_store.put_bytes(dest, _PDF_HEADER + b"partial")
 
     monkeypatch.setattr(svc, "_safe_download", fake_download)
 
@@ -813,8 +834,8 @@ async def test_index_url_removes_download_when_dispatch_is_cancelled(monkeypatch
             user_id=7,
         )
 
-    assert downloaded_path is not None
-    assert not downloaded_path.exists()
+    assert downloaded_key is not None
+    assert not await svc._upload_store.exists(downloaded_key)
 
 
 @pytest.mark.asyncio
@@ -825,12 +846,12 @@ async def test_index_url_keeps_the_download_when_a_worker_may_be_running(monkeyp
     mark_indexing_worker_may_be_running(error)
     parts = FakePartitions(exists=False, partition_exists=True, members=[{"user_id": 7, "role": "editor"}])
     svc = _service(partitions=parts, indexing=FakeIndexing(add_error=error))
-    downloaded_path = None
+    downloaded_key = None
 
     async def fake_download(url, dest):
-        nonlocal downloaded_path
-        downloaded_path = dest
-        dest.write_bytes(_PDF_HEADER + b"submitted")
+        nonlocal downloaded_key
+        downloaded_key = dest
+        return await svc._upload_store.put_bytes(dest, _PDF_HEADER + b"submitted")
 
     monkeypatch.setattr(svc, "_safe_download", fake_download)
 
@@ -843,7 +864,7 @@ async def test_index_url_keeps_the_download_when_a_worker_may_be_running(monkeyp
             user_id=7,
         )
 
-    assert downloaded_path is not None and downloaded_path.exists()
+    assert downloaded_key is not None and await svc._upload_store.exists(downloaded_key)
 
 
 @pytest.mark.asyncio
@@ -853,12 +874,12 @@ async def test_index_url_removes_download_when_the_content_check_is_cancelled(mo
     would let past while leaving the download on disk."""
     parts = FakePartitions(exists=False, partition_exists=True, members=[{"user_id": 7, "role": "editor"}])
     svc = _service(partitions=parts, indexing=FakeIndexing())
-    downloaded_path = None
+    downloaded_key = None
 
     async def fake_download(url, dest):
-        nonlocal downloaded_path
-        downloaded_path = dest
-        dest.write_bytes(b"PK\x03\x04 not a real package")
+        nonlocal downloaded_key
+        downloaded_key = dest
+        return await svc._upload_store.put_bytes(dest, b"PK\x03\x04 not a real package")
 
     def cancelled(*_args):
         raise asyncio.CancelledError
@@ -875,8 +896,8 @@ async def test_index_url_removes_download_when_the_content_check_is_cancelled(mo
             user_id=7,
         )
 
-    assert downloaded_path is not None
-    assert not downloaded_path.exists()
+    assert downloaded_key is not None
+    assert not await svc._upload_store.exists(downloaded_key)
 
 
 @pytest.mark.asyncio
@@ -884,12 +905,12 @@ async def test_index_url_removes_download_when_the_content_contradicts_the_url(m
     """The other exit from the same block: a refused file must not be left behind."""
     parts = FakePartitions(exists=False, partition_exists=True, members=[{"user_id": 7, "role": "editor"}])
     svc = _service(partitions=parts, indexing=FakeIndexing())
-    downloaded_path = None
+    downloaded_key = None
 
     async def fake_download(url, dest):
-        nonlocal downloaded_path
-        downloaded_path = dest
-        dest.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)  # a PNG at a .pdf URL
+        nonlocal downloaded_key
+        downloaded_key = dest
+        return await svc._upload_store.put_bytes(dest, b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)  # a PNG at a .pdf URL
 
     monkeypatch.setattr(svc, "_safe_download", fake_download)
 
@@ -902,8 +923,8 @@ async def test_index_url_removes_download_when_the_content_contradicts_the_url(m
             user_id=7,
         )
 
-    assert downloaded_path is not None
-    assert not downloaded_path.exists()
+    assert downloaded_key is not None
+    assert not await svc._upload_store.exists(downloaded_key)
 
 
 @pytest.mark.asyncio
@@ -911,12 +932,12 @@ async def test_index_url_downloads_an_extensionless_url_under_its_mimetype_suffi
     parts = FakePartitions(exists=False, partition_exists=True, members=[{"user_id": 7, "role": "editor"}])
     indexing = FakeIndexing()
     svc = _service(partitions=parts, indexing=indexing)
-    downloaded_path = None
+    downloaded_key = None
 
     async def fake_download(url, dest):
-        nonlocal downloaded_path
-        downloaded_path = dest
-        dest.write_bytes(_PDF_HEADER + b"data")
+        nonlocal downloaded_key
+        downloaded_key = dest
+        return await svc._upload_store.put_bytes(dest, _PDF_HEADER + b"data")
 
     monkeypatch.setattr(svc, "_safe_download", fake_download)
 
@@ -929,9 +950,8 @@ async def test_index_url_downloads_an_extensionless_url_under_its_mimetype_suffi
         extra_metadata={"mimetype": "application/pdf"},
     )
 
-    assert downloaded_path is not None and downloaded_path.suffix == ".pdf"
-    assert indexing.added[0]["file_path"] == str(downloaded_path)
-    downloaded_path.unlink(missing_ok=True)
+    assert downloaded_key is not None and object_keys.parse_key(downloaded_key).suffix == ".pdf"
+    assert indexing.added[0]["file_path"] == svc._upload_store.source_for(downloaded_key)
 
 
 @pytest.mark.asyncio
@@ -940,7 +960,7 @@ async def test_index_url_checks_an_extensionless_url_against_its_mimetype(monkey
     svc = _service(partitions=parts, indexing=FakeIndexing())
 
     async def fake_download(url, dest):
-        dest.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
+        return await svc._upload_store.put_bytes(dest, b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
 
     monkeypatch.setattr(svc, "_safe_download", fake_download)
 
@@ -962,7 +982,7 @@ async def test_index_url_admin_auto_create_bypasses_partition_cap(monkeypatch):
     svc = _service(partitions=parts, indexing=indexing)
 
     async def fake_download(url, dest):
-        dest.write_bytes(_PDF_HEADER + b"data")
+        return await svc._upload_store.put_bytes(dest, _PDF_HEADER + b"data")
 
     monkeypatch.setattr(svc, "_safe_download", fake_download)
 
@@ -986,7 +1006,7 @@ async def test_index_url_treats_partition_exists_race_as_success(monkeypatch):
     svc = _service(partitions=parts, indexing=indexing)
 
     async def fake_download(url, dest):
-        dest.write_bytes(_PDF_HEADER + b"data")
+        return await svc._upload_store.put_bytes(dest, _PDF_HEADER + b"data")
 
     monkeypatch.setattr(svc, "_safe_download", fake_download)
 
@@ -1006,8 +1026,8 @@ async def test_index_url_treats_partition_exists_race_as_success(monkeypatch):
 async def _index(svc, monkeypatch, url, **kwargs) -> Path:
     """Index *url* with a stubbed download and return the path the task was given."""
 
-    async def fake_download(_url, dest):
-        dest.write_bytes(_PDF_HEADER + b"data")
+    async def fake_download(_url, key):
+        return await svc._upload_store.put_bytes(key, _PDF_HEADER + b"data")
 
     monkeypatch.setattr(svc, "_safe_download", fake_download)
     await svc.index_url(url=url, partition="p1", file_id="f1", allowed_partitions=["p1"], user_id=7, **kwargs)
@@ -1020,15 +1040,28 @@ def _editor_service(**kwargs):
 
 
 @pytest.mark.asyncio
-async def test_index_url_stores_the_download_in_the_data_dir_as_an_upload(monkeypatch, data_dir):
-    """data_dir is the volume every node mounts: a worker or parser on another
-    node opens the file there, as it does an upload's."""
-    stored = await _index(_editor_service(), monkeypatch, "https://example.com/docs/report-2026.pdf")
+async def test_index_url_stores_the_download_as_an_upload_of_the_file(monkeypatch, data_dir):
+    """Under the key an upload of this file would get: every node reads it
+    through the store, and the task keeps or deletes it, as an upload's."""
+    svc = _editor_service()
+    stored = await _index(svc, monkeypatch, "https://example.com/docs/report-2026.pdf")
 
-    assert stored.parent == data_dir.resolve()
-    assert _UPLOAD_NAME.fullmatch(stored.name[:19]) and stored.name[19:] == "report_2026.pdf"
-    # Kept once the task is queued: the task keeps or deletes it, as for an upload.
+    key = svc._upload_store.key_for_source(str(stored))
+    parsed = object_keys.parse_key(key)
+    assert (parsed.prefix, parsed.partition, parsed.file_id, parsed.suffix) == ("originals", "p1", "f1", ".pdf")
     assert stored.read_bytes() == _PDF_HEADER + b"data"
+    added = svc._indexing.added[0]
+    assert added["file_size"] == len(_PDF_HEADER + b"data")
+    assert added["content_sha256"] == (await svc._upload_store.stat(key)).sha256
+    assert added["sanitized_filename"] == "report-2026.pdf"
+
+
+@pytest.mark.asyncio
+async def test_index_url_without_saved_uploads_stores_under_uploads(monkeypatch, data_dir):
+    svc = _editor_service(save_uploaded_files=False)
+    stored = await _index(svc, monkeypatch, "https://example.com/report.pdf")
+
+    assert object_keys.parse_key(svc._upload_store.key_for_source(str(stored))).prefix == "uploads"
 
 
 @pytest.mark.asyncio
@@ -1041,100 +1074,83 @@ async def test_index_url_stores_the_download_in_the_data_dir_as_an_upload(monkey
         "https://example.com/.pdf",
     ],
 )
-async def test_index_url_keeps_a_hostile_url_name_in_the_data_dir(monkeypatch, data_dir, url):
-    stored = await _index(_editor_service(), monkeypatch, url, extra_metadata={"mimetype": "application/pdf"})
+async def test_index_url_keeps_a_hostile_url_name_out_of_the_key(monkeypatch, data_dir, url):
+    svc = _editor_service()
+    stored = await _index(svc, monkeypatch, url, extra_metadata={"mimetype": "application/pdf"})
 
-    assert stored.parent == data_dir.resolve()
-    assert _UPLOAD_NAME.match(stored.name) and stored.suffix == ".pdf"
+    assert object_keys.parse_key(svc._upload_store.key_for_source(str(stored))).suffix == ".pdf"
+    assert _stored_files(data_dir) == [str(stored.relative_to(data_dir.resolve()))]
 
 
 @pytest.mark.asyncio
-async def test_index_url_never_overwrites_a_file_in_the_data_dir(monkeypatch, data_dir):
-    from services.orchestrators import mcp_service as mcp_mod
-
-    data_dir.mkdir()
-    existing = data_dir / "1713700000000_a1b2_report.pdf"
-    existing.write_bytes(b"another upload")
-    monkeypatch.setattr(mcp_mod, "make_unique_filename", lambda name: f"1713700000000_a1b2_{name}")
+async def test_index_url_stores_a_name_no_key_can_end_with_without_a_suffix(monkeypatch, data_dir):
     svc = _editor_service()
 
-    with pytest.raises(FileExistsError):
-        await _index(svc, monkeypatch, "https://example.com/report.pdf")
+    async def fake_download(_url, key):
+        return await svc._upload_store.put_bytes(key, b"plain text")
 
-    assert existing.read_bytes() == b"another upload"
-    assert svc._indexing.added == []
+    monkeypatch.setattr(svc, "_safe_download", fake_download)
+    await svc.index_url(
+        url="https://example.com/minutes.cozy-note", partition="p1", file_id="f1", allowed_partitions=["p1"], user_id=7
+    )
 
-
-@pytest.mark.parametrize(
-    "filename,suffix",
-    [
-        ("r" * 400 + ".pdf", ".pdf"),
-        ("%E4%B8%AD" * 60 + ".docx", ".docx"),
-        ("中" * 200 + ".pdf", ".pdf"),
-        ("a." + "x" * 400, "." + "x" * 400),
-        ("." + "x" * 232, "." + "x" * 232),
-        ("é." + "x" * 231, "." + "x" * 231),
-    ],
-    ids=["ascii", "percent-encoded", "multibyte", "long-extension", "no-room-for-a-stem", "no-room-for-a-char"],
-)
-def test_a_long_url_name_is_cut_to_fit_the_file_system(filename, suffix):
-    name = _download_name(filename, suffix)
-
-    # The name and its SAVE_MARKDOWN copy (``<name>.md``) both fit in 255 bytes.
-    assert len(f"{name}.md".encode()) <= 255
-    assert _UPLOAD_NAME.match(name)
-    if len(suffix) < 200:
-        assert name.endswith(suffix)
-
-
-@pytest.mark.parametrize(
-    "filename,suffix,expected",
-    [
-        ("report.pdf", ".pdf", "report.pdf"),
-        ("report", ".pdf", "report.pdf"),
-        ("report.xyz", ".pdf", "report.xyz.pdf"),
-        ("Rapport final (v2).PDF", ".PDF", "Rapport_final_v2.PDF"),
-        ("..", "", "download"),
-    ],
-)
-def test_a_url_name_is_stored_as_an_upload_name_would_be(filename, suffix, expected):
-    name = _download_name(filename, suffix)
-    assert _UPLOAD_NAME.match(name) and name[19:] == expected
+    key = svc._upload_store.key_for_source(svc._indexing.added[0]["file_path"])
+    assert object_keys.parse_key(key).suffix == ""
 
 
 @pytest.mark.asyncio
-async def test_safe_download_rejects_redirect_to_private(monkeypatch, tmp_path):
-    # A public host that 302-redirects to a loopback target must be rejected on
-    # the re-validated hop, not followed.
+async def test_index_url_refuses_a_file_id_no_key_can_hold_before_downloading(monkeypatch, data_dir):
+    svc = _editor_service()
+    downloads = []
+
+    async def fake_download(url, key):
+        downloads.append(url)
+
+    monkeypatch.setattr(svc, "_safe_download", fake_download)
+
+    with pytest.raises(ValidationError) as exc:
+        await svc.index_url(
+            url="https://example.com/report.pdf",
+            partition="p1",
+            file_id="f" * 192,
+            allowed_partitions=["p1"],
+            user_id=7,
+        )
+
+    assert exc.value.status_code == 400
+    assert downloads == [] and _stored_files(data_dir) == []
+
+
+def _serve(monkeypatch, handler) -> None:
     from services.orchestrators import mcp_service as mcp_mod
 
-    def handler(request):
-        return httpx.Response(302, headers={"location": "http://127.0.0.1/secret"})
-
-    transport = httpx.MockTransport(handler)
     real_async_client = mcp_mod.httpx.AsyncClient
 
     def factory(*args, **kwargs):
-        kwargs["transport"] = transport
+        kwargs["transport"] = httpx.MockTransport(handler)
         return real_async_client(*args, **kwargs)
 
     monkeypatch.setattr(mcp_mod.httpx, "AsyncClient", factory)
 
-    svc = _service()
 
-    async def _resolves_ok(host):  # skip real DNS for the initial public host
-        return None
-
-    monkeypatch.setattr(svc, "_assert_host_resolves_safely", _resolves_ok)
-
-    with pytest.raises(ValueError, match="disallowed"):
-        await svc._safe_download("http://public.example/file.pdf", tmp_path / "out")
+async def _resolves_ok(host):  # skip real DNS
+    return None
 
 
 @pytest.mark.asyncio
-async def test_safe_download_resolves_the_httpx_idna_hostname(monkeypatch, tmp_path):
-    from services.orchestrators import mcp_service as mcp_mod
+async def test_safe_download_rejects_redirect_to_private(monkeypatch):
+    # A public host that 302-redirects to a loopback target must be rejected on
+    # the re-validated hop, not followed.
+    _serve(monkeypatch, lambda request: httpx.Response(302, headers={"location": "http://127.0.0.1/secret"}))
+    svc = _service()
+    monkeypatch.setattr(svc, "_assert_host_resolves_safely", _resolves_ok)
 
+    with pytest.raises(ValueError, match="disallowed"):
+        await svc._safe_download("http://public.example/file.pdf", object_keys.tmp_key(".pdf"))
+
+
+@pytest.mark.asyncio
+async def test_safe_download_resolves_the_httpx_idna_hostname(monkeypatch):
     sent_hosts: list[str] = []
     resolved_hosts: list[str] = []
 
@@ -1142,13 +1158,7 @@ async def test_safe_download_resolves_the_httpx_idna_hostname(monkeypatch, tmp_p
         sent_hosts.append(request.url.raw_host.decode("ascii"))
         return httpx.Response(200, content=_PDF_HEADER + b"data")
 
-    real_async_client = mcp_mod.httpx.AsyncClient
-
-    def factory(*args, **kwargs):
-        kwargs["transport"] = httpx.MockTransport(handler)
-        return real_async_client(*args, **kwargs)
-
-    monkeypatch.setattr(mcp_mod.httpx, "AsyncClient", factory)
+    _serve(monkeypatch, handler)
     svc = _service()
 
     async def capture_resolved_host(host):
@@ -1156,204 +1166,69 @@ async def test_safe_download_resolves_the_httpx_idna_hostname(monkeypatch, tmp_p
 
     monkeypatch.setattr(svc, "_assert_host_resolves_safely", capture_resolved_host)
 
-    await svc._safe_download("https://faß.example/file.pdf", tmp_path / "out")
+    await svc._safe_download("https://faß.example/file.pdf", object_keys.tmp_key(".pdf"))
 
     assert resolved_hosts == ["xn--fa-hia.example"]
     assert sent_hosts == ["xn--fa-hia.example"]
 
 
 @pytest.mark.asyncio
-async def test_index_url_keeps_file_io_off_the_event_loop(monkeypatch):
-    """Creating the temp file, opening it, writing each chunk and the content
-    sniff must all run in a worker thread, where no event loop is running."""
-    from services.orchestrators import mcp_service as mcp_mod
-
-    calls: list[tuple[str, bool]] = []
-
-    def on_loop() -> bool:
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            return False
-        return True
-
-    class RecordingHandle:
-        def __init__(self, fh):
-            self._fh = fh
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            self.close()
-
-        def __getattr__(self, name):
-            return getattr(self._fh, name)
-
-        def read(self, *args):
-            calls.append(("read", on_loop()))
-            return self._fh.read(*args)
-
-        def write(self, data):
-            calls.append(("write", on_loop()))
-            return self._fh.write(data)
-
-        def close(self):
-            calls.append(("close", on_loop()))
-            self._fh.close()
-
-    real_create = mcp_mod._create_download_target
-    real_path_open = Path.open
-
-    def recording_create(*args):
-        calls.append(("create", on_loop()))
-        return real_create(*args)
-
-    def recording_path_open(self, *args, **kwargs):
-        calls.append(("open", on_loop()))
-        return RecordingHandle(real_path_open(self, *args, **kwargs))
-
-    monkeypatch.setattr(mcp_mod, "_create_download_target", recording_create)
-    monkeypatch.setattr(Path, "open", recording_path_open)
-
-    def handler(request):
-        return httpx.Response(200, content=_PDF_HEADER + b"data")
-
-    real_async_client = mcp_mod.httpx.AsyncClient
-
-    def factory(*args, **kwargs):
-        kwargs["transport"] = httpx.MockTransport(handler)
-        return real_async_client(*args, **kwargs)
-
-    monkeypatch.setattr(mcp_mod.httpx, "AsyncClient", factory)
-
-    parts = FakePartitions(exists=False, partition_exists=True, members=[{"user_id": 7, "role": "editor"}])
-    indexing = FakeIndexing()
-    svc = _service(partitions=parts, indexing=indexing)
-
-    async def _resolves_ok(host):
-        return None
-
+async def test_index_url_streams_the_download_into_the_store(monkeypatch, data_dir):
+    _serve(monkeypatch, lambda request: httpx.Response(200, content=_PDF_HEADER + b"data"))
+    svc = _editor_service()
     monkeypatch.setattr(svc, "_assert_host_resolves_safely", _resolves_ok)
 
     await svc.index_url(
-        url="https://example.com/report.pdf",
-        partition="p1",
-        file_id="f7",
-        allowed_partitions=["p1"],
-        user_id=7,
+        url="https://example.com/report.pdf", partition="p1", file_id="f7", allowed_partitions=["p1"], user_id=7
     )
-    index_url_calls = list(calls)
-    monkeypatch.undo()
-    downloaded = Path(indexing.added[0]["file_path"])
-    assert downloaded.read_bytes() == _PDF_HEADER + b"data"
-    downloaded.unlink(missing_ok=True)
 
-    recorded = {name for name, _ in index_url_calls}
-    assert {"create", "open", "write", "read", "close"} <= recorded
-    assert [call for call in index_url_calls if call[1]] == []
+    stored = Path(svc._indexing.added[0]["file_path"])
+    assert stored.read_bytes() == _PDF_HEADER + b"data"
+    assert _stored_files(data_dir) == [str(stored.relative_to(data_dir.resolve()))]
 
 
-async def _cancel_while_blocked(task: asyncio.Task, gate: dict[str, threading.Event]) -> None:
-    """Cancel ``task`` while its worker thread is blocked, then let the thread finish."""
-    assert await asyncio.to_thread(gate["entered"].wait, 5), "the worker thread never started"
+@pytest.mark.asyncio
+async def test_index_url_over_the_size_ceiling_stores_nothing(monkeypatch, data_dir):
+    _serve(monkeypatch, lambda request: httpx.Response(200, content=_PDF_HEADER + b"x" * 4096))
+    svc = _editor_service()
+    svc.max_download_bytes = 1024
+    monkeypatch.setattr(svc, "_assert_host_resolves_safely", _resolves_ok)
+
+    with pytest.raises(RuntimeError, match="exceeds"):
+        await svc.index_url(
+            url="https://example.com/report.pdf", partition="p1", file_id="f8", allowed_partitions=["p1"], user_id=7
+        )
+
+    assert _stored_files(data_dir) == [] and svc._indexing.added == []
+
+
+@pytest.mark.asyncio
+async def test_index_url_cancelled_mid_download_stores_nothing(monkeypatch, data_dir):
+    svc = _editor_service()
+    started = asyncio.Event()
+
+    async def stalled_body():
+        yield _PDF_HEADER
+        started.set()
+        await asyncio.Event().wait()
+
+    async def fake_download(_url, key):
+        return await svc._upload_store.put_stream(key, stalled_body())
+
+    monkeypatch.setattr(svc, "_safe_download", fake_download)
+    task = asyncio.ensure_future(
+        svc.index_url(
+            url="https://example.com/report.pdf", partition="p1", file_id="f9", allowed_partitions=["p1"], user_id=7
+        )
+    )
+    await asyncio.wait_for(started.wait(), 5)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    gate["release"].set()
-    assert await asyncio.to_thread(gate["finished"].wait, 5), "the worker thread never finished"
+    for _ in range(20):
+        await asyncio.sleep(0)
 
-
-async def _until_removed(path: Path) -> bool:
-    """Wait for the cleanup that runs once the worker thread has finished."""
-    for _ in range(200):
-        if not path.exists():
-            return True
-        await asyncio.sleep(0.01)
-    return False
-
-
-def _index_url_task(svc) -> asyncio.Task:
-    return asyncio.ensure_future(
-        svc.index_url(
-            url="https://example.com/report.pdf",
-            partition="p1",
-            file_id="f8",
-            allowed_partitions=["p1"],
-            user_id=7,
-        )
-    )
-
-
-# A worker thread cannot be interrupted: cancelling the await returns at once
-# while the thread goes on. A temp file the thread creates or opens after the
-# request was cancelled must still be removed.
-@pytest.mark.asyncio
-async def test_index_url_removes_the_temp_file_created_after_a_cancel(monkeypatch):
-    from services.orchestrators import mcp_service as mcp_mod
-
-    gate = {"entered": threading.Event(), "release": threading.Event(), "finished": threading.Event()}
-    created: list[Path] = []
-    real_create = mcp_mod._create_download_target
-
-    def blocked_create(*args):
-        gate["entered"].set()
-        gate["release"].wait(5)
-        created.append(real_create(*args))
-        gate["finished"].set()
-        return created[-1]
-
-    monkeypatch.setattr(mcp_mod, "_create_download_target", blocked_create)
-    parts = FakePartitions(exists=False, partition_exists=True, members=[{"user_id": 7, "role": "editor"}])
-    svc = _service(partitions=parts, indexing=FakeIndexing())
-
-    await _cancel_while_blocked(_index_url_task(svc), gate)
-
-    assert await _until_removed(created[0]), f"temp file left behind: {created[0]}"
-
-
-@pytest.mark.asyncio
-async def test_index_url_removes_the_download_opened_after_a_cancel(monkeypatch):
-    from services.orchestrators import mcp_service as mcp_mod
-
-    gate = {"entered": threading.Event(), "release": threading.Event(), "finished": threading.Event()}
-    opened: list[Path] = []
-    real_path_open = Path.open
-
-    def blocked_open(self, mode="r", *args, **kwargs):
-        if mode != "wb":
-            return real_path_open(self, mode, *args, **kwargs)
-        opened.append(self)
-        gate["entered"].set()
-        gate["release"].wait(5)
-        try:
-            return real_path_open(self, mode, *args, **kwargs)
-        finally:
-            gate["finished"].set()
-
-    def handler(request):
-        return httpx.Response(200, content=_PDF_HEADER + b"data")
-
-    real_async_client = mcp_mod.httpx.AsyncClient
-
-    def factory(*args, **kwargs):
-        kwargs["transport"] = httpx.MockTransport(handler)
-        return real_async_client(*args, **kwargs)
-
-    monkeypatch.setattr(Path, "open", blocked_open)
-    monkeypatch.setattr(mcp_mod.httpx, "AsyncClient", factory)
-    parts = FakePartitions(exists=False, partition_exists=True, members=[{"user_id": 7, "role": "editor"}])
-    svc = _service(partitions=parts, indexing=FakeIndexing())
-
-    async def _resolves_ok(host):
-        return None
-
-    monkeypatch.setattr(svc, "_assert_host_resolves_safely", _resolves_ok)
-
-    await _cancel_while_blocked(_index_url_task(svc), gate)
-
-    assert opened, "the download was never opened"
-    assert await _until_removed(opened[0]), f"download left behind: {opened[0]}"
+    assert _stored_files(data_dir) == []
 
 
 # ---------------------------------------------------------------------------

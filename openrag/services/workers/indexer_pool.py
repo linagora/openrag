@@ -97,7 +97,11 @@ _MISSING_WORKER_REF_ERROR = "Indexer worker did not receive a registered task re
 # v22: the API accepts .xls uploads, which an old worker would parse as text.
 # v23: error callbacks carry error_code and retryable (#1536); a detached v22
 # worker reused by name on an external Ray cluster would keep sending neither.
-_INDEXER_ACTOR_PROTOCOL_VERSION = "v23"
+# v24: workers read, delete and write uploads through the object store. A v23
+# worker reused by name deletes an upload not kept after indexing by its path,
+# leaving the store's hidden .meta file beside it, which the orphan scan never
+# lists.
+_INDEXER_ACTOR_PROTOCOL_VERSION = "v24"
 _INDEXER_POOL_DISPATCHER_ACTOR_NAME = f"IndexerPoolDispatcher-{_INDEXER_ACTOR_PROTOCOL_VERSION}"
 
 # Detached actors default to max_restarts=0, so one that dies — an OOM on a
@@ -157,6 +161,7 @@ class IndexerWorkerActor:
         from core.utils.logging import get_logger
         from services.storage.milvus_store import MilvusVectorStore
         from services.storage.postgres_store import PostgresStore
+        from services.storage.upload_store import upload_store_for
         from services.workers.parsers.parser_dispatcher import (
             build_caption_vlm,
             build_parser_dispatcher,
@@ -167,6 +172,8 @@ class IndexerWorkerActor:
 
         self._namespace = namespace
         cfg = load_config()
+        # The same store the API wrote the upload to, built from the same settings.
+        self._upload_store = upload_store_for(cfg)
         # Indexing is where PDFs are parsed in bulk, so the PyMuPDF pool lives
         # here; the API replicas keep the dedicated thread (#997).
         configure_pymupdf_pool(cfg)
@@ -231,10 +238,10 @@ class IndexerWorkerActor:
             # gate than the gate will ever admit at once.
             caption_concurrency=cfg.semaphore.vlm_semaphore,
             save_markdown=cfg.loader.save_markdown,
-            data_dir=cfg.paths.data_dir,
+            upload_store=self._upload_store,
         )
         self._catalog_store = PostgresStore(_catalog_rdb_config(cfg), run_migrations=False)
-        self._originals_cleaner = originals_cleaner_for(cfg, self._catalog_store.document_repo)
+        self._originals_cleaner = originals_cleaner_for(cfg, self._catalog_store.document_repo, self._upload_store)
         self._catalog_initialized = False
         self._catalog_init_lock = asyncio.Lock()
         # Model-endpoint registry hydration. Unlike the API process, the indexer
@@ -283,9 +290,10 @@ class IndexerWorkerActor:
             collection=cfg.vectordb.collection_name,
             stage_writer_max_active_tasks=cfg.ray.indexer.max_tasks_per_worker,
             originals_cleaner=self._originals_cleaner,
+            upload_store=self._upload_store,
         )
         # When False (e.g. Twake, which keeps its own copy), the raw upload is
-        # purged from ``paths.data_dir`` once indexing settles. Enforced at this
+        # deleted from the upload store once indexing settles. Enforced at this
         # actor boundary — not in the worker — so cleanup also covers failures
         # that never reach the worker (catalog/registry init, state updates).
         self._save_uploaded_files = cfg.loader.save_uploaded_files
@@ -775,7 +783,7 @@ class IndexerWorkerActor:
             # SERIALIZING state update) that never enter the worker's try block.
             try:
                 if not self._save_uploaded_files:
-                    await delete_uploaded_file(path, self._logger)
+                    await delete_uploaded_file(self._upload_store, path, self._logger)
                 elif not succeeded and self._originals_cleaner is not None:
                     # A failed job's upload, unless the job wrote its row
                     # before it failed and the file is indexed after all.

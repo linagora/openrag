@@ -6,19 +6,23 @@ stopped before it ended, and a failed job's ``.md`` copy with
 no row references. :func:`scan_orphan_originals` lists them and, with
 ``delete``, removes them.
 
-Only uploads are considered: regular files directly under ``data_dir`` whose
-name carries the prefix every upload gets (``1713700000000_a1b2_report.pdf``),
-``.md`` copies included. Anything else there, subdirectories included, is
-never listed.
+Only uploads are considered, ``.md`` copies included: every object the upload
+store wrote under ``originals/``, ``uploads/`` and ``tmp/`` (its key read back
+from the path; the store's hidden metadata and temporary files are not
+objects), and, from before the store, the regular files directly under
+``data_dir`` whose name carries the prefix every upload got
+(``1713700000000_a1b2_report.pdf``). Anything else there is never listed.
 
 Four rules keep the delete safe:
 
-* **Old enough.** An upload is on disk before its job writes its row, so a
-  file younger than ``min_age_seconds`` is skipped.
+* **Old enough.** An upload is on disk before its job writes its row, and a
+  copy's object before the copy writes its, so a file younger than
+  ``min_age_seconds`` is skipped.
 * **No job left behind.** A job still queued or running past that age would
   lose its upload, and a job's record doesn't name its file, so nothing is
   deleted while a job created before the cutoff hasn't settled. Job records
-  are written best effort: one whose write failed isn't seen.
+  are written best effort: one whose write failed isn't seen. A copy has no
+  job: only the age spares one still running.
 * **The catalog must know this directory.** When no upload under
   ``data_dir``, young ones included, is referenced at all, the scan most
   likely runs with another ``DATA_DIR`` or database than the API, and nothing
@@ -40,15 +44,18 @@ import time
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from stat import S_ISREG
 from typing import TYPE_CHECKING, Any
 
+from core.utils.object_keys import ORIGINALS, TMP, UPLOADS, key_for_path
+from services.storage.fs_object_store import FsObjectStore
 from services.storage.originals import DEFAULT_BATCH_SIZE, MARKDOWN_SUFFIX, OriginalsCleaner
 
 if TYPE_CHECKING:
     from core.ports.document_repo import DocumentRepository
     from core.ports.job_repo import JobRepository
 
-# ``make_unique_filename``: a millisecond timestamp and four hex digits.
+# How uploads were named before the object store: a millisecond timestamp and four hex digits.
 UPLOAD_NAME = re.compile(r"\d{13}_[0-9a-f]{4}_.")
 # Below an hour, an upload still waiting in the queue could be taken for an orphan.
 MIN_AGE_SECONDS_FLOOR = 3600.0
@@ -130,7 +137,7 @@ async def scan_orphan_originals(
                     "the upload such a job reads has no catalog row yet. Nothing was deleted; run again once "
                     "they have."
                 )
-        await OriginalsCleaner(document_repo, root, batch_size=batch_size).delete_unreferenced(
+        await OriginalsCleaner(document_repo, FsObjectStore(root), batch_size=batch_size).delete_unreferenced(
             orphans, with_sidecars=False, strict=True
         )
         deleted = await asyncio.to_thread(lambda: sum(not Path(source).exists() for source in orphans))
@@ -148,20 +155,48 @@ async def scan_orphan_originals(
 
 
 def _uploads_by_age(root: Path, cutoff: float) -> tuple[list[tuple[Path, os.stat_result]], list[str]]:
-    """The uploads directly under ``root`` modified before ``cutoff``, and the younger ones."""
+    """The uploads under ``root`` modified before ``cutoff``, and the younger ones."""
     aged: list[tuple[Path, os.stat_result]] = []
     young: list[str] = []
+
+    def sort(path: str, stat: os.stat_result) -> None:
+        if stat.st_mtime > cutoff:
+            young.append(path)
+        else:
+            aged.append((Path(path), stat))
+
+    # Stored before the object store: directly under root, named like an upload.
     with os.scandir(root) as entries:
         for entry in entries:
-            if not UPLOAD_NAME.match(entry.name) or not entry.is_file(follow_symlinks=False):
-                continue
-            stat = entry.stat(follow_symlinks=False)
-            if stat.st_mtime > cutoff:
-                young.append(entry.path)
-            else:
-                aged.append((Path(entry.path), stat))
+            if UPLOAD_NAME.match(entry.name) and entry.is_file(follow_symlinks=False):
+                if (stat := _lstat(entry.path)) is not None:
+                    sort(entry.path, stat)
+    # Stored by the object store: every key under its prefixes. A symlinked
+    # prefix or directory is not followed.
+    for prefix in (ORIGINALS, UPLOADS, TMP):
+        top = root / prefix
+        if top.is_symlink() or not top.is_dir():
+            continue
+        for directory, subdirectories, names in os.walk(top):
+            subdirectories[:] = [name for name in subdirectories if not name.startswith(".")]
+            for name in names:
+                path = os.path.join(directory, name)
+                # Hidden names are the store's metadata and temporary files.
+                if name.startswith(".") or key_for_path(path, root) is None:
+                    continue
+                stat = _lstat(path)
+                if stat is not None and S_ISREG(stat.st_mode):
+                    sort(path, stat)
     aged.sort(key=lambda item: item[0])
     return aged, young
+
+
+def _lstat(path: str) -> os.stat_result | None:
+    """``os.lstat``, or ``None`` for a file deleted since it was listed: the store deletes as the scan runs."""
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
 
 
 async def _any_referenced(document_repo: DocumentRepository, sources: list[str], batch_size: int) -> bool:

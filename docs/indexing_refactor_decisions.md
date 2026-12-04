@@ -19,6 +19,7 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Decision:** keys end with `{upload_id}{suffix}` (`…/0123…cdef.pdf`). The suffix is checked as a dot plus 1 to 16 letters or digits. The filename stays out of the key.
 - **Why:** on the filesystem, `local_copy` must yield the stored file itself, not a copy, *and* keep the suffix the file is parsed as. Both hold only if the stored path ends with the suffix.
 - **Rejected:** symlinking or copying to a suffixed path on every parse.
+- **Also (#1429, writers on the store):** a suffix no key can end with (`minutes.cozy-note`, which MCP `index_url` can fetch) is left out of the key rather than refused: the file is stored without one, and a parser that needs it gets a copy under it.
 
 ## D2. A partition or file id over 191 bytes is refused (400)
 
@@ -129,6 +130,7 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Decision:** `OriginalsCleaner` deletes a path, with its `.md`, only if it resolves under `data_dir` (symlinks followed) and `referenced_sources` no longer names it. The `.md` is checked too, and a `.md` stays while its upload is referenced. If the check fails, the whole batch stays.
 - **Why:** a copy keeps its source's `source`, possibly in another partition. The resolve keeps a bad path from reaching outside the data directory.
 - **Impact:** since #1474 (closing #1003), an MCP `index_url` download is stored in `data_dir` like an upload, and deleted like one. A URL indexed before that kept its download in the node's temp directory, which is left alone.
+- **Since #1429:** the delete goes through the upload store. A `source` the store doesn't keep names no key (D14) and is left alone, and the filesystem store refuses a key whose path leaves `data_dir` through a symlink, so the rule holds without the cleaner resolving paths itself.
 
 ## D11. Originals are deleted only with `FILE_FENCES=postgres`
 
@@ -152,6 +154,7 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
   - a move (a copy, then a delete) is safe, since the route answers 201 only once the copy's row is written.
 - **Rejected:** holding the source's fence for the whole copy. A delete or replace of the source would then wait on the copy, a change to #1459's code for a rare case.
 - **Impact:** the orphan script can't bring that file back. If it happens in practice, the fence above is the fix.
+- **Since #1429:** a copy stores its own object of the original right after it reads the source's row (none for an upload stored with `SAVE_UPLOADED_FILES=false`, deleted once indexed: the copy names it, as before), so the gap is that moment only: a delete in it leaves the copy on the source's `source`, which no longer names an object. A copy that fails before its row is written, or whose row write fails in a way that proves nothing was written (a 4xx refusal of the catalog's: quota, fence lost, embedder changed; SQLSTATE class 22, 23, 40 or 42, such as another writer's row under the same id or a deadlock; a `ValueError`; no connection or no BEGIN, which the repository raises as `CatalogWriteNotStartedError`), deletes its object and its chunks. One whose row write fails otherwise (a connection lost or timed out once the transaction began, even one a layer wraps as a 5xx `OpenRAGError`) keeps both, since the row may be written: if no row names them, retrieval skips the chunks and the orphan tools remove them and the object.
 
 ## D13. The orphan script considers only uploads, and deletes nothing where the catalog knows none
 
@@ -164,3 +167,31 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
   - it isn't gated by `FILE_FENCES` (D11): an operator runs it on purpose, and listing is the default.
 - **Why:** `data_dir` holds more than uploads, and the catalog stores paths as the API sees them. Run on the host, or against another database, every upload would look unreferenced.
 - **Rejected:** a `--force` past that refusal. A catalog that really references no upload is rare, and the list shows what to remove by hand.
+- **Since #1429:** it also lists every object the upload store wrote under `originals/`, `uploads/` and `tmp/` (a path whose key reads back; never the store's hidden metadata or temporary files, nor a symlinked directory), by the same rules. A `tmp/` object is never referenced, so an old one is always listed.
+
+## D14. A row's `source` names its object: no `object_key` field
+
+**#1429**, `ObjectStore.source_for` / `key_for_source`, `object_keys.key_for_path`. Status: taken.
+
+- **Decision:** the store maps a row's `source` to its key and back. With `fs`, `source` stays the file's path: `data_dir/originals/…` for a new upload, the old path for an older one, read as its `legacy/` key. Every reader (worker, `/static`, the originals cleaner, the markdown copy) goes from `source` to the key.
+- **Why:** `source` is already protected (#713) and indexed for the reference check (#1472), and one value can't disagree with another. Older rows need no backfill, and a rollback still finds every file (D3).
+- **Rejected:** an `object_key` stored next to `source`: a second key to protect in metadata, PATCH and copy, a new field on every Milvus chunk, and two values that must agree.
+- **Impact:** with S3, a new upload's `source` is its key; the adapter maps older paths under `data_dir` to the keys they were copied to.
+
+## D15. No filename on the stored object
+
+**#1429**, `store_upload` (`api/dependencies/files.py`). Status: taken.
+
+- **Decision:** an upload is stored with no object metadata. Its filename stays in the catalog row, where the download reads the "Save as" name.
+- **Why:** the download looks the row up by partition and file id anyway, and with S3 a signed URL carries the name as a response parameter. Object metadata is capped at 640 bytes (D4): a long name, a non-ASCII one above all, would fail the upload with a 400 it doesn't get today. A rename through a metadata update would leave the object's copy stale.
+- **Rejected:** the filename as object metadata.
+- **Impact:** a bucket listing alone shows no names: the key holds the partition and file id (base64), the catalog the rest.
+
+## D16. `/static` streams through the store, with its own range handling
+
+**#1429**, `api/routers/user/download.py`. Status: taken.
+
+- **Decision:** the route reads the file's catalog row (never the chunk), maps its `source` to a key and streams the object with `open_stream`, one byte range when asked, for every store. The type is guessed from the stored suffix, the one the file was parsed as; "Save as" takes the catalog filename, with that suffix added when the name lacks it (`report` sent as `application/pdf` is saved as `report.pdf`). The ETag is the SHA-256 when known (none for a file stored before the store).
+- **Why:** one code path for the filesystem and for an S3 store that can't presign, through the port. Starlette's `FileResponse` needs a path, which another store doesn't have.
+- **Rejected:** `FileResponse` on the filesystem only: two paths to test, and the route would build the path itself.
+- **Impact:** like `FileResponse`, a malformed `Range` is 400 and one past the end 416. Several ranges now get the whole file instead of a multipart body, which `FileResponse` sent cut short (HTTP allows it; media players ask for one range), and there is no `Last-Modified`. An `If-Range` gets the range only with the strong ETag served: a weak tag, a date (no `Last-Modified` to match) or a file without an ETag gets the whole file, as RFC 9110 requires. A release from before this route serves a file uploaded after it under its stored name (`<upload id>.pdf`).

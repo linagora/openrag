@@ -14,6 +14,7 @@ from core.config.model_endpoints import ModelEndpointConfig
 from core.models.catalog import CONTENT_CLAIM_TOKEN_METADATA_KEY
 from core.utils.exceptions import ConfigError, NoIndexableContentError, NotFoundError, ValidationError
 from core.utils.failure_kind import Failure
+from services.storage.fs_object_store import FsObjectStore
 
 
 class _NativeChunker:
@@ -199,7 +200,7 @@ def test_build_indexer_pool_uses_current_protocol_dispatcher_name(
     opts = options_calls[0]
     # A protocol-specific name prevents a rolling deployment from attaching to
     # a detached actor that still runs the previous claim implementation.
-    assert opts["name"] == "IndexerPoolDispatcher-v23"
+    assert opts["name"] == "IndexerPoolDispatcher-v24"
     assert opts["namespace"] == "openrag"
     assert opts["get_if_exists"] is True
     assert opts["lifetime"] == "detached"
@@ -240,9 +241,9 @@ def test_indexer_pool_actor_spawns_pool_size_detached_workers(
     # One detached worker actor per pool_size slot, each capped at max_tasks_per_worker.
     assert len(pool._workers) == 3
     assert {c["name"] for c in calls} == {
-        "IndexerWorker-v23-0",
-        "IndexerWorker-v23-1",
-        "IndexerWorker-v23-2",
+        "IndexerWorker-v24-0",
+        "IndexerWorker-v24-1",
+        "IndexerWorker-v24-2",
     }
     for c in calls:
         assert c["lifetime"] == "detached"
@@ -1372,7 +1373,7 @@ async def test_pool_drain_rejects_new_work_and_reports_accepted_work(monkeypatch
     await pool.submit(task_id="accepted-before-drain")
 
     assert await pool.begin_drain() == {
-        "protocol_version": "v23",
+        "protocol_version": "v24",
         "accepting_tasks": False,
         "inflight_jobs": 1,
         "worker_names": ["test-worker-0"],
@@ -1405,7 +1406,7 @@ async def test_pool_drain_rejects_new_work_and_reports_accepted_work(monkeypatch
 
     await _settle_pool_release_tasks(pool, worker.futures[0])
     assert await pool.status() == {
-        "protocol_version": "v23",
+        "protocol_version": "v24",
         "accepting_tasks": False,
         "inflight_jobs": 0,
         "worker_names": ["test-worker-0"],
@@ -1440,7 +1441,7 @@ async def test_pool_abort_drain_restores_acceptance() -> None:
         await pool.submit(task_id="rejected-while-draining")
 
     assert await pool.abort_drain() == {
-        "protocol_version": "v23",
+        "protocol_version": "v24",
         "accepting_tasks": True,
         "inflight_jobs": 0,
         "worker_names": ["test-worker-0"],
@@ -1455,7 +1456,7 @@ async def test_pool_abort_drain_restores_acceptance() -> None:
 async def test_pool_reports_current_protocol_version() -> None:
     pool = _bare_pool([_FakeWorker()])
 
-    assert await pool.protocol_version() == "v23"
+    assert await pool.protocol_version() == "v24"
 
 
 @pytest.mark.asyncio
@@ -1755,7 +1756,10 @@ def test_indexer_pool_wires_contextualizer_factory_and_worker_namespace(monkeypa
     # the failed jobs this actor settles.
     assert actor._worker.kwargs["originals_cleaner"] is actor._originals_cleaner
     assert actor._originals_cleaner._document_repo is Store.document_repo
-    assert actor._originals_cleaner._data_dir == Path("/tmp/data").resolve()
+    assert actor._originals_cleaner._store is actor._upload_store
+    # The worker reads its uploads from that same store.
+    assert actor._worker.kwargs["upload_store"] is actor._upload_store
+    assert actor._upload_store.root == Path("/tmp/data").resolve()
     assert captured["contextualizer_factory"] is contextualizer_factory
     assert captured["topic_tagger_factory"] is topic_tagger_factory
     assert captured["vlm_factory"] is vlm_factory
@@ -1905,8 +1909,14 @@ def _AsyncReturn(value):
     return _call
 
 
-def _bare_worker_actor(*, save_uploaded_files: bool, worker: _RecordingWorker, originals_cleaner=None):
-    """Bare IndexerWorkerActor with only the attributes process_file touches."""
+def _bare_worker_actor(
+    *, save_uploaded_files: bool, worker: _RecordingWorker, originals_cleaner=None, upload_root=None
+):
+    """Bare IndexerWorkerActor with only the attributes process_file touches.
+
+    ``upload_root`` is the filesystem store's root: a test file under it is an
+    upload the store keeps.
+    """
     from services.workers.indexer_pool import IndexerWorkerActor
 
     actor_class = IndexerWorkerActor.__ray_metadata__.modified_class
@@ -1941,6 +1951,7 @@ def _bare_worker_actor(*, save_uploaded_files: bool, worker: _RecordingWorker, o
     )
     actor._save_uploaded_files = save_uploaded_files
     actor._originals_cleaner = originals_cleaner
+    actor._upload_store = FsObjectStore(upload_root) if upload_root is not None else None
     actor._logger = MagicMock()
     actor._tsm = SimpleNamespace(set_failed_if_not_cancelled=SimpleNamespace(remote=lambda *a: "ref"))
     actor._active_indexation_config = ContextVar("test_active_indexation_config", default=None)
@@ -2575,7 +2586,7 @@ async def test_actor_releases_content_claim_after_indexing(tmp_path) -> None:
 async def test_actor_purges_upload_when_disabled(tmp_path) -> None:
     path = tmp_path / "doc.txt"
     path.write_bytes(b"x")
-    actor = _bare_worker_actor(save_uploaded_files=False, worker=_RecordingWorker())
+    actor = _bare_worker_actor(save_uploaded_files=False, upload_root=tmp_path, worker=_RecordingWorker())
 
     await actor.process_file(task_id="t", path=str(path), metadata={"file_id": "f"}, partition="p")
 
@@ -2587,7 +2598,9 @@ async def test_actor_purges_upload_when_disabled(tmp_path) -> None:
 async def test_actor_purges_upload_on_worker_failure(tmp_path) -> None:
     path = tmp_path / "doc.txt"
     path.write_bytes(b"x")
-    actor = _bare_worker_actor(save_uploaded_files=False, worker=_RecordingWorker(error=RuntimeError("boom")))
+    actor = _bare_worker_actor(
+        save_uploaded_files=False, upload_root=tmp_path, worker=_RecordingWorker(error=RuntimeError("boom"))
+    )
 
     with pytest.raises(RuntimeError, match="boom"):
         await actor.process_file(task_id="t", path=str(path), metadata={"file_id": "f"}, partition="p")
@@ -2605,7 +2618,7 @@ async def test_actor_keeps_markdown_copy_when_purging_upload(tmp_path, error) ->
     path.write_bytes(b"x")
     sidecar = tmp_path / "doc.pdf.md"
     sidecar.write_text("parsed", encoding="utf-8")
-    actor = _bare_worker_actor(save_uploaded_files=False, worker=_RecordingWorker(error=error))
+    actor = _bare_worker_actor(save_uploaded_files=False, upload_root=tmp_path, worker=_RecordingWorker(error=error))
 
     if error is None:
         await actor.process_file(task_id="t", path=str(path), metadata={"file_id": "f"}, partition="p")
@@ -2639,7 +2652,7 @@ async def test_actor_purges_upload_on_pre_worker_failure(tmp_path) -> None:
     path = tmp_path / "doc.txt"
     path.write_bytes(b"x")
     worker = _RecordingWorker()
-    actor = _bare_worker_actor(save_uploaded_files=False, worker=worker)
+    actor = _bare_worker_actor(save_uploaded_files=False, upload_root=tmp_path, worker=worker)
 
     async def _boom(*_a, **_k):
         raise RuntimeError("pg down")
@@ -2723,7 +2736,9 @@ async def test_without_saving_uploads_a_failed_job_is_purged_as_before(tmp_path)
     path.write_bytes(b"x")
     cleaner = _FailedUploadCleaner()
     worker = _RecordingWorker(error=RuntimeError("boom"))
-    actor = _bare_worker_actor(save_uploaded_files=False, worker=worker, originals_cleaner=cleaner)
+    actor = _bare_worker_actor(
+        save_uploaded_files=False, upload_root=tmp_path, worker=worker, originals_cleaner=cleaner
+    )
 
     with pytest.raises(RuntimeError, match="boom"):
         await actor.process_file(task_id="t", path=str(path), metadata={"file_id": "f"}, partition="p")
