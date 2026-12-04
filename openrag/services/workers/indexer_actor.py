@@ -698,16 +698,17 @@ class IndexerWorker:
                 # Only once accepted: cancel_task marks CANCELLED before ray.cancel,
                 # so an error raised in between belongs to a cancelled task.
                 log_task_failure(log, exc, error_reason)
-                await send_indexing_callback(
-                    callback_url,
-                    partition,
-                    file_id,
-                    "error",
-                    metadata,
-                    callback_token=callback_token,
-                    error_code=failure.error_code,
-                    retryable=failure.retryable,
-                )
+                if queue_attempt is None:
+                    await send_indexing_callback(
+                        callback_url,
+                        partition,
+                        file_id,
+                        "error",
+                        metadata,
+                        callback_token=callback_token,
+                        error_code=failure.error_code,
+                        retryable=failure.retryable,
+                    )
             raise
         else:
             # else, not end-of-try: the file is already COMPLETED here, so any

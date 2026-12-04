@@ -144,10 +144,8 @@ class JobRepository(ABC):
         """Claim due terminal callbacks without exposing callback data in job reads."""
 
     @abstractmethod
-    async def settle_terminal_queue_callback(
-        self, *, job_id: str, owner: str, delivered: bool, max_attempts: int = 10
-    ) -> bool:
-        """Record callback delivery or release the claim for a bounded retry."""
+    async def settle_terminal_queue_callback(self, *, job_id: str, owner: str, delivered: bool) -> bool:
+        """Record the outcome of the single callback delivery attempt."""
 
     @abstractmethod
     async def upsert_job(self, job: IndexationJob) -> IndexationJob:

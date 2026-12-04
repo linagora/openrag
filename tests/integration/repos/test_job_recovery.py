@@ -59,6 +59,98 @@ async def test_settlement_requires_current_attempt_and_owner(postgres_store, sub
     assert await postgres_store.file_fence_repo.get(partition=job.partition, file_id=job.file_id) is None
 
 
+async def test_settlement_can_share_partition_lock_across_files(postgres_store, submission):
+    repository = postgres_store.job_repo
+    sibling = submission.model_copy(update={"id": "settlement-sibling", "file_id": "sibling"})
+    for job in (submission, sibling):
+        await repository.enqueue(job, default_quota=-1)
+    jobs = await repository.claim_jobs(lanes=["cpu"], limit=2, owner="worker", lease_seconds=90)
+    assert len(jobs) == 2
+
+    async with postgres_store.pool.acquire() as connection, connection.transaction():
+        await connection.execute("SELECT 1 FROM partitions WHERE partition = $1 FOR SHARE", submission.partition)
+        outcomes = await asyncio.wait_for(
+            asyncio.gather(
+                *(
+                    repository.settle_job(job_id=job.id, attempt=job.attempt, owner="worker", status="FAILED")
+                    for job in jobs
+                )
+            ),
+            timeout=5,
+        )
+
+    assert outcomes == [True, True]
+    assert await _reservations(postgres_store, submission.user_id) == 0
+
+
+async def test_solo_crash_then_dependency_retry_uses_fresh_budget(postgres_store, submission):
+    repository = postgres_store.job_repo
+    await repository.enqueue(submission, default_quota=-1)
+    [job] = await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET run_alone = true, lease_expires_at = now() - interval '1 second' WHERE id = $1",
+        job.id,
+    )
+
+    assert (await repository.sweep_queue_jobs()).requeued == 1
+    recovered = await repository.get_job(job.id)
+    assert recovered.failures == 1
+    assert recovered.first_failed_at is None
+    assert recovered.run_alone
+    delay = (recovered.available_at - recovered.updated_at).total_seconds()
+    assert 24 <= delay <= 37
+
+    await postgres_store.pool.execute("UPDATE jobs SET available_at = now() WHERE id = $1", job.id)
+    [job] = await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+    assert (
+        await repository.retry_job(
+            job_id=job.id,
+            attempt=job.attempt,
+            owner="worker",
+            error="dependency unavailable",
+            error_code="dependency_unavailable",
+            kind="dependency",
+        )
+        == "requeued"
+    )
+    retried = await repository.get_job(job.id)
+    assert retried.first_failed_at is not None
+    assert retried.failures == 1
+    assert retried.run_alone
+
+    await postgres_store.pool.execute("UPDATE jobs SET available_at = now() WHERE id = $1", job.id)
+    [job] = await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+    assert await repository.settle_job(job_id=job.id, attempt=job.attempt, owner="worker", status="FAILED")
+    assert not (await repository.get_job(job.id)).run_alone
+
+
+async def test_whole_file_timeout_retries_once_in_solo_mode(postgres_store, submission):
+    repository = postgres_store.job_repo
+    await repository.enqueue(submission, default_quota=-1)
+    [shared] = await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+    await postgres_store.pool.execute("UPDATE jobs SET run_alone = false WHERE id = $1", shared.id)
+
+    async def report_timeout(job):
+        return await repository.retry_job(
+            job_id=job.id,
+            attempt=job.attempt,
+            owner="worker",
+            error="whole-file parse deadline",
+            error_code="parse_timeout",
+            kind="contended",
+        )
+
+    assert await report_timeout(shared) == "requeued"
+    [solo] = await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+    assert solo.run_alone
+    assert solo.failures == 0
+    assert await report_timeout(solo) == "failed"
+    failed = await repository.get_job(solo.id)
+    assert failed.error_code == "parse_timeout"
+    assert failed.failures == 1
+    assert not failed.run_alone
+
+
 async def test_worker_retry_keeps_dependency_uncharged_and_marks_shared_run_solo(postgres_store, submission):
     await postgres_store.job_repo.enqueue(submission, default_quota=-1)
     [job] = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
@@ -590,8 +682,9 @@ async def test_sweeper_poison_and_cancel_release_file_resources(postgres_store, 
     assert await _reservations(postgres_store, cancelled.user_id) == 0
 
 
+@pytest.mark.parametrize("delivered", [True, False])
 async def test_committed_recovery_exhaustion_is_terminal_and_retains_its_callback(
-    postgres_store, submission, monkeypatch
+    postgres_store, submission, monkeypatch, delivered
 ):
     from cryptography.fernet import Fernet
     from services.workers import queue_sweeper as queue_sweeper_module
@@ -648,7 +741,7 @@ async def test_committed_recovery_exhaustion_is_terminal_and_retains_its_callbac
 
     async def send_callback(*args, **kwargs):
         callbacks.append((args, kwargs))
-        return True
+        return delivered
 
     monkeypatch.setattr(queue_sweeper_module, "send_indexing_callback", send_callback)
 
@@ -699,12 +792,48 @@ async def test_committed_recovery_exhaustion_is_terminal_and_retains_its_callbac
     )
     assert callbacks[0][1]["callback_token"] == "callback-secret"
     assert callbacks[0][1]["idempotency_key"] == f"queue-job-terminal:{job.id}"
-    assert (
-        await postgres_store.pool.fetchval("SELECT queue_callback_state FROM jobs WHERE id = $1", job.id) == "DELIVERED"
+    state = await postgres_store.pool.fetchrow(
+        "SELECT queue_callback_state, payload ? 'callback_token_encrypted' AS has_token FROM jobs WHERE id = $1",
+        job.id,
     )
+    assert state["queue_callback_state"] == ("DELIVERED" if delivered else "ABANDONED")
+    assert not state["has_token"]
+    assert await repository.claim_terminal_queue_callbacks(owner="other-sender", limit=1) == []
     purged = await repository.sweep_queue_jobs(retention_seconds=0)
     assert purged.purged == 1
     assert await repository.get_job(job.id) is None
+
+
+async def test_abandoned_callback_claim_expires_without_a_second_send(postgres_store, submission, monkeypatch):
+    from cryptography.fernet import Fernet
+
+    monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
+    repository = postgres_store.job_repo
+    await repository.enqueue(
+        submission,
+        default_quota=-1,
+        callback_url="https://callback.example/indexed",
+        callback_token="callback-secret",
+    )
+    [job] = await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+    assert await repository.settle_job(job_id=job.id, attempt=job.attempt, owner="worker", status="FAILED")
+    [delivery] = await repository.claim_terminal_queue_callbacks(owner="first-sender", limit=1)
+    assert delivery.callback_token == "callback-secret"
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET queue_callback_lease_expires_at = now() - interval '1 second' WHERE id = $1", job.id
+    )
+    assert await repository.claim_terminal_queue_callbacks(owner="other-sender", limit=1) == []
+
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET completed_at = now() - interval '1 hour 1 second' WHERE id = $1", job.id
+    )
+    await repository.sweep_queue_jobs()
+    state = await postgres_store.pool.fetchrow(
+        "SELECT queue_callback_state, payload ? 'callback_token_encrypted' AS has_token FROM jobs WHERE id = $1",
+        job.id,
+    )
+    assert state["queue_callback_state"] == "ABANDONED"
+    assert not state["has_token"]
 
 
 @pytest.mark.parametrize("cancel_requested", [False, True])

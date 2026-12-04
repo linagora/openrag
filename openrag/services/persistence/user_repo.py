@@ -459,7 +459,7 @@ class PgUserRepository(UserRepository):
             sorted(state.value for state in TERMINAL_TASK_STATES),
         )
         if source and source["file_id"]:
-            await conn.execute("SELECT 1 FROM partitions WHERE partition = $1 FOR UPDATE", source["partition"])
+            await conn.execute("SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE", source["partition"])
             await conn.fetchrow(
                 "SELECT holder_id FROM file_fences WHERE partition_name = $1 AND file_id = $2 FOR UPDATE",
                 source["partition"],

@@ -31,16 +31,9 @@ class QueueSweeper:
         document_repo=None,
         vector_store=None,
         collection: str = "default",
-        callback_retry_limit: int = 10,
         sleep: Callable[[float], object] = asyncio.sleep,
     ) -> None:
-        if (
-            interval_seconds <= 0
-            or batch_size < 1
-            or retention_seconds < 0
-            or not collection
-            or callback_retry_limit < 1
-        ):
+        if interval_seconds <= 0 or batch_size < 1 or retention_seconds < 0 or not collection:
             raise ValueError("Invalid queue sweeper interval, batch size, or retention window.")
         self._job_repo = job_repo
         self._document_repo = document_repo
@@ -49,7 +42,6 @@ class QueueSweeper:
         self._interval_seconds = interval_seconds
         self._batch_size = batch_size
         self._retention_seconds = retention_seconds
-        self._callback_retry_limit = callback_retry_limit
         self._callback_owner = uuid4().hex
         self._sleep = sleep
         self._task: asyncio.Task[None] | None = None
@@ -158,7 +150,6 @@ class QueueSweeper:
                 job_id=delivery.job_id,
                 owner=self._callback_owner,
                 delivered=delivered,
-                max_attempts=self._callback_retry_limit,
             )
 
     async def _run(self) -> None:
