@@ -1,7 +1,7 @@
-"""Marker and Docling convert the same pages of a PDF: its first ``MAX_PDF_PAGES`` (#1519).
+"""Marker, Docling and PyMuPDF convert the same pages of a PDF: its first ``MAX_PDF_PAGES`` (#1519).
 
-Docling had no cap: a PDF with a very high page count held a worker's CPU and
-memory for every page, where Marker stops at 2,000.
+Docling and PyMuPDF had no cap: a PDF with a very high page count held a
+worker's CPU and memory for every page, where Marker stops at 2,000.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pymupdf
 import pytest
 from core.indexing import pdf_page_cap as page_cap_module
+from core.indexing.parsers.pdf import pymupdf as pymupdf_parser
 from core.indexing.pdf_page_cap import pdf_page_cap
 from docling.backend.pdf_backend import PdfDocumentBackend
 from docling.backend.pypdfium2_backend import PyPdfiumDocumentBackend
@@ -32,8 +33,8 @@ def _small_cap(monkeypatch):
 def _pdf(tmp_path, pages: int) -> str:
     path = tmp_path / f"{pages}p.pdf"
     with pymupdf.open() as doc:
-        for _ in range(pages):
-            doc.new_page()
+        for number in range(1, pages + 1):
+            doc.new_page().insert_text((72, 72), f"page {number}")
         doc.save(path)
     return str(path)
 
@@ -41,6 +42,9 @@ def _pdf(tmp_path, pages: int) -> str:
 class _Logger:
     def __init__(self):
         self.warnings: list[str] = []
+
+    def bind(self, **_k):
+        return self
 
     def info(self, *_a, **_k):
         pass
@@ -56,10 +60,11 @@ def test_zero_or_a_negative_limit_disables_the_cap(monkeypatch, limit):
     assert pdf_page_cap() is None
 
 
-def test_both_parsers_read_the_one_shared_cap():
+def test_the_pdf_parsers_read_the_one_shared_cap():
     """One constant, not a copy each parser could let drift."""
     assert marker_workers.pdf_page_cap is pdf_page_cap
     assert docling_workers.pdf_page_cap is pdf_page_cap
+    assert pymupdf_parser.pdf_page_cap is pdf_page_cap
 
 
 # ---------------------------------------------------------------------------
@@ -203,3 +208,54 @@ async def test_marker_converts_only_the_first_pages_of_a_pdf_over_the_cap(tmp_pa
         assert pool.logger.warnings == [f"PDF has {pages} pages; processing only the first {CAP} (max page cap)"]
     else:
         assert pool.logger.warnings == []
+
+
+# ---------------------------------------------------------------------------
+# PyMuPDF
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "extract", [pymupdf_parser._extract_text, pymupdf_parser._extract_markdown], ids=["text", "markdown"]
+)
+@pytest.mark.parametrize(("pages", "converted"), [(CAP + 2, CAP), (CAP, CAP), (CAP - 1, CAP - 1)])
+def test_pymupdf_converts_only_the_first_pages_of_a_pdf_over_the_cap(monkeypatch, tmp_path, extract, pages, converted):
+    logger = _Logger()
+    monkeypatch.setattr(pymupdf_parser, "logger", logger)
+
+    texts, _ = extract(_pdf(tmp_path, pages), "f.pdf")
+
+    assert texts == [f"page {number}" for number in range(1, converted + 1)]
+    if pages > CAP:
+        assert logger.warnings == [f"PDF has {pages} pages; processing only the first {CAP} (max page cap)"]
+    else:
+        assert logger.warnings == []
+
+
+def test_pymupdf_converts_every_page_when_the_cap_is_disabled(monkeypatch, tmp_path):
+    monkeypatch.setattr(page_cap_module, "MAX_PDF_PAGES", 0)
+
+    texts, _ = pymupdf_parser._extract_markdown(_pdf(tmp_path, CAP + 2), "f.pdf")
+
+    assert len(texts) == CAP + 2
+
+
+def test_pymupdf_retries_on_a_cleaned_copy_of_the_first_pages_only(monkeypatch, tmp_path):
+    """The cleaned copy is written from the capped document, so the retry
+    after a MuPDF error converts no more pages than the first attempt."""
+    to_markdown = pymupdf_parser._to_markdown
+    seen: list[int] = []
+
+    def fails_once(doc):
+        seen.append(doc.page_count)
+        if len(seen) == 1:
+            raise RuntimeError("code=4: no font file for digest")
+        return to_markdown(doc)
+
+    monkeypatch.setattr(pymupdf_parser, "_to_markdown", fails_once)
+    monkeypatch.setattr(pymupdf_parser, "logger", _Logger())
+
+    texts, _ = pymupdf_parser._extract_markdown(_pdf(tmp_path, CAP + 2), "f.pdf")
+
+    assert seen == [CAP, CAP]
+    assert texts == [f"page {number}" for number in range(1, CAP + 1)]
