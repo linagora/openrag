@@ -151,7 +151,8 @@ async def test_upgrade_after_metadata_created_columns_and_indexes(migration_data
 
 async def test_superseded_upload_cleanup_migration_backfills_pending_uploads(migration_database):
     cfg, dsn = migration_database
-    await asyncio.to_thread(command.upgrade, cfg, REVISION)
+    queue_columns_revision = "d9f1c27b5e40"
+    await asyncio.to_thread(command.upgrade, cfg, queue_columns_revision)
     conn = await asyncpg.connect(dsn)
     try:
         await conn.execute(
@@ -165,7 +166,7 @@ async def test_superseded_upload_cleanup_migration_backfills_pending_uploads(mig
             await asyncio.to_thread(command.upgrade, cfg, "head")
             records = await conn.fetch("SELECT job_id, object_key FROM queue_superseded_uploads")
             assert [tuple(record) for record in records] == [("superseded", "uploads/old")]
-            await asyncio.to_thread(command.downgrade, cfg, REVISION)
+            await asyncio.to_thread(command.downgrade, cfg, queue_columns_revision)
             assert await conn.fetchval("SELECT to_regclass('queue_superseded_uploads')") is None
     finally:
         await conn.close()
