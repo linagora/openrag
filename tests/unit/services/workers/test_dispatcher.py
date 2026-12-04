@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import socket
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -4008,7 +4009,29 @@ async def test_a_copy_of_a_file_with_no_original_keeps_its_source(memory_object_
     assert all("source" not in entity for entity in vector_store.insert_entities.call_args.args[0])
 
 
-@pytest.mark.parametrize("where", ["chunks", "fence-lost", "quota"])
+# What the catalog raises once it has rolled its transaction back, or before
+# one began: a row write that fails so has written nothing.
+_CATALOG_WROTE_NOTHING = {
+    "fence-lost": FileFenceLostError("copy-1", "tenant-b"),
+    "quota": OpenRAGError("File quota exceeded.", code="FILE_QUOTA_EXCEEDED", status_code=403),
+    # A copy into (B, X) racing an upload of (B, X) that committed first.
+    "another-writers-row": asyncpg.UniqueViolationError(
+        'duplicate key value violates unique constraint "uix_file_id_partition"'
+    ),
+    "serialization": asyncpg.SerializationError("could not serialize access due to concurrent update"),
+    "deadlock": asyncpg.DeadlockDetectedError("deadlock detected"),
+    "no-owner-for-a-new-partition": ValueError("Cannot auto-create a partition without a user_id"),
+    "argument": TypeError("add_file_to_partition() got an unexpected keyword argument"),
+    "connection-refused": ConnectionRefusedError("Connect call failed ('127.0.0.1', 5432)"),
+    "host-not-resolved": socket.gaierror(-2, "Name or service not known"),
+    "bad-password": asyncpg.InvalidPasswordError('password authentication failed for user "openrag"'),
+    "no-database": asyncpg.InvalidCatalogNameError('database "openrag" does not exist'),
+    "too-many-connections": asyncpg.TooManyConnectionsError("sorry, too many clients already"),
+    "starting-up": asyncpg.CannotConnectNowError("the database system is starting up"),
+}
+
+
+@pytest.mark.parametrize("where", ["chunks", *_CATALOG_WROTE_NOTHING])
 @pytest.mark.asyncio
 async def test_a_copy_that_fails_before_its_row_is_written_deletes_its_object_and_chunks(
     memory_object_store, where
@@ -4018,11 +4041,7 @@ async def test_a_copy_that_fails_before_its_row_is_written_deletes_its_object_an
     if where == "chunks":
         failure = vector_store.insert_entities.side_effect = RuntimeError("milvus down")
     else:
-        # Refused inside the catalog's transaction, which rolls the insert back.
-        failure = document_repo.add_file_to_partition.side_effect = {
-            "fence-lost": FileFenceLostError("copy-1", "tenant-b"),
-            "quota": OpenRAGError("File quota exceeded.", code="FILE_QUOTA_EXCEEDED", status_code=403),
-        }[where]
+        failure = document_repo.add_file_to_partition.side_effect = _CATALOG_WROTE_NOTHING[where]
 
     with pytest.raises(type(failure)):
         await _copy_into_tenant_b(
@@ -4065,11 +4084,23 @@ async def test_a_copy_interrupted_once_its_object_is_written_deletes_it(memory_o
         ConnectionResetError("connection lost"),
         asyncpg.ConnectionDoesNotExistError("connection was closed in the middle of operation"),
         asyncpg.InterfaceError("connection is closed"),
+        TimeoutError(),
+        asyncpg.AdminShutdownError("terminating connection due to administrator command"),
+        asyncpg.exceptions.StatementCompletionUnknownError("statement completion unknown"),
         # The same loss, should a layer ever wrap it.
         PostgresError("connection lost"),
         ServiceUnavailableError("catalog unavailable"),
     ],
-    ids=["socket", "asyncpg-closed", "asyncpg-interface", "wrapped-500", "wrapped-503"],
+    ids=[
+        "socket",
+        "asyncpg-closed",
+        "asyncpg-interface",
+        "timeout",
+        "admin-shutdown",
+        "completion-unknown",
+        "wrapped-500",
+        "wrapped-503",
+    ],
 )
 @pytest.mark.asyncio
 async def test_a_copy_whose_commit_applied_before_its_connection_failed_keeps_its_object_and_chunks(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import socket
 import traceback
 import uuid
 from collections.abc import Mapping
@@ -1020,13 +1021,13 @@ class WorkerDispatcher(IndexingDispatcher):
                     **catalog_kwargs,
                 )
             except Exception as exc:
-                # The chunks and the original go only on a refusal the catalog
-                # raises itself, which rolls the insert back. Any other failure,
-                # a connection lost during the COMMIT, may come once the row is
-                # written, and a registered copy must keep both, as it does on a
-                # cancellation. If no row names them, retrieval skips the chunks
-                # and the orphan tools remove them and the original.
-                if _catalog_refused(exc):
+                # The chunks and the original go only on a failure that proves
+                # the catalog wrote nothing. Any other, a connection lost during
+                # the COMMIT, may come once the row is written, and a registered
+                # copy must keep both, as it does on a cancellation. If no row
+                # names them, retrieval skips the chunks and the orphan tools
+                # remove them and the original.
+                if _catalog_wrote_nothing(exc):
                     row_may_exist = False
                     await self._cleanup_submitted_vectors(
                         claim_token, metadata={"file_id": target_file_id}, partition=target_partition
@@ -1339,16 +1340,43 @@ def _is_legacy_require_existing_partition_rejection(exc: BaseException) -> bool:
     return False
 
 
-def _catalog_refused(exc: BaseException) -> bool:
-    """Whether a catalog write failed on a refusal of the catalog's own, which rolls it back.
+# SQLSTATE classes Postgres answers with once it has rolled the transaction
+# back, at a statement or at the COMMIT: 23, a constraint (another writer's row
+# under the same id), and 40, a serialization failure or a deadlock. Not 40003,
+# "statement completion unknown".
+_ROLLED_BACK_SQLSTATE_CLASSES = frozenset({"23", "40"})
+_COMPLETION_UNKNOWN_SQLSTATE = "40003"
+# Those of a connection that never opened, so no transaction began: bad
+# credentials (28), no such database (3D), cannot establish or rejected (08001,
+# 08004), too many connections (53300), starting up or shutting down (57P03).
+_NO_CONNECTION_SQLSTATE_CLASSES = frozenset({"28", "3D"})
+_NO_CONNECTION_SQLSTATES = frozenset({"08001", "08004", "53300", "57P03"})
 
-    Those refusals are 4xx: reserved partition name 400, quota 403, fence lost
-    409, embedder changed 409, all raised inside the transaction, before its
-    COMMIT. A 5xx is not one, even as an ``OpenRAGError``: a lost connection
-    wrapped as a ``PostgresError`` (500) or a ``ServiceUnavailableError`` (503)
-    may come once the COMMIT is applied.
+
+def _catalog_wrote_nothing(exc: BaseException) -> bool:
+    """Whether a catalog write failed in a way that proves it wrote nothing.
+
+    - A refusal of the catalog's own, a 4xx raised inside the transaction:
+      reserved partition name 400, quota 403, fence lost 409, embedder changed 409.
+    - A database error of a rolled-back or no-connection SQLSTATE above.
+    - A ``ValueError`` or ``TypeError``: the repository's own checks and the
+      encoding of an argument raise them, and a COMMIT never does.
+    - A connection refused, or a host name not resolved: no connection opened.
+
+    Anything else may come once the COMMIT is applied: a connection lost or
+    timed out, and a 5xx even as an ``OpenRAGError`` (a lost connection wrapped
+    as a ``PostgresError``, a ``ServiceUnavailableError``). A pooled connection
+    found closed at BEGIN fails as one lost at the COMMIT does, so it counts as
+    one too.
     """
-    return isinstance(exc, OpenRAGError) and 400 <= exc.status_code < 500
+    if isinstance(exc, OpenRAGError):
+        return 400 <= exc.status_code < 500
+    sqlstate = getattr(exc, "sqlstate", None)
+    if isinstance(sqlstate, str):
+        if sqlstate[:2] in _ROLLED_BACK_SQLSTATE_CLASSES:
+            return sqlstate != _COMPLETION_UNKNOWN_SQLSTATE
+        return sqlstate[:2] in _NO_CONNECTION_SQLSTATE_CLASSES or sqlstate in _NO_CONNECTION_SQLSTATES
+    return isinstance(exc, ValueError | TypeError | ConnectionRefusedError | socket.gaierror)
 
 
 def _exception_chain(exc: BaseException):
