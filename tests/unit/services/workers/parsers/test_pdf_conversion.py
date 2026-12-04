@@ -115,7 +115,7 @@ async def test_the_marker_ray_conversion_calls_the_pool_as_the_loader_did(monkey
 
     assert await adapter.convert("/tmp/doc.pdf") == ("markdown", {"k": "image"})
     assert calls == [
-        {"future": "ref:/tmp/doc.pdf", "timeout": 60, "task_description": "MarkerLoader PDF loading (/tmp/doc.pdf)"}
+        {"future": "ref:/tmp/doc.pdf", "timeout": 60, "task_description": "MarkerLoader PDF loading (doc.pdf)"}
     ]
 
 
@@ -149,7 +149,7 @@ async def test_the_docling_ray_conversion_calls_the_pool_as_the_loader_did(monke
 
     assert await adapter.convert("/tmp/doc.pdf") is result
     assert calls == [
-        {"future": "ref:/tmp/doc.pdf", "timeout": 90, "task_description": "DoclingLoader PDF loading (/tmp/doc.pdf)"}
+        {"future": "ref:/tmp/doc.pdf", "timeout": 90, "task_description": "DoclingLoader PDF loading (doc.pdf)"}
     ]
 
 

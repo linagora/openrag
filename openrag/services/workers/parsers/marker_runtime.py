@@ -12,8 +12,8 @@ import gc
 import os
 from typing import Any
 
-import pypdfium2
 import torch
+from core.indexing.pdf_integrity import pdfium_page_count
 from core.utils.child_process import kill_process_group, tie_to_parent
 from core.utils.logging import get_logger
 from core.utils.process_limits import apply_parse_memory_limit
@@ -62,11 +62,10 @@ def converter_config(config: Any) -> dict[str, Any]:
 
 
 def page_count(file_path: str) -> int:
-    pdf = pypdfium2.PdfDocument(file_path)
-    try:
-        return len(pdf)
-    finally:
-        pdf.close()
+    """Raises ``InvalidDocumentError`` for a file pdfium cannot open, which
+    Marker could not parse either: before a slot is taken and outside the
+    retries, since the same bytes fail the same way every time."""
+    return pdfium_page_count(file_path)
 
 
 def create_chunks(page_count: int, chunk_size: int) -> list[tuple[list[int], str]]:

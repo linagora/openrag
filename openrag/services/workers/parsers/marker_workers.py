@@ -3,6 +3,7 @@ import os
 import re
 import threading
 import time
+from pathlib import Path
 
 import ray
 import torch
@@ -16,10 +17,11 @@ from core.models.document import (
     ProcessedDocument,
     TextBlock,
 )
+from core.utils.exceptions import InvalidDocumentError
 from core.utils.logging import get_logger
 from ray.exceptions import TaskCancelledError
 
-from ..ray_utils import call_ray_actor_with_timeout, caused_by, retry_with_backoff
+from ..ray_utils import call_ray_actor_with_timeout, caused_by, find_cause, retry_with_backoff
 from . import marker_runtime
 from .marker_runtime import (
     _MAX_PDF_PAGES,
@@ -274,7 +276,7 @@ class MarkerPool:
         return await call_ray_actor_with_timeout(
             actor.process_pdf.remote(file_path, page_range=page_range, slot=slot),
             timeout=self.config.loader.marker_timeout,
-            task_description=f"MarkerPool PDF {label} ({file_path})",
+            task_description=f"MarkerPool PDF {label} ({Path(file_path).name})",
         )
 
     async def _recycle_and_release(self, worker, label: str):
@@ -378,7 +380,7 @@ class MarkerPool:
                 attempt,
                 max_retries=self.config.loader.marker_max_task_retry,
                 base_delay=self.config.loader.marker_retry_base_delay,
-                task_description=f"MarkerPool PDF {label} ({file_path})",
+                task_description=f"MarkerPool PDF {label} ({Path(file_path).name})",
                 # A chunk over the ceiling is over it again every time, so retrying
                 # costs ~4x the parse plus backoff and ends with the same error.
                 no_retry=(MemoryError,),
@@ -395,7 +397,8 @@ class MarkerPool:
     async def process_pdf(self, file_path: str):
         chunk_size = self.config.loader.marker_chunk_size
 
-        total_pages = self._get_page_count(file_path)
+        # Off the loop, which every other chunk's bookkeeping runs on.
+        total_pages = await asyncio.to_thread(self._get_page_count, file_path)
         if _MAX_PDF_PAGES > 0 and total_pages > _MAX_PDF_PAGES:
             self.logger.warning(
                 f"PDF has {total_pages} pages; processing only the first {_MAX_PDF_PAGES} (max page cap)"
@@ -472,9 +475,16 @@ class RayMarkerConversion:
             return await call_ray_actor_with_timeout(
                 pool.process_pdf.remote(file_path),
                 timeout=self.config.loader.marker_timeout,
-                task_description=f"MarkerLoader PDF loading ({file_path})",
+                # The name, not the path: this ends up in the task's error.
+                task_description=f"MarkerLoader PDF loading ({Path(file_path).name})",
             )
         except Exception as exc:
+            # The pool found the file unreadable. Raise that error itself, not
+            # the Ray wrapper around it: a RuntimeError a client cannot tell from
+            # an outage, which re-sending the same bytes would never get past.
+            invalid = find_cause(exc, InvalidDocumentError)
+            if invalid is not None:
+                raise InvalidDocumentError(invalid.message, code=invalid.code) from exc
             # The pool raises MemoryError itself, but it reaches here wrapped in
             # the Ray error: raise the type the conversion promises.
             if not caused_by(exc, MemoryError):
@@ -565,10 +575,14 @@ class MarkerLoader(BasePooledParser):
         try:
             markdown, images = await self._convert_pdf(file_path)
             if not markdown:
-                raise RuntimeError(f"Conversion failed for {file_path}")
+                raise RuntimeError("Marker returned no Markdown for this PDF.")
             duration = time.time() - start
             logger.info(f"Processed {file_path} in {duration:.2f}s")
             return markdown, images or {}
+        except InvalidDocumentError:
+            # The file's outcome, not an error of the parser: the task's failure
+            # report logs it, without a traceback.
+            raise
         except Exception:
             logger.exception("Error in MarkerLoader.parse", path=file_path)
             raise
