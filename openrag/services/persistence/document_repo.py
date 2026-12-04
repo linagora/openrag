@@ -31,7 +31,13 @@ from core.config.model_endpoints import DEFAULT_ENDPOINT_ALIAS, embedder_fingerp
 from core.models.catalog import INDEXING_CONTENT_CLAIM_TOKEN_PREFIX, DocumentRecord, DocumentStatus
 from core.ports.document_repo import ContentClaimLease, DocumentRepository, IndexedCorpusState
 from core.utils.consts import is_reserved_partition_name
-from core.utils.exceptions import ConflictError, FileFenceLostError, OpenRAGError, ValidationError
+from core.utils.exceptions import (
+    CatalogWriteNotStartedError,
+    ConflictError,
+    FileFenceLostError,
+    OpenRAGError,
+    ValidationError,
+)
 from core.utils.logging import get_logger
 from services.persistence.file_count import decrement_file_counts
 
@@ -58,6 +64,27 @@ _LOCK_EMBEDDER_ENDPOINT_SQL = """
     WHERE model_type = 'embedder' AND (name = $1 OR ($1 = $2 AND is_default))
     FOR SHARE
     """
+
+
+class _BeforeTheWrite:
+    """Enter what a write needs before its transaction begins (a connection, the BEGIN).
+
+    A failure to enter it raises :class:`CatalogWriteNotStartedError` from the
+    error, since nothing is written yet. Leaving it is left to the wrapped
+    context: the COMMIT, a rollback, the release of the connection.
+    """
+
+    def __init__(self, context: Any) -> None:
+        self._context = context
+
+    async def __aenter__(self) -> Any:
+        try:
+            return await self._context.__aenter__()
+        except Exception as exc:
+            raise CatalogWriteNotStartedError("The catalog could not be reached to begin the write.") from exc
+
+    async def __aexit__(self, *exc_info: Any) -> Any:
+        return await self._context.__aexit__(*exc_info)
 
 
 async def _require_file_fence(conn: asyncpg.Connection, partition: str, file_id: str, holder_id: str) -> None:
@@ -716,9 +743,13 @@ class PgDocumentRepository(DocumentRepository):
         operation that took one. The insert then refuses with
         :class:`FileFenceLostError` unless that holder still holds it, checked
         in the same transaction. ``None`` writes without the check.
+
+        A failure to get a connection or to BEGIN raises
+        :class:`CatalogWriteNotStartedError`: a caller can then tell that
+        nothing was written from a connection lost at the COMMIT.
         """
-        async with self.pool.acquire() as conn:
-            async with conn.transaction():
+        async with _BeforeTheWrite(self.pool.acquire()) as conn:
+            async with _BeforeTheWrite(conn.transaction()):
                 if fence_holder_id is not None:
                     await _require_file_fence(conn, partition, file_id, fence_holder_id)
                 existing = await conn.fetchval(

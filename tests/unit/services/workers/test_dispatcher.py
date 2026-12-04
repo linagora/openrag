@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import socket
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -11,6 +10,7 @@ import asyncpg
 import pytest
 from core.utils import object_keys
 from core.utils.exceptions import (
+    CatalogWriteNotStartedError,
     DocumentNotFoundError,
     FileFenceLostError,
     InvalidObjectKeyError,
@@ -4039,19 +4039,13 @@ _CATALOG_WROTE_NOTHING = {
     "serialization": asyncpg.SerializationError("could not serialize access due to concurrent update"),
     "deadlock": asyncpg.DeadlockDetectedError("deadlock detected"),
     "argument-not-encodable": asyncpg.DataError("invalid input for query argument $3: {...}"),
-    "nul-in-json": asyncpg.UntranslatableCharacterError("unsupported Unicode escape sequence"),
+    "nul-in-jsonb": asyncpg.UntranslatableCharacterError("unsupported Unicode escape sequence"),
     "schema-behind-the-code": asyncpg.UndefinedColumnError('column "chunk_count" does not exist'),
     "no-privilege": asyncpg.InsufficientPrivilegeError("permission denied for table files"),
     "no-owner-for-a-new-partition": ValueError("Cannot auto-create a partition without a user_id"),
     "argument": TypeError("add_file_to_partition() got an unexpected keyword argument"),
-    "connection-refused": ConnectionRefusedError("Connect call failed ('127.0.0.1', 5432)"),
-    "host-not-resolved": socket.gaierror(-2, "Name or service not known"),
-    "cannot-establish": asyncpg.ClientCannotConnectError("could not establish a connection"),
-    "rejected": asyncpg.ConnectionRejectionError("connection rejected"),
-    "bad-password": asyncpg.InvalidPasswordError('password authentication failed for user "openrag"'),
-    "no-database": asyncpg.InvalidCatalogNameError('database "openrag" does not exist'),
-    "too-many-connections": asyncpg.TooManyConnectionsError("sorry, too many clients already"),
-    "starting-up": asyncpg.CannotConnectNowError("the database system is starting up"),
+    # No connection, or no BEGIN: the repository marks those.
+    "not-started": CatalogWriteNotStartedError("The catalog could not be reached to begin the write."),
 }
 
 

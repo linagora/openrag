@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import socket
 import traceback
 import uuid
 from collections.abc import Mapping
@@ -27,6 +26,7 @@ from core.utils import object_keys
 from core.utils.consts import is_internal_metadata_key, strip_internal_metadata
 from core.utils.error_summary import extract_task_error_reason, failure_reason_from_exception
 from core.utils.exceptions import (
+    CatalogWriteNotStartedError,
     ConflictError,
     DocumentNotFoundError,
     ObjectNotFoundError,
@@ -1344,43 +1344,39 @@ def _is_legacy_require_existing_partition_rejection(exc: BaseException) -> bool:
 # SQLSTATE classes that prove the transaction rolled back. 22 (data, an
 # argument asyncpg can't encode included), 23 (a constraint, such as another
 # writer's row under the same id) and 42 (an undefined column, a missing
-# privilege) come from a statement, never from the COMMIT, which runs none of
-# ours: the schema defers no constraint and no trigger. 40 (a serialization
+# privilege) come from a statement, which aborts the transaction. The COMMIT
+# raises none of them, as the schema defers no constraint and no trigger, and
+# neither does the reset the pool runs once the connection is released
+# (advisory unlock, CLOSE ALL, UNLISTEN, RESET ALL). 40 (a serialization
 # failure, a deadlock) comes once Postgres has rolled back, at the COMMIT too.
 # Not 40003, "statement completion unknown".
 _ROLLED_BACK_SQLSTATE_CLASSES = frozenset({"22", "23", "40", "42"})
 _COMPLETION_UNKNOWN_SQLSTATE = "40003"
-# Those of a connection that never opened, so no transaction began: bad
-# credentials (28), no such database (3D), cannot establish or rejected (08001,
-# 08004), too many connections (53300), starting up or shutting down (57P03).
-_NO_CONNECTION_SQLSTATE_CLASSES = frozenset({"28", "3D"})
-_NO_CONNECTION_SQLSTATES = frozenset({"08001", "08004", "53300", "57P03"})
 
 
 def _catalog_wrote_nothing(exc: BaseException) -> bool:
     """Whether a catalog write failed in a way that proves it wrote nothing.
 
+    - ``CatalogWriteNotStartedError``: no connection, or no BEGIN.
     - A refusal of the catalog's own, a 4xx raised inside the transaction:
       reserved partition name 400, quota 403, fence lost 409, embedder changed 409.
-    - A database error of a rolled-back or no-connection SQLSTATE above.
+    - A database error of a rolled-back SQLSTATE above.
     - A ``ValueError`` or ``TypeError``: the repository's own checks and a
       call it can't take raise them, and a COMMIT never does.
-    - A connection refused, or a host name not resolved: no connection opened.
 
     Anything else may come once the COMMIT is applied: a connection lost or
-    timed out, and a 5xx even as an ``OpenRAGError`` (a lost connection wrapped
-    as a ``PostgresError``, a ``ServiceUnavailableError``). A pooled connection
-    found closed at BEGIN fails as one lost at the COMMIT does, so it counts as
-    one too.
+    timed out once the transaction began, and a 5xx even as an
+    ``OpenRAGError`` (a lost connection wrapped as a ``PostgresError``, a
+    ``ServiceUnavailableError``).
     """
+    if isinstance(exc, CatalogWriteNotStartedError):
+        return True
     if isinstance(exc, OpenRAGError):
         return 400 <= exc.status_code < 500
     sqlstate = getattr(exc, "sqlstate", None)
     if isinstance(sqlstate, str):
-        if sqlstate[:2] in _ROLLED_BACK_SQLSTATE_CLASSES:
-            return sqlstate != _COMPLETION_UNKNOWN_SQLSTATE
-        return sqlstate[:2] in _NO_CONNECTION_SQLSTATE_CLASSES or sqlstate in _NO_CONNECTION_SQLSTATES
-    return isinstance(exc, ValueError | TypeError | ConnectionRefusedError | socket.gaierror)
+        return sqlstate[:2] in _ROLLED_BACK_SQLSTATE_CLASSES and sqlstate != _COMPLETION_UNKNOWN_SQLSTATE
+    return isinstance(exc, ValueError | TypeError)
 
 
 def _exception_chain(exc: BaseException):

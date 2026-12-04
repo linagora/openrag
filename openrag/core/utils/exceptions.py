@@ -339,6 +339,17 @@ class ServiceUnavailableError(OpenRAGError):
         super().__init__(message, code=code, status_code=status_code, **kwargs)
 
 
+class CatalogWriteNotStartedError(ServiceUnavailableError):
+    """A catalog write that failed before its transaction began: no connection, or no BEGIN.
+
+    Nothing was written, which the bare driver error doesn't say: a connection
+    lost at the COMMIT raises the same one. Raised only before the BEGIN.
+    """
+
+    def __init__(self, message: str, **kwargs):
+        super().__init__(message, code="CATALOG_UNAVAILABLE", **kwargs)
+
+
 class CircuitBreakerOpenError(ServiceUnavailableError):
     """Circuit breaker is open. Maps to HTTP 503."""
 
