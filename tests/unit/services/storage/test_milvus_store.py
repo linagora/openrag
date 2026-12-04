@@ -1611,6 +1611,94 @@ class TestCollectionArgDiscipline:
             await store.delete_by_filter({"expr": tautology})
 
 
+class TestQueueAttemptVisibility:
+    @pytest.mark.asyncio
+    async def test_public_chunk_queries_hide_staged_rows_but_retain_legacy_rows(self, store: MilvusVectorStore) -> None:
+        store._queue_staging_enabled = True
+        store._iter_query = MagicMock(return_value=[])
+
+        await store.query_chunks_by_filter(
+            "default",
+            {"partition": "tenant-a", "file_id": "file-1", "expr": 'text != "" or text == "x"'},
+            output_fields=["text"],
+        )
+
+        expr = store._iter_query.call_args.args[0]
+        assert 'partition == "tenant-a"' in expr
+        assert 'file_id == "file-1"' in expr
+        assert "_openrag_indexing_visible == true" in expr
+        assert "_openrag_indexing_visible is null" in expr
+        assert '(text != "" or text == "x")' in expr
+
+    @pytest.mark.asyncio
+    async def test_staged_attempt_publication_is_exact_and_partial(self, store: MilvusVectorStore) -> None:
+        store._iter_query = MagicMock(return_value=[{"_id": 17}, {"_id": 23}])
+        store._async_client.upsert = AsyncMock(return_value={"upsert_count": 2})
+        store._server_preserves_dynamic_int64 = AsyncMock(return_value=True)
+
+        written = await store.publish_staged_attempt(
+            partition="tenant-a",
+            file_id="file-1",
+            task_id="job-1",
+            attempt=4,
+        )
+
+        expr = store._iter_query.call_args.args[0]
+        assert 'partition == "tenant-a"' in expr
+        assert 'file_id == "file-1"' in expr
+        assert '_openrag_indexing_task_id == "job-1"' in expr
+        assert "_openrag_indexing_attempt == 4" in expr
+        assert "_openrag_indexing_visible == false" in expr
+        assert "_openrag_indexing_visible is null" not in expr
+        store._async_client.upsert.assert_awaited_once()
+        assert store._async_client.upsert.await_args.kwargs["data"] == [
+            {"_id": 17, "_openrag_indexing_visible": True},
+            {"_id": 23, "_openrag_indexing_visible": True},
+        ]
+        assert store._async_client.upsert.await_args.kwargs["partial_update"] is True
+        assert written == 2
+
+    @pytest.mark.asyncio
+    async def test_staged_attempt_publication_rejects_unsafe_milvus_build(self, store: MilvusVectorStore) -> None:
+        store._iter_query = MagicMock(return_value=[{"_id": 17}])
+        store._async_client.upsert = AsyncMock()
+        store._server_preserves_dynamic_int64 = AsyncMock(return_value=False)
+
+        with pytest.raises(VDBInsertError, match="requires Milvus 3.0.5"):
+            await store.publish_staged_attempt(partition="tenant-a", file_id="file-1", task_id="job-1", attempt=4)
+
+        store._async_client.upsert.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_cleanup_id_lookup_includes_hidden_queue_rows(self, store: MilvusVectorStore) -> None:
+        store._iter_query = MagicMock(return_value=[{"_id": 17}])
+
+        ids = await store.query_ids_by_filter(
+            "default",
+            {"partition": "tenant-a", "file_id": "file-1"},
+        )
+
+        assert ids == ["17"]
+        assert "_openrag_indexing_visible" not in store._iter_query.call_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_cleanup_filters_include_hidden_queue_rows(self, store: MilvusVectorStore) -> None:
+        store._async_client.delete = AsyncMock(return_value={"delete_count": 1})
+
+        await store.delete_by_filter(
+            {
+                "partition": "tenant-a",
+                "file_id": "file-1",
+                "_openrag_indexing_task_id": "job-1",
+                "_openrag_indexing_attempt": 4,
+            }
+        )
+
+        expr = store._async_client.delete.await_args.kwargs["filter"]
+        assert "_openrag_indexing_attempt == 4" in expr
+        assert "_openrag_indexing_visible" not in expr
+
+
 # ---------------------------------------------------------------------------
 # Writes in batches
 # ---------------------------------------------------------------------------
@@ -2229,6 +2317,7 @@ class TestHybridDispatch:
         assert "radius" not in diagnostic_calls[0].kwargs["search_params"]["params"]
         assert "radius" in diagnostic_calls[3].kwargs["search_params"]["params"]
         for call in diagnostic_calls:
+            assert "_openrag_indexing_visible" not in call.kwargs["filter"]
             assert 'partition in ["allowed"]' in call.kwargs["filter"]
             assert "forbidden" not in call.kwargs["filter"]
             assert call.kwargs["output_fields"] == ["file_id", "partition"]
@@ -2566,7 +2655,7 @@ class TestHybridDispatch:
         assert store._async_client.search.await_count == 2  # type: ignore[attr-defined]
         logger.bind.assert_called_once_with(
             collection_name="test_collection",
-            filter='partition == "empty"',
+            filter=store._build_visible_filter_expr({"partition": "empty"}),
             reason="empty_ann_result",
             error_code=5,
         )
@@ -2594,7 +2683,7 @@ class TestHybridDispatch:
         store._client.has_collection.assert_called_once_with("test_collection")  # type: ignore[attr-defined]
         logger.bind.assert_called_once_with(
             collection_name="test_collection",
-            filter='partition == "default"',
+            filter=store._build_visible_filter_expr({"partition": "default"}),
             reason="missing_collection",
             error_code=100,
         )

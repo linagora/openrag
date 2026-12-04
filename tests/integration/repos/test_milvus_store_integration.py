@@ -208,13 +208,14 @@ def hybrid_store(
 def dense_only_store(
     _live_milvus: None,
     dense_only_config: VectorDBConfig,
+    request: pytest.FixtureRequest,
 ) -> Iterator[MilvusVectorStore]:
     """A real dense-only store (no ``sparse`` field) on a fresh collection.
 
     Mirrors :func:`hybrid_store` but with ``hybrid_search=False`` so
     ``search()`` exercises the dense dispatch branch end-to-end.
     """
-    store = MilvusVectorStore(dense_only_config)
+    store = MilvusVectorStore(dense_only_config, queue_staging_enabled=getattr(request, "param", False))
     try:
         yield store
     finally:
@@ -617,3 +618,179 @@ class TestDropAndDelete:
         assert deleted >= 0
         remaining = await hybrid_store.query_ids_by_filter(hybrid_store._collection_name, {"partition": "p1"})
         assert remaining == []
+
+
+@pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.parametrize(
+    "interrupt_at", ["before_commit", "commit_ack", "commit_ack_readback_unavailable", "after_publish", "after_delete"]
+)
+@pytest.mark.parametrize("dense_only_store", [True], indirect=True)
+@pytest.mark.parametrize("claim_limit", [1, 2], ids=["solo", "shared"])
+async def test_queue_recovers_committed_revision_with_real_stores(
+    dense_only_store,
+    postgres_store,
+    monkeypatch,
+    tmp_path,
+    interrupt_at,
+    claim_limit,
+):
+    from unittest.mock import MagicMock
+
+    from core.models.catalog import IndexationJob
+    from core.utils.consts import INDEXING_VISIBLE_METADATA_KEY
+    from core.utils.exceptions import FileFenceLostError
+    from services.workers.indexer_actor import IndexerWorker
+    from services.workers.pipeline_builder import REPLACE_OLD_CHUNK_COLLECTION_ROW_KEY, REPLACE_OLD_CHUNK_IDS_ROW_KEY
+    from services.workers.stages.store import INDEXING_ATTEMPT_METADATA_KEY, INDEXING_TASK_ID_METADATA_KEY
+
+    from .test_file_quota_reservations import _create_user
+
+    vectors = dense_only_store
+    await vectors.initialize(_EMBEDDING_DIM, _FIELD)
+    catalog = postgres_store.document_repo
+    jobs = postgres_store.job_repo
+    partition, file_id = "queue-publication", "file"
+    await postgres_store.partition_repo.create_partition(partition)
+    user_id = await _create_user(postgres_store, file_quota=2)
+    replacement = interrupt_at in {"after_publish", "after_delete"}
+    filters = {"partition": partition, "file_id": file_id}
+    if replacement:
+        await catalog.add_file_to_partition(file_id=file_id, partition=partition, user_id=user_id, file_metadata={})
+        await vectors.upsert([_chunk("old revision", partition, 0.1, document_id=file_id)], vector_field=_FIELD)
+    old_ids = await vectors.query_ids_by_filter("default", filters)
+    job = IndexationJob(
+        partition=partition, file_id=file_id, user_id=user_id, lane="cpu", object_key="uploads/file", max_attempts=2
+    )
+    await jobs.enqueue(job, default_quota=-1, replace=replacement)
+    [first] = await jobs.claim_jobs(lanes=["cpu"], limit=claim_limit, owner="first", lease_seconds=90)
+
+    await vectors.upsert(
+        [
+            _chunk(
+                "new revision",
+                partition,
+                0.2,
+                document_id=file_id,
+                **{
+                    INDEXING_TASK_ID_METADATA_KEY: job.id,
+                    INDEXING_ATTEMPT_METADATA_KEY: first.attempt,
+                    INDEXING_VISIBLE_METADATA_KEY: False,
+                    "external_id": 2**53 + 1,
+                },
+            )
+        ],
+        vector_field=_FIELD,
+    )
+
+    async def visible_texts():
+        return {row["text"] for row in await vectors.query_chunks_by_filter("default", filters)}
+
+    assert await visible_texts() == ({"old revision"} if replacement else set())
+    pipeline = MagicMock()
+    pipeline.run = AsyncMock(
+        return_value={
+            "stored_count": 1,
+            "stage": "stored",
+            REPLACE_OLD_CHUNK_IDS_ROW_KEY: old_ids,
+            REPLACE_OLD_CHUNK_COLLECTION_ROW_KEY: "default",
+        }
+    )
+    tsm = MagicMock()
+    tsm.set_state.remote = AsyncMock(return_value=None)
+    tsm.set_failed_if_not_cancelled.remote = AsyncMock(return_value=True)
+    worker = IndexerWorker(
+        pipeline=pipeline, task_state_manager=tsm, document_repo=catalog, vector_store=vectors, job_repo=jobs
+    )
+    source = tmp_path / "source.txt"
+    source.write_text("test revision")
+    request = {
+        "task_id": job.id,
+        "path": str(source),
+        "partition": partition,
+        "metadata": {"file_id": file_id},
+        "user": {"id": user_id},
+        "replace": replacement,
+        "fence_holder_id": job.id,
+    }
+
+    async def publish_then_interrupt(**kwargs):
+        await original_publish(**kwargs)
+        raise ConnectionError("interrupted after vector publication")
+
+    async def delete_then_interrupt(*args, **kwargs):
+        await original_delete(*args, **kwargs)
+        raise ConnectionError("interrupted before acknowledging vector deletion")
+
+    async def commit_then_interrupt(**kwargs):
+        if interrupt_at != "before_commit":
+            await original_add(**kwargs)
+        raise ConnectionError("catalog connection interrupted")
+
+    original_add = catalog.add_file_to_partition
+    original_publish = vectors.publish_staged_attempt
+    original_delete = vectors.delete
+    with monkeypatch.context() as faults:
+        if not replacement:
+            faults.setattr(catalog, "add_file_to_partition", commit_then_interrupt)
+            if interrupt_at == "commit_ack_readback_unavailable":
+                faults.setattr(catalog, "queue_catalog_write_committed", AsyncMock(side_effect=ConnectionError()))
+        elif interrupt_at == "after_publish":
+            faults.setattr(vectors, "publish_staged_attempt", publish_then_interrupt)
+        else:
+            faults.setattr(vectors, "delete", delete_then_interrupt)
+
+        with pytest.raises(ConnectionError):
+            await worker.process_file(**request, queue_attempt=first.attempt, queue_owner="first")
+
+    if interrupt_at == "before_commit":
+        tsm.set_failed_if_not_cancelled.remote.assert_awaited_once()
+        assert await vectors.query_ids_by_filter("default", filters) == []
+        assert (await jobs.get_job(job.id)).status.value == "FAILED"
+        return
+
+    tsm.set_failed_if_not_cancelled.remote.assert_not_called()
+    if not replacement:
+        assert await visible_texts() == set()
+        assert len(await vectors.query_ids_by_filter("default", filters)) == 1
+    assert not await jobs.settle_job(job_id=job.id, attempt=first.attempt, owner="first", status="FAILED")
+    await postgres_store.pool.execute(
+        """
+        UPDATE jobs SET cancel_requested = true, lease_expires_at = clock_timestamp() - interval '1 second'
+        WHERE id = $1
+        """,
+        job.id,
+    )
+    assert (await jobs.sweep_queue_jobs()).requeued == 1
+
+    # A replacement submission is allowed to wait, but cannot take the fence
+    # or cancel finalization of the already committed revision.
+    newer = job.model_copy(update={"id": "newer-queue-publication"})
+    await jobs.enqueue(newer, default_quota=-1, replace=True)
+    assert (await jobs.get_job(job.id)).status.value == "QUEUED"
+    await postgres_store.pool.execute("UPDATE jobs SET available_at = clock_timestamp() WHERE id = $1", job.id)
+    [recovered] = await jobs.claim_jobs(lanes=["cpu"], limit=1, owner="recovery", lease_seconds=90)
+    assert recovered.id == job.id
+    assert recovered.retries_used == int(first.run_alone)
+    assert recovered.run_alone
+    assert not await jobs.settle_job(job_id=job.id, attempt=first.attempt, owner="first", status="FAILED")
+    source.unlink()
+    tsm.set_state.remote.return_value = False
+    result = await worker.process_file(**request, queue_attempt=recovered.attempt, queue_owner="recovery")
+
+    assert result["stage"] == "catalog_recovered"
+    pipeline.run.assert_awaited_once()
+    assert await visible_texts() == {"new revision"}
+    [published] = await vectors.query_chunks_by_filter("default", {**filters, "external_id": 2**53 + 1})
+    assert published["text"] == "new revision"
+    assert len(await vectors.query_ids_by_filter("default", filters)) == 1
+    assert await catalog.get_pending_queue_vector_cleanups(job_id=job.id, attempt=first.attempt) == []
+    assert (await jobs.get_job(job.id)).status.value == "COMPLETED"
+    assert (await jobs.sweep_queue_jobs()).requeued == 0
+
+    [newer_claim] = await jobs.claim_jobs(lanes=["cpu"], limit=1, owner="newer", lease_seconds=90)
+    assert newer_claim.id == newer.id
+    with pytest.raises(FileFenceLostError):
+        await worker.process_file(**request, queue_attempt=recovered.attempt, queue_owner="recovery")
+    hits = await vectors.search(_embedding(0.2), filters=filters, top_k=10, vector_field=_FIELD)
+    assert [hit["text"] for hit in hits] == ["new revision"]
+    tsm.set_failed_if_not_cancelled.remote.assert_not_called()

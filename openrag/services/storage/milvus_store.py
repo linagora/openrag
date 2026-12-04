@@ -53,6 +53,7 @@ from core.config.infrastructure import VectorDBConfig
 from core.models.chunk import Chunk
 from core.models.retrieval_trace import RemovalReasonCode, TraceCandidate, TraceRemovalReason
 from core.retrieval.trace import TRACE_FILE_SCOPE_KIND_KEY, RetrievalTraceBuilder, candidates_from_chunks
+from core.utils.consts import INDEXING_VISIBLE_METADATA_KEY
 from core.utils.exceptions import (
     UnexpectedVDBError,
     VDBConnectionError,
@@ -62,6 +63,7 @@ from core.utils.exceptions import (
     VDBInsertError,
     VDBSchemaMigrationRequiredError,
     VDBSearchError,
+    VDBUnavailableError,
 )
 from core.utils.logging import get_logger
 from core.vector_stores import VectorStore
@@ -79,6 +81,15 @@ from pymilvus import (
 from pymilvus.client.entity_helper import convert_to_json
 
 logger = get_logger()
+
+
+def _is_milvus_rate_limit(error: MilvusException) -> bool:
+    """Recognize Milvus's typed write throttling without matching its message."""
+    for code in (getattr(error, "code", None), getattr(error, "compatible_code", None)):
+        if getattr(code, "value", code) == 8:
+            return True
+    return False
+
 
 # ---------------------------------------------------------------------------
 # Module constants — lifted verbatim from the legacy MilvusDB so the schema
@@ -115,6 +126,8 @@ PROTECTED_DYNAMIC_KEYS = frozenset(
         "next_section_id",
         "chunk_type",
         "_openrag_indexing_task_id",
+        "_openrag_indexing_attempt",
+        INDEXING_VISIBLE_METADATA_KEY,
         "indexed_at",
         "created_at",
         "updated_at",
@@ -710,8 +723,9 @@ class MilvusVectorStore(VectorStore):
     argument so the schema does not need to import the embedder.
     """
 
-    def __init__(self, config: VectorDBConfig) -> None:
+    def __init__(self, config: VectorDBConfig, *, queue_staging_enabled: bool = False) -> None:
         self._config = config
+        self._queue_staging_enabled = queue_staging_enabled
         self._collection_name = config.collection_name
         self._hybrid = config.hybrid_search
         self._uri = f"http://{config.host}:{config.port}"
@@ -1324,6 +1338,16 @@ class MilvusVectorStore(VectorStore):
         # another tenant's chunks.
         return " and ".join(f"({part})" for part in parts)
 
+    def _build_visible_filter_expr(self, filters: dict[str, Any] | None) -> str:
+        """Hide staged attempts when the caller uses queue-backed indexing."""
+        if not self._queue_staging_enabled:
+            return self._build_filter_expr(filters)
+        visible = f"({INDEXING_VISIBLE_METADATA_KEY} == true or {INDEXING_VISIBLE_METADATA_KEY} is null)"
+        merged = dict(filters or {})
+        existing_expr = merged.pop("expr", None)
+        merged["expr"] = f"({existing_expr}) and {visible}" if existing_expr else visible
+        return self._build_filter_expr(merged)
+
     # ------------------------------------------------------------------
     # Sync paginated query helper (Milvus 3.0 query_iterator is sync-only)
     # ------------------------------------------------------------------
@@ -1388,6 +1412,7 @@ class MilvusVectorStore(VectorStore):
             filter=expr,
             batch_size=batch_size,
             output_fields=output_fields,
+            timeout=self._timeout,
         )
         out: list[dict[str, Any]] = []
         try:
@@ -1578,7 +1603,8 @@ class MilvusVectorStore(VectorStore):
                     )
                 )
             except MilvusException as e:
-                raise VDBInsertError(
+                error_type = VDBUnavailableError if _is_milvus_rate_limit(e) else VDBInsertError
+                raise error_type(
                     f"Milvus {operation} failed{where}: {e!s}",
                     collection_name=self._collection_name,
                 ) from e
@@ -1923,7 +1949,7 @@ class MilvusVectorStore(VectorStore):
         """Run opt-in ANN legs after production ordering is already fixed."""
         scope_filters, file_scope, file_scope_kind = self._scope_relaxed_diagnostic_filters(filters)
         temporal_filters, temporal_relaxed = self._temporal_relaxed_diagnostic_filters(filters)
-        expr = self._build_filter_expr(filters)
+        expr = self._build_visible_filter_expr(filters)
         calls = [
             self._diagnostic_search(
                 data=[embedding],
@@ -1960,7 +1986,7 @@ class MilvusVectorStore(VectorStore):
                     anns_field=vector_field,
                     search_params=self._dense_search_params(similarity_threshold),
                     top_k=top_k,
-                    expr=self._build_filter_expr(scope_filters),
+                    expr=self._build_visible_filter_expr(scope_filters),
                     score_name="dense",
                     candidate_limit=trace.candidate_capacity_for_stage("dense_before_threshold"),
                 )
@@ -1972,7 +1998,7 @@ class MilvusVectorStore(VectorStore):
                     anns_field=vector_field,
                     search_params=self._dense_search_params(similarity_threshold),
                     top_k=top_k,
-                    expr=self._build_filter_expr(temporal_filters),
+                    expr=self._build_visible_filter_expr(temporal_filters),
                     score_name="dense",
                     candidate_limit=trace.candidate_capacity_for_stage("dense_before_threshold"),
                 )
@@ -2076,7 +2102,7 @@ class MilvusVectorStore(VectorStore):
                 anns_field=vector_field,
                 search_params=self._dense_search_params(None),
                 top_k=top_k,
-                expr=self._build_filter_expr(filters),
+                expr=self._build_visible_filter_expr(filters),
                 score_name="dense",
                 candidate_limit=trace.candidate_capacity_for_stage("dense_before_threshold"),
             )
@@ -2089,7 +2115,7 @@ class MilvusVectorStore(VectorStore):
                     anns_field=vector_field,
                     search_params=self._dense_search_params(similarity_threshold),
                     top_k=top_k,
-                    expr=self._build_filter_expr(scope_filters),
+                    expr=self._build_visible_filter_expr(scope_filters),
                     score_name="dense",
                     candidate_limit=trace.candidate_capacity_for_stage("dense_before_threshold"),
                 )
@@ -2101,7 +2127,7 @@ class MilvusVectorStore(VectorStore):
                     anns_field=vector_field,
                     search_params=self._dense_search_params(similarity_threshold),
                     top_k=top_k,
-                    expr=self._build_filter_expr(temporal_filters),
+                    expr=self._build_visible_filter_expr(temporal_filters),
                     score_name="dense",
                     candidate_limit=trace.candidate_capacity_for_stage("dense_before_threshold"),
                 )
@@ -2395,7 +2421,7 @@ class MilvusVectorStore(VectorStore):
         legacy MilvusDB.
         """
         self._resolve_collection(collection)
-        expr = self._build_filter_expr(filters)
+        expr = self._build_visible_filter_expr(filters)
 
         try:
             response = await self._async_client.search(
@@ -2450,7 +2476,7 @@ class MilvusVectorStore(VectorStore):
                 "query_text for the server-side BM25 leg; got None.",
                 collection_name=self._collection_name,
             )
-        expr = self._build_filter_expr(filters)
+        expr = self._build_visible_filter_expr(filters)
 
         dense_req = AnnSearchRequest(
             data=[embedding],
@@ -2644,7 +2670,8 @@ class MilvusVectorStore(VectorStore):
             if rounded and await self._server_preserves_dynamic_int64():
                 rounded.clear()
         except MilvusException as e:
-            raise VDBInsertError(
+            error_type = VDBUnavailableError if _is_milvus_rate_limit(e) else VDBInsertError
+            raise error_type(
                 f"Milvus partial upsert into `{field}` failed: {e!s}",
                 collection_name=self._collection_name,
             ) from e
@@ -2749,7 +2776,8 @@ class MilvusVectorStore(VectorStore):
         try:
             await asyncio.to_thread(self._client.flush, self._collection_name)
         except MilvusException as e:
-            raise VDBInsertError(f"Milvus flush failed: {e!s}", collection_name=self._collection_name) from e
+            error_type = VDBUnavailableError if _is_milvus_rate_limit(e) else VDBInsertError
+            raise error_type(f"Milvus flush failed: {e!s}", collection_name=self._collection_name) from e
         dimension = await self.vector_dimension(field)
         if not dimension:
             return
@@ -2956,6 +2984,7 @@ class MilvusVectorStore(VectorStore):
                 a tautological raw expression such as ``"1==1"``/``"true"``
                 that would wipe the collection.
         """
+        # Cleanup must include hidden rows left by a failed or stale attempt.
         expr = self._build_filter_expr(filters)
         normalized = "".join(expr.lower().split()) if expr else ""
         if not expr or normalized in self._TAUTOLOGICAL_EXPRS:
@@ -3045,9 +3074,53 @@ class MilvusVectorStore(VectorStore):
         for round-trip with :class:`Chunk`.
         """
         self._resolve_collection(collection)
+        # This is used by cleanup and replacement bookkeeping, which must see
+        # hidden vectors so they cannot become orphaned.
         expr = self._build_filter_expr(filters)
         rows = await asyncio.to_thread(self._iter_query, expr, ["_id"])
         return [self._milvus_id_to_str(r["_id"]) for r in rows if "_id" in r]
+
+    async def publish_staged_attempt(
+        self,
+        *,
+        partition: str,
+        file_id: str,
+        task_id: str,
+        attempt: int,
+        collection: str = "default",
+    ) -> int:
+        """Publish only rows already written by one queue attempt.
+
+        Publication requires a Milvus build that preserves dynamic int64 metadata
+        during partial upserts. The caller must hold the live PostgreSQL file
+        fence for the current queue attempt while this runs.
+        """
+        self._resolve_collection(collection)
+        filters = {
+            "partition": partition,
+            "file_id": file_id,
+            "_openrag_indexing_task_id": task_id,
+            "_openrag_indexing_attempt": attempt,
+            INDEXING_VISIBLE_METADATA_KEY: False,
+        }
+        expr = self._build_filter_expr(filters)
+        rows = await asyncio.to_thread(self._iter_query, expr, ["_id"])
+        updates = [{"_id": row["_id"], INDEXING_VISIBLE_METADATA_KEY: True} for row in rows if "_id" in row]
+        if not updates:
+            return 0
+        if not await self._server_preserves_dynamic_int64():
+            raise VDBInsertError(
+                "Staged queue publication requires Milvus 3.0.5 or a verified compatible build.",
+                collection_name=self._collection_name,
+            )
+        batches = await self._prepare_batches(lambda _: updates)
+        return await self._write_in_batches(
+            self._async_client.upsert,
+            batches,
+            operation="publish staged queue-attempt vectors",
+            count_key="upsert_count",
+            partial_update=True,
+        )
 
     async def iter_chunk_metadata(
         self, collection: str, *, partition: str, file_ids: list[str] | None = None, batch_size: int = 500
@@ -3124,7 +3197,7 @@ class MilvusVectorStore(VectorStore):
         self._resolve_collection(collection)
         if limit is not None and limit <= 0:
             return []
-        expr = self._build_filter_expr(filters)
+        expr = self._build_visible_filter_expr(filters)
         if not output_fields:
             if self._scalar_output_fields is None:
                 description = await asyncio.to_thread(self._client.describe_collection, self._collection_name)

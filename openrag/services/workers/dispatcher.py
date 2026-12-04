@@ -41,7 +41,7 @@ from services.workers.ray_utils import (
     call_ray_actor_with_timeout,
     retry_idempotent_ray_actor_method,
 )
-from services.workers.stages.store import INDEXING_TASK_ID_METADATA_KEY
+from services.workers.stages.store import INDEXING_ATTEMPT_METADATA_KEY, INDEXING_TASK_ID_METADATA_KEY
 from services.workers.task_cancellation import cancel_active_indexing_tasks
 from services.workers.task_state import (
     QUEUE_REFUSED_CANCELLED,
@@ -672,7 +672,14 @@ class WorkerDispatcher(IndexingDispatcher):
         except Exception as exc:
             logger.warning("Failed to record indexing task completion time", task_id=task_id, error=str(exc))
 
-    async def _cleanup_submitted_vectors(self, task_id: str, *, metadata: dict, partition: str) -> None:
+    async def _cleanup_submitted_vectors(
+        self,
+        task_id: str,
+        *,
+        metadata: dict,
+        partition: str,
+        queue_attempt: int | None = None,
+    ) -> None:
         file_id = metadata.get("file_id")
         if not file_id:
             return
@@ -683,6 +690,7 @@ class WorkerDispatcher(IndexingDispatcher):
                         "partition": partition,
                         "file_id": file_id,
                         INDEXING_TASK_ID_METADATA_KEY: str(task_id),
+                        **({INDEXING_ATTEMPT_METADATA_KEY: int(queue_attempt)} if queue_attempt is not None else {}),
                     }
                 )
         except Exception as exc:
