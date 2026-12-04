@@ -1080,7 +1080,7 @@ async def test_membership_sync_fails_the_login_when_memberships_cannot_be_read()
     svc = _service(cfg=_group_cfg(), membership_repo=Boom())
     with pytest.raises(OIDCFlowError) as ei:
         await svc._sync_oidc_memberships(User(id=1), {"groups": ["/openrag/alpha/owner"]})
-    assert ei.value.status_code == 500
+    assert ei.value.status_code == 503
     assert "db down" not in ei.value.message
 
 
@@ -1088,16 +1088,18 @@ async def test_membership_sync_fails_the_login_when_memberships_cannot_be_read()
 async def test_membership_sync_fails_the_login_when_a_role_cannot_be_lowered():
     repo = _FailingWritesRepo(seed=[(1, "alpha", "owner")])
     svc = _service(cfg=_group_cfg(), membership_repo=repo)
-    with pytest.raises(OIDCFlowError):
+    with pytest.raises(OIDCFlowError) as ei:
         await svc._sync_oidc_memberships(User(id=1), {"groups": ["/openrag/alpha/viewer"]})
+    assert ei.value.status_code == 503
 
 
 @pytest.mark.asyncio
 async def test_membership_sync_fails_the_login_when_a_stale_membership_cannot_be_removed():
     repo = _FailingWritesRepo(seed=[(1, "stale", "editor")])
     svc = _service(cfg=_group_cfg(group_sync_prune=True), membership_repo=repo)
-    with pytest.raises(OIDCFlowError):
+    with pytest.raises(OIDCFlowError) as ei:
         await svc._sync_oidc_memberships(User(id=1), {"groups": []})
+    assert ei.value.status_code == 503
 
 
 @pytest.mark.asyncio

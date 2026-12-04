@@ -84,7 +84,9 @@ class OIDCFlowError(OpenRAGError):
 
 
 # Shown to the user when a login is refused because group sync could not take
-# access away; the cause is in the server log only.
+# access away; the cause is in the server log only. Answered with 503: these
+# writes have no guard and the role is checked by the database, so only an
+# unavailable database fails them, and the login can be retried.
 _GROUP_SYNC_FAILED = "OIDC group sync failed"
 
 
@@ -928,7 +930,7 @@ class AuthService:
             current_memberships = await self._membership_repo.list_user_partitions(user.id)
         except Exception as e:
             logger.bind(user_id=user.id).exception("OIDC group sync: failed to read memberships")
-            raise OIDCFlowError(_GROUP_SYNC_FAILED, status_code=500) from e
+            raise OIDCFlowError(_GROUP_SYNC_FAILED, status_code=503) from e
         current = {m.partition: m.role.value for m in current_memberships}
 
         # Add missing / update changed roles from the token.
@@ -953,7 +955,7 @@ class AuthService:
                 log = logger.bind(user_id=user.id, partition=partition, role=role)
                 if lowering:
                     log.exception("OIDC group sync: could not lower partition role")
-                    raise OIDCFlowError(_GROUP_SYNC_FAILED, status_code=500) from e
+                    raise OIDCFlowError(_GROUP_SYNC_FAILED, status_code=503) from e
                 log.warning(
                     f"OIDC group sync: could not apply membership (partition may not exist or other error): {e}"
                 )
@@ -992,7 +994,7 @@ class AuthService:
                     )
                 except Exception as e:
                     logger.bind(user_id=user.id, partition=partition).exception("OIDC group sync: prune failed")
-                    raise OIDCFlowError(_GROUP_SYNC_FAILED, status_code=500) from e
+                    raise OIDCFlowError(_GROUP_SYNC_FAILED, status_code=503) from e
 
 
 __all__ = [
