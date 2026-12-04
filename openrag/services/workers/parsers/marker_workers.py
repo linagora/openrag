@@ -22,16 +22,10 @@ from core.utils.logging import get_logger
 from ray.exceptions import TaskCancelledError
 
 from ..ray_utils import call_ray_actor_with_timeout, caused_by, find_cause, retry_with_backoff
-from . import marker_runtime
-from .marker_runtime import (
-    _MAX_PDF_PAGES,
-    PAGE_SEP,
-    _apply_parse_memory_limit,
-    _as_parse_memory_error,
-    _force_kill_executor,
-    converter_config,
-)
+from . import marker_runtime, pdf_runtime
+from .marker_runtime import PAGE_SEP, _apply_parse_memory_limit, converter_config
 from .pdf_conversion import MarkerConversion
+from .pdf_runtime import _MAX_PDF_PAGES, _as_parse_memory_error, _force_kill_executor
 
 logger = get_logger()
 
@@ -91,12 +85,7 @@ class MarkerWorker:
         self.init_resources()
 
     def init_resources(self):
-        from marker.models import create_model_dict
-
-        self.model_dict = create_model_dict()
-        for v in self.model_dict.values():
-            if hasattr(v.model, "share_memory"):
-                v.model.share_memory()
+        self.model_dict = marker_runtime.load_models()
 
         for slot in range(self._workers):
             self.setup_mp(slot)
@@ -247,8 +236,8 @@ class MarkerPool:
             f"{self.pool_size * self.max_processes} PDF concurrency"
         )
 
-    _get_page_count = staticmethod(marker_runtime.page_count)
-    _create_chunks = staticmethod(marker_runtime.create_chunks)
+    _get_page_count = staticmethod(pdf_runtime.page_count)
+    _create_chunks = staticmethod(pdf_runtime.create_chunks)
 
     async def _check_pool_broken(self, worker):
         actor, slot = worker
@@ -403,7 +392,7 @@ class MarkerPool:
             self.logger.warning(
                 f"PDF has {total_pages} pages; processing only the first {_MAX_PDF_PAGES} (max page cap)"
             )
-        chunks = marker_runtime.plan_chunks(total_pages, chunk_size)
+        chunks = pdf_runtime.plan_chunks(total_pages, chunk_size)
 
         if len(chunks) == 1:
             page_range, label = chunks[0]
@@ -667,7 +656,7 @@ __all__ = [
     "MarkerPool",
     "MarkerWorker",
     "RayMarkerConversion",
-    # Moved to ``marker_runtime``; still importable from here.
+    # Moved to ``marker_runtime`` and ``pdf_runtime``; still importable from here.
     "_apply_parse_memory_limit",
     "_as_parse_memory_error",
     "_force_kill_executor",

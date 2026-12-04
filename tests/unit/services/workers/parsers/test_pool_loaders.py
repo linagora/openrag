@@ -118,4 +118,7 @@ async def test_pool_loader_follows_a_restarted_pool(monkeypatch, module_name, lo
         result = await dispatch(loader)
         if loader_name == "LocalWhisperLoader":
             result = result.text_blocks[0].text
+        if loader_name == "RayDoclingConversion":
+            # The pool converts the whole file: one chunk.
+            (result,) = result
         assert result == expected

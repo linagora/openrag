@@ -9,10 +9,11 @@ differ between them.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
-    from docling.datamodel.document import ConversionResult
+    from docling_core.types.doc.document import DoclingDocument
 
 
 class MarkerConversion(Protocol):
@@ -25,13 +26,20 @@ class MarkerConversion(Protocol):
         ...
 
 
+class DoclingChunk(Protocol):
+    """The part of a Docling conversion the loader reads: a ``ConversionResult`` has it."""
+
+    document: DoclingDocument
+    pages: Sequence[Any]
+
+
 class DoclingConversion(Protocol):
-    async def convert(self, file_path: str) -> ConversionResult:
-        """Docling's conversion of the PDF at *file_path*.
+    async def convert(self, file_path: str) -> list[DoclingChunk]:
+        """Docling's conversion of the PDF at *file_path*, one result per page chunk, in page order.
 
         Raises ``InvalidDocumentError`` for a file that is not a readable PDF.
         """
         ...
 
 
-__all__ = ["DoclingConversion", "MarkerConversion"]
+__all__ = ["DoclingChunk", "DoclingConversion", "MarkerConversion"]

@@ -1,9 +1,10 @@
 """What a Marker conversion needs, without Ray.
 
-The page count and chunking, the converter settings, the child process's
-initializer and conversion function, the memory ceiling and the force-kill of a
-wedged child. ``MarkerWorker`` and ``MarkerPool`` run them in Ray actors; an
-engine running in its own process imports them from here without Ray.
+The converter settings, the models, the child process's initializer and
+conversion function, and the memory ceiling; the page count, chunking and the
+force-kill of a wedged child come from ``pdf_runtime``. ``MarkerWorker`` and
+``MarkerPool`` run them in Ray actors; an engine running in its own process
+imports them from here without Ray.
 """
 
 from __future__ import annotations
@@ -13,34 +14,24 @@ import os
 from typing import Any
 
 import torch
-from core.indexing.pdf_integrity import pdfium_page_count
-from core.utils.child_process import kill_process_group, tie_to_parent
+from core.utils.child_process import tie_to_parent
 from core.utils.logging import get_logger
 from core.utils.process_limits import apply_parse_memory_limit
 from marker.converters.pdf import PdfConverter
+
+from .pdf_runtime import _as_parse_memory_error
 
 logger = get_logger()
 
 #: Marker ends each page with ``{N}`` and this separator (``paginate_output``).
 PAGE_SEP = "[PAGE_SEP]"
 
-# Parser-bomb cap: never process more than this many pages from one PDF, so a
-# crafted high-page-count file can't exhaust CPU/memory during ingestion.
-# 0 or negative disables the cap.
-_MAX_PDF_PAGES = 2000
 
 #: Headroom the ceiling must leave above the child's baseline ``VmData`` before a
 #: parse has room to work. Below this the limit is far more likely to be a
 #: misconfiguration than a tight budget, so it is reported rather than left to
 #: surface as a 100% Marker failure rate.
 _MIN_PARSE_HEADROOM_MB = 256
-
-#: Torch's CPU allocator reports a refused allocation as a ``RuntimeError`` with
-#: this text, not as ``MemoryError`` — measured under ``RLIMIT_DATA`` with torch
-#: 2.7.1. CUDA's out-of-memory error is also a ``RuntimeError`` subclass, but it is
-#: a different failure (device memory, not this ceiling), so the match is on this
-#: message and never on the type.
-_TORCH_CPU_ALLOC_FAILURE = "DefaultCPUAllocator: can't allocate memory"
 
 
 def converter_config(config: Any) -> dict[str, Any]:
@@ -61,45 +52,6 @@ def converter_config(config: Any) -> dict[str, Any]:
     }
 
 
-def page_count(file_path: str) -> int:
-    """Raises ``InvalidDocumentError`` for a file pdfium cannot open, which
-    Marker could not parse either: before a slot is taken and outside the
-    retries, since the same bytes fail the same way every time."""
-    return pdfium_page_count(file_path)
-
-
-def create_chunks(page_count: int, chunk_size: int) -> list[tuple[list[int], str]]:
-    if page_count <= chunk_size:
-        return [(list(range(page_count)), f"({page_count}p)")]
-    chunks = []
-    for start in range(0, page_count, chunk_size):
-        end = min(start + chunk_size, page_count)
-        page_range = list(range(start, end))
-        label = f"[p{start}-{end - 1}]"
-        chunks.append((page_range, label))
-    return chunks
-
-
-def plan_chunks(total_pages: int, chunk_size: int) -> list[tuple[list[int] | None, str]]:
-    """The ``(page_range, label)`` chunks a PDF of *total_pages* pages is converted in.
-
-    At most ``_MAX_PDF_PAGES`` pages. A ``None`` page range means every page;
-    a capped PDF always gets explicit ranges, since ``None`` would convert the
-    whole file and bypass the cap. ``chunk_size`` 0 or below converts the PDF in
-    one piece.
-    """
-    capped = _MAX_PDF_PAGES > 0 and total_pages > _MAX_PDF_PAGES
-    page_count = min(total_pages, _MAX_PDF_PAGES) if _MAX_PDF_PAGES > 0 else total_pages
-    if chunk_size <= 0:
-        # When capped, restrict to the first page_count pages instead of all.
-        return [(list(range(page_count)), f"(first {page_count}p)") if capped else (None, "(all pages)")]
-    chunks = create_chunks(page_count, chunk_size)
-    if len(chunks) == 1:
-        page_range, label = chunks[0]
-        return [(page_range if capped else None, label)]
-    return chunks
-
-
 def join_chunks(results: list[tuple[str, dict]]) -> tuple[str, dict]:
     """The chunks' markdown in page order, and all their images."""
     all_markdown = []
@@ -108,69 +60,6 @@ def join_chunks(results: list[tuple[str, dict]]) -> tuple[str, dict]:
         all_markdown.append(markdown)
         all_images.update(images)
     return "\n\n".join(all_markdown), all_images
-
-
-def _force_kill_executor(executor, log) -> None:
-    """SIGKILL an executor's worker processes, then shut it down.
-
-    ``ProcessPoolExecutor.shutdown()`` only asks workers to exit *after* their
-    current task finishes. A worker wedged on a pathological PDF never finishes,
-    so a plain shutdown leaves it running — holding its pool slot and the GPU
-    indefinitely (#659). Killing the OS processes directly is the only way to
-    reclaim a wedged worker. ``ProcessPoolExecutor`` doesn't expose which
-    process ran a given task, which is why ``MarkerWorker`` gives every slot its
-    own single-process executor: killing one never touches another slot's parse.
-
-    Each worker leads its own process group (``tie_to_parent``), and the whole
-    group is killed, so nothing a worker started outlives it (#1167).
-    """
-    if executor is None:
-        return
-    # Snapshot before shutdown(): the shutdown machinery clears ``_processes``.
-    procs = list(getattr(executor, "_processes", {}).values())
-    for proc in procs:
-        try:
-            # A broken pool keeps its crashed child, already reaped: its pid may
-            # belong to another process now. Nothing it started is left to
-            # reclaim, since pdftext runs inside the child (``pdftext_workers``).
-            if proc.exitcode is not None:
-                continue
-            kill_process_group(proc.pid)
-        except Exception:  # noqa: BLE001 - one unkillable proc must not block the rest
-            log.warning("Failed to kill Marker worker process", exc_info=True)
-    try:
-        executor.shutdown(wait=False, cancel_futures=True)
-    except Exception:  # noqa: BLE001 - teardown is best-effort; a fresh pool follows
-        log.warning("Failed to shut down Marker executor", exc_info=True)
-    for proc in procs:
-        try:
-            proc.join(timeout=5)
-        except Exception:  # noqa: BLE001 - a stuck join must not block the rebuild
-            pass
-
-
-def _as_parse_memory_error(exc: BaseException) -> MemoryError | None:
-    """The ``MemoryError`` a child failure stands for, or ``None``.
-
-    Only the top-level exception *type* crosses the process pool back to the
-    parent — ``concurrent.futures`` replaces the chain with a remote traceback —
-    so the guards in ``_process_chunk`` see ``MemoryError`` only if the child
-    raises exactly that. Two shapes would otherwise arrive as something else:
-    torch's allocator ``RuntimeError``, and a ``MemoryError`` a library wrapped in
-    its own exception. ``None`` when *exc* already is one, or is unrelated.
-    """
-    if isinstance(exc, MemoryError):
-        return None
-    seen: set[int] = set()
-    current: BaseException | None = exc
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        if isinstance(current, MemoryError) or (
-            isinstance(current, RuntimeError) and _TORCH_CPU_ALLOC_FAILURE in str(current)
-        ):
-            return MemoryError(str(current))
-        current = current.__cause__ or current.__context__
-    return None
 
 
 def _apply_parse_memory_limit(memory_limit_mb: int) -> None:
@@ -207,6 +96,21 @@ def _apply_parse_memory_limit(memory_limit_mb: int) -> None:
         setting="MARKER_PARSE_MEMORY_LIMIT_MB",
         min_headroom_mb=_MIN_PARSE_HEADROOM_MB,
     )
+
+
+def load_models() -> dict[str, Any]:
+    """Marker's models, loaded once and shared with the slot children.
+
+    ``share_memory`` lets the ``spawn`` children use these tensors instead of
+    loading their own copy.
+    """
+    from marker.models import create_model_dict
+
+    models = create_model_dict()
+    for model in models.values():
+        if hasattr(model.model, "share_memory"):
+            model.model.share_memory()
+    return models
 
 
 def init_child(model_dict, memory_limit_mb: int = 0, parent_pid: int | None = None):
@@ -263,9 +167,7 @@ __all__ = [
     "PAGE_SEP",
     "convert_in_child",
     "converter_config",
-    "create_chunks",
     "init_child",
     "join_chunks",
-    "page_count",
-    "plan_chunks",
+    "load_models",
 ]

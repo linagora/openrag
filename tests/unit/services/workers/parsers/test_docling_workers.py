@@ -120,7 +120,7 @@ async def test_parse_builds_blocks_off_the_event_loop(monkeypatch):
         return "text"
 
     async def _fake_dispatch(path):
-        return _fake_conversion(n_pages=1, n_pictures=0)
+        return [_fake_conversion(n_pages=1, n_pictures=0)]
 
     monkeypatch.setattr(loader, "_dispatch", _fake_dispatch)
     monkeypatch.setattr(docling_workers, "_page_markdown", _slow_export)
@@ -169,7 +169,7 @@ async def test_cancelling_parse_stops_building_the_blocks(monkeypatch, slow_step
         monkeypatch.setattr(docling_workers, "decode_data_uri", _slow(b"png"))
 
     async def _fake_dispatch(path):
-        return result
+        return [result]
 
     monkeypatch.setattr(loader, "_dispatch", _fake_dispatch)
 
@@ -287,6 +287,33 @@ def test_each_picture_is_printed_as_the_ref_of_its_own_block():
     ]
     assert [b.metadata["markdown_ref"] for b in image_blocks] == [f"![](docling_img_{i})" for i in range(3)]
     assert [b.page_number for b in image_blocks] == [1, 1, 3]
+
+
+async def test_the_chunks_of_a_conversion_make_one_document(monkeypatch):
+    """A conversion can come back in page chunks: their pages add up, and the
+    picture numbers run on across chunks, so no two blocks share a ref."""
+    first, second = _docling_document(), _docling_document(1)
+    _add_text(first, 1, "First chunk")
+    _add_picture(first, 1)
+    _add_picture(first, 2)
+    _add_text(second, 1, "Second chunk")
+    _add_picture(second, 1)
+    chunks = [
+        SimpleNamespace(pages=[None] * 3, document=first),
+        SimpleNamespace(pages=[None], document=second),
+    ]
+    loader = docling_workers.DoclingLoader.__new__(docling_workers.DoclingLoader)
+
+    async def _fake_dispatch(path):
+        return chunks
+
+    monkeypatch.setattr(loader, "_dispatch", _fake_dispatch)
+
+    parsed = await loader.parse(_pdf())
+
+    assert parsed.page_count == 4
+    assert [b.metadata["markdown_ref"] for b in parsed.images] == [f"![](docling_img_{i})" for i in range(3)]
+    assert "![](docling_img_2)" in parsed.text_blocks[-1].text
 
 
 def test_a_furniture_picture_does_not_stop_the_body_pictures_of_its_page_anchoring():

@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 from core.utils import process_limits
-from services.workers.parsers import marker_runtime, marker_workers
+from services.workers.parsers import marker_runtime, marker_workers, pdf_runtime
 
 
 def _config(marker_num_gpus: float = 0.25):
@@ -82,7 +82,7 @@ class _NullLogger:
 @pytest.fixture(autouse=True)
 def _kill_fakes_by_pid(monkeypatch):
     """_force_kill_executor kills by pid; route that to the fake with the pid."""
-    real_kill = marker_runtime.kill_process_group
+    real_kill = pdf_runtime.kill_process_group
 
     def kill(pid: int) -> None:
         if pid in _fake_procs:
@@ -90,7 +90,7 @@ def _kill_fakes_by_pid(monkeypatch):
         else:
             real_kill(pid)
 
-    monkeypatch.setattr(marker_runtime, "kill_process_group", kill)
+    monkeypatch.setattr(pdf_runtime, "kill_process_group", kill)
 
 
 def test_force_kill_executor_kills_every_worker_then_shuts_down():
@@ -128,7 +128,7 @@ def test_force_kill_executor_treats_a_crashed_child_as_gone(monkeypatch):
     """A broken pool keeps its crashed child after reaping it, so its pid is
     free: killing it as a live child could hit an unrelated process."""
     killed: list[int] = []
-    monkeypatch.setattr(marker_runtime, "kill_process_group", killed.append)
+    monkeypatch.setattr(pdf_runtime, "kill_process_group", killed.append)
     executor = concurrent.futures.ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("fork"))
     with pytest.raises(concurrent.futures.process.BrokenProcessPool):
         executor.submit(os._exit, 9).result(timeout=60)

@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 from core.models.document import Document, DocumentType
-from services.workers.parsers import docling_workers, marker_runtime, marker_workers
+from services.workers.parsers import docling_workers, marker_runtime, marker_workers, pdf_runtime
 from services.workers.parsers.parser_dispatcher import ParserDispatcher
 
 _PACKAGE_ROOT = Path(__file__).resolve().parents[5] / "openrag"
@@ -65,7 +65,7 @@ async def test_the_marker_loader_names_the_memory_setting_whatever_ran_out(monke
 
 
 async def test_the_docling_loader_converts_through_its_conversion():
-    result = object()
+    result = [object()]
     conversion = _Conversion(result=result)
 
     assert await docling_workers.DoclingLoader(conversion)._dispatch("/tmp/doc.pdf") is result
@@ -147,7 +147,8 @@ async def test_the_docling_ray_conversion_calls_the_pool_as_the_loader_did(monke
     calls = _recording_call(monkeypatch, docling_workers, result)
     adapter = _adapter(docling_workers.RayDoclingConversion, docling_timeout=90)
 
-    assert await adapter.convert("/tmp/doc.pdf") is result
+    # The pool converts the whole file: one chunk.
+    assert await adapter.convert("/tmp/doc.pdf") == [result]
     assert calls == [
         {"future": "ref:/tmp/doc.pdf", "timeout": 90, "task_description": "DoclingLoader PDF loading (doc.pdf)"}
     ]
@@ -170,7 +171,7 @@ async def test_the_docling_ray_conversion_calls_the_pool_as_the_loader_did(monke
     ],
 )
 def test_a_pdf_is_converted_in_page_chunks(total_pages, chunk_size, chunks):
-    assert marker_runtime.plan_chunks(total_pages, chunk_size) == chunks
+    assert pdf_runtime.plan_chunks(total_pages, chunk_size) == chunks
 
 
 @pytest.mark.parametrize(
@@ -182,9 +183,9 @@ def test_a_pdf_is_converted_in_page_chunks(total_pages, chunk_size, chunks):
     ],
 )
 def test_a_pdf_over_the_page_cap_is_converted_up_to_the_cap_only(monkeypatch, chunk_size, chunks):
-    monkeypatch.setattr(marker_runtime, "_MAX_PDF_PAGES", 3)
+    monkeypatch.setattr(pdf_runtime, "_MAX_PDF_PAGES", 3)
 
-    assert marker_runtime.plan_chunks(10, chunk_size) == chunks
+    assert pdf_runtime.plan_chunks(10, chunk_size) == chunks
 
 
 def test_the_chunks_are_joined_in_page_order():
@@ -195,7 +196,13 @@ def test_the_chunks_are_joined_in_page_order():
 
 
 @pytest.mark.parametrize(
-    "module", ["services.workers.parsers.marker_runtime", "services.workers.parsers.pdf_conversion"]
+    "module",
+    [
+        "services.workers.parsers.marker_runtime",
+        "services.workers.parsers.pdf_runtime",
+        "services.workers.parsers.docling_runtime",
+        "services.workers.parsers.pdf_conversion",
+    ],
 )
 def test_an_engine_outside_ray_imports_its_helpers_without_ray(module):
     loaded = subprocess.run(

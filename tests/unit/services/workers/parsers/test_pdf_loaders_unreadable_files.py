@@ -19,7 +19,7 @@ from core.indexing.pdf_integrity import CORRUPT_PDF_MESSAGE
 from core.utils.exceptions import InvalidDocumentError
 from ray.exceptions import RayTaskError
 from services.inference.parsers._base_openai_parser import BaseOpenAIPdfClient
-from services.workers.parsers import docling_workers, marker_runtime, marker_workers
+from services.workers.parsers import docling_workers, marker_workers, pdf_runtime
 
 STORED_IN = "/srv/openrag/data/tenant-a"
 STORED_AS = "a1b2c3_report.pdf"
@@ -64,7 +64,7 @@ async def test_the_pool_refuses_an_unreadable_pdf_before_taking_a_worker(tmp_pat
 
 @pytest.mark.parametrize(
     ("make_pool", "module"),
-    [(_marker_pool, marker_runtime), (_docling_pool, docling_workers)],
+    [(_marker_pool, pdf_runtime), (_docling_pool, docling_workers)],
     ids=["marker", "docling"],
 )
 async def test_the_pool_opens_the_pdf_off_its_event_loop(monkeypatch, make_pool, module):
