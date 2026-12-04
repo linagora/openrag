@@ -3113,9 +3113,10 @@ class MilvusVectorStore(VectorStore):
                 "Staged queue publication requires Milvus 3.0.5 or a verified compatible build.",
                 collection_name=self._collection_name,
             )
+        batches = await self._prepare_batches(lambda _: updates)
         return await self._write_in_batches(
             self._async_client.upsert,
-            updates,
+            batches,
             operation="publish staged queue-attempt vectors",
             count_key="upsert_count",
             partial_update=True,
