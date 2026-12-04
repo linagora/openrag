@@ -399,15 +399,18 @@ A group that names a partition which does not exist yet is **skipped with a warn
 blocks the login. Create the partition first (any indexing call auto-creates it), then the next
 login will attach the membership.
 
-A sync step that would *take access away* — lowering a role, removing a membership, or reading the
-user's current memberships — must succeed: if it fails, the login is refused with a 500
-(`OIDC group sync failed`, cause in the server log) rather than opening a session with rights the IdP
-has withdrawn. The user can retry once the database is reachable.
+A sync step that would *take access away* — lowering a role, removing a membership (with
+`OIDC_GROUP_SYNC_PRUNE=true`), or the read needed to know whether to — must succeed: if it fails, the
+login is refused with a 503 (`OIDC group sync failed`, cause in the server log) rather than opening a
+session with rights the token has withdrawn. The user can retry once the database is reachable. A
+token with no usable groups claim withdraws nothing (see above), so its login goes on.
 
-Memberships are synced at login only. A group removed in the IdP takes effect at the user's next
-successful login; until then, their open sessions and their API token keep the previous access. To
-take access away at once, remove the membership through the API, or regenerate the user's token
-(`POST /users/{user_id}/regenerate_token`), which also ends their OIDC sessions.
+Memberships are synced at login only. A role lowered in the IdP takes effect at the user's next
+successful login, and so does a group removed in the IdP when `OIDC_GROUP_SYNC_PRUNE=true`; without
+it, a removed group leaves the membership in place. Until that login, the user's open sessions and
+API token keep the previous access. To take access away at once, remove the membership through the
+API, or regenerate the user's token (`POST /users/{user_id}/regenerate_token`), which also ends their
+OIDC sessions.
 
 > **`is_admin` is never derived from groups.** Admin remains an explicit operator action
 > (`POST /users/` or `PATCH /users/{id}`), the same hard boundary as [Claim Mapping](#claim-mapping-optional).
