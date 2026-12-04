@@ -78,6 +78,114 @@ async def test_enqueue_supersedes_queued_replacement_behind_running_holder(postg
     assert fence.holder_id == holder.id
 
 
+async def test_superseded_upload_cleanup_survives_failed_delete_and_job_retention(postgres_store, submission, tmp_path):
+    from core.utils.object_keys import new_upload_id, upload_key
+    from services.storage.fs_object_store import FsObjectStore
+    from services.workers.superseded_upload_cleanup import sweep_superseded_uploads
+
+    class IntermittentStore(FsObjectStore):
+        should_fail = True
+
+        async def delete(self, key: str) -> None:
+            if self.should_fail:
+                raise OSError("storage temporarily unavailable")
+            await super().delete(key)
+
+    store = IntermittentStore(tmp_path)
+    old = submission.model_copy(update={"object_key": upload_key(new_upload_id())})
+    new = submission.model_copy(update={"id": "new-queued-upload", "object_key": upload_key(new_upload_id())})
+
+    async def contents():
+        yield b"upload"
+
+    for job in (old, new):
+        await store.put_stream(job.object_key, contents())
+
+    repository = postgres_store.job_repo
+    await repository.enqueue(old, default_quota=-1)
+    await repository.enqueue(new, default_quota=-1, replace=True)
+    await sweep_superseded_uploads(repository, store)
+    assert await store.exists(old.object_key)
+    assert await store.exists(new.object_key)
+    assert await repository.claim_superseded_uploads(limit=10) == []
+
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET completed_at = now() - interval '100 days' WHERE id = $1", old.id
+    )
+    from datetime import UTC, datetime
+
+    assert await repository.purge_terminal_jobs(older_than=datetime.now(UTC)) == 1
+    await postgres_store.pool.execute("UPDATE queue_superseded_uploads SET retry_at = clock_timestamp()")
+    store.should_fail = False
+    await sweep_superseded_uploads(repository, store)
+
+    assert not await store.exists(old.object_key)
+    assert await store.exists(new.object_key)
+    assert await postgres_store.pool.fetchval("SELECT count(*) FROM queue_superseded_uploads") == 0
+
+
+async def test_only_one_sweeper_leases_a_superseded_upload(postgres_store, submission):
+    repository = postgres_store.job_repo
+    await repository.enqueue(submission, default_quota=-1)
+    replacement = submission.model_copy(update={"id": "new-lease-test", "object_key": "uploads/new-lease-test"})
+    await repository.enqueue(replacement, default_quota=-1, replace=True)
+    records = await asyncio.gather(
+        repository.claim_superseded_uploads(limit=1),
+        repository.claim_superseded_uploads(limit=1),
+    )
+    [(job_id, object_key, first_lease)] = [record for batch in records for record in batch]
+    assert (job_id, object_key) == (submission.id, submission.object_key)
+    reused = submission.model_copy(update={"id": "old-key-reused", "file_id": "different-file"})
+    with pytest.raises(ConflictError, match="INDEXING_UPLOAD_CLEANUP_PENDING"):
+        await repository.enqueue(reused, default_quota=-1)
+    await postgres_store.pool.execute("UPDATE queue_superseded_uploads SET retry_at = clock_timestamp()")
+    [(_, _, next_lease)] = await repository.claim_superseded_uploads(limit=1)
+    await repository.complete_superseded_upload(job_id=job_id, lease=first_lease)
+    assert await postgres_store.pool.fetchval("SELECT retry_at FROM queue_superseded_uploads") == next_lease
+    await repository.complete_superseded_upload(job_id=job_id, lease=next_lease)
+    assert await postgres_store.pool.fetchval("SELECT count(*) FROM queue_superseded_uploads") == 0
+
+
+async def test_replacement_reusing_the_staged_key_does_not_schedule_its_deletion(postgres_store, submission):
+    repository = postgres_store.job_repo
+    await repository.enqueue(submission, default_quota=-1)
+    replacement = submission.model_copy(update={"id": "same-upload-key"})
+    await repository.enqueue(replacement, default_quota=-1, replace=True)
+    assert (await repository.get_job(submission.id)).status is DocumentStatus.CANCELLED
+    assert await postgres_store.pool.fetchval("SELECT count(*) FROM queue_superseded_uploads") == 0
+
+
+async def test_superseded_legacy_key_does_not_remove_a_catalog_original(postgres_store, submission, tmp_path):
+    from core.utils.object_keys import legacy_key
+    from services.storage.fs_object_store import FsObjectStore
+    from services.workers.superseded_upload_cleanup import sweep_superseded_uploads
+
+    original = tmp_path / "existing.pdf"
+    original.write_bytes(b"catalog original")
+    submission = submission.model_copy(update={"object_key": legacy_key(original.name)})
+    replacement = submission.model_copy(update={"id": "safe-replacement", "object_key": "uploads/new"})
+    repository = postgres_store.job_repo
+    await repository.enqueue(submission, default_quota=-1)
+    await repository.enqueue(replacement, default_quota=-1, replace=True)
+    await sweep_superseded_uploads(repository, FsObjectStore(tmp_path))
+
+    assert original.read_bytes() == b"catalog original"
+    assert await postgres_store.pool.fetchval("SELECT count(*) FROM queue_superseded_uploads") == 0
+
+
+async def test_failed_replacement_never_journals_its_predecessor(postgres_store, submission):
+    repository = postgres_store.job_repo
+    await repository.enqueue(submission, default_quota=-1)
+    other_user = await _create_user(postgres_store, file_quota=0)
+    replacement = submission.model_copy(
+        update={"id": "denied", "user_id": other_user, "object_key": "uploads/new-queued-upload"}
+    )
+    with pytest.raises(OpenRAGError, match="FILE_QUOTA_EXCEEDED"):
+        await repository.enqueue(replacement, default_quota=-1, replace=True)
+    assert (await repository.get_job(submission.id)).status is DocumentStatus.QUEUED
+    assert await postgres_store.pool.fetchval("SELECT count(*) FROM queue_superseded_uploads") == 0
+
+
 @pytest.mark.parametrize("release_fence", [False, True])
 @pytest.mark.parametrize("terminal_status", ["COMPLETED", "FAILED"])
 async def test_waiting_replacement_blocks_metadata_and_new_upload(
@@ -164,17 +272,17 @@ async def test_concurrent_replacements_lock_user_before_inserting_jobs(postgres_
     release_first = asyncio.Event()
     first_connection = []
 
-    async def hold_first_replacement_lock(conn, partition, file_id, replacement_user_id):
+    async def hold_first_replacement_lock(conn, partition, file_id, replacement_user_id, *args, **kwargs):
         if file_id == first.file_id:
             assert await conn.fetchval("SELECT 1 FROM jobs WHERE id = $1", first.id) is None
-            await original_lock(conn, partition, file_id, replacement_user_id)
+            await original_lock(conn, partition, file_id, replacement_user_id, *args, **kwargs)
             first_connection.append(conn)
             first_locked.set()
             await release_first.wait()
             return
         if file_id == second.file_id:
             second_attempting.set()
-        await original_lock(conn, partition, file_id, replacement_user_id)
+        await original_lock(conn, partition, file_id, replacement_user_id, *args, **kwargs)
 
     monkeypatch.setattr(repo._user_repo, "lock_replacement_quota_users", hold_first_replacement_lock)
     first_task = asyncio.create_task(repo.enqueue(first, default_quota=-1, replace=True))
@@ -416,11 +524,11 @@ async def test_release_racing_replacement_uses_fence_before_user(postgres_store,
     resume_enqueue = asyncio.Event()
     enqueue_connections = []
 
-    async def pause_before_quota_lock(conn, partition, file_id, user_id):
+    async def pause_before_quota_lock(conn, partition, file_id, user_id, *args, **kwargs):
         enqueue_connections.append(conn)
         enqueue_has_fence.set()
         await resume_enqueue.wait()
-        await original_lock(conn, partition, file_id, user_id)
+        await original_lock(conn, partition, file_id, user_id, *args, **kwargs)
 
     monkeypatch.setattr(repository._user_repo, "lock_replacement_quota_users", pause_before_quota_lock)
     enqueue_task = asyncio.create_task(repository.enqueue(replacement, default_quota=-1, replace=True))
@@ -439,6 +547,71 @@ async def test_release_racing_replacement_uses_fence_before_user(postgres_store,
     assert await _reservations(postgres_store, submission.user_id) == 1
     assert await _file_count(postgres_store, submission.user_id) == 1
     assert await postgres_store.pool.fetchval("SELECT id FROM file_quota_reservations") == replacement.id
+
+
+@pytest.mark.parametrize("quota_case", ["existing", "unlimited", "admin"])
+async def test_replacement_without_quota_charge_does_not_block_on_user_key_share(
+    postgres_store, submission, quota_case
+):
+    user_id = await _create_user(
+        postgres_store, file_quota=-1 if quota_case == "unlimited" else 0, is_admin=quota_case == "admin"
+    )
+    if quota_case == "existing":
+        await postgres_store.pool.execute(
+            "INSERT INTO files (file_id, partition_name, file_metadata, created_by) VALUES ($1, $2, '{}'::jsonb, $3)",
+            submission.file_id,
+            submission.partition,
+            user_id,
+        )
+    replacement = submission.model_copy(update={"user_id": user_id})
+    async with postgres_store.pool.acquire() as conn, conn.transaction():
+        await conn.fetchval("SELECT id FROM users WHERE id = $1 FOR KEY SHARE", user_id)
+        stored = await asyncio.wait_for(
+            postgres_store.job_repo.enqueue(replacement, default_quota=-1, replace=True), timeout=5
+        )
+    assert stored.id == replacement.id
+    assert await _reservations(postgres_store, user_id) == 0
+
+
+async def test_bulk_slot_cleanup_hands_off_charge_to_waiting_replacement(postgres_store, submission):
+    await postgres_store.job_repo.enqueue(submission, default_quota=-1)
+    await postgres_store.pool.execute("UPDATE jobs SET status = 'SERIALIZING' WHERE id = $1", submission.id)
+    successor = submission.model_copy(update={"id": "successor-during-bulk-cleanup"})
+    await postgres_store.job_repo.enqueue(successor, default_quota=-1, replace=True)
+    await postgres_store.pool.execute("UPDATE jobs SET status = 'FAILED' WHERE id = $1", submission.id)
+
+    released = await postgres_store.user_repo.release_stale_file_slots(
+        live_ids=[successor.id], settled_ids=[submission.id], created_before=None
+    )
+
+    assert released == 0
+    assert await postgres_store.pool.fetchval("SELECT id FROM file_quota_reservations") == successor.id
+    assert await _file_count(postgres_store, submission.user_id) == 1
+
+
+async def test_release_locks_user_before_waiting_for_successor(postgres_store, submission):
+    pool = postgres_store.pool
+    await postgres_store.job_repo.enqueue(submission, default_quota=-1)
+    await pool.execute("UPDATE jobs SET status = 'SERIALIZING' WHERE id = $1", submission.id)
+    successor = submission.model_copy(update={"id": "successor-during-user-delete"})
+    await postgres_store.job_repo.enqueue(successor, default_quota=-1, replace=True)
+    await pool.execute("UPDATE jobs SET status = 'FAILED' WHERE id = $1", submission.id)
+
+    release = None
+    deletion = None
+    try:
+        async with pool.acquire() as locker, locker.transaction():
+            await locker.fetchval("SELECT id FROM jobs WHERE id = $1 FOR UPDATE", successor.id)
+            release = asyncio.create_task(postgres_store.user_repo.release_file_slot(submission.id))
+            await _wait_until_blocked_by(postgres_store, locker)
+            async with pool.acquire() as probe:
+                with pytest.raises(asyncpg.LockNotAvailableError):
+                    await probe.fetchval("SELECT id FROM users WHERE id = $1 FOR UPDATE NOWAIT", submission.user_id)
+            deletion = asyncio.create_task(postgres_store.user_repo.delete_user(submission.user_id))
+    finally:
+        tasks = [task for task in (release, deletion) if task is not None]
+        results = await asyncio.wait_for(asyncio.gather(*tasks), timeout=10)
+    assert results == [False, True]
 
 
 async def test_unfinished_job_cap_applies_to_admin_and_unlimited_users(postgres_store, submission):

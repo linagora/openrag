@@ -235,8 +235,25 @@ class PgJobRepository(JobRepository):
                 extra = {"existing_task_id": fence.holder_id} if fence.kind is FileFenceKind.INDEX else {}
                 raise ConflictError("Another operation holds the file fence.", code=codes[fence.kind], **extra)
 
+            # Upload keys identify a single staged revision. A different job
+            # cannot adopt a key that has already been handed off for deletion.
+            if await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM queue_superseded_uploads WHERE object_key = $1)", job.object_key
+            ):
+                raise ConflictError(
+                    "The staged upload has been superseded. Submit a new upload.",
+                    code="INDEXING_UPLOAD_CLEANUP_PENDING",
+                )
+
             if replace:
-                await self._user_repo.lock_replacement_quota_users(conn, job.partition, job.file_id, job.user_id)
+                file_exists = await conn.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM files WHERE partition_name = $1 AND file_id = $2)",
+                    job.partition,
+                    job.file_id,
+                )
+                await self._user_repo.lock_replacement_quota_users(
+                    conn, job.partition, job.file_id, job.user_id, default_quota, file_exists=file_exists
+                )
 
             if not replace:
                 grant = await self._user_repo.try_reserve_file_slot(
@@ -266,11 +283,6 @@ class PgJobRepository(JobRepository):
                 job.priority,
             )
             if replace:
-                file_exists = await conn.fetchval(
-                    "SELECT EXISTS (SELECT 1 FROM files WHERE partition_name = $1 AND file_id = $2)",
-                    job.partition,
-                    job.file_id,
-                )
                 superseded = await conn.fetch(
                     """
                     UPDATE jobs
@@ -285,6 +297,17 @@ class PgJobRepository(JobRepository):
                     job.id,
                 )
                 superseded_ids = [old_job["id"] for old_job in superseded]
+                if superseded_ids:
+                    await conn.execute(
+                        """
+                        INSERT INTO queue_superseded_uploads (job_id, object_key)
+                        SELECT id, object_key FROM jobs
+                         WHERE id = ANY($1::text[]) AND object_key IS NOT NULL AND object_key <> $2
+                        ON CONFLICT (job_id) DO NOTHING
+                        """,
+                        superseded_ids,
+                        job.object_key,
+                    )
                 shared_existing_slot = await conn.fetchval(
                     """
                     SELECT EXISTS (
@@ -995,6 +1018,42 @@ class PgJobRepository(JobRepository):
             "SELECT COUNT(*)::int FROM jobs WHERE status <> ALL($1::text[]) AND created_at < $2",
             _TERMINAL_STATUSES,
             created_before,
+        )
+
+    async def claim_superseded_uploads(self, *, limit: int) -> list[tuple[str, str, datetime]]:
+        """Lease cleanup records without holding a transaction during object deletion."""
+        rows = await self.pool.fetch(
+            """
+            WITH due AS (
+                SELECT cleanup.job_id
+                  FROM queue_superseded_uploads cleanup
+                 WHERE cleanup.retry_at <= clock_timestamp()
+                   AND NOT EXISTS (
+                       SELECT 1 FROM jobs j
+                        WHERE j.object_key = cleanup.object_key AND j.lane IS NOT NULL
+                          AND j.status IN ('QUEUED', 'SERIALIZING')
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM files
+                        WHERE indexed_by_job = cleanup.job_id OR file_metadata ->> 'source' = cleanup.object_key
+                   )
+                 ORDER BY cleanup.retry_at, cleanup.job_id
+                 LIMIT $1 FOR UPDATE OF cleanup SKIP LOCKED
+            )
+            UPDATE queue_superseded_uploads cleanup
+               SET retry_at = clock_timestamp() + interval '2 minutes'
+              FROM due WHERE cleanup.job_id = due.job_id
+            RETURNING cleanup.job_id, cleanup.object_key, cleanup.retry_at
+            """,
+            limit,
+        )
+        return [(row["job_id"], row["object_key"], row["retry_at"]) for row in rows]
+
+    async def complete_superseded_upload(self, *, job_id: str, lease: datetime) -> None:
+        await self.pool.execute(
+            "DELETE FROM queue_superseded_uploads WHERE job_id = $1 AND retry_at = $2",
+            job_id,
+            lease,
         )
 
     async def purge_terminal_jobs(self, *, older_than: datetime) -> int:
