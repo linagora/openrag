@@ -13,6 +13,27 @@ The commands are written for bash. In zsh, run `setopt interactive_comments sh_w
 first. Without it, zsh does not treat `#` as the start of a comment and does not
 split `$DC` into `docker compose`, so the commands below fail.
 
+## OpenRAG UNRELEASED: the bundled PostgreSQL image
+
+The Helm chart now pins the bundled PostgreSQL image to PostgreSQL 18.7.0 by
+digest, instead of the bitnami sub-chart's `latest`
+(see [Bundled PostgreSQL image](/openrag/documentation/kubernetes/#bundled-postgresql-image)).
+The image reference changes, so the upgrade restarts the PostgreSQL pod, which
+starts only if its data directory is PostgreSQL 18. A release installed from chart
+0.4.0 or later with the default image has one, but an image override may have left
+an older major. To check before upgrading:
+
+```sh
+kubectl exec -n <release namespace> <fullname>-postgresql-0 -- cat /bitnami/postgresql/data/PG_VERSION
+```
+
+The chart's digest takes precedence over any tag, so if your values already set
+`postgresql.image` (check with `helm get values <release> -n <release namespace>`),
+the upgrade replaces that image with 18.7.0. If `PG_VERSION` prints anything other
+than `18`, set `postgresql.image.repository` and `tag` to an image of that major and
+`postgresql.image.digest: ""`, or dump and restore into PostgreSQL 18. Docker
+Compose is not affected.
+
 ## OpenRAG UNRELEASED on Kubernetes: `POSTGRES_AUTO_CREATE_DB` the chart refuses
 
 From OpenRAG UNRELEASED, the chart checks `POSTGRES_AUTO_CREATE_DB` as it checks

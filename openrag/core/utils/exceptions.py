@@ -27,6 +27,7 @@ The hierarchy is organised by concern:
     +-- QuotaExceededError               (429)
     +-- ServiceUnavailableError          (503)
     |   +-- CircuitBreakerOpenError
+    |   +-- WorkerUnavailableError
     +-- InferenceError                   (503)
     |   +-- LLMParsingError              (502)
     |   +-- InferenceTimeoutError        (504)
@@ -42,6 +43,7 @@ The hierarchy is organised by concern:
     +-- VDBError                         (500)
         +-- VDBConnectionError           (503)
         +-- VDBInsertError               (422)
+        |   +-- VDBUnavailableError      (503)
         +-- VDBDeleteError               (422)
         +-- VDBSearchError               (422)
         +-- VDBFileIDAlreadyExistsError  (409)
@@ -354,6 +356,21 @@ class CircuitBreakerOpenError(ServiceUnavailableError):
 # ---------------------------------------------------------------------------
 
 
+class WorkerUnavailableError(ServiceUnavailableError):
+    """A worker actor died or could not be reached while it ran a task.
+
+    Still a 503 ``ServiceUnavailableError`` for every handler, but its own
+    class for ``classify_failure``: the file the worker was running may be
+    what killed it (a parse that runs the actor out of memory), so a resend
+    is not known to be safe (#1536). The queue tells the two apart by running
+    the file alone (IDX_03B_SPEC P3); the Ray path cannot.
+    """
+
+    def __init__(self, message: str, **kwargs):
+        kwargs.setdefault("code", "RAY_ACTOR_UNAVAILABLE")
+        super().__init__(message, **kwargs)
+
+
 class InferenceError(OpenRAGError):
     """Base for all inference service failures. Maps to HTTP 503.
 
@@ -527,6 +544,18 @@ class VDBInsertError(VDBError):
         super().__init__(message, code="VDB_INSERT_ERROR", status_code=status_code, **kwargs)
 
 
+class VDBUnavailableError(VDBInsertError):
+    """Milvus refused a write that is itself fine: its rate limit (its memory
+    protection sets the rate to 0), or the write's deadline ran out while
+    pymilvus retried it in place. The write goes through once Milvus accepts
+    writes again (#1536). A ``VDBInsertError``, so every handler of a failed
+    write still catches it."""
+
+    def __init__(self, message: str, **kwargs):
+        kwargs.pop("status_code", None)
+        VDBError.__init__(self, message, code="VDB_UNAVAILABLE", status_code=503, **kwargs)
+
+
 class VDBFileIDAlreadyExistsError(VDBError):
     def __init__(self, message: str, **kwargs):
         super().__init__(message, code="VDB_FILE_ALREADY_EXISTS", status_code=409, **kwargs)
@@ -595,3 +624,12 @@ def mark_indexing_worker_may_be_running(exc: BaseException) -> None:
 def indexing_worker_may_be_running(exc: BaseException) -> bool:
     """Whether ``exc`` was raised while an indexing worker may still be live."""
     return getattr(exc, _INDEXING_WORKER_MAY_BE_RUNNING_ATTR, False) is True
+
+
+class ParseTimeoutError(TimeoutError):
+    """The parse stage's own deadline (``PARSE_TIMEOUT``) ran out (#1536).
+
+    Still a ``TimeoutError``, so every handler of a timeout keeps working; its
+    own class lets ``classify_failure`` tell it from a parser's inner bound
+    (a pool deadline, a Marker child's limit) without reading the message.
+    """
