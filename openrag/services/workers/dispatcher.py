@@ -1341,11 +1341,14 @@ def _is_legacy_require_existing_partition_rejection(exc: BaseException) -> bool:
     return False
 
 
-# SQLSTATE classes Postgres answers with once it has rolled the transaction
-# back, at a statement or at the COMMIT: 23, a constraint (another writer's row
-# under the same id), and 40, a serialization failure or a deadlock. Not 40003,
-# "statement completion unknown".
-_ROLLED_BACK_SQLSTATE_CLASSES = frozenset({"23", "40"})
+# SQLSTATE classes that prove the transaction rolled back. 22 (data, an
+# argument asyncpg can't encode included), 23 (a constraint, such as another
+# writer's row under the same id) and 42 (an undefined column, a missing
+# privilege) come from a statement, never from the COMMIT, which runs none of
+# ours: the schema defers no constraint and no trigger. 40 (a serialization
+# failure, a deadlock) comes once Postgres has rolled back, at the COMMIT too.
+# Not 40003, "statement completion unknown".
+_ROLLED_BACK_SQLSTATE_CLASSES = frozenset({"22", "23", "40", "42"})
 _COMPLETION_UNKNOWN_SQLSTATE = "40003"
 # Those of a connection that never opened, so no transaction began: bad
 # credentials (28), no such database (3D), cannot establish or rejected (08001,
@@ -1360,8 +1363,8 @@ def _catalog_wrote_nothing(exc: BaseException) -> bool:
     - A refusal of the catalog's own, a 4xx raised inside the transaction:
       reserved partition name 400, quota 403, fence lost 409, embedder changed 409.
     - A database error of a rolled-back or no-connection SQLSTATE above.
-    - A ``ValueError`` or ``TypeError``: the repository's own checks and the
-      encoding of an argument raise them, and a COMMIT never does.
+    - A ``ValueError`` or ``TypeError``: the repository's own checks and a
+      call it can't take raise them, and a COMMIT never does.
     - A connection refused, or a host name not resolved: no connection opened.
 
     Anything else may come once the COMMIT is applied: a connection lost or
