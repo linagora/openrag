@@ -14,6 +14,7 @@ from core.models.stage_progress import StageEventStatus, StageProgressWriteResul
 from core.utils import object_keys
 from core.utils.error_summary import failure_reason_from_exception
 from core.utils.exceptions import NoIndexableContentError, ObjectNotFoundError, ObjectStoreError, PipelineError
+from core.utils.failure_kind import Failure
 from loguru import logger
 from ray.exceptions import ActorUnavailableError
 from services.storage.fs_object_store import FsObjectStore
@@ -660,7 +661,13 @@ async def test_process_file_fails_when_no_chunks_are_produced(
     assert failure[0] == "t-empty"
     assert "No indexable content was extracted" in failure[1]
     callback.assert_awaited_once_with(
-        "https://cozy.example.com/callback", "p", "f-empty", "error", metadata, callback_token=None
+        "https://cozy.example.com/callback",
+        "p",
+        "f-empty",
+        "error",
+        metadata,
+        callback_token=None,
+        failure=Failure("fatal", "no_indexable_content", retryable=False),
     )
 
 
@@ -1526,7 +1533,13 @@ async def test_process_file_failure_sends_error_callback(tmp_path: Path, monkeyp
         )
 
     callback_mock.assert_awaited_once_with(
-        "https://cozy.example.com/callback", "p", "f1", "error", metadata, callback_token=None
+        "https://cozy.example.com/callback",
+        "p",
+        "f1",
+        "error",
+        metadata,
+        callback_token=None,
+        failure=Failure("fatal", "unexpected", retryable=False),
     )
 
 
@@ -1579,7 +1592,13 @@ async def test_process_file_still_reports_the_original_failure_when_the_tsm_is_u
         )
 
     callback_mock.assert_awaited_once_with(
-        "https://cozy.example.com/callback", "p", "f1", "error", metadata, callback_token=None
+        "https://cozy.example.com/callback",
+        "p",
+        "f1",
+        "error",
+        metadata,
+        callback_token=None,
+        failure=Failure("fatal", "unexpected", retryable=False),
     )
 
 
@@ -1647,7 +1666,13 @@ async def test_process_file_failure_forwards_callback_token(tmp_path: Path, monk
         )
 
     callback_mock.assert_awaited_once_with(
-        "https://cozy.example.com/ai/index/status", "p", "f1", "error", metadata, callback_token="jwt-token"
+        "https://cozy.example.com/ai/index/status",
+        "p",
+        "f1",
+        "error",
+        metadata,
+        callback_token="jwt-token",
+        failure=Failure("fatal", "unexpected", retryable=False),
     )
 
 
@@ -1979,7 +2004,13 @@ async def test_serializing_state_failure_still_sends_the_error_callback(
         )
 
     callback_mock.assert_awaited_once_with(
-        "https://cozy.example.com/ai/index/status", "p", "f1", "error", metadata, callback_token="jwt"
+        "https://cozy.example.com/ai/index/status",
+        "p",
+        "f1",
+        "error",
+        metadata,
+        callback_token="jwt",
+        failure=Failure("fatal", "unexpected", retryable=False),
     )
 
 

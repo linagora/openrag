@@ -20,6 +20,7 @@ from core.models.stage_progress import StageProgressWorkerSnapshot, StageTaskPha
 from core.observability.ray_metrics import initialize_stage_writer_counters
 from core.utils.error_summary import failure_reason_from_exception
 from core.utils.exceptions import NoIndexableContentError
+from core.utils.failure_kind import classify_failure
 from core.utils.logging import get_logger
 from services.workers.failure_reporting import log_interrupted_failure, log_task_failure, submit_task_failure
 from services.workers.indexing_callback import send_indexing_callback
@@ -467,7 +468,13 @@ class IndexerWorker:
                 # so an error raised in between belongs to a cancelled task.
                 log_task_failure(log, exc, error_reason)
                 await send_indexing_callback(
-                    callback_url, partition, file_id, "error", metadata, callback_token=callback_token
+                    callback_url,
+                    partition,
+                    file_id,
+                    "error",
+                    metadata,
+                    callback_token=callback_token,
+                    failure=classify_failure(exc),
                 )
             raise
         else:

@@ -746,6 +746,19 @@ Before turning it on:
   cert-manager issues the certificate instead of the hooks, and validation
   works from the first sync.
 
+## Bundled PostgreSQL image
+
+With `postgresql.enabled: true` (the default), the bitnami sub-chart runs
+PostgreSQL 18, pinned by digest in `postgresql.image`. The sub-chart's own
+default, `bitnami/postgresql:latest`, follows each new PostgreSQL release,
+majors included, and PostgreSQL does not start on a data directory that another
+major initialised. Bitnami publishes only `latest` under `bitnami/`, so the
+digest is the pin and the tag is ignored. That holds for your values too: while
+`postgresql.image.digest` is set, the sub-chart renders `repository@digest` and
+ignores `tag`, so to run another image by tag, also set `postgresql.image.digest: ""`.
+A new 18.x is a digest change in your values. A new major is not: dump the database with `pg_dumpall`, install the
+new major on an empty volume, and restore into it.
+
 ## Managed PostgreSQL
 
 The chart can run against a database that is provisioned outside OpenRAG, which is the recommended setup on OpenShift or cloud-managed PostgreSQL.
@@ -761,6 +774,32 @@ If the Job fails, Helm 3.19 and later delete its copies along with the failure. 
 The Job is for an external PostgreSQL only. It runs before Helm creates any of the release's own resources, the bundled PostgreSQL included, so the chart refuses `migrationJob.enabled` together with `postgresql.enabled`.
 
 When `postgresProvisioning.migrationJob` is disabled (the default), the Job is not rendered at all, and the application runs the migrations itself at startup while `postgresProvisioning.runMigrationsInApp` is on (the default). With both off, nothing applies them, so the chart refuses to render unless you set `postgresProvisioning.externalMigrations: true` to say you run `python -m services.persistence.migrations.run` yourself. Set the app's side through `runMigrationsInApp` only: the chart also refuses an `env.config.POSTGRES_RUN_MIGRATIONS` or `env.secrets.POSTGRES_RUN_MIGRATIONS` that disagrees with it, since that entry would silently replace it. The same goes for `POSTGRES_AUTO_CREATE_DB`, which `autoCreateDatabase` sets. Do not put either key in an `env.existingSecret` or in a secret from an external secrets operator: the pods read the Secret after the ConfigMap, so its value wins, and the chart cannot read it to check it.
+
+## GPU sharing
+
+The API pod requests `nvidia.com/gpu: 1` by default (`openrag.resources`), for Marker. On a single-GPU node it shares the card with the embedder and the reranker. Pin it to that node with `openrag.nodeSelector`, `openrag.tolerations` or `openrag.affinity` (the reranker has `reranker.nodeSelector` only, so it cannot tolerate a taint), and pick one of two ways to share the card:
+
+- **Time-slicing, with a request.** Configure the NVIDIA device plugin to advertise each GPU as several `nvidia.com/gpu` replicas, and keep the request in every pod. The scheduler then counts the shares.
+- **A runtime class, without a request.** Set `openrag.runtimeClassName` (for example `nvidia`), remove `nvidia.com/gpu` from `openrag.resources.requests` and `openrag.resources.limits`, and expose the card through the container's environment:
+
+  ```yaml
+  openrag:
+    runtimeClassName: nvidia
+    resources:
+      requests:
+        nvidia.com/gpu: null
+      limits:
+        nvidia.com/gpu: null
+    extraEnv:
+      - name: NVIDIA_VISIBLE_DEVICES
+        value: all
+  ```
+
+  The scheduler no longer sees the GPU use, so the node selector is what keeps the pod on the GPU node. On a node with several GPUs, `all` also exposes cards the scheduler gave to other pods: set `NVIDIA_VISIBLE_DEVICES` in `openrag.extraEnv` to the card to share (for example `"0"`).
+
+  This relies on the NVIDIA Container Toolkit honouring `NVIDIA_VISIBLE_DEVICES` in an unprivileged container. A node configured with `accept-nvidia-visible-devices-envvar-when-unprivileged = false` ignores it, and the container then starts without a GPU and with no error. Check that setting on your nodes, or use time-slicing.
+
+`openrag.extraEnv` holds Kubernetes `EnvVar` objects for the API container alone. They take precedence over the shared `env.config` ConfigMap. The chart refuses `RAY_METRICS_EXPORT_PORT` there, since it sets that one itself. It also refuses `RAY_ADDRESS`, `ENABLE_RAY_SERVE` and `POSTGRES_RUN_MIGRATIONS`: the chart reads them from `env.config` to render the Ray mode, probes and migrations, so set them there. It refuses `POSTGRES_AUTO_CREATE_DB` as well, which the chart sets from `postgresProvisioning.autoCreateDatabase`: set that instead.
 
 ## GPU metrics
 

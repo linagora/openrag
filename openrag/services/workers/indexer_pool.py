@@ -19,6 +19,7 @@ from core.models.catalog import (
 from core.observability.inference_metrics import DEFAULT_PROVIDER, set_provider_name
 from core.utils.error_summary import failure_reason_from_exception
 from core.utils.exceptions import ConfigError, NotFoundError
+from core.utils.failure_kind import classify_failure
 from services.storage.originals import originals_cleaner_for
 from services.workers.failure_reporting import log_interrupted_failure, log_task_failure, submit_task_failure
 from services.workers.indexer_actor import IndexerWorker, _display_filename, delete_uploaded_file
@@ -94,7 +95,9 @@ _MISSING_WORKER_REF_ERROR = "Indexer worker did not receive a registered task re
 # until its task settles and the user's next upload can be refused; a worker
 # from a v20 build of #664 alone would not take fence_holder_id.
 # v22: the API accepts .xls uploads, which an old worker would parse as text.
-_INDEXER_ACTOR_PROTOCOL_VERSION = "v22"
+# v23: error callbacks carry error_code and retryable (#1536); a detached v22
+# worker reused by name on an external Ray cluster would keep sending neither.
+_INDEXER_ACTOR_PROTOCOL_VERSION = "v23"
 _INDEXER_POOL_DISPATCHER_ACTOR_NAME = f"IndexerPoolDispatcher-{_INDEXER_ACTOR_PROTOCOL_VERSION}"
 
 # Detached actors default to max_restarts=0, so one that dies — an OOM on a
@@ -862,6 +865,7 @@ class IndexerWorkerActor:
                 "error",
                 worker_metadata,
                 callback_token=callback_token,
+                failure=classify_failure(exc),
             )
 
     async def _await_worker_ref_registration(self, task_id: str) -> None:
