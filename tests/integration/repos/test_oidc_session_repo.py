@@ -126,7 +126,11 @@ class TestRecentlyRevoked:
         repo = postgres_store.oidc_session_repo
         user = await _seed_user(postgres_store)
         created = await repo.create_session(_session(user.id, token_hash="hash-old-logout"))
-        await repo.update_session(created.id, revoked_at=datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=2))
+        # Back-dated on the database's clock, which every revocation writes with
+        # (NOW()): Python's UTC clock disagrees with it under a non-UTC TimeZone.
+        await repo.pool.execute(
+            "UPDATE oidc_sessions SET revoked_at = NOW() - interval '2 minutes' WHERE id = $1", created.id
+        )
 
         assert await repo.get_recently_revoked_by_token_hash("hash-old-logout", within=timedelta(seconds=60)) is None
 
