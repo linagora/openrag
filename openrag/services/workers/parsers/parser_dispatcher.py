@@ -18,9 +18,11 @@ import importlib
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from core.config.indexation_pipeline import IndexationPipelineConfig
 from core.config.model_endpoints import ModelEndpointConfig
 from core.indexing.parsers.document_parser import DocumentParser
 from core.indexing.parsers.progress import report_parser_substage
+from core.models.catalog import QueueLane
 from core.models.document import Document, DocumentType, ProcessedDocument
 from core.observability.inference_metrics import DEFAULT_PROVIDER, set_provider_name
 from core.observability.ray_metrics import record_parse_completion, seed_parse_watchdog
@@ -60,10 +62,13 @@ _EML_ATTACHMENT_TYPES: dict[str, DocumentType] = {
     "htm": DocumentType.HTML,
     "eml": DocumentType.EML,
     "docx": DocumentType.DOCX,
+    "xls": DocumentType.XLS,
     "xlsx": DocumentType.XLSX,
     "xlsm": DocumentType.XLSX,
     "doc": DocumentType.DOC,
     "pptx": DocumentType.PPTX,
+    "odt": DocumentType.ODT,
+    "odp": DocumentType.ODP,
     "pdf": DocumentType.PDF,
     "png": DocumentType.IMAGE,
     "jpg": DocumentType.IMAGE,
@@ -165,13 +170,7 @@ class ParserDispatcher(DocumentParser):
         return content_type.value
 
     def _resolve_pdf_backend(self) -> str:
-        configured = self._config.loader.file_loaders.pdf
-        backend = _PDF_BACKENDS.get(configured)
-        if backend is None:
-            raise ValueError(
-                f"Unsupported PDF loader configuration {configured!r}; expected one of {sorted(_PDF_BACKENDS)}"
-            )
-        return backend
+        return _configured_pdf_backend(self._config)
 
     def _resolve_audio_backend(self, ext: str) -> str:
         configured = _configured_audio_loader(self._config, ext)
@@ -335,13 +334,44 @@ _BUILDERS: dict[str, Any] = {
         batch_size=d._config.loader.csv_batch_size,
         delimiter=d._config.loader.csv_delimiter,
     ),
+    "xls": lambda d: _create("core.indexing.parsers.tabular.xls_parser", "xls"),
     "xlsx": lambda d: _create(
         "core.indexing.parsers.tabular.xlsx_parser",
         "xlsx",
         batch_size=d._config.loader.xlsx_batch_size,
         limits=d._config.loader.xlsx_limits,
+        charts=d._config.loader.xlsx_charts,
     ),
 }
+
+
+def _configured_pdf_backend(config: Any) -> str:
+    configured = config.loader.file_loaders.pdf
+    backend = _PDF_BACKENDS.get(configured)
+    if backend is None:
+        raise ValueError(
+            f"Unsupported PDF loader configuration {configured!r}; expected one of {sorted(_PDF_BACKENDS)}"
+        )
+    return backend
+
+
+def lane_for(
+    filename: str,
+    mimetype: str | None,
+    indexation_config: IndexationPipelineConfig | None,
+    settings: Any,
+) -> QueueLane:
+    """Route to the lane that runs the selected parser."""
+    content_type = Document.detect_content_type(filename, mimetype)
+    if content_type in {DocumentType.AUDIO, DocumentType.VIDEO}:
+        return "cpu"
+    if content_type not in {DocumentType.PDF, DocumentType.EML}:
+        return "cpu"
+    # Per-preset overrides apply only to standalone PDFs. EML attachments
+    # use the PDF backend selected by the shared dispatcher.
+    strategy = indexation_config.parsing_strategy if content_type is DocumentType.PDF and indexation_config else None
+    backend = strategy or _configured_pdf_backend(settings)
+    return f"gpu-{backend}" if backend in {"marker", "docling"} else "cpu"
 
 
 def _configured_audio_loader(config: Any, ext: str) -> str | None:
