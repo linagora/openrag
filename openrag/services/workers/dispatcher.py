@@ -1035,7 +1035,7 @@ class WorkerDispatcher(IndexingDispatcher):
                 raise
         except BaseException:
             if own_object is not None and not row_may_exist:
-                await self._discard_copied_original(own_object)
+                await self._upload_store.discard(own_object)
             raise
         finally:
             if claimed_content:
@@ -1080,13 +1080,6 @@ class WorkerDispatcher(IndexingDispatcher):
             await store.discard(key)
             raise
         return key
-
-    async def _discard_copied_original(self, key: str) -> None:
-        """Delete the object of a copy that failed before its row was written. Best effort."""
-        try:
-            await self._upload_store.delete(key)
-        except Exception as exc:  # noqa: BLE001 - the copy's own error wins; the orphan script finds it
-            logger.bind(key=key, error=str(exc)).warning("Could not delete the original of a failed copy.")
 
     async def _move_to_vector_field(
         self,

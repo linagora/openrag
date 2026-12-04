@@ -4167,6 +4167,36 @@ async def test_a_copy_cancelled_while_its_row_is_written_keeps_its_object(memory
     assert len(set(memory_object_store.objects) - {source_key}) == 1
 
 
+@pytest.mark.asyncio
+async def test_a_failed_copy_cancelled_while_its_object_is_deleted_still_deletes_it(memory_object_store) -> None:
+    # The client goes away while the failed copy's object is being deleted.
+    document_repo, vector_store = _document_repo(), _vector_store()
+    source_key = await _source_row(memory_object_store, document_repo)
+    vector_store.insert_entities.side_effect = RuntimeError("milvus down")
+    deleting, release = asyncio.Event(), asyncio.Event()
+    delete = memory_object_store.delete
+
+    async def slow_delete(key: str) -> None:
+        deleting.set()
+        await release.wait()
+        await delete(key)
+
+    memory_object_store.delete = slow_delete
+    copy = asyncio.create_task(
+        _copy_into_tenant_b(
+            _copying_dispatcher(memory_object_store, document_repo=document_repo, vector_store=vector_store)
+        )
+    )
+    await deleting.wait()
+    copy.cancel()
+    await asyncio.sleep(0)
+    release.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await copy
+    assert set(memory_object_store.objects) == {source_key}
+
+
 @pytest.mark.parametrize("with_original", [True, False])
 @pytest.mark.asyncio
 async def test_a_copy_target_no_key_can_hold_is_refused_before_anything_is_written(
