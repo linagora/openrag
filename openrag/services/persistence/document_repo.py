@@ -24,16 +24,22 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from core.config.model_endpoints import DEFAULT_ENDPOINT_ALIAS, embedder_fingerprint
-from core.models.catalog import INDEXING_CONTENT_CLAIM_TOKEN_PREFIX, DocumentRecord, DocumentStatus
+from core.models.catalog import (
+    INDEXING_CONTENT_CLAIM_TOKEN_PREFIX,
+    TERMINAL_TASK_STATES,
+    DocumentRecord,
+    DocumentStatus,
+)
 from core.ports.document_repo import ContentClaimLease, DocumentRepository, IndexedCorpusState
 from core.utils.consts import is_reserved_partition_name
 from core.utils.exceptions import ConflictError, FileFenceLostError, OpenRAGError, ValidationError
 from core.utils.logging import get_logger
 from services.persistence.file_count import decrement_file_counts
+from services.persistence.file_fence_repo import PgFileFenceRepository
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -87,6 +93,59 @@ async def _require_file_fence(conn: asyncpg.Connection, partition: str, file_id:
     )
     if not held:
         raise FileFenceLostError(file_id, partition)
+
+
+async def _require_live_queue_attempt(
+    conn: asyncpg.Connection, job_id: str, attempt: int, owner: str, *, require_not_cancelled: bool = False
+) -> None:
+    row = await conn.fetchrow(
+        """
+        SELECT lease_expires_at FROM jobs
+         WHERE id = $1 AND lane IS NOT NULL AND attempt = $2 AND lease_owner = $3
+           AND status = 'SERIALIZING' AND (NOT $4::boolean OR NOT cancel_requested)
+         FOR SHARE
+        """,
+        job_id,
+        attempt,
+        owner,
+        require_not_cancelled,
+    )
+    if row is None or not await conn.fetchval("SELECT $1::timestamptz > clock_timestamp()", row["lease_expires_at"]):
+        raise FileFenceLostError(job_id, "queue-attempt")
+
+
+async def _persist_queue_vector_cleanup(
+    conn: asyncpg.Connection,
+    *,
+    job_id: str,
+    attempt: int,
+    partition: str,
+    file_id: str,
+    cleanup: Mapping[str, Any] | None,
+) -> None:
+    if not cleanup:
+        return
+    raw_ids = cleanup.get("chunk_ids")
+    if not isinstance(raw_ids, list):
+        raise ValueError("Queue vector cleanup requires a list of chunk IDs.")
+    chunk_ids = list(dict.fromkeys(str(chunk_id) for chunk_id in raw_ids if chunk_id is not None))
+    if not chunk_ids:
+        return
+    collection = cleanup.get("collection") or "default"
+    await conn.execute(
+        """
+        INSERT INTO queue_vector_cleanups (
+            job_id, attempt, partition_name, file_id, collection_name, chunk_ids
+        ) VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+        ON CONFLICT (job_id, attempt) DO NOTHING
+        """,
+        job_id,
+        attempt,
+        partition,
+        file_id,
+        str(collection),
+        chunk_ids,
+    )
 
 
 async def _refuse_if_embedder_changed(
@@ -484,6 +543,227 @@ class PgDocumentRepository(DocumentRepository):
     async def list_partition_sources(self, partition: str) -> list[str]:
         return await fetch_partition_sources(self.pool, partition)
 
+    async def get_queue_catalog_commit(self, file_id: str, partition: str) -> dict[str, Any] | None:
+        """Return the queue job and attempt that committed the catalog row."""
+        row = await self.pool.fetchrow(
+            """
+            SELECT indexed_by_job, indexed_by_attempt, indexed_topic_tags, indexed_at, chunk_count,
+                   file_metadata, indexation_config
+              FROM files
+             WHERE file_id = $1 AND partition_name = $2
+            """,
+            file_id,
+            partition,
+        )
+        if row is None or row["indexed_by_job"] is None or row["indexed_by_attempt"] is None:
+            return None
+        return dict(row)
+
+    async def queue_catalog_write_committed(
+        self, *, job_id: str, partition: str, file_id: str, attempt: int, owner: str
+    ) -> bool:
+        """Resolve a lost commit acknowledgement while the caller still owns the file."""
+        async with self.pool.acquire() as conn, conn.transaction(isolation="read_committed"):
+            await _require_file_fence(conn, partition, file_id, job_id)
+            # Catalog writers hold a shared lock on this row. If the original
+            # transaction is still in flight, leave the outcome for recovery.
+            await conn.fetchval("SELECT 1 FROM jobs WHERE id = $1 FOR UPDATE NOWAIT", job_id)
+            await _require_live_queue_attempt(conn, job_id, attempt, owner)
+            return bool(
+                await conn.fetchval(
+                    "SELECT 1 FROM files WHERE partition_name = $1 AND file_id = $2 AND indexed_by_job = $3",
+                    partition,
+                    file_id,
+                    job_id,
+                )
+            )
+
+    async def get_pending_queue_vector_cleanups(self, *, job_id: str, attempt: int) -> list[dict[str, Any]]:
+        rows = await self.pool.fetch(
+            """
+            SELECT id, partition_name, file_id, collection_name, chunk_ids
+              FROM queue_vector_cleanups
+             WHERE job_id = $1 AND attempt = $2
+             ORDER BY id
+            """,
+            job_id,
+            attempt,
+        )
+        return [dict(row) for row in rows]
+
+    async def get_pending_queue_vector_cleanups_batch(self, *, limit: int) -> list[dict[str, Any]]:
+        if limit < 1:
+            raise ValueError("Queue vector cleanup batch size must be positive.")
+        rows = await self.pool.fetch(
+            """
+            SELECT id, job_id, attempt, partition_name, file_id, collection_name, chunk_ids
+              FROM queue_vector_cleanups c
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM files f
+                  WHERE f.partition_name = c.partition_name AND f.file_id = c.file_id
+                    AND f.indexed_published = false
+             )
+             ORDER BY id
+             LIMIT $1
+            """,
+            limit,
+        )
+        return [dict(row) for row in rows]
+
+    async def get_pending_queue_catalog_publications_batch(self, *, limit: int) -> list[dict[str, Any]]:
+        if limit < 1:
+            raise ValueError("Queue catalog publication batch size must be positive.")
+        terminal_statuses = sorted(status.value for status in TERMINAL_TASK_STATES)
+        rows = await self.pool.fetch(
+            """
+            SELECT f.indexed_by_job AS job_id, f.partition_name, f.file_id,
+                   f.indexed_by_attempt AS attempt
+              FROM files f
+              JOIN jobs j ON j.id = f.indexed_by_job
+             WHERE f.indexed_published = false AND j.lane IS NOT NULL
+               AND j.status = ANY($1::text[])
+             ORDER BY j.updated_at, f.partition_name, f.file_id
+             LIMIT $2
+            """,
+            terminal_statuses,
+            limit,
+        )
+        return [dict(row) for row in rows]
+
+    async def complete_queue_vector_cleanup(self, cleanup_id: int) -> bool:
+        deleted = await self.pool.fetchval(
+            "DELETE FROM queue_vector_cleanups WHERE id = $1 RETURNING 1",
+            cleanup_id,
+        )
+        return bool(deleted)
+
+    async def run_with_live_queue_attempt(
+        self,
+        *,
+        job_id: str,
+        partition: str,
+        file_id: str,
+        attempt: int,
+        owner: str,
+        operation: Callable[[], Awaitable[Any]],
+        catalog_attempt: int | None = None,
+    ) -> Any:
+        """Run an external commit while replacement and settlement are fenced out."""
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                await _require_file_fence(conn, partition, file_id, job_id)
+                await _require_live_queue_attempt(conn, job_id, attempt, owner)
+                if catalog_attempt is not None and not await conn.fetchval(
+                    """
+                    SELECT 1 FROM files
+                     WHERE partition_name = $1 AND file_id = $2
+                       AND indexed_by_job = $3 AND indexed_by_attempt = $4
+                    """,
+                    partition,
+                    file_id,
+                    job_id,
+                    catalog_attempt,
+                ):
+                    raise FileFenceLostError(file_id, partition)
+                result = await operation()
+                if catalog_attempt is not None:
+                    published = await conn.fetchval(
+                        """
+                        UPDATE files SET indexed_published = true
+                         WHERE partition_name = $1 AND file_id = $2
+                           AND indexed_by_job = $3 AND indexed_by_attempt = $4
+                         RETURNING 1
+                        """,
+                        partition,
+                        file_id,
+                        job_id,
+                        catalog_attempt,
+                    )
+                    if not published:
+                        raise FileFenceLostError(file_id, partition)
+                return result
+
+    async def run_with_committed_queue_revision(
+        self,
+        *,
+        job_id: str,
+        partition: str,
+        file_id: str,
+        attempt: int,
+        operation: Callable[[], Awaitable[Any]],
+    ) -> Any | None:
+        """Publish a terminal job's still-current catalog revision under its file lock."""
+        terminal_statuses = sorted(status.value for status in TERMINAL_TASK_STATES)
+        async with self.pool.acquire() as conn, conn.transaction():
+            if not await conn.fetchval("SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE", partition):
+                return None
+            if not await PgFileFenceRepository.try_lock_creation(conn, partition, file_id):
+                return None
+            job = await conn.fetchrow(
+                """
+                SELECT id FROM jobs
+                 WHERE id = $1 AND partition = $2 AND file_id = $3 AND lane IS NOT NULL
+                   AND status = ANY($4::text[])
+                 FOR UPDATE SKIP LOCKED
+                """,
+                job_id,
+                partition,
+                file_id,
+                terminal_statuses,
+            )
+            if job is None:
+                return None
+
+            fence = await conn.fetchrow(
+                """
+                SELECT holder_id FROM file_fences
+                 WHERE partition_name = $1 AND file_id = $2
+                 FOR UPDATE SKIP LOCKED
+                """,
+                partition,
+                file_id,
+            )
+            if fence is not None or await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM file_fences WHERE partition_name = $1 AND file_id = $2)",
+                partition,
+                file_id,
+            ):
+                return None
+
+            revision = await conn.fetchrow(
+                """
+                SELECT 1 FROM files
+                 WHERE partition_name = $1 AND file_id = $2
+                   AND indexed_by_job = $3 AND indexed_by_attempt = $4
+                   AND indexed_published = false
+                 FOR UPDATE SKIP LOCKED
+                """,
+                partition,
+                file_id,
+                job_id,
+                attempt,
+            )
+            if revision is None:
+                return None
+
+            result = await operation()
+            published = await conn.fetchval(
+                """
+                UPDATE files SET indexed_published = true
+                 WHERE partition_name = $1 AND file_id = $2
+                   AND indexed_by_job = $3 AND indexed_by_attempt = $4
+                   AND indexed_published = false
+                 RETURNING 1
+                """,
+                partition,
+                file_id,
+                job_id,
+                attempt,
+            )
+            if not published:
+                raise FileFenceLostError(file_id, partition)
+            return result
+
     async def get_indexation_config(self, file_id: str, partition: str) -> dict[str, Any] | None:
         config = await self.pool.fetchval(
             "SELECT indexation_config FROM files WHERE file_id = $1 AND partition_name = $2",
@@ -686,6 +966,10 @@ class PgDocumentRepository(DocumentRepository):
         quota_reservation_id: str | None = None,
         recheck_quota_if_slot_gone: bool = False,
         fence_holder_id: str | None = None,
+        queue_attempt: int | None = None,
+        queue_owner: str | None = None,
+        queue_vector_cleanup: Mapping[str, Any] | None = None,
+        indexed_topic_tags: list[str] | None = None,
     ) -> bool:
         """TODO(phase-9): remove. Mirror of legacy ``add_file_to_partition``.
 
@@ -717,10 +1001,16 @@ class PgDocumentRepository(DocumentRepository):
         :class:`FileFenceLostError` unless that holder still holds it, checked
         in the same transaction. ``None`` writes without the check.
         """
+        if (queue_attempt is None) != (queue_owner is None):
+            raise ValueError("Queue attempt and owner must be supplied together.")
         async with self.pool.acquire() as conn:
             async with conn.transaction():
                 if fence_holder_id is not None:
                     await _require_file_fence(conn, partition, file_id, fence_holder_id)
+                if queue_attempt is not None and queue_owner is not None:
+                    await _require_live_queue_attempt(
+                        conn, fence_holder_id or "", queue_attempt, queue_owner, require_not_cancelled=True
+                    )
                 existing = await conn.fetchval(
                     "SELECT 1 FROM files WHERE file_id = $1 AND partition_name = $2",
                     file_id,
@@ -798,6 +1088,9 @@ class PgDocumentRepository(DocumentRepository):
                 if indexed_at is not None:
                     columns.append("indexed_at")
                     values.append(indexed_at)
+                if queue_attempt is not None:
+                    columns.extend(["indexed_by_job", "indexed_by_attempt", "indexed_topic_tags", "indexed_published"])
+                    values.extend([fence_holder_id, queue_attempt, indexed_topic_tags, False])
                 # file_metadata is JSON, indexation_config is JSONB; the rest bind directly.
                 casts = {"file_metadata": "::json", "indexation_config": "::jsonb"}
                 placeholders = ", ".join(f"${i}{casts.get(col, '')}" for i, col in enumerate(columns, start=1))
@@ -805,6 +1098,15 @@ class PgDocumentRepository(DocumentRepository):
                     f"INSERT INTO files ({', '.join(columns)}) VALUES ({placeholders})",
                     *values,
                 )
+                if queue_attempt is not None and fence_holder_id is not None:
+                    await _persist_queue_vector_cleanup(
+                        conn,
+                        job_id=fence_holder_id,
+                        attempt=queue_attempt,
+                        partition=partition,
+                        file_id=file_id,
+                        cleanup=queue_vector_cleanup,
+                    )
                 if user_id is not None:
                     consumed = quota_reservation_id is not None and await conn.fetchval(
                         "DELETE FROM file_quota_reservations WHERE id = $1 AND user_id = $2 RETURNING 1",
@@ -960,6 +1262,10 @@ class PgDocumentRepository(DocumentRepository):
         chunk_count: object = _UNSET,
         embedder_fingerprint: Mapping[str, str | None] | None = None,
         fence_holder_id: str | None = None,
+        queue_attempt: int | None = None,
+        queue_owner: str | None = None,
+        queue_vector_cleanup: Mapping[str, Any] | None = None,
+        indexed_topic_tags: list[str] | None = None,
     ) -> bool:
         """TODO(phase-9): remove. PUT-style in-place update.
 
@@ -974,6 +1280,8 @@ class PgDocumentRepository(DocumentRepository):
         ``add_file_to_partition``'s insert, and ``fence_holder_id`` checks the
         file's fence the same way.
         """
+        if (queue_attempt is None) != (queue_owner is None):
+            raise ValueError("Queue attempt and owner must be supplied together.")
         sets: list[str] = []
         params: list[Any] = []
         if file_metadata is not None:
@@ -997,6 +1305,16 @@ class PgDocumentRepository(DocumentRepository):
         if chunk_count is not self._UNSET:
             params.append(chunk_count)
             sets.append(f"chunk_count = ${len(params)}")
+        if queue_attempt is not None:
+            params.extend([fence_holder_id, queue_attempt, indexed_topic_tags])
+            sets.extend(
+                [
+                    f"indexed_by_job = ${len(params) - 2}",
+                    f"indexed_by_attempt = ${len(params) - 1}",
+                    f"indexed_topic_tags = ${len(params)}::jsonb",
+                    "indexed_published = false",
+                ]
+            )
         if not sets:
             # Match legacy: report whether the row exists at all. A holder that
             # lost the fence is refused here too, as it would be with fields.
@@ -1009,16 +1327,29 @@ class PgDocumentRepository(DocumentRepository):
             UPDATE files SET {", ".join(sets)}
             WHERE file_id = ${len(params) - 1} AND partition_name = ${len(params)}
             """
-        if embedder_fingerprint is None and fence_holder_id is None:
+        if embedder_fingerprint is None and fence_holder_id is None and queue_attempt is None:
             result = await self.pool.execute(sql, *params)
         else:
             async with self.pool.acquire() as conn:
                 async with conn.transaction():
                     if fence_holder_id is not None:
                         await _require_file_fence(conn, partition, file_id, fence_holder_id)
+                    if queue_attempt is not None and queue_owner is not None:
+                        await _require_live_queue_attempt(
+                            conn, fence_holder_id or "", queue_attempt, queue_owner, require_not_cancelled=True
+                        )
                     if embedder_fingerprint is not None:
                         await _refuse_if_embedder_changed(conn, partition, embedder_fingerprint)
                     result = await conn.execute(sql, *params)
+                    if result.endswith(" 1") and queue_attempt is not None and fence_holder_id is not None:
+                        await _persist_queue_vector_cleanup(
+                            conn,
+                            job_id=fence_holder_id,
+                            attempt=queue_attempt,
+                            partition=partition,
+                            file_id=file_id,
+                            cleanup=queue_vector_cleanup,
+                        )
         return result.endswith(" 1")
 
     async def list_partition_files(

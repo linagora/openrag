@@ -40,6 +40,10 @@ async def _noop_vlm_semaphore(monkeypatch):
     async def _noop():
         yield
 
+    async def _to_thread(function, /, *args, **kwargs):
+        """Avoid leaving asyncio's sandbox default executor alive after tests."""
+        return function(*args, **kwargs)
+
     monkeypatch.setattr(caption_module, "get_vlm_semaphore", _noop)
     monkeypatch.setattr(asyncio, "to_thread", _inline_to_thread)
     monkeypatch.setattr(common_module, "detect_language_off_loop", _detect_inline)
@@ -564,6 +568,14 @@ async def test_caption_stage_leaves_a_figure_it_cannot_encode_uncaptioned(monkey
         return image.encode()
 
     monkeypatch.setattr(caption_module, "pil_to_png_bytes", _encode)
+
+    # This test covers failure handling, not executor scheduling. Use an inline
+    # to_thread substitute so asyncio's process-wide default executor does not
+    # keep pytest alive after the test completes in the sandbox.
+    async def _to_thread(function, /, *args, **kwargs):
+        return function(*args, **kwargs)
+
+    monkeypatch.setattr(caption_module.asyncio, "to_thread", _to_thread)
     processed = ProcessedDocument(
         document_id="doc-1",
         text_blocks=[TextBlock(text="a ![](ref-ok) b ![](ref-broken)", page_number=1)],
@@ -778,11 +790,12 @@ async def test_store_stage_passes_catalog_metadata_for_upload_fitting():
 async def test_store_stage_stamps_task_id_on_chunks_for_precise_cleanup():
     chunks = [Chunk(id="c1", text="alpha", embedding=[1.0])]
     store = FakeVectorStore(count=1)
-    row = {"task_id": "task-1", "chunks": chunks}
+    row = {"task_id": "task-1", "attempt": 7, "chunks": chunks}
 
     await store_stage(row, store)
 
     assert chunks[0].metadata["_openrag_indexing_task_id"] == "task-1"
+    assert chunks[0].metadata["_openrag_indexing_attempt"] == 7
 
 
 @pytest.mark.asyncio

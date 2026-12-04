@@ -19,6 +19,7 @@ from core.models.catalog import (
 from core.observability.inference_metrics import DEFAULT_PROVIDER, set_provider_name
 from core.utils.error_summary import failure_reason_from_exception
 from core.utils.exceptions import ConfigError, NotFoundError
+from core.utils.failure_kind import classify_failure
 from services.storage.originals import originals_cleaner_for
 from services.workers.failure_reporting import log_interrupted_failure, log_task_failure, submit_task_failure
 from services.workers.indexer_actor import IndexerWorker, _display_filename, delete_uploaded_file
@@ -94,7 +95,8 @@ _MISSING_WORKER_REF_ERROR = "Indexer worker did not receive a registered task re
 # until its task settles and the user's next upload can be refused; a worker
 # from a v20 build of #664 alone would not take fence_holder_id.
 # v22: the API accepts .xls uploads, which an old worker would parse as text.
-_INDEXER_ACTOR_PROTOCOL_VERSION = "v22"
+# v23: queue submissions carry the trusted attempt and lease owner.
+_INDEXER_ACTOR_PROTOCOL_VERSION = "v23"
 _INDEXER_POOL_DISPATCHER_ACTOR_NAME = f"IndexerPoolDispatcher-{_INDEXER_ACTOR_PROTOCOL_VERSION}"
 
 # Detached actors default to max_restarts=0, so one that dies — an OOM on a
@@ -102,6 +104,14 @@ _INDEXER_POOL_DISPATCHER_ACTOR_NAME = f"IndexerPoolDispatcher-{_INDEXER_ACTOR_PR
 # next deploy. Marker and Docling already set 5 on both their pool and their
 # workers; the indexer tier had nothing (#846).
 _ACTOR_MAX_RESTARTS = 5
+
+
+def _queue_fence_kwargs(queue_attempt: int | None, queue_owner: str | None) -> dict[str, Any]:
+    if queue_attempt is None and queue_owner is None:
+        return {}
+    if queue_attempt is None or not queue_owner or queue_attempt < 1:
+        raise ValueError("A queue fence requires a positive trusted attempt and owner.")
+    return {"queue_attempt": queue_attempt, "queue_owner": queue_owner}
 
 
 def _explicit_indexation_selection(config: dict[str, Any] | None, key: str) -> str | None:
@@ -538,9 +548,14 @@ class IndexerWorkerActor:
         callback_token: str | None = None,
         require_existing_partition: bool = False,
         fence_holder_id: str | None = None,
+        queue_attempt: int | None = None,
+        queue_owner: str | None = None,
     ) -> dict[str, Any]:
         content_claim_token = metadata.get(CONTENT_CLAIM_TOKEN_METADATA_KEY)
         worker_metadata = {key: value for key, value in metadata.items() if key != CONTENT_CLAIM_TOKEN_METADATA_KEY}
+        queue_fence_kwargs = _queue_fence_kwargs(queue_attempt, queue_owner)
+        if queue_fence_kwargs and fence_holder_id != task_id:
+            raise ValueError("Queue work must hold its job ID as the file-fence holder.")
         stage_progress_manager = self._get_stage_progress_manager()
         # Started before anything else, so the first renewal also tells the
         # task state this task left the actor's queue. Until the finally below,
@@ -582,14 +597,17 @@ class IndexerWorkerActor:
                 # while queued) is cancelled here, before any work; one it never
                 # answers fails the task.
                 await wait_for_worker_lease_start(lease_started, worker_lease)
-                await self._await_worker_ref_registration(task_id)
+                await self._await_worker_ref_registration(task_id, queued=bool(queue_fence_kwargs))
                 await self._ensure_catalog()
                 if fence_holder_id:
                     # The pool renews the fence too, but only while the pool
                     # actor lives; this renewal lives as long as the work.
                     fence_renewal = asyncio.create_task(
                         self._worker.keep_file_fence_alive(
-                            partition=partition, file_id=fence_file_id, holder_id=fence_holder_id
+                            partition=partition,
+                            file_id=fence_file_id,
+                            holder_id=fence_holder_id,
+                            **queue_fence_kwargs,
                         )
                     )
                 from services.workers.parsers.parser_dispatcher import routes_to_openai_audio_loader
@@ -615,9 +633,12 @@ class IndexerWorkerActor:
                 # Not BaseException: a cancellation here must not notify or be
                 # reported as failed (same rule as set_failed_if_not_cancelled).
                 stop_lease_interrupting()
-                await self._worker.release_file_fence(
-                    partition=partition, file_id=str(metadata.get("file_id") or ""), holder_id=fence_holder_id
-                )
+                if not queue_fence_kwargs:
+                    await self._worker.release_file_fence(
+                        partition=partition,
+                        file_id=str(metadata.get("file_id") or ""),
+                        holder_id=fence_holder_id,
+                    )
                 await self._report_task_failure(
                     task_id,
                     exc,
@@ -626,6 +647,8 @@ class IndexerWorkerActor:
                     worker_metadata=worker_metadata,
                     callback_url=callback_url,
                     callback_token=callback_token,
+                    queue_attempt=queue_attempt,
+                    queue_owner=queue_owner,
                 )
                 raise
             file_id = metadata.get("file_id", "")
@@ -706,14 +729,19 @@ class IndexerWorkerActor:
                     on_failure_report=stop_lease_interrupting,
                     fence_holder_id=fence_holder_id,
                     before_success=attach_to_workspaces if attach_inside_run else None,
+                    queue_attempt=queue_attempt,
+                    queue_owner=queue_owner,
                 )
             finally:
                 self._active_indexation_config.reset(token)
-                if attach_inside_run:
+                if attach_inside_run and not queue_fence_kwargs:
                     # The worker releases after the attachment, but not when a
-                    # cancellation stops it there. Releasing twice is harmless.
+                    # cancellation stops it there. Queue settlement owns its
+                    # fence release after validating the durable attempt.
                     await self._worker.release_file_fence(
-                        partition=partition, file_id=fence_file_id, holder_id=fence_holder_id
+                        partition=partition,
+                        file_id=fence_file_id,
+                        holder_id=fence_holder_id,
                     )
             if attachment_follows and not attach_inside_run:
                 try:
@@ -732,10 +760,31 @@ class IndexerWorkerActor:
             lost = worker_lease_loss(worker_lease)
             if lost is None:
                 raise
+            if queue_attempt is not None and queue_owner is not None:
+                try:
+                    committed = await self._worker.queue_catalog_write_committed(
+                        job_id=task_id,
+                        partition=partition,
+                        file_id=str(metadata.get("file_id") or ""),
+                        attempt=queue_attempt,
+                        owner=queue_owner,
+                    )
+                except Exception as exc:
+                    self._logger.warning(
+                        "Could not verify catalog commit after worker lease loss; queue recovery will check it",
+                        task_id=task_id,
+                        error=str(exc),
+                    )
+                    committed = True
+                if committed:
+                    raise lost from None
             asyncio.current_task().uncancel()
-            await self._worker.release_file_fence(
-                partition=partition, file_id=str(metadata.get("file_id") or ""), holder_id=fence_holder_id
-            )
+            if not queue_fence_kwargs:
+                await self._worker.release_file_fence(
+                    partition=partition,
+                    file_id=str(metadata.get("file_id") or ""),
+                    holder_id=fence_holder_id,
+                )
             await self._report_task_failure(
                 task_id,
                 lost,
@@ -744,6 +793,8 @@ class IndexerWorkerActor:
                 worker_metadata=worker_metadata,
                 callback_url=callback_url,
                 callback_token=callback_token,
+                queue_attempt=queue_attempt,
+                queue_owner=queue_owner,
             )
             raise lost from None
         finally:
@@ -831,24 +882,76 @@ class IndexerWorkerActor:
         worker_metadata: dict[str, Any],
         callback_url: str | None,
         callback_token: str | None,
+        queue_attempt: int | None = None,
+        queue_owner: str | None = None,
     ) -> None:
         error_reason = failure_reason_from_exception(exc)
+        failure = classify_failure(exc)
         log = self._logger.bind(file_id=worker_metadata.get("file_id", ""), partition=partition, task_id=task_id)
-        try:
-            was_failed = await retry_idempotent_ray_actor_method(
-                lambda: submit_task_failure(
-                    self._tsm,
-                    task_id,
-                    tb,
-                    error_reason,
-                ),
-                task_description=f"set_failed_if_not_cancelled({task_id})",
-            )
-        except asyncio.CancelledError:
-            log_interrupted_failure(log, exc, error_reason)
-            raise
-        except Exception:
-            was_failed = True
+        if queue_attempt is not None and queue_owner is not None:
+            try:
+                if failure.kind in {"dependency", "retryable", "contended"}:
+                    store = await self._catalog_claim_store()
+                    outcome = await store.job_repo.retry_job(
+                        job_id=task_id,
+                        attempt=queue_attempt,
+                        owner=queue_owner,
+                        error=tb,
+                        error_code=failure.error_code,
+                        kind=failure.kind,
+                    )
+                    was_failed = outcome == "failed"
+                else:
+                    was_failed = await self._worker.settle_queue_job(
+                        job_id=task_id,
+                        attempt=queue_attempt,
+                        owner=queue_owner,
+                        status="FAILED",
+                        error=tb,
+                        error_code=failure.error_code,
+                    )
+            except asyncio.CancelledError:
+                log_interrupted_failure(log, exc, error_reason)
+                raise
+            except Exception as settle_error:  # noqa: BLE001 - ownership could not be proven
+                self._logger.warning(
+                    "Queue failure was not reported because its claim could not be settled",
+                    task_id=task_id,
+                    error=str(settle_error),
+                )
+                return
+            if not was_failed:
+                return
+            try:
+                was_failed = await retry_idempotent_ray_actor_method(
+                    lambda: submit_task_failure(
+                        self._tsm,
+                        task_id,
+                        tb,
+                        error_reason,
+                    ),
+                    task_description=f"set_failed_if_not_cancelled({task_id})",
+                )
+            except Exception:
+                # The durable claim accepted the failure; keep its callback
+                # outcome even if the secondary task-state projection is down.
+                was_failed = True
+        else:
+            try:
+                was_failed = await retry_idempotent_ray_actor_method(
+                    lambda: submit_task_failure(
+                        self._tsm,
+                        task_id,
+                        tb,
+                        error_reason,
+                    ),
+                    task_description=f"set_failed_if_not_cancelled({task_id})",
+                )
+            except asyncio.CancelledError:
+                log_interrupted_failure(log, exc, error_reason)
+                raise
+            except Exception:
+                was_failed = True
         if was_failed:
             log_task_failure(log, exc, error_reason)
             await send_indexing_callback(
@@ -858,9 +961,11 @@ class IndexerWorkerActor:
                 "error",
                 worker_metadata,
                 callback_token=callback_token,
+                error_code=failure.error_code,
+                retryable=failure.retryable,
             )
 
-    async def _await_worker_ref_registration(self, task_id: str) -> None:
+    async def _await_worker_ref_registration(self, task_id: str, *, queued: bool = False) -> None:
         """Do not start indexing until cancellation can target this worker."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + _WORKER_REF_REGISTRATION_TIMEOUT_SECONDS
@@ -882,15 +987,16 @@ class IndexerWorkerActor:
                 return
             await asyncio.sleep(min(_WORKER_REF_REGISTRATION_POLL_SECONDS, remaining))
 
-        await retry_idempotent_ray_actor_method(
-            lambda: submit_task_failure(
-                self._task_state_manager,
-                task_id,
-                _MISSING_WORKER_REF_ERROR,
-                _MISSING_WORKER_REF_ERROR,
-            ),
-            task_description=f"set_failed_if_not_cancelled({task_id}) after missing worker ref",
-        )
+        if not queued:
+            await retry_idempotent_ray_actor_method(
+                lambda: submit_task_failure(
+                    self._task_state_manager,
+                    task_id,
+                    _MISSING_WORKER_REF_ERROR,
+                    _MISSING_WORKER_REF_ERROR,
+                ),
+                task_description=f"set_failed_if_not_cancelled({task_id}) after missing worker ref",
+            )
         raise RuntimeError(_MISSING_WORKER_REF_ERROR)
 
 
@@ -944,7 +1050,7 @@ class IndexerPool:
         self._claim_store_lock = asyncio.Lock()
         # task id -> (partition, file_id, holder id) of each file fence held
         # by a task submitted here and not settled yet.
-        self._held_fences: dict[str, tuple[str, str, str]] = {}
+        self._held_fences: dict[str, tuple[Any, ...]] = {}
         self._fence_renewal: asyncio.Task[Any] | None = None
         self._namespace = namespace
         self._task_state_manager: Any = None
@@ -992,6 +1098,11 @@ class IndexerPool:
         if not task_id:
             raise ValueError("IndexerPool submission requires a task_id")
         metadata = kwargs.get("metadata") or {}
+        queue_attempt = kwargs.get("queue_attempt")
+        queue_owner = kwargs.get("queue_owner")
+        queue_fence = _queue_fence_kwargs(queue_attempt, queue_owner)
+        if queue_fence and kwargs.get("fence_holder_id") != task_id:
+            raise ValueError("Queue work must hold its job ID as the file-fence holder.")
         content_sha256 = metadata.get("content_sha256")
         file_id = metadata.get("file_id")
         claim_token = metadata.get(CONTENT_CLAIM_TOKEN_METADATA_KEY)
@@ -1007,8 +1118,16 @@ class IndexerPool:
         fence = None
         if fence_holder_id and file_id:
             fence = (str(kwargs.get("partition") or ""), str(file_id), str(fence_holder_id))
+            if queue_fence:
+                fence += (queue_fence["queue_attempt"], queue_fence["queue_owner"])
         if not self._accepting_tasks:
-            await self._guard_prelaunch_rejection(task_id, claim, fence)
+            await self._guard_prelaunch_rejection(
+                task_id,
+                claim,
+                fence,
+                queue_attempt=queue_fence.get("queue_attempt"),
+                queue_owner=queue_fence.get("queue_owner"),
+            )
             raise RuntimeError("IndexerPool is draining and cannot accept new tasks")
         idx = min(range(len(self._workers)), key=self._inflight.__getitem__)
         # Reserve the slot before the await below, so a concurrent submit picks
@@ -1026,7 +1145,13 @@ class IndexerPool:
             # unserializable args or a dead actor); roll back so load balancing
             # stays accurate.
             self._inflight[idx] -= 1
-            await self._guard_prelaunch_rejection(task_id, claim, fence)
+            await self._guard_prelaunch_rejection(
+                task_id,
+                claim,
+                fence,
+                queue_attempt=queue_fence.get("queue_attempt"),
+                queue_owner=queue_fence.get("queue_owner"),
+            )
             raise
         if fence is not None:
             self._held_fences[task_id] = fence
@@ -1038,15 +1163,39 @@ class IndexerPool:
         try:
             registered = await self._register_worker_ref(task_id, {"ref": ref, **registration})
         except BaseException:
-            await self._guard_rejected_worker(task_id, ref)
+            await self._guard_rejected_worker(
+                task_id,
+                ref,
+                queue_attempt=queue_fence.get("queue_attempt"),
+                queue_owner=queue_fence.get("queue_owner"),
+            )
             raise
         if not registered:
-            await self._guard_rejected_worker(task_id, ref)
+            await self._guard_rejected_worker(
+                task_id,
+                ref,
+                queue_attempt=queue_fence.get("queue_attempt"),
+                queue_owner=queue_fence.get("queue_owner"),
+            )
             raise RuntimeError(f"Task {kwargs.get('task_id')} was cancelled before worker ref registration")
         return [ref]
 
-    async def _guard_rejected_worker(self, task_id: str, ref: Any) -> None:
-        settlement = asyncio.create_task(self._cancel_worker_and_wait(task_id, ref))
+    async def _guard_rejected_worker(
+        self,
+        task_id: str,
+        ref: Any,
+        *,
+        queue_attempt: int | None = None,
+        queue_owner: str | None = None,
+    ) -> None:
+        settlement = asyncio.create_task(
+            self._cancel_worker_and_wait(
+                task_id,
+                ref,
+                queue_attempt=queue_attempt,
+                queue_owner=queue_owner,
+            )
+        )
         self._release_tasks.add(settlement)
         settlement.add_done_callback(self._release_tasks.discard)
         await asyncio.shield(settlement)
@@ -1055,9 +1204,20 @@ class IndexerPool:
         self,
         task_id: str,
         claim: dict[str, str] | None,
-        fence: tuple[str, str, str] | None = None,
+        fence: tuple[Any, ...] | None = None,
+        *,
+        queue_attempt: int | None = None,
+        queue_owner: str | None = None,
     ) -> None:
-        cleanup = asyncio.create_task(self._finish_prelaunch_rejection(task_id, claim, fence))
+        cleanup = asyncio.create_task(
+            self._finish_prelaunch_rejection(
+                task_id,
+                claim,
+                fence,
+                queue_attempt=queue_attempt,
+                queue_owner=queue_owner,
+            )
+        )
         self._release_tasks.add(cleanup)
         cleanup.add_done_callback(self._release_tasks.discard)
         await asyncio.shield(cleanup)
@@ -1066,15 +1226,30 @@ class IndexerPool:
         self,
         task_id: str,
         claim: dict[str, str] | None,
-        fence: tuple[str, str, str] | None = None,
+        fence: tuple[Any, ...] | None = None,
+        *,
+        queue_attempt: int | None = None,
+        queue_owner: str | None = None,
     ) -> None:
         try:
-            await self._finish_rejected_submission(task_id)
+            await self._finish_rejected_submission(
+                task_id,
+                queue_attempt=queue_attempt,
+                queue_owner=queue_owner,
+            )
         finally:
-            await self._release_file_fence(fence)
+            if queue_attempt is None:
+                await self._release_file_fence(fence)
             await self._release_content_claim(claim)
 
-    async def _cancel_worker_and_wait(self, task_id: str, ref: Any) -> None:
+    async def _cancel_worker_and_wait(
+        self,
+        task_id: str,
+        ref: Any,
+        *,
+        queue_attempt: int | None = None,
+        queue_owner: str | None = None,
+    ) -> None:
         """Keep the submission fenced until a rejected worker has settled."""
         try:
             ray.cancel(ref, recursive=True)
@@ -1083,9 +1258,35 @@ class IndexerPool:
             # the caller can safely release the content claim.
             pass
         await asyncio.gather(ref, return_exceptions=True)
-        await self._finish_rejected_submission(task_id)
+        await self._finish_rejected_submission(
+            task_id,
+            queue_attempt=queue_attempt,
+            queue_owner=queue_owner,
+        )
 
-    async def _finish_rejected_submission(self, task_id: str) -> None:
+    async def _finish_rejected_submission(
+        self,
+        task_id: str,
+        *,
+        queue_attempt: int | None = None,
+        queue_owner: str | None = None,
+    ) -> None:
+        if (queue_attempt is None) != (queue_owner is None):
+            raise ValueError("Queue attempt and owner must be supplied together.")
+        if queue_attempt is not None and queue_owner is not None:
+            # The durable lease is authoritative. If this worker is stale, do
+            # not mutate the actor mirror or trigger a failure outcome.
+            store = await self._catalog_claim_store()
+            settled = await store.job_repo.settle_job(
+                job_id=task_id,
+                attempt=queue_attempt,
+                owner=queue_owner,
+                status="FAILED",
+                error=_REJECTED_SUBMISSION_ERROR,
+            )
+            if not settled:
+                return
+
         task_state_manager = self._task_state_actor()
         method_names = getattr(task_state_manager, "_ray_actor_method_names", None)
         known_methods = set(method_names) if isinstance(method_names, (frozenset, list, set, tuple)) else None
@@ -1149,7 +1350,12 @@ class IndexerPool:
             if renewal_task is not None:
                 renewal_task.cancel()
                 await asyncio.gather(renewal_task, return_exceptions=True)
-            await self._release_file_fence(self._held_fences.pop(task_id, None) if task_id else None)
+            fence = self._held_fences.pop(task_id, None) if task_id else None
+            # Queue fence release is part of durable job settlement. Releasing
+            # it here could race rejection settlement and let stale work erase
+            # the fence before the trusted attempt is checked.
+            if fence is not None and len(fence) != 5:
+                await self._release_file_fence(fence)
             if claim is not None:
                 await self._release_content_claim(claim)
             self._inflight[idx] -= 1
@@ -1168,8 +1374,9 @@ class IndexerPool:
                 error=str(exc),
             )
 
-    async def _release_file_fence(self, fence: tuple[str, str, str] | None) -> None:
-        if fence is None:
+    async def _release_file_fence(self, fence: tuple[Any, ...] | None) -> None:
+        # Durable settlement owns queue fences, including rejected submissions.
+        if fence is None or len(fence) != 3:
             return
         partition, file_id, holder_id = fence
         try:

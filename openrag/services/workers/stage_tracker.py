@@ -34,6 +34,7 @@ class StageTracker:
         task_id: str,
         *,
         attempt: int = 1,
+        worker_owner: str | None = None,
         deliver: Callable[
             [StageProgressEvent | None, StageProgressSummary, tuple[StageProgressEvent, ...]], bool | None
         ]
@@ -43,6 +44,7 @@ class StageTracker:
     ) -> None:
         self.task_id = task_id
         self.attempt = attempt
+        self.worker_owner = worker_owner
         self._deliver = deliver
         self._monotonic = monotonic
         self._utcnow = utcnow

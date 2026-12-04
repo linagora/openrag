@@ -84,6 +84,80 @@ class PgTopicTagRepository(TopicTagRepository):
         )
         return _delete_count(result)
 
+    async def replace_for_queue_attempt(
+        self,
+        *,
+        document_id: str,
+        partition: str,
+        tags: list[str],
+        job_id: str,
+        attempt: int,
+        owner: str,
+    ) -> bool:
+        """Replace tags only while this queue attempt still owns the live job."""
+        rows = _normalize_rows([{"document_id": document_id, "partition": partition, "tag": tag} for tag in tags])
+        async with self.pool.acquire() as connection, connection.transaction():
+            if not await connection.fetchval("SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE", partition):
+                return False
+            held_fence = await connection.fetchval(
+                """
+                SELECT 1 FROM file_fences
+                 WHERE partition_name = $1 AND file_id = $2 AND holder_id = $3
+                 FOR SHARE
+                """,
+                partition,
+                document_id,
+                job_id,
+            )
+            if not held_fence:
+                return False
+            live_attempt = await connection.fetchval(
+                """
+                SELECT 1 FROM jobs
+                 WHERE id = $1 AND partition = $2 AND file_id = $3 AND lane IS NOT NULL
+                   AND attempt = $4 AND lease_owner = $5 AND status = 'SERIALIZING'
+                   AND lease_expires_at > clock_timestamp()
+                 FOR SHARE
+                """,
+                job_id,
+                partition,
+                document_id,
+                attempt,
+                owner,
+            )
+            if not live_attempt:
+                return False
+
+            await connection.execute(
+                "DELETE FROM topic_tags WHERE document_id = $1 AND partition = $2",
+                document_id,
+                partition,
+            )
+            if rows:
+                await connection.fetchval(
+                    """
+                    WITH rows AS (
+                        SELECT *
+                        FROM unnest($1::text[], $2::text[], $3::text[], $4::text[])
+                          AS t(document_id, partition, tag, normalized_tag)
+                    ),
+                    inserted AS (
+                        INSERT INTO topic_tags (document_id, partition, tag, normalized_tag)
+                        SELECT document_id, partition, tag, normalized_tag
+                        FROM rows
+                        ON CONFLICT (document_id, partition, normalized_tag)
+                        DO UPDATE SET tag = EXCLUDED.tag
+                        RETURNING 1
+                    )
+                    SELECT COUNT(*)::int FROM inserted
+                    """,
+                    [row["document_id"] for row in rows],
+                    [row["partition"] for row in rows],
+                    [row["tag"] for row in rows],
+                    [row["normalized_tag"] for row in rows],
+                )
+        return True
+
     async def search(self, partition: str, tag: str, top_k: int = 10) -> list[dict]:
         rows = await self.pool.fetch(
             """

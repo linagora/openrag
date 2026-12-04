@@ -165,6 +165,7 @@ class StageProgressWriteResult(BaseModel):
     coverage: list[StageProgressCoverage] = Field(default_factory=list)
     missing_parent_task_ids: list[str] = Field(default_factory=list)
     conflicted_task_ids: list[str] = Field(default_factory=list)
+    conflicted_attempts: list[tuple[str, int]] = Field(default_factory=list)
     permanent_failed_task_ids: list[str] = Field(default_factory=list)
 
 

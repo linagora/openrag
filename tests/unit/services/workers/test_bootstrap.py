@@ -465,6 +465,7 @@ def test_task_completion_tracker_is_detached_and_starts_recovery(monkeypatch):
     tracker.supports_error_reason_history.remote.return_value = "error-reason-capability-ref"
     tracker.supports_interrupted_stage_history.remote.return_value = "interrupted-stage-capability-ref"
     tracker.supports_file_slot_release.remote.return_value = "file-slot-capability-ref"
+    tracker.supports_queue_sweeper.remote.return_value = "queue-sweeper-capability-ref"
     monkeypatch.setattr(bootstrap, "actor_creation_map", {})
     monkeypatch.setattr(ray, "get", Mock(return_value=True))
 
@@ -497,6 +498,7 @@ def test_legacy_task_completion_tracker_is_replaced_before_recovery(monkeypatch)
             remote=Mock(return_value="interrupted-stage-capability-ref")
         ),
         supports_file_slot_release=SimpleNamespace(remote=Mock(return_value="file-slot-capability-ref")),
+        supports_queue_sweeper=SimpleNamespace(remote=Mock(return_value="queue-sweeper-capability-ref")),
         reconcile_jobs=SimpleNamespace(remote=Mock()),
         recover=SimpleNamespace(remote=Mock()),
     )
@@ -531,6 +533,7 @@ def test_task_completion_tracker_without_durable_history_is_replaced(monkeypatch
             remote=Mock(return_value="interrupted-stage-capability-ref")
         ),
         supports_file_slot_release=SimpleNamespace(remote=Mock(return_value="file-slot-capability-ref")),
+        supports_queue_sweeper=SimpleNamespace(remote=Mock(return_value="queue-sweeper-capability-ref")),
         reconcile_jobs=SimpleNamespace(remote=Mock()),
         recover=SimpleNamespace(remote=Mock()),
     )
@@ -562,6 +565,7 @@ def test_task_completion_tracker_without_degraded_history_capability_is_replaced
             remote=Mock(return_value="interrupted-stage-capability-ref")
         ),
         supports_file_slot_release=SimpleNamespace(remote=Mock(return_value="file-slot-capability-ref")),
+        supports_queue_sweeper=SimpleNamespace(remote=Mock(return_value="queue-sweeper-capability-ref")),
         reconcile_jobs=SimpleNamespace(remote=Mock()),
         recover=SimpleNamespace(remote=Mock()),
     )
@@ -594,6 +598,7 @@ def test_task_completion_tracker_without_error_reason_history_is_replaced(monkey
             remote=Mock(return_value="interrupted-stage-capability-ref")
         ),
         supports_file_slot_release=SimpleNamespace(remote=Mock(return_value="file-slot-capability-ref")),
+        supports_queue_sweeper=SimpleNamespace(remote=Mock(return_value="queue-sweeper-capability-ref")),
         reconcile_jobs=SimpleNamespace(remote=Mock()),
         recover=SimpleNamespace(remote=Mock()),
     )
@@ -617,6 +622,7 @@ def test_task_completion_tracker_without_interrupted_stage_history_is_replaced(m
         supports_degraded_stage_history=SimpleNamespace(remote=Mock(return_value="degradation-capability-ref")),
         supports_error_reason_history=SimpleNamespace(remote=Mock(return_value="error-reason-capability-ref")),
         supports_file_slot_release=SimpleNamespace(remote=Mock(return_value="file-slot-capability-ref")),
+        supports_queue_sweeper=SimpleNamespace(remote=Mock(return_value="queue-sweeper-capability-ref")),
         reconcile_jobs=SimpleNamespace(remote=Mock()),
         recover=SimpleNamespace(remote=Mock()),
     )
@@ -628,6 +634,7 @@ def test_task_completion_tracker_without_interrupted_stage_history_is_replaced(m
             remote=Mock(return_value="interrupted-stage-capability-ref")
         ),
         supports_file_slot_release=SimpleNamespace(remote=Mock(return_value="file-slot-capability-ref")),
+        supports_queue_sweeper=SimpleNamespace(remote=Mock(return_value="queue-sweeper-capability-ref")),
         reconcile_jobs=SimpleNamespace(remote=Mock()),
         recover=SimpleNamespace(remote=Mock()),
     )
@@ -665,6 +672,7 @@ def test_task_completion_tracker_without_file_slot_release_is_replaced(monkeypat
             remote=Mock(return_value="interrupted-stage-capability-ref")
         ),
         supports_file_slot_release=SimpleNamespace(remote=Mock(return_value="file-slot-capability-ref")),
+        supports_queue_sweeper=SimpleNamespace(remote=Mock(return_value="queue-sweeper-capability-ref")),
         reconcile_jobs=SimpleNamespace(remote=Mock()),
         recover=SimpleNamespace(remote=Mock()),
     )

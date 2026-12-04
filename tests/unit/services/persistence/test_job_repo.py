@@ -57,6 +57,16 @@ def _repo(pool):
     return PgJobRepository(lambda: pool)
 
 
+@pytest.mark.asyncio
+async def test_claim_jobs_skips_empty_lane_list_without_database_access():
+    pool = _FakePool()
+
+    jobs = await _repo(pool).claim_jobs(lanes=[], limit=4, owner="worker", lease_seconds=90)
+
+    assert jobs == []
+    assert pool.calls == []
+
+
 def test_indexation_job_retains_instrumentation_version() -> None:
     job = IndexationJob(id="task-1", stage_tracking_version=1)
 
@@ -465,7 +475,7 @@ async def test_fail_orphaned_jobs_skips_settled_rows_and_live_tasks():
 
 
 @pytest.mark.asyncio
-async def test_purge_terminal_jobs_only_removes_settled_rows():
+async def test_purge_terminal_jobs_only_removes_settled_legacy_rows():
     pool = _FakePool(fetchval=12)
     repo = _repo(pool)
     cutoff = _NOW - timedelta(days=30)
@@ -473,6 +483,7 @@ async def test_purge_terminal_jobs_only_removes_settled_rows():
     assert await repo.purge_terminal_jobs(older_than=cutoff) == 12
 
     query, params = pool.calls[0]
+    assert "lane IS NULL" in query
     assert "status = ANY($1::text[])" in query
     # Must match ix_jobs_settled_at, or the sweep cannot use it.
     assert "COALESCE(completed_at, created_at) < $2" in query

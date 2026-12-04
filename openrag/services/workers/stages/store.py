@@ -9,6 +9,7 @@ from core.vector_stores.vector_store import VectorStore
 from services.workers.stages._common import run_with_optional_timeout, scrub_credentials, stage_timeout
 
 INDEXING_TASK_ID_METADATA_KEY = "_openrag_indexing_task_id"
+INDEXING_ATTEMPT_METADATA_KEY = "_openrag_indexing_attempt"
 
 
 async def store_stage(
@@ -44,6 +45,8 @@ async def store_stage(
             if task_id:
                 for chunk in chunks:
                     chunk.metadata[INDEXING_TASK_ID_METADATA_KEY] = str(task_id)
+                    if row.get("attempt") is not None:
+                        chunk.metadata[INDEXING_ATTEMPT_METADATA_KEY] = int(row["attempt"])
 
         effective_timeout = stage_timeout(timeout, len(chunks), per_item_timeout=per_chunk_timeout)
         # One indexation timestamp shared by the Milvus chunks (via the upsert

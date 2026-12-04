@@ -63,21 +63,38 @@ class FileFenceRepository(ABC):
         """
 
     @abstractmethod
-    async def renew(self, *, partition: str, file_id: str, holder_id: str, ttl_seconds: float) -> bool:
-        """Extend the lease. ``False`` when ``holder_id`` no longer holds the fence."""
+    async def renew(
+        self,
+        *,
+        partition: str,
+        file_id: str,
+        holder_id: str,
+        ttl_seconds: float,
+        queue_attempt: int | None = None,
+        queue_owner: str | None = None,
+    ) -> bool:
+        """Extend the lease; queue renewals also require the live attempt."""
 
     @abstractmethod
-    async def renew_all(self, fences: list[tuple[str, str, str]], *, ttl_seconds: float) -> int:
-        """Extend every ``(partition, file_id, holder_id)`` lease still held, in one statement.
+    async def renew_all(self, fences: list[tuple], *, ttl_seconds: float) -> int:
+        """Extend held legacy or queue fences in one statement.
 
-        Returns how many were renewed. A fence its holder lost is skipped, and
-        so is one a catalog commit has locked right now: the commit is the
-        holder finishing, and waiting for it would hold up every other renewal.
+        Queue tuples also include ``(attempt, owner)``. Returns how many were
+        renewed. A fence an attempt lost is skipped, as is one a catalog
+        commit has locked right now.
         """
 
     @abstractmethod
-    async def release(self, *, partition: str, file_id: str, holder_id: str) -> bool:
-        """Drop the fence if ``holder_id`` holds it. A second release is a no-op."""
+    async def release(
+        self,
+        *,
+        partition: str,
+        file_id: str,
+        holder_id: str,
+        queue_attempt: int | None = None,
+        queue_owner: str | None = None,
+    ) -> bool:
+        """Drop the fence if its holder is current; queue releases also require the live attempt."""
 
     @abstractmethod
     async def get(self, *, partition: str, file_id: str) -> FileFence | None:

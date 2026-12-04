@@ -49,6 +49,24 @@ async def _wait_until_blocked_by(store, conn, timeout=5.0) -> None:
         await asyncio.sleep(0.02)
 
 
+async def _wait_until_query_blocked_by(store, query_fragment: str, blocker_pid: int, timeout: float = 5.0) -> None:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not await store.pool.fetchval(
+        """
+        SELECT EXISTS (
+            SELECT 1 FROM pg_stat_activity
+             WHERE wait_event_type = 'Lock' AND position($1 in query) > 0
+               AND $2 = ANY(pg_blocking_pids(pid))
+        )
+        """,
+        query_fragment,
+        blocker_pid,
+    ):
+        if asyncio.get_running_loop().time() > deadline:
+            raise AssertionError(f"query {query_fragment!r} was not blocked by backend {blocker_pid}")
+        await asyncio.sleep(0.02)
+
+
 async def _file_row(store) -> bool:
     return bool(
         await store.pool.fetchval(
@@ -186,6 +204,129 @@ async def test_expired_queue_fence_stays_held_until_job_finishes(store, status):
 
     await store.pool.execute("UPDATE jobs SET status = 'CANCELLED' WHERE id = $1", holder)
     assert (await _acquire(store, "other", kind=FileFenceKind.METADATA)).holder_id == "other"
+
+
+async def _seed_queue_attempt(store, job_id, attempt):
+    await store.pool.execute(
+        """
+        INSERT INTO jobs (id, status, partition, file_id, lane, attempt, lease_owner, lease_expires_at)
+        VALUES ($1, 'SERIALIZING', $2, $3, 'cpu', $4, 'worker-old', clock_timestamp() + interval '1 hour')
+        """,
+        job_id,
+        PARTITION,
+        FILE_ID,
+        attempt,
+    )
+
+
+async def test_catalog_write_rejects_stale_queue_attempt(store):
+    job_id = uuid.uuid4().hex
+    await _seed_queue_attempt(store, job_id, 2)
+    await _acquire(store, job_id)
+    await store.pool.execute(
+        "UPDATE jobs SET attempt = 3, lease_owner = 'worker-new', lease_expires_at = now() + interval '90 seconds' WHERE id = $1",
+        job_id,
+    )
+
+    with pytest.raises(FileFenceLostError):
+        await store.document_repo.add_file_to_partition(
+            file_id=FILE_ID,
+            partition=PARTITION,
+            fence_holder_id=job_id,
+            queue_attempt=2,
+            queue_owner="worker-old",
+        )
+
+    assert not await _file_row(store)
+
+
+async def test_catalog_update_rejects_stale_queue_attempt(store):
+    job_id = uuid.uuid4().hex
+    await store.document_repo.add_file_to_partition(FILE_ID, PARTITION, file_metadata={"old": True})
+    await _seed_queue_attempt(store, job_id, 2)
+    await _acquire(store, job_id)
+    await store.pool.execute(
+        "UPDATE jobs SET attempt = 3, lease_owner = 'worker-new', lease_expires_at = now() + interval '90 seconds' WHERE id = $1",
+        job_id,
+    )
+
+    with pytest.raises(FileFenceLostError):
+        await store.document_repo.update_file_in_partition(
+            FILE_ID,
+            PARTITION,
+            file_metadata={"new": True},
+            fence_holder_id=job_id,
+            queue_attempt=2,
+            queue_owner="worker-old",
+        )
+
+    row = await store.pool.fetchrow(
+        "SELECT file_metadata FROM files WHERE partition_name = $1 AND file_id = $2",
+        PARTITION,
+        FILE_ID,
+    )
+    assert row["file_metadata"] == {"old": True}
+
+
+async def test_catalog_commit_holds_attempt_identity_until_its_write_commits(store):
+    job_id = uuid.uuid4().hex
+    suffix = uuid.uuid4().hex[:12]
+    function_name = f"queue_commit_gate_{suffix}"
+    trigger_name = f"queue_commit_gate_{suffix}"
+    await _seed_queue_attempt(store, job_id, 1)
+    await _acquire(store, job_id)
+    await store.pool.execute(
+        f"""
+        CREATE FUNCTION {function_name}() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            PERFORM pg_advisory_xact_lock(871234, 9123);
+            RETURN NEW;
+        END
+        $$
+        """
+    )
+    await store.pool.execute(
+        f"CREATE TRIGGER {trigger_name} BEFORE INSERT ON files "
+        f"FOR EACH ROW WHEN (NEW.file_id = '{FILE_ID}') EXECUTE FUNCTION {function_name}()"
+    )
+    try:
+        async with store.pool.acquire() as gate_conn:
+            async with gate_conn.transaction():
+                await gate_conn.execute("SELECT pg_advisory_xact_lock(871234, 9123)")
+                gate_pid = await gate_conn.fetchval("SELECT pg_backend_pid()")
+                write = asyncio.create_task(
+                    store.document_repo.add_file_to_partition(
+                        file_id=FILE_ID,
+                        partition=PARTITION,
+                        file_metadata={"source": "queue"},
+                        fence_holder_id=job_id,
+                        queue_attempt=1,
+                        queue_owner="worker-old",
+                    )
+                )
+                await _wait_until_query_blocked_by(store, "INSERT INTO files", gate_pid)
+                writer_pid = await store.pool.fetchval(
+                    "SELECT pid FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
+                    "AND position('INSERT INTO files' in query) > 0 LIMIT 1"
+                )
+                assert writer_pid is not None
+                takeover = asyncio.create_task(
+                    store.pool.execute("UPDATE jobs SET attempt = 2, lease_owner = 'worker-new' WHERE id = $1", job_id)
+                )
+                await _wait_until_query_blocked_by(store, "UPDATE jobs SET attempt", writer_pid)
+                assert not takeover.done()
+        assert await write
+        await takeover
+    finally:
+        await store.pool.execute(f"DROP TRIGGER IF EXISTS {trigger_name} ON files")
+        await store.pool.execute(f"DROP FUNCTION IF EXISTS {function_name}()")
+
+    row = await store.pool.fetchrow(
+        "SELECT indexed_by_job, indexed_by_attempt FROM files WHERE file_id = $1 AND partition_name = $2",
+        FILE_ID,
+        PARTITION,
+    )
+    assert (row["indexed_by_job"], row["indexed_by_attempt"]) == (job_id, 1)
 
 
 @pytest.mark.parametrize("status", [DocumentStatus.COMPLETED, DocumentStatus.FAILED, DocumentStatus.CANCELLED])

@@ -28,6 +28,7 @@ IMG_WRAPPER_CLOSE = "\n\n</image_description>"
 IMAGE_PLACEHOLDER = f"""{IMG_WRAPPER_OPEN}[Image Placeholder]{IMG_WRAPPER_CLOSE}"""
 
 INTERNAL_METADATA_PREFIX = "_openrag"
+INDEXING_VISIBLE_METADATA_KEY = "_openrag_indexing_visible"
 
 
 def is_internal_metadata_key(key: object) -> bool:
@@ -69,6 +70,11 @@ PROTECTED_METADATA_KEYS: frozenset[str] = frozenset(
         "content_sha256",
         "indexed_at",
         "degraded_stages",
+        "attempt",
+        "lease_owner",
+        "_openrag_indexing_visible",
+        "_openrag_indexing_task_id",
+        "_openrag_indexing_attempt",
     }
 )
 

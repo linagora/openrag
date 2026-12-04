@@ -439,6 +439,13 @@ class ObjectStoreError(StorageError):
         super().__init__(message, code="OBJECT_STORE_ERROR", **kwargs)
 
 
+class ObjectStoreUnavailableError(ObjectStoreError):
+    """The object store could not be reached or temporarily refused work."""
+
+    def __init__(self, message: str, **kwargs):
+        super().__init__(message, status_code=503, **kwargs)
+
+
 # ---------------------------------------------------------------------------
 # Embedding (preserves existing OpenRAG exception classes)
 # ---------------------------------------------------------------------------
@@ -525,6 +532,13 @@ class VDBCreateOrLoadCollectionError(VDBError):
 class VDBInsertError(VDBError):
     def __init__(self, message: str, status_code: int = 422, **kwargs):
         super().__init__(message, code="VDB_INSERT_ERROR", status_code=status_code, **kwargs)
+
+
+class VDBUnavailableError(VDBInsertError):
+    """Milvus temporarily refused a write, for example due to rate limiting."""
+
+    def __init__(self, message: str, **kwargs):
+        super().__init__(message, status_code=503, **kwargs)
 
 
 class VDBFileIDAlreadyExistsError(VDBError):
