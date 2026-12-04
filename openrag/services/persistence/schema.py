@@ -359,6 +359,17 @@ file_fences = Table(
 )
 
 
+queue_superseded_uploads = Table(
+    "queue_superseded_uploads",
+    metadata,
+    # The cleanup survives job history retention.
+    Column("job_id", Text, primary_key=True),
+    Column("object_key", Text, nullable=False),
+    Column("retry_at", DateTime(timezone=True), nullable=False, server_default=text("now()")),
+    Index("ix_queue_superseded_uploads_due", "retry_at", "job_id"),
+)
+
+
 _JOB_STATUS_CHECK = "status IN ({})".format(",".join(f"'{status.value}'" for status in DocumentStatus))
 
 

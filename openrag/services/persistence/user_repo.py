@@ -365,6 +365,9 @@ class PgUserRepository(UserRepository):
         partition: str,
         file_id: str,
         replacement_user_id: int,
+        default_quota: int,
+        *,
+        file_exists: bool,
     ) -> None:
         """Lock every account charged for this file before the replacement row is inserted.
 
@@ -374,7 +377,8 @@ class PgUserRepository(UserRepository):
         await conn.fetch(
             """
             SELECT id FROM users
-             WHERE id = $3 OR id IN (
+             WHERE (id = $3 AND NOT $5::boolean AND NOT is_admin AND COALESCE(file_quota, $4::int) >= 0)
+                OR id IN (
                  SELECT DISTINCT reservation.user_id
                    FROM file_quota_reservations reservation
                    JOIN jobs charged_job ON charged_job.id = reservation.id
@@ -387,6 +391,8 @@ class PgUserRepository(UserRepository):
             partition,
             file_id,
             replacement_user_id,
+            default_quota,
+            file_exists,
         )
 
     async def transfer_replacement_file_slot(
@@ -408,17 +414,16 @@ class PgUserRepository(UserRepository):
                 superseded_ids,
             )
         ]
+        # A cataloged file already counts toward quota. Drop any reservation
+        # left by an older replacement that was queued before the file existed.
+        if file_exists:
+            await self._release_locked(conn, user_ids, "id = ANY($1::text[])", superseded_ids)
+            return FileSlotGrant.UNLIMITED
         if not user_ids:
-            if file_exists or shared_existing_slot:
+            if shared_existing_slot:
                 return FileSlotGrant.UNLIMITED
             return await self._reserve_file_slot_on(conn, replacement_user_id, replacement_id, default_quota)
 
-        # Lock affected quota counters before touching reservations, in the
-        # same order used by quota reconciliation and multi-user cleanup.
-        await conn.fetch(
-            "SELECT id FROM users WHERE id = ANY($1::int[]) ORDER BY id FOR UPDATE",
-            sorted(set(user_ids) | {replacement_user_id}),
-        )
         inherited = await conn.fetchval(
             """
             UPDATE file_quota_reservations SET id = $2, created_at = clock_timestamp()
@@ -436,7 +441,7 @@ class PgUserRepository(UserRepository):
         await self._release_locked(conn, user_ids, "id = ANY($1::text[])", superseded_ids)
         if inherited:
             return FileSlotGrant.RESERVED
-        if not file_exists and not shared_existing_slot:
+        if not shared_existing_slot:
             return await self._reserve_file_slot_on(conn, replacement_user_id, replacement_id, default_quota)
         return FileSlotGrant.UNLIMITED
 
@@ -518,9 +523,34 @@ class PgUserRepository(UserRepository):
         # A NULL cutoff matches no ``created_at``: only settled ids go.
         eligible = "id <> ALL($1::text[]) AND (id = ANY($2::text[]) OR created_at < $3::timestamptz)"
         args = (list(live_ids), list(settled_ids), created_before)
+        queue_ids = await self.pool.fetch(
+            f"""
+            SELECT reservation.id
+              FROM file_quota_reservations reservation
+             WHERE ({eligible})
+               AND EXISTS (
+                   SELECT 1 FROM jobs WHERE jobs.id = reservation.id
+                     AND lane IS NOT NULL AND status = ANY($4::text[])
+               )
+             ORDER BY reservation.id
+            """,
+            *args,
+            sorted(state.value for state in TERMINAL_TASK_STATES),
+        )
+        released = 0
+        # The single-job path locks the fence first and can hand off the charge.
+        for row in queue_ids:
+            released += await self.release_file_slot(row["id"])
+
+        eligible += """
+            AND NOT EXISTS (
+                SELECT 1 FROM jobs WHERE jobs.id = file_quota_reservations.id AND lane IS NOT NULL
+            )
+        """
         async with self.pool.acquire() as conn, conn.transaction():
             rows = await conn.fetch(f"SELECT DISTINCT user_id FROM file_quota_reservations WHERE {eligible}", *args)
-            return await self._release_locked(conn, [row["user_id"] for row in rows], eligible, *args)
+            released += await self._release_locked(conn, [row["user_id"] for row in rows], eligible, *args)
+        return released
 
     @staticmethod
     async def _release_locked(conn: asyncpg.Connection, user_ids: list[int], where: str, *args: Any) -> int:
