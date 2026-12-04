@@ -770,7 +770,7 @@ Returns only the direct ancestor path, not sibling branches.
 
 ### 🧩 Pipeline Presets
 
-Named, reusable **indexation** and **retrieval** pipeline configurations. Partitions reference a preset by name (see [`PATCH /partition/{partition}`](#partition-pipeline-config)) instead of carrying an inline config, so a change to a preset propagates to every partition using it. Four defaults are seeded on first boot (`default`, `legal`, `finance` for indexation; `default` for retrieval; a deployment seeded earlier keeps its `multiquery` and `hyde` presets, which now retrieve like `default`); the `default` preset of each type cannot be deleted or renamed.
+Named, reusable **indexation** and **retrieval** pipeline configurations. Partitions reference a preset by name (see [`PATCH /partition/{partition}`](#partition-pipeline-config)) instead of carrying an inline config, so a change to a preset propagates to every partition using it. Four defaults are seeded on first boot (`default`, `legal`, `finance` for indexation; `default` for retrieval; a deployment seeded earlier keeps its `multiquery` or `hyde` preset only if a partition uses it, and it retrieves like `default`); the `default` preset of each type cannot be deleted or renamed.
 
 All routes are prefixed with **`/presets`** and require the **admin** role. `preset_type` is one of `indexation` | `retrieval`.
 

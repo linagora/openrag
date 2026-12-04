@@ -16,12 +16,13 @@ split `$DC` into `docker compose`, so the commands below fail.
 ## 2.3.x to 2.4.0
 
 The `multiQuery` and `hyde` retrievers are removed: retrieval searches each query
-once, and a retrieval preset has no `type` any more. Partitions on the seeded
-`multiquery` or `hyde` preset keep it, and it now retrieves like `default`; move
-them to `default` and delete the two presets if you like. The upgrade removes
-`type`, `llm`, `hyde_prompt_name` and `multi_query_prompt_name` from the stored
-retrieval presets, and a downgrade does not restore them; a request that still
-sends them has no effect. `RETRIEVER_TYPE` is no longer read: remove it. The
+once, and a retrieval preset has no `type` any more. The upgrade deletes the
+seeded `multiquery` and `hyde` presets unless a partition uses one. A partition on
+one keeps it, and it now retrieves like `default`: move the partition to `default`,
+then delete the preset. The upgrade removes `type`, `llm`, `hyde_prompt_name` and
+`multi_query_prompt_name` from the stored retrieval presets. A downgrade restores
+neither these fields nor the deleted presets; a request that still sends the
+fields has no effect. `RETRIEVER_TYPE` is no longer read: remove it. The
 retrieval configuration fingerprint, in a retrieval trace and in a partition
 snapshot, changes once, even for an unchanged preset: the removed fields no longer
 go into it.

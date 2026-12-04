@@ -1,9 +1,14 @@
-"""drop the fields of the removed multiQuery and hyde retrievers from retrieval presets
+"""drop the removed multiQuery and hyde retrievers from retrieval presets
 
 ``type``, ``llm``, ``hyde_prompt_name`` and ``multi_query_prompt_name`` configured
 the two retrievers that were removed; retrieval ignores them. Removing them from
 the stored presets keeps the admin UI and ``GET /presets`` from showing settings
 that do nothing.
+
+The seeded ``multiquery`` and ``hyde`` presets then retrieve like ``default``, so
+the ones no partition uses are deleted. One that a partition uses stays, as
+``DELETE /presets`` would refuse it: the partition would name a preset that no
+longer exists.
 
 Revision ID: d9e2e59a7a4e
 Revises: d9f1c27b5e40
@@ -24,6 +29,7 @@ branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
 REMOVED_FIELDS = ("type", "llm", "hyde_prompt_name", "multi_query_prompt_name")
+REMOVED_PRESETS = ("multiquery", "hyde")
 
 
 def upgrade() -> None:
@@ -41,7 +47,28 @@ def upgrade() -> None:
             """
         )
     )
+    if table_exists("partitions") and column_exists("partitions", "retrieval_preset"):
+        _delete_unused_removed_presets()
+
+
+def _delete_unused_removed_presets() -> None:
+    # The lock is the one PgPresetRepository.delete takes: until this transaction
+    # ends, a partition can't be moved onto a preset deleted here.
+    op.execute(sa.text("LOCK TABLE partitions IN SHARE MODE"))
+    names = ", ".join(f"'{name}'" for name in REMOVED_PRESETS)
+    op.execute(
+        sa.text(
+            f"""
+            DELETE FROM pipeline_presets AS preset
+            WHERE preset.preset_type = 'retrieval'
+              AND preset.name IN ({names})
+              AND NOT EXISTS (
+                  SELECT 1 FROM partitions WHERE partitions.retrieval_preset = preset.name
+              )
+            """
+        )
+    )
 
 
 def downgrade() -> None:
-    """No-op: the removed fields were unused, so there is nothing to restore."""
+    """No-op: the removed fields were unused and the deleted presets retrieved like ``default``."""

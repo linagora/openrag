@@ -1,4 +1,4 @@
-"""Revision d9e2e59a7a4e against a real Postgres: which preset fields it removes."""
+"""Revision d9e2e59a7a4e against a real Postgres: which preset fields and presets it removes."""
 
 from __future__ import annotations
 
@@ -69,7 +69,7 @@ async def previous_db():
                 await admin.close()
 
 
-# (name, preset_type, config before the upgrade, config expected after it)
+# (name, preset_type, config before the upgrade, config expected after it, or None if deleted)
 PRESETS = [
     (
         "default",
@@ -77,20 +77,24 @@ PRESETS = [
         {"type": "single", "top_k": 50, "similarity_threshold": 0.6},
         {"top_k": 50, "similarity_threshold": 0.6},
     ),
+    # No partition uses it: deleted.
     (
         "hyde",
         "retrieval",
         {"type": "hyde", "llm": "rewriter", "hyde_prompt_name": "h", "multi_query_prompt_name": "m", "top_k": 50},
-        {"top_k": 50},
+        None,
     ),
+    # A partition uses it: kept, without the removed fields.
+    ("multiquery", "retrieval", {"type": "multiQuery", "top_k": 50}, {"top_k": 50}),
     ("clean", "retrieval", {"top_k": 20, "top_n": 5}, {"top_k": 20, "top_n": 5}),
-    # An indexation preset is left alone, even with a key of the same name.
+    # An indexation preset is left alone, even with a removed field or a removed preset's name.
     (
         "default",
         "indexation",
         {"chunking": {"name": "recursive_splitter"}, "llm": "x"},
         {"chunking": {"name": "recursive_splitter"}, "llm": "x"},
     ),
+    ("hyde", "indexation", {"chunking": {"name": "recursive_splitter"}}, {"chunking": {"name": "recursive_splitter"}}),
 ]
 
 
@@ -99,7 +103,7 @@ async def _presets(conn: asyncpg.Connection) -> dict[tuple[str, str], dict]:
     return {(r["name"], r["preset_type"]): json.loads(r["config"]) for r in rows}
 
 
-async def test_upgrade_drops_the_removed_fields_from_retrieval_presets(previous_db):
+async def test_upgrade_drops_the_removed_fields_and_unused_presets(previous_db):
     conn, cfg = previous_db
     for name, preset_type, config, _ in PRESETS:
         await conn.execute(
@@ -108,11 +112,17 @@ async def test_upgrade_drops_the_removed_fields_from_retrieval_presets(previous_
             preset_type,
             json.dumps(config),
         )
+    await conn.execute(
+        "INSERT INTO partitions (partition, created_at, indexation_preset, retrieval_preset)"
+        " VALUES ('on-multiquery', now(), 'hyde', 'multiquery')"
+    )
 
     await asyncio.to_thread(command.upgrade, cfg, REVISION)
 
     after = await _presets(conn)
-    assert after == {(name, preset_type): expected for name, preset_type, _, expected in PRESETS}
+    assert after == {
+        (name, preset_type): expected for name, preset_type, _, expected in PRESETS if expected is not None
+    }
 
     # The downgrade restores nothing, and upgrading again changes nothing.
     await asyncio.to_thread(command.downgrade, cfg, PREVIOUS)

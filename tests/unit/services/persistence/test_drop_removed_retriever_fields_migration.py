@@ -1,4 +1,4 @@
-"""Tests for the migration dropping the removed retrievers' fields from retrieval presets."""
+"""Tests for the migration that drops the removed retrievers' fields and their unused presets."""
 
 from __future__ import annotations
 
@@ -39,11 +39,39 @@ def test_upgrade_drops_the_four_fields_from_retrieval_presets_only(monkeypatch, 
 
     migration.upgrade()
 
-    (sql,) = fake_op.statements
+    sql = fake_op.statements[0]
     removed = "'{type,llm,hyde_prompt_name,multi_query_prompt_name}'::text[]"
     assert f"SET config = config - {removed}" in sql
     assert "preset_type = 'retrieval'" in sql
     assert f"config <> config - {removed}" in sql
+
+
+def test_upgrade_deletes_the_removed_presets_no_partition_uses(monkeypatch, migration) -> None:
+    fake_op = _FakeOp()
+    monkeypatch.setattr(migration, "op", fake_op)
+    monkeypatch.setattr(migration, "table_exists", lambda _t: True)
+    monkeypatch.setattr(migration, "column_exists", lambda _t, _c: True)
+
+    migration.upgrade()
+
+    _, lock, delete = fake_op.statements
+    assert lock == "LOCK TABLE partitions IN SHARE MODE"
+    assert delete.startswith("DELETE FROM pipeline_presets AS preset")
+    assert "preset.preset_type = 'retrieval'" in delete
+    assert "preset.name IN ('multiquery', 'hyde')" in delete
+    assert "NOT EXISTS ( SELECT 1 FROM partitions WHERE partitions.retrieval_preset = preset.name )" in delete
+
+
+def test_upgrade_keeps_the_presets_without_a_partitions_table(monkeypatch, migration) -> None:
+    fake_op = _FakeOp()
+    monkeypatch.setattr(migration, "op", fake_op)
+    monkeypatch.setattr(migration, "table_exists", lambda table: table == "pipeline_presets")
+    monkeypatch.setattr(migration, "column_exists", lambda table, _c: table == "pipeline_presets")
+
+    migration.upgrade()
+
+    (sql,) = fake_op.statements
+    assert sql.startswith("UPDATE pipeline_presets")
 
 
 def test_upgrade_skips_when_table_or_column_is_missing(monkeypatch, migration) -> None:
