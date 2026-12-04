@@ -168,6 +168,39 @@ once the task settles, so a client can wait instead of polling:
 ```
 
 `status` is `"success"` or `"error"`; a user-cancelled task sends nothing.
+
+With `"error"`, the body also says what failed and whether sending the file
+again later can succeed:
+
+```json
+{
+  "partition": "alice.example.org",
+  "file_id": "file-123",
+  "status": "error",
+  "error_code": "dependency_unavailable",
+  "retryable": true,
+  "metadata": {"doc_rev": "<revision>"}
+}
+```
+
+`retryable` answers one question: can the same request, sent again later and
+unchanged, succeed without anyone acting? When it is `true`, resend the file
+later, with a backoff. When it is `false`, don't resend it as it is.
+
+| `error_code` | What failed | `retryable` |
+|---|---|---|
+| `dependency_unavailable` | A service the indexing needs was down or refusing work: the vector store refused writes (its rate limit), the embedder was restarting, a service answered 429, 502, 503 or 504, or could not be reached (connection refused or reset, host unreachable, name not resolved) | `true` |
+| `parse_timeout` | Parsing the file took longer than its limit | `false` |
+| `parse_memory_limit` | Parsing the file went over its memory ceiling | `false` |
+| `no_indexable_content` | The file has no text to index | `false` |
+| `validation` | The request or the file was refused as invalid | `false` |
+| `quota_exceeded` | The user's file quota is reached: free some first | `false` |
+| `not_found` | The partition or the document is gone | `false` |
+| `unexpected` | Anything else, a parsing worker that died included (the file may be what killed it). Look at the task's error (`GET /indexer/task/{task_id}/error`) before deciding whether to resend | `false` |
+
+The list only grows: a code is never renamed or reused, and new ones can
+appear, so treat an unknown code by its `retryable` flag. Both fields are
+absent on `"success"`. A receiver that ignores them keeps working.
 `metadata` is whatever you sent at upload, echoed back unchanged — including
 a revision-tracking field under any name you like, if that's how your receiver
 orders these callbacks (the example above uses `doc_rev`). A field you didn't
