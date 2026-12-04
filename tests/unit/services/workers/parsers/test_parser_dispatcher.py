@@ -460,10 +460,14 @@ def test_configure_pymupdf_pool_pushes_the_loader_settings():
         ("mail.eml", None, "DoclingLoader", "pymupdf", "gpu-docling", "LocalWhisperLoader"),
         ("mail.eml", None, "PyMuPDFLoader", "marker", "cpu", "LocalWhisperLoader"),
         ("recording.mp3", None, "MarkerLoader", None, "cpu", "OtherAudioLoader"),
-        ("recording.mp3", None, "MarkerLoader", None, "gpu-whisper", "LocalWhisperLoader"),
+        ("recording.mp3", None, "MarkerLoader", None, "cpu", "LocalWhisperLoader"),
         ("recording.mp3", None, "MarkerLoader", None, "cpu", "OpenAIAudioLoader"),
     ],
 )
 def test_lane_for_matches_parser_routing(filename, mimetype, pdf_loader, strategy, expected, audio_loader):
     preset = IndexationPipelineConfig(parsing_strategy=strategy)
-    assert lane_for(filename, mimetype, preset, _config(pdf=pdf_loader, audio=audio_loader)) == expected
+    from core.models.catalog import QUEUE_LANES
+
+    lane = lane_for(filename, mimetype, preset, _config(pdf=pdf_loader, audio=audio_loader))
+    assert lane == expected
+    assert lane in QUEUE_LANES

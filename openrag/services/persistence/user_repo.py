@@ -448,19 +448,30 @@ class PgUserRepository(UserRepository):
             return await self._release_file_slot_in_transaction(conn, reservation_id)
 
     async def _release_file_slot_in_transaction(self, conn: asyncpg.Connection, reservation_id: str) -> bool:
+        reservation_user_id = await conn.fetchval(
+            "SELECT user_id FROM file_quota_reservations WHERE id = $1", reservation_id
+        )
+        if reservation_user_id is None:
+            return False
         source = await conn.fetchrow(
             "SELECT partition, file_id FROM jobs WHERE id = $1 AND lane IS NOT NULL AND status = ANY($2::text[])",
             reservation_id,
             sorted(state.value for state in TERMINAL_TASK_STATES),
         )
         if source and source["file_id"]:
-            # Serialize the handoff with admission, catalog writes and partition deletion.
             await conn.execute("SELECT 1 FROM partitions WHERE partition = $1 FOR UPDATE", source["partition"])
             await conn.fetchrow(
                 "SELECT holder_id FROM file_fences WHERE partition_name = $1 AND file_id = $2 FOR UPDATE",
                 source["partition"],
                 source["file_id"],
             )
+        await conn.execute("SELECT id FROM users WHERE id = $1 FOR UPDATE", reservation_user_id)
+        current_user_id = await conn.fetchval(
+            "SELECT user_id FROM file_quota_reservations WHERE id = $1", reservation_id
+        )
+        if current_user_id is None or current_user_id != reservation_user_id:
+            return False
+        if source and source["file_id"]:
             successor = await conn.fetchval(
                 """
                 SELECT j.id FROM jobs j
@@ -476,22 +487,14 @@ class PgUserRepository(UserRepository):
                 source["file_id"],
             )
             if successor is not None:
-                user_id = await conn.fetchval(
-                    "SELECT user_id FROM file_quota_reservations WHERE id = $1", reservation_id
+                moved = await conn.fetchval(
+                    "UPDATE file_quota_reservations SET id = $2, created_at = clock_timestamp() WHERE id = $1 RETURNING 1",
+                    reservation_id,
+                    successor,
                 )
-                if user_id is not None:
-                    await conn.execute("SELECT id FROM users WHERE id = $1 FOR UPDATE", user_id)
-                    moved = await conn.fetchval(
-                        "UPDATE file_quota_reservations SET id = $2, created_at = clock_timestamp() WHERE id = $1 RETURNING 1",
-                        reservation_id,
-                        successor,
-                    )
-                    if moved:
-                        return False
-        user_id = await conn.fetchval("SELECT user_id FROM file_quota_reservations WHERE id = $1", reservation_id)
-        if user_id is None:
-            return False
-        return bool(await self._release_locked(conn, [user_id], "id = $1", reservation_id))
+                if moved:
+                    return False
+        return bool(await self._release_locked(conn, [current_user_id], "id = $1", reservation_id))
 
     async def file_slot_cutoff(self, grace_seconds: float) -> datetime:
         # ``clock_timestamp()``, the clock that stamps ``created_at``.

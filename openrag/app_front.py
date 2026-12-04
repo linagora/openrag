@@ -1,4 +1,6 @@
 import asyncio
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -23,7 +25,9 @@ from core.auth.chainlit import (
     CHAINLIT_TOKEN_COOKIE_NAME,
     CHAINLIT_TOKEN_COOKIE_PATH,
 )
+from core.indexing.validators import validate_partition_name
 from core.utils.consts import PARTITION_PREFIX
+from core.utils.exceptions import ValidationError
 from core.utils.logging import get_logger, mask_email
 from core.utils.web_url import normalize_web_url
 from dotenv import load_dotenv
@@ -38,6 +42,33 @@ AUTH_MODE = os.environ.get("AUTH_MODE", "token").strip().lower()
 
 # Chainlit authentication
 CHAINLIT_AUTH_SECRET = os.environ.get("CHAINLIT_AUTH_SECRET")
+
+# Chainlit builds the user from its signed login token alone, for as long as the
+# token lasts (user_session_timeout, 15 days). A token issued before users were
+# identified by account id still names the old identifier, so tokens are signed
+# with a key derived for this scheme: every older one is refused, and its holder
+# logs in again. Changing the scheme name refuses every token again.
+CHAINLIT_TOKEN_SCHEME = "openrag-user-id"
+_DERIVED_SECRET_ENV = "OPENRAG_CHAINLIT_TOKEN_SECRET"
+
+
+def _sign_chainlit_tokens_for_scheme() -> None:
+    """Make Chainlit sign and check its tokens with a key derived from ``CHAINLIT_AUTH_SECRET``.
+
+    Chainlit reads the variable on every token it signs or checks. The secret
+    policy has already checked the operator's value: it runs on the first
+    configuration load, which ``get_logger`` above makes. Idempotent: a reload
+    of this module keeps the same key.
+    """
+    secret = os.environ.get("CHAINLIT_AUTH_SECRET")
+    if not secret or secret == os.environ.get(_DERIVED_SECRET_ENV):
+        return
+    derived = hmac.new(secret.encode(), CHAINLIT_TOKEN_SCHEME.encode(), hashlib.sha256).hexdigest()
+    os.environ["CHAINLIT_AUTH_SECRET"] = derived
+    os.environ[_DERIVED_SECRET_ENV] = derived
+
+
+_sign_chainlit_tokens_for_scheme()
 
 # Application internal URL (used to call the API from Chainlit)
 port = os.environ.get("APP_iPORT", "8080")
@@ -77,7 +108,9 @@ _WORKSPACE_RUNTIME_READY_ATTRIBUTE = "_openrag_workspace_runtime_ready"
 # (``chainlit.session.clean_metadata``). Matched structurally below, never
 # parsed as a scope.
 _CHAINLIT_REDACTED_METADATA_MESSAGE_PREFIX = "Metadata size exceeds the limit"
-_OPENRAG_TOKEN_STORE: dict[str, tuple[str, float]] = {}
+# handle -> (api_key, expires_at, owning Chainlit identifier)
+_OPENRAG_TOKEN_STORE: dict[str, tuple[str, float, str]] = {}
+CHAINLIT_IDENTIFIER_PREFIX = "openrag-user:"
 _MARKDOWN_ESCAPE_TABLE = str.maketrans({char: f"\\{char}" for char in string.punctuation})
 _MARKDOWN_URL_SAFE_CHARS = ":/?#[]@!$&'+,;=%"
 # Chainlit inserts source names into Markdown link labels. Strip only characters
@@ -297,6 +330,15 @@ def _workspace_runtime_ready() -> bool:
     return state is not None and _workspace_runtime_state_is_current(state)
 
 
+def _partition_can_hold_workspaces(partition: str) -> bool:
+    """Whether the partition-scoped API accepts ``partition`` as a name."""
+    try:
+        validate_partition_name(partition)
+    except ValidationError:
+        return False
+    return True
+
+
 async def _load_workspace_setting_items(
     client: httpx.AsyncClient,
     api_key: str,
@@ -323,6 +365,12 @@ async def _load_workspace_setting_items(
         partitions = [profile_partition]
     else:
         return {}, [], 0
+
+    # A partition created before names were restricted (spaces, accents, ...)
+    # is still searchable through chat, but every ``/partition/{name}/...``
+    # route rejects its name, so it can never hold a workspace. Asking for its
+    # workspaces would only get a 400 reported as a load failure.
+    partitions = [partition for partition in partitions if _partition_can_hold_workspaces(partition)]
 
     items = {t("workspace_scope_none"): WORKSPACE_NONE_VALUE}
     failed_partitions: list[str] = []
@@ -494,17 +542,27 @@ def _token_store_ttl_seconds() -> int:
 
 def _cleanup_token_store(now: float | None = None) -> None:
     now = now if now is not None else time.monotonic()
-    expired = [handle for handle, (_, expires_at) in _OPENRAG_TOKEN_STORE.items() if expires_at <= now]
+    expired = [handle for handle, (_, expires_at, _owner) in _OPENRAG_TOKEN_STORE.items() if expires_at <= now]
     for handle in expired:
         _OPENRAG_TOKEN_STORE.pop(handle, None)
 
 
-def _remember_openrag_api_key(api_key: str | None) -> str | None:
+def _chainlit_identifier(user_id) -> str:
+    """Chainlit's key for an OpenRAG user: unique and stable, unlike the display name.
+
+    Chainlit keys its persisted users and thread ownership on ``identifier``,
+    so it must name exactly one OpenRAG account. Display names and emails can
+    be shared or changed (an IdP claim can rewrite them on every login).
+    """
+    return f"{CHAINLIT_IDENTIFIER_PREFIX}{user_id}"
+
+
+def _remember_openrag_api_key(api_key: str | None, *, owner: str) -> str | None:
     if not api_key:
         return None
     _cleanup_token_store()
     handle = secrets.token_urlsafe(32)
-    _OPENRAG_TOKEN_STORE[handle] = (api_key, time.monotonic() + _token_store_ttl_seconds())
+    _OPENRAG_TOKEN_STORE[handle] = (api_key, time.monotonic() + _token_store_ttl_seconds(), owner)
     return handle
 
 
@@ -516,12 +574,16 @@ def _openrag_api_key_from_user(user) -> str | None:
     item = _OPENRAG_TOKEN_STORE.get(handle)
     if not item:
         return None
-    api_key, expires_at = item
+    api_key, expires_at, owner = item
+    # The handle travels in user metadata, which Chainlit persists and hands
+    # back on later sessions: only the account it was issued to may use it.
+    if owner != getattr(user, "identifier", None):
+        return None
     now = time.monotonic()
     if expires_at <= now:
         _OPENRAG_TOKEN_STORE.pop(handle, None)
         return None
-    _OPENRAG_TOKEN_STORE[handle] = (api_key, now + _token_store_ttl_seconds())
+    _OPENRAG_TOKEN_STORE[handle] = (api_key, now + _token_store_ttl_seconds(), owner)
     return api_key
 
 
@@ -657,7 +719,16 @@ async def _load_openrag_model_ids_for_metadata(client: httpx.AsyncClient, api_ke
         return []
 
 
-def _chainlit_user_from_info(data: dict, *, provider: str, api_key: str, model_ids: list[str] | None = None) -> cl.User:
+def _chainlit_user_from_info(
+    data: dict, *, provider: str, api_key: str, model_ids: list[str] | None = None
+) -> cl.User | None:
+    user_id = data.get("id")
+    if user_id is None:
+        # Without the account id there is no identifier that names exactly one
+        # user; refusing beats keying the session on a shared display name.
+        logger.warning("Chainlit login refused: /users/info returned no user id", provider=provider)
+        return None
+    identifier = _chainlit_identifier(user_id)
     metadata = {
         "role": "admin" if data.pop("is_admin", False) else "user",
         "provider": provider,
@@ -665,12 +736,12 @@ def _chainlit_user_from_info(data: dict, *, provider: str, api_key: str, model_i
     }
     if model_ids:
         metadata[OPENRAG_CHAT_PROFILES_METADATA_KEY] = model_ids
-    auth_handle = _remember_openrag_api_key(api_key)
+    auth_handle = _remember_openrag_api_key(api_key, owner=identifier)
     if auth_handle:
         metadata[OPENRAG_AUTH_HANDLE_METADATA_KEY] = auth_handle
 
-    identifier = data.get("display_name") or data.get("email") or f"User #{data.get('id')}"
-    return cl.User(identifier=identifier, metadata=metadata)
+    display_name = data.get("display_name") or data.get("email") or f"User #{user_id}"
+    return cl.User(identifier=identifier, display_name=display_name, metadata=metadata)
 
 
 async def _load_user_info(client: httpx.AsyncClient, api_key: str) -> dict:
