@@ -113,7 +113,9 @@ class PgOIDCSessionRepository(OIDCSessionRepository):
 
         Only for logout: Chat logout revokes its session, and the IdP logout
         that follows still needs the session's ``id_token`` as a hint, even
-        if the session has expired since.
+        if the session has expired since. Any revocation matches, not only
+        Chat logout's (back-channel logout, revoke-all, a failed refresh):
+        the row only ever supplies that hint.
         """
         row = await self.pool.fetchrow(
             """

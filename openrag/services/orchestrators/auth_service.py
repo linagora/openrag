@@ -50,9 +50,11 @@ if TYPE_CHECKING:
 logger = get_logger()
 
 SESSION_COOKIE_NAME = "openrag_session"
-# How long after Chat logout revoked a session its IdP hint can still be read.
-# The Chat logout cookie lives from when the browser receives it, which is
-# after the revoke: twice its lifetime covers a reload at the end of it.
+# How long after a session was revoked its IdP hint can still be read. Sized
+# for Chat logout: its cookie lives from when the browser receives it, which
+# is after the revoke, so twice its lifetime covers a reload at the end of it.
+# Any revocation in that window matches (back-channel logout, revoke-all, a
+# failed refresh); it only adds the hint to a logout already under way.
 _CHAT_LOGOUT_HINT_WINDOW = timedelta(seconds=2 * CHAINLIT_IDP_LOGOUT_MAX_AGE_SECONDS)
 
 
@@ -371,10 +373,11 @@ class AuthService:
     async def _session_to_log_out(self, session_cookie_value: str) -> OIDCSession | None:
         """Revoke the session behind the cookie and return it, for the IdP hint.
 
-        A session Chat logout has just revoked is returned too: Chat logout
-        revokes its session itself, then reloads into this logout. A storage
-        error returns ``None``: the logout still clears the cookies and goes
-        to the IdP, without the hint.
+        A session revoked in the last ``_CHAT_LOGOUT_HINT_WINDOW`` is returned
+        too: Chat logout revokes its session itself, then reloads into this
+        logout. One revoked another way in that window is returned as well,
+        which only adds the hint. A storage error returns ``None``: the logout
+        still clears the cookies and goes to the IdP, without the hint.
         """
         token_hash = hash_session_token(session_cookie_value)
         try:
