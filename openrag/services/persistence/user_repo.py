@@ -408,8 +408,13 @@ class PgUserRepository(UserRepository):
                 superseded_ids,
             )
         ]
+        # A cataloged file already counts toward quota. Drop any reservation
+        # left by an older replacement that was queued before the file existed.
+        if file_exists:
+            await self._release_locked(conn, user_ids, "id = ANY($1::text[])", superseded_ids)
+            return FileSlotGrant.UNLIMITED
         if not user_ids:
-            if file_exists or shared_existing_slot:
+            if shared_existing_slot:
                 return FileSlotGrant.UNLIMITED
             return await self._reserve_file_slot_on(conn, replacement_user_id, replacement_id, default_quota)
 
@@ -436,7 +441,7 @@ class PgUserRepository(UserRepository):
         await self._release_locked(conn, user_ids, "id = ANY($1::text[])", superseded_ids)
         if inherited:
             return FileSlotGrant.RESERVED
-        if not file_exists and not shared_existing_slot:
+        if not shared_existing_slot:
             return await self._reserve_file_slot_on(conn, replacement_user_id, replacement_id, default_quota)
         return FileSlotGrant.UNLIMITED
 

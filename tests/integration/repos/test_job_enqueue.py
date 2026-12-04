@@ -292,8 +292,12 @@ async def test_enqueue_refuses_incompatible_fence(postgres_store, submission, ki
     await postgres_store.file_fence_repo.acquire(
         partition=submission.partition, file_id=submission.file_id, kind=kind, holder_id="other", ttl_seconds=120
     )
-    with pytest.raises(ConflictError, match=code):
+    with pytest.raises(ConflictError, match=code) as refused:
         await postgres_store.job_repo.enqueue(submission, default_quota=-1, replace=replace)
+    if kind is FileFenceKind.INDEX:
+        assert refused.value.extra["existing_task_id"] == "other"
+    else:
+        assert "existing_task_id" not in refused.value.extra
     assert await postgres_store.job_repo.get_job(submission.id) is None
     assert await _reservations(postgres_store, submission.user_id) == 0
     assert await _file_count(postgres_store, submission.user_id) == 0
@@ -370,6 +374,71 @@ async def test_replacement_of_existing_file_does_not_consume_replacement_quota(p
     assert await _file_count(postgres_store, other_user) == 0
     assert await _reservations(postgres_store, other_user) == 0
     assert await repository.get_job(replacement.id) is not None
+
+
+@pytest.mark.parametrize("same_user", [False, True])
+async def test_existing_file_replacement_releases_superseded_slot(postgres_store, submission, same_user):
+    repository = postgres_store.job_repo
+    upload_owner = await _create_user(postgres_store, is_admin=True)
+    upload = submission.model_copy(update={"user_id": upload_owner})
+    await repository.enqueue(upload, default_quota=-1)
+    await postgres_store.pool.execute("UPDATE jobs SET status = 'SERIALIZING' WHERE id = $1", upload.id)
+    waiting = submission.model_copy(update={"id": "waiting-for-first-upload"})
+    await repository.enqueue(waiting, default_quota=-1, replace=True)
+    assert await _reservations(postgres_store, waiting.user_id) == 1
+    assert await postgres_store.document_repo.add_file_to_partition(
+        upload.file_id, upload.partition, user_id=upload_owner, fence_holder_id=upload.id
+    )
+    await postgres_store.pool.execute("UPDATE jobs SET status = 'COMPLETED' WHERE id = $1", upload.id)
+
+    replacement_user = waiting.user_id if same_user else await _create_user(postgres_store, file_quota=0)
+    replacement = submission.model_copy(update={"id": "replace-catalog-file", "user_id": replacement_user})
+    stored = await repository.enqueue(replacement, default_quota=-1, replace=True)
+
+    assert stored.status == DocumentStatus.QUEUED
+    superseded = await repository.get_job(waiting.id)
+    assert superseded.status == DocumentStatus.CANCELLED
+    assert superseded.superseded_by == replacement.id
+    assert await _reservations(postgres_store, waiting.user_id) == 0
+    assert await _reservations(postgres_store, replacement_user) == 0
+    assert await _file_count(postgres_store, waiting.user_id) == 0
+    assert await _file_count(postgres_store, replacement_user) == 0
+
+
+async def test_release_racing_replacement_uses_fence_before_user(postgres_store, submission, monkeypatch):
+    repository = postgres_store.job_repo
+    await postgres_store.pool.execute("UPDATE users SET file_quota = 1 WHERE id = $1", submission.user_id)
+    await repository.enqueue(submission, default_quota=-1)
+    await postgres_store.pool.execute("UPDATE jobs SET status = 'FAILED' WHERE id = $1", submission.id)
+    replacement = submission.model_copy(update={"id": "replacement-racing-release"})
+    original_lock = repository._user_repo.lock_replacement_quota_users
+    enqueue_has_fence = asyncio.Event()
+    resume_enqueue = asyncio.Event()
+    enqueue_connections = []
+
+    async def pause_before_quota_lock(conn, partition, file_id, user_id):
+        enqueue_connections.append(conn)
+        enqueue_has_fence.set()
+        await resume_enqueue.wait()
+        await original_lock(conn, partition, file_id, user_id)
+
+    monkeypatch.setattr(repository._user_repo, "lock_replacement_quota_users", pause_before_quota_lock)
+    enqueue_task = asyncio.create_task(repository.enqueue(replacement, default_quota=-1, replace=True))
+    tasks = [enqueue_task]
+    try:
+        await asyncio.wait_for(enqueue_has_fence.wait(), timeout=5)
+        tasks.append(asyncio.create_task(postgres_store.user_repo.release_file_slot(submission.id)))
+        await _wait_until_blocked_by(postgres_store, enqueue_connections[0])
+    finally:
+        resume_enqueue.set()
+        results = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=10)
+
+    admitted, released = results
+    assert admitted.status == DocumentStatus.QUEUED
+    assert released is False  # The charge moved to the queued replacement.
+    assert await _reservations(postgres_store, submission.user_id) == 1
+    assert await _file_count(postgres_store, submission.user_id) == 1
+    assert await postgres_store.pool.fetchval("SELECT id FROM file_quota_reservations") == replacement.id
 
 
 async def test_unfinished_job_cap_applies_to_admin_and_unlimited_users(postgres_store, submission):
