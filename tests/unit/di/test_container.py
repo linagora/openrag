@@ -290,7 +290,11 @@ class TestCatalogStoreWiring:
             if seed_error is not None:
                 raise seed_error
 
+        async def claim_superseded_uploads(*, limit):
+            return []
+
         class FakeCatalogStore:
+            job_repo = SimpleNamespace(claim_superseded_uploads=claim_superseded_uploads)
             user_repo = SimpleNamespace(ensure_admin_user=ensure_admin_user, ensure_seed_users=ensure_seed_users)
 
             async def initialize(self):

@@ -143,6 +143,28 @@ async def test_upgrade_after_metadata_created_columns_and_indexes(migration_data
         await conn.close()
 
 
+async def test_superseded_upload_cleanup_migration_backfills_pending_uploads(migration_database):
+    cfg, dsn = migration_database
+    await asyncio.to_thread(command.upgrade, cfg, REVISION)
+    conn = await asyncpg.connect(dsn)
+    try:
+        await conn.execute(
+            """
+            INSERT INTO jobs (id, partition, status, lane, object_key, error_reason)
+            VALUES ('superseded', 'default', 'CANCELLED', 'cpu', 'uploads/old', 'superseded'),
+                   ('pending', 'default', 'QUEUED', 'cpu', 'uploads/new', NULL)
+            """
+        )
+        for _ in range(2):
+            await asyncio.to_thread(command.upgrade, cfg, "head")
+            records = await conn.fetch("SELECT job_id, object_key FROM queue_superseded_uploads")
+            assert [tuple(record) for record in records] == [("superseded", "uploads/old")]
+            await asyncio.to_thread(command.downgrade, cfg, REVISION)
+            assert await conn.fetchval("SELECT to_regclass('queue_superseded_uploads')") is None
+    finally:
+        await conn.close()
+
+
 async def test_upgrade_rebuilds_an_invalid_queue_index(migration_database):
     cfg, dsn = migration_database
     await asyncio.to_thread(command.upgrade, cfg, PREVIOUS)

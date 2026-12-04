@@ -21,6 +21,7 @@ queries.
 
 from __future__ import annotations
 
+import asyncio
 import os
 from collections.abc import Awaitable, Callable
 from functools import cached_property
@@ -114,6 +115,7 @@ class ServiceContainer:
         self._oidc_config = OIDCConfig.from_env()
 
         self._settings = settings
+        self._superseded_upload_cleanup: asyncio.Task[None] | None = None
         self._initialized = False
         self._inference_clients: list[Any] = []
         self._client_caches: list[dict[str, Any]] = []
@@ -251,6 +253,13 @@ class ServiceContainer:
             # stopped, and ones another process lets go of later are claimed
             # then. Only schedules the jobs; startup does not wait on them.
             await self._initialize_step("resuming embedder swaps", self.embedder_swap_service.watch)
+            if seed_users and self._upload_store is not None and self._superseded_upload_cleanup is None:
+                from services.workers.superseded_upload_cleanup import watch_superseded_uploads
+
+                self._superseded_upload_cleanup = asyncio.create_task(
+                    watch_superseded_uploads(self.job_repo, self._upload_store),
+                    name="superseded-upload-cleanup",
+                )
         self._initialized = True
 
     async def _ensure_seed_users(self) -> None:
@@ -283,6 +292,10 @@ class ServiceContainer:
         Best-effort: a failure closing one client must not skip the
         remaining clients, the database pool, or the state reset.
         """
+        task, self._superseded_upload_cleanup = self._superseded_upload_cleanup, None
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         try:
             if self._embedder_swap_service is not None:
                 # Before the clients and the pool close under the jobs. Their

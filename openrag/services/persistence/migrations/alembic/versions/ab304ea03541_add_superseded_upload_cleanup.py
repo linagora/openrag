@@ -1,0 +1,48 @@
+"""Record staged uploads superseded by newer queued work.
+
+Revision ID: ab304ea03541
+Revises: d9f1c27b5e40
+"""
+
+from collections.abc import Sequence
+
+import sqlalchemy as sa
+from alembic import op
+from schema_helpers import index_exists, table_exists
+
+revision: str = "ab304ea03541"
+down_revision: str | Sequence[str] | None = "d9f1c27b5e40"
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
+
+TABLE = "queue_superseded_uploads"
+INDEX = "ix_queue_superseded_uploads_due"
+
+
+def upgrade() -> None:
+    if not table_exists(TABLE):
+        op.create_table(
+            TABLE,
+            sa.Column("job_id", sa.Text(), primary_key=True),
+            sa.Column("object_key", sa.Text(), nullable=False),
+            sa.Column("retry_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")),
+        )
+    if not index_exists(TABLE, INDEX):
+        op.create_index(INDEX, TABLE, ["retry_at", "job_id"])
+
+    # Capture supersessions already committed by the preceding code.
+    op.execute(
+        """
+        INSERT INTO queue_superseded_uploads (job_id, object_key)
+        SELECT old.id, old.object_key FROM jobs old
+          LEFT JOIN jobs successor ON successor.id = old.superseded_by
+         WHERE old.lane IS NOT NULL AND old.status = 'CANCELLED' AND old.error_reason = 'superseded'
+           AND old.object_key IS NOT NULL AND old.object_key IS DISTINCT FROM successor.object_key
+        ON CONFLICT (job_id) DO NOTHING
+        """
+    )
+
+
+def downgrade() -> None:
+    if table_exists(TABLE):
+        op.drop_table(TABLE)
