@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -12,6 +13,7 @@ import pytest
 from core.config.model_endpoints import ModelEndpointConfig
 from core.models.catalog import CONTENT_CLAIM_TOKEN_METADATA_KEY
 from core.utils.exceptions import ConfigError, NoIndexableContentError, NotFoundError, ValidationError
+from core.utils.failure_kind import Failure
 
 
 class _NativeChunker:
@@ -197,7 +199,7 @@ def test_build_indexer_pool_uses_current_protocol_dispatcher_name(
     opts = options_calls[0]
     # A protocol-specific name prevents a rolling deployment from attaching to
     # a detached actor that still runs the previous claim implementation.
-    assert opts["name"] == "IndexerPoolDispatcher-v21"
+    assert opts["name"] == "IndexerPoolDispatcher-v23"
     assert opts["namespace"] == "openrag"
     assert opts["get_if_exists"] is True
     assert opts["lifetime"] == "detached"
@@ -238,9 +240,9 @@ def test_indexer_pool_actor_spawns_pool_size_detached_workers(
     # One detached worker actor per pool_size slot, each capped at max_tasks_per_worker.
     assert len(pool._workers) == 3
     assert {c["name"] for c in calls} == {
-        "IndexerWorker-v21-0",
-        "IndexerWorker-v21-1",
-        "IndexerWorker-v21-2",
+        "IndexerWorker-v23-0",
+        "IndexerWorker-v23-1",
+        "IndexerWorker-v23-2",
     }
     for c in calls:
         assert c["lifetime"] == "detached"
@@ -498,6 +500,11 @@ def test_embedder_factory_backfills_max_model_len_from_settings() -> None:
                 model_name="embed-model",
                 extra={"implementation": "backfill-probe-embedder", "max_model_len": 4096},
             ),
+            "saved-null": ModelEndpointConfig(
+                endpoint="http://embed.example/v1",
+                model_name="embed-model",
+                extra={"implementation": "backfill-probe-embedder", "max_model_len": None},
+            ),
         }
         cfg = SimpleNamespace(
             models=SimpleNamespace(embedder=registry),
@@ -509,6 +516,7 @@ def test_embedder_factory_backfills_max_model_len_from_settings() -> None:
         assert backfilled.kwargs["max_model_len"] == 2047
         assert backfilled.kwargs["embed_concurrency"] == 4
         assert factory("explicit").kwargs["max_model_len"] == 4096  # per-endpoint extra wins
+        assert factory("saved-null").kwargs["max_model_len"] is None
     finally:
         embedder_registry._registry.pop("backfill-probe-embedder", None)
 
@@ -1364,7 +1372,7 @@ async def test_pool_drain_rejects_new_work_and_reports_accepted_work(monkeypatch
     await pool.submit(task_id="accepted-before-drain")
 
     assert await pool.begin_drain() == {
-        "protocol_version": "v21",
+        "protocol_version": "v23",
         "accepting_tasks": False,
         "inflight_jobs": 1,
         "worker_names": ["test-worker-0"],
@@ -1397,7 +1405,7 @@ async def test_pool_drain_rejects_new_work_and_reports_accepted_work(monkeypatch
 
     await _settle_pool_release_tasks(pool, worker.futures[0])
     assert await pool.status() == {
-        "protocol_version": "v21",
+        "protocol_version": "v23",
         "accepting_tasks": False,
         "inflight_jobs": 0,
         "worker_names": ["test-worker-0"],
@@ -1432,7 +1440,7 @@ async def test_pool_abort_drain_restores_acceptance() -> None:
         await pool.submit(task_id="rejected-while-draining")
 
     assert await pool.abort_drain() == {
-        "protocol_version": "v21",
+        "protocol_version": "v23",
         "accepting_tasks": True,
         "inflight_jobs": 0,
         "worker_names": ["test-worker-0"],
@@ -1447,7 +1455,7 @@ async def test_pool_abort_drain_restores_acceptance() -> None:
 async def test_pool_reports_current_protocol_version() -> None:
     pool = _bare_pool([_FakeWorker()])
 
-    assert await pool.protocol_version() == "v21"
+    assert await pool.protocol_version() == "v23"
 
 
 @pytest.mark.asyncio
@@ -1685,7 +1693,9 @@ def test_indexer_pool_wires_contextualizer_factory_and_worker_namespace(monkeypa
             batch_size=32,
             embed_concurrency=2,
         ),
-        loader=SimpleNamespace(parse_timeout=3600, save_uploaded_files=True, save_markdown=False),
+        loader=SimpleNamespace(
+            parse_timeout=3600, save_uploaded_files=True, save_markdown=False, file_fences="postgres"
+        ),
         paths=SimpleNamespace(data_dir="/tmp/data"),
         ray=SimpleNamespace(indexer=SimpleNamespace(max_tasks_per_worker=50)),
         semaphore=SimpleNamespace(vlm_semaphore=7),
@@ -1736,11 +1746,16 @@ def test_indexer_pool_wires_contextualizer_factory_and_worker_namespace(monkeypa
     monkeypatch.setattr(module, "IndexerWorker", Worker)
 
     actor_class = module.IndexerWorkerActor.__ray_metadata__.modified_class
-    actor_class(namespace="tenant-ray")
+    actor = actor_class(namespace="tenant-ray")
 
     assert actor_calls
     assert actor_calls[0][0][0] == "TaskStateManager"
     assert actor_calls[0][1].get("namespace") == "tenant-ray"
+    # One cleaner over the actor's own catalog, for the worker's replaces and
+    # the failed jobs this actor settles.
+    assert actor._worker.kwargs["originals_cleaner"] is actor._originals_cleaner
+    assert actor._originals_cleaner._document_repo is Store.document_repo
+    assert actor._originals_cleaner._data_dir == Path("/tmp/data").resolve()
     assert captured["contextualizer_factory"] is contextualizer_factory
     assert captured["topic_tagger_factory"] is topic_tagger_factory
     assert captured["vlm_factory"] is vlm_factory
@@ -1788,7 +1803,7 @@ def test_indexer_pool_loads_caption_prompt_without_global_vlm_default(monkeypatc
             batch_size=32,
             embed_concurrency=2,
         ),
-        loader=SimpleNamespace(parse_timeout=3600, save_uploaded_files=True, save_markdown=False),
+        loader=SimpleNamespace(parse_timeout=3600, save_uploaded_files=True, save_markdown=False, file_fences="ray"),
         paths=SimpleNamespace(data_dir="/tmp/data"),
         ray=SimpleNamespace(indexer=SimpleNamespace(max_tasks_per_worker=50)),
         semaphore=SimpleNamespace(vlm_semaphore=10),
@@ -1890,7 +1905,7 @@ def _AsyncReturn(value):
     return _call
 
 
-def _bare_worker_actor(*, save_uploaded_files: bool, worker: _RecordingWorker):
+def _bare_worker_actor(*, save_uploaded_files: bool, worker: _RecordingWorker, originals_cleaner=None):
     """Bare IndexerWorkerActor with only the attributes process_file touches."""
     from services.workers.indexer_pool import IndexerWorkerActor
 
@@ -1925,6 +1940,7 @@ def _bare_worker_actor(*, save_uploaded_files: bool, worker: _RecordingWorker):
         ),
     )
     actor._save_uploaded_files = save_uploaded_files
+    actor._originals_cleaner = originals_cleaner
     actor._logger = MagicMock()
     actor._tsm = SimpleNamespace(set_failed_if_not_cancelled=SimpleNamespace(remote=lambda *a: "ref"))
     actor._active_indexation_config = ContextVar("test_active_indexation_config", default=None)
@@ -2655,6 +2671,67 @@ async def test_actor_keeps_upload_on_pre_worker_failure_when_saving(tmp_path) ->
     assert path.exists()
 
 
+class _FailedUploadCleaner:
+    """Stands in for OriginalsCleaner at the settle: records what a job asks it to delete."""
+
+    def __init__(self) -> None:
+        self.deleted: list[list[str]] = []
+
+    async def delete_unreferenced(self, sources) -> int:
+        self.deleted.append(list(sources))
+        return 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["worker", "pre-worker"])
+async def test_a_failed_job_deletes_its_upload_unless_referenced(tmp_path, where) -> None:
+    path = tmp_path / "doc.txt"
+    path.write_bytes(b"x")
+    cleaner = _FailedUploadCleaner()
+    worker = _RecordingWorker(error=RuntimeError("boom") if where == "worker" else None)
+    actor = _bare_worker_actor(save_uploaded_files=True, worker=worker, originals_cleaner=cleaner)
+    if where == "pre-worker":
+
+        async def _boom(*_a, **_k):
+            raise RuntimeError("boom")
+
+        actor._ensure_catalog = _boom
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await actor.process_file(task_id="t", path=str(path), metadata={"file_id": "f"}, partition="p")
+
+    # The cleaner keeps it if the job wrote its row before it failed.
+    assert cleaner.deleted == [[str(path)]]
+
+
+@pytest.mark.asyncio
+async def test_a_successful_job_keeps_its_upload(tmp_path) -> None:
+    path = tmp_path / "doc.txt"
+    path.write_bytes(b"x")
+    cleaner = _FailedUploadCleaner()
+    actor = _bare_worker_actor(save_uploaded_files=True, worker=_RecordingWorker(), originals_cleaner=cleaner)
+
+    await actor.process_file(task_id="t", path=str(path), metadata={"file_id": "f"}, partition="p")
+
+    assert cleaner.deleted == []
+    assert path.exists()
+
+
+@pytest.mark.asyncio
+async def test_without_saving_uploads_a_failed_job_is_purged_as_before(tmp_path) -> None:
+    path = tmp_path / "doc.txt"
+    path.write_bytes(b"x")
+    cleaner = _FailedUploadCleaner()
+    worker = _RecordingWorker(error=RuntimeError("boom"))
+    actor = _bare_worker_actor(save_uploaded_files=False, worker=worker, originals_cleaner=cleaner)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await actor.process_file(task_id="t", path=str(path), metadata={"file_id": "f"}, partition="p")
+
+    assert not path.exists()
+    assert cleaner.deleted == []
+
+
 @pytest.mark.asyncio
 async def test_preflight_failure_sends_the_error_callback_and_sets_failed(tmp_path, monkeypatch) -> None:
     """IndexerWorker.process_file owns the success-path callback and is never
@@ -2693,7 +2770,13 @@ async def test_preflight_failure_sends_the_error_callback_and_sets_failed(tmp_pa
     mark_failed.assert_awaited_once()
     assert mark_failed.await_args.kwargs["task_description"] == "set_failed_if_not_cancelled(t)"
     callback.assert_awaited_once_with(
-        "https://cozy.example.com/ai/index/status", "p", "f", "error", metadata, callback_token="jwt"
+        "https://cozy.example.com/ai/index/status",
+        "p",
+        "f",
+        "error",
+        metadata,
+        callback_token="jwt",
+        failure=Failure("fatal", "unexpected", retryable=False),
     )
 
 

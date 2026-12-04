@@ -19,6 +19,8 @@ from core.models.catalog import (
 from core.observability.inference_metrics import DEFAULT_PROVIDER, set_provider_name
 from core.utils.error_summary import failure_reason_from_exception
 from core.utils.exceptions import ConfigError, NotFoundError
+from core.utils.failure_kind import classify_failure
+from services.storage.originals import originals_cleaner_for
 from services.workers.failure_reporting import log_interrupted_failure, log_task_failure, submit_task_failure
 from services.workers.indexer_actor import IndexerWorker, _display_filename, delete_uploaded_file
 from services.workers.indexing_callback import send_indexing_callback
@@ -92,7 +94,10 @@ _MISSING_WORKER_REF_ERROR = "Indexer worker did not receive a registered task re
 # counts the file without consuming the slot, so the upload is counted twice
 # until its task settles and the user's next upload can be refused; a worker
 # from a v20 build of #664 alone would not take fence_holder_id.
-_INDEXER_ACTOR_PROTOCOL_VERSION = "v21"
+# v22: the API accepts .xls uploads, which an old worker would parse as text.
+# v23: error callbacks carry error_code and retryable (#1536); a detached v22
+# worker reused by name on an external Ray cluster would keep sending neither.
+_INDEXER_ACTOR_PROTOCOL_VERSION = "v23"
 _INDEXER_POOL_DISPATCHER_ACTOR_NAME = f"IndexerPoolDispatcher-{_INDEXER_ACTOR_PROTOCOL_VERSION}"
 
 # Detached actors default to max_restarts=0, so one that dies — an OOM on a
@@ -229,6 +234,7 @@ class IndexerWorkerActor:
             data_dir=cfg.paths.data_dir,
         )
         self._catalog_store = PostgresStore(_catalog_rdb_config(cfg), run_migrations=False)
+        self._originals_cleaner = originals_cleaner_for(cfg, self._catalog_store.document_repo)
         self._catalog_initialized = False
         self._catalog_init_lock = asyncio.Lock()
         # Model-endpoint registry hydration. Unlike the API process, the indexer
@@ -276,6 +282,7 @@ class IndexerWorkerActor:
             vector_store=self._vector_store,
             collection=cfg.vectordb.collection_name,
             stage_writer_max_active_tasks=cfg.ray.indexer.max_tasks_per_worker,
+            originals_cleaner=self._originals_cleaner,
         )
         # When False (e.g. Twake, which keeps its own copy), the raw upload is
         # purged from ``paths.data_dir`` once indexing settles. Enforced at this
@@ -542,6 +549,7 @@ class IndexerWorkerActor:
         # task state this task left the actor's queue. Until the finally below,
         # a renewal answered False cancels this task.
         working = True
+        succeeded = False
         fence_file_id = str(metadata.get("file_id") or "")
         # The workspace attachment below is the file's last write.
         attachment_follows = bool(workspace_ids) and not replace and bool(fence_file_id)
@@ -719,6 +727,7 @@ class IndexerWorkerActor:
                         "Workspace attachment failed after indexing.", error_reason=failure_reason_from_exception(exc)
                     )
                     raise
+            succeeded = True
             return result
         except asyncio.CancelledError:
             # The lease stopped this worker because the task state stopped
@@ -767,6 +776,10 @@ class IndexerWorkerActor:
             try:
                 if not self._save_uploaded_files:
                     await delete_uploaded_file(path, self._logger)
+                elif not succeeded and self._originals_cleaner is not None:
+                    # A failed job's upload, unless the job wrote its row
+                    # before it failed and the file is indexed after all.
+                    await self._originals_cleaner.delete_unreferenced([path])
             finally:
                 worker_lease.cancel()
                 await asyncio.gather(
@@ -848,6 +861,7 @@ class IndexerWorkerActor:
                 "error",
                 worker_metadata,
                 callback_token=callback_token,
+                failure=classify_failure(exc),
             )
 
     async def _await_worker_ref_registration(self, task_id: str) -> None:

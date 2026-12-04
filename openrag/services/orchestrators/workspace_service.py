@@ -21,6 +21,7 @@ settings so the service stays Ray/config-free (8H).
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 from core.models.workspace import WorkspaceScope
@@ -31,6 +32,7 @@ if TYPE_CHECKING:
     from core.ports.document_repo import DocumentRepository
     from core.ports.workspace_repo import WorkspaceRepository
     from core.vector_stores import VectorStore
+    from services.storage.originals import OriginalsCleaner
 
 logger = get_logger()
 
@@ -45,11 +47,14 @@ class WorkspaceService:
         document_repo: DocumentRepository,
         vector_store: VectorStore,
         collection: str,
+        originals_cleaner: OriginalsCleaner | None = None,
     ) -> None:
         self._workspace_repo = workspace_repo
         self._document_repo = document_repo
         self._vector_store = vector_store
         self._collection = collection
+        # Deletes an orphaned file's uploaded original; ``None`` keeps it.
+        self._originals_cleaner = originals_cleaner
 
     # ------------------------------------------------------------------
     # CRUD / lookups (thin repo delegations)
@@ -86,15 +91,59 @@ class WorkspaceService:
     async def get_existing_file_ids_any_partition(self, file_ids: list[str]) -> list[str]:
         return list(await self._workspace_repo.get_existing_file_ids_any_partition(file_ids))
 
-    async def add_files(self, partition: str, workspace_id: str, file_ids: list[str]) -> list[str]:
-        """Associate files; returns any file_ids that were not found."""
-        return await self._workspace_repo.add_files_to_workspace(partition, workspace_id, file_ids)
+    async def add_files(
+        self,
+        partition: str,
+        workspace_id: str,
+        file_ids: list[str],
+        *,
+        expected_created_at: datetime | None = None,
+        expected_created_at_is_null: bool = False,
+    ) -> list[str] | None:
+        """Associate files; returns any file_ids that were not found.
 
-    async def remove_file(self, partition: str, workspace_id: str, file_id: str) -> bool:
-        return await self._workspace_repo.remove_file_from_workspace(partition, workspace_id, file_id)
+        Returns ``None`` when the supplied generation no longer matches the
+        workspace (a same-ID replacement was confirmed against a stale picker).
+        """
+        return await self._workspace_repo.add_files_to_workspace(
+            partition,
+            workspace_id,
+            file_ids,
+            expected_created_at=expected_created_at,
+            expected_created_at_is_null=expected_created_at_is_null,
+        )
 
-    async def list_files(self, partition: str, workspace_id: str) -> list[str]:
-        return await self._workspace_repo.list_workspace_files(partition, workspace_id)
+    async def remove_file(
+        self,
+        partition: str,
+        workspace_id: str,
+        file_id: str,
+        *,
+        expected_created_at: datetime | None = None,
+        expected_created_at_is_null: bool = False,
+    ) -> bool | None:
+        return await self._workspace_repo.remove_file_from_workspace(
+            partition,
+            workspace_id,
+            file_id,
+            expected_created_at=expected_created_at,
+            expected_created_at_is_null=expected_created_at_is_null,
+        )
+
+    async def list_files(
+        self,
+        partition: str,
+        workspace_id: str,
+        *,
+        expected_created_at: datetime | None = None,
+        expected_created_at_is_null: bool = False,
+    ) -> list[str] | None:
+        return await self._workspace_repo.list_workspace_files(
+            partition,
+            workspace_id,
+            expected_created_at=expected_created_at,
+            expected_created_at_is_null=expected_created_at_is_null,
+        )
 
     async def get_file_workspaces(self, file_id: str, partition: str) -> list[str]:
         return await self._workspace_repo.get_file_workspaces(file_id, partition)
@@ -134,13 +183,25 @@ class WorkspaceService:
             raise AmbiguousWorkspaceError(workspace_id, sorted(ws.partition for ws in matches))
         partition = matches[0].partition
         file_ids = await self._workspace_repo.list_workspace_files(partition, workspace_id)
+        if file_ids is None:
+            # The workspace may have been deleted after ``find_workspaces``.
+            # Do not treat that race as a valid, empty workspace scope.
+            return None
         return WorkspaceScope(workspace_id=workspace_id, partition=partition, file_ids=file_ids)
 
     # ------------------------------------------------------------------
     # Cross-cutting: delete workspace + clean up orphaned files
     # ------------------------------------------------------------------
 
-    async def delete_workspace(self, partition: str, workspace_id: str, keep_files: bool = False) -> dict:
+    async def delete_workspace(
+        self,
+        partition: str,
+        workspace_id: str,
+        keep_files: bool = False,
+        *,
+        expected_created_at: datetime | None = None,
+        expected_created_at_is_null: bool = False,
+    ) -> dict | None:
         """Delete the workspace, then fully delete any files it orphaned.
 
         ``workspace_repo.delete_workspace`` removes the workspace and its
@@ -155,8 +216,19 @@ class WorkspaceService:
         the workspace and its membership rows are still removed, but the
         files stay indexed in the partition and are reported under
         ``kept_files``.
+
+        When ``expected_created_at`` is supplied, return ``None`` without
+        deleting files if the workspace instance changed since confirmation.
         """
-        orphaned = await self._workspace_repo.delete_workspace(partition, workspace_id, keep_files=keep_files)
+        orphaned = await self._workspace_repo.delete_workspace(
+            partition,
+            workspace_id,
+            keep_files=keep_files,
+            expected_created_at=expected_created_at,
+            expected_created_at_is_null=expected_created_at_is_null,
+        )
+        if orphaned is None:
+            return None
 
         deleted_count = 0
         failed_file_ids: list[str] = []
@@ -190,10 +262,16 @@ class WorkspaceService:
         }
 
     async def _delete_file(self, file_id: str, partition: str) -> None:
+        # The original's catalog reads run outside the cleanup session, and
+        # outside the file's delete fence once one wraps it: each holds a pool
+        # connection while the file is deleted, and orphans are deleted
+        # concurrently, so a read inside either could wait on the pool forever.
+        source = await self._source_of_original(file_id, partition)
         async with self._workspace_repo.cleanup_session(file_id, partition) as owned:
             if owned is None:
                 raise RuntimeError(f"Workspace cleanup already running for {file_id}")
             await self._delete_owned_file(file_id, partition, owned)
+        await self._delete_original(source)
 
     async def _delete_owned_file(
         self, file_id: str, partition: str, owned: WorkspaceRepository, *, cleanup_started: bool = False
@@ -243,13 +321,27 @@ class WorkspaceService:
             raise
         logger.info("Deleted orphaned file", file_id=file_id, partition=partition)
 
+    async def _source_of_original(self, file_id: str, partition: str) -> str | None:
+        """The uploaded original of a file about to go; ``None`` keeps it."""
+        if self._originals_cleaner is None:
+            return None
+        return await self._originals_cleaner.source_of(file_id, partition)
+
+    async def _delete_original(self, source: str | None) -> None:
+        """Once the file's row is gone, its original goes too, unless a copy references it."""
+        if self._originals_cleaner is not None and source is not None:
+            await self._originals_cleaner.delete_unreferenced([source])
+
     async def retry_failed_file_cleanup(self, file_id: str, partition: str) -> bool:
         """Retry a failed or abandoned cleanup while keeping attachment fenced."""
+        # Outside the cleanup session (and any fence), as in _delete_file.
+        source = await self._source_of_original(file_id, partition)
         async with self._workspace_repo.cleanup_session(file_id, partition) as owned:
             if owned is None or not await owned.claim_failed_file_cleanup(file_id, partition):
                 return False
             await self._delete_owned_file(file_id, partition, owned, cleanup_started=True)
-            return True
+        await self._delete_original(source)
+        return True
 
 
 __all__ = ["WorkspaceService"]

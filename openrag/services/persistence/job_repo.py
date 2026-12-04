@@ -18,7 +18,13 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 
 import asyncpg
-from core.models.catalog import TERMINAL_TASK_STATES, IndexationJob
+from core.models.catalog import (
+    FILE_FENCE_TTL_SECONDS,
+    TERMINAL_TASK_STATES,
+    DocumentStatus,
+    FileFenceKind,
+    IndexationJob,
+)
 from core.models.stage_progress import (
     DurableStageProgress,
     StageEventStatus,
@@ -29,13 +35,21 @@ from core.models.stage_progress import (
     StageProgressSummary,
     StageProgressWriteResult,
 )
+from core.models.user import FileSlotGrant
 from core.observability.metric_specs import STAGE_VALUES
 from core.ports.job_repo import JobListSnapshot, JobRepository
+from core.utils.exceptions import AuthError, ConflictError, OpenRAGError
+from cryptography.fernet import InvalidToken
+from services.persistence.file_fence_repo import PgFileFenceRepository
+from services.persistence.queue_callback import queue_callback_cipher
+from services.persistence.user_repo import PgUserRepository
 
 _COLUMNS = (
     "id, partition, file_id, filename, user_id, status, error, error_reason, degraded_stages, stage_tracking_version, "
-    "created_at, updated_at, started_at, completed_at"
+    "created_at, updated_at, started_at, completed_at, lane, object_key, attempt, max_attempts, "
+    "lease_owner, lease_expires_at, heartbeat_at, cancel_requested, available_at, priority, superseded_by"
 )
+_QUALIFIED_COLUMNS = ", ".join(f"jobs.{column}" for column in _COLUMNS.split(", "))
 _TERMINAL_STATUSES = sorted(state.value for state in TERMINAL_TASK_STATES)
 _MAX_ERROR_CHARS = 8_000
 _MAX_STAGE_BATCH_EVENTS = 32
@@ -94,8 +108,16 @@ class _PgJobListSnapshot:
 class PgJobRepository(JobRepository):
     """Store one row per indexing task, keyed by task id."""
 
-    def __init__(self, pool_getter: Callable[[], asyncpg.Pool]) -> None:
+    def __init__(
+        self,
+        pool_getter: Callable[[], asyncpg.Pool],
+        *,
+        max_unfinished_per_user: int | None = None,
+    ) -> None:
         self._pool_getter = pool_getter
+        self._max_unfinished_per_user = max_unfinished_per_user
+        self._user_repo = PgUserRepository(pool_getter)
+        self._file_fence_repo = PgFileFenceRepository(pool_getter)
 
     @property
     def pool(self) -> asyncpg.Pool:
@@ -112,7 +134,140 @@ class PgJobRepository(JobRepository):
     def _row_to_job(row: asyncpg.Record) -> IndexationJob:
         return IndexationJob(**dict(row))
 
+    async def enqueue(
+        self,
+        job: IndexationJob,
+        *,
+        default_quota: int,
+        max_unfinished_per_user: int | None = None,
+        replace: bool = False,
+        callback_token: str | None = None,
+    ) -> IndexationJob:
+        """Admit a prepared indexing submission in one Postgres transaction."""
+        if job.status != DocumentStatus.QUEUED or not job.lane or not job.file_id or not job.object_key:
+            raise ValueError("Enqueue requires a queued job with a lane, file ID, and object key.")
+        if job.user_id is None:
+            raise ValueError("Enqueue requires a submitting user.")
+        if max_unfinished_per_user is None:
+            max_unfinished_per_user = self._max_unfinished_per_user
+        if max_unfinished_per_user is not None and max_unfinished_per_user < 1:
+            raise ValueError("The unfinished-job limit must be positive.")
+
+        payload = job.payload or {}
+        reserved_keys = {"callback_token", "callback_token_encrypted", "replace"}
+        if reserved_keys.intersection(payload):
+            raise ValueError("Pass the callback token and replace flag as enqueue arguments.")
+        # Compare the same JSON representation that asyncpg reads back.
+        payload = json.loads(json.dumps({**payload, "replace": replace}, allow_nan=False))
+        cipher = queue_callback_cipher() if callback_token is not None else None
+
+        async with self.pool.acquire() as conn, conn.transaction(isolation="read_committed"):
+            # Serialize retries for this job ID, including unlimited users for
+            # whom quota admission doesn't take a users-row lock.
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"indexing-enqueue:{job.id}")
+            row = await conn.fetchrow(
+                f"""
+                SELECT {_COLUMNS}, payload, payload - 'callback_token_encrypted' = $2::jsonb AS same_payload
+                FROM jobs WHERE id = $1
+                """,
+                job.id,
+                payload,
+            )
+            if row is not None:
+                existing = self._row_to_job(row)
+                encrypted = (existing.payload or {}).get("callback_token_encrypted")
+                same_token = encrypted is None and callback_token is None
+                if encrypted is not None and cipher is not None:
+                    try:
+                        same_token = cipher.decrypt(encrypted.encode()).decode() == callback_token
+                    except InvalidToken:
+                        same_token = False
+                if (
+                    existing.partition == job.partition
+                    and existing.file_id == job.file_id
+                    and existing.user_id == job.user_id
+                    and existing.filename == job.filename
+                    and existing.object_key == job.object_key
+                    and existing.lane == job.lane
+                    and existing.max_attempts == job.max_attempts
+                    and existing.priority == job.priority
+                    and row["same_payload"]
+                    and same_token
+                ):
+                    return existing.model_copy(update={"payload": None})
+                raise ConflictError("The job ID belongs to a different submission.", code="INDEXING_JOB_ID_CONFLICT")
+
+            await conn.execute("SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE", job.partition)
+
+            if max_unfinished_per_user is not None:
+                # Hold the lock until commit so the next submission counts
+                # this job, including when quota admission takes no row lock.
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext('openrag.indexing.enqueue.user'), $1::integer)",
+                    job.user_id,
+                )
+                count = await conn.fetchval(
+                    "SELECT count(*) FROM jobs WHERE user_id = $1 AND lane IS NOT NULL AND status IN ('QUEUED', 'SERIALIZING')",
+                    job.user_id,
+                )
+                if count >= max_unfinished_per_user:
+                    raise OpenRAGError(
+                        "The user has reached their unfinished indexing job limit.",
+                        code="INDEXING_QUEUE_LIMIT_REACHED",
+                        status_code=429,
+                        retry_after=60,
+                    )
+
+            fence = await self._file_fence_repo.acquire(
+                partition=job.partition,
+                file_id=job.file_id,
+                kind=FileFenceKind.INDEX,
+                holder_id=job.id,
+                ttl_seconds=FILE_FENCE_TTL_SECONDS,
+                _connection=conn,
+            )
+            if fence.holder_id != job.id and not (replace and fence.kind is FileFenceKind.INDEX):
+                codes = {
+                    FileFenceKind.INDEX: "DOCUMENT_INDEXING_IN_PROGRESS",
+                    FileFenceKind.DELETE: "DOCUMENT_DELETE_IN_PROGRESS",
+                    FileFenceKind.METADATA: "DOCUMENT_METADATA_UPDATE_IN_PROGRESS",
+                }
+                extra = {"existing_task_id": fence.holder_id} if fence.kind is FileFenceKind.INDEX else {}
+                raise ConflictError("Another operation holds the file fence.", code=codes[fence.kind], **extra)
+
+            if not replace:
+                grant = await self._user_repo.try_reserve_file_slot(
+                    job.user_id, job.id, default_quota=default_quota, _connection=conn
+                )
+                if grant is FileSlotGrant.DENIED:
+                    raise AuthError("The user has reached their file quota.", code="FILE_QUOTA_EXCEEDED")
+
+            if cipher is not None and callback_token is not None:
+                payload["callback_token_encrypted"] = cipher.encrypt(callback_token.encode()).decode()
+            row = await conn.fetchrow(
+                f"""
+                INSERT INTO jobs (id, partition, file_id, filename, user_id, status, lane, payload, object_key,
+                                  max_attempts, priority)
+                VALUES ($1, $2, $3, $4, $5, 'QUEUED', $6, $7, $8, $9, $10)
+                RETURNING {_COLUMNS}, payload
+                """,
+                job.id,
+                job.partition,
+                job.file_id,
+                job.filename,
+                job.user_id,
+                job.lane,
+                payload,
+                job.object_key,
+                job.max_attempts,
+                job.priority,
+            )
+            return self._row_to_job(row).model_copy(update={"payload": None})
+
     async def upsert_job(self, job: IndexationJob) -> IndexationJob:
+        if job.lane is not None:
+            raise ValueError("Queue jobs must be written through enqueue")
+
         row = await self.pool.fetchrow(
             f"""
             INSERT INTO jobs (
@@ -166,6 +321,7 @@ class PgJobRepository(JobRepository):
                 -- caller swallows it as a best-effort history write, and the
                 -- terminal status is silently lost.
                 updated_at = now()
+            WHERE jobs.lane IS NULL
             RETURNING {_COLUMNS}
             """,
             job.id,
@@ -182,6 +338,8 @@ class PgJobRepository(JobRepository):
             job.stage_tracking_version,
             _TERMINAL_STATUSES,
         )
+        if row is None:
+            raise ValueError("Queue jobs must be written through enqueue")
         return self._row_to_job(row)
 
     async def get_job(self, job_id: str) -> IndexationJob | None:
@@ -235,8 +393,8 @@ class PgJobRepository(JobRepository):
         """Page durable tasks in the same order used by the jobs UI."""
         connection = _connection if _connection is not None else self.pool
         rows = await connection.fetch(
-            """
-            SELECT jobs.* FROM jobs
+            f"""
+            SELECT {_QUALIFIED_COLUMNS} FROM jobs
             LEFT JOIN job_stage_state AS stage_progress
               ON stage_progress.task_id = jobs.id AND stage_progress.has_summary
             WHERE ($1::text[] IS NULL OR jobs.status = ANY($1::text[]))
@@ -315,7 +473,7 @@ class PgJobRepository(JobRepository):
         actor_created_at = [created_at for _, _, created_at in actor_overlays]
         connection = _connection if _connection is not None else self.pool
         rows = await connection.fetch(
-            """
+            f"""
             WITH actor_overlays AS (
                 SELECT * FROM unnest($3::text[], $4::text[], $5::timestamptz[])
                     AS actor(task_id, status, created_at)
@@ -375,9 +533,11 @@ class PgJobRepository(JobRepository):
                 OFFSET $6 LIMIT $7
             )
             SELECT page.task_id,
-                   CASE WHEN jobs.id IS NULL THEN NULL::text ELSE to_jsonb(jobs)::text END AS job_json
+                   to_jsonb(history)::text AS job_json
             FROM page
-            LEFT JOIN jobs ON jobs.id = page.task_id
+            LEFT JOIN LATERAL (
+                SELECT {_COLUMNS} FROM jobs WHERE jobs.id = page.task_id
+            ) AS history ON TRUE
             ORDER BY
                 CASE
                     WHEN page.status = 'SERIALIZING' AND (
@@ -661,8 +821,8 @@ class PgJobRepository(JobRepository):
                     """
                     UPDATE jobs
                     SET stage_interruption_confirmed_attempt = GREATEST(
-                        COALESCE((SELECT attempt FROM job_stage_state WHERE task_id = jobs.id), 0),
-                        COALESCE((SELECT MAX(attempt) FROM job_stage_events WHERE task_id = jobs.id), 0),
+                        COALESCE((SELECT job_stage_state.attempt FROM job_stage_state WHERE task_id = jobs.id), 0),
+                        COALESCE((SELECT MAX(job_stage_events.attempt) FROM job_stage_events WHERE task_id = jobs.id), 0),
                         1
                     )
                     WHERE id = $1 AND status IN ('FAILED', 'CANCELLED')
@@ -751,7 +911,8 @@ class PgJobRepository(JobRepository):
             WITH failed AS (
                 UPDATE jobs
                 SET status = 'FAILED', error = $1, error_reason = $1, completed_at = now(), updated_at = now()
-                WHERE status <> ALL($2::text[])
+                WHERE lane IS NULL
+                  AND status <> ALL($2::text[])
                   AND id <> ALL($3::text[])
                   AND updated_at < $4
                 RETURNING 1
@@ -762,6 +923,13 @@ class PgJobRepository(JobRepository):
             _TERMINAL_STATUSES,
             list(active_ids),
             before,
+        )
+
+    async def count_unsettled_jobs(self, *, created_before: datetime) -> int:
+        return await self.pool.fetchval(
+            "SELECT COUNT(*)::int FROM jobs WHERE status <> ALL($1::text[]) AND created_at < $2",
+            _TERMINAL_STATUSES,
+            created_before,
         )
 
     async def purge_terminal_jobs(self, *, older_than: datetime) -> int:

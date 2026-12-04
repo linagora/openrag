@@ -9,6 +9,8 @@ not depend on Ray or pymilvus.
 partition's vectors from the store *and* the relational rows. Vector cleanup
 runs first through :class:`VectorStore.delete_by_filter`, so a failed vector
 delete does not leave catalog rows removed while chunks remain queryable.
+Once the rows are gone, the uploaded originals no other partition references
+are deleted in the background.
 
 Chunk reads return plain dicts (never LangChain ``Document`` objects —
 8H forbids LangChain in orchestrators); the thin router builds the
@@ -25,7 +27,7 @@ raised). The container supplies both from settings/the catalog store.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
@@ -63,6 +65,7 @@ if TYPE_CHECKING:
     from core.ports.partition_repo import PartitionRepository
     from core.ports.user_repo import UserRepository
     from core.vector_stores import VectorStore
+    from services.storage.originals import OriginalsCleaner
 
 logger = get_logger()
 
@@ -108,6 +111,7 @@ class PartitionService:
         task_cancel_timeout: float = 60.0,
         prompt_repo: Any = None,
         topic_tag_repo: Any = None,
+        originals_cleaner: OriginalsCleaner | None = None,
     ) -> None:
         """Wire the repositories and optional collaborators used by every method."""
         self._partition_repo = partition_repo
@@ -123,6 +127,29 @@ class PartitionService:
         self._task_state_manager_factory = task_state_manager_factory
         self._task_cancel_timeout = task_cancel_timeout
         self._partition_locks: dict[str, asyncio.Lock] = {}
+        self._originals_cleaner = originals_cleaner
+        # Held so a running cleanup isn't garbage-collected before it ends.
+        self._original_cleanups: set[asyncio.Task[int]] = set()
+
+    @staticmethod
+    def lookup_cached_config(
+        configs: Mapping[str, PartitionConfig],
+        partition: str,
+    ) -> PartitionConfig | None:
+        """Look up a concrete partition in the caller's captured cache view."""
+        return configs.get(partition)
+
+    @classmethod
+    def require_cached_config(
+        cls,
+        configs: Mapping[str, PartitionConfig],
+        partition: str,
+    ) -> PartitionConfig:
+        """Return the cached configuration or report an unknown partition."""
+        config = cls.lookup_cached_config(configs, partition)
+        if config is None:
+            raise PartitionNotFoundError(f"Partition '{partition}' does not exist.")
+        return config
 
     # ------------------------------------------------------------------
     # Existence guards (mirror the legacy _check_* helpers, core exceptions)
@@ -529,9 +556,19 @@ class PartitionService:
                 "No vector collection to clean up before deleting partition",
                 partition=partition,
             )
+        cleaner = self._originals_cleaner
+        sources: list[str] = []
+        if cleaner is not None:
+            # On the operation lock's connection when there is one: another
+            # from the pool, while that one is held, could wait for ever.
+            sources = await cleaner.sources_in_partition(partition, getattr(operation, "list_partition_sources", None))
         deleted = await self._delete_partition_for_operation(partition, operation=operation)
         if deleted and self._config is not None:
             self._config.partitions.pop(partition, None)
+        if cleaner is not None and sources:
+            # Right after the rows: a failure of the leftover-vector cleanup
+            # below fails the delete, and a retry finds the partition gone.
+            self._delete_originals_in_background(cleaner, partition, sources)
         if collection_exists:
             try:
                 deleted = await self._vector_store.delete_by_filter({"partition": partition})
@@ -549,6 +586,22 @@ class PartitionService:
                     count=deleted,
                 )
         logger.info("Partition successfully deleted.", partition=partition)
+
+    def _delete_originals_in_background(self, cleaner: OriginalsCleaner, partition: str, sources: list[str]) -> None:
+        """Delete a deleted partition's originals without holding the request.
+
+        A partition can hold thousands of files. A cleanup the process stops
+        before it ends leaves files for the orphan script.
+        """
+        task = asyncio.create_task(
+            cleaner.delete_unreferenced(sources),
+            name=f"delete-originals:{partition}",
+        )
+        self._original_cleanups.add(task)
+        task.add_done_callback(self._original_cleanups.discard)
+        logger.bind(partition=partition, count=len(sources)).info(
+            "Deleting a deleted partition's uploaded originals in the background."
+        )
 
     async def update_partition(self, partition: str, **fields: object) -> dict | None:
         """Update a partition's config columns and re-resolve the cache.
@@ -595,6 +648,12 @@ class PartitionService:
 
         logger.info("Partition updated.", partition=partition, fields=sorted(updates))
         return result
+
+    async def get_partition_created_at(self, partition: str):
+        row = await self._partition_repo.get_partition_row(partition)
+        if row is None:
+            raise PartitionNotFoundError(f"Partition '{partition}' does not exist.")
+        return row.get("created_at")
 
     async def get_partition_config(self, partition: str, *, strict_vector_dimension: bool = False) -> dict:
         """Return the resolved Phase 14 detail for a partition.
@@ -704,20 +763,16 @@ class PartitionService:
         is informational. Snapshot callers pass ``strict=True`` so an outage
         cannot be mistaken for a real ``None`` dimension and alter its hash.
         """
+        endpoint = self._config.models.embedder.get(embedder or "default") if self._config is not None else None
+        return await self.get_vector_dimension(getattr(endpoint, "vector_field", None), strict=strict)
+
+    async def get_vector_dimension(self, field: str | None, *, strict: bool = False) -> int | None:
+        """Read the dimension of a resolved vector field without resolving its endpoint again."""
         getter = getattr(self._vector_store, "vector_dimension", None)
-        if getter is None or self._config is None:
+        if getter is None or field is None:
             if strict:
                 raise ServiceUnavailableError(
                     "The live vector dimension cannot be read for this partition.",
-                    code="PARTITION_DIMENSION_UNAVAILABLE",
-                )
-            return None
-        endpoint = self._config.models.embedder.get(embedder or "default")
-        field = getattr(endpoint, "vector_field", None)
-        if field is None:
-            if strict:
-                raise ServiceUnavailableError(
-                    "The configured embedder has no vector field for this partition.",
                     code="PARTITION_DIMENSION_UNAVAILABLE",
                 )
             return None

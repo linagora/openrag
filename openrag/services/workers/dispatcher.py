@@ -33,6 +33,7 @@ from core.utils.exceptions import (
 from core.utils.logging import get_logger
 from core.vector_stores.vector_field import is_vector_field_key
 from ray.exceptions import TaskCancelledError
+from services.storage.originals import OriginalsCleaner
 from services.workers.embedder_provenance import embedder_provenance
 from services.workers.failure_reporting import submit_task_failure
 from services.workers.ray_utils import (
@@ -78,6 +79,7 @@ class WorkerDispatcher(IndexingDispatcher):
         collection: str,
         job_repo: Any = None,
         file_fence_repo: Any = None,
+        originals_cleaner: OriginalsCleaner | None = None,
         timeout: float = DEFAULT_TIMEOUT,
     ) -> None:
         self._pool = pool
@@ -92,6 +94,8 @@ class WorkerDispatcher(IndexingDispatcher):
         self._file_fences = file_fence_repo
         self._collection = collection
         self._timeout = timeout
+        # Deletes a deleted file's uploaded original; ``None`` keeps it.
+        self._originals_cleaner = originals_cleaner
 
     async def _call(self, future: Any, task_description: str) -> Any:
         from services.workers.ray_utils import call_ray_actor_with_timeout
@@ -820,11 +824,17 @@ class WorkerDispatcher(IndexingDispatcher):
         if cancelled:
             logger.info("Cancelled active indexing tasks before deleting file", file_id=file_id, partition=partition)
 
+        cleaner = self._originals_cleaner
+        source = await cleaner.source_of(file_id, partition) if cleaner is not None else None
         collection_exists = await self._vector_store.collection_exists(self._collection)
         if collection_exists:
             await self._vector_store.delete_by_filter({"partition": partition, "file_id": file_id})
         await self._workspace_repo.remove_file_from_all_workspaces(file_id, partition)
         await self._document_repo.remove_file_from_partition(file_id=file_id, partition=partition)
+        if cleaner is not None and source is not None:
+            # Right after the row: a failure of the leftover-vector cleanup below
+            # fails the delete, and its retry no longer finds the row's source.
+            await cleaner.delete_unreferenced([source])
         if collection_exists:
             try:
                 await self._vector_store.delete_by_filter({"partition": partition, "file_id": file_id})
@@ -867,7 +877,21 @@ class WorkerDispatcher(IndexingDispatcher):
 
         target_catalog_metadata = dict(catalog_metadata)
         target_catalog_metadata.update(public_metadata)
-        await self._upsert_entities(entities, protected_metadata=target_catalog_metadata)
+        try:
+            await self._upsert_entities(entities, protected_metadata=target_catalog_metadata)
+        except BaseException:
+            # A large file is written in several requests: those before a failed
+            # or cancelled one carry the new metadata while the catalog keeps the
+            # old, and a metadata filter would find part of the file. Its rows go
+            # back as they were read.
+            try:
+                await self._upsert_entities(rows, protected_metadata=catalog_metadata)
+            except Exception as exc:
+                logger.bind(file_id=file_id, partition=partition).warning(
+                    "Could not restore the chunks of a failed metadata change; sending the change again completes it",
+                    error=str(exc),
+                )
+            raise
 
         await self._document_repo.update_file_metadata_in_db(file_id, partition, public_metadata)
 
@@ -927,7 +951,7 @@ class WorkerDispatcher(IndexingDispatcher):
                 entity.pop("_id", None)
                 entity.update(public_metadata)
                 entity["indexed_at"] = indexed_at.isoformat()
-                # Marks this copy's chunks, so a refused catalog write removes exactly them.
+                # Marks this copy's chunks, so a copy that fails removes exactly them.
                 entity[INDEXING_TASK_ID_METADATA_KEY] = claim_token
                 entities.append(entity)
 
@@ -946,7 +970,17 @@ class WorkerDispatcher(IndexingDispatcher):
                     catalog_kwargs["embedder_fingerprint"] = embedder_fingerprint
             if indexation_config is not None:
                 catalog_kwargs["indexation_config"] = indexation_config
-            await self._insert_entities(entities, protected_metadata=file_metadata)
+            try:
+                # A large file is inserted in several requests; a failed or
+                # cancelled copy leaves the ones already written behind,
+                # removed here before the claim is released. A cancel lets the
+                # request in flight finish first, so none lands after this delete.
+                await self._insert_entities(entities, protected_metadata=file_metadata)
+            except BaseException:
+                await self._cleanup_submitted_vectors(
+                    claim_token, metadata={"file_id": target_file_id}, partition=target_partition
+                )
+                raise
             try:
                 await self._document_repo.add_file_to_partition(
                     file_id=target_file_id,
@@ -965,6 +999,8 @@ class WorkerDispatcher(IndexingDispatcher):
                     **catalog_kwargs,
                 )
             except Exception:
+                # Not on a cancellation: the catalog row may have been committed
+                # all the same, and a registered copy must keep its chunks.
                 await self._cleanup_submitted_vectors(
                     claim_token, metadata={"file_id": target_file_id}, partition=target_partition
                 )
@@ -1201,6 +1237,7 @@ def from_ray_namespace(
     collection: str,
     job_repo: Any = None,
     file_fence_repo: Any = None,
+    originals_cleaner: OriginalsCleaner | None = None,
 ) -> WorkerDispatcher:
     import ray
     from services.workers.indexer_pool import build_indexer_pool
@@ -1215,6 +1252,7 @@ def from_ray_namespace(
         collection=collection,
         job_repo=job_repo,
         file_fence_repo=file_fence_repo,
+        originals_cleaner=originals_cleaner,
         timeout=timeout,
     )
 
