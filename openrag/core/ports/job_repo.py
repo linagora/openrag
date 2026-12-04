@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Protocol
+from typing import Any, Protocol
 
 from core.models.catalog import IndexationJob
 from core.models.stage_progress import (
@@ -41,6 +42,33 @@ class JobListSnapshot(Protocol):
     ) -> list[tuple[str, IndexationJob | None]]: ...
 
 
+@dataclass(frozen=True)
+class QueueSweepResult:
+    """Counts from one advisory-locked queue recovery pass."""
+
+    lock_acquired: bool = False
+    requeued: int = 0
+    poisoned: int = 0
+    cancelled: int = 0
+    released_slots: int = 0
+    purged: int = 0
+
+
+@dataclass(frozen=True)
+class QueueCallbackDelivery:
+    """One terminal queue callback claimed for best-effort delivery."""
+
+    job_id: str
+    callback_url: str
+    partition: str
+    file_id: str
+    metadata: dict[str, Any]
+    callback_token: str | None
+    attempts: int
+    error_code: str | None = None
+    retryable: bool = False
+
+
 class JobRepository(ABC):
     """Durable records for indexing tasks."""
 
@@ -52,7 +80,9 @@ class JobRepository(ABC):
         default_quota: int,
         max_unfinished_per_user: int | None = None,
         replace: bool = False,
+        callback_url: str | None = None,
         callback_token: str | None = None,
+        callback_metadata: Mapping[str, Any] | None = None,
     ) -> IndexationJob:
         """Create a job and reserve its quota and fence atomically."""
 
@@ -60,7 +90,7 @@ class JobRepository(ABC):
     async def claim_jobs(
         self, *, lanes: Sequence[str], limit: int, owner: str, lease_seconds: int
     ) -> list[IndexationJob]:
-        """Atomically claim due jobs from any supported lane."""
+        """Atomically claim due jobs, advancing each monotonic attempt ID."""
 
     @abstractmethod
     async def heartbeat_jobs(
@@ -73,6 +103,38 @@ class JobRepository(ABC):
         was renewed with cancellation requested. A missing job ID means the
         claim was not renewed.
         """
+
+    @abstractmethod
+    async def settle_job(
+        self, *, job_id: str, attempt: int, owner: str, status: str, error: str | None = None,
+        error_code: str | None = None,
+    ) -> bool:
+        """Settle only the live claim matching its monotonic attempt and owner."""
+
+    @abstractmethod
+    async def retry_job(
+        self, *, job_id: str, attempt: int, owner: str, error: str, error_code: str,
+        kind: str, dependency_budget_seconds: int = 24 * 60 * 60,
+    ) -> str:
+        """Apply T6 and return ``requeued``, ``failed`` or ``stale``."""
+
+    @abstractmethod
+    async def sweep_queue_jobs(
+        self, *, batch_size: int = 100, retention_seconds: int = 30 * 24 * 60 * 60
+    ) -> QueueSweepResult:
+        """Recover expired claims and clean terminal queue resources."""
+
+    @abstractmethod
+    async def claim_terminal_queue_callbacks(
+        self, *, owner: str, limit: int, lease_seconds: int = 60
+    ) -> list[QueueCallbackDelivery]:
+        """Claim due terminal callbacks without exposing callback data in job reads."""
+
+    @abstractmethod
+    async def settle_terminal_queue_callback(
+        self, *, job_id: str, owner: str, delivered: bool, max_attempts: int = 10
+    ) -> bool:
+        """Record callback delivery or release the claim for a bounded retry."""
 
     @abstractmethod
     async def upsert_job(self, job: IndexationJob) -> IndexationJob:
@@ -169,6 +231,8 @@ class JobRepository(ABC):
         *,
         events: Sequence[StageProgressEvent],
         summaries: Sequence[StageProgressSummary],
+        worker_owners: Mapping[str, str] | None = None,
+        worker_attempt_owners: Mapping[tuple[str, int], str] | None = None,
     ) -> StageProgressWriteResult:
         """Persist bounded, idempotent stage observations and their summary."""
 

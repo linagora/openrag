@@ -169,6 +169,8 @@ def test_rendered_compose_uses_explicit_env_file_without_exposing_host_path_to_a
         (ROOT, "infra/compose/docker-compose.yaml", "infra/compose/monitoring.docker-compose.yaml"),
     ):
         env = os.environ.copy()
+        # Compose gives inherited variables precedence over --env-file.
+        env.pop("POSTGRES_PASSWORD", None)
         env["OPENRAG_ENV_FILE"] = str(env_file.resolve())
         env["PWD"] = str(cwd)
         env["GRAFANA_ADMIN_PASSWORD"] = "or-unit-test-token-0123"
@@ -216,7 +218,9 @@ def test_rendered_compose_uses_explicit_env_file_without_exposing_host_path_to_a
         assert services["openrag"]["environment"]["AUTH_TOKEN"] == expected_auth_token
         assert services["openrag"]["environment"]["POSTGRES_PASSWORD"] == expected_postgres_password
         assert services["rdb"]["environment"]["POSTGRES_PASSWORD"] == expected_postgres_password
-        assert services["compose-postgres-secret-check"]["environment"]["POSTGRES_PASSWORD"] == expected_postgres_password
+        assert (
+            services["compose-postgres-secret-check"]["environment"]["POSTGRES_PASSWORD"] == expected_postgres_password
+        )
 
 
 def test_legacy_compose_rollback_uses_env_file_default_after_generator_migration(tmp_path: Path) -> None:

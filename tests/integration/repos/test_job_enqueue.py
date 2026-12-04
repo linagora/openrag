@@ -218,7 +218,7 @@ async def test_enqueue_refuses_incompatible_fence(postgres_store, submission, ki
     assert await _file_count(postgres_store, submission.user_id) == 0
 
 
-async def test_replacement_queues_behind_index_holder_without_reserving_quota(postgres_store, submission):
+async def test_replacement_queues_behind_unreserved_index_holder_and_reserves_quota(postgres_store, submission):
     await postgres_store.file_fence_repo.acquire(
         partition=submission.partition,
         file_id=submission.file_id,
@@ -228,7 +228,8 @@ async def test_replacement_queues_behind_index_holder_without_reserving_quota(po
     )
     row = await postgres_store.job_repo.enqueue(submission, default_quota=-1, replace=True)
     assert row.status == "QUEUED"
-    assert await _reservations(postgres_store, submission.user_id) == 0
+    assert await _reservations(postgres_store, submission.user_id) == 1
+    assert await _file_count(postgres_store, submission.user_id) == 1
     fence = await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id)
     assert fence.holder_id == "other"
 

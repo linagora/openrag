@@ -198,7 +198,7 @@ def test_build_indexer_pool_uses_current_protocol_dispatcher_name(
     opts = options_calls[0]
     # A protocol-specific name prevents a rolling deployment from attaching to
     # a detached actor that still runs the previous claim implementation.
-    assert opts["name"] == "IndexerPoolDispatcher-v22"
+    assert opts["name"] == "IndexerPoolDispatcher-v23"
     assert opts["namespace"] == "openrag"
     assert opts["get_if_exists"] is True
     assert opts["lifetime"] == "detached"
@@ -239,9 +239,9 @@ def test_indexer_pool_actor_spawns_pool_size_detached_workers(
     # One detached worker actor per pool_size slot, each capped at max_tasks_per_worker.
     assert len(pool._workers) == 3
     assert {c["name"] for c in calls} == {
-        "IndexerWorker-v22-0",
-        "IndexerWorker-v22-1",
-        "IndexerWorker-v22-2",
+        "IndexerWorker-v23-0",
+        "IndexerWorker-v23-1",
+        "IndexerWorker-v23-2",
     }
     for c in calls:
         assert c["lifetime"] == "detached"
@@ -1371,7 +1371,7 @@ async def test_pool_drain_rejects_new_work_and_reports_accepted_work(monkeypatch
     await pool.submit(task_id="accepted-before-drain")
 
     assert await pool.begin_drain() == {
-        "protocol_version": "v22",
+        "protocol_version": "v23",
         "accepting_tasks": False,
         "inflight_jobs": 1,
         "worker_names": ["test-worker-0"],
@@ -1404,7 +1404,7 @@ async def test_pool_drain_rejects_new_work_and_reports_accepted_work(monkeypatch
 
     await _settle_pool_release_tasks(pool, worker.futures[0])
     assert await pool.status() == {
-        "protocol_version": "v22",
+        "protocol_version": "v23",
         "accepting_tasks": False,
         "inflight_jobs": 0,
         "worker_names": ["test-worker-0"],
@@ -1439,7 +1439,7 @@ async def test_pool_abort_drain_restores_acceptance() -> None:
         await pool.submit(task_id="rejected-while-draining")
 
     assert await pool.abort_drain() == {
-        "protocol_version": "v22",
+        "protocol_version": "v23",
         "accepting_tasks": True,
         "inflight_jobs": 0,
         "worker_names": ["test-worker-0"],
@@ -1454,7 +1454,7 @@ async def test_pool_abort_drain_restores_acceptance() -> None:
 async def test_pool_reports_current_protocol_version() -> None:
     pool = _bare_pool([_FakeWorker()])
 
-    assert await pool.protocol_version() == "v22"
+    assert await pool.protocol_version() == "v23"
 
 
 @pytest.mark.asyncio
@@ -2769,7 +2769,8 @@ async def test_preflight_failure_sends_the_error_callback_and_sets_failed(tmp_pa
     mark_failed.assert_awaited_once()
     assert mark_failed.await_args.kwargs["task_description"] == "set_failed_if_not_cancelled(t)"
     callback.assert_awaited_once_with(
-        "https://cozy.example.com/ai/index/status", "p", "f", "error", metadata, callback_token="jwt"
+        "https://cozy.example.com/ai/index/status", "p", "f", "error", metadata,
+        callback_token="jwt", error_code="unexpected", retryable=False
     )
 
 
@@ -3636,6 +3637,69 @@ async def test_pool_renews_the_file_fence_until_the_task_settles_then_releases_i
 
 
 @pytest.mark.asyncio
+async def test_pool_queue_fence_renewal_is_attempt_scoped_and_not_released_outside_settlement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import services.workers.indexer_pool as module
+
+    worker = _FakeWorker()
+    pool = _bare_pool([worker])
+    store = _fence_store()
+    renewed = asyncio.Event()
+    store.file_fence_repo.renew_all.side_effect = lambda *_args, **_kwargs: renewed.set() or 1
+    pool._claim_store = store
+    monkeypatch.setattr(module, "FILE_FENCE_RENEW_INTERVAL_SECONDS", 0.001)
+
+    await pool.submit(
+        task_id="queue-task",
+        partition="tenant-a",
+        metadata={"file_id": "file-1"},
+        fence_holder_id="queue-task",
+        queue_attempt=4,
+        queue_owner="claim-owner",
+    )
+    await asyncio.wait_for(renewed.wait(), timeout=1)
+    await _settle_pool_release_tasks(pool, worker.futures[0])
+
+    assert store.file_fence_repo.renew_all.await_args.args[0] == [
+        ("tenant-a", "file-1", "queue-task", 4, "claim-owner")
+    ]
+    store.file_fence_repo.release.assert_not_awaited()
+    assert pool._held_fences == {}
+
+
+@pytest.mark.asyncio
+async def test_rejected_queue_submission_updates_task_state_only_after_durable_settlement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import services.workers.indexer_pool as module
+
+    async def invoke(submit, **_kwargs):
+        return await submit()
+
+    monkeypatch.setattr(module, "retry_idempotent_ray_actor_method", invoke)
+    pool = _bare_pool([])
+    state_failure = pool._task_state_manager.finish_rejected_submission.remote
+    store = SimpleNamespace(job_repo=SimpleNamespace(settle_job=AsyncMock(return_value=False)))
+    pool._claim_store = store
+
+    await pool._finish_rejected_submission("queue-task", queue_attempt=2, queue_owner="stale-owner")
+
+    store.job_repo.settle_job.assert_awaited_once_with(
+        job_id="queue-task",
+        attempt=2,
+        owner="stale-owner",
+        status="FAILED",
+        error=module._REJECTED_SUBMISSION_ERROR,
+    )
+    state_failure.assert_not_awaited()
+
+    store.job_repo.settle_job.return_value = True
+    await pool._finish_rejected_submission("queue-task", queue_attempt=2, queue_owner="current-owner")
+    state_failure.assert_awaited_once_with("queue-task")
+
+
+@pytest.mark.asyncio
 async def test_pool_without_a_fence_holder_neither_renews_nor_releases() -> None:
     worker = _FakeWorker()
     pool = _bare_pool([worker])
@@ -3703,3 +3767,83 @@ async def test_preflight_failure_frees_the_file_before_reporting_it(tmp_path, mo
 
     assert events[:2] == ["released", "reported"]
     assert worker.released == [{"partition": "p", "file_id": "f", "holder_id": "t"}]
+
+
+@pytest.mark.asyncio
+async def test_stale_worker_ref_timeout_is_rejected_by_durable_settlement(tmp_path, monkeypatch) -> None:
+    import services.workers.indexer_pool as module
+
+    worker = _RecordingWorker()
+    worker.settle_queue_job = AsyncMock(return_value=False)
+    actor = _bare_worker_actor(save_uploaded_files=True, worker=worker)
+    actor._task_state_manager.get_object_ref.remote.return_value = None
+    monkeypatch.setattr(module, "_WORKER_REF_REGISTRATION_TIMEOUT_SECONDS", 0)
+    callback = AsyncMock()
+    monkeypatch.setattr(module, "send_indexing_callback", callback)
+
+    path = tmp_path / "doc.txt"
+    path.write_text("test")
+    with pytest.raises(RuntimeError, match=module._MISSING_WORKER_REF_ERROR):
+        await actor.process_file(
+            task_id="queue-job",
+            path=str(path),
+            partition="p",
+            metadata={"file_id": "f"},
+            fence_holder_id="queue-job",
+            queue_attempt=1,
+            queue_owner="expired-owner",
+        )
+
+    receipt = worker.settle_queue_job.await_args.kwargs
+    assert (receipt["job_id"], receipt["attempt"], receipt["owner"], receipt["status"]) == (
+        "queue-job",
+        1,
+        "expired-owner",
+        "FAILED",
+    )
+    actor._task_state_manager.set_failed_if_not_cancelled.remote.assert_not_called()
+    callback.assert_not_called()
+    assert worker.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_lost_worker_lease_after_catalog_commit_leaves_claim_for_recovery(tmp_path, monkeypatch) -> None:
+    import services.workers.indexer_pool as module
+    from services.workers.worker_lease import WorkerLeaseLostError
+
+    async def lose_lease(_task_state_manager, _task_id, *, started, **_kwargs):
+        started.set()
+        raise WorkerLeaseLostError("lease lost")
+
+    monkeypatch.setattr(module, "keep_worker_lease", lose_lease)
+    worker = _RecordingWorker(error=asyncio.CancelledError())
+    worker.queue_catalog_write_committed = AsyncMock(return_value=True)
+    worker.settle_queue_job = AsyncMock()
+    actor = _bare_worker_actor(save_uploaded_files=True, worker=worker)
+    actor._await_worker_ref_registration = AsyncMock(return_value=None)
+    callback = AsyncMock()
+    monkeypatch.setattr(module, "send_indexing_callback", callback)
+    monkeypatch.setattr(module, "worker_lease_loss", lambda _lease: WorkerLeaseLostError("lease lost"))
+
+    path = tmp_path / "doc.txt"
+    path.write_text("indexed")
+    with pytest.raises(WorkerLeaseLostError, match="lease lost"):
+        await actor.process_file(
+            task_id="committed-queue-job",
+            path=str(path),
+            partition="tenant-a",
+            metadata={"file_id": "file-1"},
+            fence_holder_id="committed-queue-job",
+            queue_attempt=1,
+            queue_owner="worker-a",
+        )
+
+    worker.queue_catalog_write_committed.assert_awaited_once_with(
+        job_id="committed-queue-job",
+        partition="tenant-a",
+        file_id="file-1",
+        attempt=1,
+        owner="worker-a",
+    )
+    worker.settle_queue_job.assert_not_awaited()
+    callback.assert_not_awaited()

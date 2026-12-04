@@ -270,6 +270,12 @@ files = Table(
     # A retry can recognize the catalog row committed by its own job.
     Column("indexed_by_job", Text, nullable=True),
     Column("chunk_count", Integer, nullable=True),
+    # Durable proof that a queue job committed this exact catalog revision.
+    Column("indexed_by_attempt", Integer, nullable=True),
+    Column("indexed_topic_tags", JSONB, nullable=True),
+    # Queue vectors are hidden until publication completes; terminal recovery
+    # keeps older visible vectors until the committed revision is published.
+    Column("indexed_published", Boolean, server_default=text("true"), nullable=False),
     Column(
         "indexed_at",
         DateTime(timezone=True),
@@ -278,6 +284,11 @@ files = Table(
     ),
     UniqueConstraint("file_id", "partition_name", name="uix_file_id_partition"),
     CheckConstraint("chunk_count >= 0", name="ck_files_chunk_count_non_negative"),
+    CheckConstraint(
+        "(indexed_by_job IS NULL) = (indexed_by_attempt IS NULL) AND "
+        "(indexed_by_attempt IS NULL OR indexed_by_attempt > 0)",
+        name="ck_files_queue_commit_marker_pair",
+    ),
     Index("ix_partition_file", "partition_name", "file_id"),
     Index("ix_relationship_partition", "relationship_id", "partition_name"),
     Index("ix_parent_partition", "parent_id", "partition_name"),
@@ -295,6 +306,13 @@ files = Table(
         "ix_files_embedder_vector_field",
         text("(indexation_config->>'embedder_vector_field')"),
         postgresql_where=text("indexation_config->>'embedder_vector_field' IS NOT NULL"),
+    ),
+    Index(
+        "ix_files_queue_publication_pending",
+        "indexed_by_job",
+        "partition_name",
+        "file_id",
+        postgresql_where=text("indexed_by_job IS NOT NULL AND indexed_published = false"),
     ),
 )
 
@@ -359,6 +377,31 @@ file_fences = Table(
 )
 
 
+# A catalog replacement can commit before its old Milvus rows are deleted. Keep
+# that exact deletion target durable so a later queue attempt can replay it.
+# This table intentionally has no FK to files/jobs: both may be deleted before
+# a transient Milvus outage is repaired.
+queue_vector_cleanups = Table(
+    "queue_vector_cleanups",
+    metadata,
+    Column("id", BigInteger, primary_key=True, autoincrement=True),
+    Column("job_id", String, nullable=False),
+    Column("attempt", Integer, nullable=False),
+    Column("partition_name", String, nullable=False),
+    Column("file_id", String, nullable=False),
+    Column("collection_name", String, nullable=False),
+    Column("chunk_ids", JSONB, nullable=False),
+    Column("created_at", DateTime(timezone=True), server_default=text("now()"), nullable=False),
+    UniqueConstraint("job_id", "attempt", name="uq_queue_vector_cleanups_job_attempt"),
+    CheckConstraint("attempt > 0", name="ck_queue_vector_cleanups_attempt_positive"),
+    CheckConstraint(
+        "jsonb_typeof(chunk_ids) = 'array' AND jsonb_array_length(chunk_ids) > 0",
+        name="ck_queue_vector_cleanups_chunk_ids",
+    ),
+    Index("ix_queue_vector_cleanups_file", "partition_name", "file_id", "id"),
+)
+
+
 _JOB_STATUS_CHECK = "status IN ({})".format(",".join(f"'{status.value}'" for status in DocumentStatus))
 
 
@@ -398,8 +441,21 @@ jobs = Table(
     # A null lane identifies a Ray job, including rows from before the queue.
     Column("lane", Text),
     Column("payload", JSONB),
+    # Recovery failures need a durable callback because the worker that held
+    # the original URL and token may already be gone.
+    Column("queue_callback_state", Text),
+    Column("queue_callback_attempts", Integer, server_default=text("0"), nullable=False),
+    Column("queue_callback_available_at", DateTime(timezone=True), server_default=text("now()"), nullable=False),
+    Column("queue_callback_lease_owner", Text),
+    Column("queue_callback_lease_expires_at", DateTime(timezone=True)),
     Column("object_key", Text),
     Column("attempt", Integer, server_default=text("0"), nullable=False),
+    Column("failures", Integer, server_default=text("0"), nullable=False),
+    Column("first_failed_at", DateTime(timezone=True)),
+    Column("run_alone", Boolean, server_default=text("false"), nullable=False),
+    Column("error_code", Text),
+    Column("claimed_at", DateTime(timezone=True)),
+    Column("retries_used", Integer, server_default=text("0"), nullable=False),
     Column("max_attempts", Integer, server_default=text("3"), nullable=False),
     Column("lease_owner", Text),
     Column("lease_expires_at", DateTime(timezone=True)),
@@ -429,6 +485,10 @@ jobs = Table(
     ),
     CheckConstraint("attempt >= 0", name="ck_jobs_attempt"),
     CheckConstraint("max_attempts >= 1", name="ck_jobs_max_attempts"),
+    CheckConstraint(
+        "queue_callback_state IS NULL OR queue_callback_state IN ('PENDING', 'DELIVERED', 'ABANDONED')",
+        name="ck_jobs_queue_callback_state",
+    ),
     # Queue views filter by status and order by recency.
     Index("ix_jobs_status_created_at", "status", "created_at"),
     # Per-user task listing, which filters on user_id and often on status too.
@@ -450,9 +510,22 @@ jobs = Table(
         postgresql_where=text("status = 'QUEUED'"),
     ),
     Index(
+        "ix_jobs_queue_running_partition",
+        "lane",
+        "partition",
+        postgresql_where=text("status = 'SERIALIZING' AND lane IS NOT NULL"),
+    ),
+    Index("ix_jobs_queue_partition_turn", "lane", "partition", text("claimed_at DESC")),
+    Index(
         "ix_jobs_queue_running_user",
         "user_id",
         postgresql_where=text("status = 'SERIALIZING' AND lane IS NOT NULL"),
+    ),
+    Index(
+        "ix_jobs_queue_callback_due",
+        "queue_callback_available_at",
+        "id",
+        postgresql_where=text("queue_callback_state = 'PENDING'"),
     ),
     # Retention sweeps terminal rows by settle time, which is
     # ``COALESCE(completed_at, created_at)``: a row whose terminal write raced a
@@ -765,6 +838,7 @@ __all__ = [
     "partitions",
     "partition_embedder_swaps",
     "files",
+    "queue_vector_cleanups",
     "users",
     "oidc_sessions",
     "partition_memberships",

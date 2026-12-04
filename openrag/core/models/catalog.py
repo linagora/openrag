@@ -162,7 +162,13 @@ class IndexationJob(BaseModel):
     object_key: str | None = None
     payload: dict[str, Any] | None = Field(default=None, exclude=True)
     attempt: int = Field(default=0, ge=0)
+    failures: int = Field(default=0, ge=0)
+    first_failed_at: datetime | None = None
+    run_alone: bool = False
+    error_code: str | None = None
+    claimed_at: datetime | None = None
     max_attempts: int = Field(default=3, ge=1)
+    retries_used: int = Field(default=0, ge=0)
     lease_owner: str | None = None
     lease_expires_at: datetime | None = None
     heartbeat_at: datetime | None = None

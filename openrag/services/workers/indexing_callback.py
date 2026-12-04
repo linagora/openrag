@@ -63,7 +63,10 @@ async def send_indexing_callback(
     status: str,
     metadata: dict[str, Any] | None = None,
     callback_token: str | None = None,
-) -> None:
+    idempotency_key: str | None = None,
+    error_code: str | None = None,
+    retryable: bool | None = None,
+) -> bool:
     """POST the indexing outcome to *callback_url*.
 
     Body: ``{"partition", "file_id", "status": "success"|"error",
@@ -71,10 +74,12 @@ async def send_indexing_callback(
 
     *callback_token* is sent as ``Authorization: Bearer <token>``. No-op when
     *callback_url* is ``None``. Any network or HTTP error is logged and
-    swallowed so the caller's outcome is unaffected.
+    swallowed so the caller's outcome is unaffected. Returns ``False`` only
+    when an otherwise valid callback could not be delivered, allowing durable
+    recovery callers to retry it.
     """
     if not callback_url:
-        return
+        return True
 
     try:
         parsed = urlparse(callback_url)
@@ -92,7 +97,7 @@ async def send_indexing_callback(
             status=status,
             error=str(exc),
         )
-        return
+        return True
 
     # Re-checked here, not just in the router: a direct caller bypasses that.
     if not is_safe_url(callback_url, allow_private_hosts=_allow_private_callback_urls()):
@@ -103,7 +108,7 @@ async def send_indexing_callback(
             file_id=file_id,
             status=status,
         )
-        return
+        return True
 
     metadata = metadata or {}
     echoed_metadata = {key: value for key, value in metadata.items() if key not in UPLOAD_METADATA_SERVER_KEYS}
@@ -114,14 +119,22 @@ async def send_indexing_callback(
         "status": status,
         "metadata": echoed_metadata,
     }
+    if status == "error":
+        if error_code is not None:
+            payload["error_code"] = error_code
+        if retryable is not None:
+            payload["retryable"] = retryable
 
     # Header only — a query-string token would land in the target's access logs.
     headers = {"Authorization": f"Bearer {callback_token}"} if callback_token else {}
+    if idempotency_key:
+        headers["Idempotency-Key"] = idempotency_key
 
     try:
         async with asyncio.timeout(_CALLBACK_TIMEOUT), httpx.AsyncClient(timeout=_TIMEOUT) as client:
             response = await client.post(callback_url, json=payload, headers=headers)
             response.raise_for_status()
+        return True
     except Exception as exc:
         error_message = f"{type(exc).__name__}: {exc}"
         for secret in url_secrets:
@@ -152,3 +165,4 @@ async def send_indexing_callback(
             status=status,
             error=error_message,
         )
+        return False

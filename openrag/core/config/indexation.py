@@ -174,6 +174,11 @@ class MimetypesConfig(ConfigMixin):
 
 
 class LoaderConfig(ConfigMixin):
+    # Maximum time a queue job waits on a dependency outage before becoming
+    # terminal. The queue reads the same environment variable directly so API
+    # and worker processes share the value even when the queue adapter is built
+    # without the full loader configuration.
+    dependency_retry_budget: int = Field(default=24 * 60 * 60, ge=1)
     csv_batch_size: int = Field(default=10_000, gt=0, strict=True)
     csv_delimiter: str | None = Field(default=None, min_length=1, max_length=1)
     xlsx_batch_size: int = Field(default=10_000, gt=0, strict=True)

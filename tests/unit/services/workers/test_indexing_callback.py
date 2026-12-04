@@ -50,7 +50,7 @@ async def test_success_callback_echoes_caller_metadata_verbatim(captured_body: d
     module has no opinion on its name or shape."""
     doc_rev = "3-a1b2C3d4E5f6/g7+h8=="
 
-    await send_indexing_callback(
+    delivered = await send_indexing_callback(
         "https://cozy.example.com/rag/callback",
         "alice.mycozy.cloud",
         "file-123",
@@ -58,6 +58,7 @@ async def test_success_callback_echoes_caller_metadata_verbatim(captured_body: d
         {"doc_rev": doc_rev, "datetime": "2026-01-01T00:00:00Z", "doctype": "io.cozy.files"},
     )
 
+    assert delivered is True
     body = captured_body["body"]
     assert body["partition"] == "alice.mycozy.cloud"
     assert body["file_id"] == "file-123"
@@ -70,8 +71,22 @@ async def test_success_callback_echoes_caller_metadata_verbatim(captured_body: d
 
 
 @pytest.mark.asyncio
+async def test_callback_delivery_reports_success_and_sends_idempotency_key(captured_request: dict) -> None:
+    delivered = await send_indexing_callback(
+        "https://cozy.example.com/rag/callback",
+        "p",
+        "f1",
+        "error",
+        idempotency_key="queue-job-terminal:job-1",
+    )
+
+    assert delivered is True
+    assert captured_request["request"].headers["Idempotency-Key"] == "queue-job-terminal:job-1"
+
+
+@pytest.mark.asyncio
 async def test_error_callback_uses_error_status_and_echoes_metadata(captured_body: dict) -> None:
-    await send_indexing_callback(
+    delivered = await send_indexing_callback(
         "https://cozy.example.com/rag/callback",
         "p",
         "f1",
@@ -82,6 +97,7 @@ async def test_error_callback_uses_error_status_and_echoes_metadata(captured_bod
     body = captured_body["body"]
     assert body["status"] == "error"
     assert body["metadata"] == {"doc_rev": "deadbeef"}
+    assert delivered is True
 
 
 @pytest.mark.asyncio
@@ -207,13 +223,14 @@ async def test_callback_failure_is_swallowed(monkeypatch: pytest.MonkeyPatch) ->
     _patch_async_client(monkeypatch, handler)
 
     # Must not raise even though the remote endpoint returns an error.
-    await send_indexing_callback(
+    delivered = await send_indexing_callback(
         "https://cozy.example.com/rag/callback",
         "p",
         "f1",
         "success",
         {"doc_rev": "abc"},
     )
+    assert delivered is False
 
 
 @pytest.mark.asyncio

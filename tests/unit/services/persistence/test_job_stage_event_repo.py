@@ -121,7 +121,7 @@ async def test_stage_writer_locks_the_task_row_before_reading_event_coverage(mon
 
         async def fetchrow(self, query: str, *args: object):
             calls.append(("fetchrow", query, args))
-            return {"id": args[0]}
+            return {"id": args[0], "lane": None}
 
         async def execute(self, query: str, *args: object):
             calls.append(("execute", query, args))
@@ -162,9 +162,10 @@ async def test_stage_writer_locks_the_task_row_before_reading_event_coverage(mon
 
     await repo.write_stage_progress(events=[], summaries=[summary])
 
-    assert calls[0][0] == "fetchrow"
-    assert "SELECT id FROM jobs WHERE id = $1 FOR UPDATE" in calls[0][1]
-    assert calls[0][2] == (task_id,)
+    assert calls[0] == ("fetchrow", "SELECT partition, file_id, lane FROM jobs WHERE id = $1", (task_id,))
+    assert calls[1][0] == "fetchrow"
+    assert "FROM jobs WHERE id = $1 FOR UPDATE" in calls[1][1]
+    assert calls[1][2] == (task_id,)
 
 
 @pytest.mark.asyncio
@@ -198,7 +199,7 @@ async def test_permanent_task_error_does_not_roll_back_other_task_writes(monkeyp
             return _Transaction()
 
         async def fetchrow(self, _query: str, *args: object):
-            return {"id": args[0]}
+            return {"id": args[0], "lane": None}
 
         async def execute(self, _query: str, *_args: object):
             return "UPDATE 1"

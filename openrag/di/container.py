@@ -79,6 +79,7 @@ if TYPE_CHECKING:
     from services.orchestrators.user_service import UserService
     from services.orchestrators.workspace_service import WorkspaceService
     from services.storage.originals import OriginalsCleaner
+    from services.workers.queue_sweeper import QueueSweeper
 
 
 logger = get_logger()
@@ -97,6 +98,16 @@ class ServiceContainer:
         from di.readiness import create_readiness_service
 
         return create_readiness_service(self)
+
+    def create_queue_sweeper(self) -> QueueSweeper:
+        from services.workers.queue_sweeper import QueueSweeper
+
+        return QueueSweeper(
+            self.job_repo,
+            document_repo=self.document_repo,
+            vector_store=self.vector_store,
+            collection=self._require_settings().vectordb.collection_name,
+        )
 
     def __init__(self, settings: Settings | None = None) -> None:
         register_embedders()

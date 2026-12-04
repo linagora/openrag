@@ -247,6 +247,11 @@ async def lifespan(app: FastAPI):
     # degraded boot keeps di.providers serving the intended 503.
     logger.info("Startup: registering process container", available=getattr(app.state, "container", None) is not None)
     set_container(getattr(app.state, "container", None))
+    queue_sweeper = None
+    if container is not None:
+        queue_sweeper = container.create_queue_sweeper()
+        await queue_sweeper.start()
+    app.state.queue_sweeper = queue_sweeper
     # Prometheus only shows "403 Forbidden" on its targets page; name the
     # fix here so an empty Grafana is diagnosed from the API log.
     metrics_notice = describe_metrics_access(settings.server)
@@ -258,6 +263,8 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        if queue_sweeper is not None:
+            await queue_sweeper.close()
         live = getattr(app.state, "container", None)
         if live is not None:
             try:
