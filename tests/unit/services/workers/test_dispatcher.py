@@ -4009,6 +4009,24 @@ async def test_a_copy_of_a_file_with_no_original_keeps_its_source(memory_object_
     assert all("source" not in entity for entity in vector_store.insert_entities.call_args.args[0])
 
 
+@pytest.mark.asyncio
+async def test_a_copy_of_an_upload_not_kept_names_it_and_keeps_no_original(memory_object_store) -> None:
+    # SAVE_UPLOADED_FILES=false: the source's upload goes once its job ends,
+    # and a copy made just before must not keep one for good.
+    document_repo, vector_store = _document_repo(), _vector_store()
+    upload = object_keys.upload_key(object_keys.new_upload_id(), ".pdf")
+    source_key = await _source_row(memory_object_store, document_repo, key=upload)
+
+    await _copy_into_tenant_b(
+        _copying_dispatcher(memory_object_store, document_repo=document_repo, vector_store=vector_store)
+    )
+
+    assert set(memory_object_store.objects) == {source_key}
+    copy_row = document_repo.add_file_to_partition.call_args.kwargs["file_metadata"]
+    assert copy_row["source"] == memory_object_store.source_for(source_key)
+    assert all("source" not in entity for entity in vector_store.insert_entities.call_args.args[0])
+
+
 # What the catalog raises once it has rolled its transaction back, or before
 # one began: a row write that fails so has written nothing.
 _CATALOG_WROTE_NOTHING = {

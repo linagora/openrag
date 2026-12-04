@@ -1050,9 +1050,10 @@ class WorkerDispatcher(IndexingDispatcher):
         """Copy the source file's original to the copy's own key, and return that key.
 
         ``None`` when there is nothing to copy: no store, a ``source`` the
-        store doesn't keep (a row from an older ``DATA_DIR``), or an original
-        already gone (deleted once indexed with ``SAVE_UPLOADED_FILES=false``).
-        The copy then keeps its source's ``source``, as copies always did.
+        store doesn't keep (a row from an older ``DATA_DIR``), an upload
+        stored with ``SAVE_UPLOADED_FILES=false`` (deleted once indexed, gone
+        or about to be), or an original already gone. The copy then keeps its
+        source's ``source``, as copies always did.
         A target partition or file id too long for a key is refused (400)
         before anything is written.
         """
@@ -1063,7 +1064,7 @@ class WorkerDispatcher(IndexingDispatcher):
         # a key is refused even when there is no original to copy.
         object_keys.original_key(partition, file_id, object_keys.new_upload_id())
         source_key = store.key_for_source(source) if isinstance(source, str) else None
-        if source_key is None:
+        if source_key is None or object_keys.parse_key(source_key).prefix == object_keys.UPLOADS:
             return None
         key = object_keys.original_key(
             partition, file_id, object_keys.new_upload_id(), object_keys.suffix_of(source_key)

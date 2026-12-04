@@ -54,10 +54,11 @@ A partition name or file id longer than 191 bytes is now refused with `400` at
 upload, copy and `index_url`: it cannot be stored under its own directory.
 
 A copy of a file gets its own original, so deleting either no longer takes the
-other's. It is made from the source's original when the copy starts: if there is
-none then (the file was indexed with `SAVE_UPLOADED_FILES=false`, or is being
-deleted at that moment), the copy names its source's, as copies did before, and
-`/static` answers `404` for it.
+other's. It is made from the source's original when the copy starts. A copy of a
+file uploaded with `SAVE_UPLOADED_FILES=false`, whose upload is deleted once
+indexed, gets none, and neither does one that starts while its source is being
+deleted: the copy names its source's, as copies did before, and `/static` answers
+`404` for it once that is gone.
 
 `/static` serves the original the file's catalog row names, never the chunk's, so
 it now serves spreadsheets too: their chunks name only the file name, and
