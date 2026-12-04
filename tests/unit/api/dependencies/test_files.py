@@ -302,6 +302,42 @@ async def test_store_upload_keys_the_object_by_the_suffix_it_is_parsed_as(
     assert object_keys.parse_key(stored.key).suffix == suffix
 
 
+@pytest.mark.parametrize("keep_original", [True, False])
+@pytest.mark.parametrize(
+    ("filename", "mimetype", "suffix"),
+    [
+        # 150 Cyrillic letters: 300 bytes of UTF-8 for 150 characters.
+        ("Д" * 150 + ".pdf", None, ".pdf"),
+        # 4-byte characters.
+        ("\U0001f600" * 70 + ".docx", None, ".docx"),
+        # No suffix of its own: the mimetype's.
+        ("é" * 200, "application/pdf", ".pdf"),
+        # An unknown extension of 241 bytes.
+        ("a." + "x" * 240, "application/pdf", ".pdf"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_store_upload_stores_a_name_over_255_bytes(tmp_path: Path, keep_original, filename, mimetype, suffix):
+    """A file system refuses a name over 255 bytes. The stored name holds none of
+    the client's: the upload id and the suffix, so its markdown copy fits too."""
+    store = FsObjectStore(tmp_path / "data")
+
+    stored = await files_dep.store_upload(
+        UploadFile(file=io.BytesIO(b"content"), filename=filename),
+        store,
+        partition="docs",
+        file_id="f1",
+        keep_original=keep_original,
+        mimetype=mimetype,
+    )
+
+    assert Path(stored.source).read_bytes() == b"content"
+    assert Path(stored.source).name == object_keys.parse_key(stored.key).upload_id + suffix
+    # SAVE_MARKDOWN's copy, the stored name plus ``.md``.
+    await store.put_bytes(object_keys.markdown_sidecar_key(stored.key), b"parsed")
+    assert Path(f"{stored.source}.md").read_bytes() == b"parsed"
+
+
 @pytest.mark.asyncio
 async def test_store_upload_over_the_cap_is_413_and_stores_nothing(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("api.dependencies.files._max_upload_size_bytes", lambda: 8)

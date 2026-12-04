@@ -524,3 +524,24 @@ async def test_add_file_being_deleted_returns_409_and_removes_upload(tmp_path, m
     assert resp.status_code == 409
     assert resp.json()["detail"].startswith("[DOCUMENT_DELETE_IN_PROGRESS]")
     assert _stored(tmp_path) == []
+
+
+@pytest.mark.asyncio
+async def test_add_file_with_a_name_over_255_bytes_is_stored_and_keeps_its_name(tmp_path, monkeypatch):
+    """150 Cyrillic letters are 300 bytes, a name no file system takes. The file
+    is stored under its key; the task gets the client's name in full."""
+    name = "Д" * 150 + ".pdf"
+    service = _RecordingService()
+    app = _build_app(tmp_path, monkeypatch, content=b"%PDF-1", service=service, filename=name)
+    transport = httpx.ASGITransport(app=app)
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        resp = await client.post("/indexer/partition/p1/file/f1", data={"_": "1"})
+
+    assert resp.status_code == 201
+    (key,) = _stored(tmp_path)
+    (call,) = service.calls
+    assert call["file_path"] == str((tmp_path / "data").resolve() / key)
+    assert Path(call["file_path"]).name == object_keys.parse_key(key).upload_id + ".pdf"
+    assert call["original_filename"] == name
+    assert call["sanitized_filename"] == name
