@@ -18,8 +18,8 @@ from core.models.catalog import (
 )
 from core.observability.inference_metrics import DEFAULT_PROVIDER, set_provider_name
 from core.utils.error_summary import failure_reason_from_exception
-from core.utils.failure_kind import classify_failure
 from core.utils.exceptions import ConfigError, NotFoundError
+from core.utils.failure_kind import classify_failure
 from services.storage.originals import originals_cleaner_for
 from services.workers.failure_reporting import log_interrupted_failure, log_task_failure, submit_task_failure
 from services.workers.indexer_actor import IndexerWorker, _display_filename, delete_uploaded_file

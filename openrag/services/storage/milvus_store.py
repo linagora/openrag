@@ -58,9 +58,9 @@ from core.utils.exceptions import (
     VDBDeleteError,
     VDBError,
     VDBInsertError,
-    VDBUnavailableError,
     VDBSchemaMigrationRequiredError,
     VDBSearchError,
+    VDBUnavailableError,
 )
 from core.utils.logging import get_logger
 from core.vector_stores import VectorStore
