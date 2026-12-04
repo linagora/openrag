@@ -34,6 +34,39 @@ renders the Secret itself: a `POSTGRES_AUTO_CREATE_DB` in an `env.existingSecret
 in a secret from an external secrets operator replaces `autoCreateDatabase`
 unchecked.
 
+## OpenRAG UNRELEASED: where uploaded files are stored
+
+Uploads, `index_url` downloads and `extractText` files are stored under new
+directories of `DATA_DIR`: `originals/<partition>/<file id>/<upload id>.<ext>`
+for a file kept after indexing, `uploads/` with `SAVE_UPLOADED_FILES=false`, and
+`tmp/` for a file read once. The partition and file id are base64-encoded and the
+file name is an upload id: the name a user gave is in the catalog, and a download
+from `/static` still offers it for "Save as". Files uploaded before stay where they
+are and are served, copied and deleted as before, so nothing needs migrating.
+Rolling back keeps working: each new file's catalog row names its path, and the
+previous release offers it for "Save as" under its upload id.
+Only spreadsheets lose their download again: their chunks name only the file
+name, so the previous release's `/static` answers `404` for them, as it did before.
+
+Do not create `originals`, `uploads`, `tmp` or `legacy` at the top of `DATA_DIR`.
+
+A partition name or file id longer than 191 bytes is now refused with `400` at
+upload, copy and `index_url`: it cannot be stored under its own directory.
+
+A copy of a file gets its own original, so deleting either no longer takes the
+other's. It is made from the source's original when the copy starts: if there is
+none then (the file was indexed with `SAVE_UPLOADED_FILES=false`, or is being
+deleted at that moment), the copy names its source's, as copies did before, and
+`/static` answers `404` for it.
+
+`/static` serves the original the file's catalog row names, never the chunk's, so
+it now serves spreadsheets too: their chunks name only the file name, and
+`/static` answered `404` for them. A request for several byte ranges gets the
+whole file instead of a multipart answer, which was sent cut short; a single
+range, as media players send, is served as before.
+
+`scripts/find_orphan_originals.py` lists the files under the new directories too.
+
 ## OpenRAG 2.3.7: the reranker model revision
 
 On 2026-11-21, `Alibaba-NLP/gte-multilingual-reranker-base`, the default reranker
@@ -310,39 +343,6 @@ saved URL and provider still match.
 Existing embedder records with an explicit null `max_model_len` keep their
 previous truncation behavior. To inherit the deployment limit, remove that
 override through an acknowledged endpoint edit when indexed files depend on it.
-
-## UNRELEASED: where uploaded files are stored
-
-Uploads, `index_url` downloads and `extractText` files are stored under new
-directories of `DATA_DIR`: `originals/<partition>/<file id>/<upload id>.<ext>`
-for a file kept after indexing, `uploads/` with `SAVE_UPLOADED_FILES=false`, and
-`tmp/` for a file read once. The partition and file id are base64-encoded and the
-file name is an upload id: the name a user gave is in the catalog, and a download
-from `/static` still offers it for "Save as". Files uploaded before stay where they
-are and are served, copied and deleted as before, so nothing needs migrating.
-Rolling back keeps working: each new file's catalog row names its path, and the
-previous release offers it for "Save as" under its upload id.
-Only spreadsheets lose their download again: their chunks name only the file
-name, so the previous release's `/static` answers `404` for them, as it did before.
-
-Do not create `originals`, `uploads`, `tmp` or `legacy` at the top of `DATA_DIR`.
-
-A partition name or file id longer than 191 bytes is now refused with `400` at
-upload, copy and `index_url`: it cannot be stored under its own directory.
-
-A copy of a file gets its own original, so deleting either no longer takes the
-other's. It is made from the source's original when the copy starts: if there is
-none then (the file was indexed with `SAVE_UPLOADED_FILES=false`, or is being
-deleted at that moment), the copy names its source's, as copies did before, and
-`/static` answers `404` for it.
-
-`/static` serves the original the file's catalog row names, never the chunk's, so
-it now serves spreadsheets too: their chunks name only the file name, and
-`/static` answered `404` for them. A request for several byte ranges gets the
-whole file instead of a multipart answer, which was sent cut short; a single
-range, as media players send, is served as before.
-
-`scripts/find_orphan_originals.py` lists the files under the new directories too.
 
 ## OpenRAG 2.3.5 on a shared Ray cluster: stop indexing first
 
