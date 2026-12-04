@@ -2,7 +2,7 @@
 
 Orchestrates PresetRepository to maintain the named pipeline preset registry
 in the DB and in the in-memory config (Settings.presets). On first boot it
-seeds 6 default presets (3 indexation + 3 retrieval) so partitions resolve
+seeds 4 default presets (3 indexation + 1 retrieval) so partitions resolve
 without any admin intervention.
 
 When a preset is updated the service calls partition_service.load_partitions()
