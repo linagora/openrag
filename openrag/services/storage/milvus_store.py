@@ -62,6 +62,7 @@ from core.utils.exceptions import (
     VDBInsertError,
     VDBSchemaMigrationRequiredError,
     VDBSearchError,
+    VDBUnavailableError,
 )
 from core.utils.logging import get_logger
 from core.vector_stores import VectorStore
@@ -77,6 +78,8 @@ from pymilvus import (
     RRFRanker,
 )
 from pymilvus.client.entity_helper import convert_to_json
+from pymilvus.exceptions import ErrorCode
+from pymilvus.grpc_gen import common_pb2
 
 logger = get_logger()
 
@@ -698,6 +701,41 @@ def _fit_milvus_row_limits(
             limit=json_max_length,
             target_bytes=fit_target_bytes,
         ).warning("Chunk metadata over the Milvus limit; strings truncated.")
+
+
+_PYMILVUS_DEADLINE = re.compile(r"\[\w+\] Retry (?:timeout: |run out of )")
+
+#: Milvus's own code for an invalid input (pymilvus ``client/utils.py`` reads
+#: it so). The deadline message keeps the last try's code and drops its
+#: ``is_input_error`` flag, so the code is all that tells a refusal apart.
+_INPUT_REFUSAL_CODES = frozenset({1100})
+
+
+def _is_transient(exc: MilvusException) -> bool:
+    """Milvus refused the write for its rate limit, or the write's deadline ran out (#1536).
+
+    A rate-limited write carries ``ErrorCode.RATE_LIMIT`` (``compatible_code``
+    is the pre-2.4 field), as pymilvus itself tests it. pymilvus retries such a
+    write in place until the call's timeout, and once its deadline runs out it
+    raises a *new* ``MilvusException`` with the default code and its own
+    message, ``"[<func>] Retry timeout: <t>s"`` or ``"[<func>] Retry run out of
+    <n> retry times"``, possibly followed by ``", message=<last error>"``
+    (pymilvus 3.0.1, ``retry_on_rpc_failure``); its ``error_handler``
+    re-raises it ``from`` itself, so no cause tells the deadline apart. The
+    match is anchored on that shape, the ``[<func>] `` prefix included, never
+    on the words elsewhere: a refusal of the input is answered at once, and
+    its message may quote the user's own text.
+
+    pymilvus checks its deadline before whether the last error is worth a
+    retry, and keeps that error's code: a write throttled until the deadline
+    whose last try was refused for its input carries the deadline message
+    and the refusal's code. The refusal decides.
+    """
+    if exc.code == ErrorCode.RATE_LIMIT or getattr(exc, "compatible_code", None) == common_pb2.RateLimit:
+        return True
+    if exc.code in _INPUT_REFUSAL_CODES:
+        return False
+    return _PYMILVUS_DEADLINE.match(getattr(exc, "message", "") or "") is not None
 
 
 class MilvusVectorStore(VectorStore):
@@ -1578,7 +1616,11 @@ class MilvusVectorStore(VectorStore):
                     )
                 )
             except MilvusException as e:
-                raise VDBInsertError(
+                # Milvus refusing the write for its rate limit, or pymilvus running
+                # out of time retrying it, is a dependency outage, not a bad write
+                # (#1536, IDX_03B_SPEC section 6): the classifier sees our class.
+                error_class = VDBUnavailableError if _is_transient(e) else VDBInsertError
+                raise error_class(
                     f"Milvus {operation} failed{where}: {e!s}",
                     collection_name=self._collection_name,
                 ) from e
@@ -2644,7 +2686,7 @@ class MilvusVectorStore(VectorStore):
             if rounded and await self._server_preserves_dynamic_int64():
                 rounded.clear()
         except MilvusException as e:
-            raise VDBInsertError(
+            raise (VDBUnavailableError if _is_transient(e) else VDBInsertError)(
                 f"Milvus partial upsert into `{field}` failed: {e!s}",
                 collection_name=self._collection_name,
             ) from e
@@ -2749,7 +2791,9 @@ class MilvusVectorStore(VectorStore):
         try:
             await asyncio.to_thread(self._client.flush, self._collection_name)
         except MilvusException as e:
-            raise VDBInsertError(f"Milvus flush failed: {e!s}", collection_name=self._collection_name) from e
+            raise (VDBUnavailableError if _is_transient(e) else VDBInsertError)(
+                f"Milvus flush failed: {e!s}", collection_name=self._collection_name
+            ) from e
         dimension = await self.vector_dimension(field)
         if not dimension:
             return
