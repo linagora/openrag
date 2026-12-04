@@ -18,9 +18,10 @@ split `$DC` into `docker compose`, so the commands below fail.
 The Helm chart now pins the bundled PostgreSQL image to PostgreSQL 18.7.0 by
 digest, instead of the bitnami sub-chart's `latest`
 (see [Bundled PostgreSQL image](/openrag/documentation/kubernetes/#bundled-postgresql-image)).
-The image reference changes, so the upgrade restarts the PostgreSQL pod. A
-release installed from chart 0.4.0 or later has a PostgreSQL 18 data directory
-and starts on the pinned image. To check before upgrading:
+The image reference changes, so the upgrade restarts the PostgreSQL pod, which
+starts only if its data directory is PostgreSQL 18. A release installed from chart
+0.4.0 or later with the default image has one, but an image override may have left
+an older major. To check before upgrading:
 
 ```sh
 kubectl exec -n <release namespace> <fullname>-postgresql-0 -- cat /bitnami/postgresql/data/PG_VERSION
