@@ -146,6 +146,23 @@ async def test_completions_pass_the_window_minus_the_output_budget(client, servi
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("max_tokens", [0, -1])
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/v1/chat/completions", {"model": "openrag-p", "messages": [{"role": "user", "content": "hello"}]}),
+        ("/v1/completions", {"model": "openrag-p", "prompt": "hello"}),
+    ],
+)
+async def test_a_nonpositive_max_tokens_is_refused_before_processing(client, service, path, body, max_tokens):
+    async with client:
+        response = await client.post(path, json={**body, "max_tokens": max_tokens})
+
+    assert response.status_code == 422
+    assert service.calls == {}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("entry_point", ["chat", "chat_stream", "complete"])
 async def test_budget_and_generation_use_the_same_model_after_cache_refresh(
     make_client, settings, monkeypatch, entry_point
@@ -303,6 +320,40 @@ async def test_over_budget_request_returns_413_before_processing(client, service
     assert "Request exceeds maximum token limit" in response.json()["detail"]
     assert "Requested output: 16384 tokens" in response.json()["detail"]
     assert not {"chat", "chat_stream", "complete"}.intersection(service.calls)
+
+
+_LARGER_OUTPUT = [
+    {"max_tokens": 1024, "max_completion_tokens": 4096},
+    {"max_tokens": 1024, "extra_body": {"max_tokens": 4096}},
+    {"max_tokens": 1024, "extra_body": {"max_completion_tokens": 4096}},
+]
+_LARGER_OUTPUT_IDS = ["max_completion_tokens", "extra_body.max_tokens", "extra_body.max_completion_tokens"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("output", _LARGER_OUTPUT, ids=_LARGER_OUTPUT_IDS)
+@pytest.mark.parametrize(("stream", "entry_point"), [(False, "chat"), (True, "chat_stream")])
+async def test_chat_context_leaves_room_for_the_largest_output_the_request_asks_for(
+    client, service, stream, entry_point, output
+):
+    """The preflight counts max_completion_tokens and extra_body; the context cut must too."""
+    body = {"model": "openrag-p", "messages": [{"role": "user", "content": "hello"}], "stream": stream, **output}
+    async with client:
+        response = await client.post("/v1/chat/completions", json=body)
+
+    assert response.status_code == 200
+    assert service.calls[entry_point]["max_prompt_tokens"] == WINDOW - 4096
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("output", _LARGER_OUTPUT, ids=_LARGER_OUTPUT_IDS)
+async def test_completion_context_leaves_room_for_the_largest_output_the_request_asks_for(client, service, output):
+    body = {"model": "openrag-p", "prompt": "hello", **output}
+    async with client:
+        response = await client.post("/v1/completions", json=body)
+
+    assert response.status_code == 200
+    assert service.calls["complete"]["max_prompt_tokens"] == WINDOW - 4096
 
 
 @pytest.mark.asyncio
