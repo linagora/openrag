@@ -97,7 +97,11 @@ _MISSING_WORKER_REF_ERROR = "Indexer worker did not receive a registered task re
 # v22: the API accepts .xls uploads, which an old worker would parse as text.
 # v23: error callbacks carry error_code and retryable (#1536); a detached v22
 # worker reused by name on an external Ray cluster would keep sending neither.
-_INDEXER_ACTOR_PROTOCOL_VERSION = "v23"
+# v24: workers read, delete and write uploads through the object store. A v23
+# worker reused by name deletes an upload not kept after indexing by its path,
+# leaving the store's hidden .meta file beside it, which the orphan scan never
+# lists.
+_INDEXER_ACTOR_PROTOCOL_VERSION = "v24"
 _INDEXER_POOL_DISPATCHER_ACTOR_NAME = f"IndexerPoolDispatcher-{_INDEXER_ACTOR_PROTOCOL_VERSION}"
 
 # Detached actors default to max_restarts=0, so one that dies — an OOM on a
