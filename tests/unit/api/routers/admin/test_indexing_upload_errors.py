@@ -54,6 +54,18 @@ class _FileDeletingService(_FakeIndexingService):
         )
 
 
+class _RecordingService(_FakeIndexingService):
+    """Records what the route hands the service, then refuses it like a duplicate."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.kwargs: dict = {}
+
+    async def add_file(self, **kwargs):
+        self.kwargs = kwargs
+        return await super().add_file(**kwargs)
+
+
 class _DispatchFailureService(_FakeIndexingService):
     async def add_file(self, **_kwargs):
         raise RuntimeError("dispatcher unavailable")
@@ -433,3 +445,23 @@ async def test_add_file_being_deleted_returns_409_and_removes_upload(tmp_path, m
     assert resp.status_code == 409
     assert resp.json()["detail"].startswith("[DOCUMENT_DELETE_IN_PROGRESS]")
     assert list((tmp_path / "data").iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_add_file_with_a_name_over_255_bytes_is_stored_not_a_500(tmp_path, monkeypatch):
+    """150 Cyrillic letters are 300 bytes: the file system refused the name with a 500 (#1532)."""
+    name = "Д" * 150 + ".pdf"
+    service = _RecordingService()
+    app = _build_app(tmp_path, monkeypatch, content=b"%PDF", service=service, filename=name)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        resp = await client.post("/indexer/partition/p1/file/f1", data={"_": "1"})
+
+    # Reached the service, which refuses it as a duplicate: the save itself succeeded.
+    assert resp.status_code == 409
+    stored = service.kwargs["file_path"].rsplit("/", 1)[-1]
+    assert len(stored.encode()) <= 252
+    assert stored.endswith(".pdf")
+    # The client's name is what the file is known by; only the stored name is cut.
+    assert service.kwargs["original_filename"] == name
+    assert service.kwargs["sanitized_filename"] == name
