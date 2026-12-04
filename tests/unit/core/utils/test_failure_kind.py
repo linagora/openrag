@@ -73,8 +73,9 @@ def _raised_from(outer: BaseException, cause: BaseException) -> BaseException:
         (OSError(errno.EHOSTUNREACH, "No route to host"), DEPENDENCY),
         (_raised_from(PostgresError("query failed"), ConnectionRefusedError()), DEPENDENCY),
         (_raised_from(PostgresError("query failed"), socket.gaierror(-2, "Name or service not known")), DEPENDENCY),
-        # Retryable: transient, not a known outage. On the Ray path, "transient".
-        (PostgresError("could not serialize access"), Failure("retryable", "transient", retryable=True)),
+        # A Postgres failure that is not a lost connection says nothing of a
+        # retry: "transient" comes with 3b's adapter audit and its docs.
+        (PostgresError("could not serialize access"), _fatal("unexpected")),
         # Not retryable.
         (ParseTimeoutError("parse timed out after 3600s for 'a.pdf'"), _fatal("parse_timeout")),
         (MemoryError("Marker parse of [p0-9] ran out of memory"), _fatal("parse_memory_limit")),

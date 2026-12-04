@@ -705,6 +705,11 @@ def _fit_milvus_row_limits(
 
 _PYMILVUS_DEADLINE = re.compile(r"\[\w+\] Retry (?:timeout: |run out of )")
 
+#: Milvus's own code for an invalid input (pymilvus ``client/utils.py`` reads
+#: it so). The deadline message keeps the last try's code and drops its
+#: ``is_input_error`` flag, so the code is all that tells a refusal apart.
+_INPUT_REFUSAL_CODES = frozenset({1100})
+
 
 def _is_transient(exc: MilvusException) -> bool:
     """Milvus refused the write for its rate limit, or the write's deadline ran out (#1536).
@@ -720,9 +725,16 @@ def _is_transient(exc: MilvusException) -> bool:
     match is anchored on that shape, the ``[<func>] `` prefix included, never
     on the words elsewhere: a refusal of the input is answered at once, and
     its message may quote the user's own text.
+
+    pymilvus checks its deadline before whether the last error is worth a
+    retry, and keeps that error's code: a write throttled until the deadline
+    whose last try was refused for its input carries the deadline message
+    and the refusal's code. The refusal decides.
     """
     if exc.code == ErrorCode.RATE_LIMIT or getattr(exc, "compatible_code", None) == common_pb2.RateLimit:
         return True
+    if exc.code in _INPUT_REFUSAL_CODES:
+        return False
     return _PYMILVUS_DEADLINE.match(getattr(exc, "message", "") or "") is not None
 
 

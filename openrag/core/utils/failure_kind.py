@@ -28,7 +28,6 @@ from core.utils.exceptions import (
     OpenRAGError,
     ParseTimeoutError,
     PartitionNotFoundError,
-    PostgresError,
     QuotaExceededError,
     ServiceUnavailableError,
     ValidationError,
@@ -48,7 +47,6 @@ FailureKind = Literal["dependency", "retryable", "fatal"]
 # Public API: the callback carries these. The list only grows; a code is never
 # renamed or reused (IDX_03B_SPEC, "Error codes and the callback").
 DEPENDENCY_UNAVAILABLE = "dependency_unavailable"
-TRANSIENT = "transient"
 PARSE_TIMEOUT = "parse_timeout"
 PARSE_MEMORY_LIMIT = "parse_memory_limit"
 NO_INDEXABLE_CONTENT = "no_indexable_content"
@@ -139,9 +137,6 @@ def _classify_one(error: BaseException) -> Failure | None:
         # A dead worker may have been killed by this very file; the Ray path
         # cannot run it alone to find out, so a resend is not known to be safe.
         return _UNEXPECTED
-    if isinstance(error, PostgresError):
-        lost_connection = any(_is_network_error(cause) for cause in _cause_chain(error))
-        return _DEPENDENCY if lost_connection else Failure("retryable", TRANSIENT, retryable=True)
     if isinstance(error, _DEPENDENCY_ERRORS):
         return _DEPENDENCY
     if isinstance(error, OpenRAGError) and error.status_code in RETRYABLE_STATUS_CODES:

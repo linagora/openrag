@@ -1734,6 +1734,13 @@ class TestWriteBatches:
             (MilvusException(code=1100, message="invalid field: Retry timeout: 120.0s"), False),
             # Starting with "[" is not enough: the "[<func>] " prefix must lead.
             (MilvusException(code=1100, message="[field] invalid: ] Retry timeout: 120.0s"), False),
+            # Throttled until the deadline, then refused for its input: pymilvus
+            # puts its deadline message on the refusal and keeps its code.
+            (
+                MilvusException(code=1100, message="[insert] Retry run out of 75 retry times, message=invalid field"),
+                False,
+            ),
+            (MilvusException(code=1100, message="[insert] Retry timeout: 120.0s, message=invalid field"), False),
         ],
     )
     async def test_a_write_refused_or_out_of_time_is_unavailable(
