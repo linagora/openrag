@@ -54,6 +54,8 @@ _TERMINAL_STATUSES = sorted(state.value for state in TERMINAL_TASK_STATES)
 _MAX_ERROR_CHARS = 8_000
 _MAX_STAGE_BATCH_EVENTS = 32
 _MAX_STAGE_HISTORY_PAGE = 200
+_CLAIM_CANDIDATE_WINDOW = 4
+_CLAIM_REFILL_CANDIDATE_WINDOW = 16
 _STAGE_EVENT_COLUMNS = (
     "event_id, task_id, attempt, sequence, invocation_id, stage_id, stage_rank, "
     "status, occurred_at, duration_ms, failure_effect"
@@ -218,6 +220,17 @@ class PgJobRepository(JobRepository):
                         retry_after=60,
                     )
 
+            partition_locked = await conn.fetchval(
+                "SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE",
+                job.partition,
+            )
+            if partition_locked is None:
+                raise OpenRAGError(
+                    "The requested partition does not exist.",
+                    code="PARTITION_NOT_FOUND",
+                    status_code=404,
+                )
+
             fence = await self._file_fence_repo.acquire(
                 partition=job.partition,
                 file_id=job.file_id,
@@ -351,6 +364,428 @@ class PgJobRepository(JobRepository):
                     if grant is FileSlotGrant.DENIED:
                         raise AuthError("The user has reached their file quota.", code="FILE_QUOTA_EXCEEDED")
             return self._row_to_job(row).model_copy(update={"payload": None})
+
+    async def claim_jobs(
+        self, *, lanes: Sequence[str], limit: int, owner: str, lease_seconds: int
+    ) -> list[IndexationJob]:
+        if lease_seconds <= 0:
+            raise ValueError("Queue claim lease_seconds must be positive.")
+        if limit <= 0 or not lanes:
+            return []
+        async with self.pool.acquire() as connection, connection.transaction():
+            await connection.execute("SET LOCAL jit = off")
+            claimed: list[IndexationJob] = []
+            selected_counts: dict[int | None, int] = {}
+            selected_ids: set[str] = set()
+            partition_lock_results: dict[str, bool] = {}
+            candidate_window = max(limit, _CLAIM_CANDIDATE_WINDOW)
+            refill_candidate_window = max(candidate_window, _CLAIM_REFILL_CANDIDATE_WINDOW)
+            candidate_sql = """
+                    WITH RECURSIVE requested_lanes AS MATERIALIZED (
+                        SELECT DISTINCT lane FROM unnest($1::text[]) AS requested(lane)
+                         WHERE NOT $4 OR lane = $5
+                    ),
+                    queued_users(lane, user_id) AS (
+                        SELECT requested.lane, first_user.user_id
+                          FROM requested_lanes requested
+                         CROSS JOIN LATERAL (
+                               SELECT j.user_id
+                                 FROM jobs j
+                                WHERE j.status = 'QUEUED' AND j.lane = requested.lane
+                                  AND j.user_id IS NOT NULL
+                                  AND (NOT $4 OR j.user_id = $6)
+                                ORDER BY j.user_id
+                                LIMIT 1
+                           ) first_user
+                        UNION ALL
+                        SELECT queued_users.lane, next_user.user_id
+                          FROM queued_users
+                         CROSS JOIN LATERAL (
+                               SELECT j.user_id
+                                 FROM jobs j
+                                WHERE j.status = 'QUEUED' AND j.lane = queued_users.lane
+                                  AND j.user_id > queued_users.user_id
+                                  AND NOT $4
+                                ORDER BY j.user_id
+                                LIMIT 1
+                           ) next_user
+                         WHERE NOT $4
+                    ),
+                    null_user_lanes AS MATERIALIZED (
+                        SELECT requested.lane
+                          FROM requested_lanes requested
+                         WHERE (NOT $4 OR $6 IS NULL)
+                           AND EXISTS (
+                               SELECT 1 FROM jobs j
+                                WHERE j.status = 'QUEUED' AND j.lane = requested.lane AND j.user_id IS NULL
+                           )
+                    ),
+                    running AS (
+                        SELECT j.user_id, count(*) AS count
+                          FROM jobs j
+                         WHERE j.lane IS NOT NULL AND j.lease_expires_at > clock_timestamp()
+                           AND j.status = 'SERIALIZING'
+                           AND NOT (j.id = ANY($3::text[]))
+                         GROUP BY j.user_id
+                    ),
+                    user_candidates AS (
+                        SELECT queued_users.lane, candidate.id, candidate.partition, candidate.file_id,
+                               candidate.user_id, candidate.priority, candidate.created_at,
+                               COALESCE(running.count, 0) AS running
+                          FROM queued_users
+                          LEFT JOIN running ON running.user_id = queued_users.user_id
+                         CROSS JOIN LATERAL (
+                               SELECT j.id, j.partition, j.file_id, j.user_id, j.priority, j.created_at
+                                 FROM jobs j
+                                WHERE queued_users.user_id IS NOT NULL
+                                  AND j.status = 'QUEUED' AND j.lane = queued_users.lane
+                                  AND j.user_id = queued_users.user_id AND j.available_at <= now()
+                                  AND NOT j.cancel_requested
+                                  AND EXISTS (
+                                      SELECT 1 FROM partitions p
+                                       WHERE p.partition = j.partition AND p.created_at <= j.created_at
+                                  )
+                                  AND ($7::integer IS NULL OR j.priority < $7 OR (
+                                      j.priority = $7 AND (j.created_at, j.id) > ($8::timestamptz, $9::text)
+                                  ))
+                                ORDER BY j.priority DESC, j.created_at, j.id
+                                LIMIT $2
+                           ) candidate
+                        UNION ALL
+                        SELECT null_user_lanes.lane, candidate.id, candidate.partition, candidate.file_id,
+                               candidate.user_id, candidate.priority, candidate.created_at,
+                               COALESCE(running.count, 0) AS running
+                          FROM null_user_lanes
+                          LEFT JOIN running ON running.user_id IS NULL
+                         CROSS JOIN LATERAL (
+                               SELECT j.id, j.partition, j.file_id, j.user_id, j.priority, j.created_at
+                                 FROM jobs j
+                                WHERE j.status = 'QUEUED' AND j.lane = null_user_lanes.lane
+                                  AND j.user_id IS NULL AND j.available_at <= now()
+                                  AND NOT j.cancel_requested
+                                  AND EXISTS (
+                                      SELECT 1 FROM partitions p
+                                       WHERE p.partition = j.partition AND p.created_at <= j.created_at
+                                  )
+                                  AND ($7::integer IS NULL OR j.priority < $7 OR (
+                                      j.priority = $7 AND (j.created_at, j.id) > ($8::timestamptz, $9::text)
+                                  ))
+                                ORDER BY j.priority DESC, j.created_at, j.id
+                                LIMIT $2
+                           ) candidate
+                    )
+                    SELECT lane, id, partition, file_id, user_id, priority, created_at, running
+                      FROM user_candidates
+                    ORDER BY lane, user_id NULLS FIRST, priority DESC, created_at, id
+            """
+            claim_sql = """
+                WITH fence_lock AS MATERIALIZED (
+                    SELECT holder_id, holder_kind, expires_at <= clock_timestamp() AS expired
+                      FROM file_fences
+                     WHERE partition_name = $3 AND file_id = $4
+                     FOR UPDATE SKIP LOCKED
+                ),
+                candidate_lock AS MATERIALIZED (
+                    SELECT j.id
+                      FROM jobs j
+                     WHERE j.id = $1 AND j.status = 'QUEUED' AND j.lane = ANY($2::text[])
+                       AND j.available_at <= now() AND NOT j.cancel_requested
+                       AND j.partition = $3 AND j.file_id = $4
+                       AND EXISTS (
+                           SELECT 1 FROM partitions p
+                            WHERE p.partition = j.partition AND p.created_at <= j.created_at
+                       )
+                       AND EXISTS (SELECT 1 FROM fence_lock)
+                     FOR UPDATE OF j SKIP LOCKED
+                ),
+                holder AS MATERIALIZED (
+                    SELECT old.id, old.status, old.lane
+                      FROM fence_lock fence
+                      JOIN jobs old ON old.id = fence.holder_id
+                     WHERE fence.holder_id <> $1
+                       AND EXISTS (SELECT 1 FROM candidate_lock)
+                ),
+                eligible AS MATERIALIZED (
+                    SELECT candidate.id
+                      FROM candidate_lock candidate
+                      CROSS JOIN fence_lock fence
+                      LEFT JOIN holder old ON TRUE
+                     WHERE fence.holder_id = candidate.id
+                        OR (fence.holder_kind = 'index' AND old.status = ANY($5::text[]))
+                       OR (fence.expired AND old.id IS NOT NULL AND NOT (
+                            old.lane IS NOT NULL AND old.status <> ALL($5::text[])
+                        ))
+                       OR (fence.expired AND old.id IS NULL AND $8::boolean)
+                ),
+                grant_time AS MATERIALIZED (
+                    SELECT clock_timestamp() AS granted_at
+                     WHERE EXISTS (SELECT 1 FROM eligible)
+                ),
+                claimed AS (
+                    UPDATE jobs j
+                       SET attempt = j.attempt + 1, status = 'SERIALIZING', lease_owner = $6,
+                           lease_expires_at = grant_time.granted_at + make_interval(secs => $7),
+                           heartbeat_at = grant_time.granted_at,
+                           started_at = COALESCE(j.started_at, grant_time.granted_at),
+                           updated_at = grant_time.granted_at
+                      FROM eligible, grant_time
+                     WHERE j.id = eligible.id AND j.status = 'QUEUED'
+                    RETURNING j.*
+                ),
+                fence_update AS (
+                    UPDATE file_fences f
+                       SET holder_kind = 'index', holder_id = claimed.id,
+                           acquired_at = claimed.heartbeat_at, expires_at = claimed.lease_expires_at
+                      FROM claimed
+                     WHERE f.partition_name = claimed.partition AND f.file_id = claimed.file_id
+                    RETURNING f.holder_id
+                ),
+                outcome AS MATERIALIZED (
+                    SELECT (SELECT count(*)::integer FROM fence_lock) AS fence_locked,
+                           (SELECT holder_id FROM fence_lock LIMIT 1) AS fence_holder_id,
+                           (SELECT expired FROM fence_lock LIMIT 1) AS fence_expired,
+                           EXISTS (
+                               SELECT 1 FROM file_fences WHERE partition_name = $3 AND file_id = $4
+                           ) AS fence_exists,
+                           (SELECT count(*)::integer FROM candidate_lock) AS job_locked,
+                           (SELECT count(*)::integer FROM fence_update) AS fence_updates
+                )
+                SELECT claimed.*, outcome.fence_locked, outcome.fence_holder_id, outcome.fence_expired, outcome.fence_exists,
+                       outcome.job_locked, outcome.fence_updates
+                  FROM (VALUES (1)) AS one(row_id)
+                  LEFT JOIN claimed ON TRUE
+                  CROSS JOIN outcome
+            """
+
+            async def fetch_candidates(
+                group: tuple[str, int | None] | None = None,
+                cursor: asyncpg.Record | None = None,
+                window_size: int = candidate_window,
+            ) -> list[asyncpg.Record]:
+                is_refill = group is not None
+                return await connection.fetch(
+                    candidate_sql,
+                    list(lanes),
+                    window_size,
+                    list(selected_ids),
+                    is_refill,
+                    group[0] if is_refill else None,
+                    group[1] if is_refill else None,
+                    cursor["priority"] if cursor is not None else None,
+                    cursor["created_at"] if cursor is not None else None,
+                    cursor["id"] if cursor is not None else None,
+                )
+
+            async def claim_candidate(candidate: asyncpg.Record) -> IndexationJob | None:
+                args = (
+                    candidate["id"],
+                    list(lanes),
+                    candidate["partition"],
+                    candidate["file_id"],
+                    _TERMINAL_STATUSES,
+                    owner,
+                    lease_seconds,
+                    False,
+                )
+                result = await connection.fetchrow(claim_sql, *args)
+                if (
+                    result["id"] is None
+                    and result["fence_expired"]
+                    and result["fence_holder_id"] not in {None, candidate["id"]}
+                ):
+                    holder_exists = await connection.fetchval(
+                        "SELECT EXISTS (SELECT 1 FROM jobs WHERE id = $1)", result["fence_holder_id"]
+                    )
+                    result = await connection.fetchrow(claim_sql, *args[:-1], not holder_exists)
+                inserted_fence = False
+                if result["id"] is None and not result["fence_locked"] and not result["fence_exists"]:
+                    partition, file_id = candidate["partition"], candidate["file_id"]
+                    if not await self._file_fence_repo.try_lock_creation(connection, partition, file_id):
+                        return None
+                    if not await connection.fetchval(
+                        "SELECT EXISTS (SELECT 1 FROM file_fences WHERE partition_name = $1 AND file_id = $2)",
+                        partition,
+                        file_id,
+                    ):
+                        inserted = await connection.fetchrow(
+                            """
+                            INSERT INTO file_fences (partition_name, file_id, holder_kind, holder_id, expires_at)
+                            VALUES ($1, $2, 'index', $3, clock_timestamp() + make_interval(secs => $4))
+                            ON CONFLICT (partition_name, file_id) DO NOTHING
+                            RETURNING holder_id
+                            """,
+                            partition,
+                            file_id,
+                            candidate["id"],
+                            lease_seconds,
+                        )
+                        inserted_fence = inserted is not None
+                    if not inserted_fence:
+                        return None
+                    result = await connection.fetchrow(claim_sql, *args)
+
+                if result["id"] is None:
+                    if inserted_fence:
+                        await connection.execute(
+                            "DELETE FROM file_fences WHERE partition_name = $1 AND file_id = $2 AND holder_id = $3",
+                            candidate["partition"],
+                            candidate["file_id"],
+                            candidate["id"],
+                        )
+                    return None
+                if result["fence_updates"] != 1:
+                    raise RuntimeError(f"Claimed job {result['id']} without updating its file fence")
+                return self._row_to_job(result)
+
+            candidates_by_group: dict[tuple[str, int | None], list[asyncpg.Record]] = {}
+            running_counts: dict[int | None, int] = {}
+            first_window = await fetch_candidates()
+            for candidate in first_window:
+                group = (candidate["lane"], candidate["user_id"])
+                candidates_by_group.setdefault(group, []).append(candidate)
+                running_counts[candidate["user_id"]] = candidate["running"]
+            has_more_by_group = {
+                group: len(candidates) == candidate_window for group, candidates in candidates_by_group.items()
+            }
+
+            def sort_group(candidates: list[asyncpg.Record]) -> None:
+                candidates.sort(key=lambda item: (-item["priority"], item["created_at"], item["id"]))
+
+            for candidates in candidates_by_group.values():
+                sort_group(candidates)
+
+            while len(claimed) < limit:
+                group_heads = [
+                    (group, candidates[0]) for group, candidates in candidates_by_group.items() if candidates
+                ]
+                if not group_heads:
+                    break
+                group, candidate = min(
+                    group_heads,
+                    key=lambda item: (
+                        -item[1]["priority"],
+                        running_counts.get(item[1]["user_id"], 0) + selected_counts.get(item[1]["user_id"], 0),
+                        item[1]["created_at"],
+                        item[1]["id"],
+                    ),
+                )
+                candidates_by_group[group].pop(0)
+
+                # Partition deletion locks the partition before cascading to file
+                # fences. Take the same first lock without waiting before touching
+                # a fence, so a deletion race skips this candidate cleanly.
+                partition = candidate["partition"]
+                if partition not in partition_lock_results:
+                    partition_lock_results[partition] = (
+                        await connection.fetchval(
+                            "SELECT partition FROM partitions WHERE partition = $1 FOR KEY SHARE SKIP LOCKED",
+                            partition,
+                        )
+                        is not None
+                    )
+                if partition_lock_results[partition]:
+                    # The statement locks the fence before the job, then grants
+                    # both leases atomically. Cache the partition lock above
+                    # because it is held until this transaction ends.
+                    job = await claim_candidate(candidate)
+                    if job is not None:
+                        claimed.append(job)
+                        user_id = job.user_id
+                        selected_counts[user_id] = selected_counts.get(user_id, 0) + 1
+                        selected_ids.add(job.id)
+
+                if not candidates_by_group[group] and has_more_by_group[group]:
+                    next_window = await fetch_candidates(group, candidate, refill_candidate_window)
+                    candidates_by_group[group] = list(next_window)
+                    sort_group(candidates_by_group[group])
+                    has_more_by_group[group] = len(next_window) == refill_candidate_window
+                    running_rows = await connection.fetch(
+                        """
+                        SELECT j.user_id, count(*) AS count
+                          FROM jobs j
+                         WHERE j.lane IS NOT NULL AND j.lease_expires_at > clock_timestamp()
+                           AND j.status = 'SERIALIZING'
+                           AND NOT (j.id = ANY($1::text[]))
+                         GROUP BY j.user_id
+                        """,
+                        list(selected_ids),
+                    )
+                    running_counts = {row["user_id"]: row["count"] for row in running_rows}
+            if not claimed:
+                return []
+            # Stamp every returned lease after the batch has acquired its locks.
+            # Earlier claims must not spend their lease waiting for later ones.
+            rows = await connection.fetch(
+                """
+                WITH grant_time AS MATERIALIZED (SELECT clock_timestamp() AS granted_at),
+                renewed AS (
+                    UPDATE jobs
+                       SET lease_expires_at = granted_at + make_interval(secs => $2),
+                           heartbeat_at = granted_at, updated_at = granted_at
+                      FROM grant_time
+                     WHERE id = ANY($1::text[])
+                 RETURNING jobs.*
+                ),
+                fences AS (
+                    UPDATE file_fences f
+                       SET acquired_at = j.heartbeat_at, expires_at = j.lease_expires_at
+                      FROM renewed j
+                     WHERE f.partition_name = j.partition AND f.file_id = j.file_id AND f.holder_id = j.id
+                )
+                SELECT * FROM renewed
+                """,
+                [job.id for job in claimed],
+                lease_seconds,
+            )
+            renewed_by_id = {row["id"]: self._row_to_job(row) for row in rows}
+            return [renewed_by_id[job.id] for job in claimed]
+
+    async def heartbeat_jobs(
+        self, *, claims: Sequence[tuple[str, int]], owner: str, lease_seconds: int
+    ) -> dict[str, bool]:
+        if not claims:
+            return {}
+        task_ids, attempts = (list(column) for column in zip(*claims, strict=True))
+        rows = await self.pool.fetch(
+            """
+            WITH requested AS MATERIALIZED (
+                SELECT DISTINCT id, attempt
+                  FROM unnest($1::text[], $2::integer[]) AS claim(id, attempt)
+            ),
+            locked AS MATERIALIZED (
+                SELECT j.id, j.attempt, j.lease_expires_at
+                  FROM jobs j
+                  JOIN requested r ON r.id = j.id AND r.attempt = j.attempt
+                 WHERE j.lease_owner = $3 AND j.lane IS NOT NULL AND j.status = 'SERIALIZING'
+                   AND j.lease_expires_at > statement_timestamp()
+                 ORDER BY j.id
+                 FOR UPDATE OF j
+            ),
+            grant_time AS MATERIALIZED (
+                -- Consume every locked row before reading the wall clock.
+                SELECT CASE WHEN count(*) > 0 THEN clock_timestamp() END AS checked_at FROM locked
+            ),
+            live AS MATERIALIZED (
+                SELECT locked.id, grant_time.checked_at
+                  FROM locked CROSS JOIN grant_time
+                 WHERE locked.lease_expires_at > grant_time.checked_at
+            ),
+            renewed AS (
+                UPDATE jobs j
+                   SET lease_expires_at = live.checked_at + make_interval(secs => $4),
+                       heartbeat_at = live.checked_at, updated_at = live.checked_at
+                  FROM live
+                 WHERE j.id = live.id
+                RETURNING j.id, j.cancel_requested
+            )
+            SELECT id, cancel_requested FROM renewed
+            """,
+            task_ids,
+            attempts,
+            owner,
+            lease_seconds,
+        )
+        return {row["id"]: row["cancel_requested"] for row in rows}
 
     async def upsert_job(self, job: IndexationJob) -> IndexationJob:
         if job.lane is not None:

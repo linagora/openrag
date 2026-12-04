@@ -57,6 +57,24 @@ class JobRepository(ABC):
         """Create a job and reserve its quota and fence atomically."""
 
     @abstractmethod
+    async def claim_jobs(
+        self, *, lanes: Sequence[str], limit: int, owner: str, lease_seconds: int
+    ) -> list[IndexationJob]:
+        """Atomically claim due jobs from any supported lane."""
+
+    @abstractmethod
+    async def heartbeat_jobs(
+        self, *, claims: Sequence[tuple[str, int]], owner: str, lease_seconds: int
+    ) -> dict[str, bool]:
+        """Renew matching live ``(job_id, attempt)`` claims and return cancellation flags.
+
+        The result contains only claims that were renewed. ``False`` means the
+        claim was renewed without a cancellation request; ``True`` means it
+        was renewed with cancellation requested. A missing job ID means the
+        claim was not renewed.
+        """
+
+    @abstractmethod
     async def upsert_job(self, job: IndexationJob) -> IndexationJob:
         """Create the record, or advance it. Terminal states never regress."""
 
