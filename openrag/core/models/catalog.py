@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime
 from enum import Enum
-from typing import Any
+from typing import Any, Literal, get_args
 
 from pydantic import BaseModel, Field
 
@@ -78,6 +78,37 @@ TASK_FINISHED_AT_METADATA_KEY = "_openrag_job_finished_at"
 CONTENT_CLAIM_TOKEN_METADATA_KEY = "_openrag_content_claim_token"
 INDEXING_CONTENT_CLAIM_TOKEN_PREFIX = "task:"
 COPY_CONTENT_CLAIM_TOKEN_PREFIX = "copy:"
+# The lease of a file fence (#1430). Short, because nothing else reliably frees
+# the fence of a holder that crashed. A lapsed lease never fails its holder by
+# itself: the catalog commit checks the holder, not the expiry.
+FILE_FENCE_TTL_SECONDS = 120.0
+# Four renewals per lease: a holder survives three missed rounds in a row.
+FILE_FENCE_RENEW_INTERVAL_SECONDS = FILE_FENCE_TTL_SECONDS / 4
+
+
+class FileFenceKind(str, Enum):
+    """What holds a file's fence (#1430).
+
+    ``INDEX`` covers indexing a new file and replacing it: the holder is the
+    indexing task. ``DELETE`` is held by one delete request for as long as it
+    runs. ``METADATA`` is meant for metadata updates and copies, which don't
+    take a fence yet.
+    """
+
+    INDEX = "index"
+    DELETE = "delete"
+    METADATA = "metadata"
+
+
+class FileFence(BaseModel):
+    """The one operation allowed to change ``(partition, file_id)`` right now."""
+
+    partition: str
+    file_id: str
+    kind: FileFenceKind
+    holder_id: str
+    acquired_at: datetime
+    expires_at: datetime
 
 
 class DocumentRecord(BaseModel):
@@ -97,6 +128,10 @@ class DocumentRecord(BaseModel):
     content_sha256: str | None = None
     chunk_count: int | None = Field(default=None, ge=0)
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+QueueLane = Literal["cpu", "gpu-marker", "gpu-docling", "remote"]
+QUEUE_LANES: tuple[str, ...] = get_args(QueueLane)
 
 
 class IndexationJob(BaseModel):
@@ -122,6 +157,19 @@ class IndexationJob(BaseModel):
     error_reason: str | None = None
     degraded_stages: list[str] = Field(default_factory=list)
     stage_tracking_version: int | None = Field(default=None, ge=0, le=1)
+    # Ray jobs have no lane and continue to use the same status model.
+    lane: str | None = None
+    object_key: str | None = None
+    payload: dict[str, Any] | None = Field(default=None, exclude=True)
+    attempt: int = Field(default=0, ge=0)
+    max_attempts: int = Field(default=3, ge=1)
+    lease_owner: str | None = None
+    lease_expires_at: datetime | None = None
+    heartbeat_at: datetime | None = None
+    cancel_requested: bool = False
+    available_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    priority: int = Field(default=0, ge=-32768, le=32767)
+    superseded_by: str | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime | None = None
     started_at: datetime | None = None
