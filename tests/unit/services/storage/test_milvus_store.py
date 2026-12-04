@@ -37,6 +37,7 @@ from core.utils.exceptions import (
     VDBInsertError,
     VDBSchemaMigrationRequiredError,
     VDBSearchError,
+    VDBUnavailableError,
 )
 from core.vector_stores import VectorStore
 from fastapi import FastAPI
@@ -1711,6 +1712,49 @@ class TestWriteBatches:
         # The third batch is not sent: the caller cleans up a failed file.
         assert store._async_client.insert.await_count == 2
 
+    @pytest.mark.parametrize(
+        ("error", "unavailable"),
+        [
+            # Milvus's memory protection sets the write rate to 0 (#1536).
+            (MilvusException(code=8, message="rate limit exceeded[rate=0]"), True),
+            # A rate-limit code decides, whatever the message says.
+            (MilvusException(code=8, message="Retry timeout: 120s, message=rate limit exceeded[rate=0]"), True),
+            # The pre-2.4 field.
+            (MilvusException(code=1, message="rate limited", compatible_code=49), True),
+            # pymilvus 3.0.1 when its retry deadline falls between two tries: a new
+            # exception, default code, no cause.
+            (MilvusException(message="[insert] Retry timeout: 120.0s"), True),
+            (MilvusException(message="[insert] Retry run out of 75 retry times"), True),
+            # ... and when the last try failed with an error of its own: that
+            # error's code and message follow the deadline message.
+            (MilvusException(code=1, message="[insert] Retry timeout: 120.0s, message=server busy"), True),
+            (MilvusException(message="message larger than max"), False),
+            # A refusal whose text merely contains the words (it can quote the
+            # user's input) is not pymilvus's deadline.
+            (MilvusException(code=1100, message="invalid field: Retry timeout: 120.0s"), False),
+            # Starting with "[" is not enough: the "[<func>] " prefix must lead.
+            (MilvusException(code=1100, message="[field] invalid: ] Retry timeout: 120.0s"), False),
+            # Throttled until the deadline, then refused for its input: pymilvus
+            # puts its deadline message on the refusal and keeps its code.
+            (
+                MilvusException(code=1100, message="[insert] Retry run out of 75 retry times, message=invalid field"),
+                False,
+            ),
+            (MilvusException(code=1100, message="[insert] Retry timeout: 120.0s, message=invalid field"), False),
+        ],
+    )
+    async def test_a_write_refused_or_out_of_time_is_unavailable(
+        self, store: MilvusVectorStore, error: MilvusException, unavailable: bool
+    ) -> None:
+        store._async_client.insert = AsyncMock(side_effect=error)
+
+        with pytest.raises(VDBInsertError) as exc_info:
+            await store.upsert([_make_chunk(text="t")], vector_field=FIELD)
+
+        # A VDBUnavailableError (503) is still a VDBInsertError for its handlers.
+        assert isinstance(exc_info.value, VDBUnavailableError) is unavailable
+        assert exc_info.value.status_code == (503 if unavailable else 422)
+
     async def test_a_cancel_lets_the_batch_in_flight_finish(self, store: MilvusVectorStore) -> None:
         # Milvus can apply a request its caller gave up on, after the caller's
         # cleanup deleted the file's rows: the cancel waits for it.
@@ -3351,6 +3395,24 @@ class TestNewFieldIsMadeSearchable:
         store._async_client.upsert = AsyncMock(return_value={"upsert_count": 1})
         store._async_client.insert = AsyncMock(return_value={"insert_count": 1})
 
+    @pytest.mark.parametrize(
+        ("error", "unavailable"),
+        [
+            (MilvusException(code=8, message="rate limit exceeded[rate=0]"), True),
+            (MilvusException(code=1100, message="collection not loaded"), False),
+        ],
+    )
+    async def test_a_refused_flush_is_classified_like_a_write(
+        self, store: MilvusVectorStore, error: MilvusException, unavailable: bool
+    ) -> None:
+        await self._new_field(store)
+        store._client.flush.side_effect = error
+
+        with pytest.raises(VDBInsertError) as raised:
+            await store.make_searchable("vector_bge_m3")
+
+        assert isinstance(raised.value, VDBUnavailableError) is unavailable
+
     async def test_the_first_write_flushes_once(self, store: MilvusVectorStore) -> None:
         await self._new_field(store)
 
@@ -3492,6 +3554,25 @@ class TestWriteVectors:
             partial_update=True,
         )
         store._client.get_server_version.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("error", "unavailable"),
+        [
+            (MilvusException(message="[query_iterator] Retry timeout: 120.0s"), True),
+            (MilvusException(code=1100, message="invalid expression"), False),
+        ],
+    )
+    async def test_a_refused_read_before_the_write_is_classified_like_the_write(
+        self, store: MilvusVectorStore, error: MilvusException, unavailable: bool
+    ) -> None:
+        """The rows read before a partial upsert fail the same way the write
+        does when Milvus is throttled (#1536)."""
+        store._client.query_iterator.side_effect = error
+
+        with pytest.raises(VDBInsertError) as raised:
+            await store.write_vectors("vector_bge_m3", {"11": [0.1, 0.2]})
+
+        assert isinstance(raised.value, VDBUnavailableError) is unavailable
 
     async def test_section_ids_above_2_53_are_folded_and_stay_linked(self, store: MilvusVectorStore) -> None:
         big = 1_800_000_000_000_000_000
