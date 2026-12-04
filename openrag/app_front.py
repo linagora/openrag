@@ -964,11 +964,28 @@ def _request_idp_logout(request, response, session_token: str) -> None:
     )
 
 
+def _is_same_origin_request(request) -> bool:
+    """Whether Chat's own page sent this logout, by its Fetch Metadata.
+
+    Chat logs out with a ``fetch`` from its own page: ``same-origin``. A page
+    on a sibling subdomain is ``same-site``, and the Lax session cookie still
+    reaches us. Stricter than ``/auth/logout``, which must still accept a
+    navigation from another site. A browser that sends no Fetch Metadata is
+    let through, as there.
+    """
+    headers = getattr(request, "headers", {}) or {}
+    return headers.get("sec-fetch-site") in (None, "same-origin")
+
+
 @cl.on_logout
 async def on_logout(request, response):
     session_token = request.cookies.get(OPENRAG_SESSION_COOKIE_NAME)
     # Browser cookies first, so a failure below can't skip them.
     _clear_chat_logout_cookies(request, response)
+    if not _is_same_origin_request(request):
+        # Another site can't silently end the server session or the IdP's.
+        logger.warning("Chat logout from another origin: only the browser cookies were cleared")
+        return {"success": True}
     if AUTH_MODE == "oidc" and session_token:
         _request_idp_logout(request, response, session_token)
         await _end_openrag_session(session_token)

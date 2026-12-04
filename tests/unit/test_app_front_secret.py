@@ -389,6 +389,50 @@ async def test_chainlit_logout_without_an_oidc_session_ends_nothing(monkeypatch,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("scheme", "secure"), [("https", True), ("http", False)])
+async def test_the_chat_logout_cookie_is_lax_on_the_whole_site_and_secure_over_https(monkeypatch, scheme, secure):
+    module = _load_app_front(monkeypatch, auth_mode="oidc", module_name=f"app_front_logout_cookie_{scheme}")
+    monkeypatch.setenv("PREFERRED_URL_SCHEME", scheme)
+    monkeypatch.setattr(module, "get_auth_service", lambda: _FakeAuthService())
+    request = SimpleNamespace(cookies={module.OPENRAG_SESSION_COOKIE_NAME: "oidc-session-token"}, headers={})
+    response = Response()
+
+    await module.on_logout(request, response)
+
+    handoff = next(c for c in _set_cookies(response) if c.startswith(f"{module.CHAINLIT_IDP_LOGOUT_COOKIE_NAME}="))
+    attributes = [a.strip().lower() for a in handoff.split(";")]
+    assert "path=/" in attributes
+    assert "samesite=lax" in attributes
+    assert "httponly" in attributes
+    assert ("secure" in attributes) is secure
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sec_fetch_site", "ends_sessions"),
+    [(None, True), ("same-origin", True), ("same-site", False), ("cross-site", False), ("none", False)],
+)
+async def test_chainlit_logout_ends_sessions_only_for_its_own_origin(monkeypatch, sec_fetch_site, ends_sessions):
+    """A page on a sibling subdomain is same-site: the Lax session cookie still
+    comes with its POST. It must not end the server session nor start the IdP
+    logout; the browser cookies are cleared either way."""
+    module = _load_app_front(monkeypatch, auth_mode="oidc", module_name=f"app_front_logout_origin_{sec_fetch_site}")
+    auth_service = _FakeAuthService()
+    monkeypatch.setattr(module, "get_auth_service", lambda: auth_service)
+    headers = {} if sec_fetch_site is None else {"sec-fetch-site": sec_fetch_site}
+    request = SimpleNamespace(cookies={module.OPENRAG_SESSION_COOKIE_NAME: "oidc-session-token"}, headers=headers)
+    response = Response()
+
+    returned = await module.on_logout(request, response)
+
+    assert returned == {"success": True}
+    assert module.OPENRAG_SESSION_COOKIE_NAME in _cleared_cookies(response)
+    assert (auth_service.ended == ["oidc-session-token"]) is ends_sessions
+    handed_off = any(c.startswith(f"{module.CHAINLIT_IDP_LOGOUT_COOKIE_NAME}=") for c in _set_cookies(response))
+    assert handed_off is ends_sessions
+
+
+@pytest.mark.asyncio
 async def test_chainlit_logout_completes_when_the_session_cannot_be_ended(monkeypatch):
     module = _load_app_front(monkeypatch, auth_mode="oidc", module_name="app_front_logout_failure_test")
     monkeypatch.setattr(module, "get_auth_service", lambda: _FakeAuthService(error=RuntimeError("db down")))
