@@ -152,8 +152,12 @@ class IndexerWorker:
         if self._job_repo is None:
             return "stale"
         return await self._job_repo.retry_job(
-            job_id=job_id, attempt=attempt, owner=owner, error=error,
-            error_code=error_code, kind=kind,
+            job_id=job_id,
+            attempt=attempt,
+            owner=owner,
+            error=error,
+            error_code=error_code,
+            kind=kind,
         )
 
     async def queue_catalog_write_committed(
@@ -635,8 +639,12 @@ class IndexerWorker:
                     was_failed = False
                     if failure.kind in {"dependency", "retryable", "contended"}:
                         outcome = await self.retry_queue_job(
-                            job_id=task_id, attempt=queue_attempt, owner=queue_owner,
-                            error=tb, error_code=failure.error_code, kind=failure.kind,
+                            job_id=task_id,
+                            attempt=queue_attempt,
+                            owner=queue_owner,
+                            error=tb,
+                            error_code=failure.error_code,
+                            kind=failure.kind,
                         )
                         was_failed = outcome == "failed"
                     elif catalog_commit_checked and not catalog_written and not catalog_write_uncertain:

@@ -893,8 +893,12 @@ class IndexerWorkerActor:
                 if failure.kind in {"dependency", "retryable", "contended"}:
                     store = await self._catalog_claim_store()
                     outcome = await store.job_repo.retry_job(
-                        job_id=task_id, attempt=queue_attempt, owner=queue_owner,
-                        error=tb, error_code=failure.error_code, kind=failure.kind,
+                        job_id=task_id,
+                        attempt=queue_attempt,
+                        owner=queue_owner,
+                        error=tb,
+                        error_code=failure.error_code,
+                        kind=failure.kind,
                     )
                     was_failed = outcome == "failed"
                 else:

@@ -2769,8 +2769,14 @@ async def test_preflight_failure_sends_the_error_callback_and_sets_failed(tmp_pa
     mark_failed.assert_awaited_once()
     assert mark_failed.await_args.kwargs["task_description"] == "set_failed_if_not_cancelled(t)"
     callback.assert_awaited_once_with(
-        "https://cozy.example.com/ai/index/status", "p", "f", "error", metadata,
-        callback_token="jwt", error_code="unexpected", retryable=False
+        "https://cozy.example.com/ai/index/status",
+        "p",
+        "f",
+        "error",
+        metadata,
+        callback_token="jwt",
+        error_code="unexpected",
+        retryable=False,
     )
 
 

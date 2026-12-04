@@ -106,15 +106,28 @@ class JobRepository(ABC):
 
     @abstractmethod
     async def settle_job(
-        self, *, job_id: str, attempt: int, owner: str, status: str, error: str | None = None,
+        self,
+        *,
+        job_id: str,
+        attempt: int,
+        owner: str,
+        status: str,
+        error: str | None = None,
         error_code: str | None = None,
     ) -> bool:
         """Settle only the live claim matching its monotonic attempt and owner."""
 
     @abstractmethod
     async def retry_job(
-        self, *, job_id: str, attempt: int, owner: str, error: str, error_code: str,
-        kind: str, dependency_budget_seconds: int = 24 * 60 * 60,
+        self,
+        *,
+        job_id: str,
+        attempt: int,
+        owner: str,
+        error: str,
+        error_code: str,
+        kind: str,
+        dependency_budget_seconds: int = 24 * 60 * 60,
     ) -> str:
         """Apply T6 and return ``requeued``, ``failed`` or ``stale``."""
 

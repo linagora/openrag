@@ -758,8 +758,14 @@ async def test_process_file_fails_when_no_chunks_are_produced(
     assert failure[0] == "t-empty"
     assert "No indexable content was extracted" in failure[1]
     callback.assert_awaited_once_with(
-        "https://cozy.example.com/callback", "p", "f-empty", "error", metadata,
-        callback_token=None, error_code="no_indexable_content", retryable=False
+        "https://cozy.example.com/callback",
+        "p",
+        "f-empty",
+        "error",
+        metadata,
+        callback_token=None,
+        error_code="no_indexable_content",
+        retryable=False,
     )
 
 
@@ -1625,8 +1631,14 @@ async def test_process_file_failure_sends_error_callback(tmp_path: Path, monkeyp
         )
 
     callback_mock.assert_awaited_once_with(
-        "https://cozy.example.com/callback", "p", "f1", "error", metadata,
-        callback_token=None, error_code="unexpected", retryable=False
+        "https://cozy.example.com/callback",
+        "p",
+        "f1",
+        "error",
+        metadata,
+        callback_token=None,
+        error_code="unexpected",
+        retryable=False,
     )
 
 
@@ -1679,8 +1691,14 @@ async def test_process_file_still_reports_the_original_failure_when_the_tsm_is_u
         )
 
     callback_mock.assert_awaited_once_with(
-        "https://cozy.example.com/callback", "p", "f1", "error", metadata,
-        callback_token=None, error_code="unexpected", retryable=False
+        "https://cozy.example.com/callback",
+        "p",
+        "f1",
+        "error",
+        metadata,
+        callback_token=None,
+        error_code="unexpected",
+        retryable=False,
     )
 
 
@@ -1748,8 +1766,14 @@ async def test_process_file_failure_forwards_callback_token(tmp_path: Path, monk
         )
 
     callback_mock.assert_awaited_once_with(
-        "https://cozy.example.com/ai/index/status", "p", "f1", "error", metadata,
-        callback_token="jwt-token", error_code="unexpected", retryable=False
+        "https://cozy.example.com/ai/index/status",
+        "p",
+        "f1",
+        "error",
+        metadata,
+        callback_token="jwt-token",
+        error_code="unexpected",
+        retryable=False,
     )
 
 
@@ -2081,8 +2105,14 @@ async def test_serializing_state_failure_still_sends_the_error_callback(
         )
 
     callback_mock.assert_awaited_once_with(
-        "https://cozy.example.com/ai/index/status", "p", "f1", "error", metadata,
-        callback_token="jwt", error_code="unexpected", retryable=False
+        "https://cozy.example.com/ai/index/status",
+        "p",
+        "f1",
+        "error",
+        metadata,
+        callback_token="jwt",
+        error_code="unexpected",
+        retryable=False,
     )
 
 

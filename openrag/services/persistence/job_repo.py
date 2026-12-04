@@ -798,7 +798,13 @@ class PgJobRepository(JobRepository):
         return {row["id"]: row["cancel_requested"] for row in rows}
 
     async def settle_job(
-        self, *, job_id: str, attempt: int, owner: str, status: str, error: str | None = None,
+        self,
+        *,
+        job_id: str,
+        attempt: int,
+        owner: str,
+        status: str,
+        error: str | None = None,
         error_code: str | None = None,
     ) -> bool:
         if status not in {"COMPLETED", "FAILED", "CANCELLED"}:
@@ -865,16 +871,21 @@ class PgJobRepository(JobRepository):
             return True
 
     async def retry_job(
-        self, *, job_id: str, attempt: int, owner: str, error: str, error_code: str,
-        kind: str, dependency_budget_seconds: int = 24 * 60 * 60,
+        self,
+        *,
+        job_id: str,
+        attempt: int,
+        owner: str,
+        error: str,
+        error_code: str,
+        kind: str,
+        dependency_budget_seconds: int = 24 * 60 * 60,
     ) -> str:
         """Apply T6 for a live queue attempt."""
         if kind not in {"dependency", "retryable", "contended"}:
             raise ValueError(f"Unsupported retry kind: {kind}")
         if dependency_budget_seconds == 24 * 60 * 60:
-            dependency_budget_seconds = int(
-                os.getenv("INDEXING_DEPENDENCY_RETRY_BUDGET", str(24 * 60 * 60))
-            )
+            dependency_budget_seconds = int(os.getenv("INDEXING_DEPENDENCY_RETRY_BUDGET", str(24 * 60 * 60)))
         async with self.pool.acquire() as connection, connection.transaction():
             row = await connection.fetchrow(
                 """
@@ -884,7 +895,9 @@ class PgJobRepository(JobRepository):
                    AND status = 'SERIALIZING' AND lease_expires_at > clock_timestamp()
                  FOR UPDATE
                 """,
-                job_id, attempt, owner,
+                job_id,
+                attempt,
+                owner,
             )
             if row is None:
                 return "stale"
@@ -897,9 +910,11 @@ class PgJobRepository(JobRepository):
             exhausted = dependency_exhausted or (charged and next_failures >= row["max_attempts"])
             status = "CANCELLED" if row["cancel_requested"] else "FAILED" if exhausted else "QUEUED"
             delay = (
-                0.0 if kind == "contended" else
-                min(600.0, max(30.0, elapsed)) if kind == "dependency" else
-                min(300.0, 5.0 * math.pow(2.0, min(next_failures, 6)))
+                0.0
+                if kind == "contended"
+                else min(600.0, max(30.0, elapsed))
+                if kind == "dependency"
+                else min(300.0, 5.0 * math.pow(2.0, min(next_failures, 6)))
             )
             updated = await connection.fetchrow(
                 """
@@ -920,8 +935,17 @@ class PgJobRepository(JobRepository):
                  WHERE id = $1 AND attempt = $2 AND lease_owner = $3 AND status = 'SERIALIZING'
                 RETURNING status
                 """,
-                job_id, attempt, owner, status, int(charged), kind == "dependency", first_failed_at,
-                kind, error[:_MAX_ERROR_CHARS], error_code, delay,
+                job_id,
+                attempt,
+                owner,
+                status,
+                int(charged),
+                kind == "dependency",
+                first_failed_at,
+                kind,
+                error[:_MAX_ERROR_CHARS],
+                error_code,
+                delay,
             )
             if updated is None:
                 return "stale"
@@ -930,7 +954,9 @@ class PgJobRepository(JobRepository):
             await self._user_repo.release_file_slot(job_id, _connection=connection)
             await connection.execute(
                 "DELETE FROM file_fences WHERE partition_name = $1 AND file_id = $2 AND holder_id = $3",
-                row["partition"], row["file_id"], job_id,
+                row["partition"],
+                row["file_id"],
+                job_id,
             )
             return "failed" if status == "FAILED" else "cancelled"
 

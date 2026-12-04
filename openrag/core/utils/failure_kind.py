@@ -53,13 +53,17 @@ def _chain(exc: BaseException):
 
 def _lost_socket(exc: BaseException) -> bool:
     socket_errors = {
-        errno.ECONNREFUSED, errno.ECONNRESET, errno.ECONNABORTED,
-        errno.EHOSTUNREACH, errno.EHOSTDOWN, errno.ENETUNREACH,
-        errno.ENETDOWN, errno.EPIPE,
+        errno.ECONNREFUSED,
+        errno.ECONNRESET,
+        errno.ECONNABORTED,
+        errno.EHOSTUNREACH,
+        errno.EHOSTDOWN,
+        errno.ENETUNREACH,
+        errno.ENETDOWN,
+        errno.EPIPE,
     }
     return any(
-        isinstance(item, socket.gaierror)
-        or (isinstance(item, OSError) and item.errno in socket_errors)
+        isinstance(item, socket.gaierror) or (isinstance(item, OSError) and item.errno in socket_errors)
         for item in _chain(exc)
     )
 
@@ -70,9 +74,14 @@ def classify_failure(exc: BaseException, *, run_alone: bool = False) -> Failure:
         if isinstance(item, (ObjectNotFoundError, DocumentNotFoundError, PartitionNotFoundError)):
             return Failure("fatal", "not_found", False)
         if isinstance(item, (NoIndexableContentError, MemoryError, QuotaExceededError)):
-            code = "parse_memory_limit" if isinstance(item, MemoryError) else {
-                NoIndexableContentError: "no_indexable_content", QuotaExceededError: "quota_exceeded",
-            }[type(item)]
+            code = (
+                "parse_memory_limit"
+                if isinstance(item, MemoryError)
+                else {
+                    NoIndexableContentError: "no_indexable_content",
+                    QuotaExceededError: "quota_exceeded",
+                }[type(item)]
+            )
             return Failure("fatal", code, False)
         if isinstance(item, (ValidationError, ContextWindowExceededError)):
             return Failure("fatal", "validation", False)
@@ -82,10 +91,19 @@ def classify_failure(exc: BaseException, *, run_alone: bool = False) -> Failure:
             return Failure("fatal" if run_alone else "contended", "parse_timeout", False)
         if isinstance(item, FileFenceLostError):
             return Failure("fatal", "unexpected", False)
-        if isinstance(item, (ServiceUnavailableError, CircuitBreakerOpenError,
-                             InferenceConnectionError, InferenceTimeoutError,
-                             EmbeddingConnectionError, EmbeddingTimeoutError,
-                             VDBConnectionError, VDBUnavailableError)):
+        if isinstance(
+            item,
+            (
+                ServiceUnavailableError,
+                CircuitBreakerOpenError,
+                InferenceConnectionError,
+                InferenceTimeoutError,
+                EmbeddingConnectionError,
+                EmbeddingTimeoutError,
+                VDBConnectionError,
+                VDBUnavailableError,
+            ),
+        ):
             return Failure("dependency", "dependency_unavailable", True)
         if isinstance(item, PostgresError):
             return Failure("retryable", "transient", True)
