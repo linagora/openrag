@@ -47,6 +47,9 @@ Rolling back keeps working: each new file's catalog row names its path, and the
 previous release offers it for "Save as" under its upload id.
 Only spreadsheets lose their download again: their chunks name only the file
 name, so the previous release's `/static` answers `404` for them, as it did before.
+A new file the previous release deletes leaves its hidden `.<name>.meta` behind,
+which `scripts/find_orphan_originals.py` doesn't list: its documentation says when
+to delete those.
 
 Do not create `originals`, `uploads`, `tmp` or `legacy` at the top of `DATA_DIR`.
 
