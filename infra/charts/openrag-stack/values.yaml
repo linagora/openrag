@@ -395,7 +395,7 @@ ray:
     registry: "ghcr.io"
     repository: "linagora/openrag-ray"
     # Pin to a release tag (ideally a digest) for reproducible deploys.
-    tag: "v2.3.5"
+    tag: "v2.3.7"
   resources:
     head:
       requests:
@@ -497,7 +497,9 @@ postgresql:
 postgresProvisioning:
   # Keep the bundled PostgreSQL chart self-contained by default. Managed
   # Postgres deployments should set this to false and point POSTGRES_* values
-  # at a pre-created database.
+  # at a pre-created database. Sets POSTGRES_AUTO_CREATE_DB: the chart refuses
+  # an env.config or env.secrets entry for it that disagrees, as it does for
+  # runMigrationsInApp below.
   autoCreateDatabase: true
   # Leave app-start migrations enabled for compose-like installs. Operators can
   # disable this when they run migrations through the Helm hook below. Sets
@@ -884,7 +886,7 @@ adminUi:
     repository: "linagoraai/openrag-admin-ui"
     # Pin to a release tag (ideally a digest) for reproducible deploys. Must be a
     # build from infra/docker/ui.Dockerfile (nginx-unprivileged, listens :8080).
-    tag: "v2.3.5"
+    tag: "v2.3.7"
     pullPolicy: IfNotPresent
   replicaCount: 1
   service:
@@ -941,7 +943,7 @@ openrag:
     registry: ""
     repository: "linagoraai/openrag"
     # Pin to a release tag (ideally a digest) for reproducible deploys.
-    tag: "v2.3.5"
+    tag: "v2.3.7"
     pullPolicy: IfNotPresent
   service:
     type: ClusterIP

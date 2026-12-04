@@ -208,13 +208,14 @@ def hybrid_store(
 def dense_only_store(
     _live_milvus: None,
     dense_only_config: VectorDBConfig,
+    request: pytest.FixtureRequest,
 ) -> Iterator[MilvusVectorStore]:
     """A real dense-only store (no ``sparse`` field) on a fresh collection.
 
     Mirrors :func:`hybrid_store` but with ``hybrid_search=False`` so
     ``search()`` exercises the dense dispatch branch end-to-end.
     """
-    store = MilvusVectorStore(dense_only_config)
+    store = MilvusVectorStore(dense_only_config, queue_staging_enabled=getattr(request, "param", False))
     try:
         yield store
     finally:
@@ -623,12 +624,15 @@ class TestDropAndDelete:
 @pytest.mark.parametrize(
     "interrupt_at", ["before_commit", "commit_ack", "commit_ack_readback_unavailable", "after_publish", "after_delete"]
 )
+@pytest.mark.parametrize("dense_only_store", [True], indirect=True)
+@pytest.mark.parametrize("claim_limit", [1, 2], ids=["solo", "shared"])
 async def test_queue_recovers_committed_revision_with_real_stores(
     dense_only_store,
     postgres_store,
     monkeypatch,
     tmp_path,
     interrupt_at,
+    claim_limit,
 ):
     from unittest.mock import MagicMock
 
@@ -658,7 +662,7 @@ async def test_queue_recovers_committed_revision_with_real_stores(
         partition=partition, file_id=file_id, user_id=user_id, lane="cpu", object_key="uploads/file", max_attempts=2
     )
     await jobs.enqueue(job, default_quota=-1, replace=replacement)
-    [first] = await jobs.claim_jobs(lanes=["cpu"], limit=1, owner="first", lease_seconds=90)
+    [first] = await jobs.claim_jobs(lanes=["cpu"], limit=claim_limit, owner="first", lease_seconds=90)
 
     await vectors.upsert(
         [
@@ -671,6 +675,7 @@ async def test_queue_recovers_committed_revision_with_real_stores(
                     INDEXING_TASK_ID_METADATA_KEY: job.id,
                     INDEXING_ATTEMPT_METADATA_KEY: first.attempt,
                     INDEXING_VISIBLE_METADATA_KEY: False,
+                    "external_id": 2**53 + 1,
                 },
             )
         ],
@@ -765,7 +770,8 @@ async def test_queue_recovers_committed_revision_with_real_stores(
     await postgres_store.pool.execute("UPDATE jobs SET available_at = clock_timestamp() WHERE id = $1", job.id)
     [recovered] = await jobs.claim_jobs(lanes=["cpu"], limit=1, owner="recovery", lease_seconds=90)
     assert recovered.id == job.id
-    assert recovered.retries_used == 1
+    assert recovered.retries_used == int(first.run_alone)
+    assert recovered.run_alone
     assert not await jobs.settle_job(job_id=job.id, attempt=first.attempt, owner="first", status="FAILED")
     source.unlink()
     tsm.set_state.remote.return_value = False
@@ -774,6 +780,8 @@ async def test_queue_recovers_committed_revision_with_real_stores(
     assert result["stage"] == "catalog_recovered"
     pipeline.run.assert_awaited_once()
     assert await visible_texts() == {"new revision"}
+    [published] = await vectors.query_chunks_by_filter("default", {**filters, "external_id": 2**53 + 1})
+    assert published["text"] == "new revision"
     assert len(await vectors.query_ids_by_filter("default", filters)) == 1
     assert await catalog.get_pending_queue_vector_cleanups(job_id=job.id, attempt=first.attempt) == []
     assert (await jobs.get_job(job.id)).status.value == "COMPLETED"

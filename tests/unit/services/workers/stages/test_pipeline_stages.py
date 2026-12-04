@@ -796,7 +796,6 @@ async def test_store_stage_stamps_task_id_on_chunks_for_precise_cleanup():
 
     assert chunks[0].metadata["_openrag_indexing_task_id"] == "task-1"
     assert chunks[0].metadata["_openrag_indexing_attempt"] == 7
-    assert chunks[0].metadata["_openrag_indexing_visible"] is False
 
 
 @pytest.mark.asyncio

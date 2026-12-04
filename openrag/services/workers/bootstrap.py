@@ -259,10 +259,9 @@ def register_parser_pool_restart_factories() -> None:
         return get_or_create_actor("WhisperPool", WhisperPool, lifetime="detached")
 
     def whisper_actor():
-        from services.workers.parsers.whisper_workers import WhisperActor, whisper_actor_options
+        from services.workers.parsers.whisper_workers import WhisperLanguageDetector
 
-        config = _require_settings()
-        return get_or_create_actor("WhisperActor", WhisperActor, lifetime="detached", **whisper_actor_options(config))
+        return get_or_create_actor("WhisperActor", WhisperLanguageDetector, lifetime="detached", max_restarts=5)
 
     actor_creation_map["MarkerPool"] = marker_pool
     actor_creation_map["DoclingPool"] = docling_pool

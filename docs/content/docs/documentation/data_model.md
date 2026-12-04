@@ -249,7 +249,7 @@ Durable history of indexing tasks, one row per task. The in-memory Ray `TaskStat
 - Expired attempts are requeued with backoff until `max_attempts` is exhausted; both indexing and post-commit recovery consume this budget
 - A committed revision remains hidden until its staged vectors are published. If its job reaches a terminal state first, the sweeper retries publication and preserves the previous visible vectors until it succeeds
 - Superseded vectors are deleted only after the current revision is published. Terminal jobs stay available while publication, vector cleanup or a pending callback needs recovery
-- Terminal callback retries use a stable idempotency key and stop after the configured retry limit; terminal rows are retained for at least 30 days and while recovery work remains
+- The sweeper attempts a terminal failure callback once and clears its token after the attempt. If the sender disappears, the sweeper clears the token after one hour. Terminal rows are retained for at least 30 days and while recovery work remains.
 
 Queue endpoints merge these rows with the live `TaskStateManager` state; while a task is still in memory, the live state wins.
 

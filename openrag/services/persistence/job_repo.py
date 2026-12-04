@@ -13,8 +13,8 @@ not fail indexing.
 from __future__ import annotations
 
 import json
-import math
 import os
+import random
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -112,6 +112,10 @@ class _PgJobListSnapshot:
             limit=limit,
             _connection=self._connection,
         )
+
+
+def _retry_backoff(failures: int) -> float:
+    return min(30.0 * 2 ** min(failures - 1, 5), 600.0) * random.uniform(0.8, 1.2)
 
 
 class PgJobRepository(JobRepository):
@@ -221,6 +225,8 @@ class PgJobRepository(JobRepository):
                     return existing.model_copy(update={"payload": None})
                 raise ConflictError("The job ID belongs to a different submission.", code="INDEXING_JOB_ID_CONFLICT")
 
+            await conn.execute("SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE", job.partition)
+
             if max_unfinished_per_user is not None:
                 # Hold the lock until commit so the next submission counts
                 # this job, including when quota admission takes no row lock.
@@ -229,7 +235,7 @@ class PgJobRepository(JobRepository):
                     job.user_id,
                 )
                 count = await conn.fetchval(
-                    "SELECT count(*) FROM jobs WHERE user_id = $1 AND status IN ('QUEUED', 'SERIALIZING')",
+                    "SELECT count(*) FROM jobs WHERE user_id = $1 AND lane IS NOT NULL AND status IN ('QUEUED', 'SERIALIZING')",
                     job.user_id,
                 )
                 if count >= max_unfinished_per_user:
@@ -265,7 +271,11 @@ class PgJobRepository(JobRepository):
                     FileFenceKind.DELETE: "DOCUMENT_DELETE_IN_PROGRESS",
                     FileFenceKind.METADATA: "DOCUMENT_METADATA_UPDATE_IN_PROGRESS",
                 }
-                raise ConflictError("Another operation holds the file fence.", code=codes[fence.kind])
+                extra = {"existing_task_id": fence.holder_id} if fence.kind is FileFenceKind.INDEX else {}
+                raise ConflictError("Another operation holds the file fence.", code=codes[fence.kind], **extra)
+
+            if replace:
+                await self._user_repo.lock_replacement_quota_users(conn, job.partition, job.file_id, job.user_id)
 
             if replace:
                 await self._user_repo.lock_replacement_quota_users(conn, job.partition, job.file_id, job.user_id)
@@ -298,10 +308,16 @@ class PgJobRepository(JobRepository):
                 job.priority,
             )
             if replace:
+                file_exists = await conn.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM files WHERE partition_name = $1 AND file_id = $2)",
+                    job.partition,
+                    job.file_id,
+                )
                 superseded = await conn.fetch(
                     """
                     UPDATE jobs
-                       SET status = 'CANCELLED', error_reason = 'superseded', superseded_by = $3,
+                       SET status = 'CANCELLED', error_reason = 'superseded', error_code = 'superseded',
+                           run_alone = false, payload = payload - 'callback_token_encrypted', superseded_by = $3,
                            completed_at = clock_timestamp(), updated_at = clock_timestamp()
                      WHERE partition = $1 AND file_id = $2 AND lane IS NOT NULL
                        AND status = 'QUEUED' AND id <> $3
@@ -375,13 +391,13 @@ class PgJobRepository(JobRepository):
         async with self.pool.acquire() as connection, connection.transaction():
             await connection.execute("SET LOCAL jit = off")
             claimed: list[IndexationJob] = []
-            selected_counts: dict[int | None, int] = {}
+            selected_counts: dict[tuple[str, str], int] = {}
             selected_ids: set[str] = set()
             partition_lock_results: dict[str, bool] = {}
             candidate_window = max(limit, _CLAIM_CANDIDATE_WINDOW)
             refill_candidate_window = max(candidate_window, _CLAIM_REFILL_CANDIDATE_WINDOW)
             candidate_sql = """
-                    WITH RECURSIVE requested_lanes AS MATERIALIZED (
+                    WITH requested_lanes AS MATERIALIZED (
                         SELECT DISTINCT lane FROM unnest($1::text[]) AS requested(lane)
                          WHERE (NOT $4 OR lane = $5)
                            AND NOT EXISTS (
@@ -396,88 +412,53 @@ class PgJobRepository(JobRepository):
                                   )
                            )
                     ),
-                    queued_users(lane, user_id) AS (
-                        SELECT requested.lane, first_user.user_id
-                          FROM requested_lanes requested
-                         CROSS JOIN LATERAL (
-                               SELECT j.user_id
-                                 FROM jobs j
-                                WHERE j.status = 'QUEUED' AND j.lane = requested.lane
-                                  AND j.user_id IS NOT NULL
-                                  AND (NOT $4 OR j.user_id = $6)
-                                ORDER BY j.user_id
-                                LIMIT 1
-                           ) first_user
-                        UNION ALL
-                        SELECT queued_users.lane, next_user.user_id
-                          FROM queued_users
-                         CROSS JOIN LATERAL (
-                               SELECT j.user_id
-                                 FROM jobs j
-                                WHERE j.status = 'QUEUED' AND j.lane = queued_users.lane
-                                  AND j.user_id > queued_users.user_id
-                                  AND NOT $4
-                                ORDER BY j.user_id
-                                LIMIT 1
-                           ) next_user
-                         WHERE NOT $4
-                    ),
-                    null_user_lanes AS MATERIALIZED (
-                        SELECT requested.lane
-                          FROM requested_lanes requested
-                         WHERE (NOT $4 OR $6 IS NULL)
-                           AND EXISTS (
-                               SELECT 1 FROM jobs j
-                                WHERE j.status = 'QUEUED' AND j.lane = requested.lane AND j.user_id IS NULL
-                           )
+                    queued_partitions AS MATERIALIZED (
+                        SELECT DISTINCT j.lane, j.partition
+                          FROM jobs j
+                          JOIN requested_lanes requested ON requested.lane = j.lane
+                         WHERE j.status = 'QUEUED'
+                           AND j.available_at <= now()
+                           AND NOT j.cancel_requested
+                           AND (NOT j.run_alone OR NOT EXISTS (
+                               SELECT 1 FROM jobs active
+                                WHERE active.lease_owner = $10
+                                  AND active.status = 'SERIALIZING'
+                           ))
+                           AND (NOT $4 OR (j.lane = $5 AND j.partition = $6))
                     ),
                     running AS (
-                        SELECT j.user_id, count(*) AS count
+                        SELECT j.lane, j.partition, count(*) AS count
                           FROM jobs j
-                         WHERE j.lane IS NOT NULL AND j.lease_expires_at > clock_timestamp()
+                         WHERE j.lane = ANY($1::text[]) AND j.lease_expires_at > clock_timestamp()
                            AND j.status = 'SERIALIZING'
                            AND NOT (j.id = ANY($3::text[]))
-                         GROUP BY j.user_id
+                         GROUP BY j.lane, j.partition
                     ),
-                    user_candidates AS (
-                        SELECT queued_users.lane, candidate.id, candidate.partition, candidate.file_id,
+                    turns AS (
+                        SELECT j.lane, j.partition,
+                               COALESCE(MAX(j.claimed_at), MIN(j.created_at)) AS turn
+                          FROM jobs j
+                         WHERE j.lane = ANY($1::text[])
+                           AND (j.claimed_at IS NOT NULL OR j.status = 'QUEUED')
+                         GROUP BY j.lane, j.partition
+                    ),
+                    partition_candidates AS (
+                        SELECT queued_partitions.lane, candidate.id, candidate.partition, candidate.file_id,
                                candidate.user_id, candidate.priority, candidate.created_at,
-                               COALESCE(running.count, 0) AS running
-                          FROM queued_users
-                          LEFT JOIN running ON running.user_id = queued_users.user_id
+                               COALESCE(running.count, 0) AS running,
+                               turns.turn
+                          FROM queued_partitions
+                          LEFT JOIN running
+                            ON running.lane = queued_partitions.lane
+                           AND running.partition = queued_partitions.partition
+                          LEFT JOIN turns
+                            ON turns.lane = queued_partitions.lane
+                           AND turns.partition = queued_partitions.partition
                          CROSS JOIN LATERAL (
                                SELECT j.id, j.partition, j.file_id, j.user_id, j.priority, j.created_at
                                  FROM jobs j
-                                WHERE queued_users.user_id IS NOT NULL
-                                  AND j.status = 'QUEUED' AND j.lane = queued_users.lane
-                                  AND j.user_id = queued_users.user_id AND j.available_at <= now()
-                                  AND NOT j.cancel_requested
-                                  AND (NOT j.run_alone OR NOT EXISTS (
-                                      SELECT 1 FROM jobs active
-                                       WHERE active.lease_owner = $10
-                                         AND active.status = 'SERIALIZING'
-                                  ))
-                                  AND EXISTS (
-                                      SELECT 1 FROM partitions p
-                                       WHERE p.partition = j.partition AND p.created_at <= j.created_at
-                                  )
-                                  AND ($7::integer IS NULL OR j.priority < $7 OR (
-                                      j.priority = $7 AND (j.created_at, j.id) > ($8::timestamptz, $9::text)
-                                  ))
-                                ORDER BY j.priority DESC, j.created_at, j.id
-                                LIMIT $2
-                           ) candidate
-                        UNION ALL
-                        SELECT null_user_lanes.lane, candidate.id, candidate.partition, candidate.file_id,
-                               candidate.user_id, candidate.priority, candidate.created_at,
-                               COALESCE(running.count, 0) AS running
-                          FROM null_user_lanes
-                          LEFT JOIN running ON running.user_id IS NULL
-                         CROSS JOIN LATERAL (
-                               SELECT j.id, j.partition, j.file_id, j.user_id, j.priority, j.created_at
-                                 FROM jobs j
-                                WHERE j.status = 'QUEUED' AND j.lane = null_user_lanes.lane
-                                  AND j.user_id IS NULL AND j.available_at <= now()
+                                WHERE j.status = 'QUEUED' AND j.lane = queued_partitions.lane
+                                  AND j.partition = queued_partitions.partition AND j.available_at <= now()
                                   AND NOT j.cancel_requested
                                   AND (NOT j.run_alone OR NOT EXISTS (
                                       SELECT 1 FROM jobs active
@@ -495,9 +476,10 @@ class PgJobRepository(JobRepository):
                                 LIMIT $2
                            ) candidate
                     )
-                    SELECT lane, id, partition, file_id, user_id, priority, created_at, running
-                      FROM user_candidates
-                    ORDER BY lane, user_id NULLS FIRST, priority DESC, created_at, id
+                    SELECT lane, id, partition, file_id, user_id, priority, created_at, running, turn,
+                           row_number() OVER (PARTITION BY lane, partition ORDER BY priority DESC, created_at, id) AS rank
+                      FROM partition_candidates
+                    ORDER BY lane, priority DESC, running, rank, turn, created_at, id
             """
             claim_sql = """
                 WITH fence_lock AS MATERIALIZED (
@@ -584,7 +566,7 @@ class PgJobRepository(JobRepository):
             """
 
             async def fetch_candidates(
-                group: tuple[str, int | None] | None = None,
+                group: tuple[str, str] | None = None,
                 cursor: asyncpg.Record | None = None,
                 window_size: int = candidate_window,
             ) -> list[asyncpg.Record]:
@@ -664,13 +646,15 @@ class PgJobRepository(JobRepository):
                     raise RuntimeError(f"Claimed job {result['id']} without updating its file fence")
                 return self._row_to_job(result)
 
-            candidates_by_group: dict[tuple[str, int | None], list[asyncpg.Record]] = {}
-            running_counts: dict[int | None, int] = {}
+            candidates_by_group: dict[tuple[str, str], list[asyncpg.Record]] = {}
+            running_counts: dict[tuple[str, str], int] = {}
+            turns: dict[tuple[str, str], datetime] = {}
             first_window = await fetch_candidates()
             for candidate in first_window:
-                group = (candidate["lane"], candidate["user_id"])
+                group = (candidate["lane"], candidate["partition"])
                 candidates_by_group.setdefault(group, []).append(candidate)
-                running_counts[candidate["user_id"]] = candidate["running"]
+                running_counts[group] = candidate["running"]
+                turns[group] = candidate["turn"]
             has_more_by_group = {
                 group: len(candidates) == candidate_window for group, candidates in candidates_by_group.items()
             }
@@ -691,7 +675,9 @@ class PgJobRepository(JobRepository):
                     group_heads,
                     key=lambda item: (
                         -item[1]["priority"],
-                        running_counts.get(item[1]["user_id"], 0) + selected_counts.get(item[1]["user_id"], 0),
+                        running_counts.get(item[0], 0) + selected_counts.get(item[0], 0),
+                        selected_counts.get(item[0], 0) > 0,
+                        turns[item[0]],
                         item[1]["created_at"],
                         item[1]["id"],
                     ),
@@ -717,8 +703,7 @@ class PgJobRepository(JobRepository):
                     job = await claim_candidate(candidate)
                     if job is not None:
                         claimed.append(job)
-                        user_id = job.user_id
-                        selected_counts[user_id] = selected_counts.get(user_id, 0) + 1
+                        selected_counts[group] = selected_counts.get(group, 0) + 1
                         selected_ids.add(job.id)
                         if job.run_alone:
                             break
@@ -730,16 +715,17 @@ class PgJobRepository(JobRepository):
                     has_more_by_group[group] = len(next_window) == refill_candidate_window
                     running_rows = await connection.fetch(
                         """
-                        SELECT j.user_id, count(*) AS count
+                        SELECT j.lane, j.partition, count(*) AS count
                           FROM jobs j
-                         WHERE j.lane IS NOT NULL AND j.lease_expires_at > clock_timestamp()
+                         WHERE j.lane = ANY($1::text[]) AND j.lease_expires_at > clock_timestamp()
                            AND j.status = 'SERIALIZING'
-                           AND NOT (j.id = ANY($1::text[]))
-                         GROUP BY j.user_id
+                           AND NOT (j.id = ANY($2::text[]))
+                         GROUP BY j.lane, j.partition
                         """,
+                        list(lanes),
                         list(selected_ids),
                     )
-                    running_counts = {row["user_id"]: row["count"] for row in running_rows}
+                    running_counts = {(row["lane"], row["partition"]): row["count"] for row in running_rows}
             if not claimed:
                 return []
             # Stamp every returned lease after the batch has acquired its locks.
@@ -816,40 +802,61 @@ class PgJobRepository(JobRepository):
         )
         return {row["id"]: row["cancel_requested"] for row in rows}
 
+    async def _lock_queue_file(self, connection: asyncpg.Connection, job_id: str) -> asyncpg.Record | None:
+        # Keep the partition and file fence locked before updating the job,
+        # in the same order as recovery and partition deletion.
+        identity = await connection.fetchrow(
+            "SELECT partition, file_id FROM jobs WHERE id = $1 AND lane IS NOT NULL", job_id
+        )
+        if identity is None:
+            return None
+        partition_locked = await connection.fetchval(
+            "SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE", identity["partition"]
+        )
+        if not partition_locked:
+            return None
+        fence = await connection.fetchrow(
+            """
+            SELECT holder_id FROM file_fences
+             WHERE partition_name = $1 AND file_id = $2
+             FOR UPDATE
+            """,
+            identity["partition"],
+            identity["file_id"],
+        )
+        if fence is None or fence["holder_id"] != job_id:
+            return None
+        return identity
+
     async def settle_job(
-        self, *, job_id: str, attempt: int, owner: str, status: str, error: str | None = None,
+        self,
+        *,
+        job_id: str,
+        attempt: int,
+        owner: str,
+        status: str,
+        error: str | None = None,
         error_code: str | None = None,
     ) -> bool:
         if status not in {"COMPLETED", "FAILED", "CANCELLED"}:
             raise ValueError("Queue settlement requires a terminal status.")
         async with self.pool.acquire() as connection, connection.transaction():
-            identity = await connection.fetchrow(
-                "SELECT partition, file_id FROM jobs WHERE id = $1 AND lane IS NOT NULL", job_id
-            )
+            identity = await self._lock_queue_file(connection, job_id)
             if identity is None:
-                return False
-            partition_locked = await connection.fetchval(
-                "SELECT 1 FROM partitions WHERE partition = $1 FOR UPDATE SKIP LOCKED", identity["partition"]
-            )
-            if not partition_locked:
-                return False
-            fence = await connection.fetchrow(
-                """
-                SELECT holder_id FROM file_fences
-                 WHERE partition_name = $1 AND file_id = $2
-                 FOR UPDATE SKIP LOCKED
-                """,
-                identity["partition"],
-                identity["file_id"],
-            )
-            if fence is None or fence["holder_id"] != job_id:
                 return False
             row = await connection.fetchrow(
                 """
                 UPDATE jobs
-                   SET status = $4::text, error = $5,
-                       error_code = CASE WHEN $4::text = 'FAILED' THEN $6 ELSE error_code END,
+                   SET status = $4::text, error = $5, run_alone = false,
+                       error_code = CASE WHEN $4::text = 'FAILED' THEN COALESCE($6, 'unexpected')
+                                         WHEN $4::text = 'CANCELLED' THEN 'cancelled' END,
+                       failures = failures + ($4::text = 'FAILED')::int,
+                       queue_callback_state = CASE WHEN $4::text = 'FAILED' AND payload->>'queue_callback_url' IS NOT NULL
+                                                   THEN 'PENDING' ELSE queue_callback_state END,
+                       queue_callback_available_at = CASE WHEN $4::text = 'FAILED' AND payload->>'queue_callback_url' IS NOT NULL
+                                                          THEN clock_timestamp() ELSE queue_callback_available_at END,
                        error_reason = CASE WHEN $4::text = 'FAILED' THEN error_reason END,
+                       payload = CASE WHEN $4::text = 'CANCELLED' THEN payload - 'callback_token_encrypted' ELSE payload END,
                        completed_at = clock_timestamp(), lease_owner = NULL, lease_expires_at = NULL,
                        updated_at = clock_timestamp()
                  WHERE id = $1 AND lane IS NOT NULL AND attempt = $2 AND lease_owner = $3
@@ -884,41 +891,53 @@ class PgJobRepository(JobRepository):
             return True
 
     async def retry_job(
-        self, *, job_id: str, attempt: int, owner: str, error: str, error_code: str,
-        kind: str, dependency_budget_seconds: int = 24 * 60 * 60,
+        self,
+        *,
+        job_id: str,
+        attempt: int,
+        owner: str,
+        error: str,
+        error_code: str,
+        kind: str,
+        dependency_budget_seconds: int = 24 * 60 * 60,
     ) -> str:
         """Apply T6 for a live queue attempt."""
         if kind not in {"dependency", "retryable", "contended"}:
             raise ValueError(f"Unsupported retry kind: {kind}")
         if dependency_budget_seconds == 24 * 60 * 60:
-            dependency_budget_seconds = int(
-                os.getenv("INDEXING_DEPENDENCY_RETRY_BUDGET", str(24 * 60 * 60))
-            )
+            dependency_budget_seconds = int(os.getenv("INDEXING_DEPENDENCY_RETRY_BUDGET", str(24 * 60 * 60)))
         async with self.pool.acquire() as connection, connection.transaction():
+            if await self._lock_queue_file(connection, job_id) is None:
+                return "stale"
             row = await connection.fetchrow(
                 """
-                SELECT partition, file_id, failures, first_failed_at, max_attempts, cancel_requested
+                SELECT partition, file_id, failures, first_failed_at, max_attempts, cancel_requested, run_alone
                   FROM jobs
                  WHERE id = $1 AND lane IS NOT NULL AND attempt = $2 AND lease_owner = $3
                    AND status = 'SERIALIZING' AND lease_expires_at > clock_timestamp()
                  FOR UPDATE
                 """,
-                job_id, attempt, owner,
+                job_id,
+                attempt,
+                owner,
             )
             if row is None:
                 return "stale"
             now = await connection.fetchval("SELECT clock_timestamp()")
             first_failed_at = row["first_failed_at"] or now
             elapsed = max(0.0, (now - first_failed_at).total_seconds())
-            charged = kind == "retryable"
+            solo_timeout = kind == "contended" and row["run_alone"]
+            charged = (kind == "retryable" or solo_timeout) and not row["cancel_requested"]
             dependency_exhausted = kind == "dependency" and elapsed >= dependency_budget_seconds
             next_failures = row["failures"] + int(charged)
-            exhausted = dependency_exhausted or (charged and next_failures >= row["max_attempts"])
+            exhausted = dependency_exhausted or solo_timeout or (charged and next_failures >= row["max_attempts"])
             status = "CANCELLED" if row["cancel_requested"] else "FAILED" if exhausted else "QUEUED"
             delay = (
-                0.0 if kind == "contended" else
-                min(600.0, max(30.0, elapsed)) if kind == "dependency" else
-                min(300.0, 5.0 * math.pow(2.0, min(next_failures, 6)))
+                0.0
+                if kind == "contended"
+                else min(600.0, max(30.0, elapsed)) * random.uniform(0.8, 1.2)
+                if kind == "dependency"
+                else _retry_backoff(next_failures)
             )
             updated = await connection.fetchrow(
                 """
@@ -926,9 +945,13 @@ class PgJobRepository(JobRepository):
                    SET status = $4::text,
                        failures = failures + $5,
                        retries_used = retries_used + $5,
-                       first_failed_at = CASE WHEN $6 THEN COALESCE(first_failed_at, $7) ELSE first_failed_at END,
-                       run_alone = CASE WHEN $4::text = 'QUEUED' THEN ($8 = 'contended') ELSE false END,
-                       error = $9, error_reason = $9, error_code = $10,
+                       first_failed_at = CASE WHEN $6 AND $4::text <> 'CANCELLED' THEN COALESCE(first_failed_at, $7) ELSE first_failed_at END,
+                       run_alone = CASE WHEN $4::text = 'QUEUED' THEN run_alone OR $8 = 'contended' ELSE false END,
+                       error = $9, error_reason = $9,
+                       error_code = CASE WHEN $4::text = 'CANCELLED' THEN 'cancelled'
+                                         WHEN $4::text = 'FAILED' AND $8 = 'retryable' THEN 'poison'
+                                         ELSE $10 END,
+                       payload = CASE WHEN $4::text = 'CANCELLED' THEN payload - 'callback_token_encrypted' ELSE payload END,
                        available_at = CASE WHEN $4::text = 'QUEUED' THEN $7 + make_interval(secs => $11) ELSE available_at END,
                        completed_at = CASE WHEN $4::text = 'QUEUED' THEN NULL ELSE $7 END,
                        lease_owner = NULL, lease_expires_at = NULL, heartbeat_at = NULL,
@@ -939,8 +962,17 @@ class PgJobRepository(JobRepository):
                  WHERE id = $1 AND attempt = $2 AND lease_owner = $3 AND status = 'SERIALIZING'
                 RETURNING status
                 """,
-                job_id, attempt, owner, status, int(charged), kind == "dependency", first_failed_at,
-                kind, error[:_MAX_ERROR_CHARS], error_code, delay,
+                job_id,
+                attempt,
+                owner,
+                status,
+                int(charged),
+                kind == "dependency",
+                first_failed_at,
+                kind,
+                error[:_MAX_ERROR_CHARS],
+                error_code,
+                delay,
             )
             if updated is None:
                 return "stale"
@@ -949,7 +981,9 @@ class PgJobRepository(JobRepository):
             await self._user_repo.release_file_slot(job_id, _connection=connection)
             await connection.execute(
                 "DELETE FROM file_fences WHERE partition_name = $1 AND file_id = $2 AND holder_id = $3",
-                row["partition"], row["file_id"], job_id,
+                row["partition"],
+                row["file_id"],
+                job_id,
             )
             return "failed" if status == "FAILED" else "cancelled"
 
@@ -1067,9 +1101,8 @@ class PgJobRepository(JobRepository):
                     UPDATE jobs
                        SET status = COALESCE($4::text, 'QUEUED'), retries_used = $5,
                            failures = failures + $8,
-                           first_failed_at = CASE WHEN $8 = 1 THEN COALESCE(first_failed_at, clock_timestamp())
-                                                  ELSE first_failed_at END,
-                           run_alone = CASE WHEN $4::text IS NULL AND $8 = 0 THEN true ELSE run_alone END,
+                           run_alone = ($4::text IS NULL),
+                           payload = CASE WHEN $4::text = 'CANCELLED' THEN payload - 'callback_token_encrypted' ELSE payload END,
                            error = CASE WHEN $4::text = 'FAILED' AND $7
                                             THEN 'Queue post-commit recovery exhausted its retry budget.'
                                         WHEN $4::text = 'FAILED' THEN 'Queue lease expired after retry budget was exhausted.'
@@ -1080,7 +1113,7 @@ class PgJobRepository(JobRepository):
                                                WHEN $4::text = 'CANCELLED' THEN $6
                                                ELSE error_reason END,
                            error_code = CASE WHEN $4::text = 'FAILED' THEN 'poison'
-                                             WHEN $4::text = 'CANCELLED' AND $6 = 'fence_lost' THEN 'fence_lost'
+                                             WHEN $4::text = 'CANCELLED' THEN $6
                                              ELSE error_code END,
                            queue_callback_state = CASE
                                WHEN $4::text = 'FAILED' AND payload->>'queue_callback_url' IS NOT NULL
@@ -1098,7 +1131,7 @@ class PgJobRepository(JobRepository):
                            queue_callback_lease_expires_at = CASE
                                WHEN $4::text = 'FAILED' THEN NULL ELSE queue_callback_lease_expires_at END,
                            available_at = CASE WHEN $4::text IS NULL
-                               THEN clock_timestamp() + make_interval(secs => LEAST(300::double precision, 5 * power(2, LEAST($5, 6))))
+                               THEN clock_timestamp() + make_interval(secs => $9)
                                ELSE available_at END,
                            completed_at = CASE WHEN $4::text IS NULL THEN NULL ELSE now() END,
                            cancel_requested = CASE WHEN $7 THEN false ELSE cancel_requested END,
@@ -1115,6 +1148,7 @@ class PgJobRepository(JobRepository):
                     terminal_reason,
                     committed,
                     int(charged),
+                    _retry_backoff(next_failures) if charged and not is_poisoned else 0.0,
                 )
                 if updated is None:
                     continue
@@ -1206,16 +1240,18 @@ class PgJobRepository(JobRepository):
                 if len(terminal_rows) < scan_limit:
                     terminal_cursor = None
 
-            # A dead sender must not leave the encrypted callback credential
-            # indefinitely on a settled row.
+            # Expire callbacks and credentials left behind by a dead sender.
             await connection.execute(
                 """
                 UPDATE jobs
-                   SET payload = payload - 'callback_token_encrypted'
+                   SET payload = payload - 'callback_token_encrypted',
+                       queue_callback_state = CASE WHEN queue_callback_state = 'PENDING'
+                                                   THEN 'ABANDONED' ELSE queue_callback_state END,
+                       queue_callback_lease_owner = NULL,
+                       queue_callback_lease_expires_at = NULL
                  WHERE lane IS NOT NULL AND status = ANY($1::text[])
-                   AND completed_at IS NOT NULL
                    AND completed_at < clock_timestamp() - interval '1 hour'
-                   AND payload ? 'callback_token_encrypted'
+                   AND (queue_callback_state = 'PENDING' OR payload ? 'callback_token_encrypted')
                 """,
                 _TERMINAL_STATUSES,
             )
@@ -1269,8 +1305,8 @@ class PgJobRepository(JobRepository):
                       FROM jobs
                      WHERE queue_callback_state = 'PENDING'
                        AND queue_callback_available_at <= clock_timestamp()
-                       AND (queue_callback_lease_expires_at IS NULL
-                            OR queue_callback_lease_expires_at <= clock_timestamp())
+                       AND queue_callback_attempts = 0
+                       AND completed_at >= clock_timestamp() - interval '1 hour'
                      ORDER BY queue_callback_available_at, id
                      LIMIT $1
                      FOR UPDATE SKIP LOCKED
@@ -1299,6 +1335,7 @@ class PgJobRepository(JobRepository):
                     await connection.execute(
                         """
                         UPDATE jobs SET queue_callback_state = 'ABANDONED',
+                                            payload = payload - 'callback_token_encrypted',
                                         queue_callback_lease_owner = NULL,
                                         queue_callback_lease_expires_at = NULL
                          WHERE id = $1 AND queue_callback_lease_owner = $2
@@ -1317,6 +1354,7 @@ class PgJobRepository(JobRepository):
                         await connection.execute(
                             """
                             UPDATE jobs SET queue_callback_state = 'ABANDONED',
+                                            payload = payload - 'callback_token_encrypted',
                                             queue_callback_lease_owner = NULL,
                                             queue_callback_lease_expires_at = NULL
                              WHERE id = $1 AND queue_callback_lease_owner = $2
@@ -1344,40 +1382,25 @@ class PgJobRepository(JobRepository):
                 )
             return deliveries
 
-    async def settle_terminal_queue_callback(
-        self, *, job_id: str, owner: str, delivered: bool, max_attempts: int = 10
-    ) -> bool:
-        if not owner or max_attempts < 1:
-            raise ValueError("Queue callback settlement requires an owner and positive retry limit.")
+    async def settle_terminal_queue_callback(self, *, job_id: str, owner: str, delivered: bool) -> bool:
+        if not owner:
+            raise ValueError("Queue callback settlement requires an owner.")
         row = await self.pool.fetchrow(
             """
             UPDATE jobs
-               SET queue_callback_state = CASE
-                       WHEN $3 THEN 'DELIVERED'
-                       WHEN queue_callback_attempts >= $4 THEN 'ABANDONED'
-                       ELSE 'PENDING' END,
-                   queue_callback_available_at = CASE
-                       WHEN $3 OR queue_callback_attempts >= $4 THEN queue_callback_available_at
-                       ELSE clock_timestamp() + make_interval(
-                           secs => LEAST(3600::double precision, 5 * power(2, LEAST(queue_callback_attempts, 9)))
-                       ) END,
+               SET queue_callback_state = CASE WHEN $3 THEN 'DELIVERED' ELSE 'ABANDONED' END,
                    queue_callback_lease_owner = NULL,
                    queue_callback_lease_expires_at = NULL,
-                   payload = CASE WHEN $3 THEN payload - 'callback_token_encrypted' ELSE payload END,
+                   payload = payload - 'callback_token_encrypted',
                    updated_at = clock_timestamp()
              WHERE id = $1 AND queue_callback_state = 'PENDING' AND queue_callback_lease_owner = $2
-            RETURNING queue_callback_state
+            RETURNING id
             """,
             job_id,
             owner,
             delivered,
-            max_attempts,
         )
-        if row is None:
-            return False
-        if not delivered and row["queue_callback_state"] == "ABANDONED":
-            logger.warning("Abandoned a queue failure callback after its delivery retry budget", task_id=job_id)
-        return True
+        return row is not None
 
     async def upsert_job(self, job: IndexationJob) -> IndexationJob:
         if job.lane is not None:

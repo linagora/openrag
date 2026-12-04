@@ -38,9 +38,10 @@ class FileFenceRepository(ABC):
         The caller holds the fence when the returned ``holder_id`` is its own.
         A fence is free when nobody holds it, when its lease has expired and
         its holder is not an unfinished Postgres queue job, or when it is an
-        ``INDEX`` fence whose task's ``jobs`` row is terminal. Acquiring
-        again with the same ``holder_id`` renews it, so a retried admission is
-        harmless. The partition row must exist.
+        ``INDEX`` fence whose task's ``jobs`` row is terminal. When the fence
+        becomes free, a waiting Postgres queue job takes priority over
+        new indexing and metadata operations. Acquiring again with the same
+        ``holder_id`` renews the lease. The partition row must exist.
         """
 
     @abstractmethod

@@ -48,6 +48,21 @@ SELECT partition_name, file_id, holder_kind, holder_id, acquired_at, expires_at
  WHERE partition_name = $1 AND file_id = $2
 """
 
+_HANDOFF_SQL = """
+UPDATE file_fences AS fence
+   SET holder_kind = 'index', holder_id = pending.id
+  FROM (
+      SELECT id FROM jobs
+       WHERE partition = $1 AND file_id = $2 AND lane IS NOT NULL AND status = 'QUEUED'
+       ORDER BY created_at, id
+       LIMIT 1
+  ) AS pending
+ WHERE fence.partition_name = $1 AND fence.file_id = $2
+   AND (fence.holder_kind <> 'index' OR fence.holder_id <> pending.id)
+RETURNING fence.partition_name, fence.file_id, fence.holder_kind, fence.holder_id,
+          fence.acquired_at, fence.expires_at
+"""
+
 # Each retry means the holder released the fence between the two statements;
 # a handful bounds a pathological loop without ever being reached in practice.
 _ACQUIRE_ATTEMPTS = 5
@@ -89,15 +104,27 @@ class PgFileFenceRepository(FileFenceRepository):
     ) -> FileFence:
         await connection.execute(f"SELECT pg_advisory_xact_lock({_CREATION_LOCK_KEY})", *args[:2])
         for _ in range(_ACQUIRE_ATTEMPTS):
-            inserted = await connection.fetchrow(_INSERT_SQL, *args)
-            if inserted is not None:
-                return _row_to_fence(inserted)
-            holder = await connection.fetchrow(_HOLDER_SQL + " FOR UPDATE", *args[:2])
-            if holder is not None:
+            granted = await connection.fetchrow(_INSERT_SQL, *args)
+            if granted is None:
+                holder = await connection.fetchrow(_HOLDER_SQL + " FOR UPDATE", *args[:2])
+                if holder is None:
+                    continue
                 # Read job state after locking the fence so a concurrent enqueue's
                 # committed job is visible, even if the fence lock made us wait.
-                updated = await connection.fetchrow(_UPDATE_SQL, *args, _TERMINAL_JOB_STATUSES)
-                return _row_to_fence(holder if updated is None else updated)
+                granted = await connection.fetchrow(_UPDATE_SQL, *args, _TERMINAL_JOB_STATUSES)
+                if granted is None:
+                    return _row_to_fence(holder)
+                if holder["holder_id"] == args[3]:
+                    return _row_to_fence(granted)
+
+            # Deletes already take priority over indexing.
+            if args[2] == FileFenceKind.DELETE.value:
+                return _row_to_fence(granted)
+
+            # A waiting replacement can outlive the previous holder and its row.
+            # Give it the fence before exposing the new grant to the caller.
+            pending = await connection.fetchrow(_HANDOFF_SQL, *args[:2])
+            return _row_to_fence(granted if pending is None else pending)
         partition, file_id = args[:2]
         raise RuntimeError(f"Could not read the fence of file {file_id!r} in partition {partition!r}")
 

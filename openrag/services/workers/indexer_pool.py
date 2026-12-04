@@ -893,8 +893,12 @@ class IndexerWorkerActor:
                 if failure.kind in {"dependency", "retryable", "contended"}:
                     store = await self._catalog_claim_store()
                     outcome = await store.job_repo.retry_job(
-                        job_id=task_id, attempt=queue_attempt, owner=queue_owner,
-                        error=tb, error_code=failure.error_code, kind=failure.kind,
+                        job_id=task_id,
+                        attempt=queue_attempt,
+                        owner=queue_owner,
+                        error=tb,
+                        error_code=failure.error_code,
+                        kind=failure.kind,
                     )
                     was_failed = outcome == "failed"
                 else:
@@ -950,16 +954,17 @@ class IndexerWorkerActor:
                 was_failed = True
         if was_failed:
             log_task_failure(log, exc, error_reason)
-            await send_indexing_callback(
-                callback_url,
-                partition,
-                worker_metadata.get("file_id", ""),
-                "error",
-                worker_metadata,
-                callback_token=callback_token,
-                error_code=failure.error_code,
-                retryable=failure.retryable,
-            )
+            if queue_attempt is None:
+                await send_indexing_callback(
+                    callback_url,
+                    partition,
+                    worker_metadata.get("file_id", ""),
+                    "error",
+                    worker_metadata,
+                    callback_token=callback_token,
+                    error_code=failure.error_code,
+                    retryable=failure.retryable,
+                )
 
     async def _await_worker_ref_registration(self, task_id: str, *, queued: bool = False) -> None:
         """Do not start indexing until cancellation can target this worker."""
