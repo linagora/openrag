@@ -1,12 +1,14 @@
-"""Marker, Docling and PyMuPDF convert the same pages of a PDF: its first ``MAX_PDF_PAGES`` (#1519).
+"""Every PDF parser converts the same pages of a PDF: its first ``MAX_PDF_PAGES`` (#1519).
 
-Docling and PyMuPDF had no cap: a PDF with a very high page count held a
-worker's CPU and memory for every page, where Marker stops at 2,000.
+Docling, PyMuPDF and the OCR client had no cap: a PDF with a very high page
+count held a worker's CPU and memory for every page, where Marker stops at 2,000.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 from types import SimpleNamespace
 
 import pymupdf
@@ -14,12 +16,15 @@ import pytest
 from core.indexing import pdf_page_cap as page_cap_module
 from core.indexing.parsers.pdf import pymupdf as pymupdf_parser
 from core.indexing.pdf_page_cap import pdf_page_cap
+from core.models.document import Document, DocumentType
 from docling.backend.pdf_backend import PdfDocumentBackend
 from docling.backend.pypdfium2_backend import PyPdfiumDocumentBackend
 from docling.datamodel.base_models import ConversionStatus, InputFormat
 from docling.datamodel.pipeline_options import PdfPipelineOptions
 from docling.document_converter import DocumentConverter, PdfFormatOption
 from docling.pipeline.base_pipeline import PaginatedPipeline
+from services.inference.parsers import _base_openai_parser
+from services.inference.parsers.dotsocr import DotsOCRPdfClient
 from services.workers.parsers import docling_workers, marker_workers
 
 CAP = 3
@@ -60,11 +65,12 @@ def test_zero_or_a_negative_limit_disables_the_cap(monkeypatch, limit):
     assert pdf_page_cap() is None
 
 
-def test_the_pdf_parsers_read_the_one_shared_cap():
+def test_every_pdf_parser_reads_the_one_shared_cap():
     """One constant, not a copy each parser could let drift."""
     assert marker_workers.pdf_page_cap is pdf_page_cap
     assert docling_workers.pdf_page_cap is pdf_page_cap
     assert pymupdf_parser.pdf_page_cap is pdf_page_cap
+    assert _base_openai_parser.pdf_page_cap is pdf_page_cap
 
 
 # ---------------------------------------------------------------------------
@@ -259,3 +265,48 @@ def test_pymupdf_retries_on_a_cleaned_copy_of_the_first_pages_only(monkeypatch, 
 
     assert seen == [CAP, CAP]
     assert texts == [f"page {number}" for number in range(1, CAP + 1)]
+
+
+# ---------------------------------------------------------------------------
+# OCR client (DotsOCRLoader, OpenAILoader)
+# ---------------------------------------------------------------------------
+
+
+class _VLM:
+    def __init__(self):
+        self.calls = 0
+
+    async def caption_image(self, _png, prompt=None):
+        self.calls += 1
+        return json.dumps([{"bbox": [0, 0, 10, 10], "category": "Text", "text": f"page {self.calls}"}])
+
+
+def _pdf_document(tmp_path, pages: int) -> Document:
+    with open(_pdf(tmp_path, pages), "rb") as file:
+        return Document(filename="f.pdf", content_type=DocumentType.PDF, raw_bytes=file.read())
+
+
+@pytest.mark.parametrize(("pages", "converted"), [(CAP + 2, CAP), (CAP, CAP), (CAP - 1, CAP - 1)])
+async def test_the_ocr_client_renders_only_the_first_pages_of_a_pdf_over_the_cap(caplog, tmp_path, pages, converted):
+    vlm = _VLM()
+
+    with caplog.at_level(logging.WARNING, logger=_base_openai_parser.__name__):
+        result = await DotsOCRPdfClient(vlm, scale=0.1).parse(_pdf_document(tmp_path, pages))
+
+    assert result.page_count == converted
+    assert vlm.calls == converted
+    warnings = [record.getMessage() for record in caplog.records if record.name == _base_openai_parser.__name__]
+    if pages > CAP:
+        assert warnings == [f"PDF has {pages} pages; processing only the first {CAP} (max page cap)"]
+    else:
+        assert warnings == []
+
+
+async def test_the_ocr_client_renders_every_page_when_the_cap_is_disabled(monkeypatch, tmp_path):
+    monkeypatch.setattr(page_cap_module, "MAX_PDF_PAGES", 0)
+    vlm = _VLM()
+
+    result = await DotsOCRPdfClient(vlm, scale=0.1).parse(_pdf_document(tmp_path, CAP + 2))
+
+    assert result.page_count == CAP + 2
+    assert vlm.calls == CAP + 2

@@ -1,9 +1,10 @@
 """How many pages of one PDF the PDF parsers convert at most.
 
 A parser-bomb cap: a crafted PDF with a very high page count must not hold an
-indexing worker's CPU and memory for the whole file. Marker and Docling both
-convert the first ``MAX_PDF_PAGES`` pages and leave the rest out, so a file
-indexes the same pages whichever of them parses it (#1519).
+indexing worker's CPU and memory for the whole file. Every PDF parser (Marker,
+Docling, PyMuPDF and the OCR client) converts the first ``MAX_PDF_PAGES``
+pages and leaves the rest out, so a file indexes the same pages whichever of
+them parses it (#1519).
 """
 
 from __future__ import annotations
