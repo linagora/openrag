@@ -13,6 +13,31 @@ The commands are written for bash. In zsh, run `setopt interactive_comments sh_w
 first. Without it, zsh does not treat `#` as the start of a comment and does not
 split `$DC` into `docker compose`, so the commands below fail.
 
+## OpenRAG UNRELEASED: query expansion removed
+
+Retrieval no longer expands a query. The `multiQuery` retriever had the LLM write
+variants of each query and searched with all of them; the `hyde` retriever had it
+write an answer to the query and searched with that. Both are removed: retrieval
+searches each query once, as the `single` retriever of the seeded `default`
+preset did, and a retrieval preset has no `type` any more. The query
+contextualizer still rewrites the last message as a standalone query, and splits
+a question into sub-queries when it covers independent parts (two periods, two
+products), but it does not add rephrasings of the same question.
+
+The upgrade deletes the seeded `multiquery` and `hyde` presets unless a partition
+uses one. A partition on one keeps it, and it now retrieves like `default`: move
+the partition to `default`, then delete the preset. The upgrade removes `type`,
+`llm`, `hyde_prompt_name` and `multi_query_prompt_name` from the stored retrieval
+presets. A downgrade restores neither these fields nor the deleted presets; a
+request that still sends the fields has no effect. `GET /presets/options` no
+longer returns `retrieval_types`. `RETRIEVER_TYPE` is no longer read: remove it.
+The retrieval configuration fingerprint, in a retrieval trace and in a partition
+snapshot, changes once, even for an unchanged preset: the removed fields no longer
+go into it.
+The `hyde` and `multi_query` prompts are no longer used; they can still be listed,
+edited and deleted, but not created. See
+[Pipeline Presets](/openrag/documentation/api/#-pipeline-presets).
+
 ## OpenRAG UNRELEASED: the bundled PostgreSQL image
 
 The Helm chart now pins the bundled PostgreSQL image to PostgreSQL 18.7.0 by
