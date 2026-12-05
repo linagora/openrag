@@ -13,6 +13,7 @@ from core.config import load_config
 from core.indexing.parsers.document_parser import BasePooledParser
 from core.indexing.parsers.progress import report_parser_substage
 from core.indexing.pdf_integrity import pdfium_page_count
+from core.indexing.pdf_page_cap import pdf_page_cap
 from core.models.document import (
     Document,
     DocumentType,
@@ -164,11 +165,6 @@ def _apply_parse_memory_limit(memory_limit_mb: int) -> None:
         min_headroom_mb=_MIN_PARSE_HEADROOM_MB,
     )
 
-
-# Parser-bomb cap: never process more than this many pages from one PDF, so a
-# crafted high-page-count file can't exhaust CPU/memory during ingestion.
-# 0 or negative disables the cap.
-_MAX_PDF_PAGES = 2000
 
 # How many times a pool-recycle retries after its own reset call is cancelled
 # (rather than failing) before the worker slot is dropped for good.
@@ -599,12 +595,11 @@ class MarkerPool:
 
         # Off the loop, which every other chunk's bookkeeping runs on.
         total_pages = await asyncio.to_thread(self._get_page_count, file_path)
-        capped = _MAX_PDF_PAGES > 0 and total_pages > _MAX_PDF_PAGES
+        cap = pdf_page_cap()
+        capped = cap is not None and total_pages > cap
         if capped:
-            self.logger.warning(
-                f"PDF has {total_pages} pages; processing only the first {_MAX_PDF_PAGES} (max page cap)"
-            )
-        page_count = min(total_pages, _MAX_PDF_PAGES) if _MAX_PDF_PAGES > 0 else total_pages
+            self.logger.warning(f"PDF has {total_pages} pages; processing only the first {cap} (max page cap)")
+        page_count = cap if capped else total_pages
 
         if chunk_size <= 0:
             # When capped, restrict to the first page_count pages instead of all.
