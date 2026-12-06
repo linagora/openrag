@@ -55,6 +55,22 @@ renders the Secret itself: a `POSTGRES_AUTO_CREATE_DB` in an `env.existingSecret
 in a secret from an external secrets operator replaces `autoCreateDatabase`
 unchecked.
 
+## OpenRAG UNRELEASED: usage accounting
+
+From OpenRAG UNRELEASED, OpenRAG records what each user's calls consume (tokens,
+analysed pages, seconds of audio) and serves it on `GET /usage/records`, for a quota
+service to read (see [Usage accounting](/openrag/documentation/usage/)). It is on by
+default.
+
+- A migration creates the `usage_ledger` table. Where migrations are applied by a Job
+  or an init step (`POSTGRES_RUN_MIGRATIONS=false`), apply it before the new API and
+  indexer workers start. Until the table exists, nothing is stored and the usage
+  route fails; calls to models are not affected.
+- The table holds at most one row per minute for each user, end user, partition,
+  operation, model and kind of quantity, and rows older than `USAGE_RETENTION_DAYS`
+  (30 by default, 14 at least) are deleted.
+- `USAGE_TRACKING_ENABLED=false` turns the recording off.
+
 ## OpenRAG 2.3.7: the reranker model revision
 
 On 2026-11-21, `Alibaba-NLP/gte-multilingual-reranker-base`, the default reranker

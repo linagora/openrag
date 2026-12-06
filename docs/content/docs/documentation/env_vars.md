@@ -841,6 +841,15 @@ The `index_url` tool stores what it downloads in `DATA_DIR`, as an upload is sto
 | `OPENRAG_MCP_DOWNLOAD_TIMEOUT` | `float` | `30.0` | Timeout (seconds) for the server-side `index_url` fetch (SSRF/DoS hardening). |
 | `OPENRAG_MCP_MAX_DOWNLOAD_BYTES` | `int` | `104857600` | Maximum bytes downloaded by an `index_url` fetch. Default is 100 MiB. |
 
+### Usage Accounting
+
+OpenRAG records what each user's calls consume (tokens, analysed pages, seconds of audio) and serves it on `GET /usage/records`. It refuses nothing on it. See [Usage accounting](/openrag/documentation/usage/).
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| `USAGE_TRACKING_ENABLED` | `bool` | `true` | UNRELEASED: Record usage in the API and in the indexer workers. Read when a process starts: set to `false`, it records and purges nothing, and `GET /usage/records` keeps serving what the ledger already holds. |
+| `USAGE_RETENTION_DAYS` | `int` | `30` | UNRELEASED: Days a row is kept in the ledger, at least `14`. A consumer that was down catches up from what is kept, so keep it above the longest outage you want to survive: the Twake quota service asks for at least 14 days, which is why a shorter value is refused at startup. The API process removes older rows hourly. |
+
 ### Advanced & Legacy Variables
 
 #### Model-endpoint seed overrides (legacy aliases)
