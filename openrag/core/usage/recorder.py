@@ -36,6 +36,15 @@ def remove_usage_sink(sink: UsageSink) -> None:
         _sink = None
 
 
+def is_recording() -> bool:
+    """Whether what a call consumes would be kept: a sink is installed and someone is to be charged.
+
+    For the callers whose measuring costs something (probing an audio file),
+    so that they skip it when nothing would be kept.
+    """
+    return _sink is not None and current_usage_context() is not None
+
+
 def record_response_usage(response: object, *, model: str | None, context: UsageContext | None = None) -> None:
     """Record the OpenAI-shaped ``usage`` block of *response*, if it has one.
 
@@ -121,6 +130,9 @@ def _tokens_of(response: object, model: str | None) -> Quantity | None:
         return None
     input_tokens = _count(usage.get("prompt_tokens")) or _count(usage.get("input_tokens"))
     output_tokens = _count(usage.get("completion_tokens")) or _count(usage.get("output_tokens"))
+    if not input_tokens and not output_tokens:
+        # A rerank server reports one number, what it read: it writes nothing.
+        input_tokens = _count(usage.get("total_tokens"))
     if not input_tokens and not output_tokens:
         # A provider that reports nothing is not a call that consumed nothing.
         return None

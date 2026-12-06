@@ -16,7 +16,7 @@ from __future__ import annotations
 import hashlib
 import os
 import tempfile
-from collections.abc import AsyncIterable, AsyncIterator, Iterable, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -28,6 +28,7 @@ import pytest
 from core.embeddings.embedder import Embedder
 from core.ports.catalog_store import CatalogStore
 from core.ports.object_store import ByteRange, ObjectInfo, ObjectStore, validate_metadata
+from core.usage import Quantity, UsageContext, install_usage_sink
 from core.utils.exceptions import ObjectNotFoundError, ObjectStoreError
 from core.utils.object_keys import LEGACY, validate_key, validate_suffix
 from core.vector_stores.vector_store import VectorStore
@@ -325,3 +326,28 @@ def pdf_samples() -> PdfSamples:
         tail_cut=sound[: sound.index(b"\nxref\n") + 1],
         encrypted=encrypted,
     )
+
+
+class RecordedUsage:
+    """Stands in for the process's usage sink: keeps what was recorded, with who it was recorded for."""
+
+    def __init__(self) -> None:
+        self.added: list[tuple[UsageContext, Quantity]] = []
+
+    def add(self, context: UsageContext, quantity: Quantity) -> None:
+        self.added.append((context, quantity))
+
+    @property
+    def quantities(self) -> list[Quantity]:
+        return [quantity for _, quantity in self.added]
+
+
+@pytest.fixture
+def recorded_usage() -> Iterator[RecordedUsage]:
+    """Install a sink for the test, so a model call made under a bound context shows what it recorded."""
+    sink = RecordedUsage()
+    install_usage_sink(sink)
+    try:
+        yield sink
+    finally:
+        install_usage_sink(None)

@@ -14,6 +14,7 @@ from core.usage import (
     UsageContext,
     bind_usage_context,
     install_usage_sink,
+    is_recording,
     record_audio_seconds,
     record_pages,
     record_response_usage,
@@ -84,6 +85,21 @@ def test_an_embedding_response_counts_input_tokens_only(sink):
         record_response_usage(response, model="bge-m3")
 
     assert quantities(sink) == [Quantity(model="bge-m3", input_tokens=12)]
+
+
+def test_a_response_that_reports_only_a_total_counts_it_as_input(sink):
+    # Rerank servers report one number: they read text and write none.
+    with bind_usage_context(INDEXING):
+        record_response_usage({"usage": {"total_tokens": 321}}, model="reranker")
+
+    assert quantities(sink) == [Quantity(model="reranker", input_tokens=321)]
+
+
+def test_the_total_is_not_used_when_the_response_splits_its_tokens(sink):
+    with bind_usage_context(QUESTION):
+        record_response_usage({"usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}, model="m")
+
+    assert quantities(sink) == [Quantity(model="m", input_tokens=10, output_tokens=5)]
 
 
 def test_the_input_output_spelling_of_the_usage_block_is_read_too(sink):
@@ -160,6 +176,18 @@ def test_a_failing_sink_never_fails_the_call_it_measures():
             record_audio_seconds("whisper", 3.0)
     finally:
         install_usage_sink(None)
+
+
+def test_a_call_is_recorded_only_when_there_is_a_sink_and_someone_to_charge(sink):
+    # Lets a caller skip work that only exists to measure (probing an audio file).
+    assert is_recording() is False
+
+    with bind_usage_context(QUESTION):
+        assert is_recording() is True
+
+    install_usage_sink(None)
+    with bind_usage_context(QUESTION):
+        assert is_recording() is False
 
 
 def test_a_sink_removes_only_itself():

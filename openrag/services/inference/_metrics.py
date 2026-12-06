@@ -39,6 +39,7 @@ from core.observability.inference_metrics import (
     record_inference,
     record_usage_from_response,
 )
+from core.usage import record_response_usage
 from core.utils.exceptions import (
     CircuitBreakerOpenError,
     EmbeddingTimeoutError,
@@ -69,6 +70,12 @@ def resolve_provider(instance: Any, kwargs: dict[str, Any]) -> str:
             pass
     name = getattr(instance, PROVIDER_NAME_ATTR, None)
     return name if isinstance(name, str) and name else _UNKNOWN_PROVIDER
+
+
+def _configured_model(instance: Any) -> str | None:
+    """The model a client was configured with: what a response that names none is recorded under."""
+    name = getattr(instance, "_model", None)
+    return name if isinstance(name, str) and name else None
 
 
 def outcome_for(exc: BaseException, *, operation: str) -> str:
@@ -140,9 +147,11 @@ def with_inference_metrics(operation: str, *, capture_usage: bool = False) -> Ca
         operation: One of ``INFERENCE_OPERATION_VALUES`` — a *kind* of call, not
             a model name.
         capture_usage: Read an OpenAI-shaped ``usage`` block off the returned
-            payload into ``openrag_llm_tokens_total``. Only for methods that
-            return the raw provider response; embedding and rerank responses
-            carry no usage.
+            payload into ``openrag_llm_tokens_total`` and into the per-user
+            usage record. Only for methods that return the raw provider
+            response. The embedding, rerank and caption methods return vectors,
+            scores and text: they record the ``usage`` of their responses
+            themselves, where they read them.
     """
 
     def decorator(func: Callable) -> Callable:
@@ -168,6 +177,10 @@ def with_inference_metrics(operation: str, *, capture_usage: bool = False) -> Ca
                 )
             if capture_usage:
                 record_usage_from_response(result, operation=operation)
+                # What a caller's own provider consumed is not what this
+                # deployment consumed: only the metric above keeps it.
+                if provider != CLIENT_OVERRIDE_PROVIDER:
+                    record_response_usage(result, model=_configured_model(self))
             return result
 
         # Read by ``set_provider_name`` to start this client's series at 0.
