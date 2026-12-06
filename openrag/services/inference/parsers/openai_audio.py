@@ -46,6 +46,7 @@ from core.utils.logging import get_logger
 from openai import AsyncOpenAI
 from pydub import AudioSegment
 from services.inference.parsers.moss_transcript import normalize_moss_speaker_aware_transcript
+from services.usage.audio_duration import record_audio_duration
 
 logger = get_logger()
 
@@ -502,6 +503,9 @@ class OpenAIAudioClient(BaseClientParser):
                 configured_stt_endpoint=endpoint_config is not None,
             ).info("Sending audio transcription request")
             response = await client.audio.transcriptions.create(**kwargs)
+            # The audio is metered by the second, and the file that was sent is
+            # the one to measure: only a transcription that succeeded is recorded.
+            await record_audio_duration(model, path)
             transcript = self._response_text(response)
             if self._moss_speaker_aware_enabled(endpoint_config):
                 return normalize_moss_speaker_aware_transcript(transcript)

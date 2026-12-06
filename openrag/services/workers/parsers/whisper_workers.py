@@ -16,6 +16,7 @@ from core.models.document import (
 from core.utils.exceptions import ServiceUnavailableError
 from core.utils.logging import get_logger
 from faster_whisper import WhisperModel
+from services.usage.audio_duration import record_audio_duration
 
 from ..ray_utils import call_ray_actor_method_with_timeout, call_ray_actor_with_timeout, retry_with_backoff
 
@@ -322,6 +323,9 @@ class LocalWhisperLoader(BasePooledParser):
             except Exception as e:
                 logger.error("Error transcribing audio", error=str(e))
                 raise
+            # Metered by the second, measured on the file the pool was given;
+            # only a transcription that succeeded is recorded.
+            await record_audio_duration(self.config.loader.local_whisper.model, path)
 
         text_blocks = [TextBlock(text=text, page_number=1)] if text else []
         return ProcessedDocument(
