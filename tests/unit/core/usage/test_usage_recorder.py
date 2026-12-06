@@ -17,6 +17,7 @@ from core.usage import (
     record_audio_seconds,
     record_pages,
     record_response_usage,
+    remove_usage_sink,
 )
 
 
@@ -157,6 +158,23 @@ def test_a_failing_sink_never_fails_the_call_it_measures():
             record_response_usage({"usage": {"prompt_tokens": 5, "completion_tokens": 5}}, model="m")
             record_pages("marker", 3)
             record_audio_seconds("whisper", 3.0)
+    finally:
+        install_usage_sink(None)
+
+
+def test_a_sink_removes_only_itself():
+    mine, theirs = ListSink(), ListSink()
+    install_usage_sink(theirs)
+    try:
+        remove_usage_sink(mine)
+        with bind_usage_context(QUESTION):
+            record_pages("marker", 3)
+        assert len(theirs.added) == 1
+
+        remove_usage_sink(theirs)
+        with bind_usage_context(QUESTION):
+            record_pages("marker", 3)
+        assert len(theirs.added) == 1
     finally:
         install_usage_sink(None)
 

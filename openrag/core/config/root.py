@@ -39,6 +39,7 @@ from .retrieval import (
     WebSearchConfig,
     _default_reranker_config,
 )
+from .usage import UsageConfig
 
 
 class Settings(ConfigMixin):
@@ -74,3 +75,4 @@ class Settings(ConfigMixin):
     presets: PresetsConfig = Field(default_factory=PresetsConfig)
     partitions: dict[str, PartitionConfig] = Field(default_factory=dict)
     auth: AuthConfig = Field(default_factory=AuthConfig)
+    usage: UsageConfig = Field(default_factory=UsageConfig)

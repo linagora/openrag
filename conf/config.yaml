@@ -437,6 +437,15 @@ mcp:
   download_timeout: 30.0
   max_download_bytes: 104857600  # 100 MiB
 
+# --- Usage accounting ---
+# Env: USAGE_TRACKING_ENABLED, USAGE_RETENTION_DAYS
+# What each user's calls consumed (tokens, analysed pages, seconds of audio),
+# served on GET /usage/records. Nothing is refused on it.
+usage:
+  enabled: true
+  # A consumer that was down catches up from what is kept: never less than 14 days.
+  retention_days: 30
+
 # Operator-managed accounts provisioned by the API at startup. Each entry names
 # the env var carrying its token (token_env), never the token. The SEED_USERS
 # env var (a JSON list) replaces this list; see docs/documentation/user_auth.md.

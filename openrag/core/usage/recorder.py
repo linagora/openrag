@@ -29,6 +29,13 @@ def install_usage_sink(sink: UsageSink | None) -> None:
     _sink = sink
 
 
+def remove_usage_sink(sink: UsageSink) -> None:
+    """Stop recording into *sink*, unless another one has been installed since."""
+    global _sink
+    if _sink is sink:
+        _sink = None
+
+
 def record_response_usage(response: object, *, model: str | None, context: UsageContext | None = None) -> None:
     """Record the OpenAI-shaped ``usage`` block of *response*, if it has one.
 

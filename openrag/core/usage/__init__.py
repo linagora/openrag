@@ -22,6 +22,7 @@ from core.usage.models import (
     Unit,
     UsageDelta,
     UsageKey,
+    UsagePage,
     UsagePosition,
     UsageRow,
     UsageSink,
@@ -34,6 +35,7 @@ from core.usage.recorder import (
     record_audio_seconds,
     record_pages,
     record_response_usage,
+    remove_usage_sink,
 )
 
 __all__ = [
@@ -47,6 +49,7 @@ __all__ = [
     "UsageContext",
     "UsageDelta",
     "UsageKey",
+    "UsagePage",
     "UsagePosition",
     "UsageRow",
     "UsageSink",
@@ -62,4 +65,5 @@ __all__ = [
     "record_audio_seconds",
     "record_pages",
     "record_response_usage",
+    "remove_usage_sink",
 ]

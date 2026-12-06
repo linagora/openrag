@@ -119,3 +119,15 @@ class ClosedUsage:
     has_more: bool
     #: Epoch seconds: every minute before this one is closed and will not change.
     closed_before: int
+
+
+@dataclass(frozen=True, slots=True)
+class UsagePage:
+    """What the usage API answers: a page of closed rows and the cursor to ask for the next one."""
+
+    rows: list[UsageRow]
+    #: Opaque. Always given, also when the page is empty.
+    next_cursor: str
+    has_more: bool
+    #: Epoch seconds: every minute before this one is closed and will not change.
+    closed_before: int

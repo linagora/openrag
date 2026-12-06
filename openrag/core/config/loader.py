@@ -210,6 +210,9 @@ _ENV_OVERRIDES: list[tuple[str, str, type]] = [
     ("OPENRAG_MCP_SIMILARITY_THRESHOLD", "mcp.similarity_threshold", float),
     ("OPENRAG_MCP_DOWNLOAD_TIMEOUT", "mcp.download_timeout", float),
     ("OPENRAG_MCP_MAX_DOWNLOAD_BYTES", "mcp.max_download_bytes", int),
+    # Usage accounting
+    ("USAGE_TRACKING_ENABLED", "usage.enabled", bool),
+    ("USAGE_RETENTION_DAYS", "usage.retention_days", int),
 ]
 
 _AUDIO_EXTENSIONS = ("mp3", "flac", "ogg", "aac", "flv", "wma", "mp4")
