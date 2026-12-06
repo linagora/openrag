@@ -1,0 +1,49 @@
+"""Per-user accounting of what OpenRAG consumes: tokens, analysed pages, seconds of audio.
+
+An entry point binds a :class:`UsageContext`; the clients record into the sink
+that the process installed; an aggregator adds the quantities up per minute; a
+ledger keeps the sums, which the usage API serves.
+"""
+
+from core.usage.aggregator import UsageAggregator
+from core.usage.context import (
+    Operation,
+    UsageContext,
+    bind_usage_context,
+    current_usage_context,
+    indexing_context,
+    normalize_end_user,
+    question_context,
+)
+from core.usage.models import Quantity, Unit, UsageDelta, UsageKey, UsageSink, UsageTotals
+from core.usage.recorder import (
+    UNKNOWN_MODEL,
+    StreamUsage,
+    install_usage_sink,
+    record_audio_seconds,
+    record_pages,
+    record_response_usage,
+)
+
+__all__ = [
+    "UNKNOWN_MODEL",
+    "Operation",
+    "Quantity",
+    "StreamUsage",
+    "Unit",
+    "UsageAggregator",
+    "UsageContext",
+    "UsageDelta",
+    "UsageKey",
+    "UsageSink",
+    "UsageTotals",
+    "bind_usage_context",
+    "current_usage_context",
+    "indexing_context",
+    "install_usage_sink",
+    "normalize_end_user",
+    "question_context",
+    "record_audio_seconds",
+    "record_pages",
+    "record_response_usage",
+]
