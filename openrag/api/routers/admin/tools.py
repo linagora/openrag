@@ -19,6 +19,7 @@ from api.dependencies.files import (
     validate_metadata,
 )
 from api.schemas.admin.tools import ToolInfo
+from core.usage import bind_usage_context, question_context
 from core.utils.exceptions import OpenRAGError
 from core.utils.logging import get_logger
 from di.providers import get_config, get_conversion_service
@@ -27,8 +28,9 @@ from fastapi.responses import JSONResponse
 
 logger = get_logger()
 
-# No handler here reads the user, so declare the dependency on the router
-# rather than leaving it to AuthMiddleware alone.
+# Only ``extractText`` reads the user (to say whom the models that read a file are
+# called for); the dependency is on the router so that no tool is left to
+# AuthMiddleware alone. FastAPI resolves it once per request.
 router = APIRouter(dependencies=[Depends(current_user)])
 
 
@@ -97,6 +99,7 @@ async def execute_tool(
     file: UploadFile = Depends(validate_file_format),
     tool: str = Depends(validate_tool),
     metadata: dict = Depends(validate_metadata),
+    user: dict = Depends(current_user),
     config=Depends(get_config),
     service=Depends(get_conversion_service),
 ):
@@ -111,11 +114,14 @@ async def execute_tool(
             )
 
             logger.debug(f"Execute tool extractText with file {file.filename}")
-            sanitized_content = await service.serialize_file(
-                file_path=str(file_path),
-                filename=file.filename,
-                metadata=metadata,
-            )
+            # The file is parsed, captioned and transcribed here, in the API
+            # process, by the models that the user's key is answerable for.
+            with bind_usage_context(question_context(user_id=user["id"], partitions=[], request_user=None)):
+                sanitized_content = await service.serialize_file(
+                    file_path=str(file_path),
+                    filename=file.filename,
+                    metadata=metadata,
+                )
             logger.debug("extractText done")
 
             return JSONResponse(
