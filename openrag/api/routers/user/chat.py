@@ -32,6 +32,7 @@ from api.schemas.user.chat import OpenAIChatCompletionRequest, OpenAICompletionR
 from core.config import load_config
 from core.config.endpoints import client_llm_override, custom_endpoint_override_enabled
 from core.prompts import message_tokens, tool_definition_tokens
+from core.usage import bind_usage_context, question_context
 from core.utils import consts
 from core.utils.exceptions import OpenRAGError, ServiceUnavailableError
 from core.utils.logging import get_logger
@@ -601,44 +602,54 @@ async def openai_chat_completion(
     def prep(docs, web):
         return __prepare_sources(request2, docs, web)
 
+    # Who the model calls below are for. Bound around the service and not here in
+    # the handler: a streamed answer is produced by the response, after the
+    # handler has returned and in other tasks, so it binds again inside its
+    # generator.
+    usage_context = question_context(
+        user_id=user["id"], partitions=partitions, request_user=getattr(request, "user", None)
+    )
+
     if request.stream:
 
         async def stream_response():
-            try:
-                async for sse_line in service.chat_stream(
-                    partitions=partitions,
-                    payload=request.model_dump(exclude_none=True),
-                    prepare_sources=prep,
-                    model_name=model_name,
-                    request_id=getattr(request2.state, "request_id", None),
-                    max_prompt_tokens=max_prompt_tokens,
-                    resolved_request=resolved,
-                ):
-                    yield sse_line
-            except asyncio.CancelledError:
-                log.info("Client disconnected during streaming")
-                return
-            except OpenRAGError as e:
-                log.warning("OpenRAG error during streaming", code=e.code, error=e.message)
-                yield _make_sse_error(e.message, e.code)
-            except Exception as e:
-                # Unexpected (non-OpenRAGError) failure: attach the traceback so the
-                # actual fault is visible, not just its str() — the client only gets
-                # a generic message, so the log is the only record of the root cause.
-                log.opt(exception=e).error("Error during streaming", error=str(e))
-                yield _make_sse_error("An unexpected error occurred during streaming", "UNEXPECTED_ERROR")
+            with bind_usage_context(usage_context):
+                try:
+                    async for sse_line in service.chat_stream(
+                        partitions=partitions,
+                        payload=request.model_dump(exclude_none=True),
+                        prepare_sources=prep,
+                        model_name=model_name,
+                        request_id=getattr(request2.state, "request_id", None),
+                        max_prompt_tokens=max_prompt_tokens,
+                        resolved_request=resolved,
+                    ):
+                        yield sse_line
+                except asyncio.CancelledError:
+                    log.info("Client disconnected during streaming")
+                    return
+                except OpenRAGError as e:
+                    log.warning("OpenRAG error during streaming", code=e.code, error=e.message)
+                    yield _make_sse_error(e.message, e.code)
+                except Exception as e:
+                    # Unexpected (non-OpenRAGError) failure: attach the traceback so the
+                    # actual fault is visible, not just its str() — the client only gets
+                    # a generic message, so the log is the only record of the root cause.
+                    log.opt(exception=e).error("Error during streaming", error=str(e))
+                    yield _make_sse_error("An unexpected error occurred during streaming", "UNEXPECTED_ERROR")
 
         return StreamingResponse(stream_response(), media_type="text/event-stream")
 
-    chunk = await service.chat(
-        partitions=partitions,
-        payload=request.model_dump(exclude_none=True),
-        prepare_sources=prep,
-        model_name=model_name,
-        request_id=getattr(request2.state, "request_id", None),
-        max_prompt_tokens=max_prompt_tokens,
-        resolved_request=resolved,
-    )
+    with bind_usage_context(usage_context):
+        chunk = await service.chat(
+            partitions=partitions,
+            payload=request.model_dump(exclude_none=True),
+            prepare_sources=prep,
+            model_name=model_name,
+            request_id=getattr(request2.state, "request_id", None),
+            max_prompt_tokens=max_prompt_tokens,
+            resolved_request=resolved,
+        )
     log.debug("Returning non-streaming completion chunk.")
     return JSONResponse(content=chunk)
 
@@ -742,12 +753,16 @@ async def openai_completion(
     # Off the event loop, as in openai_chat_completion.
     await asyncio.to_thread(check_tokens_limit, request, log, budget)
 
-    resp = await service.complete(
-        partitions=partitions,
-        payload=request.model_dump(exclude_none=True),
-        prepare_sources=lambda docs, _web: __prepare_sources(request2, docs),
-        max_prompt_tokens=_max_prompt_tokens(request, budget),
-        resolved_request=resolved,
+    usage_context = question_context(
+        user_id=user["id"], partitions=partitions, request_user=getattr(request, "user", None)
     )
+    with bind_usage_context(usage_context):
+        resp = await service.complete(
+            partitions=partitions,
+            payload=request.model_dump(exclude_none=True),
+            prepare_sources=lambda docs, _web: __prepare_sources(request2, docs),
+            max_prompt_tokens=_max_prompt_tokens(request, budget),
+            resolved_request=resolved,
+        )
     log.debug("Returning completion response.")
     return JSONResponse(content=resp)
