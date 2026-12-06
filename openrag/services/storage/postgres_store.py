@@ -41,6 +41,7 @@ from services.persistence.partition_repo import PgPartitionRepository
 from services.persistence.preset_repo import PgPresetRepository
 from services.persistence.prompt_repo import PgPromptRepository
 from services.persistence.topic_tag_repo import PgTopicTagRepository
+from services.persistence.usage_repo import PgUsageRepository
 from services.persistence.user_repo import PgUserRepository
 from services.persistence.workspace_repo import PgWorkspaceRepository
 
@@ -62,6 +63,7 @@ if TYPE_CHECKING:
     from core.ports.preset_repo import PresetRepository
     from core.ports.prompt_repo import PromptRepository
     from core.ports.topic_tag_repo import TopicTagRepository
+    from core.ports.usage_repo import UsageRepository
     from core.ports.user_repo import UserRepository
     from core.ports.workspace_repo import WorkspaceRepository
 
@@ -99,6 +101,7 @@ class PostgresStore(CatalogStore):
             pool_getter, max_unfinished_per_user=config.indexing_max_unfinished_jobs_per_user
         )
         self._file_fence_repo = PgFileFenceRepository(pool_getter)
+        self._usage_repo = PgUsageRepository(pool_getter)
 
         # Stubs — every method raises StubRepositoryError until the matching
         # table exists. Listed in the post-refactoring roadmap.
@@ -196,6 +199,10 @@ class PostgresStore(CatalogStore):
     @property
     def file_fence_repo(self) -> FileFenceRepository:
         return self._file_fence_repo
+
+    @property
+    def usage_repo(self) -> UsageRepository:
+        return self._usage_repo
 
     # ------------------------------------------------------------------
     # Stub repos — methods raise StubRepositoryError until the matching

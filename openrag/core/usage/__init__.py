@@ -15,7 +15,18 @@ from core.usage.context import (
     normalize_end_user,
     question_context,
 )
-from core.usage.models import Quantity, Unit, UsageDelta, UsageKey, UsageSink, UsageTotals
+from core.usage.cursor import decode_cursor, encode_cursor
+from core.usage.models import (
+    ClosedUsage,
+    Quantity,
+    Unit,
+    UsageDelta,
+    UsageKey,
+    UsagePosition,
+    UsageRow,
+    UsageSink,
+    UsageTotals,
+)
 from core.usage.recorder import (
     UNKNOWN_MODEL,
     StreamUsage,
@@ -27,6 +38,7 @@ from core.usage.recorder import (
 
 __all__ = [
     "UNKNOWN_MODEL",
+    "ClosedUsage",
     "Operation",
     "Quantity",
     "StreamUsage",
@@ -35,10 +47,14 @@ __all__ = [
     "UsageContext",
     "UsageDelta",
     "UsageKey",
+    "UsagePosition",
+    "UsageRow",
     "UsageSink",
     "UsageTotals",
     "bind_usage_context",
     "current_usage_context",
+    "decode_cursor",
+    "encode_cursor",
     "indexing_context",
     "install_usage_sink",
     "normalize_end_user",

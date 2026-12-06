@@ -23,6 +23,7 @@ from .partition_repo import PartitionRepository
 from .preset_repo import PresetRepository
 from .prompt_repo import PromptRepository
 from .topic_tag_repo import TopicTagRepository
+from .usage_repo import UsageRepository
 from .user_repo import UserRepository
 from .workspace_repo import WorkspaceRepository
 
@@ -50,6 +51,10 @@ class CatalogStore(ABC):
     @property
     @abstractmethod
     def file_fence_repo(self) -> FileFenceRepository: ...
+
+    @property
+    @abstractmethod
+    def usage_repo(self) -> UsageRepository: ...
 
     @property
     @abstractmethod

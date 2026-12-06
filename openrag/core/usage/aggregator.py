@@ -9,11 +9,10 @@ from dataclasses import replace
 
 from core.usage.context import UsageContext
 from core.usage.models import Quantity, UsageDelta, UsageKey, UsageTotals
+from core.usage.timing import BUCKET_SECONDS
 from core.utils.logging import get_logger
 
 logger = get_logger()
-
-BUCKET_SECONDS = 60
 
 #: Distinct sums held at once. A flush every few seconds empties them, so this
 #: is reached only while the ledger stays unreachable; a sum already held keeps

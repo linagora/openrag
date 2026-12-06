@@ -358,6 +358,43 @@ file_fences = Table(
 )
 
 
+# What each user's calls consumed, one row per minute, end user, partition,
+# operation, model and kind of quantity (tokens, pages or seconds): the sums
+# that ``GET /usage/records`` serves, once their minute is closed.
+#
+# ``user_id`` is the OpenRAG user whose key made the calls. It carries no FK, and
+# nor does ``partition``: this is a ledger, a write must never fail on what became
+# of the user or the partition since, and rows age out by ``USAGE_RETENTION_DAYS``.
+# ``end_user``, ``partition`` and ``unit`` are the empty string when there is none,
+# so that they can be part of the key; the API turns them back into ``null``.
+# ``row_id`` is derived from the key (``PgUsageRepository``), which is what keeps it
+# stable and unique among a user's rows.
+#
+# ``cached_input_tokens`` and ``reasoning_tokens`` are included in the input and
+# output counts; they are kept for the weights that may come to tell them apart.
+usage_ledger = Table(
+    "usage_ledger",
+    metadata,
+    Column("user_id", Integer, primary_key=True, autoincrement=False),
+    Column("bucket_start", DateTime(timezone=True), primary_key=True),
+    Column("operation", String, primary_key=True),
+    Column("end_user", String, primary_key=True, server_default=""),
+    Column("partition", String, primary_key=True, server_default=""),
+    Column("model", String, primary_key=True),
+    Column("unit", String, primary_key=True, server_default=""),
+    Column("row_id", String, nullable=False),
+    Column("input_tokens", BigInteger, server_default="0", nullable=False),
+    Column("output_tokens", BigInteger, server_default="0", nullable=False),
+    Column("cached_input_tokens", BigInteger, server_default="0", nullable=False),
+    Column("reasoning_tokens", BigInteger, server_default="0", nullable=False),
+    Column("units", Float, server_default="0", nullable=False),
+    CheckConstraint("operation IN ('question','indexing')", name="ck_usage_ledger_operation"),
+    CheckConstraint("unit IN ('','page','second')", name="ck_usage_ledger_unit"),
+    Index("ix_usage_ledger_user_bucket_row", "user_id", "bucket_start", "row_id"),
+    Index("ix_usage_ledger_bucket_start", "bucket_start"),
+)
+
+
 _JOB_STATUS_CHECK = "status IN ({})".format(",".join(f"'{status.value}'" for status in DocumentStatus))
 
 

@@ -78,3 +78,44 @@ class UsageDelta:
 
     key: UsageKey
     totals: UsageTotals
+
+
+@dataclass(frozen=True, slots=True)
+class UsagePosition:
+    """A place in the ordered rows of one user: after the row with this minute and id."""
+
+    #: Epoch seconds of the start of the minute.
+    bucket_start: int
+    #: ``""`` stands before every row of the minute.
+    row_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class UsageRow:
+    """What one end user consumed in one partition, for one operation and model, in one closed minute."""
+
+    #: Stable, and unique among the rows of the user.
+    id: str
+    #: Epoch seconds of the start of the minute.
+    bucket_start: int
+    operation: Operation
+    end_user: str | None
+    partition: str | None
+    model: str
+    input_tokens: int
+    output_tokens: int
+    #: Pages (a whole number) or seconds (to the millisecond) when the row counts
+    #: them; ``None`` for a row of tokens.
+    units: int | float | None
+    unit: Unit | None
+
+
+@dataclass(frozen=True, slots=True)
+class ClosedUsage:
+    """One page of closed rows, oldest first."""
+
+    rows: list[UsageRow]
+    #: The page was cut by its limit and more rows follow now.
+    has_more: bool
+    #: Epoch seconds: every minute before this one is closed and will not change.
+    closed_before: int
