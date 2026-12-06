@@ -62,7 +62,7 @@ from core.utils.consts import WORKBOOK_TABULAR_FORMATS, XLSX_TEXT_CONTENT_KINDS
 from core.utils.text import CodeFenceTracker, sanitize_text, strip_keeping_first_indent
 
 # Markdown ATX heading: ``## Title``. Level = number of ``#``.
-_MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(\S.*?)\s*#*$")
+_MD_HEADING_START_RE = re.compile(r"(#{1,6})\s+(?=\S)")
 
 # A leading markdown heading prefix (``#### ``) and inline emphasis markers
 # (``**bold**``, ``_em_``, `` `code` ``) — stripped when testing a line for a
@@ -94,6 +94,21 @@ _CAPTION_RE = re.compile(
     r"^(?:figure|fig\.|table|tableau|source|photo|graph(?:e|ique)?|sch[eé]ma|cr[eé]dits?)\b",
     re.IGNORECASE,
 )
+
+
+def _md_heading(line: str) -> tuple[str, str] | None:
+    """``(hashes, text)`` of a markdown ATX heading *line*, or ``None``.
+
+    The text runs from the first character after the hashes' whitespace, without
+    the closing ``#`` run and the whitespace before it. That end is stripped once:
+    a lazy group followed by ``\\s*#*$`` retried the trailing whitespace from each
+    character, so one long run in a heading line took quadratic time.
+    """
+    start = _MD_HEADING_START_RE.match(line)
+    if start is None:
+        return None
+    rest = line[start.end() :]
+    return start.group(1), rest[0] + rest[1:].rstrip("#").rstrip()
 
 
 def _clean_heading(text: str) -> str:
@@ -640,7 +655,7 @@ class StructuredSectionChunker(BaseChunker):
                     # rejected as non-structural (caption, sentence, …); keep its
                     # text as body but drop the ``#``/emphasis markup so the body
                     # reads clean and isn't re-detected as a heading downstream.
-                    add_line(_clean_heading(raw_line) if _MD_HEADING_RE.match(raw_line) else raw_line, page)
+                    add_line(_clean_heading(raw_line) if _md_heading(raw_line) else raw_line, page)
                 elif buf_lines and buf_lines[-1] != "":
                     # Keep the paragraph break. Dropping blank lines left the
                     # body joined by single newlines, so ``_greedy_split``'s
@@ -677,9 +692,10 @@ class StructuredSectionChunker(BaseChunker):
         # losing the single most important retrieval key of a legal article.
         if self._is_leaf(line):
             return None
-        md = _MD_HEADING_RE.match(line)
+        md = _md_heading(line)
         if md:
-            text = _clean_heading(md.group(2))
+            hashes, heading_text = md
+            text = _clean_heading(heading_text)
             # A structural keyword (Partie/Livre/Titre/Chapitre/…) carries the
             # real nesting depth in its rank, so prefer it over the parser's ``#``
             # depth. Marker emits an entire legal hierarchy at a single ``#``
@@ -691,7 +707,7 @@ class StructuredSectionChunker(BaseChunker):
             kw_level = self._keyword_level_for(text)
             if not _looks_like_heading(text, keyword_led=kw_level is not None):
                 return None
-            level = kw_level if kw_level is not None else _MD_LEVEL_BASE + len(md.group(1))
+            level = kw_level if kw_level is not None else _MD_LEVEL_BASE + len(hashes)
             return level, text
         kw = self._keyword_re.match(line)
         if kw:
@@ -1276,7 +1292,9 @@ _SENTENCE_RE = re.compile(r"(?<=[.!?])\s+")
 _CLAUSE_RES = (
     re.compile(r"(?<=;)\s+"),
     re.compile(r"(?<=:)\s+"),
-    re.compile(r"\s+(?=[—–]\s)"),
+    # A match starts only where a whitespace run starts, so a long run with no
+    # dash after it is scanned once instead of once per position.
+    re.compile(r"(?<!\s)\s++(?=[—–]\s)"),
     re.compile(r"(?<=,)\s+"),
 )
 _SPLIT_LADDER = (_SENTENCE_RE, *_CLAUSE_RES)

@@ -3,10 +3,17 @@
 from __future__ import annotations
 
 import re
+import time
 
 import pytest
 from core.chunking.registry import chunking_registry
-from core.chunking.structured_section import StructuredSectionChunker, _greedy_split, _Unit
+from core.chunking.structured_section import (
+    _CLAUSE_RES,
+    StructuredSectionChunker,
+    _greedy_split,
+    _md_heading,
+    _Unit,
+)
 from core.models.chunk import ChunkType
 from core.models.document import ProcessedDocument, TextBlock
 
@@ -1249,3 +1256,70 @@ def test_comment_line_of_a_listing_is_not_read_as_a_heading():
 
     assert listing in "\n".join(chunk.content for chunk in chunks)
     assert all("Installation" not in chunk.metadata["hierarchy_path"] for chunk in chunks)
+
+
+@pytest.mark.parametrize(
+    ("text", "pieces"),
+    [
+        ("alpha — beta", ["alpha", "— beta"]),
+        ("alpha – beta", ["alpha", "– beta"]),
+        ("alpha \t\n — beta", ["alpha", "— beta"]),
+        ("  — beta", ["", "— beta"]),
+        ("alpha—beta", ["alpha—beta"]),
+        ("alpha — beta — gamma", ["alpha", "— beta", "— gamma"]),
+        ("alpha\u00a0— beta", ["alpha", "— beta"]),
+        ("alpha —\tbeta", ["alpha", "—\tbeta"]),
+        ("alpha beta", ["alpha beta"]),
+    ],
+)
+def test_the_dash_clause_splits_before_a_spaced_dash(text, pieces):
+    assert _CLAUSE_RES[2].split(text) == pieces
+
+
+@pytest.mark.parametrize("blank", [" \t", "\u00a0", "\u2003"])
+def test_greedy_split_is_linear_on_a_long_blank_run(blank):
+    # A paragraph over the limit with no separator descends the whole ladder,
+    # down to the dash clause: each splitter must scan the run once, not once per
+    # position. Plain space runs are collapsed before it, but tabs become spaces
+    # after that collapse, and other Unicode spaces are never collapsed: each
+    # reaches the ladder as one long run.
+    text = "a" + blank * (40_000 // len(blank)) + "x"
+    start = time.perf_counter()
+    _greedy_split(text, 512, 1024, len)
+    assert time.perf_counter() - start < 1.0
+
+
+@pytest.mark.parametrize(
+    ("line", "heading"),
+    [
+        ("# Title", ("#", "Title")),
+        ("## Title ##", ("##", "Title")),
+        ("## Title##", ("##", "Title")),
+        ("# C#", ("#", "C")),
+        ("## Title ## ", ("##", "Title ##")),
+        ("## ###", ("##", "#")),
+        ("#\tTitle\t#", ("#", "Title")),
+        ("###### six", ("######", "six")),
+        ("####### seven", None),
+        ("#nospace", None),
+        ("# ", None),
+        ("   # indented", None),
+        ("# a  b  ##  ", ("#", "a  b  ##")),
+        ("#\u00a0Title\u00a0##", ("#", "Title")),
+    ],
+)
+def test_a_markdown_heading_line_gives_its_hashes_and_text(line, heading):
+    assert _md_heading(line) == heading
+
+
+@pytest.mark.parametrize("blank", [" \t", "\u00a0", "\u2003"])
+def test_chunking_is_linear_on_a_long_blank_run_in_a_heading_line(blank):
+    # The heading line is read before any split: a trailing match retried from
+    # each character of the run would take quadratic time on it.
+    text = "# a" + blank * (40_000 // len(blank)) + "x\n\nbody text.\n"
+    document = ProcessedDocument(
+        document_id="d", text_blocks=[TextBlock(text=text, page_number=1)], metadata={"filename": "f.md"}
+    )
+    start = time.perf_counter()
+    StructuredSectionChunker(length_function=len).chunk(document)
+    assert time.perf_counter() - start < 1.0

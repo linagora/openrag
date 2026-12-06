@@ -363,7 +363,15 @@ hand OpenRag a URL to notify once the task settles.
 - `callback_url` — POSTed once the task reaches a terminal state
 - `callback_token` — sent as `Authorization: Bearer <token>` on that POST
 
-**Body:** `{"partition", "file_id", "status": "success"|"error", "metadata"}`. `metadata` is
+**Body:** `{"partition", "file_id", "status": "success"|"error", "metadata"}`, plus on `"error"`
+`error_code` and `retryable` (#1536), both from `classify_failure` (`core/utils/failure_kind.py`,
+`Failure(kind, error_code, retryable)`), whose specification is IDX_03B_SPEC section 6: the codes
+are public API (`API.mdx`), lowercase, and only grow; the internal `error_reason` text never leaves
+the server. Named failures are tested before the 429/502/503/504 status rule (`QuotaExceededError`
+is a 429 and stays `quota_exceeded`; a dead Ray worker, `WorkerUnavailableError` from `_actor_unavailable`, is a 503 that stays `unexpected`, since the file may have killed it). A Milvus write refused by its rate limit, or one pymilvus ran
+out of time retrying in place, is raised as `VDBUnavailableError` (`_is_transient`,
+`milvus_store.py`), a `VDBInsertError` subclass; the parse stage's own deadline as
+`ParseTimeoutError`, a `TimeoutError` subclass. `metadata` is
 the upload metadata echoed back **minus** `UPLOAD_METADATA_SERVER_KEYS` (`core/utils/consts.py`:
 `source`, `filename`, `original_filename`, `file_size`, `file_id`, `content_sha256`) — an exclusion,
 not a fixed field list, so any caller-supplied field (cozy-stack's revision marker is `doc_rev`)
