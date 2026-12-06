@@ -1313,14 +1313,21 @@ def _paragraphs_keeping_code_blocks(text: str) -> list[str]:
     two chunks, the second one opening on code with no fence above it.
     """
     paragraphs: list[str] = []
+    # The parts of the last paragraph: more than one only while a fence stays
+    # open across blank lines. Joined once, when the next paragraph starts or at
+    # the end, so an unclosed fence costs linear time instead of a copy of the
+    # growing listing at each blank line.
+    parts: list[str] = []
     fences = CodeFenceTracker()
     for paragraph in re.split(r"\n{2,}", text):
-        if fences.in_fence:
-            paragraphs[-1] = f"{paragraphs[-1]}\n\n{paragraph}"
-        else:
-            paragraphs.append(paragraph)
+        if parts and not fences.in_fence:
+            paragraphs.append("\n\n".join(parts))
+            parts = []
+        parts.append(paragraph)
         for line in paragraph.split("\n"):
             fences.feed(line)
+    if parts:
+        paragraphs.append("\n\n".join(parts))
     return paragraphs
 
 
