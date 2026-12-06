@@ -6,6 +6,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
+from core.usage import UsageContext, current_usage_context
 from core.utils.exceptions import DocumentNotFoundError, ServiceUnavailableError, VDBInsertError
 from ray.exceptions import ActorUnavailableError
 from services.workers.task_state import PENDING_TASK_DETAILS, SUBMITTED_TASK_WITHOUT_REF
@@ -3359,7 +3360,9 @@ class _CopyEmbedder:
         return [[1.0, 2.0, 3.0] for _ in texts]
 
 
-async def _copy(rows: list[dict], embedder: _CopyEmbedder, repo: MagicMock | None = None, **destination):
+async def _copy(
+    rows: list[dict], embedder: _CopyEmbedder, repo: MagicMock | None = None, user: dict | None = None, **destination
+):
     from services.workers.dispatcher import WorkerDispatcher
 
     store = _vector_store()
@@ -3379,7 +3382,7 @@ async def _copy(rows: list[dict], embedder: _CopyEmbedder, repo: MagicMock | Non
         "file-1",
         {"file_id": "copy-1", "partition": "b"},
         "a",
-        user=None,
+        user=user,
         vector_field="vector_bge_m3",
         embedder=embedder,
         **destination,
@@ -3413,6 +3416,39 @@ async def test_a_copy_between_partitions_on_the_same_embedder_keeps_its_vectors(
 
     assert embedder.calls == []
     assert store.insert_entities.await_args.args[0][0]["vector_bge_m3"] == [0.5, 0.5, 0.5]
+
+
+class _ContextWatchingEmbedder(_CopyEmbedder):
+    """Records the identity it embeds under, as the embedding client below it would read it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen: list[UsageContext | None] = []
+
+    async def embed(self, texts: list[str]) -> list[list[float]]:
+        self.seen.append(current_usage_context())
+        return await super().embed(texts)
+
+
+@pytest.mark.asyncio
+async def test_a_copy_that_re_embeds_is_indexing_in_the_target_partition_for_the_user_who_copied() -> None:
+    rows = [{"_id": 1, "text": "hello", "vector_e5": [0.1, 0.2], "file_id": "file-1", "partition": "a"}]
+    embedder = _ContextWatchingEmbedder()
+
+    await _copy(rows, embedder, user={"id": 9, "is_admin": False})
+
+    assert embedder.seen == [UsageContext(user_id=9, operation="indexing", partition="b", end_user="partition:b")]
+    assert current_usage_context() is None
+
+
+@pytest.mark.asyncio
+async def test_a_copy_that_nobody_asked_for_is_embedded_for_nobody() -> None:
+    rows = [{"_id": 1, "text": "hello", "vector_e5": [0.1, 0.2], "file_id": "file-1", "partition": "a"}]
+    embedder = _ContextWatchingEmbedder()
+
+    await _copy(rows, embedder)
+
+    assert embedder.seen == [None]
 
 
 _SOURCE_CONFIG = {"chunk_size": 512, "embedder": "e5", "embedder_model_name": "intfloat/e5", "embedder_dimension": 2}

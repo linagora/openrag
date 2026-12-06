@@ -22,6 +22,7 @@ from core.models.catalog import (
     IndexationJob,
     reconcile_task_state,
 )
+from core.usage import bind_usage_context, indexing_context
 from core.utils.consts import is_internal_metadata_key, strip_internal_metadata
 from core.utils.error_summary import extract_task_error_reason, failure_reason_from_exception
 from core.utils.exceptions import (
@@ -959,9 +960,13 @@ class WorkerDispatcher(IndexingDispatcher):
             indexation_config = await self._document_repo.get_indexation_config(file_id, partition)
             catalog_kwargs: dict[str, Any] = {}
             recorded_field = (indexation_config or {}).get("embedder_vector_field")
-            if vector_field is not None and await self._move_to_vector_field(
-                entities, vector_field, embedder, recorded_field
-            ):
+            # Chunks copied to another embedder are embedded again: that is
+            # indexing in the target partition, for the user who asked for the copy.
+            with bind_usage_context(indexing_context(user_id=(user or {}).get("id"), partition=target_partition)):
+                re_embedded = vector_field is not None and await self._move_to_vector_field(
+                    entities, vector_field, embedder, recorded_field
+                )
+            if re_embedded:
                 indexation_config = {
                     **(indexation_config or {}),
                     **self._copy_provenance(entities, vector_field, embedder, embedder_reference),
