@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from services.orchestrators.query_service import QueryService
     from services.orchestrators.retrieval_service import RetrievalService
     from services.orchestrators.retrieval_snapshot_service import RetrievalSnapshotService
+    from services.orchestrators.usage_service import UsageService
     from services.orchestrators.user_service import UserService
     from services.orchestrators.workspace_service import WorkspaceService
 
@@ -140,6 +141,11 @@ def get_mcp_service(request: Request = None) -> MCPService:
     return _require_initialized(request).mcp_service
 
 
+def get_usage_service(request: Request = None) -> UsageService:
+    """Resolve the usage orchestrator from the active container."""
+    return _require_initialized(request).usage_service
+
+
 def _get_optional_service(container: ServiceContainer, attribute_name: str) -> Any:
     """Resolve a service that can be absent until its phase lands."""
     service = getattr(container, attribute_name, None)
@@ -186,6 +192,7 @@ __all__ = [
     "get_query_service",
     "get_retrieval_service",
     "get_retrieval_snapshot_service",
+    "get_usage_service",
     "get_user_service",
     "get_workspace_service",
     "set_container",
