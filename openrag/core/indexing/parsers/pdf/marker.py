@@ -13,6 +13,8 @@ its type without changing call sites.
 
 from __future__ import annotations
 
+from core.usage import record_pages
+
 from ....models.document import Document, ProcessedDocument
 from ..document_parser import BasePooledParser, DocumentParser
 from ..registry import parser_registry
@@ -33,4 +35,7 @@ class MarkerParser(DocumentParser):
         return self._pool.supported_types()
 
     async def parse(self, document: Document) -> ProcessedDocument:
-        return await self._pool.parse(document)
+        processed = await self._pool.parse(document)
+        # Marker runs its models over every page, so the pages are what it is metered on.
+        record_pages("marker", processed.page_count)
+        return processed
