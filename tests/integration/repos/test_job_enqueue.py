@@ -15,6 +15,9 @@ from .test_file_quota_reservations import _create_user, _file_count, _reservatio
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")]
 
+# A data directory no test writes under: no ``source`` names a path in it.
+_SOURCE_PREFIX = "/srv/openrag-test-data/"
+
 
 @pytest_asyncio.fixture(loop_scope="session")
 async def submission(postgres_store):
@@ -208,10 +211,10 @@ async def test_superseded_upload_cleanup_survives_failed_delete_and_job_retentio
     repository = postgres_store.job_repo
     await repository.enqueue(old, default_quota=-1)
     await repository.enqueue(new, default_quota=-1, replace=True)
-    await sweep_superseded_uploads(repository, store)
+    await sweep_superseded_uploads(repository, store, data_dir=tmp_path)
     assert await store.exists(old.object_key)
     assert await store.exists(new.object_key)
-    assert await repository.claim_superseded_uploads(limit=10) == []
+    assert await repository.claim_superseded_uploads(limit=10, source_prefix=_SOURCE_PREFIX) == []
 
     await postgres_store.pool.execute(
         "UPDATE jobs SET completed_at = now() - interval '100 days' WHERE id = $1", old.id
@@ -221,7 +224,7 @@ async def test_superseded_upload_cleanup_survives_failed_delete_and_job_retentio
     assert await repository.purge_terminal_jobs(older_than=datetime.now(UTC)) == 1
     await postgres_store.pool.execute("UPDATE queue_superseded_uploads SET retry_at = clock_timestamp()")
     store.should_fail = False
-    await sweep_superseded_uploads(repository, store)
+    await sweep_superseded_uploads(repository, store, data_dir=tmp_path)
 
     assert not await store.exists(old.object_key)
     assert await store.exists(new.object_key)
@@ -234,8 +237,8 @@ async def test_only_one_sweeper_leases_a_superseded_upload(postgres_store, submi
     replacement = submission.model_copy(update={"id": "new-lease-test", "object_key": "uploads/new-lease-test"})
     await repository.enqueue(replacement, default_quota=-1, replace=True)
     records = await asyncio.gather(
-        repository.claim_superseded_uploads(limit=1),
-        repository.claim_superseded_uploads(limit=1),
+        repository.claim_superseded_uploads(limit=1, source_prefix=_SOURCE_PREFIX),
+        repository.claim_superseded_uploads(limit=1, source_prefix=_SOURCE_PREFIX),
     )
     [(job_id, object_key, first_lease)] = [record for batch in records for record in batch]
     assert (job_id, object_key) == (submission.id, submission.object_key)
@@ -243,11 +246,48 @@ async def test_only_one_sweeper_leases_a_superseded_upload(postgres_store, submi
     with pytest.raises(ConflictError, match="INDEXING_UPLOAD_CLEANUP_PENDING"):
         await repository.enqueue(reused, default_quota=-1)
     await postgres_store.pool.execute("UPDATE queue_superseded_uploads SET retry_at = clock_timestamp()")
-    [(_, _, next_lease)] = await repository.claim_superseded_uploads(limit=1)
+    [(_, _, next_lease)] = await repository.claim_superseded_uploads(limit=1, source_prefix=_SOURCE_PREFIX)
     await repository.complete_superseded_upload(job_id=job_id, lease=first_lease)
     assert await postgres_store.pool.fetchval("SELECT retry_at FROM queue_superseded_uploads") == next_lease
     await repository.complete_superseded_upload(job_id=job_id, lease=next_lease)
     assert await postgres_store.pool.fetchval("SELECT count(*) FROM queue_superseded_uploads") == 0
+
+
+@pytest.mark.parametrize("reference", ["queued_job", "indexed_by_job", "source"])
+async def test_superseded_upload_is_not_claimed_while_its_object_is_referenced(postgres_store, submission, reference):
+    repository = postgres_store.job_repo
+    shared_key = "uploads/shared-staged-key"
+    # Another job of the same object, on another file, enqueued first: a key
+    # already recorded for cleanup can't be enqueued again.
+    other = submission.model_copy(update={"id": "other-user-of-key", "file_id": "other-file", "object_key": shared_key})
+    superseded = submission.model_copy(update={"object_key": shared_key})
+    await repository.enqueue(other, default_quota=-1)
+    await repository.enqueue(superseded, default_quota=-1)
+    await repository.enqueue(
+        superseded.model_copy(update={"id": "replaces-shared-key", "object_key": "uploads/new"}),
+        default_quota=-1,
+        replace=True,
+    )
+    assert await postgres_store.pool.fetchval("SELECT object_key FROM queue_superseded_uploads") == shared_key
+
+    if reference == "queued_job":
+        release_sql, release_args = "UPDATE jobs SET status = 'FAILED' WHERE id = $1", (other.id,)
+    else:
+        await postgres_store.pool.execute("UPDATE jobs SET status = 'COMPLETED' WHERE id = $1", other.id)
+        metadata = {"source": f"{_SOURCE_PREFIX}{shared_key}"} if reference == "source" else {}
+        await postgres_store.pool.execute(
+            "INSERT INTO files (file_id, partition_name, file_metadata, indexed_by_job) VALUES ($1, $2, $3::json, $4)",
+            "cataloged-file" if reference == "source" else other.file_id,
+            other.partition,
+            metadata,
+            None if reference == "source" else other.id,
+        )
+        release_sql, release_args = "DELETE FROM files", ()
+
+    assert await repository.claim_superseded_uploads(limit=10, source_prefix=_SOURCE_PREFIX) == []
+    await postgres_store.pool.execute(release_sql, *release_args)
+    [(job_id, object_key, _)] = await repository.claim_superseded_uploads(limit=10, source_prefix=_SOURCE_PREFIX)
+    assert (job_id, object_key) == (superseded.id, shared_key)
 
 
 async def test_replacement_reusing_the_staged_key_does_not_schedule_its_deletion(postgres_store, submission):
@@ -271,10 +311,20 @@ async def test_superseded_legacy_key_does_not_remove_a_catalog_original(postgres
     repository = postgres_store.job_repo
     await repository.enqueue(submission, default_quota=-1)
     await repository.enqueue(replacement, default_quota=-1, replace=True)
-    await sweep_superseded_uploads(repository, FsObjectStore(tmp_path))
+    # The catalog still serves the file. The sweep never deletes a legacy/
+    # object, so the record must go anyway: kept, it would refuse every later
+    # job of this key (INDEXING_UPLOAD_CLEANUP_PENDING) while protecting nothing.
+    await postgres_store.pool.execute(
+        "INSERT INTO files (file_id, partition_name, file_metadata) VALUES ('cataloged-legacy', $1, $2::json)",
+        submission.partition,
+        {"source": str(original.resolve())},
+    )
+    await sweep_superseded_uploads(repository, FsObjectStore(tmp_path), data_dir=tmp_path)
 
     assert original.read_bytes() == b"catalog original"
     assert await postgres_store.pool.fetchval("SELECT count(*) FROM queue_superseded_uploads") == 0
+    reindex = submission.model_copy(update={"id": "reindex-legacy", "file_id": "cataloged-legacy"})
+    assert (await repository.enqueue(reindex, default_quota=-1)).id == reindex.id
 
 
 async def test_failed_replacement_never_journals_its_predecessor(postgres_store, submission):
@@ -675,6 +725,63 @@ async def test_replacement_without_quota_charge_does_not_block_on_user_key_share
         )
     assert stored.id == replacement.id
     assert await _reservations(postgres_store, user_id) == 0
+
+
+async def test_cross_user_replacements_lock_both_users_in_id_order(postgres_store, submission, monkeypatch):
+    # U < V. E1: U replaces cataloged f1, where V holds a slot, so U takes no
+    # slot. E2: V replaces uncataloged f2, where U holds a slot. Had E1 locked
+    # only V, E2 would lock U and wait for V while E1's INSERT waits for U's
+    # KEY SHARE: a deadlock.
+    repository = postgres_store.job_repo
+    u = await _create_user(postgres_store, file_quota=2)
+    v = await _create_user(postgres_store, file_quota=2)
+    assert u < v
+    v_upload = submission.model_copy(update={"id": "v-upload-f1", "file_id": "f1", "user_id": v})
+    u_upload = submission.model_copy(update={"id": "u-upload-f2", "file_id": "f2", "user_id": u})
+    await repository.enqueue(v_upload, default_quota=-1)
+    await repository.enqueue(u_upload, default_quota=-1)
+    await postgres_store.pool.execute(
+        "INSERT INTO files (file_id, partition_name, file_metadata, created_by) VALUES ('f1', $1, '{}'::jsonb, $2)",
+        submission.partition,
+        v,
+    )
+    e1_job = submission.model_copy(
+        update={"id": "u-replaces-f1", "file_id": "f1", "user_id": u, "object_key": "uploads/u-f1"}
+    )
+    e2_job = submission.model_copy(
+        update={"id": "v-replaces-f2", "file_id": "f2", "user_id": v, "object_key": "uploads/v-f2"}
+    )
+
+    original_lock = repository._user_repo.lock_replacement_quota_users
+    e1_locked = asyncio.Event()
+    resume_e1 = asyncio.Event()
+    e1_connections = []
+
+    async def pause_e1_after_quota_lock(conn, partition, file_id, user_id, *args, **kwargs):
+        await original_lock(conn, partition, file_id, user_id, *args, **kwargs)
+        if file_id == "f1":
+            e1_connections.append(conn)
+            e1_locked.set()
+            await resume_e1.wait()
+
+    monkeypatch.setattr(repository._user_repo, "lock_replacement_quota_users", pause_e1_after_quota_lock)
+    tasks = [asyncio.create_task(repository.enqueue(e1_job, default_quota=-1, replace=True))]
+    try:
+        await asyncio.wait_for(e1_locked.wait(), timeout=5)
+        tasks.append(asyncio.create_task(repository.enqueue(e2_job, default_quota=-1, replace=True)))
+        await _wait_until_blocked_by(postgres_store, e1_connections[0])
+    finally:
+        resume_e1.set()
+        results = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=10)
+
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+    assert [job.id for job in results] == [e1_job.id, e2_job.id]
+    # f1 is cataloged: V's slot goes, U takes none. f2 isn't: V takes U's place.
+    assert await _reservations(postgres_store, u) == 0
+    assert await _reservations(postgres_store, v) == 1
+    assert await postgres_store.pool.fetchval("SELECT id FROM file_quota_reservations") == e2_job.id
 
 
 async def test_bulk_slot_cleanup_hands_off_charge_to_waiting_replacement(postgres_store, submission):

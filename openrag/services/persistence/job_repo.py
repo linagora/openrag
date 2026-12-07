@@ -324,6 +324,9 @@ class PgJobRepository(JobRepository):
                 job.priority,
             )
             if replace:
+                # T11. The spec puts 'superseded' in ``error_code``, which
+                # 3b-2's migration adds; until then it is in ``error_reason``.
+                # Nothing keys on it: ``superseded_by`` marks a superseded job.
                 superseded = await conn.fetch(
                     """
                     UPDATE jobs
@@ -2188,8 +2191,18 @@ class PgJobRepository(JobRepository):
             created_before,
         )
 
-    async def claim_superseded_uploads(self, *, limit: int) -> list[tuple[str, str, datetime]]:
-        """Lease cleanup records without holding a transaction during object deletion."""
+    async def claim_superseded_uploads(self, *, limit: int, source_prefix: str) -> list[tuple[str, str, datetime]]:
+        """Lease cleanup records without holding a transaction during object deletion.
+
+        A record is skipped while its object is in use: an unfinished queue
+        job reads the same key, a catalog row was indexed by a job that had
+        that key, or a catalog row's ``source`` is the path an ``originals/``
+        or ``uploads/`` key names under ``source_prefix`` (the resolved data
+        directory, with a trailing ``/``; ``source`` holds that absolute path
+        for an upload on ``fs``). A ``legacy/`` key isn't matched by path: the
+        sweep never deletes one, only drops its record, and a record kept
+        would refuse every later job of that key.
+        """
         rows = await self.pool.fetch(
             """
             WITH due AS (
@@ -2202,8 +2215,15 @@ class PgJobRepository(JobRepository):
                           AND j.status IN ('QUEUED', 'SERIALIZING')
                    )
                    AND NOT EXISTS (
+                       SELECT 1 FROM jobs indexer
+                         JOIN files ON files.partition_name = indexer.partition
+                                   AND files.file_id = indexer.file_id
+                                   AND files.indexed_by_job = indexer.id
+                        WHERE indexer.object_key = cleanup.object_key
+                   )
+                   AND NOT EXISTS (
                        SELECT 1 FROM files
-                        WHERE indexed_by_job = cleanup.job_id OR file_metadata ->> 'source' = cleanup.object_key
+                        WHERE file_metadata ->> 'source' = $2::text || cleanup.object_key
                    )
                  ORDER BY cleanup.retry_at, cleanup.job_id
                  LIMIT $1 FOR UPDATE OF cleanup SKIP LOCKED
@@ -2214,6 +2234,7 @@ class PgJobRepository(JobRepository):
             RETURNING cleanup.job_id, cleanup.object_key, cleanup.retry_at
             """,
             limit,
+            source_prefix,
         )
         return [(row["job_id"], row["object_key"], row["retry_at"]) for row in rows]
 

@@ -30,13 +30,15 @@ def upgrade() -> None:
     if not index_exists(TABLE, INDEX):
         op.create_index(INDEX, TABLE, ["retry_at", "job_id"])
 
-    # Capture supersessions already committed by the preceding code.
+    # Capture supersessions already committed by the preceding code. Keyed on
+    # ``superseded_by``, not on the ``'superseded'`` code, which moves from
+    # ``error_reason`` to ``error_code`` with 3b-2 (IDX_03B_SPEC, T11).
     op.execute(
         """
         INSERT INTO queue_superseded_uploads (job_id, object_key)
         SELECT old.id, old.object_key FROM jobs old
           LEFT JOIN jobs successor ON successor.id = old.superseded_by
-         WHERE old.lane IS NOT NULL AND old.status = 'CANCELLED' AND old.error_reason = 'superseded'
+         WHERE old.lane IS NOT NULL AND old.status = 'CANCELLED' AND old.superseded_by IS NOT NULL
            AND old.object_key IS NOT NULL AND old.object_key IS DISTINCT FROM successor.object_key
         ON CONFLICT (job_id) DO NOTHING
         """

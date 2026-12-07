@@ -1,7 +1,14 @@
-"""Replay storage cleanup after a queued replacement commits."""
+"""Replay storage cleanup after a queued replacement commits.
+
+Runs in each API process, and only with ``FILE_FENCES=postgres`` (D11 in
+``docs/indexing_refactor_decisions.md``): that is the setting under which
+OpenRag deletes uploaded originals at all.
+"""
 
 import asyncio
+import os
 from datetime import datetime
+from pathlib import Path
 
 from core.ports.job_repo import JobRepository
 from core.ports.object_store import ObjectStore
@@ -12,7 +19,16 @@ from core.utils.object_keys import ORIGINALS, UPLOADS, parse_key
 logger = get_logger()
 
 
-async def sweep_superseded_uploads(repository: JobRepository, store: ObjectStore) -> None:
+async def sweep_superseded_uploads(
+    repository: JobRepository, store: ObjectStore, *, data_dir: str | os.PathLike[str]
+) -> None:
+    """Delete the staged uploads of superseded jobs that nothing references any more.
+
+    ``data_dir`` is the directory the store keeps uploads under: a catalog
+    row's ``source`` is the resolved path of its upload there.
+    """
+    source_prefix = f"{Path(data_dir).resolve()}/"
+
     async def delete_one(job_id: str, object_key: str, lease: datetime) -> None:
         try:
             try:
@@ -29,14 +45,16 @@ async def sweep_superseded_uploads(repository: JobRepository, store: ObjectStore
         except Exception as exc:  # noqa: BLE001 - the expired lease permits retry
             logger.warning("Superseded upload cleanup will retry", job_id=job_id, error_type=type(exc).__name__)
 
-    records = await repository.claim_superseded_uploads(limit=10)
+    records = await repository.claim_superseded_uploads(limit=10, source_prefix=source_prefix)
     await asyncio.gather(*(delete_one(*record) for record in records))
 
 
-async def watch_superseded_uploads(repository: JobRepository, store: ObjectStore) -> None:
+async def watch_superseded_uploads(
+    repository: JobRepository, store: ObjectStore, *, data_dir: str | os.PathLike[str]
+) -> None:
     while True:
         try:
-            await sweep_superseded_uploads(repository, store)
+            await sweep_superseded_uploads(repository, store, data_dir=data_dir)
         except Exception as exc:  # noqa: BLE001 - resume once Postgres is available
             logger.warning("Superseded upload sweep will retry", error_type=type(exc).__name__)
         await asyncio.sleep(30)
