@@ -424,6 +424,22 @@ class InferenceConnectionError(InferenceError):
 
 
 # ---------------------------------------------------------------------------
+# Agent tools
+# ---------------------------------------------------------------------------
+
+
+class ToolError(OpenRAGError):
+    """A failure the model reads, in words it can act on ("no passage matched", "no source 9").
+
+    Raised by an agent tool; ``core.tools.runner.run_tool`` turns it into the
+    tool's answer, ``Error: <message>``. Never reaches the HTTP layer.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="TOOL_ERROR", status_code=400)
+
+
+# ---------------------------------------------------------------------------
 # Storage
 # ---------------------------------------------------------------------------
 
