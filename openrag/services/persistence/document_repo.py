@@ -28,7 +28,12 @@ from collections.abc import Callable, Collection, Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from core.config.model_endpoints import DEFAULT_ENDPOINT_ALIAS, embedder_fingerprint
-from core.models.catalog import INDEXING_CONTENT_CLAIM_TOKEN_PREFIX, DocumentRecord, DocumentStatus
+from core.models.catalog import (
+    INDEXING_CONTENT_CLAIM_TOKEN_PREFIX,
+    QUEUE_CONTENT_CLAIM_TOKEN_PREFIX,
+    DocumentRecord,
+    DocumentStatus,
+)
 from core.ports.document_repo import ContentClaimLease, DocumentRepository, IndexedCorpusState
 from core.utils.consts import is_reserved_partition_name
 from core.utils.exceptions import ConflictError, FileFenceLostError, OpenRAGError, ValidationError
@@ -564,13 +569,25 @@ class PgDocumentRepository(DocumentRepository):
                 if existing_file_id is not None and not (replace and existing_file_id == file_id):
                     return existing_file_id
 
+                # A queue job's claim lives as long as the job is not terminal,
+                # whatever its 24-hour expiry says (IDX_03B_SPEC section 5): a
+                # job can wait in the queue longer than that.
                 await conn.execute(
                     """
-                    DELETE FROM file_content_claims
-                    WHERE partition_name = $1 AND content_sha256 = $2 AND expires_at <= NOW()
+                    DELETE FROM file_content_claims c
+                    WHERE c.partition_name = $1 AND c.content_sha256 = $2 AND c.expires_at <= NOW()
+                      AND NOT (
+                          c.claim_token LIKE $3 || '%'
+                          AND EXISTS (
+                              SELECT 1 FROM jobs j
+                               WHERE j.id = substr(c.claim_token, length($3) + 1)
+                                 AND j.lane IS NOT NULL AND j.status IN ('QUEUED', 'SERIALIZING')
+                          )
+                      )
                     """,
                     partition,
                     content_sha256,
+                    QUEUE_CONTENT_CLAIM_TOKEN_PREFIX,
                 )
                 claimed = await conn.fetchval(
                     """
