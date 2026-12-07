@@ -60,8 +60,9 @@ class ConversionService:
     async def get_file_metadata(self, file_id: str, partition: str) -> dict | None:
         """The catalog record of a file, or ``None`` when there is none.
 
-        What the ``/static`` download serves from: the row's ``source`` and
-        ``filename``, never the chunk's, so a copy serves its own original.
+        What the ``/static`` download serves from: the object the row names
+        (its ``object_key``, else its ``source``) and its ``filename``, never
+        the chunk's, so a copy serves its own original.
         """
         if self._document_repo is None:
             return None

@@ -13,9 +13,15 @@ from core.models.workspace import Workspace
 from services.orchestrators.partition_service import PartitionService
 from services.orchestrators.workspace_service import WorkspaceService
 from services.storage.fs_object_store import FsObjectStore
-from services.storage.originals import OriginalsCleaner, markdown_sidecar_path
+from services.storage.originals import OriginalsCleaner
 from services.storage.orphan_originals import scan_orphan_originals
 from services.workers.indexer_actor import IndexerWorker, _write_catalog_record
+
+
+def markdown_sidecar_path(source_path) -> Path:
+    """Where a release before the object store wrote the ``SAVE_MARKDOWN`` copy of an upload."""
+    return Path(f"{source_path}.md")
+
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")]
 

@@ -24,7 +24,7 @@ How a key is made safe:
   job reads.
 * The suffix is the one the file is parsed as (``.pdf``), so a path-based
   parser can open the stored file as it is. It is the only part of the
-  filename in the key; the filename itself travels as object metadata.
+  filename in the key; the filename itself stays in the catalog row.
 * A legacy path has no empty, ``.``, ``..`` or hidden (``.name``) part: the
   filesystem store keeps its own files under hidden names.
 * No component is longer than 255 bytes (a filesystem name limit) and no

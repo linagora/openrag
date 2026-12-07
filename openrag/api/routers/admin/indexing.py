@@ -546,8 +546,10 @@ async def patch_file(
 
 **Response:**
 Returns 201 Created on successful copy, 409 (`DOCUMENT_ALREADY_EXISTS`) when
-`file_id` already exists in the destination partition, and 404 when the source
-file or the destination partition doesn't exist.
+`file_id` already exists in the destination partition, 404 when the source
+file or the destination partition doesn't exist, and 400 (`INVALID_OBJECT_KEY`)
+when the destination partition name or `file_id` is longer than 191 bytes: the
+copy's original couldn't be stored under its own directory.
 """,
 )
 async def copy_file_between_partitions(

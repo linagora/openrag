@@ -10,7 +10,12 @@ import pytest
 from core.utils import object_keys
 from core.utils.exceptions import ObjectStoreError
 from services.storage.fs_object_store import FsObjectStore
-from services.storage.originals import OriginalsCleaner, markdown_sidecar_path, originals_cleaner_for
+from services.storage.originals import OriginalsCleaner, originals_cleaner_for
+
+
+def markdown_sidecar_path(source_path) -> Path:
+    """Where a release before the object store wrote the ``SAVE_MARKDOWN`` copy of an upload."""
+    return Path(f"{source_path}.md")
 
 
 class FakeDocumentRepo:

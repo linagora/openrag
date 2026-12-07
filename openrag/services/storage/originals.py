@@ -31,9 +31,7 @@ summary.
 
 from __future__ import annotations
 
-import os
 from collections.abc import Awaitable, Callable, Iterable, Mapping
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from core.utils.exceptions import InvalidObjectKeyError, ObjectStoreError
@@ -50,15 +48,6 @@ logger = get_logger()
 # Keys checked against the catalog in one query, and deleted in one call to the store.
 DEFAULT_BATCH_SIZE = 500
 MARKDOWN_SUFFIX = ".md"
-
-
-def markdown_sidecar_path(source_path: str | os.PathLike[str]) -> Path:
-    """Path of the ``SAVE_MARKDOWN`` copy for an upload stored at ``source_path``.
-
-    The suffix is appended rather than swapped so a markdown upload is never
-    overwritten.
-    """
-    return Path(f"{source_path}{MARKDOWN_SUFFIX}")
 
 
 class OriginalsCleaner:
@@ -228,7 +217,6 @@ __all__ = [
     "DEFAULT_BATCH_SIZE",
     "MARKDOWN_SUFFIX",
     "OriginalsCleaner",
-    "markdown_sidecar_path",
     "originals_cleaner_for",
     "parsed_from_key",
 ]
