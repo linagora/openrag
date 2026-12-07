@@ -1090,8 +1090,12 @@ class TestStreamClosedWithoutDone:
         assert await self._logged(closed, "Answer truncated") == [("WARNING", None)]
 
         # The answer was complete: only the [DONE] after its finish_reason was lost.
-        complete = _stream_then_raise([_make_chunk("Whole answer."), _make_finish()], RuntimeError("reset"))
-        assert await self._logged(complete, "Answer truncated") == [("WARNING", "RuntimeError")]
+        reset = httpx.ReadError("connection reset")
+        complete = _stream_then_raise([_make_chunk("Whole answer."), _make_finish()], reset)
+        assert await self._logged(complete, "Answer truncated") == [("WARNING", "ReadError")]
+        # An exception nothing says is the upstream's is a bug of OpenRag's own.
+        complete = _stream_then_raise([_make_chunk("Whole answer."), _make_finish()], RuntimeError("bug"))
+        assert await self._logged(complete, "Answer truncated") == [("ERROR", "RuntimeError")]
 
         # The caller's own endpoint dropped or timed out: not OpenRag's failure,
         # whether the client marked the exception or the filter was told.
@@ -1109,37 +1113,114 @@ class TestStreamClosedWithoutDone:
         ours = _stream_then_raise([_make_chunk("Partial answer.")], drop)
         assert await self._logged(ours, "Answer truncated") == [("ERROR", "RemoteProtocolError")]
 
-    @pytest.mark.asyncio
-    async def test_a_bug_in_the_filter_stays_an_error_whoever_the_endpoint(self):
-        # `"delta": null` breaks the filter itself, not the upstream's transport.
-        lines = [_make_chunk("Partial answer."), "data: " + json.dumps({"choices": [{"delta": None}]})]
-        for caller_endpoint in (False, True):
-            records = await self._logged(_fake_stream(lines), "Answer truncated", caller_endpoint=caller_endpoint)
-            assert records == [("ERROR", "AttributeError")]
+    @staticmethod
+    def _failing_once(monkeypatch, name: str, exc: Exception) -> None:
+        """Make the filter's own ``name`` raise ``exc`` the first time it runs."""
+        import core.utils.source_filtering as module
+
+        real = getattr(module, name)
+        calls = []
+
+        def failing(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise exc
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, failing)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("caller_endpoint", [False, True])
+    async def test_a_bug_in_the_filter_stays_an_error_whoever_the_endpoint(self, monkeypatch, caller_endpoint):
+        self._failing_once(monkeypatch, "_settled_length", RuntimeError("filter bug"))
+        lines = [_make_chunk("x" * 2_000), DONE_LINE]
+        records = await self._logged(_fake_stream(lines), "Answer truncated", caller_endpoint=caller_endpoint)
+        assert records == [("ERROR", "RuntimeError")]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("caller_endpoint", [False, True])
+    async def test_a_bug_in_the_filter_after_an_error_event_is_still_logged(self, monkeypatch, caller_endpoint):
+        # The error event is logged once; the filter failing on a later event is
+        # another failure, which the first record does not hold.
+        from loguru import logger
+
+        self._failing_once(monkeypatch, "_settled_length", RuntimeError("filter bug"))
+        error = {"error": {"message": "engine died", "type": "InternalServerError", "code": 500}}
+        lines = [_make_chunk("Partial answer."), "data: " + json.dumps(error), _make_chunk("x" * 2_000), DONE_LINE]
+        records: list = []
+        sink_id = logger.add(lambda m: records.append(m.record), level="WARNING")
+        try:
+            await _collect(
+                stream_with_source_filtering(
+                    _fake_stream(lines), self.SOURCES, "test-model", caller_endpoint=caller_endpoint
+                )
+            )
+        finally:
+            logger.remove(sink_id)
+        assert [(r["level"].name, r["message"].split(":")[0]) for r in records] == [
+            ("WARNING" if caller_endpoint else "ERROR", "LLM sent an error inside the stream"),
+            ("ERROR", "Answer truncated"),
+        ]
+        assert records[1]["exception"].type is RuntimeError
+
+    @pytest.mark.asyncio
+    async def test_an_upstream_failure_after_an_error_event_is_not_logged_twice(self):
+        error = {"error": {"message": "engine died", "type": "InternalServerError", "code": 500}}
+        stream = _stream_then_raise(
+            [_make_chunk("Partial answer."), "data: " + json.dumps(error)], httpx.RemoteProtocolError("closed")
+        )
+        assert await self._logged(stream, "Answer truncated") == []
+
+    # Events that decode but whose fields the filter reads have another shape.
+    MALFORMED_EVENTS = (
+        pytest.param("data: {not json", id="not-json"),
+        pytest.param("data: " + json.dumps(["a", "list"]), id="not-an-object"),
+        pytest.param("data: " + json.dumps({"choices": "text"}), id="choices-not-a-list"),
+        pytest.param("data: " + json.dumps({"choices": ["text"]}), id="choice-not-an-object"),
+        pytest.param("data: " + json.dumps({"choices": [{"delta": None}]}), id="null-delta"),
+        pytest.param("data: " + json.dumps({"choices": [{"delta": {"content": 5}}]}), id="content-not-a-string"),
+        pytest.param("data: " + json.dumps({"choices": [{"delta": {}, "finish_reason": 1}]}), id="finish-not-a-string"),
+    )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("event", MALFORMED_EVENTS)
     @pytest.mark.parametrize(("caller_endpoint", "level"), [(False, "ERROR"), (True, "WARNING")])
-    async def test_malformed_event_after_content_is_the_upstreams_failure(self, caller_endpoint, level):
-        lines = [_make_chunk("Partial answer."), "data: {not json"]
+    async def test_malformed_event_after_content_is_the_upstreams_failure(self, event, caller_endpoint, level):
+        lines = [_make_chunk("Partial answer."), event]
         records = await self._logged(_fake_stream(lines), "Answer truncated", caller_endpoint=caller_endpoint)
         assert records == [(level, "InferenceError")]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("event", MALFORMED_EVENTS)
     @pytest.mark.parametrize("caller_endpoint", [False, True])
-    async def test_malformed_event_before_content_is_raised_typed(self, caller_endpoint):
+    async def test_malformed_event_before_content_is_raised_typed(self, event, caller_endpoint):
         # The router logs it by the usual rule (ERROR, or INFO for the caller's
         # endpoint) and sends a message that does not echo the event.
         from core.utils.exceptions import InferenceError
 
-        stream = _fake_stream(["data: {not json"])
         with pytest.raises(InferenceError) as info:
             await _collect(
-                stream_with_source_filtering(stream, self.SOURCES, "test-model", caller_endpoint=caller_endpoint)
+                stream_with_source_filtering(
+                    _fake_stream([event]), self.SOURCES, "test-model", caller_endpoint=caller_endpoint
+                )
             )
         assert info.value.code == "LLM_PARSING_ERROR"
         assert info.value.status_code == 502
         assert info.value.caller_shaped is caller_endpoint
-        assert "not json" not in info.value.message
+        assert info.value.message == "The LLM sent a malformed stream event"
+
+    @pytest.mark.asyncio
+    async def test_events_with_absent_or_null_fields_are_well_formed(self):
+        lines = [
+            "data: " + json.dumps({"choices": None, "usage": {"total_tokens": 3}}),
+            "data: " + json.dumps({"choices": [], "usage": {"total_tokens": 3}}),
+            "data: " + json.dumps({"choices": [{}]}),
+            "data: " + json.dumps({"choices": [{"delta": {"content": None}, "finish_reason": None}]}),
+            _make_chunk("Answer."),
+            _make_finish(),
+            DONE_LINE,
+        ]
+        assert await self._logged(_fake_stream(lines), "") == []
 
     @pytest.mark.asyncio
     async def test_error_before_any_content_is_left_to_the_caller_to_log(self):

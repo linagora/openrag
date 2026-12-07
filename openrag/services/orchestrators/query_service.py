@@ -75,6 +75,7 @@ from core.retrieval.trace import (
 from core.utils.exceptions import ContextWindowExceededError, ValidationError, WorkspaceNotFoundError
 from core.utils.logging import get_logger
 from core.utils.source_filtering import (
+    UPSTREAM_STREAM_FAILURES,
     extract_and_strip_sources_block,
     filter_sources_by_citations,
     stream_with_source_filtering,
@@ -1841,9 +1842,12 @@ def _retry_failure_level(exc: BaseException, *, caller_endpoint: bool = False) -
     was the caller's own. The fallback answer does not make a failure less of one.
 
     ``caller_endpoint`` covers what the client raises without ``caller_shaped``,
-    such as a raw ``httpx`` error for a dropped connection.
+    such as a raw ``httpx`` error for a dropped connection; it does not cover a
+    bug of OpenRag's own, such as one in the stream filter.
     """
-    if caller_endpoint or getattr(exc, "caller_shaped", False):
+    if getattr(exc, "caller_shaped", False):
+        return "WARNING"
+    if caller_endpoint and isinstance(exc, UPSTREAM_STREAM_FAILURES):
         return "WARNING"
     status = getattr(exc, "status_code", None)
     # A provider's 401/403 is OpenRag's key refused: a failure, like a 5xx.

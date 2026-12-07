@@ -323,21 +323,50 @@ _LOGGED_EVENT_CHARS = 500
 
 #: Failures that come from the upstream (its transport, or what it sent), as
 #: opposed to a bug in this filter, which stays an ERROR whoever's endpoint it is.
-_UPSTREAM_FAILURES = (OpenRAGError, httpx.TransportError)
+UPSTREAM_STREAM_FAILURES = (OpenRAGError, httpx.RequestError)
+
+
+def _malformed_event(*, caller_endpoint: bool) -> InferenceError:
+    # The message is sent to the client: it does not echo the event.
+    return InferenceError(
+        "The LLM sent a malformed stream event",
+        code="LLM_PARSING_ERROR",
+        status_code=502,
+        caller_shaped=caller_endpoint,
+    )
+
+
+def _event_shape_ok(data) -> bool:
+    """Whether the fields this filter reads have the shape it reads them as:
+    ``choices`` a list of objects, the first one's ``delta`` an object, its
+    ``content`` and ``finish_reason`` strings (each may be absent or null,
+    except ``delta``: a null one is not an object)."""
+    if not isinstance(data, dict):
+        return False
+    choices = data.get("choices")
+    if not choices:
+        return choices is None or isinstance(choices, list)
+    if not isinstance(choices, list) or not isinstance(choices[0], dict):
+        return False
+    choice = choices[0]
+    delta = choice.get("delta", {})
+    if not isinstance(delta, dict):
+        return False
+    content = delta.get("content")
+    finish_reason = choice.get("finish_reason")
+    return isinstance(content, str | None) and isinstance(finish_reason, str | None)
 
 
 def _decode_event(line: str, *, caller_endpoint: bool) -> dict:
-    """Decode an SSE ``data:`` line; a malformed one is the upstream's failure."""
+    """Decode an SSE ``data:`` line. One that is not JSON, or whose fields the
+    filter reads have another shape, is the upstream's failure, not the filter's."""
     try:
-        return json.loads(line[len("data: ") :])
+        data = json.loads(line[len("data: ") :])
     except json.JSONDecodeError as exc:
-        # The message is sent to the client: it does not echo the event.
-        raise InferenceError(
-            "The LLM sent a malformed stream event",
-            code="LLM_PARSING_ERROR",
-            status_code=502,
-            caller_shaped=caller_endpoint,
-        ) from exc
+        raise _malformed_event(caller_endpoint=caller_endpoint) from exc
+    if not _event_shape_ok(data):
+        raise _malformed_event(caller_endpoint=caller_endpoint)
+    return data
 
 
 async def stream_with_source_filtering(
@@ -387,7 +416,7 @@ async def stream_with_source_filtering(
 
     ``caller_endpoint`` says the stream comes from the caller's own endpoint
     (``LLM.targets_caller_endpoint``): what it sends or how it fails is then
-    logged below ERROR.
+    logged below ERROR. A bug of the filter's own stays an ERROR.
     """
     if buffer_size is None:
         buffer_size = max(_MIN_STREAM_LOOKAHEAD, _min_sources_tag_buffer_size(len(sources)))
@@ -581,13 +610,15 @@ async def stream_with_source_filtering(
         # A provider's own 4xx comes before any content, so an exception this far
         # in means the provider or the transport failed: ERROR, unless the answer
         # was already complete (a finish_reason came) or the upstream was the
-        # caller's own endpoint. An error event already logged the cause.
+        # caller's own endpoint. An error event already logged the upstream's
+        # failure; a bug in this filter is ERROR whatever came before it.
+        upstream = stream_error is None or isinstance(stream_error, UPSTREAM_STREAM_FAILURES)
         theirs = caller_endpoint or getattr(stream_error, "caller_shaped", False)
-        if saw_error_event:
+        if not upstream:
+            level = "ERROR"
+        elif saw_error_event:
             level = "DEBUG"
-        elif stream_error is None or last_finish_reason is not None:
-            level = "WARNING"
-        elif theirs and isinstance(stream_error, _UPSTREAM_FAILURES):
+        elif stream_error is None or last_finish_reason is not None or theirs:
             level = "WARNING"
         else:
             level = "ERROR"

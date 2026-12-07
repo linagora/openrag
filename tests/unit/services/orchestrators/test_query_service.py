@@ -2303,17 +2303,21 @@ class _CallerEndpointLLM(FakeLLM):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["chat", "chat_stream", "chat_stream_preamble"])
 @pytest.mark.parametrize(
-    ("override", "level"),
-    [({}, "ERROR"), ({"base_url": "https://caller-llm.example/v1"}, "WARNING")],
-    ids=["configured-provider", "caller-endpoint"],
+    ("override", "drop", "level"),
+    [
+        ({}, httpx.RemoteProtocolError("peer closed connection"), "ERROR"),
+        ({"base_url": "https://caller-llm.example/v1"}, httpx.RemoteProtocolError("peer closed connection"), "WARNING"),
+        ({"base_url": "https://caller-llm.example/v1"}, RuntimeError("a bug of OpenRag's own"), "ERROR"),
+    ],
+    ids=["configured-provider", "caller-endpoint", "own-bug-on-caller-endpoint"],
 )
-async def test_empty_response_retry_dropped_by_the_callers_endpoint_is_theirs(operation, override, level):
+async def test_empty_response_retry_dropped_by_the_callers_endpoint_is_theirs(operation, override, drop, level):
     """The client raises a dropped connection as a raw ``httpx`` error, with no
-    ``caller_shaped``: the level reads the endpoint the request went to."""
+    ``caller_shaped``: the level reads the endpoint the request went to. An
+    exception that is not the upstream's stays an ERROR on any endpoint."""
     from loguru import logger
 
     contextualizer_result = json.dumps({"intent": "gratitude", "requires_retrieval": False, "query_list": []})
-    drop = httpx.RemoteProtocolError("peer closed connection")
     empty_stream = ['data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n', "data: [DONE]\n\n"]
     # Streamed, the retry breaks off after its role preamble too: the filter logs
     # that one ("Answer truncated"), told the endpoint by the service.
