@@ -172,6 +172,22 @@ class TestVLLMClient:
             await client.chat([{"role": "user", "content": "hi"}])
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("error", [httpx.RemoteProtocolError("server closed"), httpx.ReadError("reset")])
+    async def test_a_connection_dropped_mid_response_is_a_connection_error(self, error):
+        """3b's adapter audit: no raw httpx error leaves the client."""
+
+        async def fail(*a, **kw):
+            raise error
+
+        client = VLLMClient(endpoint="http://vllm:8000/v1", model_name="m")
+        client._client = AsyncMock()
+        client._client.post = fail
+        with pytest.raises(InferenceConnectionError):
+            await client.chat([{"role": "user", "content": "hi"}])
+        with pytest.raises(InferenceConnectionError):
+            await client.generate("hi")
+
+    @pytest.mark.asyncio
     async def test_chat_timeout(self):
         async def fail(*a, **kw):
             raise httpx.TimeoutException("timeout")

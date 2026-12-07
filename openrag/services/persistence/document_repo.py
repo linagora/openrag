@@ -38,6 +38,7 @@ from core.ports.document_repo import ContentClaimLease, DocumentRepository, Inde
 from core.utils.consts import is_reserved_partition_name
 from core.utils.exceptions import ConflictError, FileFenceLostError, OpenRAGError, ValidationError
 from core.utils.logging import get_logger
+from services.persistence.errors import translates_postgres_errors
 from services.persistence.file_count import decrement_file_counts
 
 if TYPE_CHECKING:
@@ -178,6 +179,7 @@ async def fetch_partition_sources(executor: asyncpg.Pool | asyncpg.Connection, p
     return [row["source"] for row in rows]
 
 
+@translates_postgres_errors
 class PgDocumentRepository(DocumentRepository):
     """asyncpg-backed implementation of :class:`DocumentRepository`."""
 

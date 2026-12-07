@@ -48,6 +48,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
+import grpc
 import numpy as np
 from core.config.infrastructure import VectorDBConfig
 from core.models.chunk import Chunk
@@ -58,6 +59,7 @@ from core.utils.exceptions import (
     VDBConnectionError,
     VDBCreateOrLoadCollectionError,
     VDBDeleteError,
+    VDBDeleteUnavailableError,
     VDBError,
     VDBInsertError,
     VDBSchemaMigrationRequiredError,
@@ -709,6 +711,24 @@ _PYMILVUS_DEADLINE = re.compile(r"\[\w+\] Retry (?:timeout: |run out of )")
 #: it so). The deadline message keeps the last try's code and drops its
 #: ``is_input_error`` flag, so the code is all that tells a refusal apart.
 _INPUT_REFUSAL_CODES = frozenset({1100})
+
+
+# gRPC codes pymilvus re-raises as they are (its IGNORE_RETRY_CODES) or that
+# mean the server is down or out of capacity: the call is fine, Milvus isn't.
+_TRANSIENT_RPC_CODES = frozenset(
+    {grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED, grpc.StatusCode.RESOURCE_EXHAUSTED}
+)
+
+
+def _is_transient_rpc(exc: grpc.RpcError) -> bool:
+    """A raw gRPC error from a Milvus call that a later try can get through (3b's adapter audit).
+
+    pymilvus re-raises some gRPC errors without wrapping them, a call's own
+    deadline (``DEADLINE_EXCEEDED``) among them; the adapter translates them
+    as it translates a ``MilvusException``, by their code.
+    """
+    code = getattr(exc, "code", None)
+    return callable(code) and code() in _TRANSIENT_RPC_CODES
 
 
 def _is_transient(exc: MilvusException) -> bool:
@@ -1621,6 +1641,11 @@ class MilvusVectorStore(VectorStore):
                 # (#1536, IDX_03B_SPEC section 6): the classifier sees our class.
                 error_class = VDBUnavailableError if _is_transient(e) else VDBInsertError
                 raise error_class(
+                    f"Milvus {operation} failed{where}: {e!s}",
+                    collection_name=self._collection_name,
+                ) from e
+            except grpc.RpcError as e:
+                raise (VDBUnavailableError if _is_transient_rpc(e) else VDBInsertError)(
                     f"Milvus {operation} failed{where}: {e!s}",
                     collection_name=self._collection_name,
                 ) from e
@@ -2561,9 +2586,15 @@ class MilvusVectorStore(VectorStore):
             result = await self._async_client.delete(
                 collection_name=self._collection_name,
                 ids=numeric_ids,
+                timeout=self._timeout,
             )
         except MilvusException as e:
-            raise VDBDeleteError(
+            raise (VDBDeleteUnavailableError if _is_transient(e) else VDBDeleteError)(
+                f"Milvus delete failed: {e!s}",
+                collection_name=self._collection_name,
+            ) from e
+        except grpc.RpcError as e:
+            raise (VDBDeleteUnavailableError if _is_transient_rpc(e) else VDBDeleteError)(
                 f"Milvus delete failed: {e!s}",
                 collection_name=self._collection_name,
             ) from e
@@ -2687,6 +2718,11 @@ class MilvusVectorStore(VectorStore):
                 rounded.clear()
         except MilvusException as e:
             raise (VDBUnavailableError if _is_transient(e) else VDBInsertError)(
+                f"Milvus partial upsert into `{field}` failed: {e!s}",
+                collection_name=self._collection_name,
+            ) from e
+        except grpc.RpcError as e:
+            raise (VDBUnavailableError if _is_transient_rpc(e) else VDBInsertError)(
                 f"Milvus partial upsert into `{field}` failed: {e!s}",
                 collection_name=self._collection_name,
             ) from e
@@ -3012,9 +3048,15 @@ class MilvusVectorStore(VectorStore):
             result = await self._async_client.delete(
                 collection_name=self._collection_name,
                 filter=expr,
+                timeout=self._timeout,
             )
         except MilvusException as e:
-            raise VDBDeleteError(
+            raise (VDBDeleteUnavailableError if _is_transient(e) else VDBDeleteError)(
+                f"Milvus delete-by-filter failed (expr=`{expr}`): {e!s}",
+                collection_name=self._collection_name,
+            ) from e
+        except grpc.RpcError as e:
+            raise (VDBDeleteUnavailableError if _is_transient_rpc(e) else VDBDeleteError)(
                 f"Milvus delete-by-filter failed (expr=`{expr}`): {e!s}",
                 collection_name=self._collection_name,
             ) from e

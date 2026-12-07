@@ -7,11 +7,13 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from core.ports.topic_tag_repo import TopicTagRepository
+from services.persistence.errors import translates_postgres_errors
 
 if TYPE_CHECKING:
     import asyncpg
 
 
+@translates_postgres_errors
 class PgTopicTagRepository(TopicTagRepository):
     """Store document-level topic tags in Postgres."""
 

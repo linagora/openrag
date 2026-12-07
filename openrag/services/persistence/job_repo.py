@@ -53,6 +53,7 @@ from core.utils.failure_kind import CANCELLED as CANCELLED_CODE
 from core.utils.failure_kind import DELETED as DELETED_CODE
 from core.utils.failure_kind import POISON, UNEXPECTED, Failure, failure_for_code
 from cryptography.fernet import InvalidToken
+from services.persistence.errors import translates_postgres_errors
 from services.persistence.file_fence_repo import PgFileFenceRepository
 from services.persistence.queue_callback import queue_callback_cipher
 from services.persistence.user_repo import PgUserRepository
@@ -138,6 +139,7 @@ def _dependency_delay(waited_seconds: float) -> float:
     return min(max(30.0, waited_seconds), 600.0) * random.uniform(0.8, 1.2)
 
 
+@translates_postgres_errors
 class PgJobRepository(JobRepository):
     """Store one row per indexing task, keyed by task id."""
 

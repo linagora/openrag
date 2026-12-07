@@ -310,10 +310,10 @@ async def test_r14_a_settle_that_dies_before_its_commit_leaves_the_job_running(p
     repository = postgres_store.job_repo
 
     async def die(*args, **kwargs):
-        raise ConnectionResetError("the process died")
+        raise RuntimeError("the process died")
 
     monkeypatch.setattr(repository, "_release_holds", die)
-    with pytest.raises(ConnectionResetError):
+    with pytest.raises(RuntimeError):
         await repository.settle_job(
             job_id=job.id, attempt=first.attempt, owner="worker-a", status=DocumentStatus.COMPLETED
         )

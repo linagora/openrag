@@ -454,6 +454,9 @@ class VLLMClient(LLM):
             raise InferenceConnectionError(f"Cannot reach LLM at {base_url}") from exc
         except httpx.TimeoutException as exc:
             raise InferenceTimeoutError(f"LLM request timed out at {base_url}") from exc
+        except httpx.TransportError as exc:
+            # A connection dropped mid-response (a restart): an outage, as a refused one is.
+            raise InferenceConnectionError(f"Lost the connection to LLM at {base_url}") from exc
         except httpx.HTTPStatusError as exc:
             raise InferenceError(
                 f"LLM error ({exc.response.status_code}): {exc.response.text[:500]}",
@@ -482,6 +485,9 @@ class VLLMClient(LLM):
             raise InferenceConnectionError(f"Cannot reach LLM at {base_url}") from exc
         except httpx.TimeoutException as exc:
             raise InferenceTimeoutError(f"LLM request timed out at {base_url}") from exc
+        except httpx.TransportError as exc:
+            # A connection dropped mid-response (a restart): an outage, as a refused one is.
+            raise InferenceConnectionError(f"Lost the connection to LLM at {base_url}") from exc
         except httpx.HTTPStatusError as exc:
             raise InferenceError(
                 f"LLM error ({exc.response.status_code}): {exc.response.text[:500]}",
@@ -535,6 +541,9 @@ class VLLMClient(LLM):
         except httpx.TimeoutException as exc:
             outcome = "timeout"
             raise InferenceTimeoutError(f"LLM streaming request timed out at {base_url}") from exc
+        except httpx.TransportError as exc:
+            # A connection dropped mid-response (a restart): an outage, as a refused one is.
+            raise InferenceConnectionError(f"Lost the connection to LLM at {base_url}") from exc
         except (GeneratorExit, asyncio.CancelledError):
             # Closed or cancelled by the consumer. After `[DONE]` that is the
             # normal end; before it, the client gave up — not a provider error.
@@ -994,6 +1003,9 @@ class VLLMVision(VLLMClient, VLM):
             raise InferenceConnectionError(f"Cannot reach VLM at {self._endpoint}") from exc
         except httpx.TimeoutException as exc:
             raise InferenceTimeoutError(f"VLM request timed out at {self._endpoint}") from exc
+        except httpx.TransportError as exc:
+            # A connection dropped mid-response (a restart): an outage, as a refused one is.
+            raise InferenceConnectionError(f"Lost the connection to VLM at {self._endpoint}") from exc
         except httpx.HTTPStatusError as exc:
             raise InferenceError(
                 f"VLM error ({exc.response.status_code}): {exc.response.text[:500]}",

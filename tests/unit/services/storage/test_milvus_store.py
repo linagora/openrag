@@ -22,6 +22,7 @@ from decimal import Decimal
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import grpc
 import numpy as np
 import pytest
 import services.storage.milvus_store as milvus_store_module
@@ -34,11 +35,14 @@ from core.utils.exceptions import (
     UnexpectedVDBError,
     VDBConnectionError,
     VDBCreateOrLoadCollectionError,
+    VDBDeleteError,
+    VDBDeleteUnavailableError,
     VDBInsertError,
     VDBSchemaMigrationRequiredError,
     VDBSearchError,
     VDBUnavailableError,
 )
+from core.utils.failure_kind import classify_failure
 from core.vector_stores import VectorStore
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -345,6 +349,17 @@ def vdb_config() -> VectorDBConfig:
         hybrid_search=True,
         schema_version=1,
     )
+
+
+class _RpcError(grpc.RpcError):
+    """A raw gRPC error as pymilvus re-raises it, with its code."""
+
+    def __init__(self, code: grpc.StatusCode) -> None:
+        super().__init__(code.name)
+        self._code = code
+
+    def code(self) -> grpc.StatusCode:
+        return self._code
 
 
 @pytest.fixture
@@ -1754,6 +1769,44 @@ class TestWriteBatches:
         # A VDBUnavailableError (503) is still a VDBInsertError for its handlers.
         assert isinstance(exc_info.value, VDBUnavailableError) is unavailable
         assert exc_info.value.status_code == (503 if unavailable else 422)
+
+    async def test_a_write_whose_raw_grpc_call_times_out_is_unavailable(self, store: MilvusVectorStore) -> None:
+        # pymilvus re-raises a call's own deadline as a raw grpc.RpcError (3b's adapter audit).
+        store._async_client.insert = AsyncMock(side_effect=_RpcError(grpc.StatusCode.DEADLINE_EXCEEDED))
+
+        with pytest.raises(VDBUnavailableError):
+            await store.upsert([_make_chunk(text="t")], vector_field=FIELD)
+
+        store._async_client.insert = AsyncMock(side_effect=_RpcError(grpc.StatusCode.INVALID_ARGUMENT))
+        with pytest.raises(VDBInsertError) as raised:
+            await store.upsert([_make_chunk(text="t")], vector_field=FIELD)
+        assert not isinstance(raised.value, VDBUnavailableError)
+
+    @pytest.mark.parametrize(
+        ("error", "unavailable"),
+        [
+            (MilvusException(message="[delete] Retry timeout: 120.0s"), True),
+            (MilvusException(code=8, message="rate limit exceeded[rate=0]"), True),
+            (MilvusException(code=1100, message="invalid filter"), False),
+            (_RpcError(grpc.StatusCode.UNAVAILABLE), True),
+            (_RpcError(grpc.StatusCode.PERMISSION_DENIED), False),
+        ],
+    )
+    async def test_a_delete_refused_or_out_of_time_is_unavailable(
+        self, store: MilvusVectorStore, error: Exception, unavailable: bool
+    ) -> None:
+        store._async_client.delete = AsyncMock(side_effect=error)
+
+        with pytest.raises(VDBDeleteError) as by_filter:
+            await store.delete_by_filter({"partition": "p", "file_id": "f"})
+        with pytest.raises(VDBDeleteError) as by_ids:
+            await store.delete(["1"])
+
+        for raised in (by_filter.value, by_ids.value):
+            assert isinstance(raised, VDBDeleteUnavailableError) is unavailable
+            assert classify_failure(raised).error_code == ("dependency_unavailable" if unavailable else "unexpected")
+        # Every delete is bounded by the store's timeout, as every write is.
+        assert all(call.kwargs["timeout"] == store._timeout for call in store._async_client.delete.await_args_list)
 
     async def test_a_cancel_lets_the_batch_in_flight_finish(self, store: MilvusVectorStore) -> None:
         # Milvus can apply a request its caller gave up on, after the caller's

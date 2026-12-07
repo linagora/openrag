@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING
 
 from core.models.workspace import Workspace
 from core.ports.workspace_repo import WorkspaceRepository
+from services.persistence.errors import translates_postgres_errors
 from services.persistence.file_count import decrement_file_counts
 
 CLEANUP_NONE = "NONE"
@@ -43,6 +44,7 @@ if TYPE_CHECKING:
     import asyncpg
 
 
+@translates_postgres_errors
 class PgWorkspaceRepository(WorkspaceRepository):
     """asyncpg-backed implementation of :class:`WorkspaceRepository`."""
 

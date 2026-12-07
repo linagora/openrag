@@ -33,6 +33,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+import openai
 from core.config.model_endpoints import (
     MOSS_SPEAKER_AWARE_KEY,
     STT_LANGUAGE_KEY,
@@ -41,7 +42,7 @@ from core.config.model_endpoints import (
 )
 from core.indexing.parsers.document_parser import BaseClientParser
 from core.models.document import Document, DocumentType, ProcessedDocument, TextBlock
-from core.utils.exceptions import NotFoundError
+from core.utils.exceptions import InferenceConnectionError, InferenceError, InferenceTimeoutError, NotFoundError
 from core.utils.logging import get_logger
 from openai import AsyncOpenAI
 from pydub import AudioSegment
@@ -501,7 +502,20 @@ class OpenAIAudioClient(BaseClientParser):
                 language=language or "auto",
                 configured_stt_endpoint=endpoint_config is not None,
             ).info("Sending audio transcription request")
-            response = await client.audio.transcriptions.create(**kwargs)
+            try:
+                response = await client.audio.transcriptions.create(**kwargs)
+            except openai.APITimeoutError as exc:
+                raise InferenceTimeoutError(f"Transcription request timed out ({model})") from exc
+            except openai.APIConnectionError as exc:
+                # The SDK's transport errors are ours to translate (3b's adapter
+                # audit): an STT server that is down or restarting is an outage.
+                raise InferenceConnectionError(f"Cannot reach the transcription endpoint ({model})") from exc
+            except openai.APIStatusError as exc:
+                # 429, 502, 503 and 504 are a service busy or away; the status
+                # rule of classify_failure reads it from here.
+                raise InferenceError(
+                    f"Transcription endpoint answered HTTP {exc.status_code} ({model})", status_code=exc.status_code
+                ) from exc
             transcript = self._response_text(response)
             if self._moss_speaker_aware_enabled(endpoint_config):
                 return normalize_moss_speaker_aware_transcript(transcript)
