@@ -255,11 +255,19 @@ class ServiceContainer:
             # stopped, and ones another process lets go of later are claimed
             # then. Only schedules the jobs; startup does not wait on them.
             await self._initialize_step("resuming embedder swaps", self.embedder_swap_service.watch)
-            if seed_users and self._upload_store is not None and self._superseded_upload_cleanup is None:
+            # Deletes uploads, so on only with FILE_FENCES=postgres, like every
+            # other deletion of originals (D11).
+            if (
+                seed_users
+                and self._settings is not None
+                and self._settings.loader.file_fences == "postgres"
+                and self._upload_store is not None
+                and self._superseded_upload_cleanup is None
+            ):
                 from services.workers.superseded_upload_cleanup import watch_superseded_uploads
 
                 self._superseded_upload_cleanup = asyncio.create_task(
-                    watch_superseded_uploads(self.job_repo, self._upload_store),
+                    watch_superseded_uploads(self.job_repo, self._upload_store, data_dir=self._settings.paths.data_dir),
                     name="superseded-upload-cleanup",
                 )
             if seed_users and self._queue_sweeper_task is None:

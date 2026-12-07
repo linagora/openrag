@@ -230,7 +230,7 @@ UNRELEASED: the columns of the Postgres queue (IDX_03). A Ray job has `lane = NU
 | `error_code`     | String (nullable) | The public failure code the callback carries (`dependency_unavailable`, `poison`, `parse_timeout`, ...); also `cancelled`, `superseded`, `deleted` |
 | `lease_owner`, `lease_expires_at`, `heartbeat_at` | String, DateTime (tz) (nullable) | The worker holding the running attempt, and its lease |
 | `claimed_at`     | DateTime (tz, nullable) | The last claim; a partition's turn in the claim's fair order |
-| `vector_removal_pending` | Boolean | The job ended `FAILED` or `CANCELLED` after running, and its chunks are still to remove; the sweeper retries the removal until it is done |
+| `vector_removal_pending` | Boolean | The job ended `FAILED` or `CANCELLED` after running, and its chunks are still to remove; the sweeper retries the removal until it is done, and no purge deletes the row before then |
 | `cancel_requested` | Boolean | Set by a cancel; a running attempt stops at its next stage boundary |
 | `available_at`   | DateTime (tz) | Earliest claim, retry backoff included |
 | `priority`       | Small Integer | Higher first |

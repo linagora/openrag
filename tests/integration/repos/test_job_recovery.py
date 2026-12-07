@@ -7,6 +7,7 @@ names the races of section 9 it covers (R…) and the invariants it checks (I…
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 
 import httpx
 import pytest
@@ -1189,6 +1190,27 @@ async def test_r12g_a_job_the_sweeper_ends_has_its_chunks_removed_next_round(pos
         assert found["partition"] == PARTITION and "_openrag_indexing_attempt" not in found
     assert not await _pending_removal(postgres_store, poisoned.id)
     assert not await _pending_removal(postgres_store, cancelled.id)
+
+
+async def test_a_job_with_chunks_to_remove_outlives_retention(postgres_store, submission):
+    """R12g: the purges keep a job whose removal is recorded, so a long Milvus outage loses no chunk."""
+    job = await _enqueue(postgres_store, submission, "pending-removal")
+    await postgres_store.pool.execute("DELETE FROM file_quota_reservations")
+    await postgres_store.pool.execute(
+        """
+        UPDATE jobs SET status = 'FAILED', vector_removal_pending = true, completed_at = now() - interval '40 days'
+         WHERE id = $1
+        """,
+        job.id,
+    )
+
+    assert (await _sweep(postgres_store)).purged == 0
+    assert await postgres_store.job_repo.purge_terminal_jobs(older_than=datetime.now(UTC)) == 0
+    assert await _pending_removal(postgres_store, job.id)
+
+    assert await postgres_store.job_repo.complete_vector_removal(job.id)
+    assert (await _sweep(postgres_store)).purged == 1
+    assert await postgres_store.pool.fetchval("SELECT count(*) FROM jobs WHERE id = $1", job.id) == 0
 
 
 async def test_only_a_job_that_ran_and_did_not_complete_records_a_removal(postgres_store, submission):

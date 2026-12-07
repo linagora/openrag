@@ -373,22 +373,36 @@ class PgUserRepository(UserRepository):
     ) -> None:
         """Lock every account charged for this file before the replacement row is inserted.
 
-        The ordered locks serialize concurrent replacements before their job
-        inserts take foreign-key key-share locks on the users table.
+        One pass, in id order, so two replacements never lock the same users
+        in opposite orders. A holder of a charge on the file is locked
+        ``FOR UPDATE``, and so is the replacing user when the replace can
+        reserve a slot (the file isn't cataloged and the user has a quota).
+
+        The job ``INSERT`` that follows takes ``KEY SHARE`` on the replacing
+        user through its foreign key. When the pass locks another user, the
+        replacing user is locked in it too, ``KEY SHARE`` if it takes no slot:
+        taken later, outside the id order, that lock can close a cycle with a
+        replacement locking the same two users the other way round. When the
+        pass locks no other user, a replacing user that takes no slot is not
+        locked at all, so one account's replaces of different files don't
+        wait on each other.
         """
-        await conn.fetch(
+        rows = await conn.fetch(
             """
-            SELECT id FROM users
-             WHERE (id = $3 AND NOT $5::boolean AND NOT is_admin AND COALESCE(file_quota, $4::int) >= 0)
-                OR id IN (
-                 SELECT DISTINCT reservation.user_id
-                   FROM file_quota_reservations reservation
-                   JOIN jobs charged_job ON charged_job.id = reservation.id
-                  WHERE charged_job.partition = $1 AND charged_job.file_id = $2
-                    AND charged_job.lane IS NOT NULL
-             )
-             ORDER BY id
-             FOR UPDATE
+            WITH holders AS (
+                SELECT DISTINCT reservation.user_id
+                  FROM file_quota_reservations reservation
+                  JOIN jobs charged_job ON charged_job.id = reservation.id
+                 WHERE charged_job.partition = $1 AND charged_job.file_id = $2
+                   AND charged_job.lane IS NOT NULL
+            )
+            SELECT users.id,
+                   users.id IN (SELECT user_id FROM holders) AS holds_charge,
+                   users.id = $3 AND NOT $5::boolean AND NOT users.is_admin
+                       AND COALESCE(users.file_quota, $4::int) >= 0 AS takes_slot
+              FROM users
+             WHERE users.id = $3 OR users.id IN (SELECT user_id FROM holders)
+             ORDER BY users.id
             """,
             partition,
             file_id,
@@ -396,6 +410,12 @@ class PgUserRepository(UserRepository):
             default_quota,
             file_exists,
         )
+        locks_another_user = any(row["holds_charge"] and row["id"] != replacement_user_id for row in rows)
+        for row in rows:
+            if row["holds_charge"] or row["takes_slot"]:
+                await conn.execute("SELECT 1 FROM users WHERE id = $1 FOR UPDATE", row["id"])
+            elif locks_another_user:
+                await conn.execute("SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE", row["id"])
 
     async def transfer_replacement_file_slot(
         self,
