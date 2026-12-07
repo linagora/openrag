@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from core.chat.scope import Scope
+
+if TYPE_CHECKING:
+    from core.models.preset import PartitionConfig
 
 
 class SourceList:
@@ -49,8 +53,11 @@ class ToolContext:
     tool never widens it, whatever the model asks for. A ``partitions`` of
     ``["all"]`` is a super admin's every partition; ``None`` is no partition
     at all. *user* is who asks, when the caller knows: what they may read is
-    already the scope. *full_passages* is how many of a search's best-ranked
-    hits are shown in full, the others as excerpts: the agent profile's.
+    already the scope. *partition_configs* is the request's snapshot of the
+    partition settings (``ChatRequest``): a tool's search reads the retrieval
+    presets from it, as ``classic``'s does. *full_passages* is how many of a
+    search's best-ranked hits are shown in full, the others as excerpts: the
+    agent profile's.
 
     The context is frozen, but its *sources* are not: every call of every
     round numbers into the one list of the turn.
@@ -59,6 +66,7 @@ class ToolContext:
     scope: Scope
     user: dict | None = None
     sources: SourceList = field(default_factory=SourceList)
+    partition_configs: Mapping[str, PartitionConfig] = field(default_factory=dict)
     full_passages: int = 0
 
     def allows_partition(self, partition: str) -> bool:
