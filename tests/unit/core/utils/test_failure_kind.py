@@ -8,6 +8,7 @@ import socket
 
 import pytest
 from core.utils.exceptions import (
+    ChunkTimeoutError,
     CircuitBreakerOpenError,
     ContextWindowExceededError,
     DocumentNotFoundError,
@@ -18,6 +19,7 @@ from core.utils.exceptions import (
     InferenceConnectionError,
     InferenceTimeoutError,
     NoIndexableContentError,
+    ObjectNotFoundError,
     ParseTimeoutError,
     PartitionNotFoundError,
     PipelineError,
@@ -34,6 +36,7 @@ from core.utils.failure_kind import RETRYABLE_STATUS_CODES, Failure, classify_fa
 
 DEPENDENCY = Failure("dependency", "dependency_unavailable", retryable=True)
 UNEXPECTED = Failure("fatal", "unexpected", retryable=False)
+CONTENDED_TIMEOUT = Failure("contended", "parse_timeout", retryable=False)
 
 
 def _fatal(code: str) -> Failure:
@@ -77,7 +80,12 @@ def _raised_from(outer: BaseException, cause: BaseException) -> BaseException:
         # retry: "transient" comes with 3b's adapter audit and its docs.
         (PostgresError("could not serialize access"), _fatal("unexpected")),
         # Not retryable.
-        (ParseTimeoutError("parse timed out after 3600s for 'a.pdf'"), _fatal("parse_timeout")),
+        # A whole-file deadline counts slot waits: contended (P6). The public
+        # answer is still parse_timeout, not retryable.
+        (ParseTimeoutError("parse timed out after 3600s for 'a.pdf'"), CONTENDED_TIMEOUT),
+        # One chunk's own bound: the file's fault, whatever else ran.
+        (ChunkTimeoutError("marker child timed out"), _fatal("parse_timeout")),
+        (ObjectNotFoundError("upload is gone from the store"), _fatal("not_found")),
         (MemoryError("Marker parse of [p0-9] ran out of memory"), _fatal("parse_memory_limit")),
         (NoIndexableContentError("No indexable content"), _fatal("no_indexable_content")),
         (ValidationError("bad metadata"), _fatal("validation")),
@@ -150,7 +158,7 @@ def test_the_new_errors_keep_their_class_and_code_across_a_pickle():
     assert (unavailable.code, unavailable.status_code) == ("VDB_UNAVAILABLE", 503)
     assert isinstance(timeout, TimeoutError)
     assert classify_failure(unavailable) == DEPENDENCY
-    assert classify_failure(timeout) == _fatal("parse_timeout")
+    assert classify_failure(timeout) == CONTENDED_TIMEOUT
 
 
 def test_the_inference_clients_retry_on_the_same_statuses():
@@ -179,3 +187,21 @@ def test_a_ray_actor_death_is_raised_as_a_worker_unavailable_error():
 
     assert isinstance(error, WorkerUnavailableError)
     assert (error.code, error.status_code) == ("RAY_ACTOR_UNAVAILABLE", 503)
+
+
+@pytest.mark.parametrize(
+    ("code", "retryable"),
+    [
+        ("dependency_unavailable", True),
+        ("poison", False),  # failed max_attempts times on its own
+        ("parse_timeout", False),
+        ("unexpected", False),
+        ("transient", True),
+        ("interrupted", True),
+    ],
+)
+def test_a_stored_code_gives_back_the_callbacks_retryable(code, retryable):
+    from core.utils.failure_kind import failure_for_code
+
+    failure = failure_for_code(code)
+    assert (failure.error_code, failure.retryable) == (code, retryable)
