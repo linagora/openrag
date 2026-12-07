@@ -60,6 +60,7 @@ from api.routers.user.download import router as download_router
 from api.routers.user.extract import router as extract_router
 from api.routers.user.health import router as health_router
 from api.routers.user.search import router as search_router
+from api.routers.user.usage import router as usage_router
 from api.runtime_flags import WITH_CHAINLIT_UI, WITH_OPENAI_API
 from api.runtime_ui import get_grafana_url
 from core.config import load_config
@@ -121,6 +122,7 @@ class Tags(Enum):
     QUEUE = "Queue management"
     ACTORS = "Ray Actors"
     USERS = "User management"
+    USAGE = "Usage"
     WORKSPACES = "Workspaces"
     TOOLS = "Tools"
     MONITORING = "Monitoring"
@@ -220,7 +222,9 @@ async def lifespan(app: FastAPI):
     if container is not None:
         try:
             logger.info("Startup: initializing ServiceContainer", timeout=CONTAINER_STARTUP_TIMEOUT)
-            await asyncio.wait_for(container.initialize(seed_users=True), timeout=CONTAINER_STARTUP_TIMEOUT)
+            await asyncio.wait_for(
+                container.initialize(seed_users=True, record_usage=True), timeout=CONTAINER_STARTUP_TIMEOUT
+            )
             logger.info("Startup: ServiceContainer initialized")
         except TimeoutError:  # pragma: no cover - defensive boot guard
             logger.exception("ServiceContainer.initialize timed out; serving degraded (503)")
@@ -401,6 +405,7 @@ app.include_router(prompts_router, prefix="/prompts", tags=[Tags.PROMPTS])
 app.include_router(queue_router, prefix="/queue", tags=[Tags.QUEUE])
 app.include_router(actors_router, prefix="/actors", tags=[Tags.ACTORS])
 app.include_router(users_router, prefix="/users", tags=[Tags.USERS])
+app.include_router(usage_router, prefix="/usage", tags=[Tags.USAGE])
 app.include_router(workspaces_router, tags=[Tags.WORKSPACES])
 app.include_router(monitoring_router, tags=[Tags.MONITORING])
 app.include_router(monitoring_admin_router, prefix="/monitoring", tags=[Tags.MONITORING])

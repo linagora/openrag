@@ -95,6 +95,11 @@ The main application entry point is `openrag/api/main.py` which creates a FastAP
 - `RetrieverPipeline` (`openrag/core/retrieval/pipeline.py`) - Handles document retrieval and reranking
 - `RAGMapReduce` (`openrag/services/orchestrators/query_service.py`) - Map-reduce for processing large document sets
 
+**Usage accounting** (`openrag/core/usage/`, see `docs/content/docs/documentation/usage.md`):
+- An entry point binds a `UsageContext` with `bind_usage_context`: the chat and search routes, the `extractText` tool, `IndexerWorkerActor.process_file` and the re-embedding in `WorkerDispatcher.copy_file`. A new route or job that calls models binds one too, or what it consumes is recorded for nobody.
+- The model clients call `record_response_usage`, the Marker and Docling parsers `record_pages`, the transcription loaders `record_audio_duration`. They read the bound context and never fail the call they measure.
+- Each process adds up what it records and writes it to `usage_ledger` every 5 seconds (`UsageRecording`). `GET /usage/records` serves closed minutes only, and a served row never changes.
+
 ### Document Processing Flow
 
 1. Files uploaded via `POST /indexer/partition/{partition}/file/{file_id}` (multipart with `file=@…`)

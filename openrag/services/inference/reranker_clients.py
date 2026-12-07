@@ -13,6 +13,7 @@ from typing import NoReturn
 
 import httpx
 from core.rerankers import Reranker, reranker_registry
+from core.usage import record_response_usage
 from core.utils.exceptions import InferenceConnectionError, InferenceTimeoutError
 from core.utils.logging import get_logger
 
@@ -102,10 +103,12 @@ class InfinityReranker(Reranker):
         except httpx.HTTPStatusError as exc:
             _raise_reranker_http_error(self._endpoint, exc)
         try:
-            results = resp.json()["results"]
-            return [(r["index"], r["relevance_score"]) for r in results]
+            answer = resp.json()
+            scored = [(r["index"], r["relevance_score"]) for r in answer["results"]]
         except (KeyError, TypeError, ValueError) as exc:
             raise InferenceConnectionError(f"Unexpected reranker response format from {self._endpoint}") from exc
+        record_response_usage(answer, model=self._model)
+        return scored
 
     async def aclose(self) -> None:
         await self._client.aclose()
@@ -230,10 +233,12 @@ class OpenAIReranker(Reranker):
         except httpx.HTTPStatusError as exc:
             _raise_reranker_http_error(self._endpoint, exc)
         try:
-            results = resp.json()["results"]
-            return [(r["index"], r["relevance_score"]) for r in results]
+            answer = resp.json()
+            scored = [(r["index"], r["relevance_score"]) for r in answer["results"]]
         except (KeyError, TypeError, ValueError) as exc:
             raise InferenceConnectionError(f"Unexpected reranker response format from {self._endpoint}") from exc
+        record_response_usage(answer, model=self._model)
+        return scored
 
     async def aclose(self) -> None:
         await self._client.aclose()

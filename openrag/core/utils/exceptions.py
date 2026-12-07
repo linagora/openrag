@@ -16,6 +16,7 @@ The hierarchy is organised by concern:
     |   +-- InvalidDocumentError
     |   +-- AmbiguousWorkspaceError
     |   +-- InvalidObjectKeyError        (400)
+    |   +-- InvalidUsageCursorError      (400)
     |   +-- InvalidByteRangeError        (416)
     +-- NotFoundError                    (404)
     |   +-- DocumentNotFoundError
@@ -212,6 +213,13 @@ class InvalidObjectKeyError(ValidationError):
 
     def __init__(self, message: str, **kwargs):
         super().__init__(message, status_code=400, code="INVALID_OBJECT_KEY", **kwargs)
+
+
+class InvalidUsageCursorError(ValidationError):
+    """A cursor that the usage API did not give: 400, the caller's input and not a server fault."""
+
+    def __init__(self, message: str = "The cursor is not one this API gave", **kwargs):
+        super().__init__(message, status_code=400, code="INVALID_CURSOR", **kwargs)
 
 
 class InvalidByteRangeError(ValidationError):

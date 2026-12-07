@@ -149,7 +149,8 @@ TRUNCATE TABLE
     prompts,
     files,
     partitions,
-    users
+    users,
+    usage_ledger
 RESTART IDENTITY CASCADE
 """
 

@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from core.config.model_endpoints import ModelEndpointConfig
 from core.models.catalog import CONTENT_CLAIM_TOKEN_METADATA_KEY
+from core.usage import UsageContext, current_usage_context
 from core.utils.exceptions import ConfigError, NoIndexableContentError, NotFoundError, ValidationError
 from core.utils.failure_kind import Failure
 
@@ -199,7 +200,7 @@ def test_build_indexer_pool_uses_current_protocol_dispatcher_name(
     opts = options_calls[0]
     # A protocol-specific name prevents a rolling deployment from attaching to
     # a detached actor that still runs the previous claim implementation.
-    assert opts["name"] == "IndexerPoolDispatcher-v23"
+    assert opts["name"] == "IndexerPoolDispatcher-v24"
     assert opts["namespace"] == "openrag"
     assert opts["get_if_exists"] is True
     assert opts["lifetime"] == "detached"
@@ -240,9 +241,9 @@ def test_indexer_pool_actor_spawns_pool_size_detached_workers(
     # One detached worker actor per pool_size slot, each capped at max_tasks_per_worker.
     assert len(pool._workers) == 3
     assert {c["name"] for c in calls} == {
-        "IndexerWorker-v23-0",
-        "IndexerWorker-v23-1",
-        "IndexerWorker-v23-2",
+        "IndexerWorker-v24-0",
+        "IndexerWorker-v24-1",
+        "IndexerWorker-v24-2",
     }
     for c in calls:
         assert c["lifetime"] == "detached"
@@ -1372,7 +1373,7 @@ async def test_pool_drain_rejects_new_work_and_reports_accepted_work(monkeypatch
     await pool.submit(task_id="accepted-before-drain")
 
     assert await pool.begin_drain() == {
-        "protocol_version": "v23",
+        "protocol_version": "v24",
         "accepting_tasks": False,
         "inflight_jobs": 1,
         "worker_names": ["test-worker-0"],
@@ -1405,7 +1406,7 @@ async def test_pool_drain_rejects_new_work_and_reports_accepted_work(monkeypatch
 
     await _settle_pool_release_tasks(pool, worker.futures[0])
     assert await pool.status() == {
-        "protocol_version": "v23",
+        "protocol_version": "v24",
         "accepting_tasks": False,
         "inflight_jobs": 0,
         "worker_names": ["test-worker-0"],
@@ -1440,7 +1441,7 @@ async def test_pool_abort_drain_restores_acceptance() -> None:
         await pool.submit(task_id="rejected-while-draining")
 
     assert await pool.abort_drain() == {
-        "protocol_version": "v23",
+        "protocol_version": "v24",
         "accepting_tasks": True,
         "inflight_jobs": 0,
         "worker_names": ["test-worker-0"],
@@ -1455,7 +1456,7 @@ async def test_pool_abort_drain_restores_acceptance() -> None:
 async def test_pool_reports_current_protocol_version() -> None:
     pool = _bare_pool([_FakeWorker()])
 
-    assert await pool.protocol_version() == "v23"
+    assert await pool.protocol_version() == "v24"
 
 
 @pytest.mark.asyncio
@@ -1701,6 +1702,7 @@ def test_indexer_pool_wires_contextualizer_factory_and_worker_namespace(monkeypa
         semaphore=SimpleNamespace(vlm_semaphore=7),
         vectordb=SimpleNamespace(collection_name="vdb_test"),
         rdb=RDBConfig(),
+        usage=SimpleNamespace(enabled=True),
     )
 
     class Store:
@@ -1708,6 +1710,7 @@ def test_indexer_pool_wires_contextualizer_factory_and_worker_namespace(monkeypa
         topic_tag_repo = object()
         job_repo = object()
         file_fence_repo = object()
+        usage_repo = object()
 
     class Worker:
         def __init__(self, **kwargs):
@@ -1756,6 +1759,8 @@ def test_indexer_pool_wires_contextualizer_factory_and_worker_namespace(monkeypa
     assert actor._worker.kwargs["originals_cleaner"] is actor._originals_cleaner
     assert actor._originals_cleaner._document_repo is Store.document_repo
     assert actor._originals_cleaner._data_dir == Path("/tmp/data").resolve()
+    # What the worker consumes is written to the same catalog, not to a store of its own.
+    assert actor._usage_recording._repo is Store.usage_repo
     assert captured["contextualizer_factory"] is contextualizer_factory
     assert captured["topic_tagger_factory"] is topic_tagger_factory
     assert captured["vlm_factory"] is vlm_factory
@@ -1809,6 +1814,7 @@ def test_indexer_pool_loads_caption_prompt_without_global_vlm_default(monkeypatc
         semaphore=SimpleNamespace(vlm_semaphore=10),
         vectordb=SimpleNamespace(collection_name="vdb_test"),
         rdb=RDBConfig(),
+        usage=SimpleNamespace(enabled=False),
     )
 
     class Store:
@@ -3710,3 +3716,197 @@ async def test_preflight_failure_frees_the_file_before_reporting_it(tmp_path, mo
 
     assert events[:2] == ["released", "reported"]
     assert worker.released == [{"partition": "p", "file_id": "f", "holder_id": "t"}]
+
+
+# ---------------------------------------------------------------------------
+# Tests — what the actor says about who a file is for (usage accounting)
+# ---------------------------------------------------------------------------
+
+
+class _ContextWatchingWorker(_RecordingWorker):
+    """Records the identity it works under, as the model clients below it would read it."""
+
+    def __init__(self, *, error: Exception | None = None) -> None:
+        super().__init__(error=error)
+        self.seen: list[UsageContext | None] = []
+
+    async def process_file(self, **kwargs) -> dict:
+        self.seen.append(current_usage_context())
+        await asyncio.sleep(0)
+        self.seen.append(current_usage_context())
+        return await super().process_file(**kwargs)
+
+
+class _FakeUsageRecording:
+    def __init__(self, events: list[str] | None = None) -> None:
+        self.starts = 0
+        self.flushes = 0
+        self._events = events
+
+    def start(self) -> None:
+        self.starts += 1
+
+    async def flush(self) -> None:
+        self.flushes += 1
+        if self._events is not None:
+            self._events.append("usage")
+
+
+def _upload(tmp_path: Path, name: str = "doc.txt") -> str:
+    path = tmp_path / name
+    path.write_bytes(b"x")
+    return str(path)
+
+
+@pytest.mark.asyncio
+async def test_a_file_is_indexed_for_its_partition_and_the_user_who_sent_it(tmp_path) -> None:
+    worker = _ContextWatchingWorker()
+    actor = _bare_worker_actor(save_uploaded_files=True, worker=worker)
+
+    await actor.process_file(
+        task_id="t",
+        path=_upload(tmp_path),
+        metadata={"file_id": "f"},
+        partition="docs",
+        user={"id": 7, "is_admin": False},
+    )
+
+    expected = UsageContext(user_id=7, operation="indexing", partition="docs", end_user="partition:docs")
+    assert worker.seen == [expected, expected]
+
+
+@pytest.mark.asyncio
+async def test_a_file_that_nobody_sent_is_indexed_for_nobody(tmp_path) -> None:
+    worker = _ContextWatchingWorker()
+    actor = _bare_worker_actor(save_uploaded_files=True, worker=worker)
+
+    await actor.process_file(task_id="t", path=_upload(tmp_path), metadata={"file_id": "f"}, partition="docs")
+
+    assert worker.seen == [None, None]
+
+
+@pytest.mark.asyncio
+async def test_files_indexed_at_the_same_time_keep_their_own_user(tmp_path) -> None:
+    worker = _ContextWatchingWorker()
+    actor = _bare_worker_actor(save_uploaded_files=True, worker=worker)
+
+    await asyncio.gather(
+        actor.process_file(
+            task_id="a",
+            path=_upload(tmp_path, "a.txt"),
+            metadata={"file_id": "a"},
+            partition="docs",
+            user={"id": 1},
+        ),
+        actor.process_file(
+            task_id="b",
+            path=_upload(tmp_path, "b.txt"),
+            metadata={"file_id": "b"},
+            partition="wiki",
+            user={"id": 2},
+        ),
+    )
+
+    assert sorted(worker.seen, key=lambda context: context.user_id) == [
+        UsageContext(user_id=1, operation="indexing", partition="docs", end_user="partition:docs"),
+        UsageContext(user_id=1, operation="indexing", partition="docs", end_user="partition:docs"),
+        UsageContext(user_id=2, operation="indexing", partition="wiki", end_user="partition:wiki"),
+        UsageContext(user_id=2, operation="indexing", partition="wiki", end_user="partition:wiki"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", [False, True])
+async def test_a_file_leaves_nothing_bound_when_it_is_done(tmp_path, fails) -> None:
+    worker = _ContextWatchingWorker(error=RuntimeError("boom") if fails else None)
+    actor = _bare_worker_actor(save_uploaded_files=True, worker=worker)
+
+    try:
+        await actor.process_file(
+            task_id="t", path=_upload(tmp_path), metadata={"file_id": "f"}, partition="docs", user={"id": 7}
+        )
+    except RuntimeError:
+        assert fails
+
+    assert current_usage_context() is None
+
+
+@pytest.mark.asyncio
+async def test_the_usage_recording_is_running_before_a_file_is_worked_on(tmp_path) -> None:
+    recording = _FakeUsageRecording()
+    started_when_working: list[int] = []
+
+    class _Worker(_RecordingWorker):
+        async def process_file(self, **kwargs) -> dict:
+            started_when_working.append(recording.starts)
+            return await super().process_file(**kwargs)
+
+    actor = _bare_worker_actor(save_uploaded_files=True, worker=_Worker())
+    actor._usage_recording = recording
+
+    await actor.process_file(task_id="t", path=_upload(tmp_path), metadata={"file_id": "f"}, partition="docs")
+
+    assert started_when_working == [1]
+
+
+@pytest.mark.asyncio
+async def test_an_actor_with_no_usage_recording_indexes_all_the_same(tmp_path) -> None:
+    actor = _bare_worker_actor(save_uploaded_files=True, worker=_RecordingWorker())
+    actor._usage_recording = None
+
+    result = await actor.process_file(
+        task_id="t", path=_upload(tmp_path), metadata={"file_id": "f"}, partition="docs", user={"id": 7}
+    )
+
+    assert result == {"stored_count": 1, "stage": "stored"}
+
+
+@pytest.mark.asyncio
+async def test_retiring_a_worker_writes_the_usage_it_has_not_written_yet_after_its_history() -> None:
+    from services.workers.indexer_pool import IndexerWorkerActor
+
+    events: list[str] = []
+    actor = object.__new__(IndexerWorkerActor.__ray_metadata__.modified_class)
+    actor._worker = SimpleNamespace(close_stage_writer=AsyncMock(side_effect=lambda: events.append("history")))
+    actor._usage_recording = _FakeUsageRecording(events)
+
+    await actor.close_stage_writer()
+
+    assert events == ["history", "usage"]
+
+
+@pytest.mark.asyncio
+async def test_retiring_a_worker_that_records_no_usage_only_drains_its_history() -> None:
+    from services.workers.indexer_pool import IndexerWorkerActor
+
+    actor = object.__new__(IndexerWorkerActor.__ray_metadata__.modified_class)
+    actor._worker = SimpleNamespace(close_stage_writer=AsyncMock())
+    actor._usage_recording = None
+
+    await actor.close_stage_writer()
+
+    actor._worker.close_stage_writer.assert_awaited_once_with()
+
+
+def test_usage_is_recorded_to_the_catalog_the_worker_writes_to_and_never_purged_by_it() -> None:
+    from services.usage.recording import UsageRecording
+    from services.workers.indexer_pool import _build_usage_recording
+
+    repo = object()
+
+    recording = _build_usage_recording(
+        SimpleNamespace(usage=SimpleNamespace(enabled=True)), SimpleNamespace(usage_repo=repo)
+    )
+
+    assert isinstance(recording, UsageRecording)
+    assert recording._repo is repo
+    # The API purges the ledger; a worker that did too would race it for nothing.
+    assert recording._retention_days is None
+
+
+def test_no_usage_is_recorded_when_tracking_is_off() -> None:
+    from services.workers.indexer_pool import _build_usage_recording
+
+    catalog = SimpleNamespace(usage_repo=None)
+
+    assert _build_usage_recording(SimpleNamespace(usage=SimpleNamespace(enabled=False)), catalog) is None

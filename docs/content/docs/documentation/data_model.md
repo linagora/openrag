@@ -235,6 +235,43 @@ Queue endpoints merge these rows with the live `TaskStateManager` state; while a
 
 ---
 
+### `usage_ledger`
+
+What each user's calls consumed, one row per minute, end user, partition, operation, model and kind of quantity. These are the sums that `GET /usage/records` serves once their minute is closed. See [Usage accounting](/openrag/documentation/usage/).
+
+| Column          | Type | Description |
+|------------------|------|-------------|
+| `user_id`        | Integer (PK) | OpenRAG user whose key made the calls (no FK: a ledger write must not fail on what became of the user) |
+| `bucket_start`   | DateTime (tz, PK) | Start of the minute the usage was recorded in |
+| `operation`      | String (PK) | `question` or `indexing` |
+| `end_user`       | String (PK) | `email:…`, `instance:…` or `partition:…`; the empty string when there is none |
+| `partition`      | String (PK) | Partition the calls were made for, no FK; the empty string when there is none |
+| `model`          | String (PK) | Model or parser that did the work |
+| `unit`           | String (PK) | `page`, `second`, or the empty string for tokens |
+| `row_id`         | String | Stable id derived from the key, unique among a user's rows (`or-` and 24 hex digits) |
+| `input_tokens`   | BigInteger | Input tokens |
+| `output_tokens`  | BigInteger | Output tokens |
+| `cached_input_tokens` | BigInteger | Of the input tokens, those the provider served from its cache. Kept, not served |
+| `reasoning_tokens` | BigInteger | Of the output tokens, those spent reasoning. Kept, not served |
+| `units`          | Float | Pages or seconds of audio; `0` for tokens |
+
+**Constraints:**
+- `CheckConstraint ck_usage_ledger_operation` → `operation` is `question` or `indexing`
+- `CheckConstraint ck_usage_ledger_unit` → `unit` is empty, `page` or `second`
+
+**Indexes:**
+- `ix_usage_ledger_user_bucket_row (user_id, bucket_start, row_id)` — the paging of `GET /usage/records`
+- `ix_usage_ledger_bucket_start (bucket_start)` — the retention sweep
+
+**Lifecycle:**
+- The API and every indexer worker add up what they record in memory and write it every 5 seconds, adding to the row of the minute
+- A write that arrives more than 20 seconds after a minute ended adds to the earliest minute that is open, or ended less than 20 seconds ago, instead: a minute does not change once it may have been served
+- A write for a minute that has not begun on the database's clock (the writing process's clock runs ahead) adds to the current minute
+- A minute is served 30 seconds after it ended, and never changes afterwards
+- Rows older than `USAGE_RETENTION_DAYS` are deleted by the API process, hourly
+
+---
+
 ## Milvus Schema
 
 Milvus stores document chunks with their vector embeddings. The collection uses dynamic fields for flexible metadata.
@@ -298,6 +335,7 @@ flowchart LR
 | Workspace membership | ✓ | - | File grouping resolved at query time |
 | User accounts & roles | ✓ | - | Authentication, ACID compliance |
 | Indexing job history | ✓ | - | Task outcomes survive Ray restarts |
+| Usage ledger | ✓ | - | Sums that several processes add to, and quota services page through |
 | Document chunks | - | ✓ | Optimized for vector operations |
 | Dense embeddings | - | ✓ | HNSW similarity search |
 | Sparse embeddings | - | ✓ | BM25 keyword matching |

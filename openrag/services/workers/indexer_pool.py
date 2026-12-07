@@ -97,7 +97,11 @@ _MISSING_WORKER_REF_ERROR = "Indexer worker did not receive a registered task re
 # v22: the API accepts .xls uploads, which an old worker would parse as text.
 # v23: error callbacks carry error_code and retryable (#1536); a detached v22
 # worker reused by name on an external Ray cluster would keep sending neither.
-_INDEXER_ACTOR_PROTOCOL_VERSION = "v23"
+# v24: workers record what the files they index consume (#1570); a detached v23
+# worker reused by name would keep indexing without recording any of it, and
+# the usage API would under-report exactly the deployments that were not
+# restarted.
+_INDEXER_ACTOR_PROTOCOL_VERSION = "v24"
 _INDEXER_POOL_DISPATCHER_ACTOR_NAME = f"IndexerPoolDispatcher-{_INDEXER_ACTOR_PROTOCOL_VERSION}"
 
 # Detached actors default to max_restarts=0, so one that dies — an OOM on a
@@ -235,6 +239,9 @@ class IndexerWorkerActor:
         )
         self._catalog_store = PostgresStore(_catalog_rdb_config(cfg), run_migrations=False)
         self._originals_cleaner = originals_cleaner_for(cfg, self._catalog_store.document_repo)
+        # Built here, started with the first file: the loop it runs belongs to
+        # the event loop of the actor, which the constructor is not part of.
+        self._usage_recording = _build_usage_recording(cfg, self._catalog_store)
         self._catalog_initialized = False
         self._catalog_init_lock = asyncio.Lock()
         # Model-endpoint registry hydration. Unlike the API process, the indexer
@@ -298,6 +305,12 @@ class IndexerWorkerActor:
                 return
             await self._catalog_store.initialize()
             self._catalog_initialized = True
+
+    def _start_usage_recording(self) -> None:
+        """Start writing this worker's usage to the ledger; a no-op once started or when tracking is off."""
+        recording = getattr(self, "_usage_recording", None)
+        if recording is not None:
+            recording.start()
 
     def _get_prompt_service(self) -> Any:
         if self._prompt_service is None:
@@ -690,26 +703,35 @@ class IndexerWorkerActor:
             # client that reacts to the outcome must find the file fully written
             # and free. Without one, the run is reported first, as before.
             attach_inside_run = attachment_follows and bool(fence_holder_id)
+            # Local, like the other imports a method of this class needs: Ray
+            # pickles the class by value, and what it reaches through module
+            # globals goes along.
+            from core.usage import bind_usage_context, indexing_context
+
+            self._start_usage_recording()
             token = self._active_indexation_config.set(indexation_config)
             try:
-                result = await self._worker.process_file(
-                    task_id=task_id,
-                    path=path,
-                    metadata=worker_metadata,
-                    partition=partition,
-                    user=user,
-                    workspace_ids=workspace_ids,
-                    replace=replace,
-                    indexation_config=indexation_config,
-                    embedder_name=embedder_name,
-                    callback_url=callback_url,
-                    callback_token=callback_token,
-                    require_existing_partition=require_existing_partition,
-                    resolved_prompts=resolved_prompts,
-                    on_failure_report=stop_lease_interrupting,
-                    fence_holder_id=fence_holder_id,
-                    before_success=attach_to_workspaces if attach_inside_run else None,
-                )
+                # Every model call made for this file, however deep, is the
+                # usage of the user who sent it, in the partition it goes to.
+                with bind_usage_context(indexing_context(user_id=(user or {}).get("id"), partition=partition)):
+                    result = await self._worker.process_file(
+                        task_id=task_id,
+                        path=path,
+                        metadata=worker_metadata,
+                        partition=partition,
+                        user=user,
+                        workspace_ids=workspace_ids,
+                        replace=replace,
+                        indexation_config=indexation_config,
+                        embedder_name=embedder_name,
+                        callback_url=callback_url,
+                        callback_token=callback_token,
+                        require_existing_partition=require_existing_partition,
+                        resolved_prompts=resolved_prompts,
+                        on_failure_report=stop_lease_interrupting,
+                        fence_holder_id=fence_holder_id,
+                        before_success=attach_to_workspaces if attach_inside_run else None,
+                    )
             finally:
                 self._active_indexation_config.reset(token)
                 if attach_inside_run:
@@ -821,8 +843,15 @@ class IndexerWorkerActor:
         return manager
 
     async def close_stage_writer(self) -> None:
-        """Drain this worker's bounded stage-history queue before retirement."""
+        """Drain this worker's bounded stage-history queue before retirement.
+
+        The usage it has added up goes to the ledger too: the retirement kills the
+        actor next, and a worker writes its usage only every few seconds.
+        """
         await self._worker.close_stage_writer()
+        recording = getattr(self, "_usage_recording", None)
+        if recording is not None:
+            await recording.flush()
 
     async def _report_task_failure(
         self,
@@ -1492,6 +1521,19 @@ def _build_pipeline_timeouts(cfg: Settings) -> Any:
     from services.workers.pipeline_builder import PipelineTimeouts
 
     return PipelineTimeouts(parse=cfg.loader.parse_timeout)
+
+
+def _build_usage_recording(cfg: Settings, catalog_store: Any) -> Any:
+    """What writes this worker's usage to the ledger, or ``None`` when usage tracking is off.
+
+    It writes to the catalog the worker already uses. It never purges: the API
+    process does, and a worker that did too would only race it.
+    """
+    if not cfg.usage.enabled:
+        return None
+    from services.usage.recording import UsageRecording
+
+    return UsageRecording(catalog_store.usage_repo)
 
 
 def _build_embedder_factory(cfg: Settings) -> Any:

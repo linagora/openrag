@@ -173,4 +173,5 @@ markers = [
     "integration: Integration tests requiring running OpenRAG server",
     "unit: Unit tests that run without external dependencies",
     "slow: Slow tests and load/performance benchmarks",
+    "timeout(seconds): Time limit of one test, read by pytest-timeout, which the API integration job installs",
 ]

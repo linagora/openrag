@@ -8,6 +8,8 @@ pipeline reference the Docling backend without importing Ray.
 
 from __future__ import annotations
 
+from core.usage import record_pages
+
 from ....models.document import Document, DocumentType, ProcessedDocument
 from ..document_parser import BasePooledParser, DocumentParser
 from ..registry import parser_registry
@@ -26,4 +28,7 @@ class DoclingParser(DocumentParser):
         return [DocumentType.PDF.value]
 
     async def parse(self, document: Document) -> ProcessedDocument:
-        return await self._pool.parse(document)
+        processed = await self._pool.parse(document)
+        # Docling runs its models over every page, so the pages are what it is metered on.
+        record_pages("docling", processed.page_count)
+        return processed

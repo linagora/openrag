@@ -60,6 +60,7 @@ if TYPE_CHECKING:
     from core.ports.preset_repo import PresetRepository
     from core.ports.prompt_repo import PromptRepository
     from core.ports.topic_tag_repo import TopicTagRepository
+    from core.ports.usage_repo import UsageRepository
     from core.ports.user_repo import UserRepository
     from core.ports.workspace_repo import WorkspaceRepository
     from core.vector_stores import VectorStore
@@ -76,9 +77,11 @@ if TYPE_CHECKING:
     from services.orchestrators.query_service import QueryService
     from services.orchestrators.retrieval_service import RetrievalService
     from services.orchestrators.retrieval_snapshot_service import RetrievalSnapshotService
+    from services.orchestrators.usage_service import UsageService
     from services.orchestrators.user_service import UserService
     from services.orchestrators.workspace_service import WorkspaceService
     from services.storage.originals import OriginalsCleaner
+    from services.usage.recording import UsageRecording
 
 
 logger = get_logger()
@@ -144,6 +147,8 @@ class ServiceContainer:
         self._job_service: JobService | None = None
         self._conversion_service: ConversionService | None = None
         self._mcp_service: MCPService | None = None
+        self._usage_service: UsageService | None = None
+        self._usage_recording: UsageRecording | None = None
         if settings is not None:
             self._wire_named_component_factories(settings)
 
@@ -219,12 +224,16 @@ class ServiceContainer:
     # Lifecycle
     # ------------------------------------------------------------------
 
-    async def initialize(self, *, seed_users: bool = False) -> None:
+    async def initialize(self, *, seed_users: bool = False, record_usage: bool = False) -> None:
         """Open the storage adapters (asyncpg pool + Alembic migrations).
 
         ``seed_users`` provisions ``auth.seed_users``. Only the API process
         passes it: Chainlit and the MCP server build their own container in a
         separate process, and the accounts must have one writer.
+
+        ``record_usage`` starts the recording of what the process consumes (unless
+        ``usage.enabled`` is off). Only the API process passes it: it is the one
+        that binds a user to its calls, and the one that purges old rows.
         """
         if self._catalog_store is not None:
             await self._initialize_step("initializing catalog store", self._catalog_store.initialize)
@@ -251,7 +260,18 @@ class ServiceContainer:
             # stopped, and ones another process lets go of later are claimed
             # then. Only schedules the jobs; startup does not wait on them.
             await self._initialize_step("resuming embedder swaps", self.embedder_swap_service.watch)
+            if record_usage and self._settings is not None and self._settings.usage.enabled:
+                await self._initialize_step("recording usage", self._start_usage_recording)
         self._initialized = True
+
+    async def _start_usage_recording(self) -> None:
+        """Record what this process consumes, and write it to the ledger every few seconds."""
+        from services.usage.recording import UsageRecording
+
+        self._usage_recording = UsageRecording(
+            self.usage_repo, retention_days=self._require_settings().usage.retention_days
+        )
+        self._usage_recording.start()
 
     async def _ensure_seed_users(self) -> None:
         """Provision ``auth.seed_users``; a failure is logged, never raised.
@@ -295,6 +315,11 @@ class ServiceContainer:
                 for client in list(cache.values()):
                     await self._close_inference_client(client, seen_client_ids)
                 cache.clear()
+            if self._usage_recording is not None:
+                # After the clients, which may still record, and before the pool
+                # closes: what is pending is written once more.
+                await self._usage_recording.stop()
+                self._usage_recording = None
             if self._catalog_store is not None:
                 await self._catalog_store.shutdown()
         finally:
@@ -424,6 +449,10 @@ class ServiceContainer:
     @property
     def preset_repo(self) -> PresetRepository:
         return self.catalog_store.preset_repo
+
+    @property
+    def usage_repo(self) -> UsageRepository:
+        return self.catalog_store.usage_repo
 
     # ------------------------------------------------------------------
     # Orchestrators (Phase 8)
@@ -567,6 +596,15 @@ class ServiceContainer:
                 partition_service=self.partition_service,
             )
         return self._prompt_service
+
+    @property
+    def usage_service(self) -> UsageService:
+        """UsageService — what a caller reads of its own usage."""
+        if self._usage_service is None:
+            from services.orchestrators.usage_service import UsageService
+
+            self._usage_service = UsageService(self.usage_repo)
+        return self._usage_service
 
     @property
     def originals_cleaner(self) -> OriginalsCleaner | None:

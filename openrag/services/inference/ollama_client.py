@@ -17,6 +17,7 @@ from collections.abc import AsyncIterator
 import httpx
 from core.embeddings import Embedder, embedder_registry
 from core.llm import LLM, llm_registry
+from core.usage import StreamUsage, record_response_usage
 from core.utils.exceptions import (
     EmbeddingAPIError,
     EmbeddingConnectionError,
@@ -141,6 +142,7 @@ class OllamaClient(LLM):
             "stream": True,
         }
         forward_usage = _request_stream_usage(payload, add_for_metrics=True)
+        usage = StreamUsage(model=self._model)
         payload.pop("metadata", None)
         _strip_falsy_logprobs(payload)
         log_llm_call(
@@ -168,7 +170,7 @@ class OllamaClient(LLM):
                     outcome = outcome_for(error, operation="chat")
                     raise error
                 async for line in resp.aiter_lines():
-                    if _record_stream_usage(line) and not forward_usage:
+                    if _record_stream_usage(line, usage) and not forward_usage:
                         continue
                     if line.strip() == _STREAM_DONE:
                         outcome = "success"
@@ -185,6 +187,9 @@ class OllamaClient(LLM):
                 outcome = "cancelled"
             raise
         finally:
+            # What the stream reported goes to the ledger when it ends, however
+            # it ends: a stream closed after its usage chunk was still consumed.
+            usage.record()
             # Hand-instrumented: @with_inference_metrics would time only the
             # creation of this async generator, not the transfer.
             record_inference(
@@ -272,7 +277,8 @@ class OllamaEmbedder(Embedder):
             ) from exc
 
         try:
-            data = resp.json()["data"]
+            answer = resp.json()
+            data = answer["data"]
             embeddings = [item["embedding"] for item in sorted(data, key=lambda x: x["index"])]
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise EmbeddingResponseError(
@@ -282,6 +288,7 @@ class OllamaEmbedder(Embedder):
                 error=str(exc),
             ) from exc
 
+        record_response_usage(answer, model=self._model)
         if self._dimension is None and embeddings:
             self._dimension = len(embeddings[0])
         return embeddings

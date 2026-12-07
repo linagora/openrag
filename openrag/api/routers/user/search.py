@@ -11,6 +11,7 @@ shaping (domain ``Chunk`` → ``{link, metadata, content}``).
 
 import asyncio
 import uuid
+from contextlib import AbstractContextManager
 from typing import Annotated
 
 from api.dependencies.auth import (
@@ -32,6 +33,7 @@ from core.retrieval.trace import (
     RetrievalTraceBuilder,
     canonical_fingerprint,
 )
+from core.usage import bind_usage_context, question_context
 from core.utils.consts import MAX_RERANK_CANDIDATES, RETRIEVAL_SCORE_KEYS
 from core.utils.filter_validation import validate_search_filter
 from core.utils.logging import get_logger
@@ -144,6 +146,19 @@ def _documents(request: Request, chunks) -> list[dict]:
             }
         )
     return docs
+
+
+def _usage_of_search(user: dict | None, partitions: list[str]) -> AbstractContextManager[None]:
+    """Make the user whose key made the request the one a search is for.
+
+    The query embeddings and the reranking that a search makes are attributed to
+    them, in the partition it searches when it searches exactly one. A search
+    carries no ``user`` field, so it is for no end user.
+    """
+    user_id = (user or {}).get("id")
+    if user_id is None:
+        return bind_usage_context(None)
+    return bind_usage_context(question_context(user_id=user_id, partitions=partitions, request_user=None))
 
 
 def _new_trace(request: Request, search_params: CommonSearchParams) -> RetrievalTraceBuilder | None:
@@ -274,17 +289,18 @@ async def retrieval_diagnostics(
         budget,
     )
     request_id = getattr(request.state, "request_id", None) or request.headers.get("X-Request-ID")
-    trace = await service.diagnose_retrieval(
-        partitions=partitions,
-        messages=[message.model_dump() for message in payload.messages],
-        query_mode=payload.query_mode,
-        top_k=payload.top_k,
-        similarity_threshold=payload.similarity_threshold,
-        disable_reranker=payload.disable_reranker,
-        disable_expansion=payload.disable_expansion,
-        request_id=request_id,
-        resolved_request=resolved,
-    )
+    with _usage_of_search(partition_viewer, partitions):
+        trace = await service.diagnose_retrieval(
+            partitions=partitions,
+            messages=[message.model_dump() for message in payload.messages],
+            query_mode=payload.query_mode,
+            top_k=payload.top_k,
+            similarity_threshold=payload.similarity_threshold,
+            disable_reranker=payload.disable_reranker,
+            disable_expansion=payload.disable_expansion,
+            request_id=request_id,
+            resolved_request=resolved,
+        )
     return RetrievalDiagnosticResponse(
         partition=partition,
         query_mode=payload.query_mode,
@@ -387,14 +403,15 @@ async def search_multiple_partitions(
     if trace is not None and filter_params is not None:
         filter_params[TRACE_FILE_SCOPE_KIND_KEY] = "workspace"
     effective_options = _effective_search_options(search_params, related_params)
-    results = await service.search(
-        text=search_params.text,
-        partitions=partitions,
-        filter=search_params.filter,
-        filter_params=filter_params,
-        trace=trace,
-        **effective_options,
-    )
+    with _usage_of_search(partition_viewer, partitions):
+        results = await service.search(
+            text=search_params.text,
+            partitions=partitions,
+            filter=search_params.filter,
+            filter_params=filter_params,
+            trace=trace,
+            **effective_options,
+        )
     log.info("Semantic search on multiple partitions completed.", result_count=len(results))
 
     return JSONResponse(
@@ -487,14 +504,15 @@ async def search_one_partition(
     if trace is not None and filter_params is not None:
         filter_params[TRACE_FILE_SCOPE_KIND_KEY] = "workspace"
     effective_options = _effective_search_options(search_params, related_params)
-    results = await service.search(
-        text=search_params.text,
-        partitions=partition,
-        filter=search_params.filter,
-        filter_params=filter_params,
-        trace=trace,
-        **effective_options,
-    )
+    with _usage_of_search(partition_viewer, [partition]):
+        results = await service.search(
+            text=search_params.text,
+            partitions=partition,
+            filter=search_params.filter,
+            filter_params=filter_params,
+            trace=trace,
+            **effective_options,
+        )
     log.info("Semantic search on single partition completed.", result_count=len(results))
 
     return JSONResponse(
@@ -576,14 +594,15 @@ async def search_file(
     if trace is not None:
         filter_params[TRACE_FILE_SCOPE_KIND_KEY] = "file"
     effective_options = _effective_search_options(search_params)
-    results = await service.search(
-        text=search_params.text,
-        partitions=partition,
-        filter=search_params.filter,
-        filter_params=filter_params,
-        trace=trace,
-        **effective_options,
-    )
+    with _usage_of_search(partition_viewer, [partition]):
+        results = await service.search(
+            text=search_params.text,
+            partitions=partition,
+            filter=search_params.filter,
+            filter_params=filter_params,
+            trace=trace,
+            **effective_options,
+        )
     log.info("Semantic search on specific file completed.", result_count=len(results))
 
     return JSONResponse(

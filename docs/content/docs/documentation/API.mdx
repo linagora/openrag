@@ -1316,6 +1316,85 @@ curl -X POST http://localhost:8080/v1/tools/execute \
 }
 ```
 
+### 📊 Usage
+
+OpenRAG adds up what each user's calls consume: the tokens that the models behind a question or an indexing report, the pages that Marker and Docling analyse, and the seconds of audio that are transcribed. A deployment's quota service reads the sums here. OpenRAG refuses nothing on them. See [Usage accounting](/openrag/documentation/usage/) for what is recorded, for whom, and what is not.
+
+#### List usage records
+```http
+GET /usage/records
+```
+
+Returns the rows that follow a cursor, oldest first. A row sums what one end user consumed in one partition, for one operation and one model, during one minute. It is served once its minute is closed, and never changes afterwards.
+
+**Permissions:** Any valid key. The caller is the user of the key, whatever its role: a key reads only the rows of its own calls, and nothing in the request can change that.
+
+**Query Parameters:**
+- `after` (optional): the `next_cursor` of the previous answer. Opaque, 1 to 512 characters.
+- `since` (optional): only rows whose `bucket_start` is at or after this instant, in UTC with whole seconds and a `Z` (`2026-12-07T08:10:00Z`). Ignored when `after` is given. Without `after` and `since`, the answer starts at the oldest row that is kept.
+- `limit` (optional): the most rows in the page, 1 to 5000 (default: 500)
+
+Keep the `next_cursor` of each answer and send it back as `after`. When `has_more` is `true` the page was cut by `limit`: ask again at once.
+
+**Request:**
+```bash frame="none"
+curl "http://localhost:8080/usage/records?limit=100" \
+  -H "Authorization: Bearer YOUR_AUTH_TOKEN"
+```
+
+**Response:** `200 OK`
+```json
+{
+  "items": [
+    {
+      "id": "or-5c3d9a71e0b84f26a1c2d3e4",
+      "bucket_start": "2026-12-07T08:10:00Z",
+      "operation": "indexing",
+      "end_user": "partition:alice.twake.app",
+      "partition": "alice.twake.app",
+      "model": "marker",
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "units": 12,
+      "unit": "page"
+    },
+    {
+      "id": "or-a91e47c0d3b25f68b7c8d9e0",
+      "bucket_start": "2026-12-07T08:11:00Z",
+      "operation": "question",
+      "end_user": "instance:alice.twake.app",
+      "partition": "alice.twake.app",
+      "model": "Mistral-Small-3.1-24B-Instruct-2503",
+      "input_tokens": 5400,
+      "output_tokens": 620,
+      "units": null,
+      "unit": null
+    }
+  ],
+  "next_cursor": "u1.…",
+  "has_more": false,
+  "closed_before": "2026-12-07T08:12:00Z"
+}
+```
+
+- `id`: stable, and unique among the caller's rows, so a row received twice is the same row.
+- `bucket_start`: the start of the minute, in UTC.
+- `operation`: `question` for a question asked to OpenRAG (chat, completion, search, text extraction), `indexing` for the work done on documents.
+- `end_user`: for a question, the `user` field of the request when it is `email:`, `instance:` or `partition:` followed by an identifier, otherwise `null`. For indexing, `partition:` and the partition's name.
+- `partition`: the partition the calls were made for. `null` for a question that searches none, or more than one.
+- `model`: the model, or the parser (`marker`, `docling`), that did the work.
+- A row has tokens (`input_tokens`, `output_tokens`, with `units` and `unit` `null`), or pages (`unit` is `page`, `units` a whole number), or seconds of audio (`unit` is `second`, `units` to the millisecond). The other quantities are `0` or `null`.
+- `next_cursor`: always present, also on an empty page.
+- `closed_before`: every minute before this instant is closed, so its rows will not change.
+
+**Errors:**
+- `400 Bad Request`, code `INVALID_CURSOR`: `after` is not a cursor this API gave
+- `422 Unprocessable Entity`, code `INVALID_SINCE`: `since` has the right shape but is not an instant that exists (`2026-02-30T00:00:00Z`)
+- `422 Unprocessable Entity`: `since` is not `YYYY-MM-DDTHH:MM:SSZ`, `limit` is out of range, or `after` is empty or longer than 512 characters
+- `403 Forbidden` (token mode) or `401 Unauthorized` (OIDC mode): no key, or a key OpenRAG does not know
+
+---
+
 ## 💡 Usage Examples
 
 #### Bulk File Indexing

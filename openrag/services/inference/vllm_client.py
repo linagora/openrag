@@ -29,6 +29,7 @@ from core.config.endpoints import (
 from core.embeddings import Embedder, embedder_registry
 from core.llm import LLM, llm_registry
 from core.observability.inference_metrics import record_inference, record_usage_from_response
+from core.usage import StreamUsage, record_response_usage
 from core.utils.exceptions import (
     EmbeddingAPIError,
     EmbeddingConnectionError,
@@ -83,7 +84,7 @@ def _request_stream_usage(payload: dict, *, add_for_metrics: bool) -> bool:
     return caller_wants_usage or not add_for_metrics
 
 
-def _record_stream_usage(line: str) -> bool:
+def _record_stream_usage(line: str, usage: StreamUsage | None = None) -> bool:
     """Count tokens from the usage-only chunk of a streamed completion.
 
     Returns whether ``line`` *is* that chunk (``"choices": []``), so the caller
@@ -97,6 +98,10 @@ def _record_stream_usage(line: str) -> bool:
     A delta whose *content* happens to contain the word "usage" is parsed and
     then discarded by ``record_usage_from_response``, which requires ``usage``
     to be a top-level object.
+
+    *usage* keeps what the stream reports for the per-user ledger. A server may
+    report a running total on every chunk, so it only keeps the last report and
+    the caller records it once, when the stream ends.
     """
     if '"usage"' not in line or not line.startswith("data:"):
         return False
@@ -107,6 +112,8 @@ def _record_stream_usage(line: str) -> bool:
     except ValueError:
         return False
     record_usage_from_response(payload, operation="chat")
+    if usage is not None:
+        usage.observe(payload)
     return isinstance(payload, dict) and payload.get("choices") == [] and isinstance(payload.get("usage"), dict)
 
 
@@ -502,6 +509,8 @@ class VLLMClient(LLM):
             "stream": True,
         }
         forward_usage = _request_stream_usage(payload, add_for_metrics=not overridden)
+        # A caller's own provider consumed nothing of this deployment's.
+        usage = StreamUsage(model=model, enabled=not overridden)
         log_llm_call(caller="VLLMClient.stream_chat", model=model, endpoint=base_url, messages=messages, stream=True)
         provider = resolve_provider(self, {"metadata": metadata})
         started = time.perf_counter()
@@ -525,7 +534,7 @@ class VLLMClient(LLM):
                     outcome = outcome_for(error, operation="chat")
                     raise error
                 async for line in resp.aiter_lines():
-                    if _record_stream_usage(line) and not forward_usage:
+                    if _record_stream_usage(line, usage) and not forward_usage:
                         continue
                     if line.strip() == _STREAM_DONE:
                         outcome = "success"
@@ -542,6 +551,9 @@ class VLLMClient(LLM):
                 outcome = "cancelled"
             raise
         finally:
+            # What the stream reported goes to the ledger when it ends, however
+            # it ends: a stream closed after its usage chunk was still consumed.
+            usage.record()
             # Hand-instrumented: @with_inference_metrics would time only the
             # creation of this async generator, not the transfer.
             record_inference(
@@ -833,7 +845,8 @@ class VLLMEmbedder(Embedder):
             ) from exc
 
         try:
-            data = resp.json()["data"]
+            body = resp.json()
+            data = body["data"]
             embeddings = [item["embedding"] for item in sorted(data, key=lambda x: x["index"])]
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise EmbeddingResponseError(
@@ -843,6 +856,7 @@ class VLLMEmbedder(Embedder):
                 error=str(exc),
             ) from exc
 
+        record_response_usage(body, model=self._model)
         if self._dimension is None and embeddings:
             self._dimension = len(embeddings[0])
         return embeddings
@@ -999,7 +1013,11 @@ class VLLMVision(VLLMClient, VLM):
                 f"VLM error ({exc.response.status_code}): {exc.response.text[:500]}",
                 status_code=exc.response.status_code,
             ) from exc
-        return _parse_response(resp)["choices"][0]["message"]["content"]
+        answer = _parse_response(resp)
+        # Recorded before the caption is read: the tokens were consumed even if
+        # the answer turns out to have no caption in it.
+        record_response_usage(answer, model=self._model)
+        return answer["choices"][0]["message"]["content"]
 
     async def caption_images_batch(self, images: list[bytes], prompt: str | None = None) -> list[str]:
         return list(await asyncio.gather(*(self.caption_image(img, prompt) for img in images)))
