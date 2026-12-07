@@ -1184,3 +1184,32 @@ async def test_r15_a_leftover_slot_is_handed_to_the_waiting_replacement(postgres
     holders = [row["id"] for row in await postgres_store.pool.fetch("SELECT id FROM file_quota_reservations")]
     assert holders == ["replace"]
     assert await _file_count(postgres_store, first.user_id) == 1
+
+
+async def test_concurrent_settles_in_one_partition_all_succeed(postgres_store, submission):
+    """A batch in one partition settles at once: no live attempt is refused (review of #1540)."""
+    jobs = [await _enqueue(postgres_store, submission, f"batch-{index}") for index in range(16)]
+    claimed = await _claim(postgres_store, limit=16)
+    assert len(claimed) == len(jobs)
+
+    results = await asyncio.gather(
+        *(
+            postgres_store.job_repo.settle_job(
+                job_id=job.id, attempt=job.attempt, owner="worker-a", status=DocumentStatus.COMPLETED
+            )
+            for job in claimed
+        )
+    )
+
+    assert results == [True] * len(claimed)
+
+
+async def test_the_sweeper_reclaims_while_another_file_of_the_partition_is_busy(postgres_store, submission):
+    """Point 5 of the review: a partition in use (KEY SHARE) does not hold a dead worker's job."""
+    dead = await _enqueue(postgres_store, submission, "dead")
+    await _claim(postgres_store)
+    await _expire(postgres_store, dead.id)
+    async with postgres_store.pool.acquire() as busy, busy.transaction():
+        await busy.execute("SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE", PARTITION)
+        result = await asyncio.wait_for(_sweep(postgres_store), timeout=5)
+    assert result.sent_solo == 1
