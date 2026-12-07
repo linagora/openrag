@@ -63,9 +63,20 @@ for a file kept after indexing, `uploads/` with `SAVE_UPLOADED_FILES=false`, and
 `tmp/` for a file read once. The partition and file id are base64-encoded and the
 file name is an upload id: the name a user gave is in the catalog, and a download
 from `/static` still offers it for "Save as". Files uploaded before stay where they
-are and are served, copied and deleted as before, so nothing needs migrating.
-Rolling back keeps working: each new file's catalog row names its path, and the
-previous release offers it for "Save as" under its upload id.
+are and are served, copied and deleted as before.
+
+Each file's catalog row now names its stored file by an `object_key`, the key it
+is stored under. A database migration fills it in for the files uploaded before,
+from the path their row records, resolving `DATA_DIR` from the configuration of the
+process that runs it: run it with the API's `DATA_DIR`. A row whose path is outside
+`DATA_DIR` (an earlier `DATA_DIR`, an `index_url` download in `/tmp`) gets none, and
+is served and deleted as before. The migration builds an index on `files`
+concurrently, so writes go on meanwhile.
+
+Rolling back keeps working once the migration is downgraded, which the previous
+release needs to start: the downgrade removes `object_key` from every row. Each new
+file's row still names its path, and the previous release offers it for "Save as"
+under its upload id.
 Only spreadsheets lose their download again: their chunks name only the file
 name, so the previous release's `/static` answers `404` for them, as it did before.
 A new file the previous release deletes leaves its hidden `.<name>.meta` behind,

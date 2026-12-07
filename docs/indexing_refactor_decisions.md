@@ -130,7 +130,7 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Decision:** `OriginalsCleaner` deletes a path, with its `.md`, only if it resolves under `data_dir` (symlinks followed) and `referenced_sources` no longer names it. The `.md` is checked too, and a `.md` stays while its upload is referenced. If the check fails, the whole batch stays.
 - **Why:** a copy keeps its source's `source`, possibly in another partition. The resolve keeps a bad path from reaching outside the data directory.
 - **Impact:** since #1474 (closing #1003), an MCP `index_url` download is stored in `data_dir` like an upload, and deleted like one. A URL indexed before that kept its download in the node's temp directory, which is left alone.
-- **Since #1429:** the delete goes through the upload store. A `source` the store doesn't keep names no key (D14) and is left alone, and the filesystem store refuses a key whose path leaves `data_dir` through a symlink, so the rule holds without the cleaner resolving paths itself.
+- **Since #1429:** the delete goes through the upload store. A row naming no key the store keeps (D14) is left alone, and the filesystem store refuses a key whose path leaves `data_dir` through a symlink, so the rule holds without the cleaner resolving paths itself.
 
 ## D11. Originals are deleted only with `FILE_FENCES=postgres`
 
@@ -169,14 +169,14 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Rejected:** a `--force` past that refusal. A catalog that really references no upload is rare, and the list shows what to remove by hand.
 - **Since #1429:** it also lists every object the upload store wrote under `originals/`, `uploads/` and `tmp/` (a path whose key reads back; never the store's hidden metadata or temporary files, nor a symlinked directory), by the same rules. A `tmp/` object is never referenced, so an old one is always listed.
 
-## D14. A row's `source` names its object: no `object_key` field
+## D14. A row names its object by `object_key`; `source` stays for older rows and rollbacks
 
-**#1429**, `ObjectStore.source_for` / `key_for_source`, `object_keys.key_for_path`. Status: taken.
+**#1429**, `ObjectStore.key_of`, migration `28e0fe341729`. Status: taken.
 
-- **Decision:** the store maps a row's `source` to its key and back. With `fs`, `source` stays the file's path: `data_dir/originals/…` for a new upload, the old path for an older one, read as its `legacy/` key. Every reader (worker, `/static`, the originals cleaner, the markdown copy) goes from `source` to the key.
-- **Why:** `source` is already protected (#713) and indexed for the reference check (#1472), and one value can't disagree with another. Older rows need no backfill, and a rollback still finds every file (D3).
-- **Rejected:** an `object_key` stored next to `source`: a second key to protect in metadata, PATCH and copy, a new field on every Milvus chunk, and two values that must agree.
-- **Impact:** with S3, a new upload's `source` is its key; the adapter maps older paths under `data_dir` to the keys they were copied to.
+- **Decision:** an upload, an `index_url` download and a copy record the key the store wrote them under as `object_key`, in the row's metadata and on its chunks. The task carries it to the worker (`process_file(object_key=…)`). Every reader (worker, `/static`, the originals cleaner, the markdown copy, the orphan script) acts on `object_key`, through `ObjectStore.key_of`. Only a row without one reads its `source` as a key. A migration fills in `object_key` for older rows from their `source`; a `source` outside `data_dir` gets none. `source` keeps its value, so a rollback still finds every file (D3). `object_key` is protected like `source` (`PROTECTED_METADATA_KEYS`, `UPLOAD_METADATA_SERVER_KEYS`), indexed for the reference check (`ix_files_object_key`), and dropped from the `chunk` of a chat source.
+- **Why:** a key is the file's identity under any store and any mount; a path is one deployment's location. Moving the volume, restoring elsewhere or moving to S3 would otherwise mean rewriting every row, and a worker whose `data_dir` resolves differently already found no key. With one form, a store needs no mapping of several `source` forms onto one key, and the catalog names a file the way the job queue does (`jobs.object_key`).
+- **Rejected:** `source` alone, read back as a key by each process (this PR's first version): a path ties the catalog to a mount, and every store would have to keep reading old forms for good.
+- **Impact:** the migration's downgrade removes `object_key` from every row: the previous release doesn't protect it, and a value set there through a metadata update must not be acted on after an upgrade. The reference check matches a row by `object_key`, or by `source` for a row without one, so a row a previous release wrote still keeps its original.
 
 ## D15. No filename on the stored object
 
