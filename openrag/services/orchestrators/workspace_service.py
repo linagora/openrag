@@ -21,20 +21,34 @@ settings so the service stays Ray/config-free (8H).
 from __future__ import annotations
 
 import asyncio
+import uuid
+from collections.abc import Awaitable, Callable
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 
+from core.indexing.file_fences import DEFAULT_WAIT_TIMEOUT_SECONDS, FileFences
 from core.models.workspace import WorkspaceScope
 from core.utils.exceptions import AmbiguousWorkspaceError
 from core.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from core.ports.document_repo import DocumentRepository
+    from core.ports.file_fence_repo import FileFenceRepository
     from core.ports.workspace_repo import WorkspaceRepository
     from core.vector_stores import VectorStore
     from services.storage.originals import OriginalsCleaner
 
 logger = get_logger()
+
+T = TypeVar("T")
+
+# How many orphaned files this process cleans up at a time, across every
+# workspace delete. Each holds a pooled connection for its whole deletion, and
+# its fence renewals need another from the same pool: unbounded, or bounded per
+# delete, concurrent deletes starved the renewals, and those files failed after
+# their lease deadline. The slot is taken before the fence, so no lease runs
+# while waiting.
+_ORPHAN_CLEANUP_CONCURRENCY = 4
 
 
 class WorkspaceService:
@@ -47,14 +61,20 @@ class WorkspaceService:
         document_repo: DocumentRepository,
         vector_store: VectorStore,
         collection: str,
+        file_fence_repo: FileFenceRepository | None = None,
+        fence_wait_timeout: float = DEFAULT_WAIT_TIMEOUT_SECONDS,
         originals_cleaner: OriginalsCleaner | None = None,
     ) -> None:
         self._workspace_repo = workspace_repo
         self._document_repo = document_repo
         self._vector_store = vector_store
         self._collection = collection
+        # A repository only with ``FILE_FENCES=postgres`` (#1430).
+        self._file_fences = FileFences(file_fence_repo, wait_timeout=fence_wait_timeout)
         # Deletes an orphaned file's uploaded original; ``None`` keeps it.
         self._originals_cleaner = originals_cleaner
+        # One service per process (di.container), so this bounds every delete together.
+        self._orphan_cleanup_slots = asyncio.Semaphore(_ORPHAN_CLEANUP_CONCURRENCY)
 
     # ------------------------------------------------------------------
     # CRUD / lookups (thin repo delegations)
@@ -208,9 +228,8 @@ class WorkspaceService:
         associations and returns the file_ids that are no longer
         referenced by *any* workspace and were not independently indexed.
         Each of those is deleted from the
-        vector store and the relational catalog — concurrently, with
-        per-file failures collected rather than raised, matching the
-        legacy router's ``asyncio.gather(..., return_exceptions=True)``.
+        vector store and the relational catalog, ``_ORPHAN_CLEANUP_CONCURRENCY``
+        at a time, with per-file failures collected rather than raised.
 
         With ``keep_files=True`` the orphan cleanup is skipped entirely:
         the workspace and its membership rows are still removed, but the
@@ -238,8 +257,22 @@ class WorkspaceService:
             # and its membership rows are removed.
             kept_files = len(orphaned)
         elif orphaned:
+
+            async def delete_orphan(file_id: str) -> None:
+                try:
+                    await self._orphan_cleanup_slots.acquire()
+                except asyncio.CancelledError:
+                    # Stopped before its cleanup started: the claim delete_workspace
+                    # took must not stay CLAIMED, which no retry accepts.
+                    await self._release_cleanup_claim(file_id, partition)
+                    raise
+                try:
+                    await self._delete_file(file_id, partition)
+                finally:
+                    self._orphan_cleanup_slots.release()
+
             results = await asyncio.gather(
-                *[self._delete_file(file_id, partition) for file_id in orphaned],
+                *[delete_orphan(file_id) for file_id in orphaned],
                 return_exceptions=True,
             )
             for file_id, result in zip(orphaned, results, strict=True):
@@ -262,16 +295,84 @@ class WorkspaceService:
         }
 
     async def _delete_file(self, file_id: str, partition: str) -> None:
-        # The original's catalog reads run outside the cleanup session, and
-        # outside the file's delete fence once one wraps it: each holds a pool
-        # connection while the file is deleted, and orphans are deleted
-        # concurrently, so a read inside either could wait on the pool forever.
-        original = await self._original_of(file_id, partition)
-        async with self._workspace_repo.cleanup_session(file_id, partition) as owned:
-            if owned is None:
-                raise RuntimeError(f"Workspace cleanup already running for {file_id}")
-            await self._delete_owned_file(file_id, partition, owned)
+        # The original's catalog reads run outside the cleanup session and
+        # outside the file's delete fence: each holds a pool connection while
+        # the file is deleted, and orphans are deleted concurrently, so a read
+        # inside either could wait on the pool forever.
+        try:
+            original = await self._original_of(file_id, partition)
+        except asyncio.CancelledError:
+            # The claim delete_workspace took must not stay CLAIMED.
+            await self._release_cleanup_claim(file_id, partition)
+            raise
+        await self._with_delete_fence(
+            file_id,
+            partition,
+            work=lambda: self._delete_claimed_file(file_id, partition),
+            give_back=lambda: self._release_cleanup_claim(file_id, partition),
+        )
         await self._delete_original(original)
+
+    async def _release_cleanup_claim(self, file_id: str, partition: str) -> None:
+        """Give back the claim ``delete_workspace`` took, as a cleanup that fails before touching vectors does."""
+        try:
+            async with self._workspace_repo.cleanup_session(file_id, partition) as owned:
+                if owned is not None:
+                    await owned.release_claimed_file_cleanup(file_id, partition)
+        except Exception as release_error:  # noqa: BLE001 - preserve the fence failure
+            logger.error(
+                "Failed to release workspace cleanup claim",
+                file_id=file_id,
+                partition=partition,
+                error=str(release_error),
+            )
+
+    async def _delete_claimed_file(self, file_id: str, partition: str) -> None:
+        # Once _delete_owned_file runs, it settles the claim itself. Before
+        # that (the session failing to open, or the work stopped while it
+        # opens, when the fence can't be renewed), nothing would: the claim
+        # would stay CLAIMED, which no retry accepts, with its workspace gone.
+        handed_over = False
+        try:
+            async with self._workspace_repo.cleanup_session(file_id, partition) as owned:
+                if owned is None:
+                    # Another cleanup holds it: the claim is not ours to give back.
+                    handed_over = True
+                    raise RuntimeError(f"Workspace cleanup already running for {file_id}")
+                handed_over = True
+                await self._delete_owned_file(file_id, partition, owned)
+        except (Exception, asyncio.CancelledError):
+            if not handed_over:
+                await self._release_cleanup_claim(file_id, partition)
+            raise
+
+    async def _with_delete_fence(
+        self,
+        file_id: str,
+        partition: str,
+        *,
+        work: Callable[[], Awaitable[T]],
+        give_back: Callable[[], Awaitable[None]] | None = None,
+        take_over_indexing: bool = True,
+    ) -> T:
+        """Run a file delete under the file's delete fence, as a file delete does (#1430).
+
+        It takes an indexing task's fence over without cancelling the task: the
+        task's catalog commit is refused then, and it removes its own vectors.
+        When the fence can't be taken, *give_back* returns the file's cleanup
+        claim to a state its recovery accepts before the failure is raised.
+        ``take_over_indexing=False`` refuses a file being indexed instead.
+        """
+        holder_id = uuid.uuid4().hex
+        try:
+            await self._file_fences.acquire_for_delete(
+                partition=partition, file_id=file_id, holder_id=holder_id, take_over_indexing=take_over_indexing
+            )
+        except (Exception, asyncio.CancelledError):
+            if give_back is not None:
+                await give_back()
+            raise
+        return await self._file_fences.hold(partition=partition, file_id=file_id, holder_id=holder_id, work=work)
 
     async def _delete_owned_file(
         self, file_id: str, partition: str, owned: WorkspaceRepository, *, cleanup_started: bool = False
@@ -333,15 +434,31 @@ class WorkspaceService:
             await self._originals_cleaner.delete_unreferenced([key])
 
     async def retry_failed_file_cleanup(self, file_id: str, partition: str) -> bool:
-        """Retry a failed or abandoned cleanup while keeping attachment fenced."""
-        # Outside the cleanup session (and any fence), as in _delete_file.
+        """Retry a failed or abandoned cleanup while keeping attachment fenced.
+
+        The fence comes first, so its wait holds no pooled connection: the
+        cleanup session holds one for the whole deletion. It does not take an
+        indexing task's fence over (a file being indexed answers 409), so a
+        file that turns out not to be eligible costs no task its fence.
+        """
+        # Outside the cleanup session and the fence, as in _delete_file.
         original = await self._original_of(file_id, partition)
+        retried = await self._with_delete_fence(
+            file_id,
+            partition,
+            work=lambda: self._retry_claimed_file_cleanup(file_id, partition),
+            take_over_indexing=False,
+        )
+        if retried:
+            await self._delete_original(original)
+        return retried
+
+    async def _retry_claimed_file_cleanup(self, file_id: str, partition: str) -> bool:
         async with self._workspace_repo.cleanup_session(file_id, partition) as owned:
             if owned is None or not await owned.claim_failed_file_cleanup(file_id, partition):
                 return False
             await self._delete_owned_file(file_id, partition, owned, cleanup_started=True)
-        await self._delete_original(original)
-        return True
+            return True
 
 
 __all__ = ["WorkspaceService"]

@@ -10,16 +10,14 @@ import asyncpg
 import pytest
 from core.utils import object_keys
 from core.utils.exceptions import (
-    CatalogWriteCancelledBeforeStartError,
     CatalogWriteNotStartedError,
+    ConflictError,
     DocumentNotFoundError,
     FileFenceLostError,
     InvalidObjectKeyError,
     ObjectStoreError,
     OpenRAGError,
-    PostgresError,
     ServiceUnavailableError,
-    VDBFileIDAlreadyExistsError,
     VDBInsertError,
 )
 from ray.exceptions import ActorUnavailableError
@@ -110,6 +108,10 @@ def _document_repo() -> MagicMock:
     )
     repo.update_file_metadata_in_db = AsyncMock(return_value=True)
     repo.add_file_to_partition = AsyncMock(return_value=True)
+    # A copy's target is new unless a test says otherwise.
+    repo.file_exists_in_partition = AsyncMock(return_value=False)
+    # The source's hash as the copy reads it again: unchanged since the caller read it.
+    repo.get_content_sha256 = AsyncMock(return_value="abc123")
     repo.get_indexation_config = AsyncMock(return_value=None)
     return repo
 
@@ -1771,6 +1773,7 @@ async def test_worker_dispatcher_mutates_files_without_legacy_indexer() -> None:
         chunk_count=1,
         quota_reservation_id=None,
         recheck_quota_if_slot_gone=True,
+        require_existing_partition=True,
     )
     vector_store.upsert_entities.assert_awaited_once()
     vector_store.insert_entities.assert_awaited_once()
@@ -3735,7 +3738,20 @@ async def test_a_copy_cancelled_during_its_catalog_write_keeps_its_chunks() -> N
     # deleting the chunks then would leave a registered file with none.
     store = _vector_store()
     repo = _document_repo()
-    repo.add_file_to_partition = AsyncMock(side_effect=asyncio.CancelledError())
+    source_record = repo.get_file_metadata.return_value
+    committed: dict[str, str] = {}
+
+    async def commit_then_cancel(**kwargs) -> None:
+        committed["indexed_at"] = kwargs["indexed_at"].isoformat()
+        raise asyncio.CancelledError()
+
+    async def read_metadata(file_id, _partition) -> dict | None:
+        if file_id == "copy-1":
+            return {"file_id": "copy-1", "indexed_at": committed["indexed_at"]} if committed else None
+        return source_record
+
+    repo.add_file_to_partition = AsyncMock(side_effect=commit_then_cancel)
+    repo.get_file_metadata = AsyncMock(side_effect=read_metadata)
     dispatcher = WorkerDispatcher(
         pool=_pool_with_ref(object()),
         task_state_manager=_task_state_manager(),
@@ -4081,41 +4097,28 @@ async def test_a_copy_finds_its_sources_original_by_key_wherever_its_source_poin
     assert document_repo.add_file_to_partition.call_args.kwargs["file_metadata"]["object_key"] == copy_key
 
 
-# What the catalog raises once it has rolled its transaction back, or before
-# one began: a row write that fails so has written nothing.
-_CATALOG_WROTE_NOTHING = {
+# Failures of the catalog write. Whatever the failure, the copy reads its row
+# back: none, or another write's, means nothing of this copy was written.
+_CATALOG_WRITE_FAILURES = {
     "fence-lost": FileFenceLostError("copy-1", "tenant-b"),
     "quota": OpenRAGError("File quota exceeded.", code="FILE_QUOTA_EXCEEDED", status_code=403),
-    # A copy into (B, X) racing an upload of (B, X) that committed first.
-    "another-writers-row": asyncpg.UniqueViolationError(
-        'duplicate key value violates unique constraint "uix_file_id_partition"'
-    ),
-    "serialization": asyncpg.SerializationError("could not serialize access due to concurrent update"),
     "deadlock": asyncpg.DeadlockDetectedError("deadlock detected"),
-    "argument-not-encodable": asyncpg.DataError("invalid input for query argument $3: {...}"),
-    "nul-in-jsonb": asyncpg.UntranslatableCharacterError("unsupported Unicode escape sequence"),
-    "schema-behind-the-code": asyncpg.UndefinedColumnError('column "chunk_count" does not exist'),
-    "no-privilege": asyncpg.InsufficientPrivilegeError("permission denied for table files"),
-    "no-owner-for-a-new-partition": ValueError("Cannot auto-create a partition without a user_id"),
-    "argument": TypeError("add_file_to_partition() got an unexpected keyword argument"),
-    # No connection, or no BEGIN: the repository marks those.
-    "not-started": CatalogWriteNotStartedError("The catalog could not be reached to begin the write."),
-    # Cancelled waiting for a connection of an exhausted pool.
-    "cancelled-before-start": CatalogWriteCancelledBeforeStartError(),
+    "no-connection": CatalogWriteNotStartedError("The catalog could not be reached to begin the write."),
+    "connection-lost": asyncpg.ConnectionDoesNotExistError("connection was closed in the middle of operation"),
+    # Cancelled waiting for a connection of an exhausted pool, or once it began.
+    "cancelled": asyncio.CancelledError(),
 }
 
 
-@pytest.mark.parametrize("where", ["chunks", *_CATALOG_WROTE_NOTHING])
+@pytest.mark.parametrize("where", ["chunks", *_CATALOG_WRITE_FAILURES])
 @pytest.mark.asyncio
-async def test_a_copy_that_fails_before_its_row_is_written_deletes_its_object_and_chunks(
-    memory_object_store, where
-) -> None:
+async def test_a_copy_that_fails_before_its_row_is_in_deletes_its_object_and_chunks(memory_object_store, where) -> None:
     document_repo, vector_store = _document_repo(), _vector_store()
     source_key = await _source_row(memory_object_store, document_repo)
     if where == "chunks":
         failure = vector_store.insert_entities.side_effect = RuntimeError("milvus down")
     else:
-        failure = document_repo.add_file_to_partition.side_effect = _CATALOG_WROTE_NOTHING[where]
+        failure = document_repo.add_file_to_partition.side_effect = _CATALOG_WRITE_FAILURES[where]
 
     with pytest.raises(type(failure)):
         await _copy_into_tenant_b(
@@ -4128,15 +4131,17 @@ async def test_a_copy_that_fails_before_its_row_is_written_deletes_its_object_an
 
 @pytest.mark.asyncio
 async def test_a_copy_onto_an_id_another_file_holds_is_refused_and_leaves_nothing(memory_object_store) -> None:
-    # The catalog declines the row: the copy answers 409, not 201, and takes
-    # away its own object and the chunks it marked, never the other file's.
+    # Another file took the id after the copy checked it: the catalog declines
+    # the row, and the copy answers 409, not 201, taking away its own object
+    # and the chunks it marked, never the other file's.
     from services.workers.stages.store import INDEXING_TASK_ID_METADATA_KEY
 
     document_repo, vector_store = _document_repo(), _vector_store()
     source_key = await _source_row(memory_object_store, document_repo)
     document_repo.add_file_to_partition.return_value = False
+    document_repo.file_exists_in_partition.side_effect = [False, True]
 
-    with pytest.raises(VDBFileIDAlreadyExistsError) as refused:
+    with pytest.raises(ConflictError) as refused:
         await _copy_into_tenant_b(
             _copying_dispatcher(memory_object_store, document_repo=document_repo, vector_store=vector_store)
         )
@@ -4180,72 +4185,44 @@ async def test_a_copy_interrupted_once_its_object_is_written_deletes_it(memory_o
 @pytest.mark.parametrize(
     "lost",
     [
-        ConnectionResetError("connection lost"),
         asyncpg.ConnectionDoesNotExistError("connection was closed in the middle of operation"),
-        asyncpg.InterfaceError("connection is closed"),
-        asyncpg.ConnectionFailureError("connection failure"),
-        TimeoutError(),
-        asyncpg.QueryCanceledError("canceling statement due to statement timeout"),
-        asyncpg.AdminShutdownError("terminating connection due to administrator command"),
-        asyncpg.exceptions.StatementCompletionUnknownError("statement completion unknown"),
-        # The same loss, should a layer ever wrap it.
-        PostgresError("connection lost"),
         ServiceUnavailableError("catalog unavailable"),
+        asyncio.CancelledError(),
     ],
-    ids=[
-        "socket",
-        "asyncpg-closed",
-        "asyncpg-interface",
-        "connection-failure",
-        "timeout",
-        "statement-timeout",
-        "admin-shutdown",
-        "completion-unknown",
-        "wrapped-500",
-        "wrapped-503",
-    ],
+    ids=["connection-lost", "wrapped-503", "cancelled"],
 )
 @pytest.mark.asyncio
-async def test_a_copy_whose_commit_applied_before_its_connection_failed_keeps_its_object_and_chunks(
-    memory_object_store, lost
-) -> None:
-    # The database applied the COMMIT, then the connection failed before its
-    # answer came back: the row is written, and must not name a deleted object
-    # nor count chunks that are gone. Had it not been applied, retrieval skips
-    # the chunks and the orphan tools remove them and the object.
+async def test_a_copy_whose_row_is_in_despite_the_error_keeps_its_object_and_chunks(memory_object_store, lost) -> None:
+    # The database applied the COMMIT, then the connection failed, or the
+    # caller was cancelled, before its answer came back: the row is in, and
+    # must not name a deleted object nor count chunks that are gone.
     document_repo, vector_store = _document_repo(), _vector_store()
     source_key = await _source_row(memory_object_store, document_repo)
+    source_row = document_repo.get_file_metadata.return_value
     committed: dict[str, Any] = {}
 
     async def commit_then_lose_the_connection(**row: Any) -> bool:
         committed.update(row)
         raise lost
 
+    async def read_row(file_id: str, _partition: str) -> dict | None:
+        if file_id == "copy-1":
+            return {"file_id": "copy-1", "indexed_at": committed["indexed_at"].isoformat()} if committed else None
+        return source_row
+
     document_repo.add_file_to_partition.side_effect = commit_then_lose_the_connection
+    document_repo.get_file_metadata = AsyncMock(side_effect=read_row)
 
     with pytest.raises(type(lost)):
         await _copy_into_tenant_b(
             _copying_dispatcher(memory_object_store, document_repo=document_repo, vector_store=vector_store)
         )
 
-    copy_key = memory_object_store.key_for_source(committed["file_metadata"]["source"])
+    copy_key = committed["file_metadata"]["object_key"]
     assert copy_key not in (None, source_key)
     assert set(memory_object_store.objects) == {source_key, copy_key}
     assert committed["chunk_count"] == len(vector_store.insert_entities.await_args.args[0])
     vector_store.delete_by_filter.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_a_copy_cancelled_while_its_row_is_written_keeps_its_object(memory_object_store) -> None:
-    # The row may have been committed all the same: its original must stay.
-    document_repo = _document_repo()
-    source_key = await _source_row(memory_object_store, document_repo)
-    document_repo.add_file_to_partition.side_effect = asyncio.CancelledError()
-
-    with pytest.raises(asyncio.CancelledError):
-        await _copy_into_tenant_b(_copying_dispatcher(memory_object_store, document_repo=document_repo))
-
-    assert len(set(memory_object_store.objects) - {source_key}) == 1
 
 
 @pytest.mark.asyncio

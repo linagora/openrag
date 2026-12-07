@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
 import socket
 
 import asyncpg
 import pytest
-from core.utils.exceptions import CatalogWriteCancelledBeforeStartError, CatalogWriteNotStartedError
+from core.utils.exceptions import CatalogWriteNotStartedError
 from services.persistence.document_repo import PgDocumentRepository
 
 
@@ -109,34 +108,6 @@ async def test_a_write_whose_begin_fails_never_started_and_gives_its_connection_
     assert raised.value.__cause__ is lost
     assert conn.statements == []
     assert pool.acquire_context.left_with is raised.value
-
-
-@pytest.mark.parametrize("where", ["acquire", "begin"])
-@pytest.mark.asyncio
-async def test_a_write_cancelled_before_it_began_is_a_cancellation_that_says_so(where) -> None:
-    # Waiting for a connection of an exhausted pool, the request is cancelled.
-    cancelled = asyncio.CancelledError()
-    conn = _Connection(begin_error=cancelled if where == "begin" else None)
-    pool = _Pool(conn, acquire_error=cancelled if where == "acquire" else None)
-
-    with pytest.raises(CatalogWriteCancelledBeforeStartError) as raised:
-        await _add(pool)
-
-    assert isinstance(raised.value, asyncio.CancelledError)
-    assert raised.value.__cause__ is cancelled
-    assert conn.statements == []
-
-
-@pytest.mark.asyncio
-async def test_a_write_cancelled_once_begun_stays_a_bare_cancellation() -> None:
-    # The COMMIT may have applied.
-    cancelled = asyncio.CancelledError()
-    conn = _Connection(commit_error=cancelled)
-
-    with pytest.raises(asyncio.CancelledError) as raised:
-        await _add(_Pool(conn))
-
-    assert raised.value is cancelled
 
 
 @pytest.mark.parametrize("where", ["statement", "commit", "release"])

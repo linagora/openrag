@@ -58,7 +58,6 @@ The hierarchy is organised by concern:
 
 from __future__ import annotations
 
-import asyncio
 import functools
 
 # ---------------------------------------------------------------------------
@@ -351,13 +350,22 @@ class CatalogWriteNotStartedError(ServiceUnavailableError):
         super().__init__(message, code="CATALOG_UNAVAILABLE", **kwargs)
 
 
-class CatalogWriteCancelledBeforeStartError(asyncio.CancelledError):
-    """A catalog write cancelled before its transaction began: nothing was written.
+class FileFenceUnavailableError(ServiceUnavailableError):
+    """An operation stopped because its file fence could not be renewed (#1430).
 
-    Still a cancellation, which asyncio, its timeouts and task groups handle as
-    any other. A cancellation once the transaction began stays a bare
-    ``CancelledError``: the COMMIT may have applied.
+    The catalog database did not answer the renewals until the lease was about
+    to end, so the operation stopped before another one could take the file.
+    Nothing else changed the file: unlike ``FileFenceLostError``, retrying is
+    the answer once the database is reachable again.
     """
+
+    def __init__(self, file_id: str, partition: str, **kwargs):
+        super().__init__(
+            f"The operation on file '{file_id}' in partition '{partition}' stopped: the catalog database "
+            "did not answer while it ran. Please retry.",
+            code="FILE_FENCE_UNAVAILABLE",
+            **kwargs,
+        )
 
 
 class CircuitBreakerOpenError(ServiceUnavailableError):

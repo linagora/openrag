@@ -22,7 +22,6 @@ columns is a post-refactoring feature.
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 from collections.abc import Callable, Collection, Mapping
@@ -33,7 +32,6 @@ from core.models.catalog import INDEXING_CONTENT_CLAIM_TOKEN_PREFIX, DocumentRec
 from core.ports.document_repo import ContentClaimLease, DocumentRepository, IndexedCorpusState
 from core.utils.consts import is_reserved_partition_name
 from core.utils.exceptions import (
-    CatalogWriteCancelledBeforeStartError,
     CatalogWriteNotStartedError,
     ConflictError,
     FileFenceLostError,
@@ -72,10 +70,8 @@ class _BeforeTheWrite:
     """Enter what a write needs before its transaction begins (a connection, the BEGIN).
 
     A failure to enter it raises :class:`CatalogWriteNotStartedError` from the
-    error, since nothing is written yet, and a cancellation
-    :class:`CatalogWriteCancelledBeforeStartError`, a cancellation still (one
-    waiting for a connection of an exhausted pool). Leaving it is left to the
-    wrapped context: the COMMIT, a rollback, the release of the connection.
+    error, since nothing is written yet. Leaving it is left to the wrapped
+    context: the COMMIT, a rollback, the release of the connection.
     """
 
     def __init__(self, context: Any) -> None:
@@ -84,8 +80,6 @@ class _BeforeTheWrite:
     async def __aenter__(self) -> Any:
         try:
             return await self._context.__aenter__()
-        except asyncio.CancelledError as exc:
-            raise CatalogWriteCancelledBeforeStartError(*exc.args) from exc
         except Exception as exc:
             raise CatalogWriteNotStartedError("The catalog could not be reached to begin the write.") from exc
 
@@ -758,9 +752,8 @@ class PgDocumentRepository(DocumentRepository):
         in the same transaction. ``None`` writes without the check.
 
         A failure to get a connection or to BEGIN raises
-        :class:`CatalogWriteNotStartedError`, and a cancellation then
-        :class:`CatalogWriteCancelledBeforeStartError`: a caller can then tell
-        that nothing was written from a connection lost at the COMMIT.
+        :class:`CatalogWriteNotStartedError`: a caller can then tell that
+        nothing was written from a connection lost at the COMMIT.
         """
         async with _BeforeTheWrite(self.pool.acquire()) as conn:
             async with _BeforeTheWrite(conn.transaction()):
