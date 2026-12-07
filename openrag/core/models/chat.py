@@ -47,17 +47,18 @@ class RetrievalOverrides:
 
 
 def _threshold(value: Any) -> float | None:
-    """``retrieval_similarity_threshold`` as a number; ``None`` when it is absent or not one.
+    """``retrieval_similarity_threshold`` as a number; ``None`` when it is absent, not
+    a number, or an integer too large for a float.
 
-    The chat schema refuses a value that isn't a number with a 422 before it gets
-    here. Text completions don't validate it, and don't use the retrieval
-    overrides: such a value is ignored there, not a 500.
+    The chat schema refuses such a value with a 422 before it gets here. Text
+    completions don't validate it, and don't use the retrieval overrides: such a
+    value is ignored there, not a 500.
     """
     if value is None:
         return None
     try:
         return float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 

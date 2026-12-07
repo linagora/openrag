@@ -175,6 +175,12 @@ def test_original_query_comparison_requires_trace_even_without_bypass():
             "require_retrieval": True,
         },
         {
+            # Too large for a float: a 422, not an OverflowError.
+            "retrieval_similarity_threshold": 10**400,
+            "include_retrieval_trace": True,
+            "require_retrieval": True,
+        },
+        {
             "retrieval_top_k": 1001,
             "include_retrieval_trace": True,
             "require_retrieval": True,

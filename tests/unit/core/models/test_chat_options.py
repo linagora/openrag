@@ -53,7 +53,7 @@ def test_retrieval_overrides_list_only_what_the_request_changes():
     assert RetrievalOverrides.from_metadata({"retrieval_disable_expansion": "true"}).as_options() == {}
 
 
-@pytest.mark.parametrize("threshold", ["abc", [1], {"a": 1}])
+@pytest.mark.parametrize("threshold", ["abc", [1], {"a": 1}, 10**400])
 def test_a_threshold_that_is_not_a_number_is_no_override(threshold):
     """Text completions don't validate their metadata: such a value is ignored there, never a 500."""
     options = ChatOptions.from_metadata({"retrieval_similarity_threshold": threshold})

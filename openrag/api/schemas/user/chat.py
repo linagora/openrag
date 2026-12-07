@@ -217,7 +217,11 @@ class OpenAIChatCompletionRequest(BaseModel):
         if threshold is not None:
             if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
                 raise ValueError("retrieval_similarity_threshold must be a number")
-            if not math.isfinite(float(threshold)) or not 0 <= float(threshold) <= 1:
+            try:
+                value = float(threshold)
+            except OverflowError:  # an integer too large for a float
+                value = math.inf
+            if not math.isfinite(value) or not 0 <= value <= 1:
                 raise ValueError("retrieval_similarity_threshold must be between 0 and 1")
 
         top_k = metadata.get("retrieval_top_k")
