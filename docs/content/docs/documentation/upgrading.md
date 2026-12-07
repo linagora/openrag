@@ -296,7 +296,10 @@ under Ray Serve and keep the old values until recreated
 With `env.existingSecret` or an external secrets provider, changing the Secret does
 not restart the API pod (the chart's `checksum/secret` only covers chart values):
 also run `kubectl rollout restart -n <release namespace> deployment/<fullname>-openrag`.
-Then check that account 1's old token is refused.
+Then check that account 1's old token is refused. If it still works, a process that
+started with the old value put it back, as an old pod can during a rolling update: once
+no old pod is left, restart the API once more (see
+[Rotating a secret](/openrag/documentation/kubernetes/#rotating-a-secret)).
 
 Every chat user signs in again. In token mode, the chat login takes the account's API
 token as its password. An account in `auth.seed_users` signs in with the new token
