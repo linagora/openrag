@@ -434,14 +434,12 @@ class PgJobRepository(JobRepository):
             selected_ids: set[str] = set()
             partition_lock_results: dict[str, bool] = {}
             candidate_window = max(limit, _CLAIM_CANDIDATE_WINDOW)
-            refill_candidate_window = max(candidate_window, _CLAIM_REFILL_CANDIDATE_WINDOW)
             # The partitions with queued jobs in each lane, walked one index
             # probe at a time (ix_jobs_queue_partition_claim), then each one's
             # next jobs, its running count and its turn.
             candidate_sql = """
                     WITH RECURSIVE requested_lanes AS MATERIALIZED (
                         SELECT DISTINCT lane FROM unnest($1::text[]) AS requested(lane)
-                         WHERE NOT $4 OR lane = $5
                     ),
                     queued_partitions(lane, partition) AS (
                         SELECT requested.lane, first_partition.partition
@@ -450,7 +448,6 @@ class PgJobRepository(JobRepository):
                                SELECT j.partition
                                  FROM jobs j
                                 WHERE j.status = 'QUEUED' AND j.lane = requested.lane
-                                  AND (NOT $4 OR j.partition = $6)
                                 ORDER BY j.partition
                                 LIMIT 1
                            ) first_partition
@@ -465,19 +462,20 @@ class PgJobRepository(JobRepository):
                                 ORDER BY j.partition
                                 LIMIT 1
                            ) next_partition
-                         WHERE NOT $4
-                    )
-                    SELECT queued_partitions.lane, candidate.id, candidate.partition, candidate.file_id,
-                           candidate.priority, candidate.created_at, candidate.run_alone,
-                           (
-                               SELECT count(*)::integer
-                                 FROM jobs r
-                                WHERE r.status = 'SERIALIZING' AND r.lane = queued_partitions.lane
-                                  AND r.partition = queued_partitions.partition
-                                  AND r.lease_expires_at > clock_timestamp()
-                                  AND NOT (r.id = ANY($3::text[]))
-                           ) AS running,
-                           COALESCE(
+                    ),
+                    -- Once per partition, not per candidate: its running jobs
+                    -- in the lane and its last claim there (ix_jobs_queue_
+                    -- running_partition, ix_jobs_queue_partition_turn).
+                    partition_state AS MATERIALIZED (
+                        SELECT queued_partitions.lane, queued_partitions.partition,
+                               (
+                                   SELECT count(*)::integer
+                                     FROM jobs r
+                                    WHERE r.status = 'SERIALIZING' AND r.lane = queued_partitions.lane
+                                      AND r.partition = queued_partitions.partition
+                                      AND r.lease_expires_at > clock_timestamp()
+                                      AND NOT (r.id = ANY($3::text[]))
+                               ) AS running,
                                (
                                    SELECT t.claimed_at
                                      FROM jobs t
@@ -486,32 +484,49 @@ class PgJobRepository(JobRepository):
                                       AND t.claimed_at IS NOT NULL
                                     ORDER BY t.claimed_at DESC
                                     LIMIT 1
-                               ),
-                               (
-                                   SELECT min(q.created_at)
-                                     FROM jobs q
-                                    WHERE q.status = 'QUEUED' AND q.lane = queued_partitions.lane
-                                      AND q.partition = queued_partitions.partition
+                               ) AS last_claim
+                          FROM queued_partitions
+                    )
+                    , candidates AS (
+                    SELECT state.lane, candidate.id, candidate.partition, candidate.file_id,
+                           candidate.priority, candidate.created_at, candidate.run_alone, state.running,
+                           row_number() OVER (
+                               PARTITION BY state.lane, state.partition
+                               ORDER BY candidate.priority DESC, candidate.created_at, candidate.id
+                           ) AS rn,
+                           -- A partition never claimed in the lane counts its
+                           -- turn from its oldest queued job: its first
+                           -- candidate, read from the claim index.
+                           COALESCE(
+                               state.last_claim,
+                               first_value(candidate.created_at) OVER (
+                                   PARTITION BY state.lane, state.partition
+                                   ORDER BY candidate.priority DESC, candidate.created_at, candidate.id
                                )
                            ) AS turn
-                      FROM queued_partitions
+                      FROM partition_state state
                      CROSS JOIN LATERAL (
                            SELECT j.id, j.partition, j.file_id, j.priority, j.created_at, j.run_alone
                              FROM jobs j
-                            WHERE j.status = 'QUEUED' AND j.lane = queued_partitions.lane
-                              AND j.partition = queued_partitions.partition AND j.available_at <= now()
+                            WHERE j.status = 'QUEUED' AND j.lane = state.lane
+                              AND j.partition = state.partition AND j.available_at <= now()
                               AND NOT j.cancel_requested
                               AND EXISTS (
                                   SELECT 1 FROM partitions p
                                    WHERE p.partition = j.partition AND p.created_at <= j.created_at
                               )
-                              AND ($7::integer IS NULL OR j.priority < $7 OR (
-                                  j.priority = $7 AND (j.created_at, j.id) > ($8::timestamptz, $9::text)
-                              ))
+                              AND NOT (j.id = ANY($4::text[]))
                             ORDER BY j.priority DESC, j.created_at, j.id
                             LIMIT $2
                        ) candidate
-                    ORDER BY lane, partition, priority DESC, created_at, id
+                    )
+                    -- I7's order, so only the best few rows leave the server:
+                    -- the claim walks them, and asks again past the ones it
+                    -- tried if they all fail.
+                    SELECT lane, id, partition, file_id, priority, created_at, run_alone, running, turn
+                      FROM candidates
+                     ORDER BY priority DESC, running + rn - 1, rn > 1, turn, created_at, id
+                     LIMIT $5
             """
             claim_sql = """
                 WITH fence_lock AS MATERIALIZED (
@@ -593,23 +608,17 @@ class PgJobRepository(JobRepository):
                   CROSS JOIN outcome
             """
 
-            async def fetch_candidates(
-                group: tuple[str, str] | None = None,
-                cursor: asyncpg.Record | None = None,
-                window_size: int = candidate_window,
-            ) -> list[asyncpg.Record]:
-                is_refill = group is not None
+            tried_ids: set[str] = set()
+            fetch_cap = max(4 * limit, _CLAIM_REFILL_CANDIDATE_WINDOW)
+
+            async def fetch_candidates() -> list[asyncpg.Record]:
                 return await connection.fetch(
                     candidate_sql,
                     list(lanes),
-                    window_size,
+                    candidate_window,
                     list(selected_ids),
-                    is_refill,
-                    group[0] if is_refill else None,
-                    group[1] if is_refill else None,
-                    cursor["priority"] if cursor is not None else None,
-                    cursor["created_at"] if cursor is not None else None,
-                    cursor["id"] if cursor is not None else None,
+                    list(tried_ids),
+                    fetch_cap,
                 )
 
             async def claim_candidate(candidate: asyncpg.Record) -> IndexationJob | None:
@@ -674,32 +683,23 @@ class PgJobRepository(JobRepository):
                     raise RuntimeError(f"Claimed job {result['id']} without updating its file fence")
                 return self._row_to_job(result)
 
-            async def read_running_counts() -> dict[tuple[str, str], int]:
-                rows = await connection.fetch(
-                    """
-                    SELECT j.lane, j.partition, count(*)::integer AS count
-                      FROM jobs j
-                     WHERE j.status = 'SERIALIZING' AND j.lane = ANY($1::text[])
-                       AND j.lease_expires_at > clock_timestamp()
-                       AND NOT (j.id = ANY($2::text[]))
-                     GROUP BY j.lane, j.partition
-                    """,
-                    list(lanes),
-                    list(selected_ids),
-                )
-                return {(row["lane"], row["partition"]): row["count"] for row in rows}
-
             candidates_by_group: dict[tuple[str, str], list[asyncpg.Record]] = {}
             running_counts: dict[tuple[str, str], int] = {}
             turns: dict[tuple[str, str], datetime] = {}
-            for candidate in await fetch_candidates():
-                group = (candidate["lane"], candidate["partition"])
-                candidates_by_group.setdefault(group, []).append(candidate)
-                running_counts[group] = candidate["running"]
-                turns[group] = candidate["turn"]
-            has_more_by_group = {
-                group: len(candidates) == candidate_window for group, candidates in candidates_by_group.items()
-            }
+
+            async def load_candidates() -> bool:
+                """The next best candidates past those tried; whether more may exist."""
+                rows = await fetch_candidates()
+                candidates_by_group.clear()
+                for row in rows:
+                    group = (row["lane"], row["partition"])
+                    candidates_by_group.setdefault(group, []).append(row)
+                    running_counts[group] = row["running"]
+                    turns[group] = row["turn"]
+                # More may exist past the cap, or past a partition's window.
+                return len(rows) == fetch_cap or any(
+                    len(group_rows) == candidate_window for group_rows in candidates_by_group.values()
+                )
 
             def order_key(item: tuple[tuple[str, str], asyncpg.Record]) -> tuple:
                 group, candidate = item
@@ -713,14 +713,21 @@ class PgJobRepository(JobRepository):
                     candidate["id"],
                 )
 
+            more = await load_candidates()
             while len(claimed) < limit:
                 group_heads = [
                     (group, candidates[0]) for group, candidates in candidates_by_group.items() if candidates
                 ]
                 if not group_heads:
-                    break
+                    if not more:
+                        break
+                    # Every fetched candidate was tried (taken, or locked by
+                    # another claimer): read the next ones, with fresh counts.
+                    more = await load_candidates()
+                    continue
                 group, candidate = min(group_heads, key=order_key)
                 candidates_by_group[group].pop(0)
+                tried_ids.add(candidate["id"])
                 solo = candidate["run_alone"]
                 if solo and (worker_running or claimed):
                     # Next in line, and this worker is busy: drain first.
@@ -749,12 +756,6 @@ class PgJobRepository(JobRepository):
                         selected_ids.add(job.id)
                         if solo:
                             break
-
-                if not candidates_by_group[group] and has_more_by_group[group]:
-                    next_window = await fetch_candidates(group, candidate, refill_candidate_window)
-                    candidates_by_group[group] = list(next_window)
-                    has_more_by_group[group] = len(next_window) == refill_candidate_window
-                    running_counts = await read_running_counts()
             if not claimed:
                 return []
             # Stamp every returned lease after the batch has acquired its locks.

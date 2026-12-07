@@ -915,6 +915,41 @@ async def test_r17a_a_newcomer_is_served_at_the_third_settle(postgres_store, sub
     assert order[2] == "pc" and sorted(order[:2]) == ["pa", "pb"]
 
 
+async def test_r17b_a_stream_of_newcomers_does_not_starve_a_batch(postgres_store, submission):
+    """R17b: two slots; A has a batch; a new one-file partition queues before every settle.
+
+    A is still served: when A's own job settles, A has no job running and goes
+    before every newcomer that queued after A's last claim. Arrivals here match
+    the lane's whole capacity, so newcomers pile up and those queued before A's
+    last claim go first: A's gaps grow (I7's turn rule; plain round robin does
+    the same under this load), which is why this checks for no starvation over
+    the window rather than an exact one in two.
+    """
+    await _partitions(postgres_store, "pa", "seed")
+    for index in range(12):
+        await _partition_job(postgres_store, submission, "pa", index)
+    await _partition_job(postgres_store, submission, "seed", 0)
+    running = await _claim(postgres_store, limit=2)
+    assert sorted(job.partition for job in running) == ["pa", "seed"]
+
+    order = []
+    for round_ in range(12):
+        name = f"new-{round_}"
+        await _partitions(postgres_store, name)
+        await _partition_job(postgres_store, submission, name, 0)
+        finished = running.pop(0)  # the oldest running job settles
+        assert await postgres_store.job_repo.settle_job(
+            job_id=finished.id, attempt=finished.attempt, owner="worker-a", status=DocumentStatus.COMPLETED
+        )
+        [claimed] = await _claim(postgres_store)
+        order.append("pa" if claimed.partition == "pa" else "new")
+        running.append(claimed)
+
+    claims = [index for index, name in enumerate(order) if name == "pa"]
+    assert len(claims) >= 4, order  # served throughout, not once then starved
+    assert claims[0] == 0 and claims[-1] >= len(order) - 4, order
+
+
 async def test_r17c_running_jobs_count_per_lane(postgres_store, submission):
     """R17c: A busy on gpu-marker still ties with B on cpu; the turn decides."""
     await _partitions(postgres_store, "pa", "pb")
