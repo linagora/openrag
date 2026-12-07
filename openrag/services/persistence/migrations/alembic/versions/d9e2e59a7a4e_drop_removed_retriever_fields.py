@@ -5,10 +5,10 @@ the two retrievers that were removed; retrieval ignores them. Removing them from
 the stored presets keeps the admin UI and ``GET /presets`` from showing settings
 that do nothing.
 
-The seeded ``multiquery`` and ``hyde`` presets then retrieve like ``default``, so
-the ones no partition uses are deleted. One that a partition uses stays, as
-``DELETE /presets`` would refuse it: the partition would name a preset that no
-longer exists.
+The retrieval presets named ``multiquery`` and ``hyde`` then retrieve like
+``default``, so they are deleted, edited or not, unless a partition uses one. One
+that a partition uses stays, as ``DELETE /presets`` would refuse it: the partition
+would name a preset that no longer exists.
 
 Revision ID: d9e2e59a7a4e
 Revises: d9f1c27b5e40

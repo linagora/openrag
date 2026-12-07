@@ -24,8 +24,9 @@ contextualizer still rewrites the last message as a standalone query, and splits
 a question into sub-queries when it covers independent parts (two periods, two
 products), but it does not add rephrasings of the same question.
 
-The upgrade deletes the seeded `multiquery` and `hyde` presets unless a partition
-uses one. A partition on one keeps it, and it now retrieves like `default`: move
+The upgrade deletes the retrieval presets named `multiquery` and `hyde`, edited
+or not, unless a partition uses one; to keep an edited one, rename it before
+upgrading. A partition on one keeps it, and it now retrieves like `default`: move
 the partition to `default`, then delete the preset. The upgrade removes `type`,
 `llm`, `hyde_prompt_name` and `multi_query_prompt_name` from the stored retrieval
 presets. A downgrade restores neither these fields nor the deleted presets; a
