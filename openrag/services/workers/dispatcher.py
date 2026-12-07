@@ -1009,6 +1009,9 @@ class WorkerDispatcher(IndexingDispatcher):
                     # A copy holds its slot in the request, with no task to keep
                     # it live, so a long copy can outlast the sweep's grace.
                     recheck_quota_if_slot_gone=True,
+                    # IndexingService.copy_file creates the target before the
+                    # copy starts: a missing one here was deleted meanwhile.
+                    require_existing_partition=True,
                     **catalog_kwargs,
                 )
                 # A refusal, not a success: the target appeared (without fences,
