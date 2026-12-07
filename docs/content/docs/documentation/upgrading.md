@@ -44,6 +44,72 @@ curl -X POST -H "Authorization: Bearer $AUTH_TOKEN" "$OPENRAG_URL/actors/MarkerP
 
 Restart it while no PDF is being parsed: the restart stops the parses in progress.
 
+## OpenRAG UNRELEASED: the bundled PostgreSQL image
+
+The Helm chart now pins the bundled PostgreSQL image to PostgreSQL 18.7.0 by
+digest, instead of the bitnami sub-chart's `latest`
+(see [Bundled PostgreSQL image](/openrag/documentation/kubernetes/#bundled-postgresql-image)).
+The image reference changes, so the upgrade restarts the PostgreSQL pod, which
+starts only if its data directory is PostgreSQL 18. A release installed from chart
+0.4.0 or later with the default image has one, but an image override may have left
+an older major. To check before upgrading:
+
+```sh
+kubectl exec -n <release namespace> <fullname>-postgresql-0 -- cat /bitnami/postgresql/data/PG_VERSION
+```
+
+The chart's digest takes precedence over any tag, so if your values already set
+`postgresql.image` (check with `helm get values <release> -n <release namespace>`),
+the upgrade replaces that image with 18.7.0. If `PG_VERSION` prints anything other
+than `18`, set `postgresql.image.repository` and `tag` to an image of that major and
+`postgresql.image.digest: ""`, or dump and restore into PostgreSQL 18. Docker
+Compose is not affected.
+
+## OpenRAG UNRELEASED on Kubernetes: `POSTGRES_AUTO_CREATE_DB` the chart refuses
+
+From OpenRAG UNRELEASED, the chart checks `POSTGRES_AUTO_CREATE_DB` as it checks
+`POSTGRES_RUN_MIGRATIONS` (see
+[OpenRAG 2.3.2 on Kubernetes: migration settings the chart refuses](#openrag-232-on-kubernetes-migration-settings-the-chart-refuses)).
+Values that rendered before can now stop `helm upgrade`, before it changes anything
+in the cluster; the error names the setting to change. Render the new chart with
+your values first, as in [Render the new chart offline](#render-the-new-chart-offline),
+to find out before the upgrade.
+
+| The chart refuses | What to change |
+|---|---|
+| `POSTGRES_AUTO_CREATE_DB` in `env.config` or `env.secrets` that disagrees with `postgresProvisioning.autoCreateDatabase`. This includes `POSTGRES_AUTO_CREATE_DB: "false"` set for a managed PostgreSQL while `autoCreateDatabase` is left at its default, `true`. | Remove `POSTGRES_AUTO_CREATE_DB` and set `autoCreateDatabase`, which the chart turns into that variable. |
+| `POSTGRES_AUTO_CREATE_DB` in `env.config` or `env.secrets` with a value the app rejects at startup: anything but `true`, `1`, `yes`, `false`, `0`, `no` (in any case), or blank. | The same. |
+| `autoCreateDatabase` set to anything but `true`, `1`, `yes`, `false`, `0` or `no`. A value such as `on` used to render and stop the app at startup; a blank one used to render and leave database creation on. | Set it to `true` or `false`. |
+
+As for `POSTGRES_RUN_MIGRATIONS`, the chart can check `env.secrets` only when it
+renders the Secret itself: a `POSTGRES_AUTO_CREATE_DB` in an `env.existingSecret` or
+in a secret from an external secrets operator replaces `autoCreateDatabase`
+unchecked.
+
+## OpenRAG 2.3.7: the reranker model revision
+
+On 2026-11-21, `Alibaba-NLP/gte-multilingual-reranker-base`, the default reranker
+model, switched to a configuration that the Transformers version in the bundled
+Infinity 0.0.77 image cannot read. A reranker that downloads the model again, for
+example after the 2.3.6 `docker compose down` and `up -d`, fails at startup with
+``model type `gte` but Transformers does not recognize this architecture``.
+
+From OpenRAG 2.3.7, the Docker Compose reranker loads that model at the last
+revision before the change. Set `RERANKER_REVISION` to load another one. A
+different `RERANKER_MODEL` loads its default branch, as before. See
+[Reranker configuration](/openrag/documentation/env_vars/#reranker-configuration).
+
+The Helm chart does not pin the revision. On Kubernetes, with the default model,
+add the revision to the reranker's flags in your values:
+
+```yaml
+reranker:
+  extraArgs: ["--revision", "8215cf04918ba6f7b6a62bb44238ce2953d8831c"]
+```
+
+If `reranker.extraArgs` already holds flags, append these two to the list. If it
+already sets `--revision`, change that value instead of adding a second one.
+
 ## OpenRAG 2.3.6
 
 During a failed-auth IP lockout, a recently validated `AUTH_TOKEN` can be
@@ -176,7 +242,74 @@ who did go over their quota can upload again once their file count is below the
 limit: they delete enough files to get below it, or an administrator raises the
 quota above their current count.
 
-## UNRELEASED: credential checks and embedder sync
+## OpenRAG 2.3.6: Chainlit identifies users by account id
+
+Chainlit now identifies each user as `openrag-user:<id>`, the OpenRAG account id,
+instead of the display name, the email or `User #<id>`. Display names can be shared
+by several accounts, and Chainlit keys its persisted users, and so the ownership
+of chat threads, on that identifier. The name a user sees is unchanged.
+
+Every chat user logs in again once after the upgrade: Chainlit sessions from the
+previous release still name the old identifier, so they are refused.
+
+The rest only matters if Chainlit chat history is persisted (`CHAINLIT_DATALAYER_COMPOSE`
+set, see [Chainlit data persistency](/openrag/documentation/chainlit_data_persistency/)).
+After the upgrade, each user gets a new Chainlit user on first login, and threads
+created before the upgrade no longer appear in their history. They are not
+deleted. To keep them, rename the existing Chainlit users once, in the Chainlit
+data-layer database, after stopping the previous release and before starting
+this one: a login creates the user's new Chainlit user, and the rename would then
+fail.
+
+First, move aside any Chainlit user already named like the new identifiers. The
+previous release named users after their display name, so such a row was made by
+an account whose display name read `openrag-user:<id>`. Left in place, it would
+go to account `<id>`, threads included:
+
+```sql
+UPDATE "User" SET identifier = 'pre-2.3.6:' || identifier WHERE identifier LIKE 'openrag-user:%';
+```
+
+Then rename each account's Chainlit user. This query, run on the OpenRAG
+database, writes one statement per account, from what Chainlit used before (the
+display name, else the email, else `User #<id>`). It quotes the values and leaves
+out a value several accounts share: before this release those accounts were the
+same Chainlit user, so their threads cannot be told apart and should not be handed
+to either one.
+
+```sql
+SELECT format('UPDATE "User" SET identifier = %L WHERE identifier = %L;', 'openrag-user:' || id, old)
+FROM (SELECT id, old, count(*) OVER (PARTITION BY old) AS n
+      FROM (SELECT id, COALESCE(NULLIF(display_name, ''), NULLIF(email, ''), 'User #' || id) AS old
+            FROM users) u) s
+WHERE n = 1 ORDER BY id;
+```
+
+Before running the statements in the Chainlit data-layer database, remove the one
+of an account whose display name or email changed since its threads were created,
+for example through `OIDC_CLAIM_MAPPING`, which rewrites the display name at each
+login, or an administrator renaming it. The query reads today's values, and a value
+another account used before belongs to that account's threads.
+
+In every authentication mode, also regenerate the API token of every account whose
+value was shared (`POST /users/{id}/regenerate_token`): a PDF, image or media
+source in a chat thread links to a URL carrying its owner's API token whenever the
+chat was signed in with that token, which is always the case in token mode and, in
+OIDC mode, a sign-in with an API token instead of the identity provider. These
+accounts could open each other's threads. They are the ones the query above leaves
+out:
+
+```sql
+SELECT id, old
+FROM (SELECT id, old, count(*) OVER (PARTITION BY old) AS n
+      FROM (SELECT id, COALESCE(NULLIF(display_name, ''), NULLIF(email, ''), 'User #' || id) AS old
+            FROM users) u) s
+WHERE n > 1 ORDER BY old, id;
+```
+
+Skipped accounts start a new history; their old threads stay in the database.
+
+## OpenRAG 2.3.6: credential checks and embedder sync
 
 Compose now checks service credentials before PostgreSQL, MinIO, Milvus initialization,
 and bundled Grafana start. The first startup may need to download the `python:3.12-slim`

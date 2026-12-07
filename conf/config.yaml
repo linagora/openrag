@@ -289,6 +289,8 @@ loader:
   marker_child_timeout_ratio: 0.9
   # Split large PDFs into chunks of this many pages for parallel processing across workers.
   # 0 = no chunking (process entire PDF in one worker).
+  # Under load a large PDF shares the Marker slots with the other files (#1534),
+  # so it takes longer than alone and uses more of its MARKER_TIMEOUT.
   marker_chunk_size: 10
   # Retry a failed chunk up to marker_max_task_retry times with exponential backoff
   # (delay = marker_retry_base_delay * 2**attempt).

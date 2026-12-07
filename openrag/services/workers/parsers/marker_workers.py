@@ -5,6 +5,8 @@ import os
 import re
 import threading
 import time
+from collections.abc import Hashable
+from pathlib import Path
 
 import pypdfium2
 import ray
@@ -12,6 +14,8 @@ import torch
 from core.config import load_config
 from core.indexing.parsers.document_parser import BasePooledParser
 from core.indexing.parsers.progress import report_parser_substage
+from core.indexing.pdf_integrity import pdfium_page_count
+from core.indexing.pdf_page_cap import pdf_page_cap
 from core.models.document import (
     Document,
     DocumentType,
@@ -20,12 +24,14 @@ from core.models.document import (
     TextBlock,
 )
 from core.utils.child_process import kill_process_group, tie_to_parent
+from core.utils.exceptions import InvalidDocumentError
 from core.utils.logging import get_logger
 from core.utils.process_limits import apply_parse_memory_limit
 from marker.converters.pdf import PdfConverter
 from ray.exceptions import TaskCancelledError
 
-from ..ray_utils import call_ray_actor_with_timeout, caused_by, retry_with_backoff
+from ..ray_utils import call_ray_actor_with_timeout, caused_by, find_cause, retry_with_backoff
+from .fair_slots import FairSlotQueue
 
 logger = get_logger()
 
@@ -161,11 +167,6 @@ def _apply_parse_memory_limit(memory_limit_mb: int) -> None:
         min_headroom_mb=_MIN_PARSE_HEADROOM_MB,
     )
 
-
-# Parser-bomb cap: never process more than this many pages from one PDF, so a
-# crafted high-page-count file can't exhaust CPU/memory during ingestion.
-# 0 or negative disables the cap.
-_MAX_PDF_PAGES = 2000
 
 # How many times a pool-recycle retries after its own reset call is cancelled
 # (rather than failing) before the worker slot is dropped for good.
@@ -502,7 +503,11 @@ class MarkerPool:
         ]
         # A slot is ``(actor, slot index)``: the index picks that actor's
         # single-process executor, so a slot recycle only touches its own child.
-        self._queue: asyncio.Queue[tuple[ray.actor.ActorHandle, int]] = asyncio.Queue()
+        # Shared between files, not first come first served: a 575-page PDF's
+        # 58 chunks held every slot until it was done, in front of every file
+        # that came after it (#1534). The file that started first keeps one
+        # slot; the others go to the file with the fewest chunks left.
+        self._queue: FairSlotQueue[tuple[ray.actor.ActorHandle, int]] = FairSlotQueue()
 
         for slot in range(self.max_processes):
             for actor in self.actors:
@@ -515,11 +520,10 @@ class MarkerPool:
 
     @staticmethod
     def _get_page_count(file_path: str) -> int:
-        pdf = pypdfium2.PdfDocument(file_path)
-        try:
-            return len(pdf)
-        finally:
-            pdf.close()
+        """Raises ``InvalidDocumentError`` for a file pdfium cannot open, which
+        Marker could not parse either: before a slot is taken and outside the
+        retries, since the same bytes fail the same way every time."""
+        return pdfium_page_count(file_path)
 
     @staticmethod
     def _create_chunks(page_count: int, chunk_size: int) -> list[tuple[list[int], str]]:
@@ -561,7 +565,7 @@ class MarkerPool:
         return await call_ray_actor_with_timeout(
             actor.process_pdf.remote(file_path, page_range=page_range, slot=slot, extract_images=extract_images),
             timeout=self.config.loader.marker_timeout,
-            task_description=f"MarkerPool PDF {label} ({file_path})",
+            task_description=f"MarkerPool PDF {label} ({Path(file_path).name})",
         )
 
     async def _recycle_and_release(self, worker, label: str):
@@ -577,7 +581,9 @@ class MarkerPool:
         tearing down this chunk can recursively cancel it) is not a failed
         reset, so it is retried instead of dropping the slot. If recycling
         genuinely keeps failing, the worker is never returned to ``_queue`` —
-        a slot silently lost is safer than one that might still be busy.
+        a slot silently lost is safer than one that might still be busy. It
+        is ``discard``-ed instead, so the chunk's file stops being charged
+        for a slot it no longer holds.
         """
         for cancel_attempt in range(_RECYCLE_CANCEL_RETRIES + 1):
             try:
@@ -592,12 +598,15 @@ class MarkerPool:
                     self.logger.exception(
                         f"MarkerWorker recycle after {label} kept getting cancelled; dropping its slot"
                     )
+                    # Uncharge the chunk's file: the slot is gone, not held.
+                    self._queue.discard(worker)
                     return
                 self.logger.warning(f"MarkerWorker recycle after {label} was cancelled; retrying")
                 await asyncio.sleep(_RECYCLE_CANCEL_RETRY_DELAY)
                 continue
             except Exception:
                 self.logger.exception(f"MarkerWorker recycle after {label} failed; dropping its slot")
+                self._queue.discard(worker)
                 return
             break
 
@@ -605,17 +614,25 @@ class MarkerPool:
         self.logger.debug(f"MarkerWorker returned to pool for {label}")
 
     async def _process_chunk(
-        self, file_path: str, page_range: list[int] | None, label: str, *, extract_images: bool = True
+        self,
+        file_path: str,
+        page_range: list[int] | None,
+        label: str,
+        *,
+        extract_images: bool = True,
+        owner: Hashable | None = None,
     ):
         """Acquire a worker slot, process a PDF chunk, and release the slot.
 
         A fresh worker is acquired per attempt so a flaky worker can be
         sidestepped and ``ensure_worker_pool_healthy`` re-runs each time.
-        Retries are handled by ``retry_with_backoff``.
+        Retries are handled by ``retry_with_backoff``. ``owner`` is the
+        conversion the chunk belongs to: slots are shared fairly between owners.
         """
+        owner = object() if owner is None else owner
 
         async def attempt(_i: int):
-            worker = await self._queue.get()
+            worker = await self._queue.get(owner)
             completed = False
             child_may_still_run = False
             try:
@@ -667,7 +684,7 @@ class MarkerPool:
                 attempt,
                 max_retries=self.config.loader.marker_max_task_retry,
                 base_delay=self.config.loader.marker_retry_base_delay,
-                task_description=f"MarkerPool PDF {label} ({file_path})",
+                task_description=f"MarkerPool PDF {label} ({Path(file_path).name})",
                 # A chunk over the ceiling is over it again every time, so retrying
                 # costs ~4x the parse plus backoff and ends with the same error.
                 no_retry=(MemoryError,),
@@ -695,21 +712,24 @@ class MarkerPool:
         from the running actor). ``MarkerLoader`` checks for it and falls back.
         """
         chunk_size = self.config.loader.marker_chunk_size
+        # One owner per conversion, not per path: the same file converted twice
+        # at once is two files to share slots between.
+        owner = object()
 
-        total_pages = self._get_page_count(file_path)
-        capped = _MAX_PDF_PAGES > 0 and total_pages > _MAX_PDF_PAGES
+        # Off the loop, which every other chunk's bookkeeping runs on.
+        total_pages = await asyncio.to_thread(self._get_page_count, file_path)
+        cap = pdf_page_cap()
+        capped = cap is not None and total_pages > cap
         if capped:
-            self.logger.warning(
-                f"PDF has {total_pages} pages; processing only the first {_MAX_PDF_PAGES} (max page cap)"
-            )
-        page_count = min(total_pages, _MAX_PDF_PAGES) if _MAX_PDF_PAGES > 0 else total_pages
+            self.logger.warning(f"PDF has {total_pages} pages; processing only the first {cap} (max page cap)")
+        page_count = cap if capped else total_pages
 
         if chunk_size <= 0:
             # When capped, restrict to the first page_count pages instead of all.
             page_range = list(range(page_count)) if capped else None
             label = f"(first {page_count}p)" if capped else "(all pages)"
             return await self._process_chunk(
-                file_path, page_range=page_range, label=label, extract_images=extract_images
+                file_path, page_range=page_range, label=label, extract_images=extract_images, owner=owner
             )
 
         chunks = self._create_chunks(page_count, chunk_size)
@@ -720,7 +740,11 @@ class MarkerPool:
             # so pass that explicit range — page_range=None would process the whole
             # file and bypass the cap. Uncapped, None means "all pages".
             return await self._process_chunk(
-                file_path, page_range=(page_range if capped else None), label=label, extract_images=extract_images
+                file_path,
+                page_range=(page_range if capped else None),
+                label=label,
+                extract_images=extract_images,
+                owner=owner,
             )
 
         self.logger.info(
@@ -728,7 +752,9 @@ class MarkerPool:
         )
 
         tasks = [
-            asyncio.create_task(self._process_chunk(file_path, page_range, label, extract_images=extract_images))
+            asyncio.create_task(
+                self._process_chunk(file_path, page_range, label, extract_images=extract_images, owner=owner)
+            )
             for page_range, label in chunks
         ]
         try:
@@ -866,9 +892,16 @@ class MarkerLoader(BasePooledParser):
             return await call_ray_actor_with_timeout(
                 call,
                 timeout=self.config.loader.marker_timeout,
-                task_description=f"MarkerLoader PDF loading ({file_path})",
+                # The name, not the path: this ends up in the task's error.
+                task_description=f"MarkerLoader PDF loading ({Path(file_path).name})",
             )
         except Exception as exc:
+            # The pool found the file unreadable. Raise that error itself, not
+            # the Ray wrapper around it: a RuntimeError a client cannot tell from
+            # an outage, which re-sending the same bytes would never get past.
+            invalid = find_cause(exc, InvalidDocumentError)
+            if invalid is not None:
+                raise InvalidDocumentError(invalid.message, code=invalid.code) from exc
             # The Ray wrapper's message names the remote cause, but only as
             # "MemoryError" at the end of a chain of task names. Name the memory
             # failure up front, and the setting that decides it, so an admin
@@ -891,10 +924,14 @@ class MarkerLoader(BasePooledParser):
         try:
             markdown, images = await self._convert_pdf(file_path, extract_images=extract_images)
             if not markdown:
-                raise RuntimeError(f"Conversion failed for {file_path}")
+                raise RuntimeError("Marker returned no Markdown for this PDF.")
             duration = time.time() - start
             logger.info(f"Processed {file_path} in {duration:.2f}s")
             return markdown, images or {}
+        except InvalidDocumentError:
+            # The file's outcome, not an error of the parser: the task's failure
+            # report logs it, without a traceback.
+            raise
         except Exception:
             logger.exception("Error in MarkerLoader.parse", path=file_path)
             raise

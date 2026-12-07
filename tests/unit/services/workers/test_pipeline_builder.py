@@ -2181,6 +2181,54 @@ async def test_a_window_that_shrinks_during_the_embed_keeps_a_file_whose_chunks_
 
 
 @pytest.mark.asyncio
+async def test_the_window_checks_leave_the_event_loop_free(monkeypatch):
+    """Re-tokenising a large batch's chunks held the worker's event loop,
+    and with it every lease renewal on the actor (#1489). Both checks, the
+    overflow warning and the shrink check after the embed, run in a thread."""
+    import threading
+
+    from services.workers.pipeline_builder import IndexingPipeline
+
+    loop_thread = threading.get_ident()
+    # One (entered, released) gate per check, so each check proves the loop ran during it.
+    gates = [(threading.Event(), threading.Event()) for _ in range(2)]
+    threads: list[int] = []
+    real = IndexingPipeline._chunks_over_window
+
+    def held_until_the_sibling_runs(*args, **kwargs):
+        number = len(threads) + 1
+        entered, released = gates[number - 1]
+        threads.append(threading.get_ident())
+        entered.set()
+        # On the loop's thread the sibling can never run: fail instead of hanging.
+        assert released.wait(timeout=2), f"window check {number} blocked the event loop"
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(IndexingPipeline, "_chunks_over_window", staticmethod(held_until_the_sibling_runs))
+    # Unreachable when chunked, 2048 after the embed: both checks run.
+    pipeline, row, _, _, _ = _served_window_pipeline(
+        ServingEmbedder([[1.0]], None, 2048),
+        configured=8192,
+        chunks=[Chunk(id="c1", text="hello", partition="p", token_count=500)],
+    )
+
+    async def sibling():
+        # Each check is released only once it is under way: each release proves the loop ran during it.
+        for entered, released in gates:
+            while not entered.is_set():
+                await asyncio.sleep(0.001)
+            released.set()
+
+    ticker = asyncio.create_task(sibling())
+    await pipeline.run(row)
+    await asyncio.wait_for(ticker, timeout=2)
+
+    assert row["stored_count"] == 1
+    assert len(threads) == 2
+    assert loop_thread not in threads
+
+
+@pytest.mark.asyncio
 async def test_a_window_that_shrinks_during_the_embed_fails_a_recursive_splitter_file_before_the_store():
     """The real recursive_splitter: its 3000-token chunk is caught like any
     other, because the chunker stores each chunk's token count."""

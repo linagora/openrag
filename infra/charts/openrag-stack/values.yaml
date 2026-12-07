@@ -395,7 +395,7 @@ ray:
     registry: "ghcr.io"
     repository: "linagora/openrag-ray"
     # Pin to a release tag (ideally a digest) for reproducible deploys.
-    tag: "v2.3.5"
+    tag: "v2.3.7"
   resources:
     head:
       requests:
@@ -453,6 +453,25 @@ postgresql:
   # note above it. Without this, the postgresql sub-chart names its own
   # Service from the real Release.Name instead, which won't match POSTGRES_HOST below.
   fullnameOverride: "openrag-postgresql"
+  # Pinned by digest (#1545). The sub-chart's own default is `latest`, which
+  # Bitnami moves to each new PostgreSQL release, majors included, and
+  # PostgreSQL refuses to start on a data directory another major initialised:
+  # a pod restart could have broken the database. Every sub-chart version this
+  # chart has locked since chart 0.4.0 (bitnami 18.1.13 on) ships PostgreSQL 18
+  # as `latest`, so existing volumes are 18 and this stays on 18.
+  # Bitnami now publishes only `latest` under bitnami/ (bitnamilegacy/ stops at
+  # 17.6.0), so the tag cannot carry the version: the digest is the pin, and
+  # the sub-chart renders `repository@digest`, ignoring the tag. This one is the
+  # multi-arch (amd64, arm64) index of PostgreSQL 18.7.0, published 2026-11-30.
+  # Moving to another 18.x is a digest change; moving to another major needs a
+  # dump and restore (pg_dumpall into the new version), not a digest change.
+  # Same registry and repository as the sub-chart's default, so its image check
+  # passes without global.security.allowInsecureImages.
+  image:
+    registry: registry-1.docker.io
+    repository: bitnami/postgresql
+    tag: latest
+    digest: sha256:c5c2e2bddd4547517ad9c67eea9ac60066b259b56402ba40d162182ab552b442
   auth:
     username: &pgUser root
     # Must be supplied at install time, e.g. --set postgresql.auth.password=$(openssl rand -hex 16)
@@ -497,7 +516,9 @@ postgresql:
 postgresProvisioning:
   # Keep the bundled PostgreSQL chart self-contained by default. Managed
   # Postgres deployments should set this to false and point POSTGRES_* values
-  # at a pre-created database.
+  # at a pre-created database. Sets POSTGRES_AUTO_CREATE_DB: the chart refuses
+  # an env.config or env.secrets entry for it that disagrees, as it does for
+  # runMigrationsInApp below.
   autoCreateDatabase: true
   # Leave app-start migrations enabled for compose-like installs. Operators can
   # disable this when they run migrations through the Helm hook below. Sets
@@ -884,7 +905,7 @@ adminUi:
     repository: "linagoraai/openrag-admin-ui"
     # Pin to a release tag (ideally a digest) for reproducible deploys. Must be a
     # build from infra/docker/ui.Dockerfile (nginx-unprivileged, listens :8080).
-    tag: "v2.3.5"
+    tag: "v2.3.7"
     pullPolicy: IfNotPresent
   replicaCount: 1
   service:
@@ -941,7 +962,7 @@ openrag:
     registry: ""
     repository: "linagoraai/openrag"
     # Pin to a release tag (ideally a digest) for reproducible deploys.
-    tag: "v2.3.5"
+    tag: "v2.3.7"
     pullPolicy: IfNotPresent
   service:
     type: ClusterIP
@@ -1020,6 +1041,23 @@ openrag:
   # RAY_ADDRESS (or ray.externalCluster). With the embedded Ray each pod has its
   # own task state, and the chart refuses to render (see upgrading.md).
   replicas: 1
+  # Pod placement. The reranker has nodeSelector and runtimeClassName only, not
+  # tolerations or affinity. On a GPU node shared with the embedder
+  # and reranker, pin the API there with nodeSelector and tolerate the node's
+  # GPU taint. To share the card without a request, set runtimeClassName (e.g.
+  # nvidia), drop nvidia.com/gpu from resources and add NVIDIA_VISIBLE_DEVICES
+  # to extraEnv. See "GPU sharing" in docs/documentation/kubernetes.md.
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  runtimeClassName: ""
+  # Environment variables for the API container alone (Kubernetes EnvVar
+  # objects). They take precedence over the shared env.config ConfigMap the
+  # container also reads. RAY_METRICS_EXPORT_PORT is refused: the chart sets it.
+  # So are RAY_ADDRESS, ENABLE_RAY_SERVE and POSTGRES_RUN_MIGRATIONS, which the
+  # chart reads from env.config: set those there. POSTGRES_AUTO_CREATE_DB is
+  # refused too: set postgresProvisioning.autoCreateDatabase instead.
+  extraEnv: []
   # Size of the /dev/shm emptyDir volume. Ray's plasma object store and Python
   # multiprocessing both use /dev/shm for POSIX semaphores and shared memory.
   # Kubernetes defaults /dev/shm to 64Mi which causes OOM/ENOSPC errors when

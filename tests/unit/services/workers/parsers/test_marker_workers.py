@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 from core.utils import process_limits
 from services.workers.parsers import marker_workers
+from services.workers.parsers.fair_slots import FairSlotQueue
 
 
 def _config(marker_num_gpus: float = 0.25):
@@ -478,7 +479,7 @@ def _bare_marker_pool():
     pool = pool_class.__new__(pool_class)
     pool.logger = _NullLogger()
     pool.config = SimpleNamespace(loader=SimpleNamespace(marker_max_task_retry=0, marker_retry_base_delay=0.01))
-    pool._queue = asyncio.Queue()
+    pool._queue = FairSlotQueue()
     pool._queue.put_nowait("worker-1")
     return pool
 
@@ -598,6 +599,28 @@ async def test_process_chunk_never_returns_worker_when_recycle_keeps_failing(mon
     assert pool._queue.qsize() == 0
 
 
+@pytest.mark.parametrize("reset_error", [RuntimeError("actor unavailable"), asyncio.CancelledError()])
+async def test_recycle_and_release_discards_the_slot_when_recycle_keeps_failing(monkeypatch, reset_error):
+    """A dropped slot is discarded, not just forgotten: otherwise its file
+    stays charged for it and its next chunks wait behind every other file."""
+    pool = _bare_marker_pool()
+    owner = object()
+    worker = await pool._queue.get(owner)
+    discarded = []
+
+    async def failing_reset(worker):
+        raise reset_error
+
+    monkeypatch.setattr(pool, "_reset_worker_pool", failing_reset)
+    monkeypatch.setattr(marker_workers, "_RECYCLE_CANCEL_RETRY_DELAY", 0)
+    monkeypatch.setattr(pool._queue, "discard", discarded.append)
+
+    await pool._recycle_and_release(worker, "(all pages)")
+
+    assert discarded == [worker]
+    assert pool._queue.qsize() == 0
+
+
 async def test_process_chunk_returns_worker_without_recycling_on_ordinary_exception(monkeypatch):
     """A parse error (not a cancel/timeout) means the child already stopped on
     its own, so the slot must go back directly instead of recycling the whole
@@ -630,7 +653,7 @@ async def test_recycle_and_release_retries_across_cancellation(monkeypatch):
     is tearing down the chunk) must be retried, not treated as a failed
     recycle that permanently drops the slot."""
     pool = _bare_marker_pool()
-    pool._queue = asyncio.Queue()
+    pool._queue = FairSlotQueue()
     monkeypatch.setattr(marker_workers, "_RECYCLE_CANCEL_RETRY_DELAY", 0)
     attempts = []
 
@@ -1466,7 +1489,7 @@ async def test_convert_pdf_hands_the_image_hint_to_every_chunk(monkeypatch):
     monkeypatch.setattr(pool, "_get_page_count", lambda _path: 25)
     seen = []
 
-    async def fake_process_chunk(file_path, page_range, label, *, extract_images=True):
+    async def fake_process_chunk(file_path, page_range, label, *, extract_images=True, owner=None):
         seen.append(extract_images)
         return f"md{page_range[0]}", {}
 
@@ -1566,3 +1589,48 @@ async def test_parse_hands_encoded_figures_over_as_bytes(monkeypatch):
     assert [image.image_bytes for image in parsed.images] == list(figures.values())
     assert all(image.pil_image is None for image in parsed.images)
     assert [image.page_number for image in parsed.images] == [1, 3]
+
+
+# #1534: a large PDF no longer holds every slot until it is done
+# ---------------------------------------------------------------------------
+
+
+async def test_a_small_pdf_is_not_parsed_after_every_chunk_of_a_large_one(monkeypatch):
+    """The test #1534 asks for: a 50-chunk PDF, then a 1-chunk PDF, on 2 workers.
+    First come first served parsed the small one after all 50; it must now
+    finish after at most 2 chunks of the large one."""
+    pool = _bare_marker_pool()
+    pool._queue.put_nowait("worker-2")
+    pool.config.loader.marker_chunk_size = 10
+    pages = {"large.pdf": 500, "small.pdf": 1}
+    monkeypatch.setattr(pool, "_get_page_count", lambda path: pages[path])
+
+    # The page count runs in a thread, which takes milliseconds, against
+    # seconds for a real chunk. These fake chunks take a few loop turns, so a
+    # thread hop would let the large PDF run several of them meanwhile: count
+    # the pages inline, as their cost compares to a chunk's.
+    async def inline(func, /, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", inline)
+    monkeypatch.setattr(pool, "ensure_worker_pool_healthy", lambda worker: _noop())
+    finished: list[str] = []
+
+    async def fake_run_chunk(worker, file_path, page_range, label, *, extract_images=True):
+        for _ in range(3):
+            await asyncio.sleep(0)
+        finished.append(file_path)
+        return "md", {}
+
+    monkeypatch.setattr(pool, "_run_chunk", fake_run_chunk)
+
+    large = asyncio.create_task(pool.process_pdf("large.pdf"))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert pool._queue.qsize() == 0, "guard: the large PDF must hold both workers before the small one arrives"
+    small = asyncio.create_task(pool.process_pdf("small.pdf"))
+    await asyncio.gather(large, small)
+
+    assert finished.count("large.pdf") == 50
+    assert finished.index("small.pdf") <= 2, f"the small PDF waited behind {finished.index('small.pdf')} chunks"
+    assert pool._queue.qsize() == 2, "every worker is back once both are done"
