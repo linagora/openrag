@@ -149,7 +149,7 @@ _BLOCK_LINE_RE = re.compile(
 )
 
 
-def dewrap_paragraphs(text: str) -> str:
+def dewrap_paragraphs(text: str, fences: CodeFenceTracker | None = None) -> str:
     """Reflow PDF visual line-wraps so prose paragraphs sit on a single line.
 
     Backends like ``pymupdf4llm`` keep the PDF's line breaks inside a
@@ -159,10 +159,15 @@ def dewrap_paragraphs(text: str) -> str:
     paragraph breaks (blank lines) and any markdown block line (heading, list
     item, table row, code fence, blockquote, rule, page marker), which keep
     their own line. See #579.
+
+    *fences* is the code-fence state where *text* starts, advanced past it:
+    a document is read one element at a time, and an element can start inside
+    a listing that an earlier one opened.
     """
     out: list[str] = []
     paragraph: list[str] = []
-    fences = CodeFenceTracker()
+    if fences is None:
+        fences = CodeFenceTracker()
 
     def flush() -> None:
         if paragraph:
@@ -525,14 +530,23 @@ class BaseChunker(ChunkingStrategy):
                     }
                 )
 
+        # The fence state of the whole document. split_md_elements does not know
+        # about fences: it cuts a table or an image shown inside a listing out of
+        # it. Such an element stays a line of that listing, joined to it with a
+        # line break, so the listing never reaches a flush half open; read anew
+        # after it, its closing fence would open one over the rest of the text.
+        fences = CodeFenceTracker()
         for element in elements:
+            if fences.in_fence and buffer:
+                buffer[-1] = f"{buffer[-1]}\n{dewrap_paragraphs(element.content, fences)}"
+                continue
             # Tables/images under the inline threshold join the surrounding
             # prose instead of becoming chunks of their own; only standalone
             # elements flush what came before and take their place in order.
             if element.type not in ("table", "image") or (
                 self.length_function(element.content) <= _INLINE_ELEMENT_TOKEN_THRESHOLD
             ):
-                buffer.append(dewrap_paragraphs(element.content))
+                buffer.append(dewrap_paragraphs(element.content, fences))
                 continue
 
             flush_text()

@@ -1018,3 +1018,18 @@ def test_prose_chunk_is_still_stripped():
 
     assert len(chunks) > 1
     assert all(chunk.text == chunk.text.strip() for chunk in chunks)
+
+
+def test_table_shown_in_a_listing_leaves_the_prose_after_it_normalized():
+    """split_md_elements cuts a table out of the listing that shows it. Read
+    anew after the table, the closing fence opened a block over the rest of the
+    text, and the prose there kept its runs of spaces."""
+    table = "| Name | Value |\n|---|---|\n" + "\n".join(f"| key{i} | value{i} |" for i in range(40))
+    text = f"## Tables\n\n```markdown\n{table}\n```\n\n## Deployment\n\nDeploy  with   two  spaces.\n"
+    splitter = RecursiveSplitter(chunk_size=400, chunk_overlap_rate=0.0, length_function=_word_tokens)
+    doc = ProcessedDocument(document_id="d1", text_blocks=[TextBlock(text=text, page_number=1)], metadata={})
+
+    chunks = splitter.chunk(doc, partition="p1")
+
+    assert any("Deploy with two spaces." in chunk.text for chunk in chunks)
+    assert any(f"```markdown\n{table}\n```" in chunk.text for chunk in chunks)

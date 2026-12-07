@@ -34,6 +34,7 @@ image-description blocks are treated as atomic units via the shared
 
 from __future__ import annotations
 
+import copy
 import re
 import statistics
 from collections.abc import Callable
@@ -560,7 +561,18 @@ class StructuredSectionChunker(BaseChunker):
             split_md_elements(content),
             takes_caption=lambda e: e.type != "image" or not is_placeholder_image(e.content),
         )
+        # The fence state of the whole document. split_md_elements does not know
+        # about fences: it cuts a table or an image shown inside a listing out of
+        # it. Such an element stays lines of that listing, and the text after it
+        # starts inside it; read anew, its closing fence would open one over the
+        # rest of the document, headings included.
+        fences = CodeFenceTracker()
         for element in elements:
+            if element.type in ("table", "image") and fences.in_fence:
+                for raw_line in element.content.split("\n"):
+                    fences.feed(raw_line)
+                    add_line(raw_line, element.page_number or page)
+                continue
             if element.type in ("table", "image"):
                 # Non-informative images (the captioner's "[Image Placeholder]")
                 # are dropped, matching the recursive chunker — otherwise every
@@ -604,8 +616,9 @@ class StructuredSectionChunker(BaseChunker):
                     units.append(atomic)
                 continue
 
-            fences = CodeFenceTracker()
-            for raw_line in dewrap_paragraphs(element.content).split("\n"):
+            # dewrap_paragraphs reads the element from the same fence state as
+            # the loop below, on its own copy: the loop advances the original.
+            for raw_line in dewrap_paragraphs(element.content, copy.copy(fences)).split("\n"):
                 page_match = PAGE_RE.fullmatch(raw_line.strip())
                 if page_match:
                     # Content AFTER ``[PAGE_k]`` is page k+1 (see markdown_utils).
@@ -665,7 +678,9 @@ class StructuredSectionChunker(BaseChunker):
                     # middle of prose lines where they stop being detectable as
                     # headings at all.
                     add_line("")
-            flush()
+            # A listing that goes on in the next element stays in this unit.
+            if not fences.in_fence:
+                flush()
 
         flush(force=True)
         return units

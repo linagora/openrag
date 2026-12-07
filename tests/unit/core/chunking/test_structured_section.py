@@ -1336,3 +1336,22 @@ def test_paragraphs_stay_linear_in_a_code_fence_that_is_never_closed():
     paragraphs = _paragraphs_keeping_code_blocks(text)
     assert time.perf_counter() - start < 1.0
     assert paragraphs == [text]
+
+
+def test_table_shown_in_a_listing_does_not_turn_the_next_sections_into_code():
+    """split_md_elements cuts a table out of the listing that shows it. Read
+    anew after the table, the closing fence opened a block over the rest of the
+    document, and the next sections lost their headings."""
+    table = "| Name | Value |\n|---|---|\n" + "\n".join(f"| key{i} | value{i} |" for i in range(40))
+    prose = " ".join(f"Sentence {i} of this section." for i in range(40))
+    text = (
+        f"# Guide\n\n## Tables\n\nA table as Markdown source:\n\n```markdown\n{table}\n```\n\n"
+        f"## Deployment\n\n{prose}\n\n## Monitoring\n\n{prose}\n"
+    )
+
+    chunks = _chunker(chunk_size=256).chunk(_doc(text))
+
+    paths = [chunk.metadata["hierarchy_path"] for chunk in chunks]
+    assert ["Guide", "Deployment"] in paths
+    assert ["Guide", "Monitoring"] in paths
+    assert any(f"```markdown\n{table}\n```" in chunk.text for chunk in chunks)
