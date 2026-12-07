@@ -1,7 +1,7 @@
 """Record staged uploads superseded by newer queued work.
 
 Revision ID: ab304ea03541
-Revises: d9f1c27b5e40
+Revises: d9e2e59a7a4e
 """
 
 from collections.abc import Sequence
@@ -11,7 +11,7 @@ from alembic import op
 from schema_helpers import index_exists, table_exists
 
 revision: str = "ab304ea03541"
-down_revision: str | Sequence[str] | None = "d9f1c27b5e40"
+down_revision: str | Sequence[str] | None = "d9e2e59a7a4e"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
