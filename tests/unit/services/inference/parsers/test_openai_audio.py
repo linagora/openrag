@@ -141,6 +141,39 @@ class TestParse:
         mock_openai_client.audio.transcriptions.create.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("raised", "code"),
+        [
+            ("connection", "dependency_unavailable"),
+            ("timeout", "dependency_unavailable"),
+            (503, "dependency_unavailable"),
+            (400, "unexpected"),
+        ],
+    )
+    async def test_sdk_transport_errors_are_translated(self, mock_openai_client, raised, code):
+        """3b's adapter audit: an STT server that is down or busy is an outage, not the file's fault."""
+        import httpx
+        import openai
+        from core.utils.exceptions import InferenceError
+        from core.utils.failure_kind import classify_failure
+
+        request = httpx.Request("POST", "http://stt/v1/audio/transcriptions")
+        errors = {
+            "connection": openai.APIConnectionError(request=request),
+            "timeout": openai.APITimeoutError(request=request),
+        }
+        error = errors.get(raised) or openai.APIStatusError(
+            "busy", response=httpx.Response(raised, request=request), body=None
+        )
+        mock_openai_client.audio.transcriptions.create.side_effect = error
+
+        with pytest.raises(InferenceError) as caught:
+            await _client(mock_openai_client).parse(_audio_doc())
+
+        assert caught.value.__cause__ is error
+        assert classify_failure(caught.value).error_code == code
+
+    @pytest.mark.asyncio
     async def test_returns_text_block_on_success(self, mock_openai_client):
         mock_openai_client.audio.transcriptions.create.return_value = MagicMock(text=" hello world ")
         result = await _client(mock_openai_client).parse(_audio_doc())

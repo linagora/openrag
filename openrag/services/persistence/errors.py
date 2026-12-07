@@ -1,0 +1,90 @@
+"""Translate the Postgres driver's transport errors into ours (IDX_03B_SPEC section 6).
+
+``classify_failure`` lives in ``core`` and never imports asyncpg, so the
+repositories translate: a server that can't be reached, or dropped the session,
+becomes :class:`PostgresUnavailableError` (a dependency outage); a transaction
+Postgres rolled back for a conflict (serialization failure, deadlock, lock not
+available, statement timeout) becomes :class:`PostgresError` (transient). Both
+keep the driver's error as ``__cause__``.
+
+Every other error goes through unchanged: a constraint violation or bad data is
+not transient, and callers that catch a specific asyncpg error (a unique
+violation, a check violation) keep catching it.
+"""
+
+from __future__ import annotations
+
+import functools
+import inspect
+import socket
+from collections.abc import Callable
+from typing import Any
+
+import asyncpg
+from core.utils.exceptions import PostgresError, PostgresUnavailableError
+
+_UNAVAILABLE: tuple[type[BaseException], ...] = (
+    asyncpg.exceptions.PostgresConnectionError,  # SQLSTATE class 08, a dropped session included
+    asyncpg.exceptions.CannotConnectNowError,  # 57P03: starting up or shutting down
+    asyncpg.exceptions.AdminShutdownError,  # 57P01
+    asyncpg.exceptions.CrashShutdownError,  # 57P02
+    asyncpg.exceptions.TooManyConnectionsError,  # 53300
+    ConnectionError,  # refused, reset, aborted: the socket itself
+    socket.gaierror,  # a host name that does not resolve
+)
+
+_TRANSIENT: tuple[type[BaseException], ...] = (
+    asyncpg.exceptions.TransactionRollbackError,  # 40001 serialization, 40P01 deadlock
+    asyncpg.exceptions.LockNotAvailableError,  # 55P03
+    asyncpg.exceptions.QueryCanceledError,  # 57014: statement_timeout
+)
+
+
+def translate_postgres_error(exc: BaseException) -> BaseException | None:
+    """Our exception for a driver transport error, or ``None`` to let it through."""
+    if isinstance(exc, PostgresError):
+        return None
+    if isinstance(exc, asyncpg.exceptions.InterfaceError):
+        # A session that died inside a transaction: asyncpg raises this from
+        # the transaction's exit ("the underlying connection is closed"), with
+        # the connection error as its context.
+        inner = exc.__cause__ or exc.__context__
+        if isinstance(inner, _UNAVAILABLE):
+            return PostgresUnavailableError(f"Postgres is unavailable: {type(inner).__name__}: {inner}")
+        return None
+    if isinstance(exc, _UNAVAILABLE):
+        return PostgresUnavailableError(f"Postgres is unavailable: {type(exc).__name__}: {exc}")
+    if isinstance(exc, _TRANSIENT):
+        return PostgresError(f"Postgres rolled the operation back: {type(exc).__name__}: {exc}")
+    return None
+
+
+def _translating[F: Callable[..., Any]](function: F) -> F:
+    @functools.wraps(function)
+    async def wrapper(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return await function(*args, **kwargs)
+        except Exception as exc:
+            translated = translate_postgres_error(exc)
+            if translated is None:
+                raise
+            raise translated from exc
+
+    return wrapper  # type: ignore[return-value]
+
+
+def translates_postgres_errors[C: type](cls: C) -> C:
+    """Wrap a repository's public coroutine methods with :func:`translate_postgres_error`.
+
+    Only the class's own public ``async def`` methods: a private helper's error
+    is translated by the public method that called it, and context managers and
+    generators are left as they are.
+    """
+    for name, attribute in list(vars(cls).items()):
+        if name.startswith("_") or not inspect.iscoroutinefunction(attribute):
+            continue
+        setattr(cls, name, _translating(attribute))
+    return cls
+
+
+__all__ = ["translate_postgres_error", "translates_postgres_errors"]
