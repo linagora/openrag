@@ -12,6 +12,7 @@ import asyncpg
 import pytest
 import pytest_asyncio
 from alembic import command
+from core.utils.object_keys import original_key
 
 from .conftest import _admin_dsn, _connect_admin
 from .test_users_managed_by_config_migration import _alembic_config
@@ -81,7 +82,6 @@ async def test_upgrade_records_the_key_of_each_file_the_store_keeps(previous_db)
     new_upload = f"originals/cA/ZjE/{'0' * 32}.pdf"
     await _insert(conn, "legacy", {"source": f"{DATA_DIR}/1713700000000_a1b2_report.pdf", "filename": "report.pdf"})
     await _insert(conn, "new", {"source": f"{DATA_DIR}/{new_upload}"})
-    await _insert(conn, "keyed", {"source": f"{DATA_DIR}/x.pdf", "object_key": "legacy/kept.pdf"})
     await _insert(conn, "outside", {"source": "/tmp/index_url_download.pdf"})
     await _insert(conn, "hidden", {"source": f"{DATA_DIR}/.hidden"})
     await _insert(conn, "no-source", {"filename": "a.pdf"})
@@ -96,13 +96,52 @@ async def test_upgrade_records_the_key_of_each_file_the_store_keeps(previous_db)
         "object_key": "legacy/1713700000000_a1b2_report.pdf",
     }
     assert rows["new"]["object_key"] == new_upload
-    # A key already there is kept.
-    assert rows["keyed"]["object_key"] == "legacy/kept.pdf"
     # What no key names gets none.
     for file_id in ("outside", "hidden", "no-source"):
         assert "object_key" not in rows[file_id]
     assert rows["null"] is None
     assert await _has_index(conn)
+
+
+async def test_upgrade_replaces_or_removes_a_key_a_caller_set_before_it(previous_db):
+    # The previous release didn't protect the key: an upload's or a metadata
+    # update's caller could name another partition's file with it.
+    conn, cfg = previous_db
+    other = original_key("b", "f2", "1" * 32, ".pdf")
+    await _insert(conn, "keyed", {"source": f"{DATA_DIR}/x.pdf", "object_key": other})
+    await _insert(conn, "outside", {"source": "/tmp/index_url_download.pdf", "object_key": other})
+    await _insert(conn, "no-source", {"filename": "a.pdf", "object_key": other})
+    await _insert(conn, "null-key", {"source": "/tmp/y.pdf", "object_key": None})
+    await _insert(conn, "number-key", {"source": f"{DATA_DIR}/z.pdf", "object_key": 7})
+    await _insert(conn, "right-key", {"source": f"{DATA_DIR}/{other}", "object_key": other})
+
+    await asyncio.to_thread(command.upgrade, cfg, REVISION)
+
+    rows = await _metadata(conn)
+    assert rows["keyed"]["object_key"] == "legacy/x.pdf"
+    assert rows["number-key"]["object_key"] == "legacy/z.pdf"
+    assert rows["right-key"]["object_key"] == other
+    for file_id in ("outside", "no-source", "null-key"):
+        assert "object_key" not in rows[file_id]
+    assert rows["no-source"] == {"filename": "a.pdf"}
+
+
+async def test_upgrade_goes_through_every_batch(previous_db):
+    conn, cfg = previous_db
+    count = 2 * 1000 + 5  # three batches
+    await conn.execute("INSERT INTO partitions (partition, created_at) VALUES ('p', NOW())")
+    await conn.executemany(
+        "INSERT INTO files (file_id, partition_name, file_metadata) VALUES ($1, 'p', $2::json)",
+        [
+            (f"f{n}", json.dumps({"source": f"{DATA_DIR}/{n}.pdf", "object_key": "legacy/other.pdf"}))
+            for n in range(count)
+        ],
+    )
+
+    await asyncio.to_thread(command.upgrade, cfg, REVISION)
+
+    keys = {file_id: row["object_key"] for file_id, row in (await _metadata(conn)).items()}
+    assert keys == {f"f{n}": f"legacy/{n}.pdf" for n in range(count)}
 
 
 async def test_downgrade_removes_every_key_and_a_new_upgrade_records_them_again(previous_db):

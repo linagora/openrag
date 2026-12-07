@@ -96,12 +96,25 @@ from `/static` still offers it for "Save as". Files uploaded before stay where t
 are and are served, copied and deleted as before.
 
 Each file's catalog row now names its stored file by an `object_key`, the key it
-is stored under. A database migration fills it in for the files uploaded before,
-from the path their row records, resolving `DATA_DIR` from the configuration of the
-process that runs it: run it with the API's `DATA_DIR`. A row whose path is outside
-`DATA_DIR` (an earlier `DATA_DIR`, an `index_url` download in `/tmp`) gets none, and
-is served and deleted as before. The migration builds an index on `files`
-concurrently, so writes go on meanwhile.
+is stored under. A database migration sets it for every row, from the path the row
+records, resolving `DATA_DIR` from the configuration of the process that runs it:
+run it with the API's `DATA_DIR`. A row whose path is outside `DATA_DIR` (an
+earlier `DATA_DIR`, an `index_url` download in `/tmp`) gets none, and is served and
+deleted as before. An `object_key` a client sent in a file's metadata before the
+upgrade is replaced or removed.
+
+Stop every API and MCP server of the previous release before the migration runs:
+they still let a client set `object_key`, which the new release would then act on.
+Docker Compose's `up` stops the old container before the new one starts, and so
+does the chart with the embedded Ray (its `Recreate` strategy). With a Ray cluster
+the chart replaces its pods one at a time, and with
+`postgresProvisioning.migrationJob.enabled` the migration Job runs while the
+previous release still serves: scale the OpenRAG Deployment to zero before
+`helm upgrade`.
+
+The migration updates `files` in batches of 1,000 rows, each committed on its own,
+so a row is locked only while its batch is written; then it builds an index on
+`files` concurrently, so writes go on meanwhile.
 
 Rolling back keeps working once the migration is downgraded, which the previous
 release needs to start: the downgrade removes `object_key` from every row. Each new
