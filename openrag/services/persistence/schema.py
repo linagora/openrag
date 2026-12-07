@@ -427,6 +427,9 @@ jobs = Table(
     Column("run_alone", Boolean, server_default=text("false"), nullable=False),
     Column("error_code", Text),
     Column("claimed_at", DateTime(timezone=True)),
+    # A job ended with no later run to clean up after it: its chunks are still
+    # to remove, outside the settle's transaction (section 4).
+    Column("vector_removal_pending", Boolean, server_default=text("false"), nullable=False),
     Column("created_at", DateTime(timezone=True), server_default=text("now()"), nullable=False),
     Column("updated_at", DateTime(timezone=True), server_default=text("now()"), nullable=False),
     # Queue wait is ``started_at - created_at`` and service time is
@@ -488,6 +491,13 @@ jobs = Table(
         "ix_jobs_queue_callback_token",
         "completed_at",
         postgresql_where=text("lane IS NOT NULL AND payload ? 'callback_token_encrypted'"),
+    ),
+    Index("ix_jobs_queue_vector_removal", "id", postgresql_where=text("vector_removal_pending")),
+    # A partition's unfinished queue jobs, for P7's per-partition limit.
+    Index(
+        "ix_jobs_queue_unfinished_partition",
+        "partition",
+        postgresql_where=text("lane IS NOT NULL AND status IN ('QUEUED', 'SERIALIZING')"),
     ),
     Index(
         "ix_jobs_queue_running_user",

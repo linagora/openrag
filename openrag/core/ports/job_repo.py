@@ -58,6 +58,7 @@ class QueueSweepResult:
 
     ``reclaimed``: expired solo runs charged and requeued with their backoff.
     ``sent_solo``: expired shared runs requeued uncharged, with ``run_alone``.
+    ``committed``: expired runs of committed jobs, requeued uncharged (I8).
     ``poisoned``: ids of the jobs the round failed as poison, whose callback
     the sweeper sends after the round's transaction, outside its lock.
     """
@@ -67,6 +68,7 @@ class QueueSweepResult:
     sent_solo: int = 0
     poisoned: tuple[str, ...] = field(default_factory=tuple)
     cancelled: int = 0
+    committed: int = 0
     released_slots: int = 0
     released_fences: int = 0
     released_claims: int = 0
@@ -135,7 +137,8 @@ class JobRepository(ABC):
         Guarded by the fencing token ``(job_id, attempt, owner)`` and
         ``SERIALIZING``; the same transaction releases the file's fence, the
         quota slot when the commit did not consume it, and the content claim.
-        ``False``: the attempt is stale and nothing changed.
+        ``False``: the attempt is stale, or it asked to cancel a committed job,
+        which only ends ``COMPLETED`` (I8), and nothing changed.
         """
 
     @abstractmethod
@@ -155,7 +158,9 @@ class JobRepository(ABC):
         ``"ExceptionType: message"`` admins read; ``failure`` is
         ``classify_failure``'s result. A requeued job keeps its holds; a failed
         one releases them in the same transaction, and keeps its callback token
-        for the caller to send (``get_queue_callback``) and then clear.
+        for the caller to send (``get_queue_callback``) and then clear. A
+        committed job is never failed (I8): any failure after its commit is
+        requeued, uncharged, with the dependency delay and no budget.
         """
 
     @abstractmethod
@@ -176,6 +181,14 @@ class JobRepository(ABC):
         past retention. Skips, with ``lock_acquired=False``, when another
         process holds the lock.
         """
+
+    @abstractmethod
+    async def pending_vector_removals(self, *, limit: int = 100) -> list[tuple[str, str, str]]:
+        """``(job_id, partition, file_id)`` of ended jobs whose chunks are still to remove (section 4)."""
+
+    @abstractmethod
+    async def complete_vector_removal(self, job_id: str) -> bool:
+        """Clear the record once every chunk of the job is removed."""
 
     @abstractmethod
     async def get_queue_callback(self, job_id: str) -> QueueCallback | None:

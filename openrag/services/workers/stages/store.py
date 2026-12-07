@@ -43,6 +43,11 @@ def earlier_attempts_vector_filter(*, partition: str, file_id: str, job_id: str,
     }
 
 
+def job_vector_filter(*, partition: str, file_id: str, job_id: str) -> dict[str, Any]:
+    """Every chunk any attempt of a job wrote: what a job that ended with no later run leaves."""
+    return {"partition": partition, "file_id": file_id, INDEXING_TASK_ID_METADATA_KEY: str(job_id)}
+
+
 async def remove_attempt_vectors(
     vector_store: VectorStore, *, partition: str, file_id: str, job_id: str, attempt: int
 ) -> int:

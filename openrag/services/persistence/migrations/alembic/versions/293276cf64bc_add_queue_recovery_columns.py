@@ -3,13 +3,16 @@
 IDX_03B_SPEC section 10: ``failures`` (the runs charged to a job; poison is
 ``failures >= max_attempts``), ``first_failed_at`` (the start of a dependency
 outage as the job saw it), ``run_alone`` (a solo run, P3/P6), ``error_code``
-(the public failure code, P4) and ``claimed_at`` (a partition's turn, P5/P7).
-Every default is a constant or null, so no ``ADD COLUMN`` rewrites the table.
+(the public failure code, P4), ``claimed_at`` (a partition's turn, P5/P7) and
+``vector_removal_pending`` (a job that ended with no later run still has chunks
+to remove, section 4). Every default is a constant or null, so no ``ADD COLUMN`` rewrites the table.
 
 The claim orders partitions, not users (P7): the per-user claim index is
 replaced by a per-partition one, and two more indexes give a partition's turn
 and its running count in one probe each. The token index lets the sweeper find
-the callback tokens a dead sender left without scanning settled history.
+the callback tokens a dead sender left without scanning settled history, and
+another the jobs whose chunks are still to remove. The per-partition count of
+unfinished jobs gets its index here too (P7's limit).
 
 Revision ID: 293276cf64bc
 Revises: 591ae1b145c9
@@ -36,6 +39,7 @@ def _columns() -> tuple[sa.Column, ...]:
         sa.Column("run_alone", sa.Boolean(), server_default=sa.text("false"), nullable=False),
         sa.Column("error_code", sa.Text(), nullable=True),
         sa.Column("claimed_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("vector_removal_pending", sa.Boolean(), server_default=sa.text("false"), nullable=False),
     )
 
 
@@ -60,6 +64,16 @@ _INDEXES: tuple[tuple[str, list, str], ...] = (
         "ix_jobs_queue_callback_token",
         ["completed_at"],
         "lane IS NOT NULL AND payload ? 'callback_token_encrypted'",
+    ),
+    (
+        "ix_jobs_queue_vector_removal",
+        ["id"],
+        "vector_removal_pending",
+    ),
+    (
+        "ix_jobs_queue_unfinished_partition",
+        ["partition"],
+        "lane IS NOT NULL AND status IN ('QUEUED', 'SERIALIZING')",
     ),
 )
 

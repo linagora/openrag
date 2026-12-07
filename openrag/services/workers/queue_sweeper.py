@@ -8,7 +8,9 @@ queue with no worker running.
 
 The poison callbacks of a round are sent after its transaction commits, outside
 the lock, each in its own task: a slow or dead callback target can't hold the
-lock or delay the next round (R22).
+lock or delay the next round (R22). So are the chunk removals of jobs that ended
+with no later run (section 4): the settle records them, and the sweeper retries
+each until Milvus confirms it, one removal task at a time.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ from typing import Any
 
 from core.ports.job_repo import JobRepository, QueueSweepResult
 from core.utils.logging import get_logger
+from services.workers.stages.store import job_vector_filter
 
 logger = get_logger()
 
@@ -69,6 +72,7 @@ class QueueSweeper:
         interval_seconds: float = SWEEP_INTERVAL_SECONDS,
         batch_size: int = 100,
         callback_sender: CallbackSender | None = None,
+        vector_store: Any = None,
     ) -> None:
         if interval_seconds <= 0:
             raise ValueError("The sweeper interval must be positive.")
@@ -77,6 +81,8 @@ class QueueSweeper:
         self._batch_size = batch_size
         self._sender = callback_sender or _default_sender()
         self._sends: set[asyncio.Task[Any]] = set()
+        self._vector_store = vector_store
+        self._removal: asyncio.Task[int] | None = None
 
     async def run_once(self) -> QueueSweepResult:
         """One round. Its callbacks are scheduled, not awaited."""
@@ -85,6 +91,8 @@ class QueueSweeper:
             task = asyncio.create_task(self._send(job_id), name=f"queue-callback-{job_id}")
             self._sends.add(task)
             task.add_done_callback(self._sends.discard)
+        if self._vector_store is not None and (self._removal is None or self._removal.done()):
+            self._removal = asyncio.create_task(self.remove_pending_vectors(), name="queue-vector-removal")
         if result.lock_acquired and (result.reclaimed or result.sent_solo or result.poisoned or result.cancelled):
             logger.info(
                 "Queue sweeper reclaimed expired leases",
@@ -94,6 +102,29 @@ class QueueSweeper:
                 cancelled=result.cancelled,
             )
         return result
+
+    async def remove_pending_vectors(self) -> int:
+        """Remove the chunks of ended jobs the settle recorded; returns how many jobs are done.
+
+        A removal that fails keeps its record for the next round. Every chunk
+        of the job goes: it has ended, uncommitted, and no later run uses its
+        task id.
+        """
+        if self._vector_store is None:
+            return 0
+        done = 0
+        for job_id, partition, file_id in await self._repository.pending_vector_removals(limit=self._batch_size):
+            try:
+                await self._vector_store.delete_by_filter(
+                    job_vector_filter(partition=partition, file_id=file_id, job_id=job_id)
+                )
+            except Exception as exc:  # noqa: BLE001 - kept for the next round
+                logger.warning(
+                    "Queue job's chunks not removed yet; will retry", job_id=job_id, error_type=type(exc).__name__
+                )
+                continue
+            done += await self._repository.complete_vector_removal(job_id)
+        return done
 
     async def _send(self, job_id: str) -> None:
         try:
@@ -112,6 +143,7 @@ class QueueSweeper:
             await asyncio.sleep(self._interval_seconds)
 
     async def drain(self) -> None:
-        """Wait for the callbacks still in flight (each has its own deadline)."""
-        if self._sends:
-            await asyncio.gather(*list(self._sends), return_exceptions=True)
+        """Wait for the callbacks and the chunk removal still in flight."""
+        pending = [*self._sends, *([self._removal] if self._removal is not None else [])]
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)

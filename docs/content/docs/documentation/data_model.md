@@ -230,6 +230,7 @@ UNRELEASED: the columns of the Postgres queue (IDX_03). A Ray job has `lane = NU
 | `error_code`     | String (nullable) | The public failure code the callback carries (`dependency_unavailable`, `poison`, `parse_timeout`, ...); also `cancelled`, `superseded`, `deleted` |
 | `lease_owner`, `lease_expires_at`, `heartbeat_at` | String, DateTime (tz) (nullable) | The worker holding the running attempt, and its lease |
 | `claimed_at`     | DateTime (tz, nullable) | The last claim; a partition's turn in the claim's fair order |
+| `vector_removal_pending` | Boolean | The job ended `FAILED` or `CANCELLED` after running, and its chunks are still to remove; the sweeper retries the removal until it is done |
 | `cancel_requested` | Boolean | Set by a cancel; a running attempt stops at its next stage boundary |
 | `available_at`   | DateTime (tz) | Earliest claim, retry backoff included |
 | `priority`       | Small Integer | Higher first |
@@ -251,7 +252,7 @@ UNRELEASED: the columns of the Postgres queue (IDX_03). A Ray job has `lane = NU
 - A terminal row never reopens: once `COMPLETED`, `FAILED` or `CANCELLED`, later writes cannot change its `status`, `error` or `completed_at`
 - At startup and every 2 minutes, a non-terminal row whose task the `TaskStateManager` no longer knows, and that has not been updated for 5 minutes, is marked `FAILED` as interrupted by a restart
 - Terminal rows are deleted 30 days after they settle
-- UNRELEASED, queue jobs: a claim moves `QUEUED` to `SERIALIZING` in a fair order between partitions; a worker settles with its fencing token `(id, attempt, lease_owner)`, in the transaction that releases the file's fence, quota slot and content claim. A sweeper in every API process returns an expired lease to the queue, charging it only to a solo run, and fails a job as `poison` at `max_attempts`
+- UNRELEASED, queue jobs: a claim moves `QUEUED` to `SERIALIZING` in a fair order between partitions; a worker settles with its fencing token `(id, attempt, lease_owner)`, in the transaction that releases the file's fence, quota slot and content claim. A sweeper in every API process returns an expired lease to the queue, charging it only to a solo run, and fails a job as `poison` at `max_attempts`. A job whose catalog commit happened (`files.indexed_by_job`) only ends `COMPLETED`: a failure after the commit is retried, uncharged, until the steps left are done
 
 Queue endpoints merge these rows with the live `TaskStateManager` state; while a task is still in memory, the live state wins.
 

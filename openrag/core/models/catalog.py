@@ -178,6 +178,7 @@ class IndexationJob(BaseModel):
     run_alone: bool = False
     error_code: str | None = None
     claimed_at: datetime | None = None
+    vector_removal_pending: bool = False
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime | None = None
     started_at: datetime | None = None

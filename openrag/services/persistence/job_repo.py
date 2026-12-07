@@ -54,7 +54,7 @@ _COLUMNS = (
     "id, partition, file_id, filename, user_id, status, error, error_reason, degraded_stages, stage_tracking_version, "
     "created_at, updated_at, started_at, completed_at, lane, object_key, attempt, max_attempts, "
     "lease_owner, lease_expires_at, heartbeat_at, cancel_requested, available_at, priority, superseded_by, "
-    "failures, first_failed_at, run_alone, error_code, claimed_at"
+    "failures, first_failed_at, run_alone, error_code, claimed_at, vector_removal_pending"
 )
 _QUALIFIED_COLUMNS = ", ".join(f"jobs.{column}" for column in _COLUMNS.split(", "))
 _TERMINAL_STATUSES = sorted(state.value for state in TERMINAL_TASK_STATES)
@@ -894,6 +894,20 @@ class PgJobRepository(JobRepository):
         )
         return fence, slot, claims
 
+    @staticmethod
+    async def _committed_by(connection: asyncpg.Connection, partition: str, file_id: str | None, job_id: str) -> bool:
+        """Whether the job's catalog commit happened: its row names the job (section 1, I8)."""
+        if file_id is None:
+            return False
+        return bool(
+            await connection.fetchval(
+                "SELECT 1 FROM files WHERE partition_name = $1 AND file_id = $2 AND indexed_by_job = $3",
+                partition,
+                file_id,
+                job_id,
+            )
+        )
+
     async def _end_job(
         self,
         connection: asyncpg.Connection,
@@ -912,6 +926,12 @@ class PgJobRepository(JobRepository):
         sweeper passes ``None`` and has checked the expired lease under its
         own row lock. A ``CANCELLED`` job sends no callback, so its token goes
         now; a ``FAILED`` or ``COMPLETED`` one keeps it for its sender.
+
+        A job that ends ``FAILED`` or ``CANCELLED`` after running has no later
+        run to remove its chunks (section 4). Milvus is outside this
+        transaction, so the end records the removal (``vector_removal_pending``)
+        and the sweeper retries it until done: a crash in between leaves the
+        record, not orphan chunks.
         """
         attempt, owner = token_guard if token_guard is not None else (None, None)
         row = await connection.fetchrow(
@@ -920,6 +940,7 @@ class PgJobRepository(JobRepository):
                SET status = $2::text, error = $3, error_reason = $4, error_code = $5,
                    failures = failures + $6::integer, run_alone = false,
                    lease_expires_at = NULL, heartbeat_at = NULL,
+                   vector_removal_pending = $2::text <> 'COMPLETED' AND attempt > 0,
                    payload = CASE WHEN $2::text = 'CANCELLED' THEN payload - 'callback_token_encrypted' ELSE payload END,
                    completed_at = clock_timestamp(), updated_at = clock_timestamp()
              WHERE id = $1 AND status = 'SERIALIZING' AND lane IS NOT NULL
@@ -951,7 +972,11 @@ class PgJobRepository(JobRepository):
             raise ValueError("settle_job ends an attempt COMPLETED or CANCELLED; failures go through fail_job.")
         completed = status is DocumentStatus.COMPLETED
         async with self.pool.acquire() as connection, connection.transaction():
-            if await self._lock_queue_file(connection, job_id) is None:
+            located = await self._lock_queue_file(connection, job_id)
+            if located is None:
+                return False
+            if not completed and await self._committed_by(connection, located["partition"], located["file_id"], job_id):
+                # A committed job ends COMPLETED, never CANCELLED (I8, I6).
                 return False
             row = await self._end_job(
                 connection,
@@ -977,7 +1002,8 @@ class PgJobRepository(JobRepository):
         failure: Failure,
     ) -> QueueFailOutcome:
         async with self.pool.acquire() as connection, connection.transaction():
-            if await self._lock_queue_file(connection, job_id) is None:
+            located = await self._lock_queue_file(connection, job_id)
+            if located is None:
                 return "stale"
             row = await connection.fetchrow(
                 """
@@ -1007,13 +1033,31 @@ class PgJobRepository(JobRepository):
                     token_guard=(attempt, owner),
                 )
 
+            now: datetime = row["now"]
+            if await self._committed_by(connection, located["partition"], located["file_id"], job_id):
+                # The commit is the point of no return (I8, P10): whatever its
+                # kind, a failure after it waits with the dependency delay,
+                # uncharged and with no budget, and a cancel is a no-op (I6).
+                # The next attempt finds its commit (R8) and finishes.
+                first_failed_at = row["first_failed_at"] or now
+                await self._requeue(
+                    connection,
+                    job_id=job_id,
+                    error=error,
+                    error_reason=error_reason,
+                    error_code=failure.error_code,
+                    charge=False,
+                    first_failed_at=first_failed_at,
+                    run_alone=row["run_alone"],
+                    available_at=now + timedelta(seconds=_dependency_delay((now - first_failed_at).total_seconds())),
+                )
+                return "requeued"
             if row["cancel_requested"]:
                 # Cancel before commit wins (I6): a lost fence, or any failure
                 # once a cancel was asked, ends the job CANCELLED, uncharged.
                 await end(DocumentStatus.CANCELLED, CANCELLED_CODE, charge=False)
                 return "cancelled"
 
-            now: datetime = row["now"]
             failures: int = row["failures"]
             kind = failure.kind
             if kind == "dependency":
@@ -1104,7 +1148,8 @@ class PgJobRepository(JobRepository):
 
     async def give_back_job(self, *, job_id: str, attempt: int, owner: str) -> bool:
         async with self.pool.acquire() as connection, connection.transaction():
-            if await self._lock_queue_file(connection, job_id) is None:
+            located = await self._lock_queue_file(connection, job_id)
+            if located is None:
                 return False
             row = await connection.fetchrow(
                 """
@@ -1121,7 +1166,9 @@ class PgJobRepository(JobRepository):
             )
             if row is None:
                 return False
-            if row["cancel_requested"]:
+            if row["cancel_requested"] and not await self._committed_by(
+                connection, located["partition"], located["file_id"], job_id
+            ):
                 await self._end_job(
                     connection,
                     job_id=job_id,
@@ -1151,7 +1198,7 @@ class PgJobRepository(JobRepository):
     async def sweep_queue(self, *, batch_size: int = 100, retention_days: int = 30) -> QueueSweepResult:
         if batch_size <= 0:
             raise ValueError("Queue sweep batch_size must be positive.")
-        reclaimed = sent_solo = cancelled = 0
+        reclaimed = sent_solo = cancelled = committed = 0
         poisoned: list[str] = []
         async with self.pool.acquire() as connection, connection.transaction():
             if not await connection.fetchval("SELECT pg_try_advisory_xact_lock($1)", _SWEEPER_LOCK_KEY):
@@ -1177,6 +1224,8 @@ class PgJobRepository(JobRepository):
                     poisoned.append(candidate["id"])
                 elif outcome == "cancelled":
                     cancelled += 1
+                elif outcome == "committed":
+                    committed += 1
 
             released_slots = released_fences = released_claims = 0
             # I5's repair: a settle that died between its writes, a crash in an
@@ -1261,6 +1310,7 @@ class PgJobRepository(JobRepository):
             sent_solo=sent_solo,
             poisoned=tuple(poisoned),
             cancelled=cancelled,
+            committed=committed,
             released_slots=released_slots,
             released_fences=released_fences,
             released_claims=released_claims,
@@ -1325,6 +1375,32 @@ class PgJobRepository(JobRepository):
                 token_guard=None,
             )
 
+        if not partition_gone and await self._committed_by(
+            connection, candidate["partition"], candidate["file_id"], row["id"]
+        ):
+            # A committed job is never charged nor poisoned, solo or not, and a
+            # cancel after its commit is a no-op (I8); the next attempt finishes
+            # what is left (R8). A shared crash goes back at once, as T8 does;
+            # a solo one, which only this job can have caused, waits with the
+            # dependency delay instead of the backoff a charge would bring.
+            first_failed_at = row["first_failed_at"]
+            available_at = row["now"]
+            if row["run_alone"]:
+                first_failed_at = first_failed_at or row["now"]
+                waited = (row["now"] - first_failed_at).total_seconds()
+                available_at = row["now"] + timedelta(seconds=_dependency_delay(waited))
+            await self._requeue(
+                connection,
+                job_id=row["id"],
+                error=row["error"],
+                error_reason=row["error_reason"],
+                error_code=row["error_code"],
+                charge=False,
+                first_failed_at=first_failed_at,
+                run_alone=True,
+                available_at=available_at,
+            )
+            return "committed"
         if row["cancel_requested"]:
             await end(DocumentStatus.CANCELLED, CANCELLED_CODE, charge=False)
             return "cancelled"
@@ -1369,6 +1445,31 @@ class PgJobRepository(JobRepository):
             available_at=row["now"],
         )
         return "solo"
+
+    async def pending_vector_removals(self, *, limit: int = 100) -> list[tuple[str, str, str]]:
+        rows = await self.pool.fetch(
+            """
+            SELECT id, partition, file_id
+              FROM jobs
+             WHERE vector_removal_pending AND lane IS NOT NULL AND file_id IS NOT NULL
+             ORDER BY id
+             LIMIT $1
+            """,
+            limit,
+        )
+        return [(row["id"], row["partition"], row["file_id"]) for row in rows]
+
+    async def complete_vector_removal(self, job_id: str) -> bool:
+        done = await self.pool.fetchval(
+            """
+            UPDATE jobs SET vector_removal_pending = false
+             WHERE id = $1 AND vector_removal_pending AND status = ANY($2::text[])
+            RETURNING 1
+            """,
+            job_id,
+            _TERMINAL_STATUSES,
+        )
+        return done is not None
 
     async def get_queue_callback(self, job_id: str) -> QueueCallback | None:
         row = await self.pool.fetchrow(

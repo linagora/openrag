@@ -277,7 +277,9 @@ class ServiceContainer:
         try:
             from services.workers.queue_sweeper import QueueSweeper
 
-            self._queue_sweeper = QueueSweeper(self.job_repo)
+            # The vector store removes the chunks of jobs that ended with no
+            # later run; without one the records wait for a process that has.
+            self._queue_sweeper = QueueSweeper(self.job_repo, vector_store=self._vector_store)
             self._queue_sweeper_task = asyncio.create_task(self._queue_sweeper.run_forever(), name="queue-sweeper")
         except Exception:
             logger.exception("Queue sweeper not started; expired queue leases wait for another process")

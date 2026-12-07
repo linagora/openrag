@@ -30,8 +30,10 @@ RECOVERY_INDEXES = {
     "ix_jobs_queue_partition_turn",
     "ix_jobs_queue_running_partition",
     "ix_jobs_queue_callback_token",
+    "ix_jobs_queue_vector_removal",
+    "ix_jobs_queue_unfinished_partition",
 }
-RECOVERY_COLUMNS = {"failures", "first_failed_at", "run_alone", "error_code", "claimed_at"}
+RECOVERY_COLUMNS = {"failures", "first_failed_at", "run_alone", "error_code", "claimed_at", "vector_removal_pending"}
 
 
 @pytest_asyncio.fixture(loop_scope="session")
@@ -324,6 +326,7 @@ async def test_recovery_migration_upgrades_downgrades_and_upgrades_again(migrati
             assert "ix_jobs_queue_user_claim" not in indexes
             row = await conn.fetchrow("SELECT attempt, failures, run_alone, error_code FROM jobs WHERE id = 'kept'")
             assert tuple(row) == (2, 0, False, None)
+            assert not await conn.fetchval("SELECT vector_removal_pending FROM jobs WHERE id = 'kept'")
 
             await asyncio.to_thread(command.downgrade, cfg, RECOVERY_PREVIOUS)
             assert await _job_columns(conn) == set()

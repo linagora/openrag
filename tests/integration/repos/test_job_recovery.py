@@ -964,3 +964,223 @@ async def test_r17e_a_claim_of_three_prefers_a_partition_it_has_not_picked(postg
 
     claimed = await _claim(postgres_store, limit=3)
     assert [job.partition for job in claimed] == ["pa", "pb", "pc"]
+
+
+# --- A committed job always completes (I8, P10) ------------------------------
+
+
+async def test_r32_a_committed_job_survives_every_kind_of_failure(postgres_store, submission, callback_key):
+    """R32: never FAILED, failures 0, then COMPLETED with one success callback (I8)."""
+    job = await _enqueue(postgres_store, submission, callback=True, max_attempts=1)
+    [first] = await _claim(postgres_store)
+    assert await _commit(postgres_store, first)
+
+    failures = [
+        VDBUnavailableError("rate limit"),
+        PostgresError("deadlock"),
+        ParseTimeoutError("parse timed out"),
+        ChunkTimeoutError("marker child limit"),
+        RuntimeError("a post-commit step broke"),
+    ]
+    running = first
+    for exc in failures:
+        failure = _RETRYABLE if isinstance(exc, PostgresError) else classify_failure(exc)
+        outcome = await postgres_store.job_repo.fail_job(
+            job_id=job.id,
+            attempt=running.attempt,
+            owner="worker-a",
+            error=str(exc),
+            error_reason=f"{type(exc).__name__}: {exc}",
+            failure=failure,
+        )
+        assert outcome == "requeued"
+        row = await _row(postgres_store, job.id)
+        assert (row["status"], row["failures"]) == ("QUEUED", 0)
+        await _make_due(postgres_store, job.id)
+        [running] = await _claim(postgres_store)
+    # Its worker dies, alone: still uncharged, never poisoned.
+    await postgres_store.pool.execute("UPDATE jobs SET run_alone = true WHERE id = $1", job.id)
+    await _expire(postgres_store, job.id)
+    assert (await _sweep(postgres_store)).committed == 1
+    row = await _row(postgres_store, job.id)
+    assert (row["status"], row["failures"]) == ("QUEUED", 0)
+
+    await _make_due(postgres_store, job.id)
+    [last] = await _claim(postgres_store)
+    assert await postgres_store.document_repo.get_indexed_by_job(job.file_id, PARTITION) == job.id
+    assert await postgres_store.job_repo.settle_job(
+        job_id=job.id, attempt=last.attempt, owner="worker-a", status=DocumentStatus.COMPLETED
+    )
+    sender = _Sender()
+    assert await send_queue_callback(postgres_store.job_repo, job.id, sender)
+    assert [call["status"] for call in sender.calls] == ["success"]
+    row = await _row(postgres_store, job.id)
+    assert (row["status"], row["failures"], row["error_code"]) == ("COMPLETED", 0, None)
+
+
+async def test_r33_a_post_commit_step_that_always_fails_never_fails_the_job(postgres_store, submission):
+    """R33: retried with the dependency delay and no budget (I8)."""
+    repository = PgJobRepository(lambda: postgres_store.pool, dependency_retry_budget_seconds=1)
+    job = await _enqueue(postgres_store, submission, max_attempts=1)
+    [running] = await _claim(postgres_store)
+    assert await _commit(postgres_store, running)
+    for _ in range(5):
+        await postgres_store.pool.execute(
+            "UPDATE jobs SET first_failed_at = clock_timestamp() - interval '1 day' WHERE id = $1 AND first_failed_at IS NOT NULL",
+            job.id,
+        )
+        outcome = await repository.fail_job(
+            job_id=job.id,
+            attempt=running.attempt,
+            owner="worker-a",
+            error="Traceback ...",
+            error_reason="RuntimeError: topic tags",
+            failure=classify_failure(RuntimeError("topic tags")),
+        )
+        assert outcome == "requeued"
+        row = await _row(postgres_store, job.id)
+        assert (row["status"], row["failures"]) == ("QUEUED", 0)
+        assert (row["available_at"] - row["now"]).total_seconds() >= 0.8 * 30 - 1
+        await _make_due(postgres_store, job.id)
+        [running] = await _claim(postgres_store)
+
+
+async def test_a_committed_job_is_not_cancelled(postgres_store, submission):
+    """I8 and I6: a cancel after the commit, seen by the worker or the sweeper, is a no-op."""
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    assert await _commit(postgres_store, running)
+    await postgres_store.pool.execute("UPDATE jobs SET cancel_requested = true WHERE id = $1", job.id)
+
+    assert not await postgres_store.job_repo.settle_job(
+        job_id=job.id, attempt=running.attempt, owner="worker-a", status=DocumentStatus.CANCELLED
+    )
+    assert await _fail(postgres_store, running, FileFenceLostError(job.file_id, PARTITION)) == "requeued"
+    [again] = await _claim(postgres_store) or [None]
+    assert again is None  # a cancel requested keeps it out of the claim
+    await postgres_store.pool.execute("UPDATE jobs SET cancel_requested = false WHERE id = $1", job.id)
+    await _make_due(postgres_store, job.id)
+    [again] = await _claim(postgres_store)
+    await postgres_store.pool.execute("UPDATE jobs SET cancel_requested = true WHERE id = $1", job.id)
+    assert await postgres_store.job_repo.give_back_job(job_id=job.id, attempt=again.attempt, owner="worker-a")
+    assert (await _row(postgres_store, job.id))["status"] == "QUEUED"
+    await postgres_store.pool.execute("UPDATE jobs SET cancel_requested = false WHERE id = $1", job.id)
+    [again] = await _claim(postgres_store)
+    await postgres_store.pool.execute("UPDATE jobs SET cancel_requested = true WHERE id = $1", job.id)
+    await _expire(postgres_store, job.id)
+    assert (await _sweep(postgres_store)).committed == 1
+    assert (await _row(postgres_store, job.id))["status"] == "QUEUED"
+
+
+# --- Solo runs, explicitly (section 1) ---------------------------------------
+
+
+async def test_r12f_an_idle_claim_of_one_job_is_not_solo(postgres_store, submission):
+    """R12f: run_alone stays false; the worker claims again; neither crash is charged."""
+    first = await _enqueue(postgres_store, submission, 1)
+    second = await _enqueue(postgres_store, submission, 2)
+    [one] = await _claim(postgres_store, limit=1)
+    assert not one.run_alone
+    [two] = await _claim(postgres_store, limit=1)
+    assert {one.id, two.id} == {first.id, second.id} and not two.run_alone
+
+    await _expire(postgres_store, first.id, second.id)
+    result = await _sweep(postgres_store)
+
+    assert (result.reclaimed, result.sent_solo) == (0, 2)
+    for job in (first, second):
+        assert (await _row(postgres_store, job.id))["failures"] == 0
+
+
+async def test_r23a_a_worker_running_a_solo_job_claims_nothing(postgres_store, submission):
+    """R23a."""
+    solo = await _enqueue(postgres_store, submission, "solo")
+    await postgres_store.pool.execute("UPDATE jobs SET run_alone = true WHERE id = $1", solo.id)
+    [taken] = await _claim(postgres_store, limit=4)
+    assert taken.id == solo.id
+    for index in range(3):
+        await _enqueue(postgres_store, submission, f"queued-{index}")
+
+    assert await _claim(postgres_store, limit=4) == []
+    assert len(await _claim(postgres_store, owner="worker-b", limit=4)) == 3
+
+
+# --- The sweeper removes the chunks of a job it ends (section 4) --------------
+
+
+class _VectorStore:
+    def __init__(self, *, fail: bool = False) -> None:
+        self.fail = fail
+        self.removed: list[dict] = []
+
+    async def delete_by_filter(self, filters: dict) -> int:
+        if self.fail:
+            raise ConnectionResetError("milvus went away")
+        self.removed.append(filters)
+        return 1
+
+
+async def _pending_removal(store, job_id: str) -> bool:
+    return await store.pool.fetchval("SELECT vector_removal_pending FROM jobs WHERE id = $1", job_id)
+
+
+async def test_r12g_a_job_the_sweeper_ends_has_its_chunks_removed_next_round(postgres_store, submission):
+    """R12g (I3, I5): poison and cancel record the removal; a dead sweeper leaves the record."""
+    poisoned = await _enqueue(postgres_store, submission, "poisoned")
+    cancelled = await _enqueue(postgres_store, submission, "cancelled")
+    await postgres_store.pool.execute("UPDATE jobs SET run_alone = true, failures = 2 WHERE id = $1", poisoned.id)
+    [solo] = await _claim(postgres_store, owner="solo-worker")
+    [other] = await _claim(postgres_store, owner="other-worker")
+    assert {solo.id, other.id} == {poisoned.id, cancelled.id}
+    await postgres_store.pool.execute("UPDATE jobs SET cancel_requested = true WHERE id = $1", cancelled.id)
+    await _expire(postgres_store, poisoned.id, cancelled.id)
+
+    # The round settles both, then its process dies before any removal.
+    result = await _sweep(postgres_store)
+    assert result.poisoned == (poisoned.id,) and result.cancelled == 1
+    assert await _pending_removal(postgres_store, poisoned.id)
+    assert await _pending_removal(postgres_store, cancelled.id)
+
+    down = _VectorStore(fail=True)
+    assert await QueueSweeper(postgres_store.job_repo, vector_store=down).remove_pending_vectors() == 0
+    assert await _pending_removal(postgres_store, poisoned.id)
+
+    store = _VectorStore()
+    sweeper = QueueSweeper(postgres_store.job_repo, vector_store=store, callback_sender=_Sender())
+    await sweeper.run_once()
+    await sweeper.drain()
+    assert sorted(found["_openrag_indexing_task_id"] for found in store.removed) == sorted([poisoned.id, cancelled.id])
+    for found in store.removed:
+        assert found["partition"] == PARTITION and "_openrag_indexing_attempt" not in found
+    assert not await _pending_removal(postgres_store, poisoned.id)
+    assert not await _pending_removal(postgres_store, cancelled.id)
+
+
+async def test_only_a_job_that_ran_and_did_not_complete_records_a_removal(postgres_store, submission):
+    failed = await _enqueue(postgres_store, submission, "failed")
+    completed = await _enqueue(postgres_store, submission, "completed")
+    claimed = {job.id: job for job in await _claim(postgres_store, limit=2)}
+
+    assert await _fail(postgres_store, claimed[failed.id], ValueError("bad file")) == "failed"
+    assert await postgres_store.job_repo.settle_job(
+        job_id=completed.id, attempt=claimed[completed.id].attempt, owner="worker-a", status=DocumentStatus.COMPLETED
+    )
+
+    assert await _pending_removal(postgres_store, failed.id)
+    assert not await _pending_removal(postgres_store, completed.id)
+
+
+async def test_r15_a_leftover_slot_is_handed_to_the_waiting_replacement(postgres_store, submission):
+    """R15 (P9): the sweeper hands a first upload's slot on, not back."""
+    first = await _enqueue(postgres_store, submission)
+    await _claim(postgres_store)
+    replace = submission.model_copy(update={"id": "replace", "file_id": first.file_id, "object_key": "uploads/r"})
+    await postgres_store.job_repo.enqueue(replace, default_quota=50, replace=True)
+    assert await _reservations(postgres_store, first.user_id) == 1  # shared with the running upload
+    await postgres_store.pool.execute("UPDATE jobs SET status = 'FAILED' WHERE id = $1", first.id)
+
+    await _sweep(postgres_store)
+
+    holders = [row["id"] for row in await postgres_store.pool.fetch("SELECT id FROM file_quota_reservations")]
+    assert holders == ["replace"]
+    assert await _file_count(postgres_store, first.user_id) == 1
