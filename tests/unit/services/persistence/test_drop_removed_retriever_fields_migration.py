@@ -39,7 +39,7 @@ def test_upgrade_drops_the_four_fields_from_retrieval_presets_only(monkeypatch, 
 
     migration.upgrade()
 
-    sql = fake_op.statements[1]
+    sql = fake_op.statements[2]
     removed = "'{type,llm,hyde_prompt_name,multi_query_prompt_name}'::text[]"
     assert f"SET config = config - {removed}" in sql
     assert "preset_type = 'retrieval'" in sql
@@ -54,9 +54,11 @@ def test_upgrade_deletes_the_removed_presets_no_partition_uses(monkeypatch, migr
 
     migration.upgrade()
 
-    lock, update, delete = fake_op.statements
-    # partitions is locked before pipeline_presets is written, the order a rename takes them in.
-    assert lock == "LOCK TABLE partitions IN SHARE MODE"
+    lock_partitions, lock_presets, update, delete = fake_op.statements
+    # partitions is locked before pipeline_presets, the order a rename takes them in.
+    assert lock_partitions == "LOCK TABLE partitions IN SHARE MODE"
+    # No preset write runs beside the upgrade: an edit of a deleted preset would deadlock with it.
+    assert lock_presets == "LOCK TABLE pipeline_presets IN SHARE ROW EXCLUSIVE MODE"
     assert update.startswith("UPDATE pipeline_presets")
     assert delete.startswith("DELETE FROM pipeline_presets AS preset")
     assert "preset.preset_type = 'retrieval'" in delete
@@ -72,7 +74,8 @@ def test_upgrade_keeps_the_presets_without_a_partitions_table(monkeypatch, migra
 
     migration.upgrade()
 
-    (sql,) = fake_op.statements
+    lock, sql = fake_op.statements
+    assert lock == "LOCK TABLE pipeline_presets IN SHARE ROW EXCLUSIVE MODE"
     assert sql.startswith("UPDATE pipeline_presets")
 
 

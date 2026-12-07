@@ -39,9 +39,14 @@ def upgrade() -> None:
     if delete_presets:
         # The lock is the one PgPresetRepository.delete takes: until this transaction
         # ends, a partition can't be moved onto a preset deleted here. It is taken
-        # before pipeline_presets is written, as a rename takes partitions first: in
-        # the other order, a rename during the upgrade could deadlock with it.
+        # before pipeline_presets, as a rename takes partitions first: in the other
+        # order, a rename during the upgrade could deadlock with it.
         op.execute(sa.text("LOCK TABLE partitions IN SHARE MODE"))
+    # No preset is written until this transaction ends. A preset edit locks its row,
+    # then the configuration revision (the statement trigger on pipeline_presets);
+    # the UPDATE below takes the revision, then the DELETE the rows: an edit of a
+    # deleted preset in between would deadlock with the upgrade. Reads go on.
+    op.execute(sa.text("LOCK TABLE pipeline_presets IN SHARE ROW EXCLUSIVE MODE"))
     removed = "'{" + ",".join(REMOVED_FIELDS) + "}'::text[]"
     # Only the rows that hold one of the fields are written, so running it again changes nothing.
     op.execute(

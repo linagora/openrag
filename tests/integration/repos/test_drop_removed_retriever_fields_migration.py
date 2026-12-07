@@ -12,6 +12,7 @@ import pytest_asyncio
 from alembic import command
 from alembic.config import Config
 from services.persistence.connection import _ALEMBIC_INI, _MIGRATIONS_DIR
+from services.persistence.preset_repo import _UPSERT_PRESET_SQL
 from sqlalchemy import URL
 
 from .conftest import _admin_dsn, _admin_dsn_parts, _connect_admin
@@ -129,3 +130,58 @@ async def test_upgrade_drops_the_removed_fields_and_unused_presets(previous_db):
     assert await _presets(conn) == after
     await asyncio.to_thread(command.upgrade, cfg, REVISION)
     assert await _presets(conn) == after
+
+
+async def _wait_for_lock_waiters(conn: asyncpg.Connection, count: int) -> None:
+    for _ in range(200):
+        waiting = await conn.fetchval(
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'"
+        )
+        if waiting >= count:
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"expected {count} sessions waiting on a lock")
+
+
+async def test_a_preset_edit_during_the_upgrade_does_not_deadlock_it(previous_db):
+    """An edit of a preset the upgrade deletes locks its row, then the configuration
+    revision; the upgrade takes the revision, then the rows. The upgrade must wait for
+    the edit instead."""
+    conn, cfg = previous_db
+    await conn.execute(
+        "INSERT INTO pipeline_presets (name, preset_type, config) VALUES ('hyde', 'retrieval', $1::jsonb)",
+        json.dumps({"top_k": 50}),
+    )
+    # Holds the edit once it has locked its row, before the revision trigger runs.
+    await conn.execute(
+        """
+        CREATE FUNCTION hold_preset_edit() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            PERFORM pg_advisory_xact_lock(1463);
+            RETURN NULL;
+        END;
+        $$
+        """
+    )
+    await conn.execute(
+        "CREATE TRIGGER hold_preset_edit AFTER UPDATE ON pipeline_presets"
+        " FOR EACH ROW WHEN (NEW.name = 'hyde') EXECUTE FUNCTION hold_preset_edit()"
+    )
+    await conn.execute("SELECT pg_advisory_lock(1463)")
+
+    database = await conn.fetchval("SELECT current_database()")
+    editor = await asyncpg.connect(_admin_dsn().rsplit("/", 1)[0] + f"/{database}")
+    try:
+        edit = asyncio.create_task(editor.execute(_UPSERT_PRESET_SQL, "hyde", "retrieval", json.dumps({"top_k": 40})))
+        await _wait_for_lock_waiters(conn, 1)
+        upgrade = asyncio.create_task(asyncio.to_thread(command.upgrade, cfg, REVISION))
+        await _wait_for_lock_waiters(conn, 2)
+        await conn.execute("SELECT pg_advisory_unlock(1463)")
+
+        await asyncio.wait_for(edit, 30)
+        await asyncio.wait_for(upgrade, 30)
+    finally:
+        await editor.close()
+
+    # The edit committed first; the upgrade then deleted the preset, which no partition uses.
+    assert await _presets(conn) == {}
