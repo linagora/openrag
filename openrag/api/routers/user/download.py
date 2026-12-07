@@ -14,7 +14,8 @@ Chainlit's audio and video players seek with ``Range`` requests.
 """
 
 import mimetypes
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, Mapping
+from contextlib import aclosing
 from pathlib import PurePosixPath
 from urllib.parse import quote
 
@@ -27,6 +28,7 @@ from core.utils.object_keys import suffix_of
 from di.providers import get_conversion_service, get_upload_store
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
+from starlette.types import Receive, Scope, Send
 
 logger = get_logger()
 
@@ -71,8 +73,18 @@ async def download_source(
         log.bind(error=str(exc)).warning("The file's original is missing or can't be read.")
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found.") from exc
 
-    filename = _save_as_name(record.get("filename") or PurePosixPath(key).name, info.key)
+    filename = _save_as_name(_catalog_name(record) or PurePosixPath(key).name, info.key)
     return _object_response(store, info, filename, request)
+
+
+def _catalog_name(record: Mapping[str, object]) -> str | None:
+    """The row's ``filename``, if it is a name.
+
+    Not a server key, so a metadata update can set it to any JSON value:
+    a number or a list is no name, and the key's is served instead.
+    """
+    name = record.get("filename")
+    return name if isinstance(name, str) and name else None
 
 
 def _save_as_name(filename: str, key: str) -> str:
@@ -88,7 +100,7 @@ def _save_as_name(filename: str, key: str) -> str:
     return filename
 
 
-def _object_response(store: ObjectStore, info: ObjectInfo, filename: str, request: Request) -> StreamingResponse:
+def _object_response(store: ObjectStore, info: ObjectInfo, filename: str, request: Request) -> "_ObjectResponse":
     """The object, or the one range of it the request asks for, with the download headers.
 
     Served inline (not as an attachment) so browser viewers can render the
@@ -123,7 +135,7 @@ def _object_response(store: ObjectStore, info: ObjectInfo, filename: str, reques
         status_code = status.HTTP_206_PARTIAL_CONTENT
         headers["Content-Range"] = f"bytes {offset}-{offset + length - 1}/{info.size}"
     headers["Content-Length"] = str(length)
-    return StreamingResponse(
+    return _ObjectResponse(
         _read(store, info.key, byte_range),
         status_code=status_code,
         media_type=media_type or "application/octet-stream",
@@ -131,7 +143,23 @@ def _object_response(store: ObjectStore, info: ObjectInfo, filename: str, reques
     )
 
 
-async def _read(store: ObjectStore, key: str, byte_range: ByteRange | None) -> AsyncIterator[bytes]:
+class _ObjectResponse(StreamingResponse):
+    """Closes the object's stream however the response ends.
+
+    Starlette doesn't close the body when the client goes away mid-download,
+    and leaves the open file to whenever the garbage collector finalizes it.
+    """
+
+    def __init__(self, body: AsyncGenerator[bytes, None], **kwargs) -> None:
+        super().__init__(body, **kwargs)
+        self._body = body
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        async with aclosing(self._body):
+            await super().__call__(scope, receive, send)
+
+
+async def _read(store: ObjectStore, key: str, byte_range: ByteRange | None) -> AsyncGenerator[bytes, None]:
     async with store.open_stream(key, byte_range) as chunks:
         async for chunk in chunks:
             yield chunk

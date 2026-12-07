@@ -8,15 +8,18 @@ send to seek.
 from __future__ import annotations
 
 import hashlib
+from contextlib import asynccontextmanager
 
 import pytest
 from api.dependencies.auth import current_user_or_admin_partitions_list
+from api.routers.user.download import _ObjectResponse, _read
 from api.routers.user.download import router as download_router
 from core.utils import object_keys
 from di.providers import get_conversion_service, get_upload_store
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from services.storage.fs_object_store import FsObjectStore
+from starlette.requests import ClientDisconnect
 
 CONTENT = b"%PDF-1.7 0123456789"
 
@@ -254,6 +257,18 @@ async def test_save_as_ends_with_the_type_the_file_is_served_as(store, filename,
     assert disposition.endswith(f'filename="{save_as}"')
 
 
+@pytest.mark.parametrize("filename", [123, ["a.pdf"], {"name": "a.pdf"}, ""])
+async def test_a_filename_that_is_no_name_saves_as_the_key_s_name(store, filename):
+    # A metadata update can set ``filename`` to any JSON value.
+    client = await _file_client(store, filename=filename)
+
+    response = client.get("/static/123")
+
+    assert response.status_code == 200 and response.content == CONTENT
+    assert response.headers["content-disposition"].endswith('.pdf"')
+    assert "filename=" in response.headers["content-disposition"]
+
+
 async def test_a_non_ascii_name_is_sent_encoded(store):
     client = await _file_client(store, filename="rapport été.pdf")
 
@@ -373,3 +388,37 @@ async def test_an_empty_file_is_served(store):
 
     assert response.status_code == 200 and response.content == b""
     assert response.headers["content-length"] == "0"
+
+
+class _TwoChunkStore:
+    def __init__(self):
+        self.closed = False
+
+    @asynccontextmanager
+    async def open_stream(self, key, byte_range=None):
+        async def chunks():
+            yield b"first"
+            yield b"second"
+
+        try:
+            yield chunks()
+        finally:
+            self.closed = True
+
+
+async def test_the_object_s_stream_is_closed_when_the_client_goes_away():
+    store = _TwoChunkStore()
+    response = _ObjectResponse(_read(store, "k", None))
+
+    async def send(message):
+        if message["type"] == "http.response.body":
+            raise OSError("client gone")
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    with pytest.raises(ClientDisconnect):
+        await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
+
+    # Closed now, not when the garbage collector finalizes the suspended read.
+    assert store.closed
