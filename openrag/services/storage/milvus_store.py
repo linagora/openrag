@@ -1421,11 +1421,15 @@ class MilvusVectorStore(VectorStore):
             if limit <= 0:
                 return []
             batch_size = min(batch_size, limit)
+        # The configured VDB timeout bounds each page, as it bounds every other
+        # Milvus call here (the metadata scan below already passes it): without
+        # it, an unreachable Milvus holds the calling thread indefinitely.
         iterator = self._client.query_iterator(
             collection_name=self._collection_name,
             filter=expr,
             batch_size=batch_size,
             output_fields=output_fields,
+            timeout=self._timeout,
         )
         out: list[dict[str, Any]] = []
         try:

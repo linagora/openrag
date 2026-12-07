@@ -249,6 +249,16 @@ async def test_metadata_scan_does_not_spin_when_shutdown_cancels_all_tasks(store
         await consumer
 
 
+async def test_filter_queries_bound_each_page_with_the_configured_timeout(store):
+    iterator = MagicMock()
+    iterator.next.side_effect = [[{"_id": 1}], []]
+    store._client.query_iterator.return_value = iterator
+
+    assert await store.query_ids_by_filter("test_collection", {"partition": "p"}) == ["1"]
+
+    assert store._client.query_iterator.call_args.kwargs["timeout"] == store._timeout
+
+
 async def test_metadata_scan_yields_pages_without_draining_and_closes(store):
     iterator = MagicMock()
     iterator.next.side_effect = [[{"_id": 1, "file_id": "f"}], [{"_id": 2, "file_id": "g"}], []]
