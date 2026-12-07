@@ -26,8 +26,12 @@ products), but it does not add rephrasings of the same question.
 
 The upgrade deletes the retrieval presets named `multiquery` and `hyde`, edited
 or not, unless a partition uses one; to keep an edited one, rename it before
-upgrading. A partition on one keeps it, and it now retrieves like `default`: move
-the partition to `default`, then delete the preset. The upgrade removes `type`,
+upgrading. A partition on one keeps it: the preset no longer expands the query,
+and keeps its other settings (candidate and result limits, similarity threshold,
+reranker), which can differ from `default`'s. Moving the partition to `default`
+gives it `default`'s settings as well, so its results can change by more than the
+expansion: compare the two presets first, or rename this one to keep its settings
+under a name that no longer suggests an expansion. The upgrade removes `type`,
 `llm`, `hyde_prompt_name` and `multi_query_prompt_name` from the stored retrieval
 presets. A downgrade restores neither these fields nor the deleted presets; a
 request that still sends the fields has no effect. `GET /presets/options` no

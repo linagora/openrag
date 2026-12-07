@@ -5,8 +5,9 @@ the two retrievers that were removed; retrieval ignores them. Removing them from
 the stored presets keeps the admin UI and ``GET /presets`` from showing settings
 that do nothing.
 
-The retrieval presets named ``multiquery`` and ``hyde`` then retrieve like
-``default``, so they are deleted, edited or not, unless a partition uses one. One
+The retrieval presets named ``multiquery`` and ``hyde`` then no longer expand the
+query, and their names mislead, so they are deleted, edited or not, unless a
+partition uses one. One
 that a partition uses stays, as ``DELETE /presets`` would refuse it: the partition
 would name a preset that no longer exists.
 
@@ -80,4 +81,4 @@ def _delete_unused_removed_presets() -> None:
 
 
 def downgrade() -> None:
-    """No-op: the removed fields were unused and the deleted presets retrieved like ``default``."""
+    """No-op: the removed fields were unused and the deleted presets no longer expanded the query."""
