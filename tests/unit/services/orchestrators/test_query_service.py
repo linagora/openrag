@@ -24,7 +24,12 @@ from core.models.retrieval_trace import TraceCandidate
 from core.models.workspace import WorkspaceScope
 from core.prompts import EMPTY_CONTEXT_MESSAGE
 from core.retrieval.trace import RetrievalDiagnosticsContext, RetrievalTraceBuilder
-from core.utils.exceptions import ContextWindowExceededError, WorkspaceNotFoundError
+from core.utils.exceptions import (
+    ContextWindowExceededError,
+    InferenceConnectionError,
+    InferenceError,
+    WorkspaceNotFoundError,
+)
 from services.orchestrators.query_service import QueryService
 
 # Real prompt-template config (dir + key->filename mapping) so QueryService
@@ -2239,6 +2244,52 @@ async def test_empty_response_retry_failure_returns_fallback_and_marks_truncatio
 
     assert answer == "I'm here if you'd like to continue."
     assert extra["truncated"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("preamble", "exc", "level"),
+    [
+        # The retry refused before its first chunk ("retry failed").
+        (False, InferenceError("LLM streaming error (503)", status_code=503), "ERROR"),
+        (False, InferenceError("LLM streaming error (401)", status_code=401), "ERROR"),
+        (False, InferenceError("LLM streaming error (400)", status_code=400), "WARNING"),
+        (False, InferenceError("LLM streaming error (503)", status_code=503, caller_shaped=True), "WARNING"),
+        # The retry broke off after its role preamble ("Answer truncated").
+        (True, InferenceConnectionError("stream broke off"), "ERROR"),
+        (True, InferenceConnectionError("stream broke off", caller_shaped=True), "WARNING"),
+    ],
+    ids=["503", "401", "400", "caller-503", "drop-after-preamble", "caller-drop-after-preamble"],
+)
+async def test_empty_response_retry_failure_logs_at_the_level_of_its_cause(preamble, exc, level):
+    """A provider failing on the retry is an ERROR, before or after its first
+    chunk, though the caller still gets the fallback answer."""
+    from loguru import logger
+
+    contextualizer_result = json.dumps({"intent": "gratitude", "requires_retrieval": False, "query_list": []})
+    empty_stream = ['data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n', "data: [DONE]\n\n"]
+    retry_stream = (['data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n'] if preamble else []) + [exc]
+    llm = FakeLLM(chat_responses=[contextualizer_result], stream_sequences=[empty_stream, retry_stream])
+    svc = _svc(mode="ChatBotRag", llm=llm)
+
+    levels: list[str] = []
+    sink_id = logger.add(
+        lambda m: levels.append(m.record["level"].name),
+        level="WARNING",
+        filter=lambda r: "retry failed" in r["message"] or "Answer truncated" in r["message"],
+    )
+    try:
+        async for _ in svc.chat_stream(
+            partitions=["p"],
+            payload={"messages": [{"role": "user", "content": "ok"}], "metadata": {}},
+            prepare_sources=lambda docs, web: [],
+            model_name="m",
+        ):
+            pass
+    finally:
+        logger.remove(sink_id)
+
+    assert levels == [level]
 
 
 @pytest.mark.asyncio

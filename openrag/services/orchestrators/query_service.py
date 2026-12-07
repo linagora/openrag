@@ -1569,7 +1569,9 @@ class QueryService:
                 retry_chunk = await llm.chat(_empty_response_retry_messages(payload["messages"]), **_sampling(payload))
             except Exception as exc:
                 retry_failed = True
-                logger.warning("Empty-response retry failed; returning a short fallback", error=str(exc))
+                logger.opt(exception=exc).log(
+                    _retry_failure_level(exc), "Empty-response retry failed; returning a short fallback", error=str(exc)
+                )
             else:
                 retry_chunk["model"] = model_name
                 retry_content = retry_chunk.get("choices", [{}])[0].get("message", {}).get("content", "") or ""
@@ -1817,6 +1819,19 @@ def _fallback_stream_lines(template, fallback_text: str, extra: dict, model_name
     yield "data: [DONE]\n\n"
 
 
+def _retry_failure_level(exc: BaseException) -> str:
+    """ERROR when the provider failed, as when the retry dies after its first
+    chunk ("Answer truncated"); WARNING when it refused the call or the endpoint
+    was the caller's own. The fallback answer does not make a failure less of one."""
+    if getattr(exc, "caller_shaped", False):
+        return "WARNING"
+    status = getattr(exc, "status_code", None)
+    # A provider's 401/403 is OpenRag's key refused: a failure, like a 5xx.
+    if isinstance(status, int) and 400 <= status < 500 and status not in (401, 403):
+        return "WARNING"
+    return "ERROR"
+
+
 async def _retry_empty_response_stream(
     initial_stream,
     retry_stream_factory,
@@ -1888,7 +1903,11 @@ async def _retry_empty_response_stream(
         except Exception as exc:
             if answer_started or attempt == 0:
                 raise
-            logger.warning("Empty-response stream retry failed; returning a short fallback", error=str(exc))
+            logger.opt(exception=exc).log(
+                _retry_failure_level(exc),
+                "Empty-response stream retry failed; returning a short fallback",
+                error=str(exc),
+            )
             fallback_extra = {**extra, "truncated": True}
             for fallback_line in _fallback_stream_lines(template, fallback_text, fallback_extra, model_name):
                 yield fallback_line
