@@ -267,9 +267,16 @@ class FsObjectStore(ObjectStore):
 
     def _confine(self, key: str, path: Path) -> None:
         try:
+            # Strict first: from Python 3.13 the lenient form returns a
+            # symlink loop's path instead of raising, as it did before.
+            resolved = path.resolve(strict=True)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise
+            # Not there (yet), or under a file: what the lenient form gives.
             resolved = path.resolve()
         except RuntimeError as exc:
-            # A symlink loop, as Python 3.12 reports it.
+            # A symlink loop, as Python 3.12 reports it; 3.13 raises ELOOP.
             raise OSError(errno.ELOOP, os.strerror(errno.ELOOP)) from exc
         if resolved == self._root or not resolved.is_relative_to(self._root):
             logger.bind(key=key).warning("An object path resolves outside the store's root.")
