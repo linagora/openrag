@@ -173,3 +173,26 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Why:** a single account can submit many partitions, so user fairness does not protect the actual workload boundary. The `claimed_at` turn and partition indexes are supplied by the additive 3b-2 migration. Measurements are only meaningful at the final 3b head and must record corpus size, claim limit, concurrency, think time, PostgreSQL version, and window sizes.
 - **Rejected:** restoring per-user claim order, making the 50-claimer result an unconditional 20 ms gate, or retaining stale measurements from the pre-partition algorithm.
 - **Impact:** the benchmark remains a required follow-up at the final 3b head; this PR records the conditions and does not claim unobserved results.
+
+**Measured 2026-12-07, at the final integrated 3b head** (`4528bc727`, the adapter audit on #1560 on #1540; the claim's code is #1540's), with `tests/load/claim_benchmark.py`: PostgreSQL 15.19, 200 partitions, 300 running jobs, 2000 settled claims (so partitions have turns), 300 timed claims for one claimer after 20 warm-up claims, 20 claims per claimer process for 50 processes starting together. Every claimed job is put back in the queue after its claim, outside the timed call.
+
+| Queued | Claim of | Claimers | Think time | p50 | p95 | p99 | Duplicates | Errors | Target | Met |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 10k | 1 | 1 | none | 12.34 ms | 14.61 ms | 20.91 ms | 0 | 0 | < 20 ms | yes |
+| 10k | 1 | 50 | none | 44.58 ms | 141.11 ms | 213.96 ms | 0 | 0 | < 250 ms | yes |
+| 10k | 1 | 50 | 0-2 s | 29.37 ms | 53.19 ms | 190.99 ms | 0 | 0 | < 250 ms | yes |
+| 10k | 4 | 1 | none | 17.94 ms | 28.41 ms | 37.95 ms | 0 | 0 | < 20 ms | **no** |
+| 10k | 4 | 50 | none | 181.18 ms | 366.36 ms | 480.97 ms | 0 | 0 | < 250 ms | **no** |
+| 10k | 4 | 50 | 0-2 s | 42.73 ms | 112.87 ms | 449.49 ms | 0 | 0 | < 250 ms | yes |
+| 100k | 1 | 1 | none | 11.39 ms | 21.47 ms | 25.33 ms | 0 | 0 | < 20 ms | **no** |
+| 100k | 1 | 50 | none | 40.0 ms | 139.98 ms | 233.91 ms | 0 | 0 | < 250 ms | yes |
+| 100k | 1 | 50 | 0-2 s | 26.24 ms | 48.54 ms | 177.49 ms | 0 | 0 | < 250 ms | yes |
+| 100k | 4 | 1 | none | 17.84 ms | 28.63 ms | 34.18 ms | 0 | 0 | < 20 ms | **no** |
+| 100k | 4 | 50 | none | 187.24 ms | 387.2 ms | 462.09 ms | 0 | 0 | < 250 ms | **no** |
+| 100k | 4 | 50 | 0-2 s | 36.2 ms | 89.28 ms | 400.79 ms | 0 | 0 | < 250 ms | yes |
+
+- **No job was claimed twice and no claim failed** in any run: the correctness half of the gate holds.
+- **Claims of 1 meet the latency targets**, except one claimer at 100k: 21.5 ms at p95, 18.4 ms in the previous full run at the same commit. That is borderline, not a clear pass.
+- **Claims of 4 miss the latency targets** back to back: about 28 ms at p95 for one claimer, about 370 ms for 50. Each claimed job costs about five round trips (its fence's creation, the claim statement, the partition's lock), so a claim of 4 costs about four times a claim of 1. With a 0-2 s think time, 50 claimers of 4 stay under 250 ms.
+- **Open, required for 3b's completion:** bring claims of 4 under the targets, or confirm that claims of 4 are judged with think time, as a worker fills its free slots. The likely fix is claiming the chosen candidates in one statement instead of one per job.
+
