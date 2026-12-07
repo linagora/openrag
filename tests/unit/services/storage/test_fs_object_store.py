@@ -6,7 +6,9 @@ import os
 import threading
 from pathlib import Path
 
+import anyio
 import pytest
+from core.utils import cancellation
 from core.utils import object_keys as keys
 from core.utils.exceptions import ObjectNotFoundError, ObjectStoreError
 from object_store_conformance import ObjectStoreConformance, StreamFailed, failing, original, read_all
@@ -327,6 +329,37 @@ async def test_a_call_cancelled_while_its_thread_acquires_releases_what_it_got(
     with pytest.raises(asyncio.CancelledError):
         await task
     assert released(gate.result)
+
+
+async def test_a_call_under_an_expired_anyio_scope_waits_for_its_thread_without_spinning(
+    store, root, monkeypatch, make_gate
+):
+    # An anyio scope (MCP tool calls run in them) cancels a waiting task on
+    # every pass of the event loop: each one used to wake the wait for the
+    # thread, a loop that took a core for as long as the thread ran.
+    key = original()
+    await store.put_bytes(key, b"x")
+    gate = make_gate(store._delete)
+    monkeypatch.setattr(store, "_delete", gate)
+    waits = []
+    shield = asyncio.shield
+    monkeypatch.setattr(cancellation.asyncio, "shield", lambda job: waits.append(job) or shield(job))
+
+    async def delete():
+        with anyio.move_on_after(0.01) as scope:
+            await store.delete(key)
+            await anyio.sleep(5)  # where the scope's cancel lands
+        return scope
+
+    task = asyncio.create_task(delete())
+    assert await asyncio.to_thread(gate.entered.wait, 5)
+    await asyncio.sleep(0.1)
+    assert not task.done()
+    gate.release.set()
+
+    assert (await task).cancelled_caught
+    assert not root.joinpath(*key.split("/")).exists()
+    assert len(waits) <= 3
 
 
 @pytest.mark.parametrize("ending", ["cancel", "timeout"])

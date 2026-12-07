@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import AsyncIterable
 from types import SimpleNamespace
 
+import anyio
 import pytest
 from core.ports import ObjectStore
 from core.ports import object_store as object_store_module
@@ -185,6 +186,18 @@ async def test_discard_finishes_its_delete_then_passes_its_callers_cancellation_
     with pytest.raises(asyncio.CancelledError):
         await request
     assert store.deleted == ([] if fail else ["uploads/x.pdf"])
+
+
+async def test_discard_under_an_expired_anyio_scope_ends_once_its_delete_has():
+    # MCP tool calls run in anyio scopes, which cancel again on every pass of
+    # the event loop: the wait for the delete must not give in to the second.
+    store = _SlowDeleteStore()
+    asyncio.get_running_loop().call_later(0.1, store.release.set)
+    with anyio.move_on_after(0.01) as scope:
+        await store.discard("uploads/x.pdf")
+        await anyio.sleep(5)  # where the scope's cancel lands
+    assert scope.cancelled_caught
+    assert store.deleted == ["uploads/x.pdf"]
 
 
 async def test_discard_logs_a_failed_delete_instead_of_raising(monkeypatch):

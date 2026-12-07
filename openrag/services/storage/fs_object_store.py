@@ -34,8 +34,9 @@ depending on the filesystem.
 
 Filesystem calls run in threads, which can't be stopped: a cancelled call
 waits for its thread, releases what the thread opened or created for it, then
-raises ``CancelledError``. Once a call is over, nothing still runs for it.
-An error's message names the key and the reason; the path, which is the
+raises ``CancelledError``; under an anyio cancel scope, the call ends and the
+scope cancels its caller at the next await. Once a call is over, nothing still
+runs for it. An error's message names the key and the reason; the path, which is the
 server's, goes to the log only.
 
 ``local_copy`` yields the stored file itself when it has the suffix asked for,
@@ -62,6 +63,7 @@ from typing import IO, Any, TypeVar
 
 from core.ports.object_store import ByteRange, ObjectInfo, ObjectStore, validate_metadata
 from core.utils import consts
+from core.utils.cancellation import wait_out
 from core.utils.exceptions import ObjectNotFoundError, ObjectStoreError
 from core.utils.logging import get_logger
 from core.utils.object_keys import LEGACY, MAX_COMPONENT_BYTES, ORIGINALS, key_for_path, parse_key, validate_suffix
@@ -232,7 +234,7 @@ class FsObjectStore(ObjectStore):
         what the thread opened or created when the cancelled caller won't.
         """
         job = asyncio.ensure_future(asyncio.to_thread(func, *args))
-        cancelled = await _wait_out(job)
+        cancelled = await wait_out(job)
         if cancelled is not None:
             await _settle_cancelled(key, job, release)
             raise cancelled
@@ -474,20 +476,6 @@ def _remove(path: Path) -> None:
     path.unlink(missing_ok=True)
 
 
-async def _wait_out(job: asyncio.Future[Any]) -> asyncio.CancelledError | None:
-    """Wait for ``job`` to end, however often the caller is cancelled; return the first cancel."""
-    cancelled: asyncio.CancelledError | None = None
-    while not job.done():
-        try:
-            await asyncio.shield(job)
-        except asyncio.CancelledError as exc:
-            if not job.cancelled():
-                cancelled = cancelled or exc
-        except BaseException:
-            break  # the job failed: its caller reads the error from it
-    return cancelled
-
-
 async def _settle_cancelled(key: str, job: asyncio.Future[_T], release: Callable[[_T], None] | None) -> None:
     """After a cancel, once the thread is done: release what it acquired, or log how it failed."""
     if job.cancelled():
@@ -499,7 +487,7 @@ async def _settle_cancelled(key: str, job: asyncio.Future[_T], release: Callable
     if release is None:
         return
     cleanup = asyncio.ensure_future(asyncio.to_thread(release, job.result()))
-    await _wait_out(cleanup)
+    await wait_out(cleanup)
     if not cleanup.cancelled() and (error := cleanup.exception()) is not None:
         logger.bind(key=key, error=str(error)).warning("Could not release what a cancelled object store call acquired.")
 
