@@ -93,3 +93,32 @@ async def test_a_failed_round_does_not_stop_the_loop(monkeypatch):
 async def test_the_interval_must_be_positive():
     with pytest.raises(ValueError):
         QueueSweeper(_Repository([]), interval_seconds=0)
+
+
+class _RemovalRepository(_Repository):
+    def __init__(self, results: list[QueueSweepResult | Exception]) -> None:
+        super().__init__(results)
+        self.removal_reads = 0
+
+    async def pending_vector_removals(self, *, limit: int = 100) -> list[tuple[str, str, str]]:
+        self.removal_reads += 1
+        return []
+
+
+class _VectorStore:
+    async def delete_by_filter(self, filters: dict) -> int:
+        return 0
+
+
+async def test_only_the_process_that_won_the_round_removes_chunks():
+    """A process that found the round's lock taken leaves the removals to the one that won it."""
+    repository = _RemovalRepository([QueueSweepResult(lock_acquired=False), QueueSweepResult(lock_acquired=True)])
+    sweeper = QueueSweeper(repository, vector_store=_VectorStore())
+
+    await sweeper.run_once()
+    await sweeper.drain()
+    assert repository.removal_reads == 0
+
+    await sweeper.run_once()
+    await sweeper.drain()
+    assert repository.removal_reads == 1

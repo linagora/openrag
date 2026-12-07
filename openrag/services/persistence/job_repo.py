@@ -1291,8 +1291,10 @@ class PgJobRepository(JobRepository):
             purged = await connection.fetchval(
                 """
                 WITH old AS (
+                    -- A job whose chunk removal is still recorded stays: its row
+                    -- is the only record of the chunks to remove (R12g).
                     SELECT id FROM jobs
-                     WHERE lane IS NOT NULL AND status = ANY($1::text[])
+                     WHERE lane IS NOT NULL AND status = ANY($1::text[]) AND NOT vector_removal_pending
                        AND COALESCE(completed_at, created_at) < clock_timestamp() - make_interval(days => $2)
                      ORDER BY COALESCE(completed_at, created_at)
                      LIMIT $3
@@ -2252,7 +2254,9 @@ class PgJobRepository(JobRepository):
                 DELETE FROM jobs
                 -- Matches ix_jobs_settled_at. A row whose terminal write
                 -- raced a failure has no completed_at and ages out on created_at.
+                -- A queue job whose chunk removal is still recorded stays (R12g).
                 WHERE status = ANY($1::text[]) AND COALESCE(completed_at, created_at) < $2
+                  AND NOT vector_removal_pending
                 RETURNING 1
             )
             SELECT COUNT(*)::int FROM purged
