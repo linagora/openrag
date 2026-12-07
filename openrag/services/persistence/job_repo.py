@@ -40,7 +40,14 @@ from core.models.stage_progress import (
 )
 from core.models.user import FileSlotGrant
 from core.observability.metric_specs import STAGE_VALUES
-from core.ports.job_repo import JobListSnapshot, JobRepository, QueueCallback, QueueFailOutcome, QueueSweepResult
+from core.ports.job_repo import (
+    JobListSnapshot,
+    JobRepository,
+    QueueCallback,
+    QueueCancelOutcome,
+    QueueFailOutcome,
+    QueueSweepResult,
+)
 from core.utils.exceptions import AuthError, ConflictError, OpenRAGError
 from core.utils.failure_kind import CANCELLED as CANCELLED_CODE
 from core.utils.failure_kind import DELETED as DELETED_CODE
@@ -327,7 +334,9 @@ class PgJobRepository(JobRepository):
                 superseded = await conn.fetch(
                     """
                     UPDATE jobs
-                       SET status = 'CANCELLED', error_reason = 'superseded', superseded_by = $3,
+                       SET status = 'CANCELLED', error_reason = 'superseded', error_code = 'superseded',
+                           superseded_by = $3, run_alone = false, vector_removal_pending = attempt > 0,
+                           payload = payload - 'callback_token_encrypted',
                            completed_at = clock_timestamp(), updated_at = clock_timestamp()
                      WHERE partition = $1 AND file_id = $2 AND lane IS NOT NULL
                        AND status = 'QUEUED' AND id <> $3
@@ -339,6 +348,12 @@ class PgJobRepository(JobRepository):
                 )
                 superseded_ids = [old_job["id"] for old_job in superseded]
                 if superseded_ids:
+                    # T11 releases their content claims; slots and the fence
+                    # pass to the new job below.
+                    await conn.execute(
+                        "DELETE FROM file_content_claims WHERE claim_token = ANY($1::text[])",
+                        [f"{QUEUE_CONTENT_CLAIM_TOKEN_PREFIX}{old_id}" for old_id in superseded_ids],
+                    )
                     await conn.execute(
                         """
                         INSERT INTO queue_superseded_uploads (job_id, object_key)
@@ -1196,6 +1211,159 @@ class PgJobRepository(JobRepository):
             )
             return True
 
+    async def _cancel_queued(self, connection: asyncpg.Connection, job_id: str, code: str) -> bool:
+        """T9's end for a job whose file locks and row lock the caller holds.
+
+        Releases its holds (I5) and hands its staged upload to the cleanup the
+        supersede path already uses, so a cancelled upload does not stay in
+        the store. Sends nothing: a cancelled job has no callback. A job that
+        already ran (requeued after a crash or a failure) records the removal
+        of its chunks, since no later run of it will (section 4).
+        """
+        row = await connection.fetchrow(
+            """
+            UPDATE jobs
+               SET status = 'CANCELLED', error_code = $2, run_alone = false,
+                   vector_removal_pending = attempt > 0,
+                   payload = payload - 'callback_token_encrypted',
+                   completed_at = clock_timestamp(), updated_at = clock_timestamp()
+             WHERE id = $1 AND status = 'QUEUED' AND lane IS NOT NULL
+            RETURNING id, partition, file_id, object_key
+            """,
+            job_id,
+            code,
+        )
+        if row is None:
+            return False
+        await self._release_holds(connection, row["id"], row["partition"], row["file_id"])
+        if row["object_key"] is not None:
+            await connection.execute(
+                """
+                INSERT INTO queue_superseded_uploads (job_id, object_key)
+                SELECT $1, $2
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM jobs other
+                      WHERE other.object_key = $2 AND other.id <> $1
+                        AND other.status IN ('QUEUED', 'SERIALIZING')
+                 )
+                ON CONFLICT (job_id) DO NOTHING
+                """,
+                row["id"],
+                row["object_key"],
+            )
+        return True
+
+    async def cancel_job(self, job_id: str) -> QueueCancelOutcome:
+        async with self.pool.acquire() as connection, connection.transaction():
+            # File locks first, as the claim takes them: a claim that holds
+            # them has the job running by the time this reads it (R3).
+            located = await self._lock_queue_file(connection, job_id)
+            if located is None:
+                return "unknown"
+            row = await connection.fetchrow(
+                "SELECT status, cancel_requested FROM jobs WHERE id = $1 FOR UPDATE",
+                job_id,
+            )
+            status = row["status"]
+            if status in _TERMINAL_STATUSES:
+                return "already_terminal"
+            if await self._committed_by(connection, located["partition"], located["file_id"], job_id):
+                # A cancel after the commit is a no-op: the job completes (I6).
+                return "committed"
+            if status == DocumentStatus.QUEUED.value:
+                await self._cancel_queued(connection, job_id, CANCELLED_CODE)
+                return "cancelled"
+            if not row["cancel_requested"]:
+                await connection.execute(
+                    "UPDATE jobs SET cancel_requested = true, updated_at = clock_timestamp() WHERE id = $1",
+                    job_id,
+                )
+            return "requested"
+
+    async def cancel_file_jobs(
+        self,
+        partition: str,
+        file_id: str,
+        *,
+        reason: str = DELETED_CODE,
+        delete_holder_id: str | None = None,
+    ) -> int:
+        async with self.pool.acquire() as connection, connection.transaction():
+            return await self._cancel_file_jobs_on(
+                connection, partition, file_id, reason=reason, delete_holder_id=delete_holder_id
+            )
+
+    async def _cancel_file_jobs_on(
+        self,
+        connection: asyncpg.Connection,
+        partition: str,
+        file_id: str,
+        *,
+        reason: str,
+        delete_holder_id: str | None,
+    ) -> int:
+        await connection.execute("SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE", partition)
+        await connection.execute(
+            "SELECT 1 FROM file_fences WHERE partition_name = $1 AND file_id = $2 FOR UPDATE",
+            partition,
+            file_id,
+        )
+        jobs = await connection.fetch(
+            """
+            SELECT id, status, cancel_requested
+              FROM jobs
+             WHERE partition = $1 AND file_id = $2 AND lane IS NOT NULL
+               AND status IN ('QUEUED', 'SERIALIZING')
+             ORDER BY id
+               FOR UPDATE
+            """,
+            partition,
+            file_id,
+        )
+        stopped = 0
+        for job in jobs:
+            if job["status"] == DocumentStatus.QUEUED.value:
+                # Even one that committed: the delete removes what it wrote.
+                stopped += await self._cancel_queued(connection, job["id"], reason)
+            else:
+                if not job["cancel_requested"]:
+                    await connection.execute(
+                        "UPDATE jobs SET cancel_requested = true, updated_at = clock_timestamp() WHERE id = $1",
+                        job["id"],
+                    )
+                stopped += 1
+        if delete_holder_id is not None:
+            # The delete takes the fence over (I4): a running job's commit is
+            # refused from now on, and its settle releases nothing it holds.
+            await connection.execute(
+                """
+                INSERT INTO file_fences (partition_name, file_id, holder_kind, holder_id, expires_at)
+                VALUES ($1, $2, 'delete', $3, clock_timestamp() + make_interval(secs => $4))
+                ON CONFLICT (partition_name, file_id) DO UPDATE
+                   SET holder_kind = 'delete', holder_id = EXCLUDED.holder_id,
+                       acquired_at = clock_timestamp(), expires_at = EXCLUDED.expires_at
+                """,
+                partition,
+                file_id,
+                delete_holder_id,
+                float(FILE_FENCE_TTL_SECONDS),
+            )
+        return stopped
+
+    async def cancel_partition_jobs(self, partition: str, *, reason: str = DELETED_CODE) -> int:
+        files = await self.pool.fetch(
+            """
+            SELECT DISTINCT file_id FROM jobs
+             WHERE partition = $1 AND lane IS NOT NULL AND status IN ('QUEUED', 'SERIALIZING')
+               AND file_id IS NOT NULL
+            """,
+            partition,
+        )
+        stopped = 0
+        for row in files:
+            stopped += await self.cancel_file_jobs(partition, row["file_id"], reason=reason)
+        return stopped
+
     async def sweep_queue(self, *, batch_size: int = 100, retention_days: int = 30) -> QueueSweepResult:
         if batch_size <= 0:
             raise ValueError("Queue sweep batch_size must be positive.")
@@ -1227,6 +1395,26 @@ class PgJobRepository(JobRepository):
                     cancelled += 1
                 elif outcome == "committed":
                     committed += 1
+
+            # T13's repair: a partition deleted without its queued jobs being
+            # cancelled (a process that died in between). The claim skips
+            # them, so nothing else would ever settle them.
+            orphaned = await connection.fetch(
+                """
+                SELECT j.id FROM jobs j
+                 WHERE j.status = 'QUEUED' AND j.lane IS NOT NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM partitions p
+                        WHERE p.partition = j.partition AND p.created_at <= j.created_at
+                   )
+                 ORDER BY j.id
+                 LIMIT $1
+                 FOR UPDATE OF j SKIP LOCKED
+                """,
+                batch_size,
+            )
+            for job in orphaned:
+                cancelled += await self._cancel_queued(connection, job["id"], DELETED_CODE)
 
             released_slots = released_fences = released_claims = 0
             # I5's repair: a settle that died between its writes, a crash in an
