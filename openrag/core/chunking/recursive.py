@@ -12,6 +12,7 @@ separate stage by the orchestrator — not from inside the chunker.
 
 from __future__ import annotations
 
+import bisect
 import re
 from collections.abc import Callable
 from typing import Any
@@ -482,15 +483,20 @@ class BaseChunker(ChunkingStrategy):
             # on the page of the element before it, which the leading entry gives.
             page_markers = [(-1, prev_page - 1)]
             page_markers += [(match.start(), int(match.group(1))) for match in PAGE_RE.finditer(sanitized)]
-            # Where each line of a code listing starts in `sanitized`. The splitter
-            # strips its chunks, so a chunk that starts on such a line has lost
-            # the indentation of that line: it is read back from `sanitized`.
-            code_line_starts: set[int] = set()
+            # Where each line of a code listing starts in `sanitized`, in order, and
+            # how wide its indentation is. The splitter strips its chunks, so a
+            # chunk that starts within that indentation has lost it: it is read
+            # back from `sanitized`. The line is found by bisection and the
+            # indentation by its recorded width, never by walking back to the line
+            # start, which costs the length of the line at every chunk of it.
+            code_line_starts: list[int] = []
+            code_indent_widths: list[int] = []
             fences = CodeFenceTracker()
             offset = 0
             for line in sanitized.split("\n"):
                 if fences.feed(line) == "code":
-                    code_line_starts.add(offset)
+                    code_line_starts.append(offset)
+                    code_indent_widths.append(len(line) - len(line.lstrip()))
                 offset += len(line) + 1
             previous_start = -1
             previous_end = 0
@@ -510,17 +516,13 @@ class BaseChunker(ChunkingStrategy):
                     continue
                 first_word = start + _LEADING_PAGE_MARKERS_RE.match(text_chunk).end()
                 page_content = text_chunk.strip()
-                line_start = sanitized.rfind("\n", 0, start) + 1
-                indentation = sanitized[line_start:start]
-                if (
-                    indentation
-                    and not indentation.strip()
-                    and line_start in code_line_starts
+                line = bisect.bisect_right(code_line_starts, start) - 1
+                if line >= 0 and 0 < start - code_line_starts[line] <= code_indent_widths[line]:
+                    indentation = sanitized[code_line_starts[line] : start]
                     # Never at the cost of the budget: a chunk that would go
                     # over it with these spaces stays stripped.
-                    and self.length_function(indentation + page_content) <= body_size
-                ):
-                    page_content = indentation + page_content
+                    if self.length_function(indentation + page_content) <= body_size:
+                        page_content = indentation + page_content
                 chunks.append(
                     {
                         **metadata,
