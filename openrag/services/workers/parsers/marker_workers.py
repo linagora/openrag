@@ -26,9 +26,9 @@ from ray.exceptions import TaskCancelledError
 from ..ray_utils import call_ray_actor_with_timeout, caused_by, find_cause, retry_with_backoff
 from . import marker_runtime, pdf_runtime
 from .fair_slots import FairSlotQueue
-from .marker_runtime import PAGE_SEP, _apply_parse_memory_limit, converter_config
+from .marker_runtime import PAGE_SEP, converter_config
 from .pdf_conversion import MarkerConversion
-from .pdf_runtime import _as_parse_memory_error, _force_kill_executor
+from .pdf_runtime import force_kill_executor
 
 logger = get_logger()
 
@@ -122,7 +122,7 @@ class MarkerWorker:
                 # Force-kill: a wedged worker won't exit on a plain shutdown, so
                 # it would keep holding its slot and the GPU (#659).
                 self.logger.warning(f"Resetting ProcessPoolExecutor for slot {slot} (killing its worker process)")
-                _force_kill_executor(self.executors[slot], self.logger)
+                force_kill_executor(self.executors[slot], self.logger)
                 self.executors[slot] = None
 
             # Ensure spawn method for CUDA compatibility
@@ -207,7 +207,7 @@ class MarkerWorker:
         for executor in getattr(self, "executors", None) or []:
             if executor:
                 try:
-                    _force_kill_executor(executor, self.logger)
+                    force_kill_executor(executor, self.logger)
                 except Exception:
                     pass  # Best effort cleanup
 
@@ -244,7 +244,6 @@ class MarkerPool:
         )
 
     _get_page_count = staticmethod(pdf_runtime.page_count)
-    _create_chunks = staticmethod(pdf_runtime.create_chunks)
 
     async def _check_pool_broken(self, worker):
         actor, slot = worker
@@ -678,8 +677,4 @@ __all__ = [
     "MarkerPool",
     "MarkerWorker",
     "RayMarkerConversion",
-    # Moved to ``marker_runtime`` and ``pdf_runtime``; still importable from here.
-    "_apply_parse_memory_limit",
-    "_as_parse_memory_error",
-    "_force_kill_executor",
 ]

@@ -19,7 +19,7 @@ from core.utils.logging import get_logger
 from core.utils.process_limits import apply_parse_memory_limit
 from marker.converters.pdf import PdfConverter
 
-from .pdf_runtime import _as_parse_memory_error
+from .pdf_runtime import as_parse_memory_error
 
 logger = get_logger()
 
@@ -152,7 +152,7 @@ def convert_in_child(file_path, config):
         return render
     except Exception as e:
         logger.exception("Error processing PDF", path=file_path, label=label, error=str(e))
-        ceiling = _as_parse_memory_error(e)
+        ceiling = as_parse_memory_error(e)
         if ceiling is not None:
             raise ceiling from e
         raise

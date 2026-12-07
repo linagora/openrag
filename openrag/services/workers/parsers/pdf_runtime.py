@@ -60,7 +60,7 @@ def plan_chunks(total_pages: int, chunk_size: int) -> list[tuple[list[int] | Non
     return chunks
 
 
-def _force_kill_executor(executor, log) -> None:
+def force_kill_executor(executor, log) -> None:
     """SIGKILL an executor's worker processes, then shut it down.
 
     ``ProcessPoolExecutor.shutdown()`` only asks workers to exit *after* their
@@ -99,7 +99,7 @@ def _force_kill_executor(executor, log) -> None:
             pass
 
 
-def _as_parse_memory_error(exc: BaseException) -> MemoryError | None:
+def as_parse_memory_error(exc: BaseException) -> MemoryError | None:
     """The ``MemoryError`` a child failure stands for, or ``None``.
 
     Only the top-level exception *type* crosses the process pool back to the
@@ -121,3 +121,12 @@ def _as_parse_memory_error(exc: BaseException) -> MemoryError | None:
             return MemoryError(str(current))
         current = current.__cause__ or current.__context__
     return None
+
+
+__all__ = [
+    "as_parse_memory_error",
+    "create_chunks",
+    "force_kill_executor",
+    "page_count",
+    "plan_chunks",
+]

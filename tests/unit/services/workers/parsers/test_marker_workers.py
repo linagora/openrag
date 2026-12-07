@@ -31,7 +31,7 @@ def test_marker_num_gpus_uses_ray_cluster_resources_when_cuda_is_hidden(monkeypa
 
 
 # ---------------------------------------------------------------------------
-# _force_kill_executor — reclaiming a wedged Marker worker (#659)
+# force_kill_executor — reclaiming a wedged Marker worker (#659)
 # ---------------------------------------------------------------------------
 
 
@@ -82,7 +82,7 @@ class _NullLogger:
 
 @pytest.fixture(autouse=True)
 def _kill_fakes_by_pid(monkeypatch):
-    """_force_kill_executor kills by pid; route that to the fake with the pid."""
+    """force_kill_executor kills by pid; route that to the fake with the pid."""
     real_kill = pdf_runtime.kill_process_group
 
     def kill(pid: int) -> None:
@@ -98,7 +98,7 @@ def test_force_kill_executor_kills_every_worker_then_shuts_down():
     procs = [_FakeProc(), _FakeProc(), _FakeProc()]
     executor = _FakeExecutor(procs)
 
-    marker_workers._force_kill_executor(executor, _NullLogger())
+    pdf_runtime.force_kill_executor(executor, _NullLogger())
 
     # Every worker is SIGKILLed (reclaims the wedged one) and joined...
     assert all(p.killed for p in procs)
@@ -109,7 +109,7 @@ def test_force_kill_executor_kills_every_worker_then_shuts_down():
 
 def test_force_kill_executor_is_noop_for_none():
     # Must not raise when there is no executor yet (e.g. first init).
-    marker_workers._force_kill_executor(None, _NullLogger())
+    pdf_runtime.force_kill_executor(None, _NullLogger())
 
 
 def test_force_kill_executor_survives_a_kill_error():
@@ -118,7 +118,7 @@ def test_force_kill_executor_survives_a_kill_error():
     ok = _FakeProc()
     executor = _FakeExecutor([boom, ok])
 
-    marker_workers._force_kill_executor(executor, _NullLogger())
+    pdf_runtime.force_kill_executor(executor, _NullLogger())
 
     assert ok.killed
     assert executor.shutdown_kwargs == {"wait": False, "cancel_futures": True}
@@ -136,7 +136,7 @@ def test_force_kill_executor_treats_a_crashed_child_as_gone(monkeypatch):
     crashed = next(iter(executor._processes.values()))
     assert crashed.exitcode == 9
 
-    marker_workers._force_kill_executor(executor, _NullLogger())
+    pdf_runtime.force_kill_executor(executor, _NullLogger())
 
     assert killed == []
 
@@ -201,7 +201,7 @@ def test_recycling_a_slot_kills_what_its_child_started():
     grandchildren = executor.submit(_start_grandchildren, 2).result(timeout=120)
     child = next(iter(executor._processes))
     try:
-        marker_workers._force_kill_executor(executor, _NullLogger())
+        pdf_runtime.force_kill_executor(executor, _NullLogger())
 
         deadline = time.monotonic() + 5
         while any(_running(pid) for pid in [child, *grandchildren]) and time.monotonic() < deadline:
@@ -723,7 +723,7 @@ def _child_limit_unchanged() -> bool:
     """
     import resource
 
-    from services.workers.parsers.marker_workers import _apply_parse_memory_limit
+    from services.workers.parsers.marker_runtime import _apply_parse_memory_limit
 
     before = resource.getrlimit(resource.RLIMIT_DATA)
     _apply_parse_memory_limit(0)
@@ -731,7 +731,7 @@ def _child_limit_unchanged() -> bool:
 
 
 def _child_probe(headroom_mb: int | None, alloc_mib: int) -> str:
-    from services.workers.parsers.marker_workers import _apply_parse_memory_limit
+    from services.workers.parsers.marker_runtime import _apply_parse_memory_limit
 
     # The ceiling covers the whole child, not just the parse's own growth, so it
     # has to sit above whatever the process already holds — a forked test child
@@ -765,7 +765,7 @@ def _child_mmap_probe(headroom_mb: int) -> str:
     import mmap
     import tempfile
 
-    from services.workers.parsers.marker_workers import _apply_parse_memory_limit
+    from services.workers.parsers.marker_runtime import _apply_parse_memory_limit
 
     _apply_parse_memory_limit(_vmdata_mib() + headroom_mb)
     with tempfile.NamedTemporaryFile() as fh:
@@ -801,7 +801,7 @@ def test_a_refused_setrlimit_does_not_stop_the_worker_starting(monkeypatch):
     monkeypatch.setattr(resource, "setrlimit", _boom)
     monkeypatch.setattr(process_limits, "logger", _NullLogger())
 
-    marker_workers._apply_parse_memory_limit(256)  # must not raise
+    marker_runtime._apply_parse_memory_limit(256)  # must not raise
 
 
 def test_a_missing_resource_module_does_not_stop_the_worker_starting(monkeypatch):
@@ -815,7 +815,7 @@ def test_a_missing_resource_module_does_not_stop_the_worker_starting(monkeypatch
     monkeypatch.setitem(sys.modules, "resource", None)  # import raises ImportError
     monkeypatch.setattr(process_limits, "logger", _NullLogger())
 
-    marker_workers._apply_parse_memory_limit(256)  # must not raise
+    marker_runtime._apply_parse_memory_limit(256)  # must not raise
 
 
 # ---------------------------------------------------------------------------
@@ -995,8 +995,6 @@ def test_the_limit_reports_how_it_compares_to_the_child_baseline(monkeypatch, he
     """An operator who picks a value below the child's baseline gets 100% Marker
     failures. The only thing standing between them and a silent outage is this
     log line, so its level has to follow the headroom."""
-    from services.workers.parsers import marker_workers as mw
-
     recorder = _RecordingLogger()
     monkeypatch.setattr(process_limits, "logger", recorder)
     monkeypatch.setattr(process_limits, "child_vmdata_mb", lambda: 1000)
@@ -1006,7 +1004,7 @@ def test_the_limit_reports_how_it_compares_to_the_child_baseline(monkeypatch, he
     monkeypatch.setattr(real_resource, "setrlimit", lambda *a: None)
     monkeypatch.setattr(real_resource, "getrlimit", lambda _w: (real_resource.RLIM_INFINITY,) * 2)
 
-    mw._apply_parse_memory_limit(1000 + headroom_mb)
+    marker_runtime._apply_parse_memory_limit(1000 + headroom_mb)
 
     assert expected in recorder.levels(), f"headroom {headroom_mb} MiB logged {recorder.levels()}"
 
@@ -1087,7 +1085,7 @@ def test_the_real_torch_allocator_error_is_recognised():
         torch.empty(2**62, dtype=torch.uint8)
 
     assert not isinstance(caught.value, MemoryError), "premise changed: torch now raises MemoryError itself"
-    assert isinstance(marker_workers._as_parse_memory_error(caught.value), MemoryError)
+    assert isinstance(pdf_runtime.as_parse_memory_error(caught.value), MemoryError)
 
 
 @pytest.mark.parametrize(
@@ -1099,7 +1097,7 @@ def test_the_real_torch_allocator_error_is_recognised():
 )
 def test_other_failures_are_not_turned_into_memory_errors(exc):
     """Control: converting too much would stop ordinary errors being retried."""
-    assert marker_workers._as_parse_memory_error(exc) is None
+    assert pdf_runtime.as_parse_memory_error(exc) is None
 
 
 def test_a_gpu_out_of_memory_is_not_mistaken_for_the_ceiling():
@@ -1110,7 +1108,7 @@ def test_a_gpu_out_of_memory_is_not_mistaken_for_the_ceiling():
     gpu_oom = torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 2.00 GiB")
 
     assert isinstance(gpu_oom, RuntimeError)
-    assert marker_workers._as_parse_memory_error(gpu_oom) is None
+    assert pdf_runtime.as_parse_memory_error(gpu_oom) is None
 
 
 # ---------------------------------------------------------------------------
@@ -1123,8 +1121,6 @@ def test_a_gpu_out_of_memory_is_not_mistaken_for_the_ceiling():
 def test_a_limit_at_or_below_the_baseline_is_not_applied(monkeypatch, headroom_mb, applied):
     """Applied, it would fail every parse and — with the recycle on MemoryError —
     respawn the child for every chunk. The thin-headroom case stays applied."""
-    from services.workers.parsers import marker_workers as mw
-
     monkeypatch.setattr(process_limits, "logger", _RecordingLogger())
     monkeypatch.setattr(process_limits, "child_vmdata_mb", lambda: 1000)
 
@@ -1134,7 +1130,7 @@ def test_a_limit_at_or_below_the_baseline_is_not_applied(monkeypatch, headroom_m
     monkeypatch.setattr(real_resource, "setrlimit", lambda *a: calls.append(a))
     monkeypatch.setattr(real_resource, "getrlimit", lambda _w: (real_resource.RLIM_INFINITY,) * 2)
 
-    mw._apply_parse_memory_limit(1000 + headroom_mb)
+    marker_runtime._apply_parse_memory_limit(1000 + headroom_mb)
 
     assert bool(calls) is applied, f"headroom {headroom_mb} MiB: setrlimit called={bool(calls)}"
 

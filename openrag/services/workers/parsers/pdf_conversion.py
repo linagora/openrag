@@ -26,7 +26,7 @@ class MarkerConversion(Protocol):
         ...
 
 
-class DoclingChunk(Protocol):
+class DoclingResult(Protocol):
     """The part of a Docling conversion the loader reads: a ``ConversionResult`` has it."""
 
     document: DoclingDocument
@@ -34,12 +34,12 @@ class DoclingChunk(Protocol):
 
 
 class DoclingConversion(Protocol):
-    async def convert(self, file_path: str) -> list[DoclingChunk]:
-        """Docling's conversion of the PDF at *file_path*, one result per page chunk, in page order.
+    async def convert(self, file_path: str) -> DoclingResult:
+        """Docling's conversion of the whole PDF at *file_path*.
 
         Raises ``InvalidDocumentError`` for a file that is not a readable PDF.
         """
         ...
 
 
-__all__ = ["DoclingChunk", "DoclingConversion", "MarkerConversion"]
+__all__ = ["DoclingConversion", "DoclingResult", "MarkerConversion"]
