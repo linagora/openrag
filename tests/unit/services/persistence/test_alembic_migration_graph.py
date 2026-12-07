@@ -16,4 +16,4 @@ def test_alembic_revision_graph_has_one_head(monkeypatch) -> None:
 
     heads = ScriptDirectory.from_config(config).get_heads()
 
-    assert heads == ["d9e2e59a7a4e"]
+    assert heads == ["4ca1afe3fb5f"]
