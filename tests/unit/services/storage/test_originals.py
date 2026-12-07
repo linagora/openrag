@@ -140,16 +140,18 @@ async def test_a_store_whose_sources_are_keys(memory_object_store):
     assert repo.calls == [[key, kept, f"{key}.md", f"{kept}.md"]]
 
 
-async def test_an_object_with_no_room_for_a_sidecar_goes_alone(memory_object_store):
-    # uploads/{id} + ".md" would be another upload's key: never deleted as a sidecar.
-    upload_id = object_keys.new_upload_id()
-    key = object_keys.upload_key(upload_id)
-    markdown_upload = object_keys.upload_key(upload_id, ".md")
-    await memory_object_store.put_bytes(key, b"text")
-    await memory_object_store.put_bytes(markdown_upload, b"# a markdown upload")
+async def test_an_object_without_a_suffix_goes_with_its_sidecar(memory_object_store):
+    # An index_url download of "https://host/notes": stored as {upload_id}.
+    key = object_keys.original_key("docs", "notes", object_keys.new_upload_id())
+    kept = object_keys.original_key("docs", "kept", object_keys.new_upload_id())
+    for stored in (key, kept):
+        await memory_object_store.put_bytes(stored, b"text")
+        await memory_object_store.put_bytes(object_keys.markdown_sidecar_key(stored), b"# parsed")
+    repo = FakeDocumentRepo(referenced={kept})
 
-    assert await OriginalsCleaner(FakeDocumentRepo(), memory_object_store).delete_unreferenced([key]) == 1
-    assert set(memory_object_store.objects) == {markdown_upload}
+    assert await OriginalsCleaner(repo, memory_object_store).delete_unreferenced([key, kept]) == 1
+
+    assert set(memory_object_store.objects) == {kept, f"{kept}.md"}
 
 
 async def test_a_store_that_fails_keeps_the_originals_and_raises_nothing(memory_object_store):

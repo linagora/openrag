@@ -170,8 +170,8 @@ class OriginalsCleaner:
                 try:
                     sidecar_keys.append(markdown_sidecar_key(key))
                 except InvalidObjectKeyError:
-                    # No room for a sidecar (no suffix, or a legacy name too
-                    # long for ".md"): none was ever written.
+                    # A legacy name with no room for ".md": none was ever
+                    # written.
                     pass
         if not keys:
             return 0

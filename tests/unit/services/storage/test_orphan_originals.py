@@ -281,6 +281,18 @@ async def test_lists_the_objects_the_store_wrote_and_no_row_references(data_dir)
     assert (summary["uploads"], summary["young"], summary["referenced"]) == (6, 1, 1)
 
 
+@pytest.mark.parametrize("suffix", [".pdf", ""], ids=["suffix", "no-suffix"])
+async def test_an_md_copy_stays_while_a_row_references_its_upload(data_dir, suffix):
+    # With SAVE_UPLOADED_FILES=false the upload is gone, and its row still names it.
+    kept_key, gone_key = (object_keys.upload_key(object_keys.new_upload_id(), suffix) for _ in range(2))
+    await stored(data_dir, object_keys.markdown_sidecar_key(kept_key))
+    gone_md = await stored(data_dir, object_keys.markdown_sidecar_key(gone_key))
+
+    orphans, _ = await scan(FakeDocumentRepo({FsObjectStore(data_dir).source_for(kept_key)}), data_dir)
+
+    assert orphans == [gone_md]
+
+
 async def test_delete_removes_an_orphaned_object_with_its_metadata_and_directories(data_dir):
     kept = await stored(data_dir, _original("kept"))
     orphan = await stored(data_dir, _original("gone"))

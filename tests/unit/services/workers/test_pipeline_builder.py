@@ -315,9 +315,9 @@ async def test_save_markdown_stores_the_sidecar_of_the_uploads_object(memory_obj
 
 
 @pytest.mark.asyncio
-async def test_save_markdown_skips_an_object_with_no_room_for_a_sidecar(memory_object_store, tmp_path):
-    # ``{upload_id}`` + ``.md`` would read back as a markdown upload.
-    key = object_keys.upload_key(object_keys.new_upload_id())
+async def test_save_markdown_stores_the_sidecar_of_an_object_without_a_suffix(memory_object_store, tmp_path):
+    # An index_url download of "https://host/notes", stored as {upload_id}.
+    key = object_keys.original_key("tenant-a", "notes", object_keys.new_upload_id())
     await memory_object_store.put_bytes(key, b"text")
     document = _stored_document(tmp_path / "copy", source=memory_object_store.source_for(key))
     row = {"document": document, "partition": "tenant-a"}
@@ -325,7 +325,19 @@ async def test_save_markdown_skips_an_object_with_no_room_for_a_sidecar(memory_o
     await _save_markdown_pipeline(True, memory_object_store).run(row)
 
     assert row["stage"] == "stored"
-    assert set(memory_object_store.objects) == {key}
+    assert memory_object_store.objects[f"{key}.md"][0] == b"# Title\n\nbody"
+
+
+@pytest.mark.asyncio
+async def test_save_markdown_skips_a_legacy_name_with_no_room_for_a_sidecar(tmp_path):
+    upload = tmp_path / ("r" * 253)
+    upload.write_text("text", encoding="utf-8")
+    row = {"document": _stored_document(upload), "partition": "tenant-a"}
+
+    await _save_markdown_pipeline(True, tmp_path).run(row)
+
+    assert row["stage"] == "stored"
+    assert [path.name for path in tmp_path.iterdir()] == [upload.name]
 
 
 @pytest.mark.asyncio

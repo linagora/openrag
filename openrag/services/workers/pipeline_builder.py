@@ -892,9 +892,9 @@ async def _save_markdown(row: MutableMapping[str, Any], upload_store: ObjectStor
     another store gives as a temporary copy. A ``source`` the store doesn't
     keep (a file stored under an earlier ``data_dir``, or a URL MCP indexed
     before it downloaded there) is skipped, since the copy would land where
-    nothing cleans up; so is an object with no room for a sidecar (no suffix,
-    or a legacy name too long for ``.md``). With the filesystem store, the
-    copy is ``<upload>.md`` next to the file, as before.
+    nothing cleans up; so is a legacy name with no room for ``.md``. With the
+    filesystem store, the copy is ``<upload>.md`` next to the file, as before,
+    whether or not the upload has a suffix.
     Rendering runs off the event loop. Best effort: a debugging copy must
     never fail the file, so an error in either step is only logged.
     """

@@ -288,11 +288,16 @@ def test_a_markdown_upload_is_not_a_sidecar():
     assert sidecar.suffix == ".md" and sidecar.markdown_sidecar
 
 
+@pytest.mark.parametrize("key", [keys.upload_key(UPLOAD_ID), keys.original_key("p", "f", UPLOAD_ID)])
+def test_a_key_without_a_suffix_has_a_markdown_sidecar(key):
+    # As every upload had one before the object store, with a suffix or not.
+    assert keys.markdown_sidecar_key(key) == key + ".md"
+
+
 @pytest.mark.parametrize(
     "key",
     [
         keys.tmp_key(".pdf"),
-        keys.upload_key(UPLOAD_ID),
         keys.markdown_sidecar_key(keys.upload_key(UPLOAD_ID, ".pdf")),
     ],
 )

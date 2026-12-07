@@ -78,8 +78,9 @@ class ParsedKey:
     # The upload_id of an originals/ or uploads/ key, the uuid of a tmp/ key.
     upload_id: str | None = None
     suffix: str = ""
-    # True for ``{key}.md`` of an originals/ or uploads/ key. A legacy/ path
-    # ending in ``.md`` is a markdown upload as much as a sidecar, so it is
+    # True for ``{key}.md`` of an originals/ or uploads/ key with a suffix.
+    # The sidecar of one without (``{upload_id}.md``) and a legacy/ path ending
+    # in ``.md`` read as a markdown upload as much as a sidecar, so they are
     # never flagged.
     markdown_sidecar: bool = False
     # The path under data_dir of a legacy/ key.
@@ -182,13 +183,16 @@ def key_for_path(path: str | PurePath, root: str | PurePath) -> str | None:
 
 
 def markdown_sidecar_key(key: str) -> str:
-    """The key of the markdown copy of an upload's parse."""
+    """The key of the markdown copy of an upload's parse: ``{key}.md``.
+
+    That of a key without a suffix, ``{upload_id}.md``, parses as a markdown
+    upload's key. No upload has it, since an upload id names one object, and
+    the orphan scan keeps a ``.md`` while the key it may be the parse of is
+    referenced.
+    """
     parsed = parse_key(key)
     if parsed.prefix == TMP or parsed.markdown_sidecar:
         raise InvalidObjectKeyError("Only an originals/, uploads/ or legacy/ object has a markdown sidecar.")
-    if parsed.prefix != LEGACY and not parsed.suffix:
-        # ``{upload_id}`` + ``.md`` would read back as a markdown upload.
-        raise InvalidObjectKeyError("Only an object stored under a suffix has a markdown sidecar.")
     # Checked whole: a legacy name near 255 bytes has no room for ``.md``.
     return validate_key(key + MARKDOWN_SIDECAR_SUFFIX)
 
