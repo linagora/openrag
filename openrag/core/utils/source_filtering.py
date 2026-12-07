@@ -309,6 +309,12 @@ def _fold_point(
     return match.end(), folded
 
 
+def _is_error_event(data: dict) -> bool:
+    """An OpenAI-compatible error sent as a stream event: ``{"error": {...}}``,
+    or vLLM's older bare ``{"object": "error", ...}``."""
+    return isinstance(data.get("error"), dict) or data.get("object") == "error"
+
+
 async def stream_with_source_filtering(
     llm_stream,
     sources: list,
@@ -389,6 +395,9 @@ async def stream_with_source_filtering(
 
             data = json.loads(line[len("data: ") :])
             data["model"] = model_name
+            if not data.get("choices") and _is_error_event(data):
+                # The provider failed after its 200: nothing else would log it.
+                logger.error("LLM sent an error inside the stream", model=model_name, error=data)
 
             # `choices` can be present but empty — e.g. the OpenAI/litellm final
             # usage-report chunk sent when the caller requests
@@ -505,7 +514,8 @@ async def stream_with_source_filtering(
     # salvage. Surface the real error instead of a silent, clean-looking empty
     # `[DONE]` the caller can't distinguish from success.
     if stream_error is not None and template is None:
-        logger.warning("Upstream stream raised before any content; surfacing error", error=str(stream_error))
+        # The caller logs it, at the level of the exception.
+        logger.debug("Upstream stream raised before any content; surfacing error", error=repr(stream_error))
         raise stream_error
 
     if citation_protocol_active:
@@ -531,12 +541,21 @@ async def stream_with_source_filtering(
     if not saw_done:
         extra_payload["truncated"] = True
         # A provider's own 4xx comes before any content, so an exception this far
-        # in means the provider or the transport failed.
-        logger.log(
-            "ERROR" if stream_error is not None else "WARNING",
+        # in means the provider or the transport failed: ERROR, unless the answer
+        # was already complete (a finish_reason came) or the endpoint was the
+        # caller's own (an honoured ``llm_override``).
+        failed = (
+            stream_error is not None
+            and last_finish_reason is None
+            and not getattr(stream_error, "caller_shaped", False)
+        )
+        logger.opt(exception=stream_error).log(
+            "ERROR" if failed else "WARNING",
             "Answer truncated: upstream stream ended without [DONE] "
             "(reason={reason}, model={model}, delivered_chars={chars}, sources={sources})",
-            reason=f"upstream error: {stream_error}" if stream_error is not None else "connection closed",
+            reason=f"{type(stream_error).__name__}: {stream_error}"
+            if stream_error is not None
+            else "connection closed",
             model=model_name,
             chars=len(final_clean),
             sources=len(filtered),
