@@ -11,7 +11,99 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any
+
+from core.utils.exceptions import ValidationError
+
+
+class RagMode(StrEnum):
+    """How a partition-backed chat request finds its sources (``metadata.rag_mode``).
+
+    ``classic`` runs the fixed pipeline: contextualize, retrieve, answer.
+    ``agentic`` lets the model call search and read tools in rounds, then answer.
+    """
+
+    CLASSIC = "classic"
+    AGENTIC = "agentic"
+
+
+DEFAULT_RAG_MODE = RagMode.CLASSIC
+
+
+def parse_rag_mode(value: object) -> RagMode:
+    """``metadata.rag_mode`` as a ``RagMode``; ``None`` is the default.
+
+    Raises ``ValueError`` for an unknown mode, never falling back silently to
+    another mode.
+    """
+    if value is None:
+        return DEFAULT_RAG_MODE
+    try:
+        return RagMode(value)
+    except ValueError:
+        choices = ", ".join(mode.value for mode in RagMode)
+        raise ValueError(f"rag_mode must be one of: {choices}") from None
+
+
+#: Why a streamed ``agentic`` request is refused: the agent doesn't stream yet.
+AGENTIC_STREAM_REFUSAL = "rag_mode 'agentic' doesn't stream yet: send stream: false, or use rag_mode 'classic'."
+
+
+def check_agentic_request(
+    metadata: Mapping[str, Any], *, stream: bool, client_tools: bool, structured_output: bool
+) -> None:
+    """Refuse, with ``ValueError``, an ``agentic`` chat request asking for what the agent doesn't do.
+
+    Each of these would otherwise be dropped without a word, so the client
+    would get an answer it didn't ask for. The agent doesn't stream yet and
+    has no trace yet; it runs its own tools, has no web search (its sources
+    are the documents), doesn't run map-reduce, answers in plain text, not in
+    the spoken style. It doesn't rewrite the question, so there is no
+    rewriting to compare or bypass, and its searches run with each
+    partition's preset, without the ``retrieval_*`` diagnostic overrides.
+    Each message names what to drop. A request in another mode is not checked.
+    """
+    if parse_rag_mode(metadata.get("rag_mode")) is not RagMode.AGENTIC:
+        return
+    profile = metadata.get("agent_profile")
+    if profile is not None and not isinstance(profile, str):
+        raise ValueError("agent_profile must be a string")
+    if stream:
+        raise ValueError(AGENTIC_STREAM_REFUSAL)
+    if metadata.get("include_retrieval_trace") is True:
+        raise ValueError(
+            "rag_mode 'agentic' doesn't return a trace yet: drop include_retrieval_trace, or use rag_mode 'classic'."
+        )
+    if client_tools:
+        raise ValueError("rag_mode 'agentic' runs its own tools: a request can't add tools to it.")
+    if metadata.get("websearch"):
+        raise ValueError("rag_mode 'agentic' doesn't search the web: drop websearch, or use rag_mode 'classic'.")
+    if metadata.get("use_map_reduce"):
+        raise ValueError("rag_mode 'agentic' doesn't run map-reduce: drop use_map_reduce, or use rag_mode 'classic'.")
+    if structured_output:
+        raise ValueError("rag_mode 'agentic' answers in text: drop response_format, or use rag_mode 'classic'.")
+    if metadata.get("spoken_style_answer"):
+        raise ValueError(
+            "rag_mode 'agentic' doesn't answer in the spoken style: drop spoken_style_answer, "
+            "or use rag_mode 'classic'."
+        )
+    rewriting = [
+        key for key in ("compare_original_query", "bypass_query_contextualization") if metadata.get(key) is True
+    ]
+    if rewriting:
+        raise ValueError(
+            f"rag_mode 'agentic' doesn't rewrite the question: drop {' and '.join(rewriting)}, or use rag_mode 'classic'."
+        )
+    overrides = [key for key in ("retrieval_top_k", "retrieval_similarity_threshold") if metadata.get(key) is not None]
+    overrides += [
+        key for key in ("retrieval_disable_reranker", "retrieval_disable_expansion") if metadata.get(key) is True
+    ]
+    if overrides:
+        raise ValueError(
+            f"rag_mode 'agentic' searches with each partition's retrieval preset: drop {', '.join(overrides)}, "
+            "or use rag_mode 'classic'."
+        )
 
 
 @dataclass(frozen=True)
@@ -74,6 +166,10 @@ def _attachment_ids(metadata: Mapping[str, Any]) -> tuple[str, ...]:
 class ChatOptions:
     """The ``metadata`` flags of a chat or text-completion request."""
 
+    #: ``metadata.rag_mode``: how a chat request with documents finds its sources.
+    rag_mode: RagMode = DEFAULT_RAG_MODE
+    #: ``metadata.agent_profile``: the agent an ``agentic`` request runs; ``None`` for the configured default.
+    agent_profile: str | None = None
     # Sources
     websearch: bool = False
     workspace: Any = None
@@ -94,9 +190,20 @@ class ChatOptions:
 
     @classmethod
     def from_metadata(cls, metadata: Mapping[str, Any] | None) -> ChatOptions:
-        """Read *metadata*."""
+        """Read *metadata*.
+
+        The request schemas refuse an unknown ``rag_mode`` with a 422; one that
+        reaches here another way is a 422 too, never another mode.
+        """
         metadata = metadata or {}
+        try:
+            rag_mode = parse_rag_mode(metadata.get("rag_mode"))
+        except ValueError as e:
+            raise ValidationError(str(e)) from None
+        profile = metadata.get("agent_profile")
         return cls(
+            rag_mode=rag_mode,
+            agent_profile=profile if isinstance(profile, str) else None,
             websearch=bool(metadata.get("websearch", False)),
             workspace=metadata.get("workspace"),
             attachment_ids=_attachment_ids(metadata),
@@ -122,6 +229,11 @@ class ChatOptions:
 
 
 __all__ = [
+    "AGENTIC_STREAM_REFUSAL",
+    "DEFAULT_RAG_MODE",
     "ChatOptions",
+    "RagMode",
     "RetrievalOverrides",
+    "check_agentic_request",
+    "parse_rag_mode",
 ]

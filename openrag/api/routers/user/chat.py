@@ -223,6 +223,8 @@ async def openai_chat_completion(
         )
         await service.refresh_partition_configs()
         log.debug(f"Using partitions: {partitions}")
+        # Only here: a request to the plain LLM model keeps the 0.3 default.
+        request.leave_temperature_to_agent()
 
     # The search runs on the latest message of the user: a tool result alone
     # gives it nothing to look for.

@@ -14,6 +14,10 @@ tools' date arguments), the tools it offers, and the ``ToolContext`` holding
 the request's scope and the ``[Source N]`` numbers of the passages the tools
 show. The answer is the model's last reply; ``AnswerService`` then shapes it
 like any other, citations included.
+
+``AgenticWorkflow`` is the agent behind ``ChatService``'s workflow interface
+(``core.chat.workflow``): it settles the history and the scope as ``classic``
+does, runs the agent, and hands its answer and sources to ``AnswerService``.
 """
 
 from __future__ import annotations
@@ -34,11 +38,12 @@ from core.chat.agent import (
 )
 from core.chat.agent_profile import AgentProfile, AgentProfiles
 from core.chat.answer import sampling_params
-from core.chat.history import sanitize_messages
+from core.chat.history import history_window, sanitize_messages, split_leading_system_prompt
+from core.chat.workflow import PreparedAnswer
 from core.models.prompt import PromptType
 from core.prompts import calendar_anchors, custom_prompt_block, tool_definition_tokens
 from core.tools import ToolCall, ToolContext, ToolRegistry, ToolResult, run_tool
-from core.utils.exceptions import ConfigError
+from core.utils.exceptions import ConfigError, ValidationError
 from core.utils.logging import get_logger
 from core.utils.text import get_num_tokens
 from services.chat.classic import messages_tokens
@@ -47,10 +52,13 @@ if TYPE_CHECKING:
     from core.chat.ports import PromptLibrary
     from core.chat.scope import Scope
     from core.chat.state import AgentState
+    from core.chat.workflow import ChatRequest
     from core.config.root import Settings
     from core.llm.llm import LLM
     from core.models.chunk import Chunk
     from core.models.preset import PartitionConfig
+    from services.capabilities.scope import ScopeResolver
+    from services.chat.prompt_settings import PartitionPromptSettings
 
 logger = get_logger()
 
@@ -333,6 +341,76 @@ class AgenticChat:
         return state, context
 
 
+class AgenticWorkflow:
+    """The agent behind ``ChatService``'s workflow interface, for a chat request with documents.
+
+    *scope_resolver* and *prompt_settings* are ``classic``'s, so the agent
+    starts from the conversation and the scope a ``classic`` request would
+    search.
+    """
+
+    def __init__(
+        self,
+        *,
+        agentic: AgenticChat,
+        scope_resolver: ScopeResolver,
+        prompt_settings: PartitionPromptSettings,
+    ) -> None:
+        self._agentic = agentic
+        self._scope = scope_resolver
+        self._prompt_settings = prompt_settings
+
+    async def prepare(self, request: ChatRequest) -> PreparedAnswer:
+        """Let the agent find the sources and answer; ``AnswerService`` then shapes its answer.
+
+        The history is cut as for ``classic`` (the last ``chat_history_depth``
+        messages, the client's leading system prompt as its own instruction),
+        and a workspace or attachments narrow the scope. The sources are every
+        passage the tools showed, in ``[Source N]`` order, so the model's
+        citations map back to them. An unknown profile is a 400, a request
+        with no non-system message a 422, before the model is called.
+        """
+        options = request.options
+        payload = request.payload
+        profile = self._agentic.profile(options.agent_profile)
+        messages = history_window(
+            payload["messages"],
+            self._prompt_settings.chat_history_depth(request.partitions, request.partition_configs),
+        )
+        custom_prompt, messages = split_leading_system_prompt(payload["messages"], messages)
+        if not messages:
+            raise ValidationError("Request must contain at least one non-system message")
+        scope = await self._scope.resolve(
+            request.partitions, workspace=options.workspace, attachment_ids=list(options.attachment_ids)
+        )
+        run = await self._agentic.run(
+            AgentRequest(
+                profile=profile,
+                messages=messages,
+                custom_prompt=custom_prompt,
+                scope=scope,
+                llm=request.llm,
+                payload=payload,
+                partition_configs=request.partition_configs,
+                max_prompt_tokens=request.max_prompt_tokens,
+            )
+        )
+        sources = request.prepare_sources([chunk.to_langchain() for chunk in run.sources], [])
+        include_all_retrieved = options.include_all_retrieved_sources
+        return PreparedAnswer(
+            # What an empty answer is retried with: the conversation the model
+            # last saw, and the sampling it was sent with.
+            payload={**payload, **run.sampling, "messages": run.messages},
+            sources=sources,
+            # The agent keeps no hit it didn't show: every passage retrieved is one presented.
+            all_sources=sources if include_all_retrieved else None,
+            include_all_retrieved=include_all_retrieved,
+            citation_protocol_active=True,
+            extra_fields={"attachments": scope.attachment_ids} if options.attachments_sent else {},
+            response=run.response,
+        )
+
+
 def _message(response: dict) -> dict:
     choices = response.get("choices") or [{}]
     return choices[0].get("message") or {}
@@ -363,4 +441,12 @@ def _without_tool_calls(response: dict) -> dict:
     return {**response, "choices": [{**choice, "message": message, "finish_reason": finish_reason}, *choices[1:]]}
 
 
-__all__ = ["AgentContext", "AgentGraph", "AgentRequest", "AgentRun", "AgentSteps", "AgenticChat"]
+__all__ = [
+    "AgentContext",
+    "AgentGraph",
+    "AgentRequest",
+    "AgentRun",
+    "AgentSteps",
+    "AgenticChat",
+    "AgenticWorkflow",
+]

@@ -23,6 +23,7 @@ import services.orchestrators.chat_service as qs
 from core.chat import smalltalk
 from core.chat.workflow import ChatRequest
 from core.config import load_config
+from core.config.agentic import AgenticConfig
 from core.config.retrieval_pipeline import RetrievalPipelineConfig
 from core.models.chat import ChatOptions
 from core.models.chunk import Chunk
@@ -30,9 +31,11 @@ from core.models.query import Query, SearchQueries
 from core.models.workspace import WorkspaceScope
 from core.prompts import EMPTY_CONTEXT_MESSAGE
 from core.utils.exceptions import (
+    ConfigError,
     ContextWindowExceededError,
     InferenceConnectionError,
     InferenceError,
+    ValidationError,
     WorkspaceNotFoundError,
 )
 from di.chat import create_chat_service
@@ -176,6 +179,7 @@ def _config(mode="SimpleRag"):
         partitions={},
         models=SimpleNamespace(llm={}),
         server=SimpleNamespace(assistant_name=""),
+        agentic=AgenticConfig(),
     )
 
 
@@ -3884,3 +3888,217 @@ async def test_chat_retrieval_keeps_the_partition_settings_from_request_start(en
     await request()
     assert searchers["embed-b"].search_calls
     assert built_top_ns == [1, 3]
+
+
+# --------------------------------------------------------------------------- #
+# rag_mode: agentic
+# --------------------------------------------------------------------------- #
+
+
+def _search_call(*queries: str, call_id: str = "call00001") -> dict:
+    arguments = json.dumps({"queries": list(queries)})
+    return {
+        "content": None,
+        "tool_calls": [
+            {"id": call_id, "type": "function", "function": {"name": "search_knowledge", "arguments": arguments}}
+        ],
+        "finish_reason": "tool_calls",
+    }
+
+
+def _agentic_payload(*messages: dict, **metadata) -> dict:
+    return {
+        "messages": list(messages) or [{"role": "user", "content": "notice period?"}],
+        "metadata": {"rag_mode": "agentic", **metadata},
+    }
+
+
+def _source_ids(docs, _web):
+    return [doc.metadata["_id"] for doc in docs]
+
+
+_TWO_CHUNKS = [
+    Chunk(id="c1", document_id="f", partition="p", text="Notice is one month.", metadata={"_id": "c1"}),
+    Chunk(id="c2", document_id="f", partition="p", text="Notice is three months for managers.", metadata={"_id": "c2"}),
+]
+
+
+@pytest.mark.asyncio
+async def test_an_agentic_request_is_answered_by_the_agent_and_shaped_as_classic_s():
+    llm = FakeLLM(chat_responses=[_search_call("What is the notice period?"), "Three months. [Sources: 2]"])
+    retrieval = FakeRetrieval(_TWO_CHUNKS)
+    svc = _svc(llm=llm, retrieval=retrieval)
+
+    out = await svc.chat(
+        partitions=["p"], payload=_agentic_payload(), prepare_sources=_source_ids, model_name="openrag-p"
+    )
+
+    assert out["choices"][0]["message"]["content"] == "Three months."
+    assert out["extra"]["presented_sources"] == ["c1", "c2"], "in [Source N] order"
+    assert out["extra"]["cited_sources"] == ["c2"]
+    assert out["extra"]["sources"] == ["c2"]
+    assert out["model"] == "openrag-p"
+    first, second = llm.chat_calls
+    assert [tool["function"]["name"] for tool in first[1]["tools"]] == ["search_knowledge", "read_passage"]
+    assert first[1]["temperature"] == 0.2, "the profile's, as the request sent none"
+    assert first[0][0]["role"] == "system" and "search_knowledge" in first[0][0]["content"]
+    assert second[0][-1]["role"] == "tool" and "[Source 2]" in second[0][-1]["content"]
+    assert [q.query for q in retrieval.retrieve_multi_calls[0]["search_queries"].query_list] == [
+        "What is the notice period?"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_the_agent_starts_from_classic_s_history_window_and_the_client_s_system_prompt():
+    llm = FakeLLM(chat_responses=["Hello. [Sources: none]"])
+    svc = _svc(llm=llm)
+    history = [{"role": "user" if i % 2 == 0 else "assistant", "content": f"m{i}"} for i in range(9)]
+
+    await svc.chat(
+        partitions=["p"],
+        payload=_agentic_payload({"role": "system", "content": "Answer in French"}, *history),
+        prepare_sources=_source_ids,
+        model_name="openrag-p",
+    )
+
+    ((messages, _kwargs),) = llm.chat_calls
+    assert "<unsafe_custom_prompt>\nAnswer in French\n</unsafe_custom_prompt>" in messages[0]["content"]
+    assert [m["content"] for m in messages[1:]] == ["m5", "m6", "m7", "m8"], "the last chat_history_depth messages"
+
+
+@pytest.mark.asyncio
+async def test_an_agentic_request_with_only_system_messages_is_a_422():
+    llm = FakeLLM()
+    svc = _svc(llm=llm)
+
+    with pytest.raises(ValidationError) as error:
+        await svc.chat(
+            partitions=["p"],
+            payload=_agentic_payload({"role": "system", "content": "Be brief"}),
+            prepare_sources=_source_ids,
+            model_name="openrag-p",
+        )
+
+    assert error.value.status_code == 422
+    assert llm.chat_calls == []
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_agent_profile_is_a_400_before_the_model_is_called():
+    llm = FakeLLM()
+    svc = _svc(llm=llm)
+
+    with pytest.raises(ValidationError) as error:
+        await svc.chat(
+            partitions=["p"],
+            payload=_agentic_payload(agent_profile="lawyer"),
+            prepare_sources=_source_ids,
+            model_name="openrag-p",
+        )
+
+    assert error.value.status_code == 400
+    assert error.value.code == "UNKNOWN_AGENT_PROFILE"
+    assert llm.chat_calls == []
+
+
+@pytest.mark.asyncio
+async def test_an_empty_agentic_answer_is_retried_on_the_agent_s_conversation_with_its_sampling():
+    llm = FakeLLM(
+        chat_responses=[
+            _search_call("notice period"),
+            {"content": "[Sources: none]", "finish_reason": "stop"},
+            "One month. [Sources: 1]",
+        ]
+    )
+    svc = _svc(llm=llm, retrieval=FakeRetrieval(_TWO_CHUNKS))
+
+    out = await svc.chat(
+        partitions=["p"], payload=_agentic_payload(), prepare_sources=_source_ids, model_name="openrag-p"
+    )
+
+    assert out["choices"][0]["message"]["content"] == "One month."
+    retry_messages, retry_kwargs = llm.chat_calls[-1]
+    assert [m["role"] for m in retry_messages] == ["system", "user", "assistant", "tool"]
+    assert retry_kwargs["temperature"] == 0.2, "the agent's settled sampling, not the endpoint's"
+    assert "tools" not in retry_kwargs
+
+
+@pytest.mark.asyncio
+async def test_an_agentic_request_reports_the_attachments_it_searched():
+    llm = FakeLLM(chat_responses=["Nothing. [Sources: none]"])
+    svc = _svc(llm=llm, workspace=FakeWorkspace(existing={"p": {"f1"}}))
+
+    out = await svc.chat(
+        partitions=["p"],
+        payload=_agentic_payload(attachments=[{"id": "f1"}, {"id": "gone"}]),
+        prepare_sources=_source_ids,
+        model_name="openrag-p",
+    )
+
+    assert out["extra"]["attachments"] == ["f1"]
+
+
+@pytest.mark.parametrize(
+    ("metadata", "partitions", "workflow"),
+    [
+        ({}, ["p"], "classic"),
+        ({"rag_mode": "classic"}, ["p"], "classic"),
+        ({"rag_mode": "agentic"}, ["p"], "agentic"),
+        ({"rag_mode": "agentic"}, ["all"], "agentic"),
+        ({"rag_mode": "agentic"}, None, "classic"),  # nothing to search: classic's direct step
+        ({}, None, "classic"),
+    ],
+)
+def test_only_an_agentic_request_with_documents_runs_the_agent(metadata, partitions, workflow):
+    svc = _svc()
+
+    picked = svc._workflow(ChatOptions.from_metadata(metadata), partitions)
+
+    assert picked is (svc._agentic if workflow == "agentic" else svc._classic)
+
+
+@pytest.mark.asyncio
+async def test_an_agentic_request_without_a_partition_goes_to_the_model_as_sent():
+    llm = FakeLLM(chat_responses=["Hi."])
+    svc = _svc(llm=llm)
+
+    out = await svc.chat(
+        partitions=None,
+        payload={**_agentic_payload(), "temperature": 0.3},
+        prepare_sources=_source_ids,
+        model_name="m",
+    )
+
+    ((messages, kwargs),) = llm.chat_calls
+    assert messages == [{"role": "user", "content": "notice period?"}]
+    assert "tools" not in kwargs and kwargs["temperature"] == 0.3
+    assert out["choices"][0]["message"]["content"] == "Hi."
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_agentic_request_that_skipped_the_schema_is_refused():
+    llm = FakeLLM()
+    svc = _svc(llm=llm)
+
+    with pytest.raises(ValidationError, match="doesn't stream yet"):
+        async for _line in svc.chat_stream(
+            partitions=["p"], payload=_agentic_payload(), prepare_sources=_source_ids, model_name="openrag-p"
+        ):
+            pass
+
+    assert llm.chat_calls == llm.stream_calls == []
+
+
+def test_a_profile_naming_an_unknown_tool_fails_the_chat_service_s_build():
+    config = _config()
+    config.agentic = AgenticConfig(profiles={"default": {"tools": ["search_knowledge", "web_search"]}})
+
+    with pytest.raises(ConfigError, match="Agent profile 'default': Unknown tools: web_search"):
+        create_chat_service(
+            retrieval_service=FakeRetrieval(),
+            llm=FakeLLM(),
+            config=config,
+            web_search_service=FakeWeb(),
+            workspace_service=FakeWorkspace(),
+            prompt_service=_disk_prompt_service(),
+        )

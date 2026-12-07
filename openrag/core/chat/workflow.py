@@ -4,7 +4,10 @@ A workflow gets a ``ChatRequest`` and returns the ``PreparedAnswer``
 ``AnswerService`` answers from. ``ChatService`` resolves the answering LLM,
 picks the workflow and hands the result to ``AnswerService``; it knows nothing
 of how the workflow finds the sources. The ``classic`` graph
-(``services.chat.classic.ClassicWorkflow``) is the one workflow today.
+(``services.chat.classic.ClassicWorkflow``) runs by default; the ``agentic``
+one (``services.chat.agentic.AgenticWorkflow``) runs a request with
+documents that sets ``metadata.rag_mode: agentic``, and has already answered
+when it returns (``PreparedAnswer.response``).
 """
 
 from __future__ import annotations
@@ -67,6 +70,9 @@ class PreparedAnswer:
     extra_fields: dict = field(default_factory=dict)
     #: Called once the answer is complete; its result is added to ``extra`` (the retrieval trace).
     finish_trace: Callable[[], dict] | None = None
+    #: The model's reply when it is already made (the agent's last turn, ``agentic``):
+    #: ``AnswerService.chat`` shapes it as it would its own call's. ``None`` everywhere else.
+    response: dict | None = None
 
 
 class ChatWorkflow(Protocol):

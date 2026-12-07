@@ -8,12 +8,15 @@ This module finds the sources and renders them into the prompt;
 ``AnswerService`` (``answer_service.py``) then calls the model, strips the
 ``[Sources: N]`` tag, retries an empty answer and builds ``extra``, the same
 way for ``chat``, ``chat_stream`` and ``complete``. Every chat request runs a
-workflow (``core.chat.workflow``): today the ``classic`` graph
+workflow (``core.chat.workflow``): by default the ``classic`` graph
 (``services.chat.classic.ClassicWorkflow``), whose steps settle the history
 window and the scope, then call the capabilities in ``services.capabilities``:
 the contextualized queries, the documents and web results, the map-reduce
 summaries. A request with no partition and no web search goes through it too,
-and reaches the model as it was sent. This module resolves the answering LLM,
+and reaches the model as it was sent. A request with documents that sets
+``metadata.rag_mode: agentic`` runs the ``agentic`` graph instead
+(``services.chat.agentic.AgenticWorkflow``): the model searches and reads
+with tools, then answers. This module resolves the answering LLM,
 picks the workflow, and prepares completions itself; ``di.chat`` builds it and
 compiles the graph. The rules with no I/O live in ``core``: small talk
 (``core.chat.smalltalk``), the history window
@@ -42,15 +45,15 @@ from datetime import datetime
 from typing import TYPE_CHECKING, NamedTuple
 
 from core.chat.budget import fit_prompt
-from core.chat.routing import Route
+from core.chat.routing import Route, resolve_route
 from core.chat.scope import Scope
 from core.chat.workflow import ChatRequest, ChatWorkflow, PreparedAnswer, PrepareSources
-from core.models.chat import ChatOptions
+from core.models.chat import AGENTIC_STREAM_REFUSAL, ChatOptions, RagMode
 from core.models.preset import resolve_partition_chat_llm
 from core.models.query import Query, SearchQueries
 from core.prompts import documents_context
 from core.retrieval.date_order import order_chunks_by_date
-from core.utils.exceptions import ContextWindowExceededError
+from core.utils.exceptions import ContextWindowExceededError, ValidationError
 from core.utils.logging import get_logger
 from core.utils.text import get_num_tokens
 
@@ -98,14 +101,16 @@ class ChatService:
         retriever: SourceRetriever,
         prompt_settings: PartitionPromptSettings,
         classic: ClassicWorkflow,
+        agentic: ChatWorkflow,
         answer_service: AnswerService,
         llm_factory: Callable[[str], LLM] | None = None,
     ) -> None:
-        """Built by ``di.chat.create_chat_service``, which compiles the *classic* graph.
+        """Built by ``di.chat.create_chat_service``, which compiles the *classic* and *agentic* graphs.
 
-        Every chat request runs the *classic* workflow. Its steps share
+        A chat request runs the *classic* workflow, or the *agentic* one when
+        it asks for it and has documents (``_workflow``). Their steps share
         *contextualizer*, *retriever* and *prompt_settings* with the
-        completions endpoint, which runs outside it.
+        completions endpoint, which runs outside them.
         """
         self._retrieval = retrieval_service
         self._answer = answer_service
@@ -118,6 +123,7 @@ class ChatService:
         self._retriever = retriever
         self._prompt_settings = prompt_settings
         self._classic = classic
+        self._agentic = agentic
 
         # Keep a live reference so per-partition config (resolved into
         # ``config.partitions`` and refreshed on every preset change) can be
@@ -260,8 +266,16 @@ class ChatService:
     # Preparation
     # ------------------------------------------------------------------
 
-    def _workflow(self, options: ChatOptions) -> ChatWorkflow:
-        """The workflow that finds a chat request's sources: ``classic``, the one there is."""
+    def _workflow(self, options: ChatOptions, partitions: list[str] | None) -> ChatWorkflow:
+        """The workflow that finds a chat request's sources.
+
+        ``agentic`` for a request that asks for it and has documents to
+        search; ``classic`` otherwise, so an ``agentic`` request without a
+        partition runs classic's ``direct`` step: there is nothing for the
+        tools to search. This is the only place the mode is read.
+        """
+        if options.rag_mode is RagMode.AGENTIC and resolve_route(partitions, options).has_documents:
+            return self._agentic
         return self._classic
 
     async def _prepare_completions(
@@ -418,7 +432,7 @@ class ChatService:
             request_id=request_id,
             max_prompt_tokens=max_prompt_tokens,
         )
-        return await self._workflow(options).prepare(request)
+        return await self._workflow(options, partitions).prepare(request)
 
     async def chat(
         self,
@@ -471,6 +485,9 @@ class ChatService:
         there reaches it inside the stream.
         """
         request_started = time.perf_counter()
+        # The request schema refuses it already; this covers a caller that skips the schema.
+        if self._workflow(ChatOptions.from_metadata(payload.get("metadata")), partitions) is self._agentic:
+            raise ValidationError(AGENTIC_STREAM_REFUSAL)
         resolved = resolved_request if resolved_request is not None else self.resolve_chat_request(partitions)
         prepared = await self._prepare_answer(
             partitions=partitions,
