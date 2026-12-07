@@ -631,7 +631,7 @@ class IndexingPipeline:
         registered chunker stores the count; a chunk without one is measured.
 
         Re-tokenising every chunk cost ~360 ms per 3000-chunk document (more
-        than double that with the production ``ChatOpenAI`` counter). The
+        than double that with the production tiktoken counter). The
         pipeline runs this check in a thread, like the chunker.
         """
         offenders = IndexingPipeline._chunks_over_window(row, window, length_function)
