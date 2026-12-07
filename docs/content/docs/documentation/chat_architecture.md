@@ -1,6 +1,6 @@
 ---
 title: Chat Architecture
-description: How a chat request finds its sources and gets its answer, and the classic workflow graph
+description: How a chat request finds its sources and gets its answer, and the classic and agentic workflow graphs
 ---
 
 A chat request (`POST /v1/chat/completions`) goes through three parts:
@@ -13,7 +13,7 @@ A chat request (`POST /v1/chat/completions`) goes through three parts:
 flowchart LR
     client([Client]) -->|chat request| router[Chat router]
     router -->|partitions, options, room in the model's window| service[ChatService]
-    service -->|request| workflow[Workflow<br/>classic graph]
+    service -->|request| workflow[Workflow<br/>classic or agentic graph]
     workflow -->|prompt + sources| service
     service --> answer[AnswerService]
     answer -->|prompt| llm[(Answering LLM)]
@@ -23,8 +23,8 @@ flowchart LR
 
 - **Chat router.** Resolves the model name to the partitions the user can access, has `ChatService` resolve the request, and checks that the request fits in the context window of the model that will answer it. It does not search anything.
 - **ChatService.** Resolves a request once, when it arrives: the answering LLM (the partition's `chat_llm`, else the default) and a copy of the partition settings. Everything after that reads this copy: the history depth, the prompts, the number of sources and retrieval. A preset changed while the request runs applies to the next request. It then picks a workflow. Every chat request runs a workflow, a request with nothing to search included.
-- **Workflow.** Gets the request and returns a *prepared answer*: the messages to send to the model, the sources shown to it and the trace. It never produces the answer itself. `classic` is the only workflow today.
-- **AnswerService.** The same for streamed and non-streamed answers. It calls the model, strips the `[Sources: N]` tag, keeps the cited sources, retries an empty answer and builds `extra`.
+- **Workflow.** Gets the request and returns a *prepared answer*: the messages to send to the model, the sources shown to it and the trace. `classic` runs by default and never produces the answer itself. `agentic` runs a request to a partition that sets `metadata.rag_mode: agentic`: it has already answered when it returns, and the prepared answer carries that reply.
+- **AnswerService.** The same for streamed and non-streamed answers, and for both workflows. It calls the model (or takes the agent's reply), strips the `[Sources: N]` tag, keeps the cited sources, retries an empty answer and builds `extra`.
 
 ## The classic workflow
 
@@ -75,6 +75,31 @@ Typical paths:
 
 A greeting stops being small talk when the request forces a search: it then takes the question's path.
 
+## The agentic workflow
+
+The agentic workflow is a second LangGraph graph, compiled with the classic one. It starts as `classic`'s `scope` step does (the history window, the client's system prompt, the workspace and attachments), then loops: the model is offered the agent profile's tools, and either calls some or answers.
+
+```mermaid
+flowchart TD
+    start((Start)) -->|rounds and room left| agent
+    start -->|otherwise| finalize
+    agent -->|tool calls| tools
+    agent -->|answer| stop((End))
+    tools -->|rounds and room left| agent
+    tools -->|otherwise| finalize
+    finalize --> stop
+```
+
+| Step | What it does |
+|---|---|
+| `agent` | One reply of the model, offered the tools: tool calls, or the answer |
+| `tools` | Runs the reply's calls at the same time and adds their results to the conversation. A call already made in the turn is not run again, and a round runs at most 5 calls |
+| `finalize` | The answer without tools, once the profile's rounds run out or the conversation no longer fits the window. The oldest tool results are left out until it fits |
+
+- **The tools** are read-only and stay within the request's scope: `search_knowledge` searches through the same retriever as `classic`, with each partition's retrieval preset, and `read_passage` reads a passage a search showed, with the passages around it. Each passage gets one `[Source N]` number for the whole turn, so the model's citations map back to the sources in `extra`. A tool's failure is a result the model reads, never an error for the client.
+- **Every exit ends in an answer.** LangGraph's recursion limit is set a few steps past the profile's rounds; reaching it still ends in `finalize`'s answer.
+- **The agent profile** (`agentic.profiles` in the configuration) is data: the prompt (type `agent`), the tools, the temperature, the rounds and how many of a search's best passages are shown in full.
+
 ## Layers
 
 ```mermaid
@@ -86,9 +111,9 @@ flowchart TD
     ports --> backends[(Retrieval · web search provider · LLM · prompt library)]
 ```
 
-- **Graph wiring.** The edges between the steps, and nothing else. It is the only code that imports LangGraph, and the layer import check fails the build if anything else does. It runs the graph with LangSmith tracing off: LangChain would otherwise send each request's messages, sources and prompt to LangSmith whenever `LANGSMITH_TRACING` or `LANGCHAIN_TRACING_V2` is `true` in the environment.
+- **Graph wiring.** The edges between the steps, and nothing else. It is the only code that imports LangGraph (one module per graph), and the layer import check fails the build if anything else does. It runs the graph with LangSmith tracing off: LangChain would otherwise send each request's messages, sources and prompt to LangSmith whenever `LANGSMITH_TRACING` or `LANGCHAIN_TRACING_V2` is `true` in the environment.
 - **Steps.** Plain functions that read the request's state and return what they change. They have no LangGraph code, so they can be tested without a graph.
-- **Capabilities.** Each one does a single job and knows nothing about the graph. The completions endpoint uses some of them too.
+- **Capabilities.** Each one does a single job and knows nothing about the graph. The completions endpoint uses some of them too, and the agent's tools call the retriever.
 - **Core rules.** Decisions made without I/O, such as whether a message is small talk, how much history to keep, or which sources fit.
 - **Ports.** The steps and the capabilities reach the backends through small interfaces in `core/`, which say only what the chat calls. The services implement them, and a test can pass fakes instead. The layer import check fails the build if a step or a capability imports one of those services directly.
 - Everything is built and wired in one place (`di/`), and the graph is compiled there, when the container first builds the chat service.
@@ -100,4 +125,4 @@ flowchart TD
 
 ## Observing a run
 
-With `LOG_LEVEL=DEBUG`, each step logs one `Chat step` line, such as `graph=classic | step=retrieve | queries=2`. The request's `request_id` is attached, so a request's path can be read from the logs. With `metadata.include_retrieval_trace`, the response's `extra.retrieval_trace` reports what the search did: the queries, the stages and the configuration fingerprint.
+With `LOG_LEVEL=DEBUG`, each step logs one `Chat step` line, such as `graph=classic | step=retrieve | queries=2` or `graph=agentic | step=tools | round=1 | calls=2`. The request's `request_id` is attached, so a request's path can be read from the logs. With `metadata.include_retrieval_trace`, the response's `extra.retrieval_trace` reports what the search did: the queries, the stages and the configuration fingerprint.

@@ -520,6 +520,7 @@ The RAG pipeline ships with preconfigured prompts bundled inside the package at 
 | `query_contextualizer_tmpl.txt` | Template for adding context to user queries |
 | `chunk_contextualizer_tmpl.txt` | Template for contextualizing document chunks during indexing |
 | `image_captioning_tmpl.txt` | Template for generating image descriptions using the VLM |
+| `agent_tmpl.txt` | The agent's instructions for `rag_mode: agentic` chat requests. Selected per agent profile by `prompt_name` (`agentic.profiles` in `conf/config.yaml`); `null` uses the `agent` type's default |
 | `asr_transcription_tmpl.txt` | Empty by default so external transcription keeps the provider's native behavior. Configure it in Prompt Library and select it on an indexation preset when `AUDIOLOADER=OpenAIAudioLoader`. |
 
 To customize prompt:
