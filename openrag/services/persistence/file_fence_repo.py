@@ -48,6 +48,13 @@ SELECT partition_name, file_id, holder_kind, holder_id, acquired_at, expires_at
  WHERE partition_name = $1 AND file_id = $2
 """
 
+# Hands a released fence to the file's oldest QUEUED queue job. Safe only once
+# T12 and T13 (IDX_03B_SPEC) cancel a file's or a partition's queued jobs in
+# the delete's own transaction: until then a replacement still queued behind a
+# file delete gets the fence and would index the deleted file again, and since
+# ``jobs`` has no foreign key to ``partitions``, a partition deleted and
+# recreated hands it to a stale QUEUED job of the old one. Nothing claims queue
+# jobs yet, so the queue must stay disabled until T12 and T13 land.
 _HANDOFF_SQL = """
 UPDATE file_fences AS fence
    SET holder_kind = 'index', holder_id = pending.id
