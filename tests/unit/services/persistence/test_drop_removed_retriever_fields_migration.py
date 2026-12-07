@@ -39,7 +39,7 @@ def test_upgrade_drops_the_four_fields_from_retrieval_presets_only(monkeypatch, 
 
     migration.upgrade()
 
-    sql = fake_op.statements[0]
+    sql = fake_op.statements[1]
     removed = "'{type,llm,hyde_prompt_name,multi_query_prompt_name}'::text[]"
     assert f"SET config = config - {removed}" in sql
     assert "preset_type = 'retrieval'" in sql
@@ -54,8 +54,10 @@ def test_upgrade_deletes_the_removed_presets_no_partition_uses(monkeypatch, migr
 
     migration.upgrade()
 
-    _, lock, delete = fake_op.statements
+    lock, update, delete = fake_op.statements
+    # partitions is locked before pipeline_presets is written, the order a rename takes them in.
     assert lock == "LOCK TABLE partitions IN SHARE MODE"
+    assert update.startswith("UPDATE pipeline_presets")
     assert delete.startswith("DELETE FROM pipeline_presets AS preset")
     assert "preset.preset_type = 'retrieval'" in delete
     assert "preset.name IN ('multiquery', 'hyde')" in delete

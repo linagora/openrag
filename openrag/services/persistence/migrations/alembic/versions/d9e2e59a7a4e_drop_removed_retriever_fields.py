@@ -35,6 +35,13 @@ REMOVED_PRESETS = ("multiquery", "hyde")
 def upgrade() -> None:
     if not table_exists("pipeline_presets") or not column_exists("pipeline_presets", "config"):
         return
+    delete_presets = table_exists("partitions") and column_exists("partitions", "retrieval_preset")
+    if delete_presets:
+        # The lock is the one PgPresetRepository.delete takes: until this transaction
+        # ends, a partition can't be moved onto a preset deleted here. It is taken
+        # before pipeline_presets is written, as a rename takes partitions first: in
+        # the other order, a rename during the upgrade could deadlock with it.
+        op.execute(sa.text("LOCK TABLE partitions IN SHARE MODE"))
     removed = "'{" + ",".join(REMOVED_FIELDS) + "}'::text[]"
     # Only the rows that hold one of the fields are written, so running it again changes nothing.
     op.execute(
@@ -47,14 +54,11 @@ def upgrade() -> None:
             """
         )
     )
-    if table_exists("partitions") and column_exists("partitions", "retrieval_preset"):
+    if delete_presets:
         _delete_unused_removed_presets()
 
 
 def _delete_unused_removed_presets() -> None:
-    # The lock is the one PgPresetRepository.delete takes: until this transaction
-    # ends, a partition can't be moved onto a preset deleted here.
-    op.execute(sa.text("LOCK TABLE partitions IN SHARE MODE"))
     names = ", ".join(f"'{name}'" for name in REMOVED_PRESETS)
     op.execute(
         sa.text(
