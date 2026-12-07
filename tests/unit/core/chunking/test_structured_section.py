@@ -1330,7 +1330,7 @@ def test_paragraphs_stay_linear_in_a_code_fence_that_is_never_closed():
     """A stray ``` that is never closed makes the rest of the text one listing:
     each blank line in it copied the whole listing so far, so a few megabytes
     of a heading-less document took seconds."""
-    body = "\n\n".join(f"line {i} of a document whose stray fence is never closed" for i in range(20_000))
+    body = "\n\n".join(f"line {i} of a document whose stray fence is never closed" for i in range(60_000))
     text = f"```\n{body}"
     start = time.perf_counter()
     paragraphs = _paragraphs_keeping_code_blocks(text)
