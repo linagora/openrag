@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from api.dependencies.auth import current_user, current_user_or_admin_partitions_list
 from api.error_handlers import register_error_handlers
@@ -26,7 +27,7 @@ from loguru import logger
 
 
 class FailingQueryService:
-    def __init__(self, exc: OpenRAGError) -> None:
+    def __init__(self, exc: Exception) -> None:
         self.exc = exc
 
     async def refresh_partition_configs(self) -> None:
@@ -71,6 +72,53 @@ class FakePartitionService:
 async def test_streamed_failure_logs_at_the_level_of_its_exception(
     exc: OpenRAGError, level: str, async_client_factory, monkeypatch
 ) -> None:
+    captured, response = await _stream_failing_with(
+        exc, "OpenRAG error during streaming", async_client_factory, monkeypatch
+    )
+
+    # A server failure keeps its traceback; the other levels need none.
+    assert captured == [(level, level == "ERROR")]
+    assert response.status_code == 200
+    events = [line[len("data: ") :] for line in response.text.splitlines() if line.startswith("data: ")]
+    assert json.loads(events[0])["error"]["code"] == exc.code
+    assert events[-1] == "[DONE]"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("exc", "code", "message"),
+    [
+        # A dropped connection is raised as the transport error it is: the
+        # client gets the generic event, as before, and no endpoint URL.
+        (
+            httpx.RemoteProtocolError("peer closed connection"),
+            "UNEXPECTED_ERROR",
+            "An unexpected error occurred during streaming",
+        ),
+        # A malformed event is typed by the stream filter, with a message that
+        # does not echo it.
+        (
+            InferenceError("The LLM sent a malformed stream event", code="LLM_PARSING_ERROR", status_code=502),
+            "LLM_PARSING_ERROR",
+            "The LLM sent a malformed stream event",
+        ),
+    ],
+    ids=["transport-drop", "malformed-event"],
+)
+async def test_streamed_failure_sends_the_client_a_safe_error_event(
+    exc: Exception, code: str, message: str, async_client_factory, monkeypatch
+) -> None:
+    _, response = await _stream_failing_with(exc, "during streaming", async_client_factory, monkeypatch)
+
+    events = [line[len("data: ") :] for line in response.text.splitlines() if line.startswith("data: ")]
+    error = json.loads(events[0])["error"]
+    assert (error["code"], error["message"]) == (code, message)
+    assert events[-1] == "[DONE]"
+
+
+async def _stream_failing_with(exc: Exception, log_message: str, async_client_factory, monkeypatch):
+    """Stream a chat whose service raises ``exc``: the (level, has traceback) of
+    each record whose message contains ``log_message``, and the response."""
     monkeypatch.setattr(chat, "get_num_tokens", lambda: lambda text: len(text.split()))
     monkeypatch.setattr(chat, "_max_model_tokens_by_name", {})
     settings = Settings()
@@ -90,7 +138,7 @@ async def test_streamed_failure_logs_at_the_level_of_its_exception(
     handler_id = logger.add(
         lambda m: captured.append((m.record["level"].name, m.record["exception"] is not None)),
         level="DEBUG",
-        filter=lambda r: r["message"] == "OpenRAG error during streaming",
+        filter=lambda r: log_message in r["message"],
     )
     body = {"model": "openrag-p", "messages": [{"role": "user", "content": "hello"}], "stream": True}
     try:
@@ -98,10 +146,4 @@ async def test_streamed_failure_logs_at_the_level_of_its_exception(
             response = await client.post("/v1/chat/completions", json=body)
     finally:
         logger.remove(handler_id)
-
-    # A server failure keeps its traceback; the other levels need none.
-    assert captured == [(level, level == "ERROR")]
-    assert response.status_code == 200
-    events = [line[len("data: ") :] for line in response.text.splitlines() if line.startswith("data: ")]
-    assert json.loads(events[0])["error"]["code"] == exc.code
-    assert events[-1] == "[DONE]"
+    return captured, response

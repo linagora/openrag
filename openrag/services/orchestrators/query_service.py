@@ -1570,7 +1570,9 @@ class QueryService:
             except Exception as exc:
                 retry_failed = True
                 logger.opt(exception=exc).log(
-                    _retry_failure_level(exc), "Empty-response retry failed; returning a short fallback", error=str(exc)
+                    _retry_failure_level(exc, caller_endpoint=_targets_caller_endpoint(llm, payload)),
+                    "Empty-response retry failed; returning a short fallback",
+                    error=str(exc),
                 )
             else:
                 retry_chunk["model"] = model_name
@@ -1686,6 +1688,8 @@ class QueryService:
 
         payload["messages"] = self._sanitize_messages(payload["messages"])
 
+        caller_endpoint = _targets_caller_endpoint(llm, payload)
+
         def filtered_stream(messages):
             return stream_with_source_filtering(
                 llm.stream_chat(messages, **_sampling(payload)),
@@ -1696,6 +1700,7 @@ class QueryService:
                 citation_protocol_active=citation_protocol_active and not structured_output,
                 extra_fields=extra_fields or None,
                 terminal_extra_fields=terminal_extra_fields,
+                caller_endpoint=caller_endpoint,
             )
 
         response_stream = filtered_stream(payload["messages"])
@@ -1711,6 +1716,7 @@ class QueryService:
                 fallback_text=_empty_response_fallback(payload["messages"]),
                 fallback_extra=fallback_extra,
                 model_name=model_name,
+                caller_endpoint=caller_endpoint,
             )
         async for sse_line in response_stream:
             yield sse_line
@@ -1819,11 +1825,25 @@ def _fallback_stream_lines(template, fallback_text: str, extra: dict, model_name
     yield "data: [DONE]\n\n"
 
 
-def _retry_failure_level(exc: BaseException) -> str:
+def _targets_caller_endpoint(llm, payload: dict) -> bool:
+    """Whether ``llm`` sends this request to the caller's own endpoint.
+
+    Read defensively: a test double may not implement the port, and a mock's
+    answer is truthy.
+    """
+    check = getattr(llm, "targets_caller_endpoint", None)
+    return callable(check) and check(payload.get("metadata")) is True
+
+
+def _retry_failure_level(exc: BaseException, *, caller_endpoint: bool = False) -> str:
     """ERROR when the provider failed, as when the retry dies after its first
     chunk ("Answer truncated"); WARNING when it refused the call or the endpoint
-    was the caller's own. The fallback answer does not make a failure less of one."""
-    if getattr(exc, "caller_shaped", False):
+    was the caller's own. The fallback answer does not make a failure less of one.
+
+    ``caller_endpoint`` covers what the client raises without ``caller_shaped``,
+    such as a raw ``httpx`` error for a dropped connection.
+    """
+    if caller_endpoint or getattr(exc, "caller_shaped", False):
         return "WARNING"
     status = getattr(exc, "status_code", None)
     # A provider's 401/403 is OpenRag's key refused: a failure, like a 5xx.
@@ -1839,6 +1859,7 @@ async def _retry_empty_response_stream(
     fallback_text: str,
     fallback_extra: dict,
     model_name: str,
+    caller_endpoint: bool = False,
 ):
     """Retry once after source filtering proves a completed answer is empty."""
     template = None
@@ -1904,7 +1925,7 @@ async def _retry_empty_response_stream(
             if answer_started or attempt == 0:
                 raise
             logger.opt(exception=exc).log(
-                _retry_failure_level(exc),
+                _retry_failure_level(exc, caller_endpoint=caller_endpoint),
                 "Empty-response stream retry failed; returning a short fallback",
                 error=str(exc),
             )

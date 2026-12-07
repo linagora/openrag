@@ -9,6 +9,8 @@ import re
 import unicodedata
 from collections.abc import Callable
 
+import httpx
+from core.utils.exceptions import InferenceError, OpenRAGError
 from core.utils.logging import get_logger
 
 logger = get_logger()
@@ -315,6 +317,29 @@ def _is_error_event(data: dict) -> bool:
     return isinstance(data.get("error"), dict) or data.get("object") == "error"
 
 
+#: What of an upstream event goes into a log record: a provider can send
+#: anything, at any size.
+_LOGGED_EVENT_CHARS = 500
+
+#: Failures that come from the upstream (its transport, or what it sent), as
+#: opposed to a bug in this filter, which stays an ERROR whoever's endpoint it is.
+_UPSTREAM_FAILURES = (OpenRAGError, httpx.TransportError)
+
+
+def _decode_event(line: str, *, caller_endpoint: bool) -> dict:
+    """Decode an SSE ``data:`` line; a malformed one is the upstream's failure."""
+    try:
+        return json.loads(line[len("data: ") :])
+    except json.JSONDecodeError as exc:
+        # The message is sent to the client: it does not echo the event.
+        raise InferenceError(
+            "The LLM sent a malformed stream event",
+            code="LLM_PARSING_ERROR",
+            status_code=502,
+            caller_shaped=caller_endpoint,
+        ) from exc
+
+
 async def stream_with_source_filtering(
     llm_stream,
     sources: list,
@@ -326,6 +351,7 @@ async def stream_with_source_filtering(
     include_all_retrieved: bool = False,
     extra_fields: dict | None = None,
     terminal_extra_fields: dict | Callable[[], dict] | None = None,
+    caller_endpoint: bool = False,
 ):
     """Process an LLM SSE stream and, when active, strip source tags.
 
@@ -358,6 +384,10 @@ async def stream_with_source_filtering(
     a clean completion; if nothing was ever streamed there is no tail to salvage,
     so a mid-stream error is re-raised to surface the real failure instead of a
     silent empty ``[DONE]``.
+
+    ``caller_endpoint`` says the stream comes from the caller's own endpoint
+    (``LLM.targets_caller_endpoint``): what it sends or how it fails is then
+    logged below ERROR.
     """
     if buffer_size is None:
         buffer_size = max(_MIN_STREAM_LOOKAHEAD, _min_sources_tag_buffer_size(len(sources)))
@@ -383,6 +413,7 @@ async def stream_with_source_filtering(
     last_finish_reason = None
     saw_done = False
     stream_error = None
+    saw_error_event = False
 
     try:
         async for line in llm_stream:
@@ -393,11 +424,18 @@ async def stream_with_source_filtering(
                 saw_done = True
                 break
 
-            data = json.loads(line[len("data: ") :])
+            data = _decode_event(line, caller_endpoint=caller_endpoint)
             data["model"] = model_name
-            if not data.get("choices") and _is_error_event(data):
+            if not saw_error_event and not data.get("choices") and _is_error_event(data):
                 # The provider failed after its 200: nothing else would log it.
-                logger.error("LLM sent an error inside the stream", model=model_name, error=data)
+                # Once per stream, and bounded.
+                saw_error_event = True
+                logger.log(
+                    "WARNING" if caller_endpoint else "ERROR",
+                    "LLM sent an error inside the stream",
+                    model=model_name,
+                    event=line[len("data: ") :][:_LOGGED_EVENT_CHARS],
+                )
 
             # `choices` can be present but empty — e.g. the OpenAI/litellm final
             # usage-report chunk sent when the caller requests
@@ -542,15 +580,19 @@ async def stream_with_source_filtering(
         extra_payload["truncated"] = True
         # A provider's own 4xx comes before any content, so an exception this far
         # in means the provider or the transport failed: ERROR, unless the answer
-        # was already complete (a finish_reason came) or the endpoint was the
-        # caller's own (an honoured ``llm_override``).
-        failed = (
-            stream_error is not None
-            and last_finish_reason is None
-            and not getattr(stream_error, "caller_shaped", False)
-        )
+        # was already complete (a finish_reason came) or the upstream was the
+        # caller's own endpoint. An error event already logged the cause.
+        theirs = caller_endpoint or getattr(stream_error, "caller_shaped", False)
+        if saw_error_event:
+            level = "DEBUG"
+        elif stream_error is None or last_finish_reason is not None:
+            level = "WARNING"
+        elif theirs and isinstance(stream_error, _UPSTREAM_FAILURES):
+            level = "WARNING"
+        else:
+            level = "ERROR"
         logger.opt(exception=stream_error).log(
-            "ERROR" if failed else "WARNING",
+            level,
             "Answer truncated: upstream stream ended without [DONE] "
             "(reason={reason}, model={model}, delivered_chars={chars}, sources={sources})",
             reason=f"{type(stream_error).__name__}: {stream_error}"

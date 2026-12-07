@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
+import httpx
 import pytest
 import services.orchestrators.query_service as qs
 from core.config import load_config
@@ -2286,6 +2287,64 @@ async def test_empty_response_retry_failure_logs_at_the_level_of_its_cause(pream
             model_name="m",
         ):
             pass
+    finally:
+        logger.remove(sink_id)
+
+    assert levels == [level]
+
+
+class _CallerEndpointLLM(FakeLLM):
+    """Honours ``llm_override.base_url``, as the real client does once allowed."""
+
+    def targets_caller_endpoint(self, metadata) -> bool:
+        return bool((metadata or {}).get("llm_override", {}).get("base_url"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["chat", "chat_stream", "chat_stream_preamble"])
+@pytest.mark.parametrize(
+    ("override", "level"),
+    [({}, "ERROR"), ({"base_url": "https://caller-llm.example/v1"}, "WARNING")],
+    ids=["configured-provider", "caller-endpoint"],
+)
+async def test_empty_response_retry_dropped_by_the_callers_endpoint_is_theirs(operation, override, level):
+    """The client raises a dropped connection as a raw ``httpx`` error, with no
+    ``caller_shaped``: the level reads the endpoint the request went to."""
+    from loguru import logger
+
+    contextualizer_result = json.dumps({"intent": "gratitude", "requires_retrieval": False, "query_list": []})
+    drop = httpx.RemoteProtocolError("peer closed connection")
+    empty_stream = ['data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n', "data: [DONE]\n\n"]
+    # Streamed, the retry breaks off after its role preamble too: the filter logs
+    # that one ("Answer truncated"), told the endpoint by the service.
+    retry_stream = (
+        ['data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n', drop]
+        if operation == "chat_stream_preamble"
+        else [drop]
+    )
+    llm = _CallerEndpointLLM(
+        chat_responses=[contextualizer_result, "", drop], stream_sequences=[empty_stream, retry_stream]
+    )
+    svc = _svc(mode="ChatBotRag", llm=llm)
+    kwargs = {
+        "partitions": ["p"],
+        "payload": {"messages": [{"role": "user", "content": "ok"}], "metadata": {"llm_override": override}},
+        "prepare_sources": lambda docs, web: [],
+        "model_name": "m",
+    }
+
+    levels: list[str] = []
+    sink_id = logger.add(
+        lambda m: levels.append(m.record["level"].name),
+        level="WARNING",
+        filter=lambda r: "retry failed" in r["message"] or "Answer truncated" in r["message"],
+    )
+    try:
+        if operation == "chat":
+            await svc.chat(**kwargs)
+        else:
+            async for _ in svc.chat_stream(**kwargs):
+                pass
     finally:
         logger.remove(sink_id)
 
