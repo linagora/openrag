@@ -14,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from core.indexing import pdf_page_cap as page_cap_module
 from core.models.document import Document, DocumentType
 from services.workers.parsers import docling_workers, marker_runtime, marker_workers, pdf_runtime
 from services.workers.parsers.parser_dispatcher import ParserDispatcher
@@ -183,7 +184,7 @@ def test_a_pdf_is_converted_in_page_chunks(total_pages, chunk_size, chunks):
     ],
 )
 def test_a_pdf_over_the_page_cap_is_converted_up_to_the_cap_only(monkeypatch, chunk_size, chunks):
-    monkeypatch.setattr(pdf_runtime, "_MAX_PDF_PAGES", 3)
+    monkeypatch.setattr(page_cap_module, "MAX_PDF_PAGES", 3)
 
     assert pdf_runtime.plan_chunks(10, chunk_size) == chunks
 

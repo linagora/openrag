@@ -1,20 +1,16 @@
 """What any PDF conversion needs, whichever parser converts.
 
-The page count, the chunk plan and the page cap, the force-kill of a wedged
-child, and the mapping of an allocator failure to ``MemoryError``. It imports
-neither Marker nor Docling, so a process that converts with one parser never
-loads the other.
+The page count, the chunk plan (up to the shared page cap), the force-kill of
+a wedged child, and the mapping of an allocator failure to ``MemoryError``. It
+imports neither Marker nor Docling, so a process that converts with one parser
+never loads the other.
 """
 
 from __future__ import annotations
 
 from core.indexing.pdf_integrity import pdfium_page_count
+from core.indexing.pdf_page_cap import pdf_page_cap
 from core.utils.child_process import kill_process_group
-
-# Parser-bomb cap: never process more than this many pages from one PDF, so a
-# crafted high-page-count file can't exhaust CPU/memory during ingestion.
-# 0 or negative disables the cap.
-_MAX_PDF_PAGES = 2000
 
 #: Torch's CPU allocator reports a refused allocation as a ``RuntimeError`` with
 #: this text, not as ``MemoryError`` — measured under ``RLIMIT_DATA`` with torch
@@ -46,13 +42,14 @@ def create_chunks(page_count: int, chunk_size: int) -> list[tuple[list[int], str
 def plan_chunks(total_pages: int, chunk_size: int) -> list[tuple[list[int] | None, str]]:
     """The ``(page_range, label)`` chunks a PDF of *total_pages* pages is converted in.
 
-    At most ``_MAX_PDF_PAGES`` pages. A ``None`` page range means every page;
+    At most ``pdf_page_cap()`` pages. A ``None`` page range means every page;
     a capped PDF always gets explicit ranges, since ``None`` would convert the
     whole file and bypass the cap. ``chunk_size`` 0 or below converts the PDF in
     one piece.
     """
-    capped = _MAX_PDF_PAGES > 0 and total_pages > _MAX_PDF_PAGES
-    page_count = min(total_pages, _MAX_PDF_PAGES) if _MAX_PDF_PAGES > 0 else total_pages
+    cap = pdf_page_cap()
+    capped = cap is not None and total_pages > cap
+    page_count = cap if capped else total_pages
     if chunk_size <= 0:
         # When capped, restrict to the first page_count pages instead of all.
         return [(list(range(page_count)), f"(first {page_count}p)") if capped else (None, "(all pages)")]

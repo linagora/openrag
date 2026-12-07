@@ -100,7 +100,7 @@ async def test_docling_converts_a_pdf_its_check_failed_on_for_another_reason(mon
     monkeypatch.setattr(docling_workers, "pdfium_page_count", unreadable)
     pool = _docling_pool()
     pool._queue = asyncio.Queue()
-    pool._queue.put_nowait(SimpleNamespace(convert=SimpleNamespace(remote=lambda _path: converted())))
+    pool._queue.put_nowait(SimpleNamespace(convert=SimpleNamespace(remote=lambda _path, _page_range=None: converted())))
 
     assert await pool.process_pdf(f"{STORED_IN}/{STORED_AS}") == "conversion"
 
