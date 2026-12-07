@@ -19,17 +19,17 @@ _TERMINAL_JOB_STATUSES = sorted(state.value for state in TERMINAL_TASK_STATES)
 _ACQUIRE_SQL = """
 WITH taken AS (
     INSERT INTO file_fences (partition_name, file_id, holder_kind, holder_id, expires_at)
-    VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5))
+    VALUES ($1, $2, $3, $4, clock_timestamp() + make_interval(secs => $5))
     ON CONFLICT (partition_name, file_id) DO UPDATE
        SET holder_kind = EXCLUDED.holder_kind,
            holder_id = EXCLUDED.holder_id,
            acquired_at = CASE
                WHEN file_fences.holder_id = EXCLUDED.holder_id THEN file_fences.acquired_at
-               ELSE now()
+               ELSE clock_timestamp()
            END,
-           expires_at = EXCLUDED.expires_at
+           expires_at = clock_timestamp() + make_interval(secs => $5)
      WHERE file_fences.holder_id = EXCLUDED.holder_id
-        OR file_fences.expires_at <= now()
+        OR file_fences.expires_at <= clock_timestamp()
         OR (
             file_fences.holder_kind = 'index'
             AND EXISTS (
@@ -82,12 +82,15 @@ class PgFileFenceRepository(FileFenceRepository):
         holder_id: str,
         ttl_seconds: float,
         take_over_finished_task: bool = True,
+        _connection: asyncpg.Connection | None = None,
     ) -> FileFence:
+        """Use the caller's transaction when acquiring a fence for queue admission."""
+        connection = self.pool if _connection is None else _connection
         # No status matches an empty list: an unexpired INDEX fence then stays
         # with its task whatever its jobs row says.
         finished_statuses = _TERMINAL_JOB_STATUSES if take_over_finished_task else []
         for _ in range(_ACQUIRE_ATTEMPTS):
-            row = await self.pool.fetchrow(
+            row = await connection.fetchrow(
                 _ACQUIRE_SQL,
                 partition,
                 file_id,
@@ -97,7 +100,7 @@ class PgFileFenceRepository(FileFenceRepository):
                 finished_statuses,
             )
             if row is None:
-                row = await self.pool.fetchrow(_HOLDER_SQL, partition, file_id)
+                row = await connection.fetchrow(_HOLDER_SQL, partition, file_id)
             if row is not None:
                 return _row_to_fence(row)
         raise RuntimeError(f"Could not read the fence of file {file_id!r} in partition {partition!r}")

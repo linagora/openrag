@@ -14,6 +14,7 @@ import asyncio
 import threading
 from collections.abc import Iterator, Mapping
 from collections.abc import Set as AbstractSet
+from pathlib import Path
 from typing import Any
 
 import ray
@@ -22,7 +23,10 @@ from core.config import load_config
 from core.indexing.image_preprocessor import decode_data_uri
 from core.indexing.parsers.document_parser import BasePooledParser
 from core.indexing.parsers.progress import report_parser_substage
+from core.indexing.pdf_integrity import pdfium_page_count
+from core.indexing.pdf_page_cap import pdf_page_cap
 from core.models.document import Document, DocumentType, ImageBlock, ProcessedDocument, TextBlock
+from core.utils.exceptions import InvalidDocumentError
 from core.utils.logging import get_logger
 from docling.backend.pypdfium2_backend import PyPdfiumDocumentBackend
 from docling.datamodel.base_models import InputFormat
@@ -34,6 +38,7 @@ from docling.datamodel.pipeline_options import (
     TableFormerMode,
     TableStructureOptions,
 )
+from docling.datamodel.settings import DEFAULT_PAGE_RANGE
 from docling.document_converter import DocumentConverter, PdfFormatOption
 from docling_core.transforms.serializer.base import BaseDocSerializer, SerializationResult
 from docling_core.transforms.serializer.markdown import (
@@ -59,7 +64,7 @@ from docling_core.types.doc.document import (
 )
 from pydantic import PrivateAttr
 
-from ..ray_utils import call_ray_actor_with_timeout, retry_with_backoff
+from ..ray_utils import call_ray_actor_with_timeout, find_cause, retry_with_backoff
 
 logger = get_logger()
 
@@ -334,9 +339,16 @@ class DoclingWorker:
             }
         )
 
-    async def convert(self, file_path: str) -> ConversionResult:
+    async def convert(self, file_path: str, page_range: tuple[int, int] | None = None) -> ConversionResult:
+        """Convert the PDF, only pages ``page_range`` (1-based, inclusive) when given.
+
+        ``page_range`` is optional so a pool from the previous release, which
+        does not pass it, can still call a worker it created.
+        """
         with torch.no_grad():
-            return await asyncio.to_thread(self.converter.convert, str(file_path))
+            return await asyncio.to_thread(
+                self.converter.convert, str(file_path), page_range=page_range or DEFAULT_PAGE_RANGE
+            )
 
 
 # max_restarts mirrors MarkerPool: the detached pool supervisor must survive its
@@ -369,14 +381,35 @@ class DoclingPool:
 
     async def process_pdf(self, file_path: str) -> ConversionResult:
         timeout = self.config.loader.docling_timeout
+        # Docling reads the PDF with pdfium: a file pdfium cannot open raises
+        # ``InvalidDocumentError`` here, before a worker is taken and outside the
+        # retries, since the same bytes fail the same way every time. Off the
+        # loop, which every other conversion's bookkeeping runs on.
+        try:
+            total_pages = await asyncio.to_thread(pdfium_page_count, file_path)
+        except InvalidDocumentError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - not the file's fault; the conversion retries it
+            self.logger.warning(f"Could not check that the PDF opens; converting it anyway: {exc}")
+            total_pages = None
+        # The same page cap as Marker (#1519). ``page_range``, not
+        # ``max_num_pages``: Docling refuses a document over ``max_num_pages``
+        # instead of converting its first pages. Passed even when the count is
+        # unknown: a range past the last page converts every page there is.
+        cap = pdf_page_cap()
+        page_range = (1, cap) if cap is not None else None
+        if cap is not None and total_pages is not None and total_pages > cap:
+            self.logger.warning(f"PDF has {total_pages} pages; processing only the first {cap} (max page cap)")
+        # The name, not the path: this ends up in the task's error.
+        description = f"DoclingPool PDF ({Path(file_path).name})"
 
         async def attempt(i: int) -> ConversionResult:
             actor: DoclingWorker = await self._queue.get()
             try:
                 return await call_ray_actor_with_timeout(
-                    actor.convert.remote(file_path),
+                    actor.convert.remote(file_path, page_range),
                     timeout=timeout,
-                    task_description=f"DoclingPool PDF ({file_path})",
+                    task_description=description,
                 )
             finally:
                 await self._queue.put(actor)
@@ -385,7 +418,7 @@ class DoclingPool:
             attempt,
             max_retries=self.config.loader.docling_max_task_retry,
             base_delay=self.config.loader.docling_retry_base_delay,
-            task_description=f"DoclingPool PDF ({file_path})",
+            task_description=description,
         )
 
 
@@ -513,11 +546,19 @@ class DoclingLoader(BasePooledParser):
 
     async def _dispatch(self, file_path: str) -> ConversionResult:
         pool = self._pool()
-        return await call_ray_actor_with_timeout(
-            pool.process_pdf.remote(file_path),
-            timeout=self.config.loader.docling_timeout,
-            task_description=f"DoclingLoader PDF loading ({file_path})",
-        )
+        try:
+            return await call_ray_actor_with_timeout(
+                pool.process_pdf.remote(file_path),
+                timeout=self.config.loader.docling_timeout,
+                task_description=f"DoclingLoader PDF loading ({Path(file_path).name})",
+            )
+        except Exception as exc:
+            # The pool found the file unreadable: raise that error, not the Ray
+            # wrapper around it (see ``MarkerLoader._convert_pdf``).
+            invalid = find_cause(exc, InvalidDocumentError)
+            if invalid is None:
+                raise
+            raise InvalidDocumentError(invalid.message, code=invalid.code) from exc
 
     @staticmethod
     def _build_text_blocks(

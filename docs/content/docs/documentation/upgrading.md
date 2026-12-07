@@ -13,6 +13,102 @@ The commands are written for bash. In zsh, run `setopt interactive_comments sh_w
 first. Without it, zsh does not treat `#` as the start of a comment and does not
 split `$DC` into `docker compose`, so the commands below fail.
 
+## OpenRAG UNRELEASED: query expansion removed
+
+Retrieval no longer expands a query. The `multiQuery` retriever had the LLM write
+variants of each query and searched with all of them; the `hyde` retriever had it
+write an answer to the query and searched with that. Both are removed: retrieval
+searches each query once, as the `single` retriever of the seeded `default`
+preset did, and a retrieval preset has no `type` any more. The query
+contextualizer still rewrites the last message as a standalone query, and splits
+a question into sub-queries when it covers independent parts (two periods, two
+products), but it does not add rephrasings of the same question.
+
+The upgrade deletes the retrieval presets named `multiquery` and `hyde`, edited
+or not, unless a partition uses one; to keep an edited one, rename it before
+upgrading. A partition on one keeps it: the preset no longer expands the query,
+and keeps its other settings (candidate and result limits, similarity threshold,
+reranker), which can differ from `default`'s. Moving the partition to `default`
+gives it `default`'s settings as well, so its results can change by more than the
+expansion: compare the two presets first, or rename this one to keep its settings
+under a name that no longer suggests an expansion. The upgrade removes `type`,
+`llm`, `hyde_prompt_name` and `multi_query_prompt_name` from the stored retrieval
+presets. A downgrade restores neither these fields nor the deleted presets; a
+request that still sends the fields has no effect. `GET /presets/options` no
+longer returns `retrieval_types`. `RETRIEVER_TYPE` is no longer read: remove it.
+The retrieval configuration fingerprint, in a retrieval trace and in a partition
+snapshot, changes once, even for an unchanged preset: the removed fields no longer
+go into it.
+The `hyde` and `multi_query` prompts are no longer used; they can still be listed,
+edited and deleted, but not created. See
+[Pipeline Presets](/openrag/documentation/api/#-pipeline-presets).
+
+## OpenRAG UNRELEASED: the bundled PostgreSQL image
+
+The Helm chart now pins the bundled PostgreSQL image to PostgreSQL 18.7.0 by
+digest, instead of the bitnami sub-chart's `latest`
+(see [Bundled PostgreSQL image](/openrag/documentation/kubernetes/#bundled-postgresql-image)).
+The image reference changes, so the upgrade restarts the PostgreSQL pod, which
+starts only if its data directory is PostgreSQL 18. A release installed from chart
+0.4.0 or later with the default image has one, but an image override may have left
+an older major. To check before upgrading:
+
+```sh
+kubectl exec -n <release namespace> <fullname>-postgresql-0 -- cat /bitnami/postgresql/data/PG_VERSION
+```
+
+The chart's digest takes precedence over any tag, so if your values already set
+`postgresql.image` (check with `helm get values <release> -n <release namespace>`),
+the upgrade replaces that image with 18.7.0. If `PG_VERSION` prints anything other
+than `18`, set `postgresql.image.repository` and `tag` to an image of that major and
+`postgresql.image.digest: ""`, or dump and restore into PostgreSQL 18. Docker
+Compose is not affected.
+
+## OpenRAG UNRELEASED on Kubernetes: `POSTGRES_AUTO_CREATE_DB` the chart refuses
+
+From OpenRAG UNRELEASED, the chart checks `POSTGRES_AUTO_CREATE_DB` as it checks
+`POSTGRES_RUN_MIGRATIONS` (see
+[OpenRAG 2.3.2 on Kubernetes: migration settings the chart refuses](#openrag-232-on-kubernetes-migration-settings-the-chart-refuses)).
+Values that rendered before can now stop `helm upgrade`, before it changes anything
+in the cluster; the error names the setting to change. Render the new chart with
+your values first, as in [Render the new chart offline](#render-the-new-chart-offline),
+to find out before the upgrade.
+
+| The chart refuses | What to change |
+|---|---|
+| `POSTGRES_AUTO_CREATE_DB` in `env.config` or `env.secrets` that disagrees with `postgresProvisioning.autoCreateDatabase`. This includes `POSTGRES_AUTO_CREATE_DB: "false"` set for a managed PostgreSQL while `autoCreateDatabase` is left at its default, `true`. | Remove `POSTGRES_AUTO_CREATE_DB` and set `autoCreateDatabase`, which the chart turns into that variable. |
+| `POSTGRES_AUTO_CREATE_DB` in `env.config` or `env.secrets` with a value the app rejects at startup: anything but `true`, `1`, `yes`, `false`, `0`, `no` (in any case), or blank. | The same. |
+| `autoCreateDatabase` set to anything but `true`, `1`, `yes`, `false`, `0` or `no`. A value such as `on` used to render and stop the app at startup; a blank one used to render and leave database creation on. | Set it to `true` or `false`. |
+
+As for `POSTGRES_RUN_MIGRATIONS`, the chart can check `env.secrets` only when it
+renders the Secret itself: a `POSTGRES_AUTO_CREATE_DB` in an `env.existingSecret` or
+in a secret from an external secrets operator replaces `autoCreateDatabase`
+unchecked.
+
+## OpenRAG 2.3.7: the reranker model revision
+
+On 2026-11-21, `Alibaba-NLP/gte-multilingual-reranker-base`, the default reranker
+model, switched to a configuration that the Transformers version in the bundled
+Infinity 0.0.77 image cannot read. A reranker that downloads the model again, for
+example after the 2.3.6 `docker compose down` and `up -d`, fails at startup with
+``model type `gte` but Transformers does not recognize this architecture``.
+
+From OpenRAG 2.3.7, the Docker Compose reranker loads that model at the last
+revision before the change. Set `RERANKER_REVISION` to load another one. A
+different `RERANKER_MODEL` loads its default branch, as before. See
+[Reranker configuration](/openrag/documentation/env_vars/#reranker-configuration).
+
+The Helm chart does not pin the revision. On Kubernetes, with the default model,
+add the revision to the reranker's flags in your values:
+
+```yaml
+reranker:
+  extraArgs: ["--revision", "8215cf04918ba6f7b6a62bb44238ce2953d8831c"]
+```
+
+If `reranker.extraArgs` already holds flags, append these two to the list. If it
+already sets `--revision`, change that value instead of adding a second one.
+
 ## OpenRAG 2.3.6
 
 During a failed-auth IP lockout, a recently validated `AUTH_TOKEN` can be
@@ -145,7 +241,104 @@ who did go over their quota can upload again once their file count is below the
 limit: they delete enough files to get below it, or an administrator raises the
 quota above their current count.
 
-## UNRELEASED: credential checks and embedder sync
+## OpenRAG 2.3.6: Chainlit identifies users by account id
+
+Chainlit now identifies each user as `openrag-user:<id>`, the OpenRAG account id,
+instead of the display name, the email or `User #<id>`. Display names can be shared
+by several accounts, and Chainlit keys its persisted users, and so the ownership
+of chat threads, on that identifier. The name a user sees is unchanged.
+
+Every chat user logs in again once after the upgrade: Chainlit sessions from the
+previous release still name the old identifier, so they are refused.
+
+The rest only matters if Chainlit chat history is persisted: `CHAINLIT_DATALAYER_COMPOSE`
+or `DATABASE_URL` is set for OpenRAG, as
+[Chainlit data persistency](/openrag/documentation/chainlit_data_persistency/) sets it up.
+Under the previous release, accounts that shared a Chainlit user could open each
+other's threads, and the source links in those threads carry the API token, or in
+OIDC mode the session, they were signed in with. The database does not record
+reliably which accounts shared one, so the two steps below hold every thread from
+before the upgrade and replace every credential:
+
+- Each user starts with an empty chat history. The threads from before the upgrade
+  stay in the database, but no account can open them.
+- Every account needs a new API token, API clients included.
+
+Run both steps once no instance of the previous release is running, ideally after
+stopping it and before starting 2.3.6. Step 2 ends by starting OpenRAG.
+
+#### 1. Hold the threads
+
+A Chainlit user named `openrag-user:<id>` goes to account `<id>` at its next login,
+threads included. One may predate 2.3.6: the previous release named Chainlit users
+after the display name, so an account could make one by taking that name, and the
+rename statements this page first gave for 2.3.6 could give an account another's
+threads. And any signed-in user can read a shared thread. Run this in the Chainlit
+data-layer database: it moves those users aside, under a name no login produces,
+and stops sharing every thread:
+
+```sql
+BEGIN;
+UPDATE "User" SET identifier = 'pre-2.3.6:' || identifier || ':' || id WHERE identifier LIKE 'openrag-user:%';
+UPDATE "Thread" SET metadata = metadata::jsonb - 'is_shared' - 'shared_at' WHERE metadata::jsonb -> 'is_shared' IS NOT NULL;
+COMMIT;
+```
+
+If 2.3.6 already ran, this also moves aside the users it created, with the threads
+written since the upgrade. Each user gets a new Chainlit user at the next login.
+
+#### 2. Replace every API token and sign everyone out
+
+Run this on the OpenRAG database. It removes the token of every account but
+account 1, and ends every OIDC session:
+
+```sql
+BEGIN;
+UPDATE users SET token = NULL WHERE id <> 1;
+UPDATE oidc_sessions SET revoked_at = now() WHERE revoked_at IS NULL;
+COMMIT;
+```
+
+Then, before starting OpenRAG, or recreating it if 2.3.6 is running:
+
+- Set a new `AUTH_TOKEN`. OpenRAG writes it to account 1 at each start. If you did
+  not set it before, you can remove it again afterwards: account 1 keeps the
+  token.
+- For an account in `auth.seed_users`, change its configured token, which OpenRAG
+  also writes back at each start.
+- Set a new `CHAINLIT_AUTH_SECRET`. Chainlit signs its logins with it, and a login
+  lasts 15 days, restarts included.
+
+Generate each new value with `printf 'or-%s\n' "$(openssl rand -hex 16)"`: an
+`AUTH_TOKEN` in that format keeps working during a failed-auth lockout (see
+[OpenRAG 2.3.6](#openrag-236)), and each value must be at least 12 characters.
+With Compose, put these values in the environment file 2.3.6 reads, the one
+`OPENRAG_ENV_FILE` names (`infra/compose/.env` by default): 2.3.6 ignores
+`SHARED_ENV`. If your settings are still in a `SHARED_ENV` file, move them first, as
+[OpenRAG 2.3.6: credential checks and embedder sync](#openrag-236-credential-checks-and-embedder-sync)
+describes.
+
+Start or recreate OpenRAG, so that it reads the new values: with Compose,
+`docker compose up -d`, since `docker compose restart` keeps the old ones. With
+`ray.enabled: true` on Kubernetes, also delete the Ray pods, which run the API
+under Ray Serve and keep the old values until recreated
+(`kubectl delete pod -n <release namespace> -l ray.io/cluster=<fullname>-raycluster`).
+With `env.existingSecret` or an external secrets provider, changing the Secret does
+not restart the API pod (the chart's `checksum/secret` only covers chart values):
+also run `kubectl rollout restart -n <release namespace> deployment/<fullname>-openrag`.
+Then check that account 1's old token is refused. If it still works, a process that
+started with the old value put it back, as an old pod can during a rolling update: once
+no old pod is left, restart the API once more (see
+[Rotating a secret](/openrag/documentation/kubernetes/#rotating-a-secret)).
+
+Every chat user signs in again. In token mode, the chat login takes the account's API
+token as its password. An account in `auth.seed_users` signs in with the new token
+configured above; do not regenerate it, since the next start writes the configured
+one back. Every other account but account 1 needs a regenerated token
+(`POST /users/{id}/regenerate_token`, as an administrator) before its user can sign in
+to the chat, as does any API client.
+
+## OpenRAG 2.3.6: credential checks and embedder sync
 
 Compose now checks service credentials before PostgreSQL, MinIO, Milvus initialization,
 and bundled Grafana start. The first startup may need to download the `python:3.12-slim`
@@ -171,7 +364,16 @@ For a custom file, pass its absolute path with `--output`, for example
 preserves the token in the selected file, fills in missing template settings,
 and migrates supported legacy `SHARED_ENV` paths. If it cannot resolve the old
 path, configure the custom file as described below and remove `SHARED_ENV`.
-Restore your previous `SHARED_ENV` setting if you roll back to 2.3.5 Compose.
+The script reads a relative `SHARED_ENV` from the directory of the file it
+updates, where Compose read it from `infra/compose/`: in a custom file stored
+elsewhere, replace a relative `SHARED_ENV` with its absolute path first. If
+`SHARED_ENV` names a second file, merge that file into this one and remove
+`SHARED_ENV` before running the script, so that the steps below apply to one file.
+The API read its settings from that file: where both files set the same setting,
+such as `AUTH_TOKEN`, keep that file's value.
+If you roll back to 2.3.5 Compose, point `SHARED_ENV` at the merged file, not the
+file it named before: that one still holds the old values, such as the `AUTH_TOKEN`
+replaced in the Chainlit section above.
 
 Keep the environment file private. For any custom file, set `OPENRAG_ENV_FILE`
 in that file to its own absolute path and pass the same path to Compose with

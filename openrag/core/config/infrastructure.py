@@ -52,6 +52,7 @@ class RDBConfig(ConfigMixin):
     user: str = "root"
     password: str = Field(default="", repr=False)
     default_file_quota: int = -1
+    indexing_max_unfinished_jobs_per_user: int | None = Field(default=None, ge=1)
     # `database` is intentionally optional — historically the database name is
     # derived from the Milvus collection name (`partitions_for_collection_{collection}`)
     # by the caller wiring the catalog store. The connection manager raises if
@@ -169,7 +170,5 @@ class PromptsConfig(ConfigMixin):
     chunk_contextualizer: str = "chunk_contextualizer_tmpl.txt"
     image_describer: str = "image_captioning_tmpl.txt"
     spoken_style_answer: str = "spoken_style_answer_tmpl.txt"
-    hyde: str = "hyde.txt"
-    multi_query: str = "multi_query_pmpt_tmpl.txt"
     topic_tagger: str = "topic_tagger_tmpl.txt"
     asr_transcription: str = "asr_transcription_tmpl.txt"

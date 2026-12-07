@@ -12,8 +12,10 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
-from core.utils.exceptions import ConflictError, FileFenceLostError
+from core.utils.exceptions import ConflictError, FileFenceLostError, PartitionNotFoundError
 from services.workers.dispatcher import WorkerDispatcher
+
+from .test_file_quota_reservations import _create_user
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")]
 
@@ -33,7 +35,7 @@ def _remote_mock(return_value: Any = None) -> MagicMock:
     return method
 
 
-def _dispatcher(store, *, tsm: MagicMock | None = None) -> tuple[WorkerDispatcher, MagicMock]:
+def _dispatcher(store, *, tsm: MagicMock | None = None, fences: bool = True) -> tuple[WorkerDispatcher, MagicMock]:
     if tsm is None:
         tsm = MagicMock()
         tsm.set_queued_details_v2 = _remote_mock({"accepted": True, "reason": None, "existing_task_id": None})
@@ -57,7 +59,7 @@ def _dispatcher(store, *, tsm: MagicMock | None = None) -> tuple[WorkerDispatche
         document_repo=store.document_repo,
         workspace_repo=store.workspace_repo,
         collection="default",
-        file_fence_repo=store.file_fence_repo,
+        file_fence_repo=store.file_fence_repo if fences else None,
         timeout=5.0,
     )
     return dispatcher, pool
@@ -238,6 +240,32 @@ async def test_a_copy_of_a_file_being_replaced_is_refused(store):
     assert caught.value.code == "DOCUMENT_INDEXING_IN_PROGRESS"
     chunks.insert_entities.assert_not_awaited()
     assert await store.file_fence_repo.get(partition=PARTITION, file_id="copy-1") is None
+
+
+@pytest.mark.parametrize(
+    ("fences", "refusal"),
+    [(False, PartitionNotFoundError), (True, FileFenceLostError)],
+    ids=["ray", "postgres"],
+)
+async def test_a_copy_into_a_partition_deleted_meanwhile_does_not_create_it_again(store, fences, refusal):
+    source_id = f"copy-source-{fences}"
+    target = f"copy-target-{fences}"
+    await store.document_repo.add_file_to_partition(file_id=source_id, partition=PARTITION)
+    await store.partition_repo.create_partition(target)
+    user = {"id": await _create_user(store)}
+    copying, _ = _dispatcher(store, fences=fences)
+    chunks = _with_chunks(copying, source_id)
+
+    async def delete_target(*_args: Any, **_kwargs: Any) -> None:
+        await store.pool.execute("DELETE FROM partitions WHERE partition = $1", target)
+
+    chunks.insert_entities.side_effect = delete_target
+
+    with pytest.raises(refusal):
+        await copying.copy_file(source_id, {"file_id": "copy-1", "partition": target}, PARTITION, user)
+
+    assert await store.pool.fetchval("SELECT 1 FROM partitions WHERE partition = $1", target) is None
+    assert chunks.delete_by_filter.await_args.args[0]["file_id"] == "copy-1"
 
 
 async def test_a_workspace_delete_during_a_replace_leaves_the_replace_nothing_to_commit(store):

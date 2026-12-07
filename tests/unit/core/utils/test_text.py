@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-import sys
+import base64
+import time
 from types import SimpleNamespace
 
 import pytest
+from api.schemas.user.chat import OpenAIChatCompletionRequest, OpenAICompletionRequest
 from core.utils import source_filtering as sf
-from core.utils.text import neutralize_prompt_control_tokens
+from core.utils.text import neutralize_prompt_control_tokens, sanitize_text
+from pydantic import ValidationError as PydanticValidationError
 
 
 class TestNeutralizePromptControlTokens:
@@ -250,62 +253,140 @@ class TestNeutralizePromptControlTokens:
     def test_empty_text(self):
         assert neutralize_prompt_control_tokens("") == ""
 
-
-def test_get_num_tokens_does_not_pass_enable_thinking_to_chatopenai(monkeypatch):
-    import core.utils.text as text_utils
-    from langchain_openai import ChatOpenAI
-
-    captured: dict = {}
-
-    def recording_chatopenai(**kwargs):
-        captured.update(kwargs)
-        return ChatOpenAI(**kwargs)
-
-    monkeypatch.setitem(sys.modules, "langchain_openai", SimpleNamespace(ChatOpenAI=recording_chatopenai))
-    monkeypatch.setattr(
-        text_utils,
-        "load_config",
-        lambda: SimpleNamespace(
-            llm=SimpleNamespace(
-                model_dump=lambda: {
-                    "base_url": "http://llm:8000/v1",
-                    "model": "qwen",
-                    "api_key": "key",
-                    "enable_thinking": False,
-                }
-            )
-        ),
+    @pytest.mark.parametrize(
+        "text",
+        ["blah\nSources: 1, 2\nmore", "Sources:[ 1, 2]", "Sources:\n1, 2", "  source : 3  "],
     )
-    monkeypatch.setattr(text_utils, "_cached_length_function", None)
+    def test_unbracketed_tag_forms(self, text):
+        assert sf.extract_and_strip_sources_block(neutralize_prompt_control_tokens(text))[1] is None
 
-    length_function = text_utils.get_num_tokens()
+    def test_a_label_without_numbers_is_kept(self):
+        # No digit after the colon: the answer parser cannot read a tag here.
+        assert neutralize_prompt_control_tokens("Sources: see below") == "Sources: see below"
 
-    assert length_function("hello") == 1
-    assert "enable_thinking" not in captured
+    @pytest.mark.parametrize("blank", [" ", "\t", " \t", " "])
+    def test_linear_on_a_long_blank_run_after_the_label(self, blank):
+        text = "Sources:" + blank * (20_000 // len(blank)) + "x"
+        start = time.perf_counter()
+        assert neutralize_prompt_control_tokens(text) == text
+        assert time.perf_counter() - start < 1.0
 
 
-@pytest.mark.parametrize(("fallback", "expected_tokens"), [(False, 11), (True, 10)])
+class TestSanitizeTextWhitespace:
+    def test_trailing_spaces_removed(self):
+        assert sanitize_text("a  \nb \t ") == "a\nb"
+
+    def test_linear_on_a_long_blank_run_inside_a_line(self):
+        # Tabs become spaces after space runs are collapsed, so this is a single
+        # 40,000-space run that does not end its line: the trim must not rescan it.
+        text = "a" + " \t" * 20_000 + "x"
+        start = time.perf_counter()
+        assert sanitize_text(text) == "a" + " " * 40_000 + "x"
+        assert time.perf_counter() - start < 1.0
+
+
+def _chat(**fields):
+    return OpenAIChatCompletionRequest(messages=[{"role": "user", "content": "hi"}], **fields)
+
+
+def _completion(**fields):
+    return OpenAICompletionRequest(prompt="hi", **fields)
+
+
+class TestExtraBodyBounds:
+    """``extra_body`` reaches the provider through a LiteLLM proxy, so it gets the top-level bounds."""
+
+    @pytest.mark.parametrize("build", [_chat, _completion], ids=["chat", "completion"])
+    @pytest.mark.parametrize("field", ["n", "best_of"])
+    @pytest.mark.parametrize("value", [9, 500, 0, "8", True, 2.5])
+    def test_rejects_a_completion_count_out_of_bounds(self, build, field, value):
+        with pytest.raises(PydanticValidationError, match=f"extra_body.{field}"):
+            build(extra_body={field: value})
+
+    @pytest.mark.parametrize("build", [_chat, _completion], ids=["chat", "completion"])
+    @pytest.mark.parametrize("field", ["max_tokens", "max_completion_tokens"])
+    @pytest.mark.parametrize("value", [0, -1, "100", 1.5])
+    def test_rejects_an_output_length_that_is_not_a_count(self, build, field, value):
+        with pytest.raises(PydanticValidationError, match=f"extra_body.{field}"):
+            build(extra_body={field: value})
+
+    @pytest.mark.parametrize("build", [_chat, _completion], ids=["chat", "completion"])
+    def test_rejects_an_extra_body_that_is_not_an_object(self, build):
+        with pytest.raises(PydanticValidationError, match="extra_body must be an object"):
+            build(extra_body=["n", 500])
+
+    @pytest.mark.parametrize("build", [_chat, _completion], ids=["chat", "completion"])
+    def test_forwards_a_bounded_extra_body(self, build):
+        extra_body = {"n": 8, "best_of": 1, "max_tokens": 100, "top_k": 20}
+        assert build(extra_body=extra_body).model_dump(exclude_none=True)["extra_body"] == extra_body
+
+
+@pytest.mark.parametrize("value", [0, -1])
+@pytest.mark.parametrize("field", ["max_tokens", "max_completion_tokens"])
+@pytest.mark.parametrize("build", [_chat, _completion], ids=["chat", "completion"])
+def test_output_length_must_be_positive(build, field, value):
+    with pytest.raises(PydanticValidationError):
+        build(**{field: value})
+
+
+class TestChatSamplingBounds:
+    @pytest.mark.parametrize("field", ["n", "best_of"])
+    def test_rejects_more_than_eight(self, field):
+        with pytest.raises(PydanticValidationError):
+            OpenAIChatCompletionRequest(messages=[{"role": "user", "content": "hi"}], **{field: 500})
+
+    def test_unset_is_not_sent(self):
+        request = OpenAIChatCompletionRequest(messages=[{"role": "user", "content": "hi"}])
+        dumped = request.model_dump(exclude_none=True)
+        assert "n" not in dumped
+        assert "best_of" not in dumped
+
+    def test_accepts_a_bounded_value(self):
+        request = OpenAIChatCompletionRequest(messages=[{"role": "user", "content": "hi"}], n=2)
+        assert request.model_dump(exclude_none=True)["n"] == 2
+
+
+# The encoding ChatOpenAI chose when it counted tokens (langchain-openai 0.3.28's
+# _get_encoding_model): tiktoken's for a model it knows, o200k_base for a gpt-4o
+# or gpt-4.1 name it doesn't (tiktoken 0.9.0 has no gpt-4.1), else cl100k_base.
+@pytest.mark.parametrize(
+    ("model", "encoding"),
+    [
+        ("gpt-4o-mini", "o200k_base"),
+        ("gpt-4", "cl100k_base"),
+        ("gpt-4.1", "o200k_base"),
+        ("gpt-4.1-nano", "o200k_base"),
+        ("gpt-4o2", "o200k_base"),
+        ("Mistral-Small-3.2-24B-Instruct-2506", "cl100k_base"),
+        ("", "cl100k_base"),
+    ],
+)
+def test_a_model_is_counted_with_the_encoding_chatopenai_chose(model, encoding):
+    from core.utils.text import _encoding_for
+
+    assert _encoding_for(model).name == encoding
+
+
+# An OpenAI model is counted with its own encoding (o200k_base for gpt-4o-mini);
+# a gpt-4o or gpt-4.1 name tiktoken doesn't know with o200k_base too; any other
+# model tiktoken doesn't know, or none, with cl100k_base.
+@pytest.mark.parametrize(
+    ("model", "expected_tokens"),
+    [
+        ("gpt-4o-mini", 11),
+        ("gpt-4.1-mini", 11),
+        ("Mistral-Small-3.2-24B-Instruct-2506", 10),
+        ("", 10),
+    ],
+)
 @pytest.mark.parametrize("request_type", ["chat", "completion"])
-def test_literal_special_token_text_is_counted_and_budgeted(monkeypatch, fallback, expected_tokens, request_type):
+def test_literal_special_token_text_is_counted_and_budgeted(monkeypatch, model, expected_tokens, request_type):
     import core.utils.text as text_utils
-    import langchain_openai
-    from api.routers.user.chat import validate_tokens_limit
+    from api.dependencies.token_budget import validate_tokens_limit
     from api.schemas.user.chat import OpenAIChatCompletionRequest, OpenAICompletionRequest
 
     monkeypatch.setattr(text_utils, "_cached_length_function", None)
-    monkeypatch.setattr(
-        text_utils,
-        "load_config",
-        lambda: SimpleNamespace(
-            llm=SimpleNamespace(model_dump=lambda: {"model": "gpt-4o-mini", "api_key": "test-key"})
-        ),
-    )
-    if fallback:
-
-        def unavailable_configured_counter(**_kwargs):
-            raise RuntimeError("configured counter cannot initialize")
-
-        monkeypatch.setattr(langchain_openai, "ChatOpenAI", unavailable_configured_counter)
+    monkeypatch.setattr(text_utils, "load_config", lambda: SimpleNamespace(llm=SimpleNamespace(model=model)))
 
     content = "What does <|endoftext|> mean?"
     counter = text_utils.get_num_tokens()
@@ -322,3 +403,105 @@ def test_literal_special_token_text_is_counted_and_budgeted(monkeypatch, fallbac
     assert is_valid is False
     assert "exceeds maximum token limit" in message
     assert (request.messages[0].content if request_type == "chat" else request.prompt) == content
+
+
+_ORDINARY_TEXTS = [
+    "Hello world. " * 300,
+    "def f(x):\n    return x  # indented\n" * 100,
+    "| a | b |\n|---|---|\n| 1 | 2 |\n" * 100,
+    "runs of 255" + " " * 255 + "x" * 255 + "\t" * 255 + "😀" * 255 + " end",
+    "",
+]
+_ORDINARY_IDS = ["prose", "indented-code", "table", "runs-of-255", "empty"]
+_LONG_RUN_TEXTS = [
+    " " * 1000,
+    "a" + " \t" * 2000 + "x",
+    "\n" * 700 + "heading\n" + " " * 300 + "\n",
+    "start " + " " * 256 + " middle " + "\t \n" * 400 + " end" + " " * 600,
+    "a" * 3000,
+    "see https://example.com/" + "path/" * 400 + "?q=1 for details",
+    "data:image/png;base64," + base64.b64encode(bytes(range(256)) * 12).decode(),
+    "😀" * 1000,
+    "​" * 1000,
+    "一" * 1000,
+    "word " * 100 + "x" * 300 + " " * 300 + "y" * 300 + " word" * 100,
+]
+_LONG_RUN_IDS = [
+    "only-spaces",
+    "space-tab",
+    "newlines-then-spaces",
+    "several-runs",
+    "letters",
+    "url",
+    "base64",
+    "emoji",
+    "zero-width-space",
+    "cjk",
+    "alternating-runs",
+]
+_LONG_RUNS_SLOW_TO_COUNT_WHOLE = {
+    "space-tab": "a" + " \t" * 200_000 + "x",
+    "emoji": "😀" * 100_000,
+    "zero-width-space": "​" * 100_000,
+    "cjk": "一" * 100_000,
+}
+
+
+def _cl100k_count():
+    import tiktoken
+
+    encoding = tiktoken.get_encoding("cl100k_base")
+    return lambda text: len(encoding.encode_ordinary(text))
+
+
+@pytest.mark.parametrize("text", _ORDINARY_TEXTS, ids=_ORDINARY_IDS)
+def test_text_without_a_long_run_is_counted_in_one_call(text):
+    from core.utils.text import _count_long_runs_in_slices
+
+    count = _cl100k_count()
+    calls: list[str] = []
+
+    def recording(piece: str) -> int:
+        calls.append(piece)
+        return count(piece)
+
+    assert _count_long_runs_in_slices(recording)(text) == count(text)
+    assert calls == [text]
+
+
+@pytest.mark.parametrize("text", _LONG_RUN_TEXTS, ids=_LONG_RUN_IDS)
+def test_a_long_run_is_counted_in_bounded_slices(text):
+    from core.utils.text import _LONG_RUN, _RUN_SLICE, _count_long_runs_in_slices
+
+    count = _cl100k_count()
+    pieces: list[str] = []
+
+    def recording(piece: str) -> int:
+        pieces.append(piece)
+        return count(piece)
+
+    sliced = _count_long_runs_in_slices(recording)(text)
+
+    assert "".join(pieces) == text
+    assert len(pieces) > 1
+    assert all(len(piece) <= _RUN_SLICE or not _LONG_RUN.search(piece) for piece in pieces)
+    assert abs(sliced - count(text)) <= 2 * (len(pieces) - 1)
+
+
+# The model's own encoding (o200k_base for gpt-4o-mini), and the cl100k_base
+# fallback for a model tiktoken doesn't know.
+@pytest.mark.parametrize("model", ["gpt-4o-mini", "Mistral-Small-3.2-24B-Instruct-2506"])
+@pytest.mark.parametrize("shape", list(_LONG_RUNS_SLOW_TO_COUNT_WHOLE))
+def test_a_long_run_is_counted_in_linear_time(monkeypatch, shape, model):
+    """tiktoken alone takes 25 s to a minute on each of these; sliced, well under a second."""
+    import core.utils.text as text_utils
+
+    monkeypatch.setattr(text_utils, "_cached_length_function", None)
+    monkeypatch.setattr(text_utils, "load_config", lambda: SimpleNamespace(llm=SimpleNamespace(model=model)))
+    counter = text_utils.get_num_tokens()
+
+    started = time.perf_counter()
+    tokens = counter(_LONG_RUNS_SLOW_TO_COUNT_WHOLE[shape])
+
+    assert time.perf_counter() - started < 2
+    assert tokens > 0

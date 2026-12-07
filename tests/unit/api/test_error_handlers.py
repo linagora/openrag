@@ -49,6 +49,10 @@ def app() -> FastAPI:
     async def _raise_quota() -> None:
         raise QuotaExceededError("too many files")
 
+    @app.get("/raise/queue_limit")
+    async def _raise_queue_limit() -> None:
+        raise OpenRAGError("Queue limit reached", code="INDEXING_QUEUE_LIMIT_REACHED", status_code=429, retry_after=60)
+
     @app.get("/raise/validation")
     async def _raise_validation() -> None:
         raise ValidationError("bad input")
@@ -388,6 +392,9 @@ def test_the_exception_keeps_the_providers_status() -> None:
         # The caller's own endpoint refused the call, including its own key (401 -> 400).
         (InferenceError("LLM error (404)", status_code=404, caller_shaped=True), 404, "INFO"),
         (InferenceError("LLM error (401)", status_code=401, caller_shaped=True), 400, "INFO"),
+        # The caller's own endpoint failed: theirs too, so no ERROR they could raise at will.
+        (InferenceError("LLM error (503)", status_code=503, caller_shaped=True), 503, "INFO"),
+        (InferenceTimeoutError("LLM timed out", caller_shaped=True), 504, "INFO"),
         # A provider refused OpenRag's call: its 4xx is passed through.
         (InferenceError("LLM error (404): no such model", status_code=404), 404, "WARNING"),
         (InferenceError("LLM error (400): context length", status_code=400), 400, "WARNING"),
@@ -431,3 +438,10 @@ def test_openrag_error_log_level(exc: OpenRAGError, status: int, level: str) -> 
         logger.remove(handler_id)
     assert response.status_code == status
     assert captured == [(level, status)]
+
+
+def test_queue_limit_includes_retry_after(app: FastAPI) -> None:
+    response = TestClient(app).get("/raise/queue_limit")
+
+    assert response.status_code == 429
+    assert response.headers["Retry-After"] == "60"

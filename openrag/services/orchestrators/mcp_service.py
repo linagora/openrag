@@ -43,6 +43,7 @@ from core.utils.consts import is_internal_metadata_key, is_reserved_partition_na
 from core.utils.exceptions import ConflictError, ValidationError, indexing_worker_may_be_running
 from core.utils.filename import make_unique_filename, sanitize_filename
 from core.utils.logging import get_logger
+from core.utils.object_keys import MAX_COMPONENT_BYTES
 from core.utils.partition_limits import max_partitions_for_user
 from core.utils.url_safety import is_blocked_address, is_safe_url
 from core.vector_stores.vector_field import is_vector_field_key
@@ -455,11 +456,11 @@ class MCPService:
         if allowed_partitions is None:
             raise PermissionError("Authentication context is missing")
         chunk = await self._conversion.get_chunk(chunk_id)
-        if chunk is None:
+        # A chunk in a partition the caller cannot read is reported as missing.
+        if chunk is None or (
+            allowed_partitions != ["all"] and chunk["metadata"].get("partition") not in allowed_partitions
+        ):
             raise KeyError(f"Chunk '{chunk_id}' not found")
-        chunk_partition = chunk["metadata"].get("partition")
-        if allowed_partitions != ["all"] and chunk_partition not in allowed_partitions:
-            raise PermissionError(f"Access denied for partition: {chunk_partition}")
         return {
             "chunk_id": chunk_id,
             "page_content": chunk["page_content"],
@@ -770,7 +771,7 @@ def _discard_download(fh: Any) -> None:
 
 # The longest name a file system takes is 255 bytes; ``make_unique_filename``
 # adds its prefix and SAVE_MARKDOWN's copy adds ``.md``.
-_MAX_DOWNLOAD_NAME_BYTES = 255 - len(make_unique_filename("")) - len(".md")
+_MAX_DOWNLOAD_NAME_BYTES = MAX_COMPONENT_BYTES - len(make_unique_filename("")) - len(".md")
 
 
 def _download_name(filename: str, suffix: str) -> str:

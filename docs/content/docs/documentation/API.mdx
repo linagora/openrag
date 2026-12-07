@@ -139,13 +139,19 @@ Upload a new file to a specific partition for indexing.
   unsupported, or its content does not match its extension (for example a `.pdf`
   that is not a PDF, or a `.docx` that is not a readable Office package)
 - `422 Unprocessable Entity`: the `file` part has no filename, or the Office file
-  is password-protected or encrypted (`ENCRYPTED_OFFICE_FILE`)
+  is password-protected or encrypted (`ENCRYPTED_OFFICE_FILE`), or a PDF that no
+  PDF loader can open: `INVALID_PDF` when it is corrupt or truncated (a partial
+  upload or download), `ENCRYPTED_PDF` when it needs a password. Nothing is queued.
+  A PDF that only one of the two PDF libraries can open is accepted: PyMuPDF, the
+  default loader, repairs files that Marker and Docling cannot read.
 
 A `201` only means the file was queued. A document that yields no indexable
 content (for example a CSV with a header but no data rows, or a workbook with no visible sheet) is not
 refused at upload: its task ends `FAILED` with `NO_INDEXABLE_CONTENT`, visible
 through the task-status URL and `GET /indexer/task/{task_id}/error`, and its
-callback reports `"error"`.
+callback reports `"error"`. A PDF accepted at upload that the partition's PDF
+loader then cannot open fails the same way, with `INVALID_PDF` or `ENCRYPTED_PDF`,
+and is not retried: the same bytes fail the same way every time.
 
 ##### Indexing status callback
 
@@ -162,6 +168,39 @@ once the task settles, so a client can wait instead of polling:
 ```
 
 `status` is `"success"` or `"error"`; a user-cancelled task sends nothing.
+
+With `"error"`, the body also says what failed and whether sending the file
+again later can succeed:
+
+```json
+{
+  "partition": "alice.example.org",
+  "file_id": "file-123",
+  "status": "error",
+  "error_code": "dependency_unavailable",
+  "retryable": true,
+  "metadata": {"doc_rev": "<revision>"}
+}
+```
+
+`retryable` answers one question: can the same request, sent again later and
+unchanged, succeed without anyone acting? When it is `true`, resend the file
+later, with a backoff. When it is `false`, don't resend it as it is.
+
+| `error_code` | What failed | `retryable` |
+|---|---|---|
+| `dependency_unavailable` | A service the indexing needs was down or refusing work: the vector store refused writes (its rate limit), the embedder was restarting, a service answered 429, 502, 503 or 504, or could not be reached (connection refused or reset, host unreachable, name not resolved) | `true` |
+| `parse_timeout` | Parsing the file took longer than its limit | `false` |
+| `parse_memory_limit` | Parsing the file went over its memory ceiling | `false` |
+| `no_indexable_content` | The file has no text to index | `false` |
+| `validation` | The request or the file was refused as invalid | `false` |
+| `quota_exceeded` | The user's file quota is reached: free some first | `false` |
+| `not_found` | The partition or the document is gone | `false` |
+| `unexpected` | Anything else, a parsing worker that died included (the file may be what killed it). Look at the task's error (`GET /indexer/task/{task_id}/error`) before deciding whether to resend | `false` |
+
+The list only grows: a code is never renamed or reused, and new ones can
+appear, so treat an unknown code by its `retryable` flag. Both fields are
+absent on `"success"`. A receiver that ignores them keeps working.
 `metadata` is whatever you sent at upload, echoed back unchanged — including
 a revision-tracking field under any name you like, if that's how your receiver
 orders these callbacks (the example above uses `doc_rev`). A field you didn't
@@ -342,7 +381,9 @@ Copy an indexed file into `partition` under `file_id`, without parsing it again.
 **Responses** (whatever `FILE_FENCES` says):
 - `201 Created`: the file was copied
 - `404 Not Found` (`DOCUMENT_NOT_FOUND`): the source file doesn't exist, or has no indexed chunks
-- `404 Not Found` (`PARTITION_NOT_FOUND`): the destination partition was deleted while the copy ran
+- `404 Not Found` (`PARTITION_NOT_FOUND`): the destination partition was deleted while the copy ran.
+  With `FILE_FENCES=postgres`, that delete takes the file's fence, and the copy answers `409 Conflict`
+  (`FILE_FENCE_LOST`) instead
 - `409 Conflict` (`DOCUMENT_ALREADY_EXISTS`): `file_id` already exists in `partition`. Retrying
   doesn't change that: delete it first, or copy under another `file_id`. Earlier releases answered
   `201` and added the copied chunks to the existing file.
@@ -538,7 +579,7 @@ Retrieve a specific document extract (chunk) by its ID.
 **Parameters:**
 - `extract_id` (path): The unique chunk identifier (from search or chunk-listing results)
 
-**Permissions:** Requires access to the partition containing the chunk — regular users are limited to their assigned partitions; admins can read any chunk.
+**Permissions:** Requires access to the partition containing the chunk: users, admins included, are limited to their own partitions; with `SUPER_ADMIN_MODE=true`, admins can read any chunk.
 
 **Response:** `200 OK`
 ```json
@@ -555,8 +596,7 @@ Retrieve a specific document extract (chunk) by its ID.
 ```
 
 **Errors:**
-- `403 Forbidden`: You don't have access to the chunk's partition
-- `404 Not Found`: No extract with that ID
+- `404 Not Found`: No extract with that ID in a partition you can read (a chunk you can't read answers the same)
 
 ---
 
@@ -635,7 +675,7 @@ PATCH /partition/{partition}
 curl -X PATCH http://localhost:8080/partition/my_partition \
   -H "Authorization: Bearer YOUR_AUTH_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"indexation_preset": "legal", "retrieval_preset": "hyde"}'
+  -d '{"indexation_preset": "legal", "retrieval_preset": "default"}'
 ```
 
 :::tip
@@ -827,7 +867,7 @@ Returns only the direct ancestor path, not sibling branches.
 
 ### 🧩 Pipeline Presets
 
-Named, reusable **indexation** and **retrieval** pipeline configurations. Partitions reference a preset by name (see [`PATCH /partition/{partition}`](#partition-pipeline-config)) instead of carrying an inline config, so a change to a preset propagates to every partition using it. Six defaults are seeded on first boot (`default`, `legal`, `finance` for indexation; `default`, `multiquery`, `hyde` for retrieval); the `default` preset of each type cannot be deleted or renamed.
+Named, reusable **indexation** and **retrieval** pipeline configurations. Partitions reference a preset by name (see [`PATCH /partition/{partition}`](#partition-pipeline-config)) instead of carrying an inline config, so a change to a preset propagates to every partition using it. Four defaults are seeded on first boot (`default`, `legal`, `finance` for indexation; `default` for retrieval; a deployment seeded earlier keeps its `multiquery` or `hyde` preset only if a partition uses it, and it no longer expands the query); the `default` preset of each type cannot be deleted or renamed.
 
 All routes are prefixed with **`/presets`** and require the **admin** role. `preset_type` is one of `indexation` | `retrieval`.
 
@@ -835,7 +875,7 @@ All routes are prefixed with **`/presets`** and require the **admin** role. `pre
 ```http
 GET /presets/options
 ```
-Returns the choices valid inside a preset `config`: `chunking_strategies`, `parsing_strategies` (`pymupdf`, `marker`, `docling`), `retrieval_types`, and `reranker_providers`, plus `default_top_n`: what a retrieval preset's `top_n` resolves to when it is left out (the deployment's `RERANKER_TOP_K`).
+Returns the choices valid inside a preset `config`: `chunking_strategies`, `parsing_strategies` (`pymupdf`, `marker`, `docling`), and `reranker_providers`, plus `default_top_n`: what a retrieval preset's `top_n` resolves to when it is left out (the deployment's `RERANKER_TOP_K`).
 
 #### Create a preset
 ```http
@@ -848,11 +888,13 @@ curl -X POST http://localhost:8080/presets/ \
   -H "Authorization: Bearer YOUR_AUTH_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
-    "name": "hyde-large",
+    "name": "precise",
     "preset_type": "retrieval",
-    "config": {"type": "hyde", "top_k": 50, "top_n": 10}
+    "config": {"top_k": 50, "top_n": 10, "similarity_threshold": 0.7}
   }'
 ```
+
+A retrieval `config` no longer has a `type`: the `multiQuery` and `hyde` retrievers were removed, and retrieval searches each query once. The upgrade removed `type`, `llm`, `hyde_prompt_name` and `multi_query_prompt_name` from the stored presets; a request that still sends them is accepted, and they have no effect.
 
 An indexation `config` instead accepts keys such as `chunking` (`{name, chunk_size, chunk_overlap_rate}`), `parsing_strategy`, `stt` (a named STT endpoint), `asr_transcription_prompt_name`, `enable_image_captioning`, `enable_contextualization`, and `contextualization_mode`. Omitting `stt` or `asr_transcription_prompt_name` uses the corresponding global default. The STT and ASR prompt selections apply only to audio or video files routed to `OpenAIAudioLoader`; `LocalWhisperLoader` does not use them.
 
@@ -878,7 +920,7 @@ Every prompt the pipeline sends to a model is a stored, editable row rather than
 
 On startup, an unchanged default seeded from an older bundled template is refreshed in place. Edited or renamed defaults and named prompts are preserved. For staged rollouts, set `PROMPTS_REFRESH_DEFAULTS=false` until older application instances have stopped, then enable refresh again.
 
-All routes are prefixed with **`/prompts`** and require the **admin** role. `prompt_type` is one of `sys_prompt` | `spoken_style_answer` | `query_contextualizer` | `chunk_contextualizer` | `image_captioning` | `hyde` | `multi_query` | `topic_tagger` | `asr_transcription`.
+All routes are prefixed with **`/prompts`** and require the **admin** role. `prompt_type` is one of `sys_prompt` | `spoken_style_answer` | `query_contextualizer` | `chunk_contextualizer` | `image_captioning` | `topic_tagger` | `asr_transcription`, plus the retired `hyde` and `multi_query`: their stored prompts can still be listed, edited and deleted (a retired type's default included), but they are no longer seeded or used, and creating one returns `422` (`PROMPT_TYPE_RETIRED`).
 
 **Resolution order** for a given type: the name selected for the request → the type's global default → the bundled template. A selection naming a prompt that no longer exists falls back to the default rather than failing.
 
@@ -887,7 +929,7 @@ All routes are prefixed with **`/prompts`** and require the **admin** role. `pro
 | Prompt type | Selected on |
 |---|---|
 | `sys_prompt`, `spoken_style_answer` | partition — `generation_prompt_names` |
-| `query_contextualizer`, `hyde`, `multi_query` | retrieval preset — `*_prompt_name` |
+| `query_contextualizer` | retrieval preset — `query_contextualizer_prompt_name` |
 | `chunk_contextualizer`, `image_captioning`, `topic_tagger` | indexation preset — `*_prompt_name` |
 | `asr_transcription` | indexation preset — `asr_transcription_prompt_name` for audio or video files routed to `OpenAIAudioLoader` |
 
@@ -897,7 +939,7 @@ POST /prompts/
 ```
 **Body:** `prompt_type`, `name`, `content`, `is_default` (default `false`). Returns `201 Created`, or `409` if that `(prompt_type, name)` already exists.
 
-Types rendered as templates (`sys_prompt`, `spoken_style_answer`, `query_contextualizer`, `hyde`, `multi_query`) accept only their own **plain** `{placeholders}` — no conversion (`!r`), format spec (`:>10`) or attribute access — and a violation returns `422` at write time rather than failing later at render. Escape a literal brace as `{{` / `}}`. The remaining types are sent to the model verbatim. `asr_transcription` may be empty, which keeps the transcription model's native prompt.
+Types rendered as templates (`sys_prompt`, `spoken_style_answer`, `query_contextualizer`) accept only their own **plain** `{placeholders}` — no conversion (`!r`), format spec (`:>10`) or attribute access — and a violation returns `422` at write time rather than failing later at render. Escape a literal brace as `{{` / `}}`. The remaining types are sent to the model verbatim. `asr_transcription` may be empty, which keeps the transcription model's native prompt.
 
 ```bash frame="none"
 curl -X POST http://localhost:8080/prompts/ \

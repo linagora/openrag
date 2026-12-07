@@ -57,6 +57,8 @@ from core.utils.logging import get_logger
 from core.utils.process_limits import apply_parse_memory_limit
 
 from ....models.document import Document, DocumentType, ImageBlock, ProcessedDocument, TextBlock
+from ...pdf_integrity import open_mupdf_document
+from ...pdf_page_cap import pdf_page_cap
 from ..document_parser import DocumentParser
 from ..progress import report_parser_substage
 from ..registry import parser_registry
@@ -628,10 +630,29 @@ def _get_pool() -> _ParsePool:
 
 
 def _open_pdf(source: bytes | str) -> pymupdf.Document:
-    """Open *source*: the PDF's bytes, or the path of a file holding them."""
-    if isinstance(source, str):
-        return pymupdf.open(source, filetype="pdf")
-    return pymupdf.open(stream=source, filetype="pdf")
+    """Open *source*: the PDF's bytes, or the path of a file holding them.
+
+    ``InvalidDocumentError`` when MuPDF cannot open it even after repairing it,
+    or it needs a password: it survives pickling, so a pool child sends it back
+    as it is, and MuPDF's own error (which names the path) does not reach the
+    task. A failure that is not the file's (MuPDF could not read it) is raised
+    as MuPDF's ``FileDataError``, which another attempt may get past.
+
+    The document keeps only the first ``pdf_page_cap()`` pages, as Marker and
+    Docling convert, so every step after this one, the cleaned copy included,
+    sees no other page. ``select`` rather than a page list for
+    ``pymupdf4llm``: on 50,000 pages it takes 0.08s where ``pages=`` takes 1.5s.
+    """
+    doc = open_mupdf_document(source)
+    cap = pdf_page_cap()
+    if cap is not None and doc.page_count > cap:
+        logger.warning(f"PDF has {doc.page_count} pages; processing only the first {cap} (max page cap)")
+        try:
+            doc.select(range(cap))
+        except BaseException:
+            doc.close()
+            raise
+    return doc
 
 
 def _extract_text(source: bytes | str, filename: str) -> tuple[list[str], list[ImageBlock]]:

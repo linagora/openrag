@@ -24,6 +24,7 @@ from core.utils.exceptions import ConfigError, NoIndexableContentError, Pipeline
 from core.utils.logging import get_logger
 from core.vector_stores.vector_store import VectorStore
 from core.vlm.vlm import VLM
+from services.storage.originals import markdown_sidecar_path
 from services.workers.embedder_provenance import embedder_provenance
 from services.workers.stages._common import run_with_optional_timeout
 from services.workers.stages.caption import caption_stage, drop_uncaptioned_image_refs
@@ -406,7 +407,9 @@ class IndexingPipeline:
             # After contextualization, not before: the [CONTEXT] envelope is
             # prepended here and is part of what gets embedded, so measuring
             # earlier would miss exactly the chunks the envelope pushes over.
-            self._warn_on_embedder_overflow(row, embedder_window, getattr(chunker, "length_function", None))
+            length_function = getattr(chunker, "length_function", None)
+            if embedder_window:
+                await asyncio.to_thread(self._warn_on_embedder_overflow, row, embedder_window, length_function)
             if topic_tagger is not None:
                 max_tags = config.max_topic_tags if config is not None else 7
                 await _timed_enrichment(
@@ -436,8 +439,8 @@ class IndexingPipeline:
             # chunks the file for the window the server now serves.
             served_after_embed = await self._embedded_window(embedder, configured_window)
             if served_after_embed != embedder_window:
-                cut = self._chunks_over_window(
-                    row, served_after_embed, getattr(chunker, "length_function", None), unmeasured_is_over=True
+                cut = await asyncio.to_thread(
+                    self._chunks_over_window, row, served_after_embed, length_function, unmeasured_is_over=True
                 )
                 if cut:
                     raise PipelineError(
@@ -627,13 +630,9 @@ class IndexingPipeline:
         over by an envelope. Only the band in between is re-tokenised. Every
         registered chunker stores the count; a chunk without one is measured.
 
-        That matters because this runs synchronously on the actor's event loop,
-        unconditionally, for every file — including partitions on
-        ``recursive_splitter`` that use nothing else here. Re-tokenising every
-        chunk cost ~360 ms per 3000-chunk document (more than double that with
-        the production ``ChatOpenAI`` counter), freezing every other in-flight
-        file's continuation. The adjacent chunk stage goes out of its way to
-        avoid exactly this, running the chunker under ``asyncio.to_thread``.
+        Re-tokenising every chunk cost ~360 ms per 3000-chunk document (more
+        than double that with the production tiktoken counter). The
+        pipeline runs this check in a thread, like the chunker.
         """
         offenders = IndexingPipeline._chunks_over_window(row, window, length_function)
         if not offenders:
@@ -883,15 +882,6 @@ def build_indexing_pipeline(
         save_markdown=save_markdown,
         data_dir=data_dir,
     )
-
-
-def markdown_sidecar_path(source_path: str | Path) -> Path:
-    """Path of the ``SAVE_MARKDOWN`` copy for an upload stored at ``source_path``.
-
-    The suffix is appended rather than swapped so a markdown upload is never
-    overwritten.
-    """
-    return Path(f"{source_path}.md")
 
 
 async def _save_markdown(row: MutableMapping[str, Any], data_dir: Path | None) -> None:

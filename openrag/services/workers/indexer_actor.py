@@ -5,7 +5,7 @@ import traceback
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from core.models.catalog import (
     FILE_FENCE_RENEW_INTERVAL_SECONDS,
@@ -21,6 +21,7 @@ from core.observability.file_fence_metrics import record_file_fence_renewal_fail
 from core.observability.ray_metrics import initialize_stage_writer_counters
 from core.utils.error_summary import failure_reason_from_exception
 from core.utils.exceptions import NoIndexableContentError
+from core.utils.failure_kind import classify_failure
 from core.utils.logging import get_logger
 from services.workers.failure_reporting import log_interrupted_failure, log_task_failure, submit_task_failure
 from services.workers.indexing_callback import send_indexing_callback
@@ -34,6 +35,9 @@ from services.workers.stage_event_writer import StageEventWriter
 from services.workers.stage_tracker import StageTracker
 from services.workers.stages._common import run_with_optional_timeout
 from services.workers.stages.store import INDEXING_TASK_ID_METADATA_KEY
+
+if TYPE_CHECKING:
+    from services.storage.originals import OriginalsCleaner
 
 logger = get_logger()
 
@@ -75,6 +79,7 @@ class IndexerWorker:
         stage_snapshot_sink: Any = None,
         stage_writer_max_active_tasks: int = 1,
         file_fence_repo: Any = None,
+        originals_cleaner: OriginalsCleaner | None = None,
     ) -> None:
         self._pipeline = pipeline
         self._tsm = task_state_manager
@@ -84,6 +89,7 @@ class IndexerWorker:
         self._collection = collection
         self._job_repo = job_repo
         self._file_fence_repo = file_fence_repo
+        self._originals_cleaner = originals_cleaner
         initialize_stage_writer_counters()
         self._stage_writer = (
             StageEventWriter(
@@ -322,6 +328,11 @@ class IndexerWorker:
             degraded_stages = normalize_degraded_stages(row.get("degraded_stages"))
 
             if self._document_repo is not None:
+                cleaner = self._originals_cleaner
+                # Read under the fence, before the commit points the row elsewhere.
+                replaced_source = (
+                    await cleaner.source_of(file_id, partition) if replace and cleaner is not None else None
+                )
                 wrote_catalog = await _write_catalog_record(
                     doc_repo=self._document_repo,
                     task_id=task_id,
@@ -346,6 +357,10 @@ class IndexerWorker:
                     row=row,
                     timeout=getattr(getattr(self._pipeline, "timeouts", None), "store", None),
                 )
+                if cleaner is not None and replaced_source is not None:
+                    # Before the fence is released: once it is, another
+                    # replace of this file can start.
+                    await cleaner.delete_unreferenced([replaced_source])
             if self._topic_tag_repo is not None:
                 await _replace_topic_tags_if_needed(
                     topic_tag_repo=self._topic_tag_repo,
@@ -429,7 +444,13 @@ class IndexerWorker:
                 # so an error raised in between belongs to a cancelled task.
                 log_task_failure(log, exc, error_reason)
                 await send_indexing_callback(
-                    callback_url, partition, file_id, "error", metadata, callback_token=callback_token
+                    callback_url,
+                    partition,
+                    file_id,
+                    "error",
+                    metadata,
+                    callback_token=callback_token,
+                    failure=classify_failure(exc),
                 )
             raise
         else:
