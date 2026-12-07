@@ -620,7 +620,11 @@ async def openai_chat_completion(
                 log.info("Client disconnected during streaming")
                 return
             except OpenRAGError as e:
-                log.log(log_level_for(e), "OpenRAG error during streaming", code=e.code, error=e.message)
+                level = log_level_for(e)
+                # A server failure keeps its traceback, as in the generic branch below.
+                log.opt(exception=e if level == "ERROR" else None).log(
+                    level, "OpenRAG error during streaming", code=e.code, error=e.message
+                )
                 yield _make_sse_error(e.message, e.code)
             except Exception as e:
                 # Unexpected (non-OpenRAGError) failure: attach the traceback so the

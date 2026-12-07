@@ -53,10 +53,17 @@ class FakePartitionService:
         (InferenceError("LLM streaming error (503)", status_code=503), "ERROR"),
         (InferenceTimeoutError("LLM timed out"), "ERROR"),
         (VDBSearchError("Milvus search failed"), "ERROR"),
+        # The provider refused OpenRag's own key.
+        (InferenceError("LLM streaming error (401)", status_code=401), "ERROR"),
+        (InferenceError("LLM streaming error (403)", status_code=403), "ERROR"),
         # A provider refused OpenRag's call.
         (InferenceError("LLM streaming error (400)", status_code=400), "WARNING"),
-        # The caller's own endpoint or request.
+        # The caller's own endpoint, its key or its request.
         (InferenceError("LLM streaming error (404)", status_code=404, caller_shaped=True), "INFO"),
+        (InferenceError("LLM streaming error (401)", status_code=401, caller_shaped=True), "INFO"),
+        (InferenceError("LLM streaming error (503)", status_code=503, caller_shaped=True), "INFO"),
+        (InferenceTimeoutError("LLM timed out", caller_shaped=True), "INFO"),
+        (InferenceError("bad base_url", code="LLM_OVERRIDE_REJECTED", status_code=400), "INFO"),
         (NotFoundError("no such workspace"), "INFO"),
     ],
     ids=lambda v: getattr(v, "code", None) if isinstance(v, OpenRAGError) else None,
@@ -79,9 +86,9 @@ async def test_streamed_failure_logs_at_the_level_of_its_exception(
     app.dependency_overrides[get_partition_service] = FakePartitionService
     app.dependency_overrides[get_config] = lambda: settings
 
-    captured: list[str] = []
+    captured: list[tuple[str, bool]] = []
     handler_id = logger.add(
-        lambda m: captured.append(m.record["level"].name),
+        lambda m: captured.append((m.record["level"].name, m.record["exception"] is not None)),
         level="DEBUG",
         filter=lambda r: r["message"] == "OpenRAG error during streaming",
     )
@@ -92,7 +99,8 @@ async def test_streamed_failure_logs_at_the_level_of_its_exception(
     finally:
         logger.remove(handler_id)
 
-    assert captured == [level]
+    # A server failure keeps its traceback; the other levels need none.
+    assert captured == [(level, level == "ERROR")]
     assert response.status_code == 200
     events = [line[len("data: ") :] for line in response.text.splitlines() if line.startswith("data: ")]
     assert json.loads(events[0])["error"]["code"] == exc.code
