@@ -272,62 +272,92 @@ of chat threads, on that identifier. The name a user sees is unchanged.
 Every chat user logs in again once after the upgrade: Chainlit sessions from the
 previous release still name the old identifier, so they are refused.
 
-The rest only matters if Chainlit chat history is persisted (`CHAINLIT_DATALAYER_COMPOSE`
-set, see [Chainlit data persistency](/openrag/documentation/chainlit_data_persistency/)).
-After the upgrade, each user gets a new Chainlit user on first login, and threads
-created before the upgrade no longer appear in their history. They are not
-deleted. To keep them, rename the existing Chainlit users once, in the Chainlit
-data-layer database, after stopping the previous release and before starting
-this one: a login creates the user's new Chainlit user, and the rename would then
-fail.
+The rest only matters if Chainlit chat history is persisted: `CHAINLIT_DATALAYER_COMPOSE`
+or `DATABASE_URL` is set for OpenRAG, as
+[Chainlit data persistency](/openrag/documentation/chainlit_data_persistency/) sets it up.
+Under the previous release, accounts that shared a Chainlit user could open each
+other's threads, and the source links in those threads carry the API token, or in
+OIDC mode the session, they were signed in with. The database does not record
+reliably which accounts shared one, so the two steps below hold every thread from
+before the upgrade and replace every credential:
 
-First, move aside any Chainlit user already named like the new identifiers. The
-previous release named users after their display name, so such a row was made by
-an account whose display name read `openrag-user:<id>`. Left in place, it would
-go to account `<id>`, threads included:
+- Each user starts with an empty chat history. The threads from before the upgrade
+  stay in the database, but no account can open them.
+- Every account needs a new API token, API clients included.
 
-```sql
-UPDATE "User" SET identifier = 'pre-2.3.6:' || identifier WHERE identifier LIKE 'openrag-user:%';
-```
+Run both steps once no instance of the previous release is running, ideally after
+stopping it and before starting 2.3.6. Step 2 ends by starting OpenRAG.
 
-Then rename each account's Chainlit user. This query, run on the OpenRAG
-database, writes one statement per account, from what Chainlit used before (the
-display name, else the email, else `User #<id>`). It quotes the values and leaves
-out a value several accounts share: before this release those accounts were the
-same Chainlit user, so their threads cannot be told apart and should not be handed
-to either one.
+#### 1. Hold the threads
 
-```sql
-SELECT format('UPDATE "User" SET identifier = %L WHERE identifier = %L;', 'openrag-user:' || id, old)
-FROM (SELECT id, old, count(*) OVER (PARTITION BY old) AS n
-      FROM (SELECT id, COALESCE(NULLIF(display_name, ''), NULLIF(email, ''), 'User #' || id) AS old
-            FROM users) u) s
-WHERE n = 1 ORDER BY id;
-```
-
-Before running the statements in the Chainlit data-layer database, remove the one
-of an account whose display name or email changed since its threads were created,
-for example through `OIDC_CLAIM_MAPPING`, which rewrites the display name at each
-login, or an administrator renaming it. The query reads today's values, and a value
-another account used before belongs to that account's threads.
-
-In every authentication mode, also regenerate the API token of every account whose
-value was shared (`POST /users/{id}/regenerate_token`): a PDF, image or media
-source in a chat thread links to a URL carrying its owner's API token whenever the
-chat was signed in with that token, which is always the case in token mode and, in
-OIDC mode, a sign-in with an API token instead of the identity provider. These
-accounts could open each other's threads. They are the ones the query above leaves
-out:
+A Chainlit user named `openrag-user:<id>` goes to account `<id>` at its next login,
+threads included. One may predate 2.3.6: the previous release named Chainlit users
+after the display name, so an account could make one by taking that name, and the
+rename statements this page first gave for 2.3.6 could give an account another's
+threads. And any signed-in user can read a shared thread. Run this in the Chainlit
+data-layer database: it moves those users aside, under a name no login produces,
+and stops sharing every thread:
 
 ```sql
-SELECT id, old
-FROM (SELECT id, old, count(*) OVER (PARTITION BY old) AS n
-      FROM (SELECT id, COALESCE(NULLIF(display_name, ''), NULLIF(email, ''), 'User #' || id) AS old
-            FROM users) u) s
-WHERE n > 1 ORDER BY old, id;
+BEGIN;
+UPDATE "User" SET identifier = 'pre-2.3.6:' || identifier || ':' || id WHERE identifier LIKE 'openrag-user:%';
+UPDATE "Thread" SET metadata = metadata::jsonb - 'is_shared' - 'shared_at' WHERE metadata::jsonb -> 'is_shared' IS NOT NULL;
+COMMIT;
 ```
 
-Skipped accounts start a new history; their old threads stay in the database.
+If 2.3.6 already ran, this also moves aside the users it created, with the threads
+written since the upgrade. Each user gets a new Chainlit user at the next login.
+
+#### 2. Replace every API token and sign everyone out
+
+Run this on the OpenRAG database. It removes the token of every account but
+account 1, and ends every OIDC session:
+
+```sql
+BEGIN;
+UPDATE users SET token = NULL WHERE id <> 1;
+UPDATE oidc_sessions SET revoked_at = now() WHERE revoked_at IS NULL;
+COMMIT;
+```
+
+Then, before starting OpenRAG, or recreating it if 2.3.6 is running:
+
+- Set a new `AUTH_TOKEN`. OpenRAG writes it to account 1 at each start. If you did
+  not set it before, you can remove it again afterwards: account 1 keeps the
+  token.
+- For an account in `auth.seed_users`, change its configured token, which OpenRAG
+  also writes back at each start.
+- Set a new `CHAINLIT_AUTH_SECRET`. Chainlit signs its logins with it, and a login
+  lasts 15 days, restarts included.
+
+Generate each new value with `printf 'or-%s\n' "$(openssl rand -hex 16)"`: an
+`AUTH_TOKEN` in that format keeps working during a failed-auth lockout (see
+[OpenRAG 2.3.6](#openrag-236)), and each value must be at least 12 characters.
+With Compose, put these values in the environment file 2.3.6 reads, the one
+`OPENRAG_ENV_FILE` names (`infra/compose/.env` by default): 2.3.6 ignores
+`SHARED_ENV`. If your settings are still in a `SHARED_ENV` file, move them first, as
+[OpenRAG 2.3.6: credential checks and embedder sync](#openrag-236-credential-checks-and-embedder-sync)
+describes.
+
+Start or recreate OpenRAG, so that it reads the new values: with Compose,
+`docker compose up -d`, since `docker compose restart` keeps the old ones. With
+`ray.enabled: true` on Kubernetes, also delete the Ray pods, which run the API
+under Ray Serve and keep the old values until recreated
+(`kubectl delete pod -n <release namespace> -l ray.io/cluster=<fullname>-raycluster`).
+With `env.existingSecret` or an external secrets provider, changing the Secret does
+not restart the API pod (the chart's `checksum/secret` only covers chart values):
+also run `kubectl rollout restart -n <release namespace> deployment/<fullname>-openrag`.
+Then check that account 1's old token is refused. If it still works, a process that
+started with the old value put it back, as an old pod can during a rolling update: once
+no old pod is left, restart the API once more (see
+[Rotating a secret](/openrag/documentation/kubernetes/#rotating-a-secret)).
+
+Every chat user signs in again. In token mode, the chat login takes the account's API
+token as its password. An account in `auth.seed_users` signs in with the new token
+configured above; do not regenerate it, since the next start writes the configured
+one back. Every other account but account 1 needs a regenerated token
+(`POST /users/{id}/regenerate_token`, as an administrator) before its user can sign in
+to the chat, as does any API client.
 
 ## OpenRAG 2.3.6: credential checks and embedder sync
 
@@ -355,7 +385,16 @@ For a custom file, pass its absolute path with `--output`, for example
 preserves the token in the selected file, fills in missing template settings,
 and migrates supported legacy `SHARED_ENV` paths. If it cannot resolve the old
 path, configure the custom file as described below and remove `SHARED_ENV`.
-Restore your previous `SHARED_ENV` setting if you roll back to 2.3.5 Compose.
+The script reads a relative `SHARED_ENV` from the directory of the file it
+updates, where Compose read it from `infra/compose/`: in a custom file stored
+elsewhere, replace a relative `SHARED_ENV` with its absolute path first. If
+`SHARED_ENV` names a second file, merge that file into this one and remove
+`SHARED_ENV` before running the script, so that the steps below apply to one file.
+The API read its settings from that file: where both files set the same setting,
+such as `AUTH_TOKEN`, keep that file's value.
+If you roll back to 2.3.5 Compose, point `SHARED_ENV` at the merged file, not the
+file it named before: that one still holds the old values, such as the `AUTH_TOKEN`
+replaced in the Chainlit section above.
 
 Keep the environment file private. For any custom file, set `OPENRAG_ENV_FILE`
 in that file to its own absolute path and pass the same path to Compose with
