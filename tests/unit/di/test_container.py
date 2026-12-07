@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -279,7 +281,9 @@ class TestCatalogStoreWiring:
         ]
 
     @staticmethod
-    def _seeding_container(calls: list, seed_users: list, seed_error: Exception | None = None) -> ServiceContainer:
+    def _seeding_container(
+        calls: list, seed_users: list, seed_error: Exception | None = None, *, file_fences: str = "ray"
+    ) -> ServiceContainer:
         """A container whose startup steps only record their order."""
 
         async def ensure_admin_user(token):
@@ -290,7 +294,8 @@ class TestCatalogStoreWiring:
             if seed_error is not None:
                 raise seed_error
 
-        async def claim_superseded_uploads(*, limit):
+        async def claim_superseded_uploads(*, limit, source_prefix):
+            calls.append(("claim_superseded_uploads", source_prefix))
             return []
 
         class FakeCatalogStore:
@@ -300,7 +305,13 @@ class TestCatalogStoreWiring:
             async def initialize(self):
                 calls.append("initialize")
 
-        settings = _settings().model_copy(update={"auth": AuthConfig(seed_users=seed_users)})
+        settings = _settings()
+        settings = settings.model_copy(
+            update={
+                "auth": AuthConfig(seed_users=seed_users),
+                "loader": settings.loader.model_copy(update={"file_fences": file_fences}),
+            }
+        )
         c = ServiceContainer(settings)
         c._catalog_store = FakeCatalogStore()
         c._model_endpoint_service = SimpleNamespace(
@@ -318,6 +329,31 @@ class TestCatalogStoreWiring:
         )
         c._embedder_swap_service = SimpleNamespace(watch=lambda: _async_call(calls, "swaps.watch"))
         return c
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("file_fences", ["ray", "postgres"])
+    async def test_superseded_upload_sweep_runs_only_with_postgres_fences(self, file_fences):
+        """The sweep deletes originals, so it follows D11: on only with FILE_FENCES=postgres."""
+        calls: list = []
+        c = self._seeding_container(calls, [], file_fences=file_fences)
+
+        await c.initialize(seed_users=True)
+        task = c._superseded_upload_cleanup
+        try:
+            if file_fences == "ray":
+                assert task is None
+            else:
+                assert task is not None
+                for _ in range(100):
+                    if any(isinstance(call, tuple) and call[0] == "claim_superseded_uploads" for call in calls):
+                        break
+                    await asyncio.sleep(0)
+                data_dir = Path(c._settings.paths.data_dir).resolve()
+                assert ("claim_superseded_uploads", f"{data_dir}/") in calls
+        finally:
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
     @pytest.mark.asyncio
     async def test_seed_users_run_after_the_partitions_when_asked(self):
