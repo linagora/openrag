@@ -19,6 +19,7 @@ from core.chat.answer import (
     empty_response_retry_messages,
     is_structured_output,
     retry_empty_response_stream,
+    retry_failure_level,
     sampling_params,
 )
 from core.chat.history import sanitize_messages
@@ -73,7 +74,11 @@ class AnswerService:
                 )
             except Exception as exc:
                 retry_failed = True
-                logger.warning("Empty-response retry failed; returning a short fallback", error=str(exc))
+                logger.opt(exception=exc).log(
+                    retry_failure_level(exc, caller_endpoint=_targets_caller_endpoint(llm, payload)),
+                    "Empty-response retry failed; returning a short fallback",
+                    error=str(exc),
+                )
             else:
                 retry_chunk["model"] = model_name
                 retry_content = retry_chunk.get("choices", [{}])[0].get("message", {}).get("content", "") or ""
@@ -116,6 +121,7 @@ class AnswerService:
         payload = prepared.payload
         structured_output = is_structured_output(payload)
         payload["messages"] = sanitize_messages(payload["messages"])
+        caller_endpoint = _targets_caller_endpoint(llm, payload)
 
         def filtered_stream(messages):
             return stream_with_source_filtering(
@@ -127,6 +133,7 @@ class AnswerService:
                 citation_protocol_active=prepared.citation_protocol_active and not structured_output,
                 extra_fields=prepared.extra_fields or None,
                 terminal_extra_fields=prepared.finish_trace,
+                caller_endpoint=caller_endpoint,
             )
 
         response_stream = filtered_stream(payload["messages"])
@@ -141,6 +148,7 @@ class AnswerService:
                 fallback_text=empty_response_fallback(payload["messages"], self._detect_language),
                 fallback_extra=fallback_extra,
                 model_name=model_name,
+                caller_endpoint=caller_endpoint,
             )
         async for sse_line in response_stream:
             yield sse_line
@@ -171,3 +179,13 @@ class AnswerService:
 
 
 __all__ = ["AnswerService"]
+
+
+def _targets_caller_endpoint(llm, payload: dict) -> bool:
+    """Whether ``llm`` sends this request to the caller's own endpoint.
+
+    Read defensively: a test double may not implement the port, and a mock's
+    answer is truthy.
+    """
+    check = getattr(llm, "targets_caller_endpoint", None)
+    return callable(check) and check(payload.get("metadata")) is True

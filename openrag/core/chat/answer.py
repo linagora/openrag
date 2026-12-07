@@ -18,7 +18,7 @@ from contextlib import aclosing
 
 from core.chat.smalltalk import acknowledgement_language, is_casual_reply
 from core.utils.logging import get_logger
-from core.utils.source_filtering import filter_sources_by_citations
+from core.utils.source_filtering import UPSTREAM_STREAM_FAILURES, filter_sources_by_citations
 
 logger = get_logger()
 
@@ -84,6 +84,26 @@ def _fallback_stream_lines(template, fallback_text: str, extra: dict, model_name
     yield "data: [DONE]\n\n"
 
 
+def retry_failure_level(exc: BaseException, *, caller_endpoint: bool = False) -> str:
+    """ERROR when the provider failed, as when the retry dies after its first
+    chunk ("Answer truncated"); WARNING when it refused the call or the endpoint
+    was the caller's own. The fallback answer does not make a failure less of one.
+
+    ``caller_endpoint`` covers what the client raises without ``caller_shaped``,
+    such as a raw ``httpx`` error for a dropped connection; it does not cover a
+    bug of OpenRag's own, such as one in the stream filter.
+    """
+    if getattr(exc, "caller_shaped", False):
+        return "WARNING"
+    if caller_endpoint and isinstance(exc, UPSTREAM_STREAM_FAILURES):
+        return "WARNING"
+    status = getattr(exc, "status_code", None)
+    # A provider's 401/403 is OpenRag's key refused: a failure, like a 5xx.
+    if isinstance(status, int) and 400 <= status < 500 and status not in (401, 403):
+        return "WARNING"
+    return "ERROR"
+
+
 async def retry_empty_response_stream(
     initial_stream,
     retry_stream_factory,
@@ -91,6 +111,7 @@ async def retry_empty_response_stream(
     fallback_text: str,
     fallback_extra: dict,
     model_name: str,
+    caller_endpoint: bool = False,
 ):
     """Retry once after source filtering proves a completed answer is empty."""
     template = None
@@ -155,7 +176,11 @@ async def retry_empty_response_stream(
         except Exception as exc:
             if answer_started or attempt == 0:
                 raise
-            logger.warning("Empty-response stream retry failed; returning a short fallback", error=str(exc))
+            logger.opt(exception=exc).log(
+                retry_failure_level(exc, caller_endpoint=caller_endpoint),
+                "Empty-response stream retry failed; returning a short fallback",
+                error=str(exc),
+            )
             fallback_extra = {**extra, "truncated": True}
             for fallback_line in _fallback_stream_lines(template, fallback_text, fallback_extra, model_name):
                 yield fallback_line

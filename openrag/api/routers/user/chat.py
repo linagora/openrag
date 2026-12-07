@@ -25,6 +25,7 @@ from api.dependencies.llm import get_partition_name, truncate
 from api.dependencies.model_limits import token_budget
 from api.dependencies.retrieval_diagnostics import get_retrieval_diagnostics_guard
 from api.dependencies.token_budget import apply_default_max_tokens, check_tokens_limit, max_prompt_tokens_for
+from api.error_handlers import log_level_for
 from api.routers.user.source_links import build_document_source_link
 from api.schemas.user.chat import OpenAIChatCompletionRequest, OpenAICompletionRequest
 from core.chat.routing import is_direct_llm_model as _names_the_llm
@@ -273,7 +274,11 @@ async def openai_chat_completion(
                 log.info("Client disconnected during streaming")
                 return
             except OpenRAGError as e:
-                log.warning("OpenRAG error during streaming", code=e.code, error=e.message)
+                level = log_level_for(e)
+                # A server failure keeps its traceback, as in the generic branch below.
+                log.opt(exception=e if level == "ERROR" else None).log(
+                    level, "OpenRAG error during streaming", code=e.code, error=e.message
+                )
                 yield _make_sse_error(e.message, e.code)
             except Exception as e:
                 # Unexpected (non-OpenRAGError) failure: attach the traceback so the
