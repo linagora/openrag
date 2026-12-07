@@ -451,9 +451,9 @@ class VLLMClient(LLM):
             resp = await self._client.post(f"{base_url}/completions", json=payload, headers=headers)
             resp.raise_for_status()
         except httpx.ConnectError as exc:
-            raise InferenceConnectionError(f"Cannot reach LLM at {base_url}") from exc
+            raise InferenceConnectionError(f"Cannot reach LLM at {base_url}", caller_shaped=overridden) from exc
         except httpx.TimeoutException as exc:
-            raise InferenceTimeoutError(f"LLM request timed out at {base_url}") from exc
+            raise InferenceTimeoutError(f"LLM request timed out at {base_url}", caller_shaped=overridden) from exc
         except httpx.HTTPStatusError as exc:
             raise InferenceError(
                 f"LLM error ({exc.response.status_code}): {exc.response.text[:500]}",
@@ -479,9 +479,9 @@ class VLLMClient(LLM):
             resp = await self._client.post(f"{base_url}/chat/completions", json=payload, headers=headers)
             resp.raise_for_status()
         except httpx.ConnectError as exc:
-            raise InferenceConnectionError(f"Cannot reach LLM at {base_url}") from exc
+            raise InferenceConnectionError(f"Cannot reach LLM at {base_url}", caller_shaped=overridden) from exc
         except httpx.TimeoutException as exc:
-            raise InferenceTimeoutError(f"LLM request timed out at {base_url}") from exc
+            raise InferenceTimeoutError(f"LLM request timed out at {base_url}", caller_shaped=overridden) from exc
         except httpx.HTTPStatusError as exc:
             raise InferenceError(
                 f"LLM error ({exc.response.status_code}): {exc.response.text[:500]}",
@@ -531,10 +531,18 @@ class VLLMClient(LLM):
                         outcome = "success"
                     yield line
         except httpx.ConnectError as exc:
-            raise InferenceConnectionError(f"Cannot reach LLM at {base_url}") from exc
+            raise InferenceConnectionError(f"Cannot reach LLM at {base_url}", caller_shaped=overridden) from exc
         except httpx.TimeoutException as exc:
             outcome = "timeout"
-            raise InferenceTimeoutError(f"LLM streaming request timed out at {base_url}") from exc
+            raise InferenceTimeoutError(
+                f"LLM streaming request timed out at {base_url}", caller_shaped=overridden
+            ) from exc
+        except httpx.TransportError as exc:
+            # The connection dropped mid-answer. Wrapped, so the stream can tell
+            # the caller's own endpoint dropping from OpenRag's provider failing.
+            raise InferenceConnectionError(
+                f"LLM stream from {base_url} broke off: {type(exc).__name__}", caller_shaped=overridden
+            ) from exc
         except (GeneratorExit, asyncio.CancelledError):
             # Closed or cancelled by the consumer. After `[DONE]` that is the
             # normal end; before it, the client gave up — not a provider error.

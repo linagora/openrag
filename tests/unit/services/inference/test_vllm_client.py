@@ -471,6 +471,54 @@ async def test_a_refused_stream_says_whether_the_key_was_the_callers(
     assert info.value.caller_shaped is caller_shaped
 
 
+class _BrokenStream(httpx.AsyncByteStream):
+    """A 200 whose body breaks off after its first line."""
+
+    def __init__(self, exc: Exception) -> None:
+        self.exc = exc
+
+    async def __aiter__(self):
+        yield b'data: {"choices":[{"delta":{"content":"Hel"}}]}\n'
+        raise self.exc
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        (httpx.ConnectError("refused"), InferenceConnectionError),
+        (httpx.ReadTimeout("timed out"), InferenceTimeoutError),
+        (httpx.RemoteProtocolError("peer closed connection"), InferenceConnectionError),
+    ],
+    ids=lambda v: type(v).__name__ if isinstance(v, Exception) else None,
+)
+@pytest.mark.parametrize(
+    ("override", "caller_shaped"),
+    [({}, False), ({"base_url": "https://caller-llm.example/v1", "api_key": "caller-key"}, True)],
+    ids=["openrag-endpoint", "caller-endpoint"],
+)
+async def test_a_failed_stream_says_whether_the_endpoint_was_the_callers(
+    monkeypatch: pytest.MonkeyPatch, failure: Exception, expected: type, override: dict, caller_shaped: bool
+) -> None:
+    """A connection refused, a timeout or a drop mid-answer on the caller's own
+    endpoint is theirs: the stream's log levels read ``caller_shaped``."""
+    monkeypatch.setenv("LLM_OVERRIDE_ALLOW_CUSTOM_ENDPOINT", "true")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if isinstance(failure, httpx.ConnectError):
+            raise failure
+        return httpx.Response(200, stream=_BrokenStream(failure))
+
+    client = VLLMClient(endpoint="http://vllm:8000/v1", model_name="test-model", api_key="k")
+    client._client = httpx.AsyncClient(transport=_make_transport(handler))
+
+    with pytest.raises(expected) as info:
+        async for _ in client.stream_chat([{"role": "user", "content": "hi"}], metadata={"llm_override": override}):
+            pass
+
+    assert info.value.caller_shaped is caller_shaped
+
+
 class TestCallerShapedRefusalAndTheSharedBreaker:
     """Callers shape the LLM request: the model through llm_override, which
     needs no opt-in, and any extra chat-body field, which is forwarded. LiteLLM

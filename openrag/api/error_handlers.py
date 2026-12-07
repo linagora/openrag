@@ -123,15 +123,15 @@ def log_level_for(exc: OpenRAGError) -> str:
     alertable "the server failed". The status is the one ``exc`` maps to, so
     this also holds in a stream, whose response is already a 200 by then.
     """
+    # The caller's own endpoint (an honoured ``llm_override``) failing, a 5xx or
+    # a timeout included, is the caller's: ERROR is not theirs to raise at will.
+    if getattr(exc, "caller_shaped", False):
+        return "INFO"
     if _status_for(exc) >= 500 or isinstance(exc, _SERVER_FAULTS_WITH_CLIENT_STATUS):
         return "ERROR"
     # The provider's own 4xx, passed through: it refused OpenRag's call, though
     # a 400 can still come from a bad parameter the caller sent.
-    if (
-        isinstance(exc, _PROVIDER_ERRORS)
-        and not getattr(exc, "caller_shaped", False)
-        and exc.code != "LLM_OVERRIDE_REJECTED"
-    ):
+    if isinstance(exc, _PROVIDER_ERRORS) and exc.code != "LLM_OVERRIDE_REJECTED":
         return "WARNING"
     return "INFO"
 
