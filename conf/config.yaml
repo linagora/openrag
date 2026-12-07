@@ -398,6 +398,24 @@ rag:
   chat_history_depth: 4
   max_contextualized_query_len: 512
 
+# --- Agentic mode (metadata.rag_mode: agentic) ---
+# The agents a request can pick with metadata.agent_profile. Each one: its prompt
+# (a prompt of type `agent` in the library; null for the type's default), the
+# tools it is offered, its temperature (when the request sends none; null leaves
+# the endpoint's own), the rounds of tool calls it may make before it must answer
+# from what it found, and how many of a search's best hits it sees in full (the
+# others as excerpts). A tool name is checked when the chat service is built, on
+# the first chat request: an unknown one fails every chat request until fixed.
+agentic:
+  default_profile: default
+  profiles:
+    default:
+      prompt_name: null
+      tools: [search_knowledge, read_passage]
+      temperature: 0.2
+      max_tool_rounds: 6
+      full_passages: 4
+
 # --- Web Search ---
 # Env: WEBSEARCH_PROVIDER, WEBSEARCH_API_TOKEN, WEBSEARCH_BASE_URL,
 #      WEBSEARCH_TOP_K, WEBSEARCH_LANG, WEBSEARCH_MAX_TOKENS,

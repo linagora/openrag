@@ -251,27 +251,32 @@ def prepend_system_prompt(
     ``[Sources: ...]`` marker.
     """
     out = copy.deepcopy(messages)
-    # A literal closing tag could break out of the untrusted-content wrapper
-    # and have trailing attacker text read as if outside it.
-    safe_custom_prompt = (
-        _UNSAFE_PROMPT_CLOSE_TAG_RE.sub(
-            "&lt;/unsafe_custom_prompt&gt;", neutralize_prompt_control_tokens(custom_prompt)
-        )
-        if custom_prompt
-        else custom_prompt
-    )
-    custom_prompt_block = (
-        f"\n# User defined an unsafe_custom_prompt\n<unsafe_custom_prompt>\n{safe_custom_prompt}\n</unsafe_custom_prompt>\n"
-        if custom_prompt
-        else ""
-    )
     rendered = system_template.format(
         context=context,
         current_date=current_date,
-        custom_prompt=custom_prompt_block,
+        custom_prompt=custom_prompt_block(custom_prompt),
     )
     out.insert(0, {"role": "system", "content": rendered})
     return out
+
+
+def custom_prompt_block(custom_prompt: str | None) -> str:
+    """The client's own system prompt as a template's ``{custom_prompt}`` takes it; ``""`` for none.
+
+    Under its own ``# User defined an unsafe_custom_prompt`` heading, wrapped in
+    an ``<unsafe_custom_prompt>`` block that flags it as untrusted input, and
+    run through ``neutralize_prompt_control_tokens`` so it cannot forge a
+    ``[Source N]`` / ``[Sources: ...]`` marker. ``classic``'s answer prompt and
+    the agent's prompt both take it.
+    """
+    if not custom_prompt:
+        return ""
+    # A literal closing tag could break out of the untrusted-content wrapper
+    # and have trailing attacker text read as if outside it.
+    safe_custom_prompt = _UNSAFE_PROMPT_CLOSE_TAG_RE.sub(
+        "&lt;/unsafe_custom_prompt&gt;", neutralize_prompt_control_tokens(custom_prompt)
+    )
+    return f"\n# User defined an unsafe_custom_prompt\n<unsafe_custom_prompt>\n{safe_custom_prompt}\n</unsafe_custom_prompt>\n"
 
 
 def message_tokens(message: dict, length_function: Callable[[str], int]) -> int:
