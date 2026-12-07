@@ -49,3 +49,13 @@ class LLM(ABC):
         ``AsyncIterator[str]`` return type without forcing an empty ``yield``.
         """
         ...
+
+    def targets_caller_endpoint(self, metadata: object) -> bool:
+        """Whether a call with this request ``metadata`` goes to the caller's own
+        endpoint (an honoured ``llm_override.base_url``).
+
+        A failure there is the caller's, not OpenRag's, so it never logs ERROR.
+        Read where the failure is seen outside the client: in the stream filter,
+        which decodes the events, and around a retry.
+        """
+        return False

@@ -482,26 +482,28 @@ class _BrokenStream(httpx.AsyncByteStream):
         raise self.exc
 
 
+_CALLER_ENDPOINT = {"base_url": "https://caller-llm.example/v1", "api_key": "caller-key"}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("failure", "expected"),
     [
         (httpx.ConnectError("refused"), InferenceConnectionError),
         (httpx.ReadTimeout("timed out"), InferenceTimeoutError),
-        (httpx.RemoteProtocolError("peer closed connection"), InferenceConnectionError),
     ],
     ids=lambda v: type(v).__name__ if isinstance(v, Exception) else None,
 )
 @pytest.mark.parametrize(
     ("override", "caller_shaped"),
-    [({}, False), ({"base_url": "https://caller-llm.example/v1", "api_key": "caller-key"}, True)],
+    [({}, False), (_CALLER_ENDPOINT, True)],
     ids=["openrag-endpoint", "caller-endpoint"],
 )
 async def test_a_failed_stream_says_whether_the_endpoint_was_the_callers(
     monkeypatch: pytest.MonkeyPatch, failure: Exception, expected: type, override: dict, caller_shaped: bool
 ) -> None:
-    """A connection refused, a timeout or a drop mid-answer on the caller's own
-    endpoint is theirs: the stream's log levels read ``caller_shaped``."""
+    """A connection refused or a timeout on the caller's own endpoint is
+    theirs: the API's log levels read ``caller_shaped``."""
     monkeypatch.setenv("LLM_OVERRIDE_ALLOW_CUSTOM_ENDPOINT", "true")
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -516,6 +518,63 @@ async def test_a_failed_stream_says_whether_the_endpoint_was_the_callers(
         async for _ in client.stream_chat([{"role": "user", "content": "hi"}], metadata={"llm_override": override}):
             pass
 
+    assert info.value.caller_shaped is caller_shaped
+
+
+@pytest.mark.asyncio
+async def test_a_dropped_stream_raises_the_transport_error_as_it_is() -> None:
+    """Not wrapped: the client of a streamed chat still gets the generic error
+    event for it. The stream filter learns whose endpoint it was from
+    ``targets_caller_endpoint`` instead."""
+    client = VLLMClient(endpoint="http://vllm:8000/v1", model_name="test-model", api_key="k")
+    drop = httpx.RemoteProtocolError("peer closed connection")
+    client._client = httpx.AsyncClient(
+        transport=_make_transport(lambda req: httpx.Response(200, stream=_BrokenStream(drop)))
+    )
+
+    with pytest.raises(httpx.RemoteProtocolError):
+        async for _ in client.stream_chat([{"role": "user", "content": "hi"}]):
+            pass
+
+
+@pytest.mark.parametrize(
+    ("allow", "override", "expected"),
+    [
+        (True, _CALLER_ENDPOINT, True),
+        # Not honoured without the opt-in: the call goes to OpenRag's endpoint.
+        (False, _CALLER_ENDPOINT, False),
+        # A model-only override still sends OpenRag's key to OpenRag's endpoint.
+        (True, {"model": "another-model"}, False),
+        (True, {}, False),
+    ],
+)
+def test_targets_caller_endpoint_follows_the_override_it_honours(
+    monkeypatch: pytest.MonkeyPatch, allow: bool, override: dict, expected: bool
+) -> None:
+    monkeypatch.setenv("LLM_OVERRIDE_ALLOW_CUSTOM_ENDPOINT", "true" if allow else "false")
+    client = VLLMClient(endpoint="http://vllm:8000/v1", model_name="test-model", api_key="k")
+
+    assert client.targets_caller_endpoint({"llm_override": override}) is expected
+    assert client.targets_caller_endpoint(None) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("override", "caller_shaped"),
+    [({}, False), (_CALLER_ENDPOINT, True)],
+    ids=["openrag-endpoint", "caller-endpoint"],
+)
+async def test_invalid_json_says_whether_the_endpoint_was_the_callers(
+    monkeypatch: pytest.MonkeyPatch, override: dict, caller_shaped: bool
+) -> None:
+    monkeypatch.setenv("LLM_OVERRIDE_ALLOW_CUSTOM_ENDPOINT", "true")
+    client = VLLMClient(endpoint="http://vllm:8000/v1", model_name="test-model", api_key="k")
+    client._client = httpx.AsyncClient(transport=_make_transport(lambda req: httpx.Response(200, text="not json")))
+
+    with pytest.raises(InferenceError) as info:
+        await client.chat([{"role": "user", "content": "hi"}], metadata={"llm_override": override})
+
+    assert info.value.status_code == 502
     assert info.value.caller_shaped is caller_shaped
 
 

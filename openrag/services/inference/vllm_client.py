@@ -110,11 +110,13 @@ def _record_stream_usage(line: str) -> bool:
     return isinstance(payload, dict) and payload.get("choices") == [] and isinstance(payload.get("usage"), dict)
 
 
-def _parse_response(resp: httpx.Response) -> dict:
+def _parse_response(resp: httpx.Response, *, caller_shaped: bool = False) -> dict:
     try:
         return resp.json()
     except ValueError as e:
-        raise InferenceError(f"Invalid JSON from inference server ({resp.url}): {e}", status_code=502) from e
+        raise InferenceError(
+            f"Invalid JSON from inference server ({resp.url}): {e}", status_code=502, caller_shaped=caller_shaped
+        ) from e
 
 
 # A literal backslash followed by "u" and anything other than 4 hex digits.
@@ -460,7 +462,7 @@ class VLLMClient(LLM):
                 status_code=exc.response.status_code,
                 caller_shaped=overridden,
             ) from exc
-        return _parse_response(resp)
+        return _parse_response(resp, caller_shaped=overridden)
 
     @with_inference_metrics("chat", capture_usage=True)
     @with_circuit_breaker("llm", skip_if=_targets_client_endpoint)
@@ -488,7 +490,11 @@ class VLLMClient(LLM):
                 status_code=exc.response.status_code,
                 caller_shaped=overridden,
             ) from exc
-        return _parse_response(resp)
+        return _parse_response(resp, caller_shaped=overridden)
+
+    def targets_caller_endpoint(self, metadata: object) -> bool:
+        # The condition under which _resolve_overrides honours the endpoint.
+        return bool(self._allow_custom_endpoint and client_llm_override(metadata).get("base_url"))
 
     async def stream_chat(self, messages: list[dict[str, str]], **kwargs) -> AsyncIterator[str]:
         base_url, model, headers, overridden = self._resolve_overrides(kwargs)
@@ -536,12 +542,6 @@ class VLLMClient(LLM):
             outcome = "timeout"
             raise InferenceTimeoutError(
                 f"LLM streaming request timed out at {base_url}", caller_shaped=overridden
-            ) from exc
-        except httpx.TransportError as exc:
-            # The connection dropped mid-answer. Wrapped, so the stream can tell
-            # the caller's own endpoint dropping from OpenRag's provider failing.
-            raise InferenceConnectionError(
-                f"LLM stream from {base_url} broke off: {type(exc).__name__}", caller_shaped=overridden
             ) from exc
         except (GeneratorExit, asyncio.CancelledError):
             # Closed or cancelled by the consumer. After `[DONE]` that is the
