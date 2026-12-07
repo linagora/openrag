@@ -28,7 +28,7 @@ flowchart LR
 
 ## The classic workflow
 
-The classic workflow is a [LangGraph](https://langchain-ai.github.io/langgraph/) graph. It is compiled once when the API starts and runs for every chat request.
+The classic workflow is a [LangGraph](https://langchain-ai.github.io/langgraph/) graph. It is compiled once, when the container first builds the chat service, and runs for every chat request.
 
 ```mermaid
 flowchart TD
@@ -53,7 +53,7 @@ flowchart TD
 | Step | What it does | Stops the request |
 |---|---|---|
 | `direct` | Nothing to search: the model gets the messages as the client sent them | — |
-| `scope` | Keeps the last `chat_history_depth` messages and the client's system prompt. Narrows the partitions to the requested workspace or attachments | 422 when no user message is left, 404 for an unknown workspace |
+| `scope` | Keeps the last `chat_history_depth` messages and the client's system prompt. Narrows the partitions to the requested workspace or attachments | 422 when no non-system message is left, 404 for an unknown workspace |
 | `route` | Decides whether the last message is small talk (a greeting, thanks, a question about the assistant), and whether the request forces a search (`require_retrieval`, `websearch`, `use_map_reduce`, attachments) | — |
 | `contextualize` | Rewrites the conversation into standalone search queries, with their date filters and date order. With `bypass_query_contextualization`, the last message is the query as it is | — |
 | `trace_config` | Records the retrieval plan and the configuration fingerprint, when the request asks for the retrieval trace | — |
@@ -91,7 +91,7 @@ flowchart TD
 - **Capabilities.** Each one does a single job and knows nothing about the graph. The completions endpoint uses some of them too.
 - **Core rules.** Decisions made without I/O, such as whether a message is small talk, how much history to keep, or which sources fit.
 - **Ports.** The steps and the capabilities reach the backends through small interfaces in `core/`, which say only what the chat calls. The services implement them, and a test can pass fakes instead. The layer import check fails the build if a step or a capability imports one of those services directly.
-- Everything is built and wired in one place at startup (`di/`), and the graph is compiled there.
+- Everything is built and wired in one place (`di/`), and the graph is compiled there, when the container first builds the chat service.
 
 ## Outside the graph
 
