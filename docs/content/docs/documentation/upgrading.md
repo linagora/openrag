@@ -47,6 +47,36 @@ curl -X POST -H "Authorization: Bearer $AUTH_TOKEN" "$OPENRAG_URL/actors/MarkerP
 
 Restart it while no PDF is being parsed: the restart stops the parses in progress.
 
+## OpenRAG UNRELEASED: query expansion removed
+
+Retrieval no longer expands a query. The `multiQuery` retriever had the LLM write
+variants of each query and searched with all of them; the `hyde` retriever had it
+write an answer to the query and searched with that. Both are removed: retrieval
+searches each query once, as the `single` retriever of the seeded `default`
+preset did, and a retrieval preset has no `type` any more. The query
+contextualizer still rewrites the last message as a standalone query, and splits
+a question into sub-queries when it covers independent parts (two periods, two
+products), but it does not add rephrasings of the same question.
+
+The upgrade deletes the retrieval presets named `multiquery` and `hyde`, edited
+or not, unless a partition uses one; to keep an edited one, rename it before
+upgrading. A partition on one keeps it: the preset no longer expands the query,
+and keeps its other settings (candidate and result limits, similarity threshold,
+reranker), which can differ from `default`'s. Moving the partition to `default`
+gives it `default`'s settings as well, so its results can change by more than the
+expansion: compare the two presets first, or rename this one to keep its settings
+under a name that no longer suggests an expansion. The upgrade removes `type`,
+`llm`, `hyde_prompt_name` and `multi_query_prompt_name` from the stored retrieval
+presets. A downgrade restores neither these fields nor the deleted presets; a
+request that still sends the fields has no effect. `GET /presets/options` no
+longer returns `retrieval_types`. `RETRIEVER_TYPE` is no longer read: remove it.
+The retrieval configuration fingerprint, in a retrieval trace and in a partition
+snapshot, changes once, even for an unchanged preset: the removed fields no longer
+go into it.
+The `hyde` and `multi_query` prompts are no longer used; they can still be listed,
+edited and deleted, but not created. See
+[Pipeline Presets](/openrag/documentation/api/#-pipeline-presets).
+
 ## OpenRAG UNRELEASED: the bundled PostgreSQL image
 
 The Helm chart now pins the bundled PostgreSQL image to PostgreSQL 18.7.0 by
