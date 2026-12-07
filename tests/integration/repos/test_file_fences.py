@@ -70,6 +70,70 @@ async def test_a_free_fence_is_taken(store):
     assert await store.file_fence_repo.get(partition=PARTITION, file_id=FILE_ID) == fence
 
 
+async def test_acquiring_on_the_callers_connection_rolls_back_with_its_transaction(store):
+    async with store.pool.acquire() as connection:
+        transaction = connection.transaction()
+        await transaction.start()
+        try:
+            fence = await store.file_fence_repo.acquire(
+                partition=PARTITION,
+                file_id=FILE_ID,
+                kind=FileFenceKind.INDEX,
+                holder_id="queue-job",
+                ttl_seconds=HOUR,
+                _connection=connection,
+            )
+            assert fence.holder_id == "queue-job"
+            assert await store.file_fence_repo.get(partition=PARTITION, file_id=FILE_ID) is None
+        finally:
+            await transaction.rollback()
+
+    assert await store.file_fence_repo.get(partition=PARTITION, file_id=FILE_ID) is None
+
+
+async def test_acquiring_uses_current_clock_after_waiting_in_callers_transaction(store):
+    await _acquire(store, "expired-holder")
+
+    async with store.pool.acquire() as connection, connection.transaction():
+        transaction_started_at = await connection.fetchval("SELECT now()")
+        await store.pool.execute(
+            "UPDATE file_fences SET expires_at = $3::timestamptz + interval '10 milliseconds' "
+            "WHERE partition_name = $1 AND file_id = $2",
+            PARTITION,
+            FILE_ID,
+            transaction_started_at,
+        )
+        await store.pool.execute("SELECT pg_sleep(0.02)")
+
+        fence = await store.file_fence_repo.acquire(
+            partition=PARTITION,
+            file_id=FILE_ID,
+            kind=FileFenceKind.INDEX,
+            holder_id="queue-job",
+            ttl_seconds=HOUR,
+            _connection=connection,
+        )
+
+        assert fence.holder_id == "queue-job"
+
+
+async def test_fence_expiry_starts_after_conflicting_row_wait(store):
+    await _acquire(store, "expired-holder", ttl=0)
+    async with store.pool.acquire() as connection:
+        async with connection.transaction():
+            await connection.execute(
+                "SELECT 1 FROM file_fences WHERE partition_name = $1 AND file_id = $2 FOR UPDATE",
+                PARTITION,
+                FILE_ID,
+            )
+            pending = asyncio.create_task(_acquire(store, "new-holder", ttl=0.1))
+            await _wait_until_blocked_by(store, connection)
+            await asyncio.sleep(0.2)
+        fence = await asyncio.wait_for(pending, timeout=5)
+    assert fence.holder_id == "new-holder"
+    assert await store.pool.fetchval("SELECT $1::timestamptz > clock_timestamp()", fence.expires_at)
+
+
 async def test_a_held_fence_reports_its_holder(store):
     await _acquire(store, "task-a")
 

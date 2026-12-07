@@ -1,5 +1,7 @@
 import asyncio
+from math import inf
 from pathlib import Path
+from time import monotonic
 
 import ray
 import torch
@@ -11,29 +13,27 @@ from core.models.document import (
     ProcessedDocument,
     TextBlock,
 )
+from core.utils.exceptions import ServiceUnavailableError
 from core.utils.logging import get_logger
 from faster_whisper import WhisperModel
 
-from ..ray_utils import call_ray_actor_with_timeout, retry_with_backoff
+from ..ray_utils import call_ray_actor_method_with_timeout, call_ray_actor_with_timeout, retry_with_backoff
 
 logger = get_logger()
 
 
 def _whisper_num_gpus(config) -> float:
-    """Return Whisper's Ray GPU reservation, falling back to CUDA detection.
+    """Reserve a GPU for Whisper only when Ray currently has one available.
 
-    Mirrors Marker's GPU selection (see ``_marker_num_gpus``): the
-    ``WhisperPool`` actor runs with ``num_gpus=0``, so Ray hides CUDA in its
-    process and ``torch.cuda.is_available()`` returns False even on a GPU
-    node — which would silently pin the ``WhisperActor``s to CPU. Ask whether
-    the Ray cluster has GPU capacity instead, keeping the CUDA check only as a
-    fallback for when Ray cannot report cluster resources yet.
+    The pool actor itself has no GPU reservation, so CUDA visibility there
+    cannot tell us whether a worker GPU is free. Use Ray's available capacity
+    so Whisper falls back to CPU instead of waiting behind occupied GPUs.
     """
     requested_gpus = config.loader.local_whisper.whisper_num_gpus
     if requested_gpus <= 0:
         return 0
     try:
-        return requested_gpus if ray.cluster_resources().get("GPU", 0) > 0 else 0
+        return requested_gpus if ray.available_resources().get("GPU", 0) >= requested_gpus else 0
     except Exception as exc:
         logger.warning("Failed to query Ray cluster GPU resources; falling back to CUDA check", error=str(exc))
         return requested_gpus if torch.cuda.is_available() else 0
@@ -47,29 +47,48 @@ def whisper_actor_options(config) -> dict[str, float | int]:
     }
 
 
+def _load_whisper_model(model_name: str, *, force_cpu: bool = False):
+    if not force_cpu and torch.cuda.is_available():
+        try:
+            logger.info("Loading Whisper model", model_name=model_name, device="cuda", compute_type="float16")
+            model = WhisperModel(model_name, device="cuda", compute_type="float16")
+            logger.info("Whisper model loaded successfully", model_name=model_name, device="cuda")
+            return model
+        except Exception:
+            logger.opt(exception=True).warning(
+                "Whisper could not load on CUDA; falling back to CPU",
+                model_name=model_name,
+            )
+
+    logger.info("Loading Whisper model", model_name=model_name, device="cpu", compute_type="int8")
+    model = WhisperModel(model_name, device="cpu", compute_type="int8")
+    logger.info("Whisper model loaded successfully", model_name=model_name, device="cpu")
+    return model
+
+
 # Duration of the audio sample used for language detection
 LANG_DETECT_SAMPLE_MS = 30_000  # 30 s
 
 
 @ray.remote
 class WhisperActor:
-    def __init__(self):
-        import torch
+    def __init__(self, *, force_cpu: bool = False):
         from core.config import load_config
         from core.utils.logging import get_logger
 
         self.logger = get_logger()
         self.config = load_config()
 
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        compute_type = "float16" if device == "cuda" else "int8"
         model_name = self.config.loader.local_whisper.model
+        self.model = _load_whisper_model(model_name, force_cpu=force_cpu)
+        self.using_gpu = self.model.model.device == "cuda"
 
-        self.logger.info("Loading Whisper model", model_name=model_name, device=device, compute_type=compute_type)
-        self.model = WhisperModel(model_name, device=device, compute_type=compute_type)
-        self.logger.info("Whisper model loaded successfully", model_name=model_name, device=device)
+    def uses_gpu(self) -> bool:
+        return self.using_gpu
 
-    async def transcribe(self, wav_path: str | Path) -> str:
+    async def transcribe(self, wav_path: str | Path, *, require_gpu: bool = False) -> str | None:
+        if require_gpu and not self.uses_gpu():
+            return None
         self.logger.info("Transcribing audio file", file_path=Path(wav_path).name)
 
         def _transcribe_sync() -> str:
@@ -83,14 +102,18 @@ class WhisperActor:
         file_path: str | Path,
         fallback_language: str = "en",
         sample_ms: int = LANG_DETECT_SAMPLE_MS,
-    ) -> str:
+        *,
+        require_gpu: bool = False,
+    ) -> str | None:
+        if require_gpu and not self.uses_gpu():
+            return None
         import tempfile
 
         from pydub import AudioSegment
 
         file_path = Path(file_path)
         self.logger.info("Detecting language for audio file", file_path=file_path.name)
-        fd, tmp_path = tempfile.mkstemp(prefix=f"{file_path.stem}_langdetect_", suffix=".wav")
+        fd, tmp_path = tempfile.mkstemp(prefix="langdetect_", suffix=".wav")
         try:
 
             def _prepare_and_detect() -> str:
@@ -111,6 +134,73 @@ class WhisperActor:
             Path(tmp_path).unlink(missing_ok=True)
 
 
+class _WhisperWorker:
+    def __init__(self, config):
+        self.options = whisper_actor_options(config)
+        self.timeout = config.loader.local_whisper.whisper_timeout
+        self.worker = WhisperActor.options(**self.options).remote(force_cpu=self.options["num_gpus"] == 0)
+        if self.options["num_gpus"] > 0:
+            try:
+                uses_gpu = ray.get(self.worker.uses_gpu.remote(), timeout=self.timeout)
+            except ray.exceptions.RayError as exc:
+                logger.warning("Whisper GPU startup probe failed", error=str(exc))
+                uses_gpu = False
+            if not uses_gpu:
+                self._replace_with_cpu()
+
+    def _replace_with_cpu(self):
+        logger.warning("Replacing Whisper actor with a CPU actor to release its GPU reservation")
+        ray.kill(self.worker, no_restart=True)
+        self.worker = WhisperActor.options(**{**self.options, "num_gpus": 0}).remote(force_cpu=True)
+        self.options["num_gpus"] = 0
+
+    async def call(self, method, *args, timeout, task_description):
+        worker = self.worker
+        deadline = monotonic() + timeout
+        try:
+            result = await call_ray_actor_method_with_timeout(
+                lambda: getattr(worker, method).remote(*args, require_gpu=self.options["num_gpus"] > 0),
+                timeout=timeout,
+                task_description=task_description,
+            )
+        except ServiceUnavailableError:
+            if worker is self.worker:
+                raise
+            # Another request replaced the worker while this call was in flight.
+            result = None
+
+        # The device check and inference run in the same actor incarnation.
+        if result is None:
+            if worker is self.worker:
+                self._replace_with_cpu()
+            return await call_ray_actor_method_with_timeout(
+                lambda: getattr(self.worker, method).remote(*args),
+                timeout=max(0, deadline - monotonic()),
+                task_description=task_description,
+            )
+        return result
+
+
+@ray.remote
+class WhisperLanguageDetector:
+    """Owns the worker behind the stable, named language detection actor."""
+
+    def __init__(self):
+        from core.config import load_config
+
+        self.worker = _WhisperWorker(load_config())
+
+    async def detect_language(self, file_path, fallback_language="en", sample_ms=LANG_DETECT_SAMPLE_MS):
+        return await self.worker.call(
+            "detect_language",
+            file_path,
+            fallback_language,
+            sample_ms,
+            timeout=inf,  # The caller sets the language detection deadline.
+            task_description="Whisper language detection",
+        )
+
+
 @ray.remote
 class WhisperPool:
     """Ray-actor pool of ``WhisperActor``s. Internal — the public
@@ -126,14 +216,15 @@ class WhisperPool:
 
         n_workers = self.config.loader.local_whisper.whisper_n_workers
         self.logger.info(f"Starting WhisperPool with {n_workers} workers")
-        self.workers = [WhisperActor.options(**whisper_actor_options(self.config)).remote() for _ in range(n_workers)]
+        self.workers = [_WhisperWorker(self.config) for _ in range(n_workers)]
         self._pending = [0] * n_workers
 
     async def _transcribe_chunk(self, idx: int, path):
-        return await call_ray_actor_with_timeout(
-            self.workers[idx].transcribe.remote(path),
+        return await self.workers[idx].call(
+            "transcribe",
+            path,
             timeout=self.config.loader.local_whisper.whisper_timeout,
-            task_description=f"WhisperPool transcribe ({path})",
+            task_description=f"WhisperPool transcribe ({Path(path).name})",
         )
 
     async def transcribe(self, path):
@@ -149,7 +240,7 @@ class WhisperPool:
             attempt,
             max_retries=self.config.loader.local_whisper.whisper_max_task_retry,
             base_delay=self.config.loader.local_whisper.whisper_retry_base_delay,
-            task_description=f"WhisperPool transcribe ({path})",
+            task_description=f"WhisperPool transcribe ({Path(path).name})",
         )
 
 
@@ -167,11 +258,8 @@ async def detect_language_via_actor(
     """
     config = load_config()
     try:
-        actor = WhisperActor.options(
-            name="WhisperActor",
-            namespace="openrag",
-            get_if_exists=True,
-            **whisper_actor_options(config),
+        actor = WhisperLanguageDetector.options(
+            name="WhisperActor", namespace="openrag", get_if_exists=True, max_restarts=5
         ).remote()
     except Exception:
         logger.exception("Error getting WhisperActor")

@@ -31,6 +31,16 @@ def _noop_vlm_semaphore(monkeypatch):
     monkeypatch.setattr(caption_module, "get_vlm_semaphore", _noop)
 
 
+@pytest.fixture(autouse=True)
+def _run_test_file_reads_inline(monkeypatch):
+    """Serializer tests check content, not the scheduling of local file reads."""
+
+    async def _inline(function, /, *args, **kwargs):
+        return function(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", _inline)
+
+
 class PeakTrackingVLM:
     """Records the peak number of caption calls running at once."""
 
