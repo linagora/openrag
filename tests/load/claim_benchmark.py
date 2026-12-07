@@ -17,8 +17,8 @@ under 20 ms at 10k and 100k queued; 50 claimers p95 under 250 ms.
 
 The database must be migrated (alembic head), or pass ``--migrate`` to create
 it and run the migrations first; the seed uses its own partitions (``bench-*``)
-and removes them first. ``CLAIM_BENCH=1 pytest
-tests/integration/repos/test_claim_benchmark.py`` runs it on the test database.
+and removes them first. ``CLAIM_BENCH_DSN=postgresql://.../db pytest
+tests/load/test_claim_benchmark.py`` runs it as a test, with its targets.
 """
 
 from __future__ import annotations
