@@ -10,7 +10,11 @@ The poison callbacks of a round are sent after its transaction commits, outside
 the lock, each in its own task: a slow or dead callback target can't hold the
 lock or delay the next round (R22). So are the chunk removals of jobs that ended
 with no later run (section 4): the settle records them, and the sweeper retries
-each until Milvus confirms it, one removal task at a time.
+each until Milvus confirms it, one removal task at a time. Only the process that
+won a round's lock starts its removals, so each pending job is removed by one
+process per round, not by every API process. A removal still running when
+another process wins the next round can overlap it; a Milvus delete is
+idempotent, so the overlap costs a call, nothing more.
 """
 
 from __future__ import annotations
@@ -91,7 +95,7 @@ class QueueSweeper:
             task = asyncio.create_task(self._send(job_id), name=f"queue-callback-{job_id}")
             self._sends.add(task)
             task.add_done_callback(self._sends.discard)
-        if self._vector_store is not None and (self._removal is None or self._removal.done()):
+        if self._vector_store is not None and result.lock_acquired and (self._removal is None or self._removal.done()):
             self._removal = asyncio.create_task(self.remove_pending_vectors(), name="queue-vector-removal")
         if result.lock_acquired and (result.reclaimed or result.sent_solo or result.poisoned or result.cancelled):
             logger.info(

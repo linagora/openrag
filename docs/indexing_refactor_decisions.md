@@ -196,3 +196,15 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Claims of 4 miss the latency targets** back to back: about 28 ms at p95 for one claimer, about 370 ms for 50. Each claimed job costs about five round trips (its fence's creation, the claim statement, the partition's lock), so a claim of 4 costs about four times a claim of 1. With a 0-2 s think time, 50 claimers of 4 stay under 250 ms.
 - **Open, required for 3b's completion:** bring claims of 4 under the targets, or confirm that claims of 4 are judged with think time, as a worker fills its free slots. The likely fix is claiming the chosen candidates in one statement instead of one per job.
 
+## D15. A superseded replacement's staged upload is deleted by a sweep in each API process, only with `FILE_FENCES=postgres`
+
+**#1431** (step 3b), `queue_superseded_uploads` (migration `ab304ea03541`), `services/workers/superseded_upload_cleanup.py` (#1521). Status: taken.
+
+- **Decision:**
+  - when a replace cancels older `QUEUED` replacements of the file (T11), the same transaction records each one's `object_key` in `queue_superseded_uploads`, unless the new job reuses that key. The migration backfills the supersessions already committed, keyed on `superseded_by`;
+  - each API process runs a sweep every 30 s that leases up to 10 records (2 min lease, `SKIP LOCKED`), deletes each `originals/` or `uploads/` object, and drops the record; a failed delete retries once the lease expires. Other keys (`legacy/`, a `.md` sidecar) are dropped without deleting anything;
+  - a record isn't leased while its object is in use: an unfinished queue job has the same key, a catalog row was indexed by a job with that key (`indexed_by_job`), or a catalog row's `source` is the path an `originals/` or `uploads/` key names under the resolved `data_dir`. A `legacy/` record isn't held back by its path: nothing deletes its object, and a record kept would refuse later jobs of that key;
+  - the sweep starts only with `FILE_FENCES=postgres`, like every other deletion of originals (D11). Otherwise the records accumulate and the objects stay, as every original does then.
+- **Why:** the superseded job never runs, so no settle deletes its upload (D9), and its key exists nowhere else once job history is purged. Deleting inside the enqueue transaction would run before it commits, or lose the key if the delete fails.
+- **Rejected:** leaving the object to the orphan script (D13), which only knows `data_dir` uploads named like `make_unique_filename`, not object keys.
+- **Impact:** with `FILE_FENCES=ray`, superseded uploads stay on disk until the setting changes; the sweep then deletes the backlog.
