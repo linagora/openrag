@@ -89,7 +89,9 @@ dependencies = [
 
 [dependency-groups]
 dev = [
-    # The evaluation scripts under tests/load/ use its ChatOpenAI.
+    # The evaluation scripts under tests/load/ use its ChatOpenAI. 1.1.14 fixes
+    # GHSA-r7w7-9xr2-qq2r (image token counting, which they don't use), but needs
+    # openai 2, which marker-pdf 1.x refuses: raise the floor once Marker allows it.
     "langchain-openai>=1.1.9",
     "markdown-it-py>=3.0.0",
     "pytest>=8.4.1",
