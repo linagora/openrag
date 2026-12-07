@@ -157,8 +157,9 @@ async def test_superseded_upload_cleanup_migration_backfills_pending_uploads(mig
     try:
         await conn.execute(
             """
-            INSERT INTO jobs (id, partition, status, lane, object_key, error_reason)
-            VALUES ('superseded', 'default', 'CANCELLED', 'cpu', 'uploads/old', 'superseded'),
+            INSERT INTO jobs (id, partition, status, lane, object_key, superseded_by)
+            VALUES ('superseded', 'default', 'CANCELLED', 'cpu', 'uploads/old', 'pending'),
+                   ('cancelled', 'default', 'CANCELLED', 'cpu', 'uploads/cancelled', NULL),
                    ('pending', 'default', 'QUEUED', 'cpu', 'uploads/new', NULL)
             """
         )

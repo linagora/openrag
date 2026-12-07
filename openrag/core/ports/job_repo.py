@@ -199,8 +199,13 @@ class JobRepository(ABC):
         """Fail unfinished Ray jobs no live actor task owns, e.g. after a restart."""
 
     @abstractmethod
-    async def claim_superseded_uploads(self, *, limit: int) -> list[tuple[str, str, datetime]]:
-        """Lease staged uploads that are due for cleanup."""
+    async def claim_superseded_uploads(self, *, limit: int, source_prefix: str) -> list[tuple[str, str, datetime]]:
+        """Lease staged uploads that are due for cleanup and that nothing still uses.
+
+        ``source_prefix`` is the resolved upload directory with a trailing
+        ``/``: a catalog row whose ``source`` is the path an ``originals/``
+        or ``uploads/`` key names under it still references that key's object.
+        """
 
     @abstractmethod
     async def complete_superseded_upload(self, *, job_id: str, lease: datetime) -> None:
