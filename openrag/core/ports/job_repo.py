@@ -185,8 +185,8 @@ class JobRepository(ABC):
         """Lease staged uploads that are due for cleanup and that nothing still uses.
 
         ``source_prefix`` is the resolved upload directory with a trailing
-        ``/``: a catalog row whose ``source`` is the path a key names under
-        it still references that key's object.
+        ``/``: a catalog row whose ``source`` is the path an ``originals/``
+        or ``uploads/`` key names under it still references that key's object.
         """
 
     @abstractmethod

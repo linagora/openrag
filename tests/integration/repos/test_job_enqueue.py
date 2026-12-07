@@ -207,10 +207,20 @@ async def test_superseded_legacy_key_does_not_remove_a_catalog_original(postgres
     repository = postgres_store.job_repo
     await repository.enqueue(submission, default_quota=-1)
     await repository.enqueue(replacement, default_quota=-1, replace=True)
+    # The catalog still serves the file. The sweep never deletes a legacy/
+    # object, so the record must go anyway: kept, it would refuse every later
+    # job of this key (INDEXING_UPLOAD_CLEANUP_PENDING) while protecting nothing.
+    await postgres_store.pool.execute(
+        "INSERT INTO files (file_id, partition_name, file_metadata) VALUES ('cataloged-legacy', $1, $2::json)",
+        submission.partition,
+        {"source": str(original.resolve())},
+    )
     await sweep_superseded_uploads(repository, FsObjectStore(tmp_path), data_dir=tmp_path)
 
     assert original.read_bytes() == b"catalog original"
     assert await postgres_store.pool.fetchval("SELECT count(*) FROM queue_superseded_uploads") == 0
+    reindex = submission.model_copy(update={"id": "reindex-legacy", "file_id": "cataloged-legacy"})
+    assert (await repository.enqueue(reindex, default_quota=-1)).id == reindex.id
 
 
 async def test_failed_replacement_never_journals_its_predecessor(postgres_store, submission):

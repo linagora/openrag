@@ -1028,9 +1028,12 @@ class PgJobRepository(JobRepository):
 
         A record is skipped while its object is in use: an unfinished queue
         job reads the same key, a catalog row was indexed by a job that had
-        that key, or a catalog row's ``source`` is the path the key names
-        under ``source_prefix`` (the resolved data directory, with a trailing
-        ``/``; ``source`` holds that absolute path for an upload on ``fs``).
+        that key, or a catalog row's ``source`` is the path an ``originals/``
+        or ``uploads/`` key names under ``source_prefix`` (the resolved data
+        directory, with a trailing ``/``; ``source`` holds that absolute path
+        for an upload on ``fs``). A ``legacy/`` key isn't matched by path: the
+        sweep never deletes one, only drops its record, and a record kept
+        would refuse every later job of that key.
         """
         rows = await self.pool.fetch(
             """
@@ -1052,10 +1055,7 @@ class PgJobRepository(JobRepository):
                    )
                    AND NOT EXISTS (
                        SELECT 1 FROM files
-                        WHERE file_metadata ->> 'source' = $2::text || CASE
-                                  WHEN cleanup.object_key LIKE 'legacy/%' THEN substr(cleanup.object_key, 8)
-                                  ELSE cleanup.object_key
-                              END
+                        WHERE file_metadata ->> 'source' = $2::text || cleanup.object_key
                    )
                  ORDER BY cleanup.retry_at, cleanup.job_id
                  LIMIT $1 FOR UPDATE OF cleanup SKIP LOCKED
