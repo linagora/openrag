@@ -58,6 +58,7 @@ The hierarchy is organised by concern:
 
 from __future__ import annotations
 
+import asyncio
 import functools
 
 # ---------------------------------------------------------------------------
@@ -348,6 +349,15 @@ class CatalogWriteNotStartedError(ServiceUnavailableError):
 
     def __init__(self, message: str, **kwargs):
         super().__init__(message, code="CATALOG_UNAVAILABLE", **kwargs)
+
+
+class CatalogWriteCancelledBeforeStartError(asyncio.CancelledError):
+    """A catalog write cancelled before its transaction began: nothing was written.
+
+    Still a cancellation, which asyncio, its timeouts and task groups handle as
+    any other. A cancellation once the transaction began stays a bare
+    ``CancelledError``: the COMMIT may have applied.
+    """
 
 
 class CircuitBreakerOpenError(ServiceUnavailableError):

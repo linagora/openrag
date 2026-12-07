@@ -26,6 +26,7 @@ from core.utils import object_keys
 from core.utils.consts import is_internal_metadata_key, strip_internal_metadata
 from core.utils.error_summary import extract_task_error_reason, failure_reason_from_exception
 from core.utils.exceptions import (
+    CatalogWriteCancelledBeforeStartError,
     CatalogWriteNotStartedError,
     ConflictError,
     DocumentNotFoundError,
@@ -1033,13 +1034,13 @@ class WorkerDispatcher(IndexingDispatcher):
                     raise VDBFileIDAlreadyExistsError(
                         f"File '{target_file_id}' already exists in partition '{target_partition}'."
                     )
-            except Exception as exc:
+            except BaseException as exc:
                 # The chunks and the original go only on a failure that proves
                 # the catalog wrote nothing. Any other, a connection lost during
                 # the COMMIT, may come once the row is written, and a registered
-                # copy must keep both, as it does on a cancellation. If no row
-                # names them, retrieval skips the chunks and the orphan tools
-                # remove them and the original.
+                # copy must keep both, as it does on a cancellation once the
+                # transaction began. If no row names them, retrieval skips the
+                # chunks and the orphan tools remove them and the original.
                 if _catalog_wrote_nothing(exc):
                     row_may_exist = False
                     await self._cleanup_submitted_vectors(
@@ -1364,7 +1365,8 @@ _COMPLETION_UNKNOWN_SQLSTATE = "40003"
 def _catalog_wrote_nothing(exc: BaseException) -> bool:
     """Whether a catalog write failed in a way that proves it wrote nothing.
 
-    - ``CatalogWriteNotStartedError``: no connection, or no BEGIN.
+    - ``CatalogWriteNotStartedError``: no connection, or no BEGIN, and
+      ``CatalogWriteCancelledBeforeStartError``, a cancellation before either.
     - A refusal of the catalog's own, a 4xx raised inside the transaction:
       reserved partition name 400, quota 403, fence lost 409, embedder changed 409.
     - A database error of a rolled-back SQLSTATE above.
@@ -1376,7 +1378,7 @@ def _catalog_wrote_nothing(exc: BaseException) -> bool:
     ``OpenRAGError`` (a lost connection wrapped as a ``PostgresError``, a
     ``ServiceUnavailableError``).
     """
-    if isinstance(exc, CatalogWriteNotStartedError):
+    if isinstance(exc, CatalogWriteNotStartedError | CatalogWriteCancelledBeforeStartError):
         return True
     if isinstance(exc, OpenRAGError):
         return 400 <= exc.status_code < 500

@@ -10,6 +10,7 @@ import asyncpg
 import pytest
 from core.utils import object_keys
 from core.utils.exceptions import (
+    CatalogWriteCancelledBeforeStartError,
     CatalogWriteNotStartedError,
     DocumentNotFoundError,
     FileFenceLostError,
@@ -4099,6 +4100,8 @@ _CATALOG_WROTE_NOTHING = {
     "argument": TypeError("add_file_to_partition() got an unexpected keyword argument"),
     # No connection, or no BEGIN: the repository marks those.
     "not-started": CatalogWriteNotStartedError("The catalog could not be reached to begin the write."),
+    # Cancelled waiting for a connection of an exhausted pool.
+    "cancelled-before-start": CatalogWriteCancelledBeforeStartError(),
 }
 
 
