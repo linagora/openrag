@@ -845,6 +845,60 @@ async def test_a_workspace_delete_cleans_up_a_bounded_number_of_orphans_at_a_tim
     assert fences.fences == {}
 
 
+@pytest.mark.asyncio
+async def test_concurrent_workspace_deletes_share_the_bound_on_orphan_cleanups():
+    # Bounded per delete, five concurrent deletes held twenty pool connections.
+    import services.orchestrators.workspace_service as module
+
+    running = 0
+    peak = 0
+
+    class CountingSessions(FakeWorkspaceRepo):
+        async def delete_workspace(self, partition, workspace_id, **_kwargs):
+            return [f"{workspace_id}-f{i}" for i in range(module._ORPHAN_CLEANUP_CONCURRENCY * 2)]
+
+        @asynccontextmanager
+        async def cleanup_session(self, file_id, partition):
+            nonlocal running, peak
+            running += 1
+            peak = max(peak, running)
+            try:
+                await asyncio.sleep(0.01)
+                yield self
+            finally:
+                running -= 1
+
+    fences = _InMemoryFileFences()
+    vstore = _FenceObservingVectorStore(fences, {})
+    svc = _fenced_svc(fences, wrepo=CountingSessions(), vstore=vstore)
+
+    outs = await asyncio.gather(*(svc.delete_workspace("p", f"w{i}") for i in range(5)))
+
+    assert [out["orphaned_files_deleted"] for out in outs] == [module._ORPHAN_CLEANUP_CONCURRENCY * 2] * 5
+    assert peak == module._ORPHAN_CLEANUP_CONCURRENCY
+
+
+@pytest.mark.asyncio
+async def test_a_workspace_delete_cancelled_while_its_orphans_wait_gives_their_claims_back():
+    import services.orchestrators.workspace_service as module
+
+    orphans = ["fA", "fB"]
+    fences = _InMemoryFileFences()
+    wrepo = FakeWorkspaceRepo(orphaned=orphans)
+    svc = _fenced_svc(fences, wrepo=wrepo, vstore=_FenceObservingVectorStore(fences, {}))
+    for _ in range(module._ORPHAN_CLEANUP_CONCURRENCY):
+        await svc._orphan_cleanup_slots.acquire()
+
+    delete = asyncio.create_task(svc.delete_workspace("p", "w1"))
+    await asyncio.sleep(0.05)
+    delete.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await delete
+
+    assert sorted(wrepo.released) == [("fA", "p"), ("fB", "p")]
+    assert wrepo.cleanup_started == []
+
+
 # --------------------------------------------------------------------------- #
 # uploaded originals of orphaned files
 # --------------------------------------------------------------------------- #

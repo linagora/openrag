@@ -42,11 +42,12 @@ logger = get_logger()
 
 T = TypeVar("T")
 
-# How many orphaned files one workspace delete cleans up at a time. Each holds a
-# pooled connection for its whole deletion, and its fence renewals need another
-# from the same pool: unbounded, a workspace with more orphans than the pool has
-# connections starved the renewals, and those files failed after their lease
-# deadline. The slot is taken before the fence, so no lease runs while waiting.
+# How many orphaned files this process cleans up at a time, across every
+# workspace delete. Each holds a pooled connection for its whole deletion, and
+# its fence renewals need another from the same pool: unbounded, or bounded per
+# delete, concurrent deletes starved the renewals, and those files failed after
+# their lease deadline. The slot is taken before the fence, so no lease runs
+# while waiting.
 _ORPHAN_CLEANUP_CONCURRENCY = 4
 
 
@@ -72,6 +73,8 @@ class WorkspaceService:
         self._file_fences = FileFences(file_fence_repo, wait_timeout=fence_wait_timeout)
         # Deletes an orphaned file's uploaded original; ``None`` keeps it.
         self._originals_cleaner = originals_cleaner
+        # One service per process (di.container), so this bounds every delete together.
+        self._orphan_cleanup_slots = asyncio.Semaphore(_ORPHAN_CLEANUP_CONCURRENCY)
 
     # ------------------------------------------------------------------
     # CRUD / lookups (thin repo delegations)
@@ -254,11 +257,19 @@ class WorkspaceService:
             # and its membership rows are removed.
             kept_files = len(orphaned)
         elif orphaned:
-            slots = asyncio.Semaphore(_ORPHAN_CLEANUP_CONCURRENCY)
 
             async def delete_orphan(file_id: str) -> None:
-                async with slots:
+                try:
+                    await self._orphan_cleanup_slots.acquire()
+                except asyncio.CancelledError:
+                    # Stopped before its cleanup started: the claim delete_workspace
+                    # took must not stay CLAIMED, which no retry accepts.
+                    await self._release_cleanup_claim(file_id, partition)
+                    raise
+                try:
                     await self._delete_file(file_id, partition)
+                finally:
+                    self._orphan_cleanup_slots.release()
 
             results = await asyncio.gather(
                 *[delete_orphan(file_id) for file_id in orphaned],
