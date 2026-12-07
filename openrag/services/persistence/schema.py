@@ -123,6 +123,7 @@ preset_configuration_revision = Table(
 # The canonical prompt types — kept in sync with core.models.prompt.PromptType.
 # Used by the CHECK constraint on the prompts table so a junk type can never be
 # stored. (Mirrors the ck_model_endpoint_type / ck_pipeline_preset_type pattern.)
+# The retired types (hyde, multi_query) stay listed so stored rows remain valid.
 _PROMPT_TYPE_VALUES = (
     "sys_prompt",
     "query_contextualizer",
@@ -329,8 +330,8 @@ _FILE_FENCE_KIND_CHECK = "holder_kind IN ({})".format(",".join(f"'{kind.value}'"
 
 
 # One row per file an operation is changing right now (#1430): indexing (a new
-# file or a replace) or a delete; metadata updates and copies don't take one
-# yet. The primary key is what makes it exclusive. ``holder_id`` is the fencing token:
+# file, a replace or a copy into it), a delete or a metadata update. The
+# primary key is what makes it exclusive. ``holder_id`` is the fencing token:
 # the indexing task id, or a fresh id for a request. A row rather than an
 # advisory lock, because the process that takes an indexing fence (the API at
 # admission) is not the one that releases it (whatever settles the task).
