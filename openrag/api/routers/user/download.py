@@ -168,10 +168,10 @@ async def _read(store: ObjectStore, key: str, byte_range: ByteRange | None) -> A
 def _requested_range(request: Request, size: int, etag: str | None) -> ByteRange | None:
     """The one byte range ``Range`` asks for, or ``None`` to send the whole object.
 
-    As Starlette's ``FileResponse`` answered it: a malformed header is 400, a
-    range starting past the end 416. Several ranges get the whole object,
-    which HTTP allows, and so does an ``If-Range`` that doesn't hold
-    (:func:`_if_range_holds`).
+    A malformed header is 400, and 416 when no range starts before the end
+    (RFC 9110 15.5.17; Starlette's ``FileResponse`` answered 416 as soon as
+    one didn't). Several ranges get the whole object, which HTTP allows, and
+    so does an ``If-Range`` that doesn't hold (:func:`_if_range_holds`).
     """
     header = request.headers.get("range")
     if not header:
@@ -199,17 +199,18 @@ def _requested_range(request: Request, size: int, etag: str | None) -> ByteRange
         ranges.append((start, end))
     if not ranges:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Malformed Range header.")
-    if any(not 0 <= start < size for start, _ in ranges):
+    satisfiable = [(start, end) for start, end in ranges if 0 <= start < size]
+    if not satisfiable:
         raise HTTPException(
-            status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE,
+            status_code=status.HTTP_416_RANGE_NOT_SATISFIABLE,
             detail="Requested range not satisfiable.",
             headers={"Content-Range": f"bytes */{size}"},
         )
-    if any(start > end for start, end in ranges):
+    if any(start > end for start, end in satisfiable):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Malformed Range header.")
     if len(ranges) > 1:
         return None
-    start, end = ranges[0]
+    start, end = satisfiable[0]
     return ByteRange(start, min(end, size - 1))
 
 

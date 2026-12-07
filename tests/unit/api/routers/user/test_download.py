@@ -299,7 +299,13 @@ async def test_a_range_is_served_as_partial_content(store, header, start, end):
 
 
 @pytest.mark.parametrize(
-    "header", [f"bytes={len(CONTENT)}-", f"bytes={len(CONTENT) + 5}-{len(CONTENT) + 9}", "bytes=-0"]
+    "header",
+    [
+        f"bytes={len(CONTENT)}-",
+        f"bytes={len(CONTENT) + 5}-{len(CONTENT) + 9}",
+        "bytes=-0",
+        f"bytes={len(CONTENT)}-,{len(CONTENT) + 5}-",
+    ],
 )
 async def test_a_range_past_the_end_is_416(store, header):
     client = await _file_client(store)
@@ -316,10 +322,12 @@ async def test_a_malformed_range_is_400(store, header):
     assert client.get("/static/123", headers={"Range": header}).status_code == 400
 
 
-async def test_several_ranges_get_the_whole_file(store):
+@pytest.mark.parametrize("header", ["bytes=0-1,5-6", f"bytes=0-1,{len(CONTENT) + 5}-"])
+async def test_several_ranges_get_the_whole_file(store, header):
+    # One satisfiable range is enough not to answer 416 (RFC 9110 15.5.17).
     client = await _file_client(store)
 
-    response = client.get("/static/123", headers={"Range": "bytes=0-1,5-6"})
+    response = client.get("/static/123", headers={"Range": header})
 
     assert response.status_code == 200 and response.content == CONTENT
 
