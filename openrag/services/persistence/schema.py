@@ -419,6 +419,14 @@ jobs = Table(
     Column("available_at", DateTime(timezone=True), server_default=text("now()"), nullable=False),
     Column("priority", SmallInteger, server_default=text("0"), nullable=False),
     Column("superseded_by", Text),
+    # IDX_03B_SPEC 3b-2: charged runs (``failures``; ``attempt`` never goes
+    # down), a dependency outage's start, a solo run, the public failure code
+    # and the last claim (a partition's turn).
+    Column("failures", Integer, server_default=text("0"), nullable=False),
+    Column("first_failed_at", DateTime(timezone=True)),
+    Column("run_alone", Boolean, server_default=text("false"), nullable=False),
+    Column("error_code", Text),
+    Column("claimed_at", DateTime(timezone=True)),
     Column("created_at", DateTime(timezone=True), server_default=text("now()"), nullable=False),
     Column("updated_at", DateTime(timezone=True), server_default=text("now()"), nullable=False),
     # Queue wait is ``started_at - created_at`` and service time is
@@ -451,14 +459,35 @@ jobs = Table(
         "available_at",
         postgresql_where=text("status = 'QUEUED' AND lane IS NOT NULL"),
     ),
+    # The claim walks partitions, not users (IDX_03B_SPEC P7): the queued jobs
+    # of each partition in a lane, its turn (last claim) and its running count.
     Index(
-        "ix_jobs_queue_user_claim",
+        "ix_jobs_queue_partition_claim",
         "lane",
-        "user_id",
+        "partition",
         text("priority DESC"),
         "created_at",
         "id",
         postgresql_where=text("status = 'QUEUED'"),
+    ),
+    Index(
+        "ix_jobs_queue_partition_turn",
+        "lane",
+        "partition",
+        text("claimed_at DESC"),
+        postgresql_where=text("claimed_at IS NOT NULL"),
+    ),
+    Index(
+        "ix_jobs_queue_running_partition",
+        "lane",
+        "partition",
+        postgresql_where=text("status = 'SERIALIZING' AND lane IS NOT NULL"),
+    ),
+    # Callback tokens a dead sender left on a settled queue row (section 3).
+    Index(
+        "ix_jobs_queue_callback_token",
+        "completed_at",
+        postgresql_where=text("lane IS NOT NULL AND payload ? 'callback_token_encrypted'"),
     ),
     Index(
         "ix_jobs_queue_running_user",

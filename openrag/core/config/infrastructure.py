@@ -53,6 +53,10 @@ class RDBConfig(ConfigMixin):
     password: str = Field(default="", repr=False)
     default_file_quota: int = -1
     indexing_max_unfinished_jobs_per_user: int | None = Field(default=None, ge=1)
+    # How long a queue job waits, uncharged, on a service that is down before
+    # it fails as dependency_unavailable (IDX_03B_SPEC sections 6 and 7).
+    # Seconds; read once, when the queue adapter is built.
+    indexing_dependency_retry_budget: int = Field(default=24 * 60 * 60, ge=1)
     # `database` is intentionally optional — historically the database name is
     # derived from the Milvus collection name (`partitions_for_collection_{collection}`)
     # by the caller wiring the catalog store. The connection manager raises if

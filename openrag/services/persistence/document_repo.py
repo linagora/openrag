@@ -89,6 +89,42 @@ async def _require_file_fence(conn: asyncpg.Connection, partition: str, file_id:
         raise FileFenceLostError(file_id, partition)
 
 
+async def _require_live_queue_attempt(
+    conn: asyncpg.Connection, partition: str, file_id: str, job_id: str, attempt: int, owner: str
+) -> None:
+    """Refuse a queue attempt's catalog write unless it is still the live one (IDX_03B_SPEC section 4).
+
+    After the fence check, in the same transaction: the job row must still
+    carry this attempt's fencing token, be running, and have no cancel
+    requested. ``FOR SHARE`` holds it so: a sweeper reclaim, a settle and a
+    cancel all write the row, so none of them lands between this check and
+    the commit. The cancel check is what makes "cancel before commit wins"
+    (I6) exact. Locked after the fence, as every queue write does.
+    """
+    live = await conn.fetchval(
+        """
+        SELECT 1 FROM jobs
+         WHERE id = $1 AND attempt = $2 AND lease_owner = $3
+           AND status = 'SERIALIZING' AND NOT cancel_requested
+           FOR SHARE
+        """,
+        job_id,
+        attempt,
+        owner,
+    )
+    if not live:
+        raise FileFenceLostError(file_id, partition)
+
+
+def _queue_attempt_args(fence_holder_id: str | None, queue_attempt: int | None, queue_owner: str | None) -> bool:
+    """Whether a commit carries a queue attempt's fencing token, checked for shape."""
+    if queue_attempt is None and queue_owner is None:
+        return False
+    if queue_attempt is None or queue_attempt < 1 or not queue_owner or fence_holder_id is None:
+        raise ValueError("A queue attempt's commit needs its job id as fence holder, its attempt and its owner.")
+    return True
+
+
 async def _refuse_if_embedder_changed(
     conn: asyncpg.Connection,
     partition: str,
@@ -686,6 +722,8 @@ class PgDocumentRepository(DocumentRepository):
         quota_reservation_id: str | None = None,
         recheck_quota_if_slot_gone: bool = False,
         fence_holder_id: str | None = None,
+        queue_attempt: int | None = None,
+        queue_owner: str | None = None,
     ) -> bool:
         """TODO(phase-9): remove. Mirror of legacy ``add_file_to_partition``.
 
@@ -716,11 +754,22 @@ class PgDocumentRepository(DocumentRepository):
         operation that took one. The insert then refuses with
         :class:`FileFenceLostError` unless that holder still holds it, checked
         in the same transaction. ``None`` writes without the check.
+
+        ``queue_attempt`` and ``queue_owner`` make it a queue attempt's commit
+        (``fence_holder_id`` is then the job id): the job must still carry that
+        fencing token and no cancel, or :class:`FileFenceLostError`, and the
+        row records the job in ``indexed_by_job`` so a retried attempt can
+        recognise a commit its job already made (IDX_03B_SPEC R8).
         """
+        queued = _queue_attempt_args(fence_holder_id, queue_attempt, queue_owner)
         async with self.pool.acquire() as conn:
             async with conn.transaction():
                 if fence_holder_id is not None:
                     await _require_file_fence(conn, partition, file_id, fence_holder_id)
+                if queued:
+                    await _require_live_queue_attempt(
+                        conn, partition, file_id, fence_holder_id, queue_attempt, queue_owner
+                    )
                 existing = await conn.fetchval(
                     "SELECT 1 FROM files WHERE file_id = $1 AND partition_name = $2",
                     file_id,
@@ -798,6 +847,9 @@ class PgDocumentRepository(DocumentRepository):
                 if indexed_at is not None:
                     columns.append("indexed_at")
                     values.append(indexed_at)
+                if queued:
+                    columns.append("indexed_by_job")
+                    values.append(fence_holder_id)
                 # file_metadata is JSON, indexation_config is JSONB; the rest bind directly.
                 casts = {"file_metadata": "::json", "indexation_config": "::jsonb"}
                 placeholders = ", ".join(f"${i}{casts.get(col, '')}" for i, col in enumerate(columns, start=1))
@@ -837,6 +889,13 @@ class PgDocumentRepository(DocumentRepository):
                             user_id,
                         )
                 return True
+
+    async def get_indexed_by_job(self, file_id: str, partition: str) -> str | None:
+        return await self.pool.fetchval(
+            "SELECT indexed_by_job FROM files WHERE file_id = $1 AND partition_name = $2",
+            file_id,
+            partition,
+        )
 
     async def mark_file_independently_indexed(self, file_id: str, partition: str) -> bool:
         """Protect an indexed file when requested workspace attachment fails."""
@@ -960,6 +1019,8 @@ class PgDocumentRepository(DocumentRepository):
         chunk_count: object = _UNSET,
         embedder_fingerprint: Mapping[str, str | None] | None = None,
         fence_holder_id: str | None = None,
+        queue_attempt: int | None = None,
+        queue_owner: str | None = None,
     ) -> bool:
         """TODO(phase-9): remove. PUT-style in-place update.
 
@@ -972,8 +1033,10 @@ class PgDocumentRepository(DocumentRepository):
 
         ``embedder_fingerprint`` refuses the update the way it refuses
         ``add_file_to_partition``'s insert, and ``fence_holder_id`` checks the
-        file's fence the same way.
+        file's fence the same way, as ``queue_attempt`` and ``queue_owner``
+        check a queue attempt's fencing token and record ``indexed_by_job``.
         """
+        queued = _queue_attempt_args(fence_holder_id, queue_attempt, queue_owner)
         sets: list[str] = []
         params: list[Any] = []
         if file_metadata is not None:
@@ -997,12 +1060,19 @@ class PgDocumentRepository(DocumentRepository):
         if chunk_count is not self._UNSET:
             params.append(chunk_count)
             sets.append(f"chunk_count = ${len(params)}")
+        if queued and sets:
+            params.append(fence_holder_id)
+            sets.append(f"indexed_by_job = ${len(params)}")
         if not sets:
             # Match legacy: report whether the row exists at all. A holder that
             # lost the fence is refused here too, as it would be with fields.
             if fence_holder_id is not None:
-                async with self.pool.acquire() as conn:
+                async with self.pool.acquire() as conn, conn.transaction():
                     await _require_file_fence(conn, partition, file_id, fence_holder_id)
+                    if queued:
+                        await _require_live_queue_attempt(
+                            conn, partition, file_id, fence_holder_id, queue_attempt, queue_owner
+                        )
             return await self.file_exists_in_partition(file_id, partition)
         params.extend([file_id, partition])
         sql = f"""
@@ -1016,6 +1086,10 @@ class PgDocumentRepository(DocumentRepository):
                 async with conn.transaction():
                     if fence_holder_id is not None:
                         await _require_file_fence(conn, partition, file_id, fence_holder_id)
+                    if queued:
+                        await _require_live_queue_attempt(
+                            conn, partition, file_id, fence_holder_id, queue_attempt, queue_owner
+                        )
                     if embedder_fingerprint is not None:
                         await _refuse_if_embedder_changed(conn, partition, embedder_fingerprint)
                     result = await conn.execute(sql, *params)

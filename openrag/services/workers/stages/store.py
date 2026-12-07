@@ -9,6 +9,56 @@ from core.vector_stores.vector_store import VectorStore
 from services.workers.stages._common import run_with_optional_timeout, scrub_credentials, stage_timeout
 
 INDEXING_TASK_ID_METADATA_KEY = "_openrag_indexing_task_id"
+# A queue job's attempt, next to its task id (IDX_03B_SPEC section 4): every
+# run of a job shares the task id, so cleanup filters on the attempt too. Only
+# queue attempts set it; a Ray task's chunks keep the task id alone.
+INDEXING_ATTEMPT_METADATA_KEY = "_openrag_indexing_attempt"
+
+
+def attempt_vector_filter(*, partition: str, file_id: str, job_id: str, attempt: int) -> dict[str, Any]:
+    """The chunks one queue attempt wrote: what a failed, cancelled or stale attempt removes."""
+    if attempt < 1:
+        raise ValueError("A queue attempt is numbered from 1.")
+    return {
+        "partition": partition,
+        "file_id": file_id,
+        INDEXING_TASK_ID_METADATA_KEY: str(job_id),
+        INDEXING_ATTEMPT_METADATA_KEY: int(attempt),
+    }
+
+
+def earlier_attempts_vector_filter(*, partition: str, file_id: str, job_id: str, attempt: int) -> dict[str, Any]:
+    """The chunks every earlier attempt of a job left: what a new attempt removes first.
+
+    Safe only because ``attempt`` never goes down: a run that died, was cut off
+    or could not clean up left its chunks under a number no later run uses.
+    """
+    if attempt < 1:
+        raise ValueError("A queue attempt is numbered from 1.")
+    return {
+        "partition": partition,
+        "file_id": file_id,
+        INDEXING_TASK_ID_METADATA_KEY: str(job_id),
+        "expr": f"{INDEXING_ATTEMPT_METADATA_KEY} < {int(attempt)}",
+    }
+
+
+async def remove_attempt_vectors(
+    vector_store: VectorStore, *, partition: str, file_id: str, job_id: str, attempt: int
+) -> int:
+    """Remove one queue attempt's chunks, never another attempt's (I3)."""
+    return await vector_store.delete_by_filter(
+        attempt_vector_filter(partition=partition, file_id=file_id, job_id=job_id, attempt=attempt)
+    )
+
+
+async def remove_earlier_attempt_vectors(
+    vector_store: VectorStore, *, partition: str, file_id: str, job_id: str, attempt: int
+) -> int:
+    """Remove what earlier attempts of a job left, before this attempt writes (section 4)."""
+    return await vector_store.delete_by_filter(
+        earlier_attempts_vector_filter(partition=partition, file_id=file_id, job_id=job_id, attempt=attempt)
+    )
 
 
 async def store_stage(
@@ -41,9 +91,12 @@ async def store_stage(
             if vector_field is not None:
                 await vector_store.ensure_vector_field(vector_field, len(embedding))
             task_id = row.get("task_id")
+            attempt = row.get("attempt")
             if task_id:
                 for chunk in chunks:
                     chunk.metadata[INDEXING_TASK_ID_METADATA_KEY] = str(task_id)
+                    if attempt is not None:
+                        chunk.metadata[INDEXING_ATTEMPT_METADATA_KEY] = int(attempt)
 
         effective_timeout = stage_timeout(timeout, len(chunks), per_item_timeout=per_chunk_timeout)
         # One indexation timestamp shared by the Milvus chunks (via the upsert

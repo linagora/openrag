@@ -998,22 +998,22 @@ async def test_claim_refills_the_priority_window_after_skipping_locked_fence(pos
     assert claimed.id == second.id
 
 
-async def test_claim_batch_visits_other_users_before_second_job(postgres_store, submission):
+async def test_claim_batch_visits_other_partitions_before_second_job(postgres_store, submission):
+    # P7: fairness is between partitions, whoever uploaded the jobs.
     submission.user_id = await _create_user(postgres_store, file_quota=10)
-    other_user = await _create_user(postgres_store, file_quota=10)
-    same_user_jobs = [
+    await postgres_store.partition_repo.create_partition("queue-admission-other")
+    same_partition_jobs = [
         submission.model_copy(update={"id": f"same-{index}", "file_id": f"same-file-{index}"}) for index in range(8)
     ]
-    other_user_job = submission.model_copy(
-        update={"id": "other-user-job", "file_id": "other-file", "user_id": other_user}
+    other_partition_job = submission.model_copy(
+        update={"id": "other-partition-job", "file_id": "other-file", "partition": "queue-admission-other"}
     )
-    for job in [*same_user_jobs, other_user_job]:
+    for job in [*same_partition_jobs, other_partition_job]:
         await postgres_store.job_repo.enqueue(job, default_quota=-1)
 
     claimed = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=2, owner="worker", lease_seconds=90)
 
-    assert len(claimed) == 2
-    assert [job.user_id for job in claimed] == [submission.user_id, other_user]
+    assert [job.partition for job in claimed] == [submission.partition, "queue-admission-other"]
 
 
 async def test_claim_refill_keeps_selected_counts_when_the_first_lease_expires(postgres_store, submission):
@@ -1079,24 +1079,33 @@ async def test_claim_refill_keeps_selected_counts_when_the_first_lease_expires(p
     assert [job.id for job in claimed] == [jobs[0].id, other_queued.id]
 
 
-async def test_claim_batch_keeps_null_users_in_their_own_fairness_group(postgres_store, submission):
-    null_user_jobs = [
+async def test_claim_treats_jobs_of_a_deleted_user_like_any_partition(postgres_store, submission):
+    # R17g: a deleted uploader leaves user_id NULL; the partition still has its turn.
+    orphaned_jobs = [
         submission.model_copy(update={"id": f"null-user-{index}", "file_id": f"null-file-{index}"})
         for index in range(2)
     ]
-    for job in null_user_jobs:
+    for job in orphaned_jobs:
         await postgres_store.job_repo.enqueue(job, default_quota=-1)
     await postgres_store.pool.execute("DELETE FROM users WHERE id = $1", submission.user_id)
+    await postgres_store.partition_repo.create_partition("queue-admission-other")
     other_user = await _create_user(postgres_store, file_quota=10)
-    other_user_job = submission.model_copy(
-        update={"id": "other-user-job", "file_id": "other-file", "user_id": other_user}
+    other_job = submission.model_copy(
+        update={
+            "id": "other-user-job",
+            "file_id": "other-file",
+            "user_id": other_user,
+            "partition": "queue-admission-other",
+        }
     )
-    await postgres_store.job_repo.enqueue(other_user_job, default_quota=-1)
+    await postgres_store.job_repo.enqueue(other_job, default_quota=-1)
 
     claimed = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=2, owner="worker", lease_seconds=90)
 
-    assert len(claimed) == 2
-    assert [job.user_id for job in claimed] == [None, other_user]
+    assert [(job.partition, job.user_id) for job in claimed] == [
+        (submission.partition, None),
+        ("queue-admission-other", other_user),
+    ]
 
 
 async def test_claim_skips_fence_locked_by_concurrent_delete(postgres_store, submission):

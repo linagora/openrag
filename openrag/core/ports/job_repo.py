@@ -5,10 +5,11 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Protocol
+from typing import Any, Literal, Protocol
 
-from core.models.catalog import IndexationJob
+from core.models.catalog import DocumentStatus, IndexationJob
 from core.models.stage_progress import (
     DurableStageProgress,
     StageProgressEvent,
@@ -17,6 +18,7 @@ from core.models.stage_progress import (
     StageProgressSummary,
     StageProgressWriteResult,
 )
+from core.utils.failure_kind import Failure
 
 
 class JobListSnapshot(Protocol):
@@ -39,6 +41,51 @@ class JobListSnapshot(Protocol):
         offset: int = 0,
         limit: int = 50,
     ) -> list[tuple[str, IndexationJob | None]]: ...
+
+
+#: What ``fail_job`` did with a failed attempt (IDX_03B_SPEC sections 3 and 6).
+#: ``requeued``: T6, the job waits in the queue. ``failed``: T5. ``poisoned``:
+#: T5 because charged failures reached ``max_attempts``. ``budget_exhausted``:
+#: T5 because a dependency stayed down past the retry budget. ``cancelled``:
+#: a cancel was requested before the failure, so the job ends ``CANCELLED``.
+#: ``stale``: the fencing token no longer matches, nothing changed.
+QueueFailOutcome = Literal["requeued", "failed", "poisoned", "budget_exhausted", "cancelled", "stale"]
+
+
+@dataclass(frozen=True)
+class QueueSweepResult:
+    """What one sweeper round did (IDX_03B_SPEC T8 and section 5).
+
+    ``reclaimed``: expired solo runs charged and requeued with their backoff.
+    ``sent_solo``: expired shared runs requeued uncharged, with ``run_alone``.
+    ``poisoned``: ids of the jobs the round failed as poison, whose callback
+    the sweeper sends after the round's transaction, outside its lock.
+    """
+
+    lock_acquired: bool = False
+    reclaimed: int = 0
+    sent_solo: int = 0
+    poisoned: tuple[str, ...] = field(default_factory=tuple)
+    cancelled: int = 0
+    released_slots: int = 0
+    released_fences: int = 0
+    released_claims: int = 0
+    tokens_cleared: int = 0
+    purged: int = 0
+
+
+@dataclass(frozen=True)
+class QueueCallback:
+    """A settled queue job's callback, for whoever settled it to send once."""
+
+    job_id: str
+    callback_url: str
+    partition: str
+    file_id: str
+    status: Literal["success", "error"]
+    metadata: dict[str, Any]
+    callback_token: str | None
+    failure: Failure | None
 
 
 class JobRepository(ABC):
@@ -73,6 +120,74 @@ class JobRepository(ABC):
         was renewed with cancellation requested. A missing job ID means the
         claim was not renewed.
         """
+
+    @abstractmethod
+    async def settle_job(
+        self,
+        *,
+        job_id: str,
+        attempt: int,
+        owner: str,
+        status: Literal[DocumentStatus.COMPLETED, DocumentStatus.CANCELLED],
+    ) -> bool:
+        """End a live attempt ``COMPLETED`` (T4) or ``CANCELLED`` (T10's end).
+
+        Guarded by the fencing token ``(job_id, attempt, owner)`` and
+        ``SERIALIZING``; the same transaction releases the file's fence, the
+        quota slot when the commit did not consume it, and the content claim.
+        ``False``: the attempt is stale and nothing changed.
+        """
+
+    @abstractmethod
+    async def fail_job(
+        self,
+        *,
+        job_id: str,
+        attempt: int,
+        owner: str,
+        error: str,
+        error_reason: str,
+        failure: Failure,
+    ) -> QueueFailOutcome:
+        """Apply IDX_03B_SPEC section 6's rule for ``failure.kind`` (T5, T6).
+
+        ``error`` is the full text (a traceback) and ``error_reason`` the short
+        ``"ExceptionType: message"`` admins read; ``failure`` is
+        ``classify_failure``'s result. A requeued job keeps its holds; a failed
+        one releases them in the same transaction, and keeps its callback token
+        for the caller to send (``get_queue_callback``) and then clear.
+        """
+
+    @abstractmethod
+    async def give_back_job(self, *, job_id: str, attempt: int, owner: str) -> bool:
+        """Return a live attempt to the queue on shutdown, uncharged (T7).
+
+        A job with a cancel requested ends ``CANCELLED`` instead, since nothing
+        else would settle it. ``False``: the attempt is stale.
+        """
+
+    @abstractmethod
+    async def sweep_queue(self, *, batch_size: int = 100, retention_days: int = 30) -> QueueSweepResult:
+        """Run one sweeper round under the cluster-wide advisory lock.
+
+        Reclaims expired leases (T8), repairs what a dead process left on
+        terminal jobs (fence, slot, content claim: I5), clears callback tokens
+        left on rows settled over an hour ago, and purges settled queue rows
+        past retention. Skips, with ``lock_acquired=False``, when another
+        process holds the lock.
+        """
+
+    @abstractmethod
+    async def get_queue_callback(self, job_id: str) -> QueueCallback | None:
+        """The callback a settled queue job still owes, or ``None``.
+
+        ``None`` for a job with no callback URL, one not ``COMPLETED`` or
+        ``FAILED``, or one whose token was already cleared by its sender.
+        """
+
+    @abstractmethod
+    async def clear_queue_callback_token(self, job_id: str) -> bool:
+        """Drop a settled job's encrypted callback token after its send."""
 
     @abstractmethod
     async def upsert_job(self, job: IndexationJob) -> IndexationJob:

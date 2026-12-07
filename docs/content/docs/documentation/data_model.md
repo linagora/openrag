@@ -135,6 +135,7 @@ Represents an indexed file belonging to a partition.
 | `file_metadata`  | JSON | Additional metadata (format, size, etc.) |
 | `relationship_id` | String (nullable, indexed) | Groups related documents (e.g., email thread ID, folder path) |
 | `parent_id`       | String (nullable, indexed) | Points to hierarchical parent (e.g., parent email) |
+| `indexed_by_job`  | String (nullable) | UNRELEASED: the Postgres queue job whose commit wrote this row. A retried attempt that finds its own job here settles without indexing again |
 
 **Indexes:**
 - `ix_relationship_partition (relationship_id, partition_name)` — enables efficient relationship queries
@@ -214,6 +215,26 @@ Durable history of indexing tasks, one row per task. The in-memory Ray `TaskStat
 | `started_at`     | DateTime (tz, nullable) | When a worker picked the task up (queue wait is `started_at - created_at`) |
 | `completed_at`   | DateTime (tz, nullable) | When the task settled |
 
+UNRELEASED: the columns of the Postgres queue (IDX_03). A Ray job has `lane = NULL` and leaves them at their defaults.
+
+| Column          | Type | Description |
+|------------------|------|-------------|
+| `lane`           | String (nullable) | `cpu`, `gpu-marker`, `gpu-docling`, `remote`; `NULL` for a Ray job |
+| `payload`        | JSONB (nullable) | The job's arguments; the callback token only encrypted |
+| `object_key`     | String (nullable) | The upload in the object store |
+| `attempt`        | Integer | Incremented by each claim, never decremented: it names one run, in the fencing token and on every chunk |
+| `failures`       | Integer | Runs charged to the job; it fails as `poison` when they reach `max_attempts`. A shutdown, a service outage or a crash shared with other jobs is not charged |
+| `max_attempts`   | Integer | Default 3 |
+| `first_failed_at` | DateTime (tz, nullable) | The first failure on a service that was down; the retry budget (`INDEXING_DEPENDENCY_RETRY_BUDGET`) counts from it |
+| `run_alone`      | Boolean | The next run is solo: after a worker it shared died, or a whole-file timeout in a shared run. Cleared when the job settles |
+| `error_code`     | String (nullable) | The public failure code the callback carries (`dependency_unavailable`, `poison`, `parse_timeout`, ...); also `cancelled`, `superseded`, `deleted` |
+| `lease_owner`, `lease_expires_at`, `heartbeat_at` | String, DateTime (tz) (nullable) | The worker holding the running attempt, and its lease |
+| `claimed_at`     | DateTime (tz, nullable) | The last claim; a partition's turn in the claim's fair order |
+| `cancel_requested` | Boolean | Set by a cancel; a running attempt stops at its next stage boundary |
+| `available_at`   | DateTime (tz) | Earliest claim, retry backoff included |
+| `priority`       | Small Integer | Higher first |
+| `superseded_by`  | String (nullable) | The newer replace that cancelled this queued job |
+
 **Constraints:**
 - `CheckConstraint ck_jobs_status` → `status` must be a `DocumentStatus` value
 
@@ -230,6 +251,7 @@ Durable history of indexing tasks, one row per task. The in-memory Ray `TaskStat
 - A terminal row never reopens: once `COMPLETED`, `FAILED` or `CANCELLED`, later writes cannot change its `status`, `error` or `completed_at`
 - At startup and every 2 minutes, a non-terminal row whose task the `TaskStateManager` no longer knows, and that has not been updated for 5 minutes, is marked `FAILED` as interrupted by a restart
 - Terminal rows are deleted 30 days after they settle
+- UNRELEASED, queue jobs: a claim moves `QUEUED` to `SERIALIZING` in a fair order between partitions; a worker settles with its fencing token `(id, attempt, lease_owner)`, in the transaction that releases the file's fence, quota slot and content claim. A sweeper in every API process returns an expired lease to the queue, charging it only to a solo run, and fails a job as `poison` at `max_attempts`
 
 Queue endpoints merge these rows with the live `TaskStateManager` state; while a task is still in memory, the live state wins.
 

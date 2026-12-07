@@ -22,6 +22,16 @@ pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")
 
 PREVIOUS = "9ed228e7ea17"
 REVISION = "a9e3b2c4d5f6"
+# 3b-2: the recovery columns and the per-partition claim indexes.
+RECOVERY_PREVIOUS = "591ae1b145c9"
+RECOVERY_REVISION = "293276cf64bc"
+RECOVERY_INDEXES = {
+    "ix_jobs_queue_partition_claim",
+    "ix_jobs_queue_partition_turn",
+    "ix_jobs_queue_running_partition",
+    "ix_jobs_queue_callback_token",
+}
+RECOVERY_COLUMNS = {"failures", "first_failed_at", "run_alone", "error_code", "claimed_at"}
 
 
 @pytest_asyncio.fixture(loop_scope="session")
@@ -128,21 +138,19 @@ async def test_upgrade_after_metadata_created_columns_and_indexes(migration_data
             engine.dispose()
 
     await asyncio.to_thread(create_schema)
-    await asyncio.to_thread(command.stamp, cfg, PREVIOUS)
+    # create_all builds today's schema; the newest queue migration must then
+    # be a no-op (CLAUDE.md, "Alembic Migration Idempotency").
+    await asyncio.to_thread(command.stamp, cfg, RECOVERY_PREVIOUS)
     conn = await asyncpg.connect(dsn)
     try:
         indexes_before = await _queue_indexes(conn)
-        assert set(indexes_before) == {
-            "ix_jobs_queue_claim",
-            "ix_jobs_queue_running_user",
-            "ix_jobs_queue_user_claim",
-        }
+        assert set(indexes_before) == RECOVERY_INDEXES | {"ix_jobs_queue_claim", "ix_jobs_queue_running_user"}
         await conn.execute(
             "INSERT INTO jobs (id, partition, status, lane) VALUES ('existing', 'default', 'QUEUED', 'cpu')"
         )
         with pytest.raises(asyncpg.CheckViolationError, match="ck_jobs_lane"):
             await conn.execute("UPDATE jobs SET lane = 'unknown' WHERE id = 'existing'")
-        await asyncio.to_thread(command.upgrade, cfg, REVISION)
+        await asyncio.to_thread(command.upgrade, cfg, RECOVERY_REVISION)
         assert await _queue_indexes(conn) == indexes_before
         assert await conn.fetchval("SELECT lane FROM jobs WHERE id = 'existing'") == "cpu"
     finally:
@@ -288,3 +296,40 @@ async def test_ray_reconciler_leaves_queued_and_running_queue_jobs_alone(postgre
         "queue-waiting": DocumentStatus.QUEUED,
         "queue-running": DocumentStatus.SERIALIZING,
     }
+
+
+async def _job_columns(conn: asyncpg.Connection) -> set[str]:
+    rows = await conn.fetch(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = 'jobs' AND column_name = ANY($1)",
+        list(RECOVERY_COLUMNS),
+    )
+    return {row["column_name"] for row in rows}
+
+
+async def test_recovery_migration_upgrades_downgrades_and_upgrades_again(migration_database):
+    cfg, dsn = migration_database
+    await asyncio.to_thread(command.upgrade, cfg, RECOVERY_PREVIOUS)
+    conn = await asyncpg.connect(dsn)
+    try:
+        await conn.execute(
+            "INSERT INTO jobs (id, partition, status, lane, attempt) VALUES ('kept', 'default', 'QUEUED', 'cpu', 2)"
+        )
+        assert "ix_jobs_queue_user_claim" in await _queue_indexes(conn)
+        for _ in range(2):
+            await asyncio.to_thread(command.upgrade, cfg, RECOVERY_REVISION)
+            assert await _job_columns(conn) == RECOVERY_COLUMNS
+            indexes = set(await _queue_indexes(conn))
+            assert RECOVERY_INDEXES <= indexes
+            # The claim walks partitions now (P7): the per-user index goes.
+            assert "ix_jobs_queue_user_claim" not in indexes
+            row = await conn.fetchrow("SELECT attempt, failures, run_alone, error_code FROM jobs WHERE id = 'kept'")
+            assert tuple(row) == (2, 0, False, None)
+
+            await asyncio.to_thread(command.downgrade, cfg, RECOVERY_PREVIOUS)
+            assert await _job_columns(conn) == set()
+            indexes = set(await _queue_indexes(conn))
+            assert not RECOVERY_INDEXES & indexes
+            assert "ix_jobs_queue_user_claim" in indexes
+            assert await conn.fetchval("SELECT attempt FROM jobs WHERE id = 'kept'") == 2
+    finally:
+        await conn.close()

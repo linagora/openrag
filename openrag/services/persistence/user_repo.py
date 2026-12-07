@@ -447,64 +447,74 @@ class PgUserRepository(UserRepository):
 
     async def release_file_slot(self, reservation_id: str) -> bool:
         async with self.pool.acquire() as conn, conn.transaction():
-            reservation_user_id = await conn.fetchval(
-                "SELECT user_id FROM file_quota_reservations WHERE id = $1", reservation_id
+            return await self.release_file_slot_on(conn, reservation_id)
+
+    async def release_file_slot_on(self, conn: asyncpg.Connection, reservation_id: str) -> bool:
+        """``release_file_slot`` inside the caller's transaction.
+
+        The queue's settle releases a terminal job's slot in the transaction
+        that settles it (IDX_03B_SPEC I5). It takes the same locks in the same
+        order (partition, fence, user), so a caller that already holds the
+        first two takes nothing new before the user's row.
+        """
+        reservation_user_id = await conn.fetchval(
+            "SELECT user_id FROM file_quota_reservations WHERE id = $1", reservation_id
+        )
+        if reservation_user_id is None:
+            return False
+        source = await conn.fetchrow(
+            "SELECT partition, file_id FROM jobs WHERE id = $1 AND lane IS NOT NULL AND status = ANY($2::text[])",
+            reservation_id,
+            sorted(state.value for state in TERMINAL_TASK_STATES),
+        )
+        if source and source["file_id"]:
+            # Admission locks the file fence before the quota user. Keep
+            # the same order here so settling a job cannot deadlock with
+            # a replacement or a plain upload for the same file.
+            partition_locked = await conn.fetchval(
+                "SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE", source["partition"]
             )
-            if reservation_user_id is None:
-                return False
-            source = await conn.fetchrow(
-                "SELECT partition, file_id FROM jobs WHERE id = $1 AND lane IS NOT NULL AND status = ANY($2::text[])",
-                reservation_id,
-                sorted(state.value for state in TERMINAL_TASK_STATES),
-            )
-            if source and source["file_id"]:
-                # Admission locks the file fence before the quota user. Keep
-                # the same order here so settling a job cannot deadlock with
-                # a replacement or a plain upload for the same file.
-                partition_locked = await conn.fetchval(
-                    "SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE", source["partition"]
-                )
-                if partition_locked is not None:
-                    await conn.fetchrow(
-                        "SELECT holder_id FROM file_fences WHERE partition_name = $1 AND file_id = $2 FOR UPDATE",
-                        source["partition"],
-                        source["file_id"],
-                    )
-            # Lock the quota user after the fence. The reservation is checked
-            # again because another cleanup may have moved or released it while
-            # we acquired the ordered locks.
-            await conn.execute("SELECT id FROM users WHERE id = $1 FOR UPDATE", reservation_user_id)
-            current_user_id = await conn.fetchval(
-                "SELECT user_id FROM file_quota_reservations WHERE id = $1", reservation_id
-            )
-            if current_user_id is None:
-                return False
-            if current_user_id != reservation_user_id:
-                return False
-            if source and source["file_id"]:
-                successor = await conn.fetchval(
-                    """
-                    SELECT j.id FROM jobs j
-                    JOIN file_quota_reservations r ON r.id = $1 AND r.user_id = j.user_id
-                    WHERE j.partition = $2 AND j.file_id = $3 AND j.lane IS NOT NULL
-                      AND j.status IN ('QUEUED', 'SERIALIZING') AND j.payload->>'replace' = 'true'
-                      AND NOT EXISTS (SELECT 1 FROM file_quota_reservations own WHERE own.id = j.id)
-                      AND NOT EXISTS (SELECT 1 FROM files f WHERE f.partition_name = j.partition AND f.file_id = j.file_id)
-                    ORDER BY j.created_at DESC, j.id DESC LIMIT 1 FOR UPDATE OF j
-                    """,
-                    reservation_id,
+            if partition_locked is not None:
+                await conn.fetchrow(
+                    "SELECT holder_id FROM file_fences WHERE partition_name = $1 AND file_id = $2 FOR UPDATE",
                     source["partition"],
                     source["file_id"],
                 )
-                if successor is not None:
-                    moved = await conn.fetchval(
-                        "UPDATE file_quota_reservations SET id = $2, created_at = clock_timestamp() WHERE id = $1 RETURNING 1",
-                        reservation_id,
-                        successor,
-                    )
-                    if moved:
-                        return False
-            return bool(await self._release_locked(conn, [current_user_id], "id = $1", reservation_id))
+        # Lock the quota user after the fence. The reservation is checked
+        # again because another cleanup may have moved or released it while
+        # we acquired the ordered locks.
+        await conn.execute("SELECT id FROM users WHERE id = $1 FOR UPDATE", reservation_user_id)
+        current_user_id = await conn.fetchval(
+            "SELECT user_id FROM file_quota_reservations WHERE id = $1", reservation_id
+        )
+        if current_user_id is None:
+            return False
+        if current_user_id != reservation_user_id:
+            return False
+        if source and source["file_id"]:
+            successor = await conn.fetchval(
+                """
+                SELECT j.id FROM jobs j
+                JOIN file_quota_reservations r ON r.id = $1 AND r.user_id = j.user_id
+                WHERE j.partition = $2 AND j.file_id = $3 AND j.lane IS NOT NULL
+                  AND j.status IN ('QUEUED', 'SERIALIZING') AND j.payload->>'replace' = 'true'
+                  AND NOT EXISTS (SELECT 1 FROM file_quota_reservations own WHERE own.id = j.id)
+                  AND NOT EXISTS (SELECT 1 FROM files f WHERE f.partition_name = j.partition AND f.file_id = j.file_id)
+                ORDER BY j.created_at DESC, j.id DESC LIMIT 1 FOR UPDATE OF j
+                """,
+                reservation_id,
+                source["partition"],
+                source["file_id"],
+            )
+            if successor is not None:
+                moved = await conn.fetchval(
+                    "UPDATE file_quota_reservations SET id = $2, created_at = clock_timestamp() WHERE id = $1 RETURNING 1",
+                    reservation_id,
+                    successor,
+                )
+                if moved:
+                    return False
+        return bool(await self._release_locked(conn, [current_user_id], "id = $1", reservation_id))
 
     async def file_slot_cutoff(self, grace_seconds: float) -> datetime:
         # ``clock_timestamp()``, the clock that stamps ``created_at``.
