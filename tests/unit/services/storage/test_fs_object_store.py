@@ -1,6 +1,7 @@
 """The filesystem ObjectStore: the conformance suite, then what only the filesystem does."""
 
 import asyncio
+import errno
 import hashlib
 import os
 import threading
@@ -10,7 +11,7 @@ import anyio
 import pytest
 from core.utils import cancellation
 from core.utils import object_keys as keys
-from core.utils.exceptions import ObjectNotFoundError, ObjectStoreError
+from core.utils.exceptions import InvalidObjectKeyError, ObjectNotFoundError, ObjectStoreError
 from object_store_conformance import ObjectStoreConformance, StreamFailed, failing, original, read_all
 from services.storage import fs_object_store
 from services.storage.fs_object_store import FsObjectStore
@@ -329,6 +330,36 @@ async def test_a_call_cancelled_while_its_thread_acquires_releases_what_it_got(
     with pytest.raises(asyncio.CancelledError):
         await task
     assert released(gate.result)
+
+
+@pytest.mark.parametrize("call", ["put", "copy"])
+async def test_a_name_too_long_for_the_filesystem_is_refused_as_the_callers(store, root, monkeypatch, call):
+    # Keys fit a 255-byte name; a filesystem with shorter ones, or a DATA_DIR
+    # past PATH_MAX, refuses it: retrying the same key can't succeed.
+    def too_long(*args):
+        raise OSError(errno.ENAMETOOLONG, os.strerror(errno.ENAMETOOLONG))
+
+    source = original()
+    await store.put_bytes(source, b"x")
+    if call == "put":
+        monkeypatch.setattr(store, "_create_temp", too_long)
+        operation = store.put_bytes(original(), b"x")
+    else:
+        monkeypatch.setattr(store, "_copy", too_long)
+        operation = store.copy(source, original())
+
+    with pytest.raises(InvalidObjectKeyError) as caught:
+        await operation
+    assert caught.value.status_code == 400
+
+
+async def test_another_filesystem_error_on_a_write_stays_the_stores(store, monkeypatch):
+    def failing(*args):
+        raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    monkeypatch.setattr(store, "_create_temp", failing)
+    with pytest.raises(ObjectStoreError):
+        await store.put_bytes(original(), b"x")
 
 
 async def test_a_call_under_an_expired_anyio_scope_waits_for_its_thread_without_spinning(

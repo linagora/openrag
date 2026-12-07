@@ -55,7 +55,7 @@ import shutil
 import tempfile
 import threading
 import uuid
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Iterator, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import MappingProxyType
@@ -64,7 +64,7 @@ from typing import IO, Any, TypeVar
 from core.ports.object_store import ByteRange, ObjectInfo, ObjectStore, validate_metadata
 from core.utils import consts
 from core.utils.cancellation import wait_out
-from core.utils.exceptions import ObjectNotFoundError, ObjectStoreError
+from core.utils.exceptions import InvalidObjectKeyError, ObjectNotFoundError, ObjectStoreError
 from core.utils.logging import get_logger
 from core.utils.object_keys import LEGACY, MAX_COMPONENT_BYTES, ORIGINALS, key_for_path, parse_key, validate_suffix
 
@@ -103,6 +103,10 @@ class FsObjectStore(ObjectStore):
     ) -> ObjectInfo:
         self._lexical_path(key)
         checked = validate_metadata(metadata)
+        with _too_long_is_refused(key):
+            return await self._put_stream(key, stream, checked)
+
+    async def _put_stream(self, key: str, stream: AsyncIterable[bytes], checked: dict[str, str]) -> ObjectInfo:
         path = await self._path(key)
         temp, file = await self._io(key, self._create_temp, path.parent, release=_discard_temp)
         hasher = hashlib.sha256()
@@ -126,8 +130,9 @@ class FsObjectStore(ObjectStore):
     async def copy(self, src: str, dst: str) -> ObjectInfo:
         self._lexical_path(src)
         self._lexical_path(dst)
-        src_path, dst_path = await self._path(src), await self._path(dst)
-        size, digest, metadata = await self._io(src, self._copy, src, src_path, dst_path)
+        with _too_long_is_refused(dst):
+            src_path, dst_path = await self._path(src), await self._path(dst)
+            size, digest, metadata = await self._io(src, self._copy, src, src_path, dst_path)
         return ObjectInfo(key=dst, size=size, sha256=digest, metadata=MappingProxyType(metadata))
 
     async def delete(self, key: str) -> None:
@@ -470,6 +475,23 @@ def _discard_temp(created: tuple[Path, IO[bytes]]) -> None:
 
 def _close_opened(opened: tuple[IO[bytes], int]) -> None:
     opened[0].close()
+
+
+@contextlib.contextmanager
+def _too_long_is_refused(key: str) -> Iterator[None]:
+    """A name or path too long for the filesystem, on a write: a 400, not a 500.
+
+    The key is made from the caller's partition and file id, and retrying the
+    same key can't succeed. Keys fit a 255-byte name, so it takes a filesystem
+    with shorter names, or a ``DATA_DIR`` nested deep enough to pass ``PATH_MAX``.
+    """
+    try:
+        yield
+    except ObjectStoreError as exc:
+        cause = exc.__cause__
+        if isinstance(cause, OSError) and cause.errno == errno.ENAMETOOLONG:
+            raise InvalidObjectKeyError(f"{key!r} is too long for the store's filesystem.") from exc
+        raise
 
 
 def _remove(path: Path) -> None:
