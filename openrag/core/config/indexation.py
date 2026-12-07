@@ -232,7 +232,8 @@ class LoaderConfig(ConfigMixin):
     # point per pixel renders at ~180 MB a page, and the file sets that. A chunk
     # whose largest page is over the cap is rendered at a lower dpi, both
     # renders keeping their ratio, never below 72 dpi (a page larger than the
-    # cap even then renders above it). 16 leaves every page up to A2 untouched.
+    # cap even then renders above it). At 16, a chunk whose pages are all A2 or
+    # smaller is untouched.
     # 0 disables it.
     marker_max_page_megapixels: float = Field(default=16.0, ge=0)
     # PyMuPDF (the default PDF backend) is not thread-safe, so one shared thread

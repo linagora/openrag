@@ -18,9 +18,11 @@ split `$DC` into `docker compose`, so the commands below fail.
 Marker no longer extracts the images of a PDF whose partition does not caption
 them: they were rendered, copied between processes and held until the file's
 last chunk, then dropped unread. The images it does extract leave the Marker
-child PNG-encoded instead of decoded. A page whose box would render above
-`MARKER_MAX_PAGE_MEGAPIXELS` (16 by default, so every page up to A2 is
-untouched) is rendered at a lower dpi. See `env_vars.md`.
+child PNG-encoded instead of decoded; one that cannot be encoded leaves decoded,
+as before. A chunk of pages whose largest page would render above
+`MARKER_MAX_PAGE_MEGAPIXELS` is rendered at a lower dpi, all its pages alike. At
+the default of 16, a chunk whose pages are all A2 or smaller is untouched. See
+`env_vars.md`.
 
 This release moves the indexer actors to a new generation, `v24`: the pipeline
 now tells the parser whether to extract images, which an older worker never does.
