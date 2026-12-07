@@ -1,0 +1,130 @@
+"""The migration that records each file's ``object_key``: backfill, index, downgrade."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+
+import asyncpg
+import pytest
+import pytest_asyncio
+from alembic import command
+
+from .conftest import _admin_dsn, _connect_admin
+from .test_users_managed_by_config_migration import _alembic_config
+
+pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")]
+
+REVISION = "28e0fe341729"
+PREVIOUS = "d9f1c27b5e40"
+DATA_DIR = Path("/srv/openrag/data")
+
+
+@pytest_asyncio.fixture(loop_scope="session")
+async def previous_db(monkeypatch):
+    """An empty database migrated up to the revision before the one under test."""
+    # The migration reads DATA_DIR from the configuration.
+    monkeypatch.setattr("core.config.load_config", lambda: SimpleNamespace(paths=SimpleNamespace(data_dir=DATA_DIR)))
+    admin = await _connect_admin()
+    if admin is None:
+        pytest.skip("Postgres unreachable; set POSTGRES_TEST_ADMIN_DSN or start the rdb container.")
+    name = f"openrag_object_key_{uuid.uuid4().hex[:8]}"
+    try:
+        await admin.execute(f'CREATE DATABASE "{name}"')
+    finally:
+        await admin.close()
+
+    conn = None
+    try:
+        cfg = _alembic_config(name)
+        await asyncio.to_thread(command.upgrade, cfg, PREVIOUS)
+        conn = await asyncpg.connect(_admin_dsn().rsplit("/", 1)[0] + f"/{name}")
+        yield conn, cfg
+    finally:
+        if conn is not None:
+            await conn.close()
+        admin = await _connect_admin()
+        if admin is not None:
+            try:
+                await admin.execute(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()",
+                    name,
+                )
+                await admin.execute(f'DROP DATABASE IF EXISTS "{name}"')
+            finally:
+                await admin.close()
+
+
+async def _insert(conn: asyncpg.Connection, file_id: str, metadata: dict | None) -> None:
+    await conn.execute("INSERT INTO partitions (partition, created_at) VALUES ('p', NOW()) ON CONFLICT DO NOTHING")
+    await conn.execute(
+        "INSERT INTO files (file_id, partition_name, file_metadata) VALUES ($1, 'p', $2::json)",
+        file_id,
+        json.dumps(metadata) if metadata is not None else None,
+    )
+
+
+async def _metadata(conn: asyncpg.Connection) -> dict[str, dict | None]:
+    rows = await conn.fetch("SELECT file_id, file_metadata FROM files")
+    return {row["file_id"]: json.loads(row["file_metadata"]) if row["file_metadata"] else None for row in rows}
+
+
+async def _has_index(conn: asyncpg.Connection) -> bool:
+    return bool(await conn.fetchval("SELECT to_regclass('public.ix_files_object_key') IS NOT NULL"))
+
+
+async def test_upgrade_records_the_key_of_each_file_the_store_keeps(previous_db):
+    conn, cfg = previous_db
+    new_upload = f"originals/cA/ZjE/{'0' * 32}.pdf"
+    await _insert(conn, "legacy", {"source": f"{DATA_DIR}/1713700000000_a1b2_report.pdf", "filename": "report.pdf"})
+    await _insert(conn, "new", {"source": f"{DATA_DIR}/{new_upload}"})
+    await _insert(conn, "keyed", {"source": f"{DATA_DIR}/x.pdf", "object_key": "legacy/kept.pdf"})
+    await _insert(conn, "outside", {"source": "/tmp/index_url_download.pdf"})
+    await _insert(conn, "hidden", {"source": f"{DATA_DIR}/.hidden"})
+    await _insert(conn, "no-source", {"filename": "a.pdf"})
+    await _insert(conn, "null", None)
+
+    await asyncio.to_thread(command.upgrade, cfg, REVISION)
+
+    rows = await _metadata(conn)
+    assert rows["legacy"] == {
+        "source": f"{DATA_DIR}/1713700000000_a1b2_report.pdf",
+        "filename": "report.pdf",
+        "object_key": "legacy/1713700000000_a1b2_report.pdf",
+    }
+    assert rows["new"]["object_key"] == new_upload
+    # A key already there is kept.
+    assert rows["keyed"]["object_key"] == "legacy/kept.pdf"
+    # What no key names gets none.
+    for file_id in ("outside", "hidden", "no-source"):
+        assert "object_key" not in rows[file_id]
+    assert rows["null"] is None
+    assert await _has_index(conn)
+
+
+async def test_downgrade_removes_every_key_and_a_new_upgrade_records_them_again(previous_db):
+    conn, cfg = previous_db
+    await _insert(conn, "legacy", {"source": f"{DATA_DIR}/1713700000000_a1b2_report.pdf"})
+    await asyncio.to_thread(command.upgrade, cfg, REVISION)
+    # As a metadata update under the previous release could set it.
+    await conn.execute(
+        'UPDATE files SET file_metadata = (file_metadata::jsonb || \'{"object_key": "legacy/other.pdf"}\')::json'
+    )
+
+    await asyncio.to_thread(command.downgrade, cfg, PREVIOUS)
+    assert "object_key" not in (await _metadata(conn))["legacy"]
+    assert not await _has_index(conn)
+
+    await asyncio.to_thread(command.upgrade, cfg, REVISION)
+    assert (await _metadata(conn))["legacy"]["object_key"] == "legacy/1713700000000_a1b2_report.pdf"
+    assert await _has_index(conn)
+
+
+async def test_upgrade_leaves_an_index_create_all_already_made(previous_db):
+    conn, cfg = previous_db
+    await conn.execute("CREATE INDEX ix_files_object_key ON files ((file_metadata ->> 'object_key'))")
+    await asyncio.to_thread(command.upgrade, cfg, REVISION)
+    assert await _has_index(conn)

@@ -78,7 +78,12 @@ async def test_deleting_a_workspace_deletes_its_orphans_originals_but_not_a_copy
 
     # Once the copy goes too, nothing references the original any more.
     await store.document_repo.remove_file_from_partition("shared-copy", "q")
-    assert await OriginalsCleaner(store.document_repo, FsObjectStore(data_dir)).delete_unreferenced([shared]) == 1
+    assert (
+        await OriginalsCleaner(store.document_repo, FsObjectStore(data_dir)).delete_unreferenced(
+            ["legacy/2_shared.pdf"]
+        )
+        == 1
+    )
     assert sorted(p.name for p in data_dir.iterdir()) == []
 
 

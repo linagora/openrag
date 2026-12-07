@@ -640,6 +640,7 @@ class MCPService:
         try:
             task_id = await self._indexing.add_file(
                 file_path=self._upload_store.source_for(key),
+                object_key=key,
                 file_size=stored.size,
                 content_sha256=stored.sha256,
                 file_id=file_id,

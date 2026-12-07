@@ -429,6 +429,8 @@ async def test_an_upload_is_stored_as_its_original_and_handed_to_the_task_by_sou
     parsed = object_keys.parse_key(key)
     assert (parsed.prefix, parsed.partition, parsed.file_id, parsed.suffix) == ("originals", "p1", "f1", ".pdf")
     (call,) = service.calls
+    # The row names the file by its key, and records its path as its source.
+    assert call["object_key"] == key
     assert call["file_path"] == str((tmp_path / "data").resolve() / key)
     assert Path(call["file_path"]).read_bytes() == b"%PDF-1"
     assert call["file_size"] == 6

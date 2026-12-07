@@ -29,6 +29,10 @@ _AUTHORITATIVE_KEYS = ("source_type", "chunk_url", "file_url")
 # so the guard and the promotion can't drift apart.
 _SCORE_KEYS = RETRIEVAL_SCORE_KEYS
 
+# Where the upload store keeps the file: the server's to act on, not the
+# client's to read, as ``file_url`` is how a client gets the file.
+_STORE_KEYS = ("object_key",)
+
 
 def build_document_source_link(
     doc_metadata: dict,
@@ -63,7 +67,7 @@ def build_document_source_link(
         "chunk": {
             key: value
             for key, value in doc_metadata.items()
-            if key not in _AUTHORITATIVE_KEYS and key not in _SCORE_KEYS
+            if key not in _AUTHORITATIVE_KEYS and key not in _SCORE_KEYS and key not in _STORE_KEYS
         },
     }
     link.update({key: doc_metadata[key] for key in _SCORE_KEYS if key in doc_metadata})

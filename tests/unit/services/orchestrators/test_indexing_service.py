@@ -1244,8 +1244,10 @@ def test_build_metadata_only_adds_keys_in_upload_metadata_server_keys(tmp_path):
         original_filename="Original.pdf",
         content_sha256="9f86d081",
         file_size=7,
+        object_key="originals/ZA/Zg/0123456789abcdef0123456789abcdef.pdf",
     )
 
+    assert full["object_key"] == "originals/ZA/Zg/0123456789abcdef0123456789abcdef.pdf"
     injected_keys = set(full) - set(caller_metadata)
     assert injected_keys <= UPLOAD_METADATA_SERVER_KEYS, (
         f"_build_metadata injected {injected_keys - UPLOAD_METADATA_SERVER_KEYS}, "
@@ -1555,3 +1557,17 @@ async def test_a_copy_into_a_swapping_partition_is_refused_at_admission():
     # Refused before taking the copy lock, which would hold a later swap off.
     assert partitions.copy_locks == []
     assert disp.copied == []
+
+
+def test_a_caller_cannot_set_the_object_key(tmp_path):
+    # It names the file /static serves and the cleaner deletes (#713).
+    full = _service()._build_metadata(
+        metadata={"object_key": "originals/b3RoZXI/eA/0123456789abcdef0123456789abcdef.pdf"},
+        file_path=str(tmp_path / "doc.pdf"),
+        file_id="file-1",
+        sanitized_filename="doc.pdf",
+        original_filename="doc.pdf",
+        content_sha256=None,
+        file_size=7,
+    )
+    assert "object_key" not in full

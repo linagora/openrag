@@ -1,0 +1,139 @@
+"""record each file's object key
+
+A file's catalog row names its upload by ``object_key``, the key of the upload
+store. Rows written before it name the upload only by ``source``, its path:
+this fills in ``object_key`` from that path, so every file the store keeps is
+named one way. A ``source`` outside ``DATA_DIR`` (an earlier ``DATA_DIR``, an
+``index_url`` download in ``/tmp`` from before #1474) names no object, and its
+row gets none.
+
+``DATA_DIR`` is read from the configuration and resolved as the API resolves
+it: a relative one against the working directory of the process migrating,
+which is the API's when the API runs the migrations at startup.
+
+The ``ix_files_object_key`` index makes the "does another row still name this
+original?" lookup an index scan. It is built ``CONCURRENTLY``, so writes to
+``files`` go on while it builds; a build that failed leaves an invalid index
+behind, which the next upgrade drops and builds again.
+
+The downgrade removes ``object_key`` from every row, so that a release that
+doesn't protect the key can't be given one through a metadata update and act
+on it once upgraded again: the upgrade then fills it in from ``source`` anew.
+
+Revision ID: 28e0fe341729
+Revises: d9f1c27b5e40
+Create Date: 2026-12-07
+"""
+
+from collections.abc import Sequence
+from pathlib import Path
+
+import sqlalchemy as sa
+from alembic import op
+from schema_helpers import table_exists
+
+revision: str = "28e0fe341729"
+down_revision: str | Sequence[str] | None = "d9f1c27b5e40"
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
+
+_TABLE = "files"
+_INDEX = "ix_files_object_key"
+_BATCH = 1000
+
+
+def _index_validity() -> bool | None:
+    """``True`` for a usable index, ``False`` for one a failed build left, ``None`` for none."""
+    result = op.get_bind().execute(
+        sa.text(
+            """
+            SELECT i.indisvalid
+            FROM pg_catalog.pg_class index_class
+            JOIN pg_catalog.pg_index i ON i.indexrelid = index_class.oid
+            JOIN pg_catalog.pg_class table_class ON table_class.oid = i.indrelid
+            JOIN pg_catalog.pg_namespace namespace ON namespace.oid = index_class.relnamespace
+            WHERE namespace.nspname = current_schema()
+              AND table_class.relname = :table_name
+              AND index_class.relname = :index_name
+            """,
+        ),
+        {"table_name": _TABLE, "index_name": _INDEX},
+    )
+    validity = result.scalar()
+    return bool(validity) if validity is not None else None
+
+
+def _drop_index_concurrently() -> None:
+    with op.get_context().autocommit_block():
+        op.execute(sa.text(f"DROP INDEX CONCURRENTLY {_INDEX}"))
+
+
+def _data_dir() -> Path:
+    from core.config import load_config
+
+    return Path(load_config().paths.data_dir).resolve()
+
+
+def _backfill_object_keys() -> None:
+    from core.utils.object_keys import key_for_path
+
+    data_dir = _data_dir()
+    bind = op.get_bind()
+    after = 0
+    while True:
+        rows = bind.execute(
+            sa.text(
+                f"""
+                SELECT id, file_metadata ->> 'source' AS source FROM {_TABLE}
+                WHERE id > :after
+                  AND file_metadata ->> 'object_key' IS NULL
+                  AND file_metadata ->> 'source' IS NOT NULL
+                ORDER BY id LIMIT :batch
+                """,
+            ),
+            {"after": after, "batch": _BATCH},
+        ).all()
+        if not rows:
+            return
+        after = rows[-1].id
+        keyed = [(row.id, key) for row in rows if (key := key_for_path(row.source, data_dir)) is not None]
+        if keyed:
+            bind.execute(
+                sa.text(
+                    f"""
+                    UPDATE {_TABLE} AS f
+                    SET file_metadata = (f.file_metadata::jsonb || jsonb_build_object('object_key', k.key))::json
+                    FROM unnest(CAST(:ids AS integer[]), CAST(:keys AS text[])) AS k(id, key)
+                    WHERE f.id = k.id AND f.file_metadata ->> 'object_key' IS NULL
+                    """,
+                ),
+                {"ids": [file_id for file_id, _ in keyed], "keys": [key for _, key in keyed]},
+            )
+
+
+def upgrade() -> None:
+    if not table_exists(_TABLE):
+        return
+    _backfill_object_keys()
+    # ``metadata.create_all()`` runs at startup and may have built it already.
+    validity = _index_validity()
+    if validity is True:
+        return
+    if validity is False:
+        _drop_index_concurrently()
+    # Outside alembic's transaction, which ``CONCURRENTLY`` refuses.
+    with op.get_context().autocommit_block():
+        op.execute(sa.text(f"CREATE INDEX CONCURRENTLY {_INDEX} ON {_TABLE} ((file_metadata ->> 'object_key'))"))
+
+
+def downgrade() -> None:
+    if not table_exists(_TABLE):
+        return
+    if _index_validity() is not None:
+        _drop_index_concurrently()
+    op.execute(
+        sa.text(
+            f"UPDATE {_TABLE} SET file_metadata = (file_metadata::jsonb - 'object_key')::json "
+            "WHERE file_metadata ->> 'object_key' IS NOT NULL"
+        )
+    )

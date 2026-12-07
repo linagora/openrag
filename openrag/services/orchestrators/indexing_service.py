@@ -104,9 +104,10 @@ class IndexingService:
         self._embedder_factory = embedder_factory
         self._upload_store = upload_store
 
-    async def _ensure_pdf_opens(self, source: str) -> None:
+    async def _ensure_pdf_opens(self, object_key: str | None, source: str) -> None:
         """Check a PDF upload opens, through a local copy when the store keeps it elsewhere."""
-        key = self._upload_store.key_for_source(source) if self._upload_store is not None else None
+        store = self._upload_store
+        key = store.key_of({"object_key": object_key, "source": source}) if store is not None else None
         if key is None:
             return
         async with self._upload_store.local_copy(key) as local:
@@ -143,12 +144,14 @@ class IndexingService:
         original_filename: str | None,
         content_sha256: str | None,
         file_size: int,
+        object_key: str | None = None,
     ) -> dict:
         """Assemble the indexing metadata exactly as the legacy router did.
 
         The keys added below must match ``UPLOAD_METADATA_SERVER_KEYS`` exactly.
         *file_size* is the size the store measured while writing the upload:
-        nothing here reads the file.
+        nothing here reads the file. *object_key* is the key the store wrote
+        it under, which the row and its chunks then name it by.
         """
         metadata, dropped = strip_protected_metadata(metadata)
         if dropped:
@@ -160,6 +163,8 @@ class IndexingService:
                 "original_filename": original_filename,
             }
         )
+        if object_key is not None:
+            metadata["object_key"] = object_key
         metadata["file_size"] = _human_readable_size(file_size)
         metadata["file_id"] = file_id
         metadata["content_sha256"] = content_sha256
@@ -321,12 +326,14 @@ class IndexingService:
         callback_url: str | None = None,
         callback_token: str | None = None,
         task_id: str | None = None,
+        object_key: str | None = None,
     ) -> str:
         """Assemble metadata and queue an (re)indexing job; return its task id.
 
-        *file_path* is the upload's ``source``; *file_size* and
-        *content_sha256* are what the store measured while writing it. The
-        file itself is never read here: it may not be a local path.
+        *object_key* is the key the store wrote the upload under, and
+        *file_path* its ``source``; *file_size* and *content_sha256* are what
+        the store measured while writing it. The file itself is never read
+        here: it may not be a local path.
 
         Workspace association happens inside the worker's ``add_file``
         after a successful index — the router only pre-validates the ids.
@@ -343,7 +350,7 @@ class IndexingService:
             # A PDF no loader can open is refused now, with a 422, rather than
             # queued to fail once a worker reaches it; the caller discards the
             # upload.
-            await self._ensure_pdf_opens(file_path)
+            await self._ensure_pdf_opens(object_key, file_path)
         if not self._deduplication_enabled():
             content_sha256 = None
 
@@ -355,6 +362,7 @@ class IndexingService:
             original_filename=original_filename,
             content_sha256=content_sha256,
             file_size=file_size,
+            object_key=object_key,
         )
         dispatched_task_id: str | None = None
         worker_may_run = False

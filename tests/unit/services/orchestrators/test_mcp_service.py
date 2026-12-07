@@ -952,6 +952,7 @@ async def test_index_url_downloads_an_extensionless_url_under_its_mimetype_suffi
 
     assert downloaded_key is not None and object_keys.parse_key(downloaded_key).suffix == ".pdf"
     assert indexing.added[0]["file_path"] == svc._upload_store.source_for(downloaded_key)
+    assert indexing.added[0]["object_key"] == downloaded_key
 
 
 @pytest.mark.asyncio

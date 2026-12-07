@@ -20,6 +20,7 @@ from core.observability.inference_metrics import DEFAULT_PROVIDER, set_provider_
 from core.utils.error_summary import failure_reason_from_exception
 from core.utils.exceptions import ConfigError, NotFoundError
 from core.utils.failure_kind import classify_failure
+from core.utils.object_keys import LEGACY, UPLOADS, parse_key
 from services.storage.originals import originals_cleaner_for
 from services.workers.failure_reporting import log_interrupted_failure, log_task_failure, submit_task_failure
 from services.workers.indexer_actor import IndexerWorker, _display_filename, delete_uploaded_file
@@ -292,10 +293,8 @@ class IndexerWorkerActor:
             originals_cleaner=self._originals_cleaner,
             upload_store=self._upload_store,
         )
-        # When False (e.g. Twake, which keeps its own copy), the raw upload is
-        # deleted from the upload store once indexing settles. Enforced at this
-        # actor boundary — not in the worker — so cleanup also covers failures
-        # that never reach the worker (catalog/registry init, state updates).
+        # Read only for an upload stored before its key said whether it is
+        # kept (``legacy/``): see ``_settle_upload``.
         self._save_uploaded_files = cfg.loader.save_uploaded_files
 
     async def _ensure_catalog(self) -> None:
@@ -549,6 +548,7 @@ class IndexerWorkerActor:
         callback_token: str | None = None,
         require_existing_partition: bool = False,
         fence_holder_id: str | None = None,
+        object_key: str | None = None,
     ) -> dict[str, Any]:
         content_claim_token = metadata.get(CONTENT_CLAIM_TOKEN_METADATA_KEY)
         worker_metadata = {key: value for key, value in metadata.items() if key != CONTENT_CLAIM_TOKEN_METADATA_KEY}
@@ -703,6 +703,7 @@ class IndexerWorkerActor:
                 result = await self._worker.process_file(
                     task_id=task_id,
                     path=path,
+                    object_key=object_key,
                     metadata=worker_metadata,
                     partition=partition,
                     user=user,
@@ -777,17 +778,12 @@ class IndexerWorkerActor:
                     )
                 except Exception as exc:  # noqa: BLE001 - stale claims expire automatically
                     self._logger.warning(f"Failed to release content deduplication claim for {file_id}: {exc}")
-            # Purge the raw upload (when configured) after indexing settles —
-            # success or failure. Enforced here rather than in the worker so it
-            # also covers pre-processing failures (catalog/registry init, or the
-            # SERIALIZING state update) that never enter the worker's try block.
+            # Settle the upload once indexing has, success or failure. Done
+            # here rather than in the worker so it also covers pre-processing
+            # failures (catalog/registry init, or the SERIALIZING state update)
+            # that never enter the worker's try block.
             try:
-                if not self._save_uploaded_files:
-                    await delete_uploaded_file(self._upload_store, path, self._logger)
-                elif not succeeded and self._originals_cleaner is not None:
-                    # A failed job's upload, unless the job wrote its row
-                    # before it failed and the file is indexed after all.
-                    await self._originals_cleaner.delete_unreferenced([path])
+                await self._settle_upload(object_key, path, succeeded=succeeded)
             finally:
                 worker_lease.cancel()
                 await asyncio.gather(
@@ -795,6 +791,33 @@ class IndexerWorkerActor:
                 )
                 await end_worker_lease(self._task_state_manager, task_id, logger=self._logger)
                 await self._remove_stage_progress_snapshot(task_id)
+
+    async def _settle_upload(self, object_key: str | None, path: str, *, succeeded: bool) -> None:
+        """Delete a settled task's upload if its key says it isn't kept, or if its job failed.
+
+        The key, not this worker's ``SAVE_UPLOADED_FILES``: a worker reused by
+        name keeps the value it was created with, and a ``helm upgrade``
+        changing the setting doesn't restart it. An ``uploads/`` key goes
+        whatever the outcome. An ``originals/`` one stays, unless the job
+        failed and no row references it: the job may have written its row
+        before it failed. A ``legacy/`` upload, stored before a key said
+        which, follows the setting.
+        """
+        store = self._upload_store
+        if store is None:
+            return
+        key = store.key_of({"object_key": object_key, "source": path})
+        if key is None:
+            self._logger.warning(
+                f"The upload store doesn't keep {path}, so the task's upload was not deleted. "
+                "Does this worker's DATA_DIR resolve to the API's?"
+            )
+            return
+        prefix = parse_key(key).prefix
+        if prefix == UPLOADS or (prefix == LEGACY and not self._save_uploaded_files):
+            await delete_uploaded_file(store, key, self._logger)
+        elif not succeeded and self._originals_cleaner is not None:
+            await self._originals_cleaner.delete_unreferenced([key])
 
     async def _remove_stage_progress_snapshot(self, task_id: str) -> None:
         manager = getattr(self, "_stage_progress_manager", None)

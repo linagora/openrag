@@ -627,6 +627,37 @@ async def test_dispatch_indexing_passes_attempt_token_to_claim_and_worker() -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("object_key", ["uploads/0123456789abcdef0123456789abcdef.txt", None])
+async def test_dispatch_indexing_hands_the_worker_the_uploads_key(object_key) -> None:
+    from services.workers.dispatcher import WorkerDispatcher
+
+    pool = _pool_with_ref(object())
+    dispatcher = WorkerDispatcher(
+        pool=pool,
+        task_state_manager=_task_state_manager(),
+        completion_tracker=_completion_tracker(),
+        vector_store=_vector_store(),
+        document_repo=_document_repo(),
+        workspace_repo=_workspace_repo(),
+        collection="default",
+    )
+    metadata = {"file_id": "file-1"} | ({"object_key": object_key} if object_key else {})
+
+    await dispatcher.dispatch_indexing(
+        path="/data/uploads/report.txt",
+        metadata=metadata,
+        partition="tenant-a",
+        user={"id": 42},
+        workspace_ids=None,
+        replace=False,
+    )
+
+    submitted = pool.submit.remote.await_args.kwargs
+    assert submitted.get("object_key") == object_key
+    assert submitted["path"] == "/data/uploads/report.txt"
+
+
+@pytest.mark.asyncio
 async def test_dispatch_indexing_rejects_lost_claim_before_worker_submission() -> None:
     from core.utils.exceptions import ConflictError
     from services.workers.dispatcher import WorkerDispatcher
@@ -3826,7 +3857,7 @@ class _RecordingCleaner:
         self.read: list[tuple[str, str]] = []
         self.deleted: list[list[str]] = []
 
-    async def source_of(self, file_id: str, partition: str) -> str | None:
+    async def original_of(self, file_id: str, partition: str) -> str | None:
         self.read.append((file_id, partition))
         return self.source
 
@@ -3958,8 +3989,10 @@ async def test_a_copy_gets_its_own_object_named_on_its_row_and_chunks(memory_obj
     )
     assert memory_object_store.objects[copy_key][0] == b"%PDF original"
     copy_source = memory_object_store.source_for(copy_key)
-    assert document_repo.add_file_to_partition.call_args.kwargs["file_metadata"]["source"] == copy_source
-    assert {entity["source"] for entity in vector_store.insert_entities.call_args.args[0]} == {copy_source}
+    copy_row = document_repo.add_file_to_partition.call_args.kwargs["file_metadata"]
+    assert (copy_row["object_key"], copy_row["source"]) == (copy_key, copy_source)
+    entities = vector_store.insert_entities.call_args.args[0]
+    assert {(entity["object_key"], entity["source"]) for entity in entities} == {(copy_key, copy_source)}
     # Deleting either file now never takes the other's original.
     await memory_object_store.delete(copy_key)
     assert source_key in memory_object_store.objects
@@ -4027,6 +4060,24 @@ async def test_a_copy_of_an_upload_not_kept_names_it_and_keeps_no_original(memor
     copy_row = document_repo.add_file_to_partition.call_args.kwargs["file_metadata"]
     assert copy_row["source"] == memory_object_store.source_for(source_key)
     assert all("source" not in entity for entity in vector_store.insert_entities.call_args.args[0])
+
+
+@pytest.mark.asyncio
+async def test_a_copy_finds_its_sources_original_by_key_wherever_its_source_points(memory_object_store) -> None:
+    document_repo, vector_store = _document_repo(), _vector_store()
+    source_key = await _source_row(memory_object_store, document_repo)
+    document_repo.get_file_metadata.return_value = {
+        **document_repo.get_file_metadata.return_value,
+        "object_key": source_key,
+        "source": "/old/mount/report.pdf",
+    }
+
+    await _copy_into_tenant_b(
+        _copying_dispatcher(memory_object_store, document_repo=document_repo, vector_store=vector_store)
+    )
+
+    (copy_key,) = set(memory_object_store.objects) - {source_key}
+    assert document_repo.add_file_to_partition.call_args.kwargs["file_metadata"]["object_key"] == copy_key
 
 
 # What the catalog raises once it has rolled its transaction back, or before

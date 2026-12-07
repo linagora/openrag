@@ -19,9 +19,10 @@ FORBIDDEN_CHARS_IN_FILE_ID = set("/")
 class StoredUpload:
     """An upload written to the object store."""
 
-    key: str
-    # What the catalog row records for it: the store maps it back to ``key``
+    # What the catalog row names it by (``object_key``), and the ``source`` it
+    # also records, which a release before the key read
     # (decision D14 in docs/indexing_refactor_decisions.md).
+    key: str
     source: str
     sha256: str
     size_bytes: int

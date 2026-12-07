@@ -43,13 +43,16 @@ The contract, for every adapter:
 * **Failures.** Anything else the backend reports is an ``ObjectStoreError``.
   Its message can reach the client: it names the key and the reason, never a
   path or an address of the backend.
-* **Sources.** A catalog row names its upload by ``source``, which
-  :meth:`ObjectStore.source_for` gives for a key and
-  :meth:`ObjectStore.key_for_source` reads back, without I/O. The two are
-  inverses: ``key_for_source(source_for(key)) == key`` for every key, and a
-  ``source`` that names no key gives ``None``, so nothing outside the store
-  is ever reached through one. Why ``source`` names the object, with no key
-  field of its own: decision D14 in ``docs/indexing_refactor_decisions.md``.
+* **Keys and sources.** A catalog row names its upload by ``object_key``,
+  and also records the ``source`` :meth:`ObjectStore.source_for` gives for
+  that key, which releases before the key was recorded read.
+  :meth:`ObjectStore.key_of` is the key a row or a task names: its
+  ``object_key``, else, for a row written before it, the key
+  :meth:`ObjectStore.key_for_source` reads back from its ``source``, without
+  I/O. ``key_for_source(source_for(key)) == key`` for every key, and a
+  ``source`` that names no key gives ``None``, so nothing outside the store is
+  ever reached through one. Decision D14 in
+  ``docs/indexing_refactor_decisions.md``.
 """
 
 from __future__ import annotations
@@ -249,6 +252,25 @@ class ObjectStore(ABC):
             return validate_key(source)
         except InvalidObjectKeyError:
             return None
+
+    def key_of(self, metadata: Mapping[str, object] | None) -> str | None:
+        """The key of the object a catalog row's or a task's metadata names, or ``None``.
+
+        Its ``object_key``; for a row written before the key was recorded,
+        the key its ``source`` maps to (:meth:`key_for_source`). An
+        ``object_key`` that isn't a valid key names nothing, and its
+        ``source`` is not read in its place. Never raises.
+        """
+        if not metadata:
+            return None
+        key = metadata.get("object_key")
+        if key is not None:
+            try:
+                return validate_key(key) if isinstance(key, str) else None
+            except InvalidObjectKeyError:
+                return None
+        source = metadata.get("source")
+        return self.key_for_source(source) if isinstance(source, str) and source else None
 
     async def discard(self, key: str) -> None:
         """Delete an object no one will read, best effort. Raises only its caller's cancellation.

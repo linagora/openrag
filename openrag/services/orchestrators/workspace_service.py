@@ -266,12 +266,12 @@ class WorkspaceService:
         # outside the file's delete fence once one wraps it: each holds a pool
         # connection while the file is deleted, and orphans are deleted
         # concurrently, so a read inside either could wait on the pool forever.
-        source = await self._source_of_original(file_id, partition)
+        original = await self._original_of(file_id, partition)
         async with self._workspace_repo.cleanup_session(file_id, partition) as owned:
             if owned is None:
                 raise RuntimeError(f"Workspace cleanup already running for {file_id}")
             await self._delete_owned_file(file_id, partition, owned)
-        await self._delete_original(source)
+        await self._delete_original(original)
 
     async def _delete_owned_file(
         self, file_id: str, partition: str, owned: WorkspaceRepository, *, cleanup_started: bool = False
@@ -321,26 +321,26 @@ class WorkspaceService:
             raise
         logger.info("Deleted orphaned file", file_id=file_id, partition=partition)
 
-    async def _source_of_original(self, file_id: str, partition: str) -> str | None:
-        """The uploaded original of a file about to go; ``None`` keeps it."""
+    async def _original_of(self, file_id: str, partition: str) -> str | None:
+        """The key of the uploaded original of a file about to go; ``None`` keeps it."""
         if self._originals_cleaner is None:
             return None
-        return await self._originals_cleaner.source_of(file_id, partition)
+        return await self._originals_cleaner.original_of(file_id, partition)
 
-    async def _delete_original(self, source: str | None) -> None:
+    async def _delete_original(self, key: str | None) -> None:
         """Once the file's row is gone, its original goes too, unless a copy references it."""
-        if self._originals_cleaner is not None and source is not None:
-            await self._originals_cleaner.delete_unreferenced([source])
+        if self._originals_cleaner is not None and key is not None:
+            await self._originals_cleaner.delete_unreferenced([key])
 
     async def retry_failed_file_cleanup(self, file_id: str, partition: str) -> bool:
         """Retry a failed or abandoned cleanup while keeping attachment fenced."""
         # Outside the cleanup session (and any fence), as in _delete_file.
-        source = await self._source_of_original(file_id, partition)
+        original = await self._original_of(file_id, partition)
         async with self._workspace_repo.cleanup_session(file_id, partition) as owned:
             if owned is None or not await owned.claim_failed_file_cleanup(file_id, partition):
                 return False
             await self._delete_owned_file(file_id, partition, owned, cleanup_started=True)
-        await self._delete_original(source)
+        await self._delete_original(original)
         return True
 
 

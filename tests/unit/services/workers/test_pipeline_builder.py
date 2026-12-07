@@ -315,6 +315,19 @@ async def test_save_markdown_stores_the_sidecar_of_the_uploads_object(memory_obj
 
 
 @pytest.mark.asyncio
+async def test_save_markdown_stores_the_sidecar_of_the_tasks_key(memory_object_store, tmp_path):
+    # The task names its upload by key; its source may name another mount.
+    key = object_keys.original_key("tenant-a", "f1", object_keys.new_upload_id(), ".pdf")
+    await memory_object_store.put_bytes(key, b"%PDF")
+    document = _stored_document(tmp_path / "copy.pdf", source="/old/mount/x.pdf")
+    document.metadata["object_key"] = key
+
+    await _save_markdown_pipeline(True, memory_object_store).run({"document": document, "partition": "tenant-a"})
+
+    assert memory_object_store.objects[f"{key}.md"][0] == b"# Title\n\nbody"
+
+
+@pytest.mark.asyncio
 async def test_save_markdown_stores_the_sidecar_of_an_object_without_a_suffix(memory_object_store, tmp_path):
     # An index_url download of "https://host/notes", stored as {upload_id}.
     key = object_keys.original_key("tenant-a", "notes", object_keys.new_upload_id())

@@ -306,6 +306,7 @@ async def add_file(
     try:
         task_id = await service.add_file(
             file_path=stored.source,
+            object_key=stored.key,
             file_size=stored.size_bytes,
             file_id=file_id,
             partition=partition,
@@ -461,6 +462,7 @@ async def put_file(
     try:
         task_id = await service.add_file(
             file_path=stored.source,
+            object_key=stored.key,
             file_size=stored.size_bytes,
             file_id=file_id,
             partition=partition,

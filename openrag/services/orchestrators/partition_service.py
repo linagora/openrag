@@ -557,18 +557,20 @@ class PartitionService:
                 partition=partition,
             )
         cleaner = self._originals_cleaner
-        sources: list[str] = []
+        originals: list[str] = []
         if cleaner is not None:
             # On the operation lock's connection when there is one: another
             # from the pool, while that one is held, could wait for ever.
-            sources = await cleaner.sources_in_partition(partition, getattr(operation, "list_partition_sources", None))
+            originals = await cleaner.originals_in_partition(
+                partition, getattr(operation, "list_partition_originals", None)
+            )
         deleted = await self._delete_partition_for_operation(partition, operation=operation)
         if deleted and self._config is not None:
             self._config.partitions.pop(partition, None)
-        if cleaner is not None and sources:
+        if cleaner is not None and originals:
             # Right after the rows: a failure of the leftover-vector cleanup
             # below fails the delete, and a retry finds the partition gone.
-            self._delete_originals_in_background(cleaner, partition, sources)
+            self._delete_originals_in_background(cleaner, partition, originals)
         if collection_exists:
             try:
                 deleted = await self._vector_store.delete_by_filter({"partition": partition})
@@ -587,19 +589,19 @@ class PartitionService:
                 )
         logger.info("Partition successfully deleted.", partition=partition)
 
-    def _delete_originals_in_background(self, cleaner: OriginalsCleaner, partition: str, sources: list[str]) -> None:
+    def _delete_originals_in_background(self, cleaner: OriginalsCleaner, partition: str, keys: list[str]) -> None:
         """Delete a deleted partition's originals without holding the request.
 
         A partition can hold thousands of files. A cleanup the process stops
         before it ends leaves files for the orphan script.
         """
         task = asyncio.create_task(
-            cleaner.delete_unreferenced(sources),
+            cleaner.delete_unreferenced(keys),
             name=f"delete-originals:{partition}",
         )
         self._original_cleanups.add(task)
         task.add_done_callback(self._original_cleanups.discard)
-        logger.bind(partition=partition, count=len(sources)).info(
+        logger.bind(partition=partition, count=len(keys)).info(
             "Deleting a deleted partition's uploaded originals in the background."
         )
 

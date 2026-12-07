@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from typing import TYPE_CHECKING, Any
 
 from core.config.model_endpoints import DEFAULT_ENDPOINT_ALIAS, embedder_fingerprint
@@ -154,14 +154,17 @@ async def _refuse_if_embedder_changed(
         )
 
 
-async def fetch_partition_sources(executor: asyncpg.Pool | asyncpg.Connection, partition: str) -> list[str]:
-    """The distinct ``source`` paths of a partition's files, read on ``executor``."""
+async def fetch_partition_originals(
+    executor: asyncpg.Pool | asyncpg.Connection, partition: str
+) -> list[dict[str, str | None]]:
+    """The distinct ``object_key`` and ``source`` pairs of a partition's files, read on ``executor``."""
     rows = await executor.fetch(
-        "SELECT DISTINCT file_metadata ->> 'source' AS source FROM files "
-        "WHERE partition_name = $1 AND file_metadata ->> 'source' IS NOT NULL",
+        "SELECT DISTINCT file_metadata ->> 'object_key' AS object_key, file_metadata ->> 'source' AS source "
+        "FROM files WHERE partition_name = $1 "
+        "AND (file_metadata ->> 'object_key' IS NOT NULL OR file_metadata ->> 'source' IS NOT NULL)",
         partition,
     )
-    return [row["source"] for row in rows]
+    return [{"object_key": row["object_key"], "source": row["source"]} for row in rows]
 
 
 class PgDocumentRepository(DocumentRepository):
@@ -496,20 +499,24 @@ class PgDocumentRepository(DocumentRepository):
             "indexed_at": indexed_at.isoformat() if indexed_at else None,
         }
 
-    async def referenced_sources(self, sources: Iterable[str]) -> set[str]:
-        wanted = sorted({source for source in sources if source})
-        if not wanted:
+    async def referenced_object_keys(self, sources_by_key: Mapping[str, str]) -> set[str]:
+        keys = sorted(key for key in sources_by_key if key)
+        if not keys:
             return set()
-        # Matches the ``ix_files_source`` expression, so the lookup is an index scan.
+        key_by_source = {source: key for key, source in sources_by_key.items() if key and source}
+        # Each side matches an expression index (``ix_files_object_key``,
+        # ``ix_files_source``), so the lookup is a bitmap OR of index scans.
         rows = await self.pool.fetch(
-            "SELECT DISTINCT file_metadata ->> 'source' AS source FROM files "
-            "WHERE file_metadata ->> 'source' = ANY($1::text[])",
-            wanted,
+            "SELECT DISTINCT file_metadata ->> 'object_key' AS object_key, file_metadata ->> 'source' AS source "
+            "FROM files WHERE file_metadata ->> 'object_key' = ANY($1::text[]) "
+            "OR (file_metadata ->> 'source' = ANY($2::text[]) AND file_metadata ->> 'object_key' IS NULL)",
+            keys,
+            sorted(key_by_source),
         )
-        return {row["source"] for row in rows}
+        return {row["object_key"] if row["object_key"] is not None else key_by_source[row["source"]] for row in rows}
 
-    async def list_partition_sources(self, partition: str) -> list[str]:
-        return await fetch_partition_sources(self.pool, partition)
+    async def list_partition_originals(self, partition: str) -> list[dict[str, str | None]]:
+        return await fetch_partition_originals(self.pool, partition)
 
     async def get_indexation_config(self, file_id: str, partition: str) -> dict[str, Any] | None:
         config = await self.pool.fetchval(

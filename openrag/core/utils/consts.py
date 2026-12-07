@@ -39,9 +39,10 @@ def strip_internal_metadata(row: dict) -> dict:
 
 
 # Catalog/store-managed fields a caller must never be able to spoof through the
-# free-form metadata dict on a write path. ``source`` is the load-bearing one:
-# it is the filesystem path served by ``GET /static/{extract_id}``, so letting a
-# caller set it turns a metadata write into a cross-tenant file read (#713).
+# free-form metadata dict on a write path. ``object_key`` and ``source`` are the
+# load-bearing ones: they name the upload ``GET /static/{extract_id}`` serves and
+# the cleaner deletes, so letting a caller set either turns a metadata write
+# into a cross-tenant file read (#713) or delete.
 #
 # ``content_sha256`` is the server-computed dedup hash: a caller-set value would
 # corrupt dedup (spoofed ``DOCUMENT_CONTENT_EXISTS``), so it is protected here and
@@ -60,6 +61,7 @@ PROTECTED_METADATA_KEYS: frozenset[str] = frozenset(
     {
         "file_id",
         "source",
+        "object_key",
         "created_by",
         "file_size",
         "file_count",
@@ -98,7 +100,7 @@ def strip_protected_metadata(metadata: dict | None) -> tuple[dict, list[str]]:
 # ``_build_metadata`` — enforced by
 # ``test_build_metadata_only_adds_keys_in_upload_metadata_server_keys``.
 UPLOAD_METADATA_SERVER_KEYS: frozenset[str] = frozenset(
-    {"source", "filename", "original_filename", "file_size", "file_id", "content_sha256"}
+    {"source", "object_key", "filename", "original_filename", "file_size", "file_id", "content_sha256"}
 )
 
 

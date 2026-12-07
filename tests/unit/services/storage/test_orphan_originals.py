@@ -17,19 +17,22 @@ NOW = time.time()
 
 
 class FakeDocumentRepo:
-    """Answers ``referenced_sources`` from a set, and records each call."""
+    """Answers ``referenced_object_keys`` from a set of keys and sources, and records each call.
+
+    A key in the set stands for a row naming it by ``object_key``; a path, for
+    a row written before keys were recorded.
+    """
 
     def __init__(self, referenced=(), *, fail: bool = False) -> None:
         self.referenced = set(referenced)
         self.fail = fail
         self.calls: list[list[str]] = []
 
-    async def referenced_sources(self, sources):
-        batch = list(sources)
-        self.calls.append(batch)
+    async def referenced_object_keys(self, sources_by_key):
+        self.calls.append(list(sources_by_key))
         if self.fail:
             raise ConnectionError("catalog down")
-        return {source for source in batch if source in self.referenced}
+        return {key for key, source in sources_by_key.items() if key in self.referenced or source in self.referenced}
 
 
 class FakeJobRepo:
@@ -168,8 +171,8 @@ async def test_delete_keeps_an_md_copy_whose_upload_became_referenced(data_dir):
     late_md = put(data_dir, "1713700000001_c3d4_late.pdf.md")
 
     class JobWritesItsRowMeanwhile(FakeDocumentRepo):
-        async def referenced_sources(self, sources):
-            answer = await super().referenced_sources(sources)
+        async def referenced_object_keys(self, sources_by_key):
+            answer = await super().referenced_object_keys(sources_by_key)
             self.referenced.add(late)
             return answer
 
@@ -220,13 +223,25 @@ async def test_a_failed_check_just_before_the_delete_fails_the_scan(data_dir):
     orphan = put(data_dir, "1713700000001_c3d4_gone.pdf")
 
     class DownBeforeTheDelete(FakeDocumentRepo):
-        async def referenced_sources(self, sources):
+        async def referenced_object_keys(self, sources_by_key):
             self.fail = bool(self.calls)
-            return await super().referenced_sources(sources)
+            return await super().referenced_object_keys(sources_by_key)
 
     with pytest.raises(ConnectionError):
         await scan(DownBeforeTheDelete({kept}), data_dir, delete=True)
     assert Path(orphan).exists()
+
+
+async def test_a_row_naming_the_file_by_its_key_keeps_it(data_dir):
+    # A row whose source names another mount: its object_key still names the file.
+    key = _original("kept")
+    kept = await stored(data_dir, key)
+    orphan = await stored(data_dir, _original("gone"))
+
+    orphans, summary = await scan(FakeDocumentRepo({key}), data_dir)
+
+    assert orphans == [orphan] and summary["referenced"] == 1
+    assert Path(kept).exists()
 
 
 async def test_checks_references_in_batches(data_dir):

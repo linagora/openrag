@@ -4,9 +4,9 @@ Serving ``DATA_DIR`` as a static mount would expose every tenant's source
 documents to any authenticated caller who learned a filename (from a source
 ``file_url``, logs, or a since-revoked membership). Instead, this route mirrors
 ``/extract``'s partition-membership check, then serves the original its file's
-catalog row names: the row's ``source``, read back as a key of the upload store
-(a ``source`` the store doesn't keep is a 404), never the chunk's, so a copy
-serves its own original. The URL lives under ``/static`` so the middleware's
+catalog row names: the row's ``object_key`` (for a row written before it, its
+``source``, read back as a key of the upload store; one the store doesn't keep
+is a 404), never the chunk's, so a copy serves its own original. The URL lives under ``/static`` so the middleware's
 browser ``?token=`` access works the same way.
 
 The bytes are streamed through the store, one range at a time when asked:
@@ -60,8 +60,7 @@ async def download_source(
 
     file_id = metadata.get("file_id")
     record = await service.get_file_metadata(file_id, chunk_partition) if file_id else None
-    source = (record or {}).get("source")
-    key = store.key_for_source(source) if isinstance(source, str) else None
+    key = store.key_of(record)
     if key is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found.")
     try:
@@ -72,7 +71,7 @@ async def download_source(
         log.bind(error=str(exc)).warning("The file's original is missing or can't be read.")
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found.") from exc
 
-    filename = _save_as_name(record.get("filename") or PurePosixPath(source).name, info.key)
+    filename = _save_as_name(record.get("filename") or PurePosixPath(key).name, info.key)
     return _object_response(store, info, filename, request)
 
 

@@ -135,6 +135,25 @@ async def test_a_copy_serves_its_own_original_not_the_one_its_chunks_name(store)
     assert client.get("/static/123").content == b"%PDF copy"
 
 
+async def test_the_row_s_key_is_served_wherever_its_source_points(store):
+    # A volume mounted elsewhere than when the row was written, or another store.
+    key = store.key_for_source(await _stored(store, data=b"%PDF by key"))
+    record = {"object_key": key, "source": "/old/mount/report.pdf", "filename": "report.pdf"}
+    client, _ = _client(_chunk(), ["p1"], records={("p1", "f1"): record}, store=store)
+
+    response = client.get("/static/123")
+
+    assert response.status_code == 200 and response.content == b"%PDF by key"
+
+
+async def test_an_invalid_key_on_the_row_is_404_not_its_source(store):
+    source = await _stored(store)
+    record = {"object_key": "../outside.pdf", "source": source, "filename": "report.pdf"}
+    client, _ = _client(_chunk(), ["p1"], records={("p1", "f1"): record}, store=store)
+
+    assert client.get("/static/123").status_code == 404
+
+
 async def test_a_file_stored_before_the_object_store_is_served(store, tmp_path):
     (tmp_path / "data").mkdir()
     legacy = (tmp_path / "data").resolve() / "1713700000000_a1b2_report.pdf"

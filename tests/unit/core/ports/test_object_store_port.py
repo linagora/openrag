@@ -197,3 +197,30 @@ async def test_discard_logs_a_failed_delete_instead_of_raising(monkeypatch):
     await asyncio.sleep(0)
 
     assert len(warnings) == 1
+
+
+# --- key_of ----------------------------------------------------------------------
+
+_UPLOAD = "uploads/0123456789abcdef0123456789abcdef.pdf"
+_OTHER = "uploads/fedcba9876543210fedcba9876543210.pdf"
+
+
+@pytest.mark.parametrize(
+    ("metadata", "expected"),
+    [
+        # The row's key, whatever its source says: a moved volume, another store.
+        ({"object_key": _UPLOAD, "source": "/old/mount/x.pdf"}, _UPLOAD),
+        ({"object_key": _UPLOAD}, _UPLOAD),
+        # A row written before keys were recorded: its source, read as a key.
+        ({"source": _OTHER}, _OTHER),
+        ({"object_key": None, "source": _OTHER}, _OTHER),
+        # An invalid key names nothing, and its source isn't read in its place.
+        ({"object_key": "../etc/passwd", "source": _OTHER}, None),
+        ({"object_key": 7, "source": _OTHER}, None),
+        ({"source": "/not/a/key"}, None),
+        ({}, None),
+        (None, None),
+    ],
+)
+def test_key_of_reads_the_object_key_then_the_source(metadata, expected):
+    assert _RecordingStore().key_of(metadata) == expected

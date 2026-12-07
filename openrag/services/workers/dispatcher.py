@@ -586,6 +586,10 @@ class WorkerDispatcher(IndexingDispatcher):
                 "callback_url": callback_url,
                 "callback_token": callback_token,
             }
+            if metadata.get("object_key"):
+                # The worker reads, deletes and copies the upload by its key;
+                # ``path``, its ``source``, is read only without one.
+                submit_kwargs["object_key"] = metadata["object_key"]
             if require_existing_partition:
                 submit_kwargs[_REQUIRE_EXISTING_PARTITION_KWARG] = True
             if fenced:
@@ -837,16 +841,16 @@ class WorkerDispatcher(IndexingDispatcher):
             logger.info("Cancelled active indexing tasks before deleting file", file_id=file_id, partition=partition)
 
         cleaner = self._originals_cleaner
-        source = await cleaner.source_of(file_id, partition) if cleaner is not None else None
+        original = await cleaner.original_of(file_id, partition) if cleaner is not None else None
         collection_exists = await self._vector_store.collection_exists(self._collection)
         if collection_exists:
             await self._vector_store.delete_by_filter({"partition": partition, "file_id": file_id})
         await self._workspace_repo.remove_file_from_all_workspaces(file_id, partition)
         await self._document_repo.remove_file_from_partition(file_id=file_id, partition=partition)
-        if cleaner is not None and source is not None:
+        if cleaner is not None and original is not None:
             # Right after the row: a failure of the leftover-vector cleanup below
-            # fails the delete, and its retry no longer finds the row's source.
-            await cleaner.delete_unreferenced([source])
+            # fails the delete, and its retry no longer finds the row's original.
+            await cleaner.delete_unreferenced([original])
         if collection_exists:
             try:
                 await self._vector_store.delete_by_filter({"partition": partition, "file_id": file_id})
@@ -961,9 +965,10 @@ class WorkerDispatcher(IndexingDispatcher):
             file_metadata = dict(source_file_metadata)
             file_metadata.update(public_metadata)
             file_metadata["indexed_at"] = indexed_at.isoformat()
-            own_object = await self._copy_original(source_file_metadata.get("source"), target_partition, target_file_id)
+            own_object = await self._copy_original(source_file_metadata, target_partition, target_file_id)
             if own_object is not None:
                 # So deleting either file never takes the other's original.
+                file_metadata["object_key"] = own_object
                 file_metadata["source"] = self._upload_store.source_for(own_object)
             entities = []
             for row in rows:
@@ -971,6 +976,7 @@ class WorkerDispatcher(IndexingDispatcher):
                 entity.pop("_id", None)
                 entity.update(public_metadata)
                 if own_object is not None:
+                    entity["object_key"] = own_object
                     entity["source"] = file_metadata["source"]
                 entity["indexed_at"] = indexed_at.isoformat()
                 # Marks this copy's chunks, so a copy that fails removes exactly them.
@@ -1053,14 +1059,15 @@ class WorkerDispatcher(IndexingDispatcher):
                     claim_token=claim_token,
                 )
 
-    async def _copy_original(self, source: Any, partition: str, file_id: str) -> str | None:
+    async def _copy_original(self, source_row: Mapping[str, Any], partition: str, file_id: str) -> str | None:
         """Copy the source file's original to the copy's own key, and return that key.
 
-        ``None`` when there is nothing to copy: no store, a ``source`` the
-        store doesn't keep (a row from an older ``DATA_DIR``), an upload
-        stored with ``SAVE_UPLOADED_FILES=false`` (deleted once indexed, gone
-        or about to be), or an original already gone. The copy then keeps its
-        source's ``source``, as copies always did.
+        ``None`` when there is nothing to copy: no store, a row naming no
+        object the store keeps (a ``source`` from an older ``DATA_DIR``), an
+        upload stored with ``SAVE_UPLOADED_FILES=false`` (deleted once indexed,
+        gone or about to be), or an original already gone. The copy then keeps
+        its source's ``object_key`` and ``source``, as copies always kept the
+        ``source``.
         A target partition or file id too long for a key is refused (400)
         before anything is written.
         """
@@ -1070,7 +1077,7 @@ class WorkerDispatcher(IndexingDispatcher):
         # Checked whatever the source holds, as at upload: an id too long for
         # a key is refused even when there is no original to copy.
         object_keys.original_key(partition, file_id, object_keys.new_upload_id())
-        source_key = store.key_for_source(source) if isinstance(source, str) else None
+        source_key = store.key_of(source_row)
         if source_key is None or object_keys.parse_key(source_key).prefix == object_keys.UPLOADS:
             return None
         key = object_keys.original_key(

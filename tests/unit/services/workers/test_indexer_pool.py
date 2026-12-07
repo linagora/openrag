@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from core.config.model_endpoints import ModelEndpointConfig
 from core.models.catalog import CONTENT_CLAIM_TOKEN_METADATA_KEY
+from core.utils import object_keys
 from core.utils.exceptions import ConfigError, NoIndexableContentError, NotFoundError, ValidationError
 from core.utils.failure_kind import Failure
 from services.storage.fs_object_store import FsObjectStore
@@ -2702,7 +2703,7 @@ async def test_a_failed_job_deletes_its_upload_unless_referenced(tmp_path, where
     path.write_bytes(b"x")
     cleaner = _FailedUploadCleaner()
     worker = _RecordingWorker(error=RuntimeError("boom") if where == "worker" else None)
-    actor = _bare_worker_actor(save_uploaded_files=True, worker=worker, originals_cleaner=cleaner)
+    actor = _bare_worker_actor(save_uploaded_files=True, worker=worker, originals_cleaner=cleaner, upload_root=tmp_path)
     if where == "pre-worker":
 
         async def _boom(*_a, **_k):
@@ -2714,7 +2715,7 @@ async def test_a_failed_job_deletes_its_upload_unless_referenced(tmp_path, where
         await actor.process_file(task_id="t", path=str(path), metadata={"file_id": "f"}, partition="p")
 
     # The cleaner keeps it if the job wrote its row before it failed.
-    assert cleaner.deleted == [[str(path)]]
+    assert cleaner.deleted == [["legacy/doc.txt"]]
 
 
 @pytest.mark.asyncio
@@ -2722,7 +2723,9 @@ async def test_a_successful_job_keeps_its_upload(tmp_path) -> None:
     path = tmp_path / "doc.txt"
     path.write_bytes(b"x")
     cleaner = _FailedUploadCleaner()
-    actor = _bare_worker_actor(save_uploaded_files=True, worker=_RecordingWorker(), originals_cleaner=cleaner)
+    actor = _bare_worker_actor(
+        save_uploaded_files=True, worker=_RecordingWorker(), originals_cleaner=cleaner, upload_root=tmp_path
+    )
 
     await actor.process_file(task_id="t", path=str(path), metadata={"file_id": "f"}, partition="p")
 
@@ -2745,6 +2748,60 @@ async def test_without_saving_uploads_a_failed_job_is_purged_as_before(tmp_path)
 
     assert not path.exists()
     assert cleaner.deleted == []
+
+
+async def _stored_upload(root: Path, key: str) -> str:
+    store = FsObjectStore(root)
+    await store.put_bytes(key, b"x")
+    return store.source_for(key)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [None, RuntimeError("boom")])
+async def test_an_upload_the_key_says_is_not_kept_goes_whatever_the_workers_setting(tmp_path, error) -> None:
+    # A worker created while SAVE_UPLOADED_FILES was true keeps that value
+    # after an upgrade sets it to false: the key says the upload goes.
+    key = object_keys.upload_key(object_keys.new_upload_id(), ".txt")
+    source = await _stored_upload(tmp_path, key)
+    cleaner = _FailedUploadCleaner()
+    actor = _bare_worker_actor(
+        save_uploaded_files=True, upload_root=tmp_path, worker=_RecordingWorker(error=error), originals_cleaner=cleaner
+    )
+
+    kwargs = {"task_id": "t", "path": source, "object_key": key, "metadata": {"file_id": "f"}, "partition": "p"}
+    if error is None:
+        await actor.process_file(**kwargs)
+    else:
+        with pytest.raises(RuntimeError, match="boom"):
+            await actor.process_file(**kwargs)
+
+    assert not await FsObjectStore(tmp_path).exists(key)
+    assert cleaner.deleted == []
+
+
+@pytest.mark.asyncio
+async def test_an_original_the_key_says_is_kept_stays_whatever_the_workers_setting(tmp_path) -> None:
+    # A worker created while SAVE_UPLOADED_FILES was false keeps that value
+    # after an upgrade sets it to true: the key says the original stays.
+    key = object_keys.original_key("p", "f", object_keys.new_upload_id(), ".txt")
+    source = await _stored_upload(tmp_path, key)
+    actor = _bare_worker_actor(save_uploaded_files=False, upload_root=tmp_path, worker=_RecordingWorker())
+
+    await actor.process_file(task_id="t", path=source, object_key=key, metadata={"file_id": "f"}, partition="p")
+
+    assert await FsObjectStore(tmp_path).exists(key)
+
+
+@pytest.mark.asyncio
+async def test_a_task_whose_upload_the_store_does_not_keep_is_logged(tmp_path) -> None:
+    elsewhere = tmp_path / "elsewhere.txt"
+    elsewhere.write_bytes(b"x")
+    actor = _bare_worker_actor(save_uploaded_files=False, upload_root=tmp_path / "data", worker=_RecordingWorker())
+
+    await actor.process_file(task_id="t", path=str(elsewhere), metadata={"file_id": "f"}, partition="p")
+
+    assert elsewhere.exists()
+    assert "doesn't keep" in actor._logger.warning.call_args.args[0]
 
 
 @pytest.mark.asyncio

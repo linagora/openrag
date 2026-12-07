@@ -12,6 +12,11 @@ from the path; the store's hidden metadata and temporary files are not
 objects), and, from before the store, the regular files directly under
 ``data_dir`` whose name carries the prefix every upload got
 (``1713700000000_a1b2_report.pdf``). Anything else there is never listed.
+Each is checked against the catalog by its key, as the cleaner checks it
+(:meth:`DocumentRepository.referenced_object_keys`).
+
+The scan walks the filesystem store's directory itself: another store
+(S3) needs its own listing.
 
 Four rules keep the delete safe:
 
@@ -49,7 +54,7 @@ from typing import TYPE_CHECKING, Any
 
 from core.utils.object_keys import ORIGINALS, TMP, UPLOADS, key_for_path
 from services.storage.fs_object_store import FsObjectStore
-from services.storage.originals import DEFAULT_BATCH_SIZE, MARKDOWN_SUFFIX, OriginalsCleaner
+from services.storage.originals import DEFAULT_BATCH_SIZE, OriginalsCleaner, parsed_from_key
 
 if TYPE_CHECKING:
     from core.ports.document_repo import DocumentRepository
@@ -96,6 +101,7 @@ async def scan_orphan_originals(
     root = Path(data_dir).resolve()
     cutoff = (time.time() if now is None else now) - min_age_seconds
     uploads, young = await asyncio.to_thread(_uploads_by_age, root, cutoff)
+    store = FsObjectStore(root)
 
     orphans: list[str] = []
     orphan_bytes = 0
@@ -103,13 +109,9 @@ async def scan_orphan_originals(
     for start in range(0, len(uploads), batch_size):
         batch = uploads[start : start + batch_size]
         sources = [str(path) for path, _ in batch]
-        # A ``.md`` copy stays while the upload it was parsed from is referenced.
-        parsed_from = [source.removesuffix(MARKDOWN_SUFFIX) for source in sources if source.endswith(MARKDOWN_SUFFIX)]
-        referenced = await document_repo.referenced_sources([*sources, *parsed_from])
+        referenced = await _referenced(document_repo, store, [_key(source, root) for source in sources])
         for (_, stat), source in zip(batch, sources, strict=True):
-            if source in referenced or (
-                source.endswith(MARKDOWN_SUFFIX) and source.removesuffix(MARKDOWN_SUFFIX) in referenced
-            ):
+            if _key(source, root) in referenced:
                 referenced_count += 1
                 continue
             orphans.append(source)
@@ -123,7 +125,7 @@ async def scan_orphan_originals(
 
     deleted: int | None = None
     if delete:
-        if orphans and referenced_count == 0 and not await _any_referenced(document_repo, young, batch_size):
+        if orphans and referenced_count == 0 and not await _any_referenced(document_repo, store, young, batch_size):
             raise OrphanScanRefused(
                 f"No upload under {root} is referenced by the catalog, so DATA_DIR or the database "
                 "probably differ from the API's. Run this where the API runs. Nothing was deleted."
@@ -137,8 +139,8 @@ async def scan_orphan_originals(
                     "the upload such a job reads has no catalog row yet. Nothing was deleted; run again once "
                     "they have."
                 )
-        await OriginalsCleaner(document_repo, FsObjectStore(root), batch_size=batch_size).delete_unreferenced(
-            orphans, with_sidecars=False, strict=True
+        await OriginalsCleaner(document_repo, store, batch_size=batch_size).delete_unreferenced(
+            [_key(source, root) for source in orphans], with_sidecars=False, strict=True
         )
         deleted = await asyncio.to_thread(lambda: sum(not Path(source).exists() for source in orphans))
 
@@ -199,9 +201,28 @@ def _lstat(path: str) -> os.stat_result | None:
         return None
 
 
-async def _any_referenced(document_repo: DocumentRepository, sources: list[str], batch_size: int) -> bool:
+def _key(path: str, root: Path) -> str:
+    """The key of a file the scan listed: it lists only files a key names."""
+    key = key_for_path(path, root)
+    assert key is not None, path
+    return key
+
+
+async def _referenced(document_repo: DocumentRepository, store: FsObjectStore, keys: list[str]) -> set[str]:
+    """The ``keys`` a row names, and the ``.md`` copies of an upload a row names."""
+    parsed_from = {key: origin for key in keys if (origin := parsed_from_key(key))}
+    checked = dict.fromkeys([*keys, *parsed_from.values()])
+    named = await document_repo.referenced_object_keys({key: store.source_for(key) for key in checked})
+    return {key for key in keys if key in named or parsed_from.get(key) in named}
+
+
+async def _any_referenced(
+    document_repo: DocumentRepository, store: FsObjectStore, sources: list[str], batch_size: int
+) -> bool:
     for start in range(0, len(sources), batch_size):
-        if await document_repo.referenced_sources(sources[start : start + batch_size]):
+        batch = sources[start : start + batch_size]
+        keys = [key for source in batch if (key := store.key_for_source(source))]
+        if await _referenced(document_repo, store, keys):
             return True
     return False
 

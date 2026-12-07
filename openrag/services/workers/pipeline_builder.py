@@ -888,13 +888,14 @@ async def _save_markdown(row: MutableMapping[str, Any], upload_store: ObjectStor
     """Store the parsed markdown as ``{key}.md``, next to the upload's object.
 
     Runs after captioning, so image descriptions are already in the text. The
-    upload is found by its ``source``, not by the path the parser read, which
-    another store gives as a temporary copy. A ``source`` the store doesn't
-    keep (a file stored under an earlier ``data_dir``, or a URL MCP indexed
-    before it downloaded there) is skipped, since the copy would land where
-    nothing cleans up; so is a legacy name with no room for ``.md``. With the
-    filesystem store, the copy is ``<upload>.md`` next to the file, as before,
-    whether or not the upload has a suffix.
+    upload is found by its ``object_key`` (its ``source`` for a task without
+    one), not by the path the parser read, which another store gives as a
+    temporary copy. A ``source`` the store doesn't keep (a file stored under
+    an earlier ``data_dir``, or a URL MCP indexed before it downloaded there)
+    is skipped, since the copy would land where nothing cleans up; so is a
+    legacy name with no room for ``.md``. With the filesystem store, the copy
+    is ``<upload>.md`` next to the file, as before, whether or not the upload
+    has a suffix.
     Rendering runs off the event loop. Best effort: a debugging copy must
     never fail the file, so an error in either step is only logged.
     """
@@ -903,10 +904,10 @@ async def _save_markdown(row: MutableMapping[str, Any], upload_store: ObjectStor
     if upload_store is None or document is None or not isinstance(processed, ProcessedDocument):
         return
     log = logger.bind(task_id=row.get("task_id"), filename=row.get("filename", ""))
-    source = (getattr(document, "metadata", None) or {}).get("source")
-    key = upload_store.key_for_source(source) if isinstance(source, str) else None
+    metadata = getattr(document, "metadata", None) or {}
+    key = upload_store.key_of(metadata)
     if key is None:
-        log.debug(f"SAVE_MARKDOWN: skipping {source}, which the upload store doesn't keep")
+        log.warning(f"SAVE_MARKDOWN: skipping {metadata.get('source')}, which the upload store doesn't keep")
         return
     try:
         sidecar = markdown_sidecar_key(key)

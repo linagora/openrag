@@ -460,6 +460,28 @@ async def test_on_the_filesystem_the_pipeline_reads_the_stored_file_itself(tmp_p
 
 
 @pytest.mark.asyncio
+async def test_the_upload_is_read_by_its_key_wherever_its_source_points(tmp_path: Path) -> None:
+    # A worker whose DATA_DIR resolves elsewhere than the API's: the source
+    # names no file it keeps, the key does.
+    store = FsObjectStore(tmp_path / "data")
+    key = object_keys.original_key("p", "f1", object_keys.new_upload_id(), ".pdf")
+    await store.put_bytes(key, b"%PDF-1.4 body")
+    pipeline = _ReadingPipeline()
+    worker = IndexerWorker(pipeline=pipeline, task_state_manager=_fake_tsm(), upload_store=store)
+
+    await worker.process_file(
+        task_id="t1",
+        path=f"/api/mount/{key}",
+        object_key=key,
+        metadata={"file_id": "f1", "filename": "a.pdf"},
+        partition="p",
+    )
+
+    assert pipeline.source_path == store.source_for(key)
+    assert pipeline.content == b"%PDF-1.4 body"
+
+
+@pytest.mark.asyncio
 async def test_a_source_the_store_does_not_keep_is_read_where_it_is(tmp_path: Path) -> None:
     elsewhere = tmp_path / "elsewhere" / "a.pdf"
     elsewhere.parent.mkdir()
@@ -479,32 +501,22 @@ async def test_a_source_the_store_does_not_keep_is_read_where_it_is(tmp_path: Pa
 
 @pytest.mark.asyncio
 async def test_delete_uploaded_file_deletes_through_the_store(memory_object_store) -> None:
-    source = await _stored_upload(memory_object_store)
+    key = await _stored_upload(memory_object_store)
     log = MagicMock()
 
-    await delete_uploaded_file(memory_object_store, source, log)
+    await delete_uploaded_file(memory_object_store, key, log)
 
     assert memory_object_store.objects == {}
     log.warning.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_delete_uploaded_file_leaves_a_source_the_store_does_not_keep(tmp_path: Path) -> None:
-    elsewhere = tmp_path / "elsewhere.pdf"
-    elsewhere.write_bytes(b"x")
-
-    await delete_uploaded_file(FsObjectStore(tmp_path / "data"), str(elsewhere), MagicMock())
-
-    assert elsewhere.exists()
-
-
-@pytest.mark.asyncio
 async def test_delete_uploaded_file_logs_a_failed_delete(memory_object_store) -> None:
-    source = await _stored_upload(memory_object_store)
+    key = await _stored_upload(memory_object_store)
     memory_object_store.delete = AsyncMock(side_effect=ObjectStoreError("Could not delete."))
     log = MagicMock()
 
-    await delete_uploaded_file(memory_object_store, source, log)
+    await delete_uploaded_file(memory_object_store, key, log)
 
     log.warning.assert_called_once()
 
@@ -2472,7 +2484,7 @@ class _ReplacedOriginalCleaner:
         self.source = source
         self.deleted: list[list[str]] = []
 
-    async def source_of(self, file_id: str, partition: str) -> str | None:
+    async def original_of(self, file_id: str, partition: str) -> str | None:
         self.events.append("read source")
         return self.source
 
