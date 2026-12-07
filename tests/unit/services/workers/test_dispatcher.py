@@ -18,6 +18,7 @@ from core.utils.exceptions import (
     OpenRAGError,
     PostgresError,
     ServiceUnavailableError,
+    VDBFileIDAlreadyExistsError,
     VDBInsertError,
 )
 from ray.exceptions import ActorUnavailableError
@@ -1893,6 +1894,7 @@ async def test_copy_receives_grace_before_catalog_write_and_matches_afterward() 
 
     async def add(**kwargs):
         entries[kwargs["partition"], kwargs["file_id"]] = kwargs["indexed_at"]
+        return True
 
     catalog.get_indexed_documents.side_effect = lookup
     catalog.list_indexed_documents = AsyncMock(side_effect=list_documents)
@@ -4068,6 +4070,31 @@ async def test_a_copy_that_fails_before_its_row_is_written_deletes_its_object_an
 
     assert set(memory_object_store.objects) == {source_key}
     vector_store.delete_by_filter.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_copy_onto_an_id_another_file_holds_is_refused_and_leaves_nothing(memory_object_store) -> None:
+    # The catalog declines the row: the copy answers 409, not 201, and takes
+    # away its own object and the chunks it marked, never the other file's.
+    from services.workers.stages.store import INDEXING_TASK_ID_METADATA_KEY
+
+    document_repo, vector_store = _document_repo(), _vector_store()
+    source_key = await _source_row(memory_object_store, document_repo)
+    document_repo.add_file_to_partition.return_value = False
+
+    with pytest.raises(VDBFileIDAlreadyExistsError) as refused:
+        await _copy_into_tenant_b(
+            _copying_dispatcher(memory_object_store, document_repo=document_repo, vector_store=vector_store)
+        )
+
+    assert refused.value.status_code == 409
+    assert set(memory_object_store.objects) == {source_key}
+    (claim_token,) = {
+        entity[INDEXING_TASK_ID_METADATA_KEY] for entity in vector_store.insert_entities.call_args.args[0]
+    }
+    vector_store.delete_by_filter.assert_awaited_once_with(
+        {"partition": "tenant-b", "file_id": "copy-1", INDEXING_TASK_ID_METADATA_KEY: claim_token}
+    )
 
 
 @pytest.mark.parametrize(

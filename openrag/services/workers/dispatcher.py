@@ -32,6 +32,7 @@ from core.utils.exceptions import (
     ObjectNotFoundError,
     OpenRAGError,
     ServiceUnavailableError,
+    VDBFileIDAlreadyExistsError,
     mark_indexing_worker_may_be_running,
 )
 from core.utils.logging import get_logger
@@ -1004,7 +1005,7 @@ class WorkerDispatcher(IndexingDispatcher):
                 raise
             row_may_exist = True
             try:
-                await self._document_repo.add_file_to_partition(
+                written = await self._document_repo.add_file_to_partition(
                     file_id=target_file_id,
                     partition=target_partition,
                     file_metadata=file_metadata,
@@ -1020,6 +1021,12 @@ class WorkerDispatcher(IndexingDispatcher):
                     recheck_quota_if_slot_gone=True,
                     **catalog_kwargs,
                 )
+                if not written:
+                    # Another file holds the id: nothing was written, so the
+                    # copy's chunks and original go, like any refusal's.
+                    raise VDBFileIDAlreadyExistsError(
+                        f"File '{target_file_id}' already exists in partition '{target_partition}'."
+                    )
             except Exception as exc:
                 # The chunks and the original go only on a failure that proves
                 # the catalog wrote nothing. Any other, a connection lost during
