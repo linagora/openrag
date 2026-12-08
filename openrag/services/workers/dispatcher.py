@@ -24,6 +24,7 @@ from core.utils import object_keys
 from core.utils.consts import is_internal_metadata_key, strip_internal_metadata
 from core.utils.error_summary import extract_task_error_reason, failure_reason_from_exception
 from core.utils.exceptions import (
+    CatalogWriteNotStartedError,
     ConflictError,
     DocumentNotFoundError,
     ObjectNotFoundError,
@@ -425,6 +426,7 @@ class WorkerDispatcher(IndexingDispatcher):
             not in {
                 "file_id",
                 "source",
+                "object_key",
                 TASK_CREATED_AT_METADATA_KEY,
                 TASK_FINISHED_AT_METADATA_KEY,
                 TASK_JOB_OUTCOME_PENDING_METADATA_KEY,
@@ -1050,15 +1052,20 @@ class WorkerDispatcher(IndexingDispatcher):
                     ):
                         raise target_exists(target_file_id, target_partition)
                     raise PartitionNotFoundError(f"Partition '{target_partition}' no longer exists.")
-            except (Exception, asyncio.CancelledError):
+            except (Exception, asyncio.CancelledError) as exc:
                 # A large file is inserted in several requests, so a failure or
                 # a cancel can come part way through them. Also a copy stopped
                 # because its target fence was lost: the vectors it inserted,
                 # all marked with its token, go with it, and so does its own
                 # original, unless its catalog row committed after all (a
                 # failure at the commit itself), which must keep both. A refused
-                # insert is known not to have committed: no lookup can say otherwise.
-                if refused or not await self._copy_committed(target_file_id, target_partition, indexed_at):
+                # insert, or a catalog write that never began, is known not to
+                # have committed: no lookup can say otherwise.
+                if (
+                    refused
+                    or isinstance(exc, CatalogWriteNotStartedError)
+                    or not await self._copy_committed(target_file_id, target_partition, indexed_at)
+                ):
                     row_may_exist = False
                     await self._cleanup_submitted_vectors(
                         claim_token, metadata={"file_id": target_file_id}, partition=target_partition
