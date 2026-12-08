@@ -271,6 +271,49 @@ async def test_sweep_deletes_a_superseded_upload_but_never_a_markdown_sidecar(
     assert await postgres_store.pool.fetchval("SELECT count(*) FROM queue_superseded_uploads") == 0
 
 
+async def test_a_replace_does_not_supersede_a_committed_job_waiting_to_finish(postgres_store, submission):
+    # IDX_03B_SPEC I8, P10: a job whose catalog commit went through and that is
+    # back in QUEUED to finish what follows it can only end COMPLETED.
+    repository = postgres_store.job_repo
+    await repository.enqueue(submission, default_quota=-1)
+    await postgres_store.pool.execute(
+        "INSERT INTO files (file_id, partition_name, file_metadata, indexed_by_job) VALUES ($1, $2, '{}'::json, $3)",
+        submission.file_id,
+        submission.partition,
+        submission.id,
+    )
+    replacement = submission.model_copy(
+        update={"id": "replace-after-commit", "object_key": _upload_key("replace-after-commit")}
+    )
+    await repository.enqueue(replacement, default_quota=-1, replace=True)
+
+    committed = await repository.get_job(submission.id)
+    assert committed.status is DocumentStatus.QUEUED
+    assert committed.superseded_by is None
+    assert (await repository.get_job(replacement.id)).status is DocumentStatus.QUEUED
+    fence = await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id)
+    assert fence.holder_id == submission.id
+    assert await postgres_store.pool.fetchval("SELECT count(*) FROM queue_superseded_uploads") == 0
+    # The catalog holds the file, so the replace takes no slot (P9).
+    assert not await postgres_store.pool.fetchval(
+        "SELECT EXISTS (SELECT 1 FROM file_quota_reservations WHERE id = $1)", replacement.id
+    )
+
+    # Once the committed job ends, the replace gets the fence.
+    await postgres_store.pool.execute("UPDATE jobs SET status = 'COMPLETED' WHERE id = $1", submission.id)
+    await postgres_store.file_fence_repo.release(
+        partition=submission.partition, file_id=submission.file_id, holder_id=submission.id
+    )
+    fence = await postgres_store.file_fence_repo.acquire(
+        partition=submission.partition,
+        file_id=submission.file_id,
+        kind=FileFenceKind.INDEX,
+        holder_id="first-upload-after-commit",
+        ttl_seconds=120,
+    )
+    assert fence.holder_id == replacement.id
+
+
 async def test_a_delete_takes_a_freed_fence_instead_of_handing_it_to_a_waiting_replacement(postgres_store, submission):
     # Only a delete takes a file over from its queue jobs (IDX_03B_SPEC I4);
     # the handoff to a waiting replacement is for indexing and metadata.

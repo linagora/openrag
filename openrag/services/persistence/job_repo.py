@@ -286,6 +286,10 @@ class PgJobRepository(JobRepository):
                 # T11. The spec puts 'superseded' in ``error_code``, which
                 # 3b-2's migration adds; until then it is in ``error_reason``.
                 # Nothing keys on it: ``superseded_by`` marks a superseded job.
+                # A committed job (``files.indexed_by_job`` is its id) back in
+                # QUEUED to finish what follows its commit is not superseded:
+                # it can only end COMPLETED (IDX_03B_SPEC I8, P10). It keeps
+                # the fence, and this replace gets it when that job ends.
                 superseded = await conn.fetch(
                     """
                     UPDATE jobs
@@ -293,6 +297,11 @@ class PgJobRepository(JobRepository):
                            completed_at = clock_timestamp(), updated_at = clock_timestamp()
                      WHERE partition = $1 AND file_id = $2 AND lane IS NOT NULL
                        AND status = 'QUEUED' AND id <> $3
+                       AND NOT EXISTS (
+                           SELECT 1 FROM files
+                            WHERE files.partition_name = jobs.partition AND files.file_id = jobs.file_id
+                              AND files.indexed_by_job = jobs.id
+                       )
                     RETURNING id
                     """,
                     job.partition,
