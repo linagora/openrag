@@ -21,6 +21,7 @@ from core.models.catalog import (
     reconcile_task_state,
 )
 from core.utils import object_keys
+from core.utils.cancellation import wait_out
 from core.utils.consts import is_internal_metadata_key, strip_internal_metadata
 from core.utils.error_summary import extract_task_error_reason, failure_reason_from_exception
 from core.utils.exceptions import (
@@ -1061,15 +1062,25 @@ class WorkerDispatcher(IndexingDispatcher):
                 # failure at the commit itself), which must keep both. A refused
                 # insert, or a catalog write that never began, is known not to
                 # have committed: no lookup can say otherwise.
-                if (
-                    refused
-                    or isinstance(exc, CatalogWriteNotStartedError)
-                    or not await self._copy_committed(target_file_id, target_partition, indexed_at)
-                ):
-                    row_may_exist = False
-                    await self._cleanup_submitted_vectors(
-                        claim_token, metadata={"file_id": target_file_id}, partition=target_partition
-                    )
+                # Shielded, as the cancel that stopped the copy would otherwise
+                # stop this too: an anyio cancel scope (an MCP tool call)
+                # cancels every await of the cancelled task.
+                nothing_written = refused or isinstance(exc, CatalogWriteNotStartedError)
+
+                async def settle() -> None:
+                    nonlocal row_may_exist
+                    if nothing_written or not await self._copy_committed(target_file_id, target_partition, indexed_at):
+                        row_may_exist = False
+                        await self._cleanup_submitted_vectors(
+                            claim_token, metadata={"file_id": target_file_id}, partition=target_partition
+                        )
+
+                settling = asyncio.ensure_future(settle())
+                cancelled = await wait_out(settling)
+                if (error := settling.exception()) is not None:
+                    raise error from exc
+                if cancelled is not None and not isinstance(exc, asyncio.CancelledError):
+                    raise cancelled from exc
                 raise
         except BaseException:
             if own_object is not None and not row_may_exist:

@@ -4213,6 +4213,37 @@ async def test_a_copy_interrupted_once_its_object_is_written_deletes_it(memory_o
     document_repo.add_file_to_partition.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_a_copy_cancelled_by_an_anyio_scope_still_removes_what_it_wrote(memory_object_store) -> None:
+    # An MCP tool call runs in an anyio cancel scope, which cancels every await
+    # of the task once it is cancelled, the copy's own clean-up included.
+    import anyio
+
+    document_repo, vector_store = _document_repo(), _vector_store()
+    source_key = await _source_row(memory_object_store, document_repo)
+    source_row = document_repo.get_file_metadata.return_value
+
+    async def read_row(file_id: str, _partition: str) -> dict | None:
+        await asyncio.sleep(0)
+        return None if file_id == "copy-1" else source_row
+
+    document_repo.get_file_metadata.side_effect = read_row
+    dispatcher = _copying_dispatcher(memory_object_store, document_repo=document_repo, vector_store=vector_store)
+
+    with anyio.CancelScope() as scope:
+
+        async def insert_then_cancel(*_args: Any, **_kwargs: Any) -> None:
+            scope.cancel()
+            await asyncio.sleep(0)
+
+        document_repo.add_file_to_partition.side_effect = insert_then_cancel
+        await _copy_into_tenant_b(dispatcher)
+
+    assert scope.cancelled_caught
+    assert set(memory_object_store.objects) == {source_key}
+    vector_store.delete_by_filter.assert_awaited_once()
+
+
 @pytest.mark.parametrize(
     "lost",
     [
