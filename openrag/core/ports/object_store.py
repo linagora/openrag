@@ -69,7 +69,7 @@ from types import MappingProxyType
 from core.utils.cancellation import wait_out
 from core.utils.exceptions import InvalidByteRangeError, InvalidObjectKeyError, ValidationError
 from core.utils.logging import get_logger
-from core.utils.object_keys import validate_key
+from core.utils.object_keys import ORIGINALS, parse_key, validate_key
 
 logger = get_logger()
 
@@ -254,24 +254,41 @@ class ObjectStore(ABC):
         except InvalidObjectKeyError:
             return None
 
-    def key_of(self, metadata: Mapping[str, object] | None) -> str | None:
+    def key_of(
+        self,
+        metadata: Mapping[str, object] | None,
+        *,
+        partition: str | None = None,
+        file_id: str | None = None,
+    ) -> str | None:
         """The key of the object a catalog row's or a task's metadata names, or ``None``.
 
         Its ``object_key``; for a row written before the key was recorded,
         the key its ``source`` maps to (:meth:`key_for_source`). An
         ``object_key`` that isn't a valid key names nothing, and its
         ``source`` is not read in its place. Never raises.
+
+        Given the ``partition`` and ``file_id`` of the row, an ``originals/``
+        key built for another file names nothing either: every original is
+        stored under its own file's partition and id, so such a key was set
+        by a client, or is a copy's whose source had lost its original.
         """
         if not metadata:
             return None
         key = metadata.get("object_key")
         if key is not None:
             try:
-                return validate_key(key) if isinstance(key, str) else None
+                key = validate_key(key) if isinstance(key, str) else None
             except InvalidObjectKeyError:
                 return None
-        source = metadata.get("source")
-        return self.key_for_source(source) if isinstance(source, str) and source else None
+        else:
+            source = metadata.get("source")
+            key = self.key_for_source(source) if isinstance(source, str) and source else None
+        if key is not None and partition is not None and file_id is not None:
+            parsed = parse_key(key)
+            if parsed.prefix == ORIGINALS and (parsed.partition, parsed.file_id) != (partition, file_id):
+                return None
+        return key
 
     async def discard(self, key: str) -> None:
         """Delete an object no one will read, best effort. Raises only its caller's cancellation.

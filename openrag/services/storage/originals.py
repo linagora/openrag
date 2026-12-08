@@ -79,7 +79,9 @@ class OriginalsCleaner:
                 "Could not read a file's original before deleting it; it stays."
             )
             return None
-        return self._store.key_of(metadata if isinstance(metadata, Mapping) else None)
+        return self._store.key_of(
+            metadata if isinstance(metadata, Mapping) else None, partition=partition, file_id=file_id
+        )
 
     async def originals_in_partition(
         self,

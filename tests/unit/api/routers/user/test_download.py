@@ -285,6 +285,15 @@ async def test_a_filename_that_is_no_name_saves_as_the_key_s_name(store, filenam
     assert "filename=" in response.headers["content-disposition"]
 
 
+async def test_an_original_stored_for_another_file_is_not_served(store):
+    # A key a client could set before the upgrade: another file's original.
+    other = await _stored(store, partition="p2", file_id="secret", data=b"%PDF secret")
+    record = {"object_key": store.key_for_source(other), "source": other, "filename": "a.pdf"}
+    client, _ = _client(_chunk(), ["p1"], records={("p1", "f1"): record}, store=store)
+
+    assert client.get("/static/123").status_code == 404
+
+
 async def test_a_non_ascii_name_is_sent_encoded(store):
     client = await _file_client(store, filename="rapport été.pdf")
 

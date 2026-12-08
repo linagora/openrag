@@ -62,7 +62,8 @@ async def download_source(
 
     file_id = metadata.get("file_id")
     record = await service.get_file_metadata(file_id, chunk_partition) if file_id else None
-    key = store.key_of(record)
+    # An original stored for another file is never served for this one.
+    key = store.key_of(record, partition=chunk_partition, file_id=file_id)
     if key is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found.")
     try:

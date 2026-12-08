@@ -315,8 +315,10 @@ KEY = "originals/ZG9jcw/ZjE/0123456789abcdef0123456789abcdef.pdf"
         ({"source": 42}, None),
         ({"source": "/elsewhere/1_report.pdf"}, None),
         ({"object_key": "../x"}, None),
+        # Another file's original (partition "docs", file "f2") is not this file's to delete.
+        ({"object_key": "originals/ZG9jcw/ZjI/0123456789abcdef0123456789abcdef.pdf"}, None),
     ],
-    ids=["key", "source", "no-row", "nothing", "empty", "not-a-string", "outside", "invalid-key"],
+    ids=["key", "source", "no-row", "nothing", "empty", "not-a-string", "outside", "invalid-key", "other-file"],
 )
 async def test_original_of(data_dir, metadata, expected):
     if metadata and isinstance(metadata.get("source"), str):

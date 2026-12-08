@@ -14,6 +14,7 @@ from core.ports.object_store import (
     ObjectInfo,
     validate_metadata,
 )
+from core.utils import object_keys
 from core.utils.exceptions import InvalidByteRangeError, ObjectStoreError, ValidationError
 
 # --- ByteRange -----------------------------------------------------------------
@@ -237,3 +238,29 @@ _OTHER = "uploads/fedcba9876543210fedcba9876543210.pdf"
 )
 def test_key_of_reads_the_object_key_then_the_source(metadata, expected):
     assert _RecordingStore().key_of(metadata) == expected
+
+
+_P1_F1 = object_keys.original_key("p1", "f1", "0123456789abcdef0123456789abcdef", ".pdf")
+_P2_F1 = object_keys.original_key("p2", "f1", "0123456789abcdef0123456789abcdef", ".pdf")
+_P1_F2 = object_keys.original_key("p1", "f2", "0123456789abcdef0123456789abcdef", ".pdf")
+
+
+@pytest.mark.parametrize(
+    ("metadata", "expected"),
+    [
+        ({"object_key": _P1_F1}, _P1_F1),
+        ({"source": _P1_F1}, _P1_F1),
+        # Another file's original, whether named by the key or the source.
+        ({"object_key": _P2_F1}, None),
+        ({"object_key": _P1_F2}, None),
+        ({"source": _P1_F2}, None),
+        # Other prefixes carry no file to compare.
+        ({"object_key": _UPLOAD}, _UPLOAD),
+        ({"object_key": "legacy/report.pdf"}, "legacy/report.pdf"),
+    ],
+)
+def test_key_of_a_file_names_no_original_stored_for_another(metadata, expected):
+    store = _RecordingStore()
+    assert store.key_of(metadata, partition="p1", file_id="f1") == expected
+    # Without the file's identity, nothing is compared.
+    assert store.key_of(metadata) == metadata.get("object_key", metadata.get("source"))
