@@ -48,7 +48,8 @@ _PROMPT_SEED_HASH_HISTORY: dict[str, tuple[str, ...]] = {
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",  # v2.2.0-v2.3.2 and current
     ),
     "agent": (
-        "a49fbffe8a3026e8fc44b1071fcbf3ae92fb2b8792c61241ebf7585b48bfd218",  # current (agentic mode)
+        "a49fbffe8a3026e8fc44b1071fcbf3ae92fb2b8792c61241ebf7585b48bfd218",  # agentic mode, unreleased
+        "ca0825fba523ccfc8a77b23fe326eeddb104d12cd8796eaeee9c4e3116a9d129",  # current: earlier answers are not sources
     ),
     "chunk_contextualizer": (
         "35cc087891c587627f572d4876890c3a78a59e3141b217d05ffd77750ffd1af6",  # v2.1.0-v2.3.2 and current
