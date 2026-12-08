@@ -110,6 +110,55 @@ async def test_enqueue_supersedes_queued_replacement_behind_running_holder(postg
     assert fence.holder_id == holder.id
 
 
+async def _payload(store, job_id: str) -> dict:
+    return await store.pool.fetchval("SELECT payload FROM jobs WHERE id = $1", job_id)
+
+
+async def test_a_superseded_job_loses_its_callback_token_and_keeps_the_rest_of_its_payload(
+    postgres_store, submission, monkeypatch
+):
+    # A superseded job never calls back: its token goes with the supersession.
+    monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
+    repository = postgres_store.job_repo
+    older = submission.model_copy(update={"payload": {"metadata": {"doc_rev": "1"}, "workspace_ids": ["w1"]}})
+    await repository.enqueue(older, default_quota=-1, callback_token="older-secret", replace=True)
+    before = await _payload(postgres_store, older.id)
+    assert "callback_token_encrypted" in before
+    newer = older.model_copy(update={"id": "newer-replace", "object_key": _upload_key("newer-replace")})
+
+    await repository.enqueue(newer, default_quota=-1, callback_token="newer-secret", replace=True)
+
+    assert (await repository.get_job(older.id)).superseded_by == newer.id
+    after = await _payload(postgres_store, older.id)
+    assert "callback_token_encrypted" not in after
+    assert after == {key: value for key, value in before.items() if key != "callback_token_encrypted"}
+    assert "callback_token_encrypted" in await _payload(postgres_store, newer.id)
+
+
+async def test_a_replacement_refused_at_quota_leaves_the_job_it_would_supersede_untouched(
+    postgres_store, submission, monkeypatch
+):
+    monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
+    repository = postgres_store.job_repo
+    await repository.enqueue(submission, default_quota=-1, callback_token="older-secret")
+    row_before = dict(await postgres_store.pool.fetchrow("SELECT * FROM jobs WHERE id = $1", submission.id))
+    other_user = await _create_user(postgres_store, file_quota=0)
+    refused = submission.model_copy(
+        update={"id": "refused-replace", "user_id": other_user, "object_key": _upload_key("refused-replace")}
+    )
+
+    with pytest.raises(OpenRAGError) as caught:
+        await repository.enqueue(refused, default_quota=-1, callback_token="newer-secret", replace=True)
+
+    assert caught.value.code == "FILE_QUOTA_EXCEEDED"
+    assert dict(await postgres_store.pool.fetchrow("SELECT * FROM jobs WHERE id = $1", submission.id)) == row_before
+    assert await repository.get_job(refused.id) is None
+    assert await postgres_store.pool.fetchval("SELECT count(*) FROM queue_superseded_uploads") == 0
+    fence = await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id)
+    assert fence.holder_id == submission.id
+    assert await _reservations(postgres_store, submission.user_id) == 1
+
+
 async def test_superseded_upload_cleanup_survives_failed_delete_and_job_retention(postgres_store, submission, tmp_path):
     from core.utils.object_keys import new_upload_id, upload_key
     from services.storage.fs_object_store import FsObjectStore

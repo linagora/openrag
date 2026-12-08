@@ -317,11 +317,14 @@ class PgJobRepository(JobRepository):
                 # A committed job (``files.indexed_by_job`` is its id) back in
                 # QUEUED to finish what follows its commit is not superseded:
                 # it can only end COMPLETED (IDX_03B_SPEC I8, P10). It keeps
-                # the fence, and this replace gets it when that job ends.
+                # the fence, and this replace gets it when that job ends. A
+                # superseded job never sends its callback, so its token goes
+                # in the same statement; the rest of its payload stays.
                 superseded = await conn.fetch(
                     """
                     UPDATE jobs
                        SET status = 'CANCELLED', error_reason = 'superseded', superseded_by = $3,
+                           payload = payload - 'callback_token_encrypted',
                            completed_at = clock_timestamp(), updated_at = clock_timestamp()
                      WHERE partition = $1 AND file_id = $2 AND lane IS NOT NULL
                        AND status = 'QUEUED' AND id <> $3
