@@ -2,6 +2,7 @@ import asyncio
 import base64
 import re
 from contextlib import asynccontextmanager
+from unittest import mock
 
 import pytest
 from core.chunking.chunking_strategy import ChunkingStrategy
@@ -575,8 +576,10 @@ async def test_caption_stage_leaves_a_figure_it_cannot_encode_uncaptioned(monkey
     row = {"processed_document": processed}
     vlm = FakeVLM(["caption:ok"])
 
-    await caption_stage(row, vlm)
+    with mock.patch.object(caption_module, "logger") as mock_logger:
+        await caption_stage(row, vlm)
 
+    assert mock_logger.warning.call_count == 1
     out = row["processed_document"]
     assert vlm.calls == [(b"ok", None)]
     assert [image.caption for image in out.images] == ["caption:ok", None]
@@ -1238,6 +1241,79 @@ async def test_caption_stage_skips_remote_markdown_image_without_bytes():
     assert remote_ref in text
     remote = next(image for image in row["processed_document"].images if image.source_url)
     assert remote.caption is None
+
+
+@pytest.mark.asyncio
+async def test_caption_stage_captions_remote_image_when_bytes_are_available():
+    image = ImageBlock(
+        source_url="https://example.com/chart.png",
+        image_bytes=b"already-downloaded-image",
+    )
+    processed = ProcessedDocument(
+        document_id="doc-1",
+        images=[image],
+    )
+    row = {"processed_document": processed}
+    vlm = FakeVLM(["caption:ok"])
+
+    await caption_stage(row, vlm)
+
+    assert vlm.calls == [(b"already-downloaded-image", None)]
+
+    captioned = row["processed_document"].images[0]
+    assert captioned.caption == "caption:ok"
+
+    text = "\n".join(block.text for block in row["processed_document"].text_blocks)
+    assert wrap_caption("caption:ok") in text
+
+
+@pytest.mark.asyncio
+async def test_caption_stage_counts_byte_backed_remote_image_as_captionable():
+    processed = ProcessedDocument(
+        document_id="doc-1",
+        images=[
+            ImageBlock(image_bytes=b"local-image"),
+            ImageBlock(
+                source_url="https://example.com/chart.png",
+                image_bytes=b"downloaded-image",
+            ),
+        ],
+    )
+    row = {"processed_document": processed}
+
+    with pytest.raises(RuntimeError, match="caption failed"):
+        await caption_stage(
+            row,
+            FakeVLM([], error=RuntimeError("caption failed")),
+        )
+
+    assert row["stage"] == "caption_failed"
+    assert "degraded_stages" not in row
+    assert row["processed_document"] is processed
+
+
+@pytest.mark.asyncio
+async def test_caption_stage_warns_when_non_remote_image_has_no_bytes():
+    processed = ProcessedDocument(
+        document_id="doc-1",
+        metadata={"filename": "important-report.pdf"},
+        images=[ImageBlock()],
+    )
+    row = {"processed_document": processed}
+    vlm = FakeVLM([])
+
+    with mock.patch.object(caption_module, "logger") as mock_logger:
+        await caption_stage(row, vlm)
+
+    mock_logger.warning.assert_called_once()
+
+    warning_message = mock_logger.warning.call_args.args[0]
+    assert "without a ref" in warning_message
+    assert "important-report.pdf" in warning_message
+    assert "bytes" in warning_message.lower()
+
+    assert vlm.calls == []
+    assert row["stage"] == "captioned"
 
 
 @pytest.mark.asyncio
