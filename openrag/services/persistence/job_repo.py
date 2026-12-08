@@ -235,6 +235,34 @@ class PgJobRepository(JobRepository):
                 extra = {"existing_task_id": fence.holder_id} if fence.kind is FileFenceKind.INDEX else {}
                 raise ConflictError("Another operation holds the file fence.", code=codes[fence.kind], **extra)
 
+            # The cleanup sweep deletes a recorded key once no unfinished job
+            # has it, and it can't see a job still being enqueued. So this
+            # enqueue and every supersession that records a key hold the key's
+            # lock until they commit: a record and a job of one key are then
+            # never both in flight, and whichever commits second sees the
+            # other. A replace locks the keys of the jobs it may supersede too,
+            # with its own, sorted: the file's unfinished jobs, since a running
+            # one can be requeued before the supersede. The file's fence, held
+            # above, keeps any new job of the file out until this commits.
+            object_keys = {job.object_key}
+            if replace:
+                object_keys.update(
+                    row["object_key"]
+                    for row in await conn.fetch(
+                        """
+                        SELECT object_key FROM jobs
+                         WHERE partition = $1 AND file_id = $2 AND lane IS NOT NULL
+                           AND status IN ('QUEUED', 'SERIALIZING') AND object_key IS NOT NULL
+                        """,
+                        job.partition,
+                        job.file_id,
+                    )
+                )
+            for object_key in sorted(object_keys):
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"indexing-upload-key:{object_key}"
+                )
+
             # Upload keys identify a single staged revision. A different job
             # cannot adopt a key that has already been handed off for deletion.
             if await conn.fetchval(

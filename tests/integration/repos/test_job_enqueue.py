@@ -30,6 +30,22 @@ def _upload_key(name: str) -> str:
     return upload_key(uuid.uuid5(uuid.NAMESPACE_URL, name).hex, ".pdf")
 
 
+async def _wait_for_upload_key_lock_waiter(store, timeout: float = 5.0) -> None:
+    """Return once a backend waits on an advisory lock: here, an upload key's."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not await store.pool.fetchval(
+        """
+        SELECT EXISTS (
+            SELECT 1 FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock' AND wait_event = 'advisory'
+        )
+        """
+    ):
+        if asyncio.get_running_loop().time() > deadline:
+            raise AssertionError(f"no enqueue waited on an upload key's lock within {timeout}s")
+        await asyncio.sleep(0.02)
+
+
 @pytest_asyncio.fixture(loop_scope="session")
 async def submission(postgres_store):
     partition = "queue-admission"
@@ -335,6 +351,80 @@ async def test_a_delete_takes_a_freed_fence_instead_of_handing_it_to_a_waiting_r
         take_over_finished_task=True,
     )
     assert (fence.kind, fence.holder_id) == (FileFenceKind.DELETE, "file-delete")
+
+
+async def test_a_supersede_waits_for_an_enqueue_of_the_same_upload_key(postgres_store, submission, monkeypatch):
+    # The sweep can't see a job still being enqueued. So the supersession that
+    # records a key for deletion waits for an enqueue of that key, and the
+    # sweep then finds its job and keeps the object.
+    repository = postgres_store.job_repo
+    shared_key = _upload_key("shared-while-in-flight")
+    superseded = submission.model_copy(update={"object_key": shared_key})
+    await repository.enqueue(superseded, default_quota=-1)
+    other_user = await _create_user(postgres_store, file_quota=-1)
+    in_flight = superseded.model_copy(
+        update={"id": "in-flight-same-key", "file_id": "other-file", "user_id": other_user}
+    )
+    replacement = superseded.model_copy(
+        update={"id": "supersedes-in-flight-key", "object_key": _upload_key("supersedes-in-flight-key")}
+    )
+
+    entered, proceed = asyncio.Event(), asyncio.Event()
+    reserve = repository._user_repo.try_reserve_file_slot
+
+    async def reserve_after_pause(user_id, reservation_id, **kwargs):
+        if reservation_id == in_flight.id:
+            entered.set()
+            await proceed.wait()
+        return await reserve(user_id, reservation_id, **kwargs)
+
+    monkeypatch.setattr(repository._user_repo, "try_reserve_file_slot", reserve_after_pause)
+    tasks = [asyncio.create_task(repository.enqueue(in_flight, default_quota=-1))]
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        tasks.append(asyncio.create_task(repository.enqueue(replacement, default_quota=-1, replace=True)))
+        await _wait_for_upload_key_lock_waiter(postgres_store)
+    finally:
+        proceed.set()
+        await asyncio.wait_for(asyncio.gather(*tasks), timeout=10)
+
+    assert await postgres_store.pool.fetchval("SELECT object_key FROM queue_superseded_uploads") == shared_key
+    assert await repository.claim_superseded_uploads(limit=10, source_prefix=_SOURCE_PREFIX) == []
+
+
+async def test_an_enqueue_of_a_key_being_recorded_for_deletion_waits_and_is_refused(
+    postgres_store, submission, monkeypatch
+):
+    repository = postgres_store.job_repo
+    superseded = submission.model_copy(update={"object_key": _upload_key("being-recorded")})
+    await repository.enqueue(superseded, default_quota=-1)
+    replacement = superseded.model_copy(update={"id": "records-the-key", "object_key": _upload_key("records-the-key")})
+    other_user = await _create_user(postgres_store, file_quota=-1)
+    reuse = superseded.model_copy(update={"id": "reuses-the-key", "file_id": "other-file", "user_id": other_user})
+
+    entered, proceed = asyncio.Event(), asyncio.Event()
+    transfer = repository._user_repo.transfer_replacement_file_slot
+
+    async def transfer_after_pause(*args, **kwargs):
+        # Called once the supersede has recorded the key, before it commits.
+        entered.set()
+        await proceed.wait()
+        return await transfer(*args, **kwargs)
+
+    monkeypatch.setattr(repository._user_repo, "transfer_replacement_file_slot", transfer_after_pause)
+    tasks = [asyncio.create_task(repository.enqueue(replacement, default_quota=-1, replace=True))]
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        tasks.append(asyncio.create_task(repository.enqueue(reuse, default_quota=-1)))
+        await _wait_for_upload_key_lock_waiter(postgres_store)
+    finally:
+        proceed.set()
+        results = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=10)
+
+    assert results[0].id == replacement.id
+    assert isinstance(results[1], ConflictError)
+    assert "INDEXING_UPLOAD_CLEANUP_PENDING" in str(results[1])
+    assert await repository.get_job(reuse.id) is None
 
 
 async def test_failed_replacement_never_journals_its_predecessor(postgres_store, submission):
