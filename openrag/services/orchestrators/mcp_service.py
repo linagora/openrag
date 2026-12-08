@@ -39,7 +39,13 @@ from core.indexing.validators import (
 )
 from core.models.document import Document
 from core.utils import object_keys
-from core.utils.consts import is_internal_metadata_key, is_reserved_partition_name, strip_protected_metadata
+from core.utils.consts import (
+    STORE_METADATA_KEYS,
+    is_internal_metadata_key,
+    is_reserved_partition_name,
+    strip_protected_metadata,
+    without_store_keys,
+)
 from core.utils.exceptions import ConflictError, ValidationError, indexing_worker_may_be_running
 from core.utils.logging import get_logger
 from core.utils.partition_limits import max_partitions_for_user
@@ -282,7 +288,7 @@ class MCPService:
     ) -> dict[str, Any]:
         self._enforce_partition_access(partition, allowed_partitions)
         files = await self._partitions.list_files(partition, limit=limit)
-        return {"partition": partition, "count": len(files), "files": files}
+        return {"partition": partition, "count": len(files), "files": [without_store_keys(f) for f in files]}
 
     async def get_file_info(
         self,
@@ -400,7 +406,7 @@ class MCPService:
                 scored.append((best, f))
 
         scored.sort(key=lambda x: x[0], reverse=True)
-        results = [{"score": round(ratio, 4), **f} for ratio, f in scored[:limit]]
+        results = [{"score": round(ratio, 4), **without_store_keys(f)} for ratio, f in scored[:limit]]
         return {"query": query, "count": len(results), "files": results}
 
     # ------------------------------------------------------------------
@@ -466,7 +472,7 @@ class MCPService:
         return {
             "chunk_id": chunk_id,
             "page_content": chunk["page_content"],
-            "metadata": chunk["metadata"],
+            "metadata": without_store_keys(chunk["metadata"]),
         }
 
     # ------------------------------------------------------------------
@@ -754,5 +760,8 @@ def _public_chunk_metadata(row: dict[str, Any], *, exclude: tuple[str, ...]) -> 
     return {
         key: value
         for key, value in row.items()
-        if key not in exclude and not is_vector_field_key(key) and not is_internal_metadata_key(key)
+        if key not in exclude
+        and key not in STORE_METADATA_KEYS
+        and not is_vector_field_key(key)
+        and not is_internal_metadata_key(key)
     }

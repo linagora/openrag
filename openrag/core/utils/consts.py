@@ -38,6 +38,16 @@ def strip_internal_metadata(row: dict) -> dict:
     return {key: value for key, value in row.items() if not is_internal_metadata_key(key)}
 
 
+# Where the upload store keeps a file: the server's to act on, never shown to a
+# client, which gets the file through ``/static`` (a source's ``file_url``).
+STORE_METADATA_KEYS: frozenset[str] = frozenset({"object_key"})
+
+
+def without_store_keys(metadata: dict) -> dict:
+    """``metadata`` as a client sees it: without :data:`STORE_METADATA_KEYS`."""
+    return {key: value for key, value in metadata.items() if key not in STORE_METADATA_KEYS}
+
+
 # Catalog/store-managed fields a caller must never be able to spoof through the
 # free-form metadata dict on a write path. ``object_key`` and ``source`` are the
 # load-bearing ones: they name the upload ``GET /static/{extract_id}`` serves and

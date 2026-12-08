@@ -538,6 +538,24 @@ async def test_get_chunk_by_id_allows_in_scope(allowed):
     assert out["page_content"] == "x"
 
 
+@pytest.mark.asyncio
+async def test_no_read_shows_where_a_file_is_stored():
+    stored = {"object_key": "legacy/a.pdf", "source": "/d/a.pdf"}
+    row = {"file_id": "f1", "filename": "a.pdf", "partition": "a", **stored}
+    service = _service(
+        partitions=FakePartitions(files={"a": [row]}),
+        conversion=FakeConversion(chunk={"page_content": "x", "metadata": {"partition": "a", **stored}}),
+    )
+
+    (listed,) = (await service.list_files(partition="a", allowed_partitions=["a"]))["files"]
+    (found,) = (await service.fuzzy_search_files(query="a.pdf", partition="a", allowed_partitions=["a"]))["files"]
+    chunk = await service.get_chunk_by_id(chunk_id="9", allowed_partitions=["a"])
+
+    for metadata in (listed, found, chunk["metadata"]):
+        assert "object_key" not in metadata
+        assert metadata["source"] == "/d/a.pdf"
+
+
 # ---------------------------------------------------------------------------
 # Write operations + editor ACL
 # ---------------------------------------------------------------------------

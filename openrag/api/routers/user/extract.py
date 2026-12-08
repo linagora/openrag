@@ -8,6 +8,7 @@ in a partition the caller cannot read answers the same 404 as a missing one.
 """
 
 from api.dependencies.auth import current_user_or_admin_partitions_list
+from core.utils.consts import without_store_keys
 from core.utils.logging import get_logger
 from di.providers import get_conversion_service
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -77,5 +78,5 @@ async def get_extract(
 
     return JSONResponse(
         status_code=status.HTTP_200_OK,
-        content={"page_content": chunk["page_content"], "metadata": chunk["metadata"]},
+        content={"page_content": chunk["page_content"], "metadata": without_store_keys(chunk["metadata"])},
     )
