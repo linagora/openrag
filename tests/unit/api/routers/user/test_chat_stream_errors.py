@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from api.dependencies import model_limits, token_budget
 from api.dependencies.auth import current_user, current_user_or_admin_partitions_list
 from api.error_handlers import register_error_handlers
 from api.routers.user import chat
@@ -21,12 +22,12 @@ from core.utils.exceptions import (
     OpenRAGError,
     VDBSearchError,
 )
-from di.providers import get_config, get_partition_service, get_query_service
+from di.providers import get_chat_service, get_config, get_partition_service
 from fastapi import FastAPI
 from loguru import logger
 
 
-class FailingQueryService:
+class FailingChatService:
     def __init__(self, exc: Exception) -> None:
         self.exc = exc
 
@@ -119,8 +120,8 @@ async def test_streamed_failure_sends_the_client_a_safe_error_event(
 async def _stream_failing_with(exc: Exception, log_message: str, async_client_factory, monkeypatch):
     """Stream a chat whose service raises ``exc``: the (level, has traceback) of
     each record whose message contains ``log_message``, and the response."""
-    monkeypatch.setattr(chat, "get_num_tokens", lambda: lambda text: len(text.split()))
-    monkeypatch.setattr(chat, "_max_model_tokens_by_name", {})
+    monkeypatch.setattr(token_budget, "get_num_tokens", lambda: lambda text: len(text.split()))
+    monkeypatch.setattr(model_limits, "_max_model_tokens_by_name", {})
     settings = Settings()
     settings.models.llm["default"] = ModelEndpointConfig(
         endpoint="http://llm:8000/v1", extra={LLM_CONTEXT_SIZE_KEY: 16384}
@@ -130,7 +131,7 @@ async def _stream_failing_with(exc: Exception, log_message: str, async_client_fa
     app.include_router(chat.router, prefix="/v1")
     app.dependency_overrides[current_user] = lambda: {"id": 2, "is_admin": False}
     app.dependency_overrides[current_user_or_admin_partitions_list] = lambda: ["p"]
-    app.dependency_overrides[get_query_service] = lambda: FailingQueryService(exc)
+    app.dependency_overrides[get_chat_service] = lambda: FailingChatService(exc)
     app.dependency_overrides[get_partition_service] = FakePartitionService
     app.dependency_overrides[get_config] = lambda: settings
 

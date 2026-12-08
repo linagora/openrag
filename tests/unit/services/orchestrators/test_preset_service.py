@@ -15,7 +15,6 @@ _VALID_IDX_CONFIG = {
 }
 
 _VALID_RET_CONFIG = {
-    "type": "single",
     "top_k": 50,
     "top_n": 10,
     "enable_reranker": True,
@@ -160,13 +159,23 @@ async def test_list_presets_defaults_to_zero_when_unused():
 
 
 @pytest.mark.asyncio
-async def test_seed_defaults_inserts_six_presets_when_empty():
+async def test_seed_defaults_inserts_four_presets_when_empty():
     repo = _FakePresetRepo()
     svc = _make_service(repo)
     await svc.seed_defaults()
 
     upserts = [c for c in repo.calls if c[0] == "upsert"]
-    assert len(upserts) == 6  # 3 indexation + 3 retrieval
+    assert len(upserts) == 4  # 3 indexation + 1 retrieval
+
+
+@pytest.mark.asyncio
+async def test_seeded_retrieval_preset_has_no_retriever_type():
+    repo = _FakePresetRepo()
+    await _make_service(repo).seed_defaults()
+
+    retrieval = {name: row["config"] for (name, kind), row in repo._store.items() if kind == "retrieval"}
+    assert list(retrieval) == ["default"]
+    assert "type" not in retrieval["default"]
 
 
 @pytest.mark.asyncio
@@ -511,6 +520,28 @@ async def test_create_preset_inserts_and_returns_row():
     assert any(c[0] == "upsert" for c in repo.calls)
 
 
+# The fields of the removed multiQuery and HyDE retrievers, which migration
+# d9e2e59a7a4e strips from the stored presets.
+_REMOVED_RETRIEVER_FIELDS = {
+    "type": "hyde",
+    "llm": "some-llm",
+    "hyde_prompt_name": "my-hyde",
+    "multi_query_prompt_name": "my-multi-query",
+}
+
+
+@pytest.mark.asyncio
+async def test_create_preset_drops_the_removed_retriever_fields():
+    # Accepted, as before, but not stored: they would come back after the migration.
+    repo = _FakePresetRepo()
+    svc = _make_service(repo)
+
+    result = await svc.create_preset("legacy", "retrieval", {**_VALID_RET_CONFIG, **_REMOVED_RETRIEVER_FIELDS})
+
+    assert repo._store[("legacy", "retrieval")]["config"] == _VALID_RET_CONFIG
+    assert result["config"] == _VALID_RET_CONFIG
+
+
 # ------------------------------------------------------------------
 # get_preset
 # ------------------------------------------------------------------
@@ -605,6 +636,17 @@ async def test_update_preset_rejects_invalid_new_config():
 
     with pytest.raises(ValidationError, match="Invalid retrieval preset config"):
         await svc.update_preset("default", "retrieval", config={"top_k": -1})
+
+
+@pytest.mark.asyncio
+async def test_update_preset_drops_the_removed_retriever_fields():
+    repo = _FakePresetRepo(rows=[_make_row("default", "retrieval", _VALID_RET_CONFIG)])
+    svc = _make_service(repo)
+
+    await svc.update_preset("default", "retrieval", config={"top_k": 20, **_REMOVED_RETRIEVER_FIELDS})
+
+    # Only what the request set, validated: no defaults filled in.
+    assert repo._store[("default", "retrieval")]["config"] == {"top_k": 20}
 
 
 # ------------------------------------------------------------------
