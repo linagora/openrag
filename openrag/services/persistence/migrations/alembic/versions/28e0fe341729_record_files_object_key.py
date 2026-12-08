@@ -34,7 +34,7 @@ doesn't protect the key can't be given one through a metadata update and act
 on it once upgraded again: the upgrade then fills it in from ``source`` anew.
 
 Revision ID: 28e0fe341729
-Revises: d9e2e59a7a4e
+Revises: ab304ea03541
 Create Date: 2026-12-07
 """
 
@@ -46,7 +46,7 @@ from alembic import op
 from schema_helpers import table_exists
 
 revision: str = "28e0fe341729"
-down_revision: str | Sequence[str] | None = "d9e2e59a7a4e"
+down_revision: str | Sequence[str] | None = "ab304ea03541"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

@@ -102,7 +102,7 @@ async def store_upload(
     the stored file itself.
 
     The object carries no metadata: the catalog keeps the filename (decision
-    D15 in ``docs/indexing_refactor_decisions.md``).
+    D17 in ``docs/indexing_refactor_decisions.md``).
 
     Refused before the body is read: a missing filename, and a partition or
     file id no key can hold (400). Over the size cap, 413, and the store keeps

@@ -178,14 +178,20 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Rejected:** `source` alone, read back as a key by each process (this PR's first version): a path ties the catalog to a mount, and every store would have to keep reading old forms for good.
 - **Impact:** the migration's downgrade removes `object_key` from every row: the previous release doesn't protect it, and a value set there through a metadata update must not be acted on after an upgrade. The reference check matches a row by `object_key`, or by `source` for a row without one, so a row a previous release wrote still keeps its original.
 
-## D15. No filename on the stored object
+## D15. A superseded replacement's staged upload is deleted by a sweep in the API process, only with `FILE_FENCES=postgres`
 
-**#1429**, `store_upload` (`api/dependencies/files.py`). Status: taken.
+**#1431** (step 3b), `queue_superseded_uploads` (migration `ab304ea03541`), `services/workers/superseded_upload_cleanup.py` (#1521). Status: taken.
 
-- **Decision:** an upload is stored with no object metadata. Its filename stays in the catalog row, where the download reads the "Save as" name.
-- **Why:** the download looks the row up by partition and file id anyway, and with S3 a signed URL carries the name as a response parameter. Object metadata is capped at 640 bytes (D4): a long name, a non-ASCII one above all, would fail the upload with a 400 it doesn't get today. A rename through a metadata update would leave the object's copy stale.
-- **Rejected:** the filename as object metadata.
-- **Impact:** a bucket listing alone shows no names: the key holds the partition and file id (base64), the catalog the rest.
+- **Decision:**
+  - when a replace cancels older `QUEUED` replacements of the file (T11), the same transaction records each one's `object_key` in `queue_superseded_uploads`, unless the new job reuses that key, and drops each one's callback token, marking it `callback_done`: a superseded job never calls back. A retry of a superseded job still gets its record, whatever token it carries. A queue enqueue whose key still has a record is refused (409 `INDEXING_UPLOAD_CLEANUP_PENDING`), since the sweep may delete that object under it;
+  - the migration backfills the supersessions already written, keyed on `superseded_by`. Only a database that ran this branch's earlier revisions has any: nothing on `develop` writes `superseded_by`. A job whose successor staged the same key is left out;
+  - the API process runs a sweep every 30 s that leases up to 10 records (2 min lease, `SKIP LOCKED`), deletes each `originals/` or `uploads/` object (30 s per delete), and drops the record; a failed or timed-out delete retries once the lease expires. Other keys (`tmp/`, `legacy/`, a `.md` sidecar, a key that doesn't parse) are dropped without deleting anything. Ray workers build the container too, without `seed_users`, and start no sweep;
+  - a record isn't leased while its object is in use: an unfinished queue job has the same key, a catalog row was indexed by a queue job with that key (`indexed_by_job`, which only a queue commit writes), or a catalog row's `source` is the path an `originals/` or `uploads/` key names under the resolved `data_dir`. A `legacy/` record isn't held back by its path: nothing deletes its object, and a record kept would refuse later jobs of that key;
+  - `ix_queue_superseded_uploads_object_key` serves the enqueue check, and `ix_jobs_object_key` (partial, `lane IS NOT NULL`) the sweep's two job lookups, which both filter on the lane. Without them every enqueue scans the records and every sweep round scans `jobs`;
+  - the sweep starts only with `FILE_FENCES=postgres`, like every other deletion of originals (D11). Otherwise the records accumulate and the objects stay, as every original does then.
+- **Why:** the superseded job never runs, so no settle deletes its upload (D9), and its key exists nowhere else once job history is purged. Deleting inside the enqueue transaction would run before it commits, or lose the key if the delete fails.
+- **Rejected:** leaving the object to the orphan script (D13), which only knows `data_dir` uploads named like `make_unique_filename`, not object keys.
+- **Impact:** with `FILE_FENCES=ray`, superseded uploads stay on disk until the setting changes; the sweep then deletes the backlog.
 
 ## D16. `/static` streams through the store, with its own range handling
 
@@ -195,3 +201,12 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Why:** one code path for the filesystem and for an S3 store that can't presign, through the port. Starlette's `FileResponse` needs a path, which another store doesn't have.
 - **Rejected:** `FileResponse` on the filesystem only: two paths to test, and the route would build the path itself.
 - **Impact:** like `FileResponse`, a malformed `Range` is 400 and one past the end 416. Several ranges now get the whole file instead of a multipart body, which `FileResponse` sent cut short (HTTP allows it; media players ask for one range), and there is no `Last-Modified`. An `If-Range` gets the range only with the strong ETag served: a weak tag, a date (no `Last-Modified` to match) or a file without an ETag gets the whole file, as RFC 9110 requires. So a download paused before the upgrade, resumed with the `Last-Modified` date the previous release sent, starts over once; one paused after it resumes on its ETag, when the file has one. A release from before this route serves a file uploaded after it under its stored name (`<upload id>.pdf`).
+
+## D17. No filename on the stored object
+
+**#1429**, `store_upload` (`api/dependencies/files.py`). Status: taken.
+
+- **Decision:** an upload is stored with no object metadata. Its filename stays in the catalog row, where the download reads the "Save as" name.
+- **Why:** the download looks the row up by partition and file id anyway, and with S3 a signed URL carries the name as a response parameter. Object metadata is capped at 640 bytes (D4): a long name, a non-ASCII one above all, would fail the upload with a 400 it doesn't get today. A rename through a metadata update would leave the object's copy stale.
+- **Rejected:** the filename as object metadata.
+- **Impact:** a bucket listing alone shows no names: the key holds the partition and file id (base64), the catalog the rest.

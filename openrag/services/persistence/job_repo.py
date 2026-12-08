@@ -154,7 +154,7 @@ class PgJobRepository(JobRepository):
             raise ValueError("The unfinished-job limit must be positive.")
 
         payload = job.payload or {}
-        reserved_keys = {"callback_token", "callback_token_encrypted", "replace"}
+        reserved_keys = {"callback_token", "callback_token_encrypted", "callback_done", "replace"}
         if reserved_keys.intersection(payload):
             raise ValueError("Pass the callback token and replace flag as enqueue arguments.")
         # Compare the same JSON representation that asyncpg reads back.
@@ -167,7 +167,8 @@ class PgJobRepository(JobRepository):
             await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"indexing-enqueue:{job.id}")
             row = await conn.fetchrow(
                 f"""
-                SELECT {_COLUMNS}, payload, payload - 'callback_token_encrypted' = $2::jsonb AS same_payload
+                SELECT {_COLUMNS}, payload,
+                       payload - 'callback_token_encrypted' - 'callback_done' = $2::jsonb AS same_payload
                 FROM jobs WHERE id = $1
                 """,
                 job.id,
@@ -175,8 +176,12 @@ class PgJobRepository(JobRepository):
             )
             if row is not None:
                 existing = self._row_to_job(row)
-                encrypted = (existing.payload or {}).get("callback_token_encrypted")
-                same_token = encrypted is None and callback_token is None
+                stored = existing.payload or {}
+                encrypted = stored.get("callback_token_encrypted")
+                # Once no callback is left to send (``callback_done``), the
+                # server has dropped the token: the retry gets the job's
+                # record whatever token it carries.
+                same_token = bool(stored.get("callback_done")) or (encrypted is None and callback_token is None)
                 if encrypted is not None and cipher is not None:
                     try:
                         same_token = cipher.decrypt(encrypted.encode()).decode() == callback_token
@@ -235,6 +240,54 @@ class PgJobRepository(JobRepository):
                 extra = {"existing_task_id": fence.holder_id} if fence.kind is FileFenceKind.INDEX else {}
                 raise ConflictError("Another operation holds the file fence.", code=codes[fence.kind], **extra)
 
+            # The cleanup sweep deletes a recorded key once no unfinished job
+            # has it, and it can't see a job still being enqueued. So this
+            # enqueue and every supersession that records a key hold the key's
+            # lock until they commit: a record and a job of one key are then
+            # never both in flight, and whichever commits second sees the
+            # other. A replace locks the keys of the jobs it may supersede too,
+            # with its own, sorted: the file's unfinished jobs, since a running
+            # one can be requeued before the supersede. The file's fence, held
+            # above, keeps any new job of the file out until this commits.
+            object_keys = {job.object_key}
+            if replace:
+                object_keys.update(
+                    row["object_key"]
+                    for row in await conn.fetch(
+                        """
+                        SELECT object_key FROM jobs
+                         WHERE partition = $1 AND file_id = $2 AND lane IS NOT NULL
+                           AND status IN ('QUEUED', 'SERIALIZING') AND object_key IS NOT NULL
+                        """,
+                        job.partition,
+                        job.file_id,
+                    )
+                )
+            for object_key in sorted(object_keys):
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"indexing-upload-key:{object_key}"
+                )
+
+            # Upload keys identify a single staged revision. A different job
+            # cannot adopt a key that has already been handed off for deletion.
+            if await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM queue_superseded_uploads WHERE object_key = $1)", job.object_key
+            ):
+                raise ConflictError(
+                    "The staged upload has been superseded. Submit a new upload.",
+                    code="INDEXING_UPLOAD_CLEANUP_PENDING",
+                )
+
+            if replace:
+                file_exists = await conn.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM files WHERE partition_name = $1 AND file_id = $2)",
+                    job.partition,
+                    job.file_id,
+                )
+                await self._user_repo.lock_replacement_quota_users(
+                    conn, job.partition, job.file_id, job.user_id, default_quota, file_exists=file_exists
+                )
+
             if not replace:
                 grant = await self._user_repo.try_reserve_file_slot(
                     job.user_id, job.id, default_quota=default_quota, _connection=conn
@@ -262,6 +315,91 @@ class PgJobRepository(JobRepository):
                 job.max_attempts,
                 job.priority,
             )
+            if replace:
+                # T11. The spec puts 'superseded' in ``error_code``, which
+                # 3b-2's migration adds; until then it is in ``error_reason``.
+                # Nothing keys on it: ``superseded_by`` marks a superseded job.
+                # A committed job (``files.indexed_by_job`` is its id) back in
+                # QUEUED to finish what follows its commit is not superseded:
+                # it can only end COMPLETED (IDX_03B_SPEC I8, P10). It keeps
+                # the fence, and this replace gets it when that job ends. A
+                # superseded job never sends its callback: its token goes in
+                # the same statement and ``callback_done`` records that, so a
+                # retry of it still gets its record. The rest of its payload
+                # stays.
+                superseded = await conn.fetch(
+                    """
+                    UPDATE jobs
+                       SET status = 'CANCELLED', error_reason = 'superseded', superseded_by = $3,
+                           payload = (payload - 'callback_token_encrypted') || '{"callback_done": true}',
+                           completed_at = clock_timestamp(), updated_at = clock_timestamp()
+                     WHERE partition = $1 AND file_id = $2 AND lane IS NOT NULL
+                       AND status = 'QUEUED' AND id <> $3
+                       AND NOT EXISTS (
+                           SELECT 1 FROM files
+                            WHERE files.partition_name = jobs.partition AND files.file_id = jobs.file_id
+                              AND files.indexed_by_job = jobs.id
+                       )
+                    RETURNING id
+                    """,
+                    job.partition,
+                    job.file_id,
+                    job.id,
+                )
+                superseded_ids = [old_job["id"] for old_job in superseded]
+                if superseded_ids:
+                    await conn.execute(
+                        """
+                        INSERT INTO queue_superseded_uploads (job_id, object_key)
+                        SELECT id, object_key FROM jobs
+                         WHERE id = ANY($1::text[]) AND object_key IS NOT NULL AND object_key <> $2
+                        ON CONFLICT (job_id) DO NOTHING
+                        """,
+                        superseded_ids,
+                        job.object_key,
+                    )
+                shared_existing_slot = await conn.fetchval(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1 FROM jobs charged_job
+                        JOIN file_quota_reservations reservation ON reservation.id = charged_job.id
+                        WHERE charged_job.partition = $1 AND charged_job.file_id = $2
+                          AND charged_job.lane IS NOT NULL AND reservation.user_id = $3
+                    )
+                    """,
+                    job.partition,
+                    job.file_id,
+                    job.user_id,
+                )
+                if not superseded_ids and not file_exists and not shared_existing_slot:
+                    grant = await self._user_repo.try_reserve_file_slot(
+                        job.user_id, job.id, default_quota=default_quota, _connection=conn
+                    )
+                    if grant is FileSlotGrant.DENIED:
+                        raise AuthError("The user has reached their file quota.", code="FILE_QUOTA_EXCEEDED")
+                if superseded_ids:
+                    await conn.execute(
+                        """
+                        UPDATE file_fences SET holder_id = $3
+                         WHERE partition_name = $1 AND file_id = $2
+                           AND holder_kind = 'index' AND holder_id = ANY($4::text[])
+                        """,
+                        job.partition,
+                        job.file_id,
+                        job.id,
+                        superseded_ids,
+                    )
+                    grant = await self._user_repo.transfer_replacement_file_slot(
+                        conn,
+                        superseded_ids,
+                        job.id,
+                        job.user_id,
+                        default_quota,
+                        file_exists=file_exists,
+                        shared_existing_slot=shared_existing_slot,
+                    )
+                    if grant is FileSlotGrant.DENIED:
+                        raise AuthError("The user has reached their file quota.", code="FILE_QUOTA_EXCEEDED")
             return self._row_to_job(row).model_copy(update={"payload": None})
 
     async def upsert_job(self, job: IndexationJob) -> IndexationJob:
@@ -930,6 +1068,62 @@ class PgJobRepository(JobRepository):
             "SELECT COUNT(*)::int FROM jobs WHERE status <> ALL($1::text[]) AND created_at < $2",
             _TERMINAL_STATUSES,
             created_before,
+        )
+
+    async def claim_superseded_uploads(self, *, limit: int, source_prefix: str) -> list[tuple[str, str, datetime]]:
+        """Lease cleanup records without holding a transaction during object deletion.
+
+        A record is skipped while its object is in use: an unfinished queue
+        job reads the same key, a catalog row was indexed by a queue job that
+        had that key (only a queue job's commit writes ``indexed_by_job``, and
+        the lane filter keeps both lookups on ``ix_jobs_object_key``), or a
+        catalog row's ``source`` is the path an ``originals/`` or
+        ``uploads/`` key names under ``source_prefix`` (the resolved data
+        directory, with a trailing ``/``; ``source`` holds that absolute path
+        for an upload on ``fs``). A ``legacy/`` key isn't matched by path: the
+        sweep never deletes one, only drops its record, and a record kept
+        would refuse every later job of that key.
+        """
+        rows = await self.pool.fetch(
+            """
+            WITH due AS (
+                SELECT cleanup.job_id
+                  FROM queue_superseded_uploads cleanup
+                 WHERE cleanup.retry_at <= clock_timestamp()
+                   AND NOT EXISTS (
+                       SELECT 1 FROM jobs j
+                        WHERE j.object_key = cleanup.object_key AND j.lane IS NOT NULL
+                          AND j.status IN ('QUEUED', 'SERIALIZING')
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM jobs indexer
+                         JOIN files ON files.partition_name = indexer.partition
+                                   AND files.file_id = indexer.file_id
+                                   AND files.indexed_by_job = indexer.id
+                        WHERE indexer.object_key = cleanup.object_key AND indexer.lane IS NOT NULL
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM files
+                        WHERE file_metadata ->> 'source' = $2::text || cleanup.object_key
+                   )
+                 ORDER BY cleanup.retry_at, cleanup.job_id
+                 LIMIT $1 FOR UPDATE OF cleanup SKIP LOCKED
+            )
+            UPDATE queue_superseded_uploads cleanup
+               SET retry_at = clock_timestamp() + interval '2 minutes'
+              FROM due WHERE cleanup.job_id = due.job_id
+            RETURNING cleanup.job_id, cleanup.object_key, cleanup.retry_at
+            """,
+            limit,
+            source_prefix,
+        )
+        return [(row["job_id"], row["object_key"], row["retry_at"]) for row in rows]
+
+    async def complete_superseded_upload(self, *, job_id: str, lease: datetime) -> None:
+        await self.pool.execute(
+            "DELETE FROM queue_superseded_uploads WHERE job_id = $1 AND retry_at = $2",
+            job_id,
+            lease,
         )
 
     async def purge_terminal_jobs(self, *, older_than: datetime) -> int:

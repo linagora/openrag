@@ -20,7 +20,7 @@ from .test_users_managed_by_config_migration import _alembic_config
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")]
 
 REVISION = "28e0fe341729"
-PREVIOUS = "d9e2e59a7a4e"
+PREVIOUS = "ab304ea03541"
 DATA_DIR = Path("/srv/openrag/data")
 
 

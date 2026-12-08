@@ -353,11 +353,12 @@ _FILE_FENCE_KIND_CHECK = "holder_kind IN ({})".format(",".join(f"'{kind.value}'"
 # advisory lock, because the process that takes an indexing fence (the API at
 # admission) is not the one that releases it (whatever settles the task).
 #
-# ``expires_at`` is the last resort for a holder that died; an indexing fence
-# whose ``jobs`` row is terminal is free before that. The catalog write checks
-# the fence in its own transaction (``PgDocumentRepository``), so an operation
-# that lost it never makes a file visible. Deleting the partition drops its
-# fences, as it does its content claims.
+# ``expires_at`` is the last resort for a holder that died. An unfinished
+# Postgres queue job keeps its indexing fence beyond expiry until the job is
+# settled, while Ray holders still rely on expiry. A terminal indexing job is
+# free before expiry. The catalog write checks the fence in its own transaction
+# (``PgDocumentRepository``), so an operation that lost it never makes a file
+# visible. Deleting the partition drops its fences, as it does its content claims.
 file_fences = Table(
     "file_fences",
     metadata,
@@ -373,6 +374,19 @@ file_fences = Table(
     Column("acquired_at", DateTime(timezone=True), server_default=text("now()"), nullable=False),
     Column("expires_at", DateTime(timezone=True), nullable=False),
     CheckConstraint(_FILE_FENCE_KIND_CHECK, name="ck_file_fences_holder_kind"),
+)
+
+
+queue_superseded_uploads = Table(
+    "queue_superseded_uploads",
+    metadata,
+    # The cleanup survives job history retention.
+    Column("job_id", Text, primary_key=True),
+    Column("object_key", Text, nullable=False),
+    Column("retry_at", DateTime(timezone=True), nullable=False, server_default=text("now()")),
+    Index("ix_queue_superseded_uploads_due", "retry_at", "job_id"),
+    # Every queue enqueue checks its key here.
+    Index("ix_queue_superseded_uploads_object_key", "object_key"),
 )
 
 
@@ -470,6 +484,13 @@ jobs = Table(
     Index("ix_jobs_settled_at", text("COALESCE(completed_at, created_at)")),
     # Incident lookups start from a file, not a task id.
     Index("ix_jobs_partition_file_id", "partition", "file_id"),
+    # The superseded-upload sweep looks up queue jobs by their staged upload.
+    # Ray rows are left out: most have no key, the rest a legacy one.
+    Index(
+        "ix_jobs_object_key",
+        "object_key",
+        postgresql_where=text("lane IS NOT NULL"),
+    ),
     CheckConstraint(
         "stage_tracking_version IS NULL OR stage_tracking_version IN (0, 1)",
         name="ck_jobs_stage_tracking_version",
