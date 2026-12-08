@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
+from core.models.catalog import FileFenceKind
 from core.utils.exceptions import ConflictError, FileFenceLostError, PartitionNotFoundError
 from services.workers.dispatcher import WorkerDispatcher
 
@@ -119,7 +120,8 @@ async def test_a_file_deleted_while_it_was_indexing_is_not_written_back(store):
     assert await store.file_fence_repo.get(partition=PARTITION, file_id=FILE_ID) is None
 
 
-async def test_an_upload_during_a_delete_is_refused(store):
+@pytest.mark.parametrize("replace", [False, True])
+async def test_an_upload_or_a_replace_during_a_delete_is_refused(store, replace):
     delete_started = asyncio.Event()
     finish_delete = asyncio.Event()
     deleting, _ = _dispatcher(store)
@@ -137,13 +139,30 @@ async def test_an_upload_during_a_delete_is_refused(store):
 
     try:
         with pytest.raises(ConflictError) as caught:
-            await _upload(uploading, replace=False)
+            await _upload(uploading, replace=replace)
     finally:
         finish_delete.set()
         await delete
 
     assert caught.value.code == "DOCUMENT_DELETE_IN_PROGRESS"
     uploading_pool.submit.remote.assert_not_awaited()
+
+
+@pytest.mark.parametrize("kind", [FileFenceKind.INDEX, FileFenceKind.DELETE])
+async def test_an_upload_takes_the_file_once_a_dead_holders_lease_ends(store, kind):
+    # A process that dies stops renewing its fence: the lease runs out (0 s here).
+    await store.file_fence_repo.acquire(
+        partition=PARTITION, file_id=FILE_ID, kind=kind, holder_id="dead-holder", ttl_seconds=0
+    )
+    dispatcher, pool = _dispatcher(store)
+
+    task_id = await _upload(dispatcher, replace=False)
+
+    pool.submit.remote.assert_awaited_once()
+    # Were the dead holder to come back, it could no longer write.
+    with pytest.raises(FileFenceLostError):
+        await _commit_as_worker(store, "dead-holder")
+    assert await _commit_as_worker(store, task_id) is True
 
 
 async def test_a_file_is_free_again_once_the_worker_releases_it(store):
