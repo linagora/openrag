@@ -154,7 +154,7 @@ class PgJobRepository(JobRepository):
             raise ValueError("The unfinished-job limit must be positive.")
 
         payload = job.payload or {}
-        reserved_keys = {"callback_token", "callback_token_encrypted", "replace"}
+        reserved_keys = {"callback_token", "callback_token_encrypted", "callback_done", "replace"}
         if reserved_keys.intersection(payload):
             raise ValueError("Pass the callback token and replace flag as enqueue arguments.")
         # Compare the same JSON representation that asyncpg reads back.
@@ -167,7 +167,8 @@ class PgJobRepository(JobRepository):
             await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"indexing-enqueue:{job.id}")
             row = await conn.fetchrow(
                 f"""
-                SELECT {_COLUMNS}, payload, payload - 'callback_token_encrypted' = $2::jsonb AS same_payload
+                SELECT {_COLUMNS}, payload,
+                       payload - 'callback_token_encrypted' - 'callback_done' = $2::jsonb AS same_payload
                 FROM jobs WHERE id = $1
                 """,
                 job.id,
@@ -175,8 +176,12 @@ class PgJobRepository(JobRepository):
             )
             if row is not None:
                 existing = self._row_to_job(row)
-                encrypted = (existing.payload or {}).get("callback_token_encrypted")
-                same_token = encrypted is None and callback_token is None
+                stored = existing.payload or {}
+                encrypted = stored.get("callback_token_encrypted")
+                # Once no callback is left to send (``callback_done``), the
+                # server has dropped the token: the retry gets the job's
+                # record whatever token it carries.
+                same_token = bool(stored.get("callback_done")) or (encrypted is None and callback_token is None)
                 if encrypted is not None and cipher is not None:
                     try:
                         same_token = cipher.decrypt(encrypted.encode()).decode() == callback_token
@@ -318,13 +323,15 @@ class PgJobRepository(JobRepository):
                 # QUEUED to finish what follows its commit is not superseded:
                 # it can only end COMPLETED (IDX_03B_SPEC I8, P10). It keeps
                 # the fence, and this replace gets it when that job ends. A
-                # superseded job never sends its callback, so its token goes
-                # in the same statement; the rest of its payload stays.
+                # superseded job never sends its callback: its token goes in
+                # the same statement and ``callback_done`` records that, so a
+                # retry of it still gets its record. The rest of its payload
+                # stays.
                 superseded = await conn.fetch(
                     """
                     UPDATE jobs
                        SET status = 'CANCELLED', error_reason = 'superseded', superseded_by = $3,
-                           payload = payload - 'callback_token_encrypted',
+                           payload = (payload - 'callback_token_encrypted') || '{"callback_done": true}',
                            completed_at = clock_timestamp(), updated_at = clock_timestamp()
                      WHERE partition = $1 AND file_id = $2 AND lane IS NOT NULL
                        AND status = 'QUEUED' AND id <> $3
