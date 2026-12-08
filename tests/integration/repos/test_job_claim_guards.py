@@ -3,9 +3,12 @@ and the enqueue and heartbeat edges a claim depends on."""
 
 import asyncio
 
+import asyncpg
 import pytest
 from core.models.catalog import IndexationJob
 from core.utils.exceptions import OpenRAGError
+from services.persistence.connection import _init_connection
+from services.persistence.job_repo import PgJobRepository
 
 from .test_file_fences import _wait_until_blocked_by
 from .test_file_quota_reservations import _create_user
@@ -148,3 +151,46 @@ async def test_a_job_is_never_dated_before_its_partition(postgres_store):
         job.id,
     )
     assert await _claim(postgres_store) == [job.id]
+
+
+async def test_heartbeat_renews_a_cancelled_job_under_a_repeatable_read_default(postgres_store, test_rdb_config):
+    # A server or role whose default isolation is REPEATABLE READ: the
+    # heartbeat's FOR UPDATE then waits on a concurrent cancel, and must
+    # re-read the row instead of failing with a serialization error.
+    user_id = await _create_user(postgres_store, file_quota=-1)
+    queued = await _enqueue(postgres_store, partition="guard-rr", file_id="rr-file", user_id=user_id)
+    [claimed] = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="rr-worker", lease_seconds=90)
+    assert claimed.id == queued.id
+    rr_pool = await asyncpg.create_pool(
+        host=test_rdb_config.host,
+        port=test_rdb_config.port,
+        user=test_rdb_config.user,
+        password=test_rdb_config.password,
+        database=test_rdb_config.database,
+        min_size=1,
+        max_size=1,
+        init=_init_connection,
+        server_settings={"default_transaction_isolation": "repeatable read"},
+    )
+    try:
+        rr_repo = PgJobRepository(lambda: rr_pool)
+        async with postgres_store.pool.acquire() as canceller:
+            cancel = canceller.transaction()
+            await cancel.start()
+            await canceller.execute("UPDATE jobs SET cancel_requested = true WHERE id = $1", claimed.id)
+            heartbeat = asyncio.create_task(
+                rr_repo.heartbeat_jobs(claims=[(claimed.id, claimed.attempt)], owner="rr-worker", lease_seconds=90)
+            )
+            try:
+                await _wait_until_blocked_by(postgres_store, canceller)
+            finally:
+                await cancel.commit()
+            assert await asyncio.wait_for(heartbeat, timeout=10) == {claimed.id: True}
+    finally:
+        await rr_pool.close()
+
+
+@pytest.mark.parametrize("lease_seconds", [0, -1])
+async def test_heartbeat_refuses_a_lease_that_is_not_positive(postgres_store, lease_seconds):
+    with pytest.raises(ValueError, match="lease_seconds must be positive"):
+        await postgres_store.job_repo.heartbeat_jobs(claims=[("any", 1)], owner="w", lease_seconds=lease_seconds)

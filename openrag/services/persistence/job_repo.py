@@ -418,7 +418,9 @@ class PgJobRepository(JobRepository):
             raise ValueError("Queue claim lease_seconds must be positive.")
         if limit <= 0 or not lanes:
             return []
-        async with self.pool.acquire() as connection, connection.transaction():
+        # Each statement needs a fresh snapshot: the holder re-check, the fence
+        # existence check after the creation lock, the refill's running counts.
+        async with self.pool.acquire() as connection, connection.transaction(isolation="read_committed"):
             await connection.execute("SET LOCAL jit = off")
             claimed: list[IndexationJob] = []
             selected_counts: dict[int | None, int] = {}
@@ -789,48 +791,54 @@ class PgJobRepository(JobRepository):
     async def heartbeat_jobs(
         self, *, claims: Sequence[tuple[str, int]], owner: str, lease_seconds: int
     ) -> dict[str, bool]:
+        if lease_seconds <= 0:
+            raise ValueError("Queue heartbeat lease_seconds must be positive.")
         if not claims:
             return {}
         task_ids, attempts = (list(column) for column in zip(*claims, strict=True))
-        rows = await self.pool.fetch(
-            """
-            WITH requested AS MATERIALIZED (
-                SELECT DISTINCT id, attempt
-                  FROM unnest($1::text[], $2::integer[]) AS claim(id, attempt)
-            ),
-            locked AS MATERIALIZED (
-                SELECT j.id, j.attempt, j.lease_expires_at
-                  FROM jobs j
-                  JOIN requested r ON r.id = j.id AND r.attempt = j.attempt
-                 WHERE j.lease_owner = $3 AND j.lane IS NOT NULL AND j.status = 'SERIALIZING'
-                   AND j.lease_expires_at > statement_timestamp()
-                 ORDER BY j.id
-                 FOR UPDATE OF j
-            ),
-            grant_time AS MATERIALIZED (
-                -- Consume every locked row before reading the wall clock.
-                SELECT CASE WHEN count(*) > 0 THEN clock_timestamp() END AS checked_at FROM locked
-            ),
-            live AS MATERIALIZED (
-                SELECT locked.id, grant_time.checked_at
-                  FROM locked CROSS JOIN grant_time
-                 WHERE locked.lease_expires_at > grant_time.checked_at
-            ),
-            renewed AS (
-                UPDATE jobs j
-                   SET lease_expires_at = live.checked_at + make_interval(secs => $4),
-                       heartbeat_at = live.checked_at, updated_at = live.checked_at
-                  FROM live
-                 WHERE j.id = live.id
-                RETURNING j.id, j.cancel_requested
+        # READ COMMITTED, whatever the server's default: the FOR UPDATE below
+        # re-reads a row a concurrent cancel changed, where REPEATABLE READ
+        # would fail the heartbeat with a serialization error.
+        async with self.pool.acquire() as connection, connection.transaction(isolation="read_committed"):
+            rows = await connection.fetch(
+                """
+                WITH requested AS MATERIALIZED (
+                    SELECT DISTINCT id, attempt
+                      FROM unnest($1::text[], $2::integer[]) AS claim(id, attempt)
+                ),
+                locked AS MATERIALIZED (
+                    SELECT j.id, j.attempt, j.lease_expires_at
+                      FROM jobs j
+                      JOIN requested r ON r.id = j.id AND r.attempt = j.attempt
+                     WHERE j.lease_owner = $3 AND j.lane IS NOT NULL AND j.status = 'SERIALIZING'
+                       AND j.lease_expires_at > statement_timestamp()
+                     ORDER BY j.id
+                     FOR UPDATE OF j
+                ),
+                grant_time AS MATERIALIZED (
+                    -- Consume every locked row before reading the wall clock.
+                    SELECT CASE WHEN count(*) > 0 THEN clock_timestamp() END AS checked_at FROM locked
+                ),
+                live AS MATERIALIZED (
+                    SELECT locked.id, grant_time.checked_at
+                      FROM locked CROSS JOIN grant_time
+                     WHERE locked.lease_expires_at > grant_time.checked_at
+                ),
+                renewed AS (
+                    UPDATE jobs j
+                       SET lease_expires_at = live.checked_at + make_interval(secs => $4),
+                           heartbeat_at = live.checked_at, updated_at = live.checked_at
+                      FROM live
+                     WHERE j.id = live.id
+                    RETURNING j.id, j.cancel_requested
+                )
+                SELECT id, cancel_requested FROM renewed
+                """,
+                task_ids,
+                attempts,
+                owner,
+                lease_seconds,
             )
-            SELECT id, cancel_requested FROM renewed
-            """,
-            task_ids,
-            attempts,
-            owner,
-            lease_seconds,
-        )
         return {row["id"]: row["cancel_requested"] for row in rows}
 
     async def upsert_job(self, job: IndexationJob) -> IndexationJob:
