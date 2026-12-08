@@ -7,9 +7,37 @@ answering model see.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from core.utils.logging import get_logger
 
+if TYPE_CHECKING:
+    from core.config.root import Settings
+
 logger = get_logger()
+
+#: The depth used when ``rag.chat_history_depth`` is below 1: ``messages[-0:]``
+#: would keep the whole history, the opposite of what the depth limits.
+DEFAULT_CHAT_HISTORY_DEPTH = 4
+
+
+def chat_history_depth(config: Settings, partitions: list[str] | None) -> int:
+    """How many of a conversation's last messages a request to *partitions* uses.
+
+    A partition's own ``chat_history_depth`` wins over ``rag.chat_history_depth``;
+    a request to several takes the largest. ``all`` (``openrag-all``) has no
+    owning partition, so it takes the global one.
+    """
+    if partitions and "all" not in partitions:
+        explicit = [
+            cfg.chat_history_depth
+            for name in partitions
+            if (cfg := config.partitions.get(name)) is not None and cfg.chat_history_depth > 0
+        ]
+        if explicit:
+            return max(explicit)
+    depth = config.rag.chat_history_depth
+    return depth if depth >= 1 else DEFAULT_CHAT_HISTORY_DEPTH
 
 
 def history_window(messages: list[dict], depth: int) -> list[dict]:
@@ -27,6 +55,19 @@ def history_window(messages: list[dict], depth: int) -> list[dict]:
     while start < len(messages) and messages[start].get("role") == "tool":
         start += 1
     return messages[start:]
+
+
+def sent_history(messages: list[dict], depth: int) -> list[dict]:
+    """What the model is sent of *messages*: the client's pinned leading system prompt, then the window.
+
+    The rest of a long conversation is never sent, so it must not count
+    against the model's window either.
+    """
+    window = history_window(messages, depth)
+    pinned = 0
+    while pinned < len(messages) and messages[pinned].get("role") == "system":
+        pinned += 1
+    return messages[: min(pinned, len(messages) - len(window))] + window
 
 
 def latest_user_query(messages: list[dict]) -> str:
@@ -113,4 +154,12 @@ def sanitize_messages(messages: list[dict]) -> list[dict]:
     return result
 
 
-__all__ = ["history_window", "latest_user_query", "sanitize_messages", "split_leading_system_prompt"]
+__all__ = [
+    "DEFAULT_CHAT_HISTORY_DEPTH",
+    "chat_history_depth",
+    "history_window",
+    "latest_user_query",
+    "sanitize_messages",
+    "sent_history",
+    "split_leading_system_prompt",
+]

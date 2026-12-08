@@ -38,7 +38,13 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from core.chat.agent_trace import AgentTrace
 from core.chat.budget import fit_prompt
-from core.chat.history import history_window, latest_user_query, split_leading_system_prompt
+from core.chat.history import (
+    DEFAULT_CHAT_HISTORY_DEPTH,
+    chat_history_depth,
+    history_window,
+    latest_user_query,
+    split_leading_system_prompt,
+)
 from core.chat.routing import Route, resolve_route
 from core.chat.scope import Scope
 from core.models.chat import ChatOptions, RagMode
@@ -92,7 +98,7 @@ class ChatService:
 
     #: Used when the global ``rag.chat_history_depth`` config is < 1 — see
     #: PartitionService._CHAT_HISTORY_DEPTH_DEFAULT for the matching partition-side clamp.
-    _CHAT_HISTORY_DEPTH_DEFAULT = 4
+    _CHAT_HISTORY_DEPTH_DEFAULT = DEFAULT_CHAT_HISTORY_DEPTH
 
     def __init__(
         self,
@@ -133,48 +139,17 @@ class ChatService:
         # ``config.partitions`` and refreshed on every preset change) can be
         # read at request time, not snapshotted once at startup.
         self._config = config
-        # RAGConfig.chat_history_depth carries no lower bound, so a deployment may
-        # configure it to 0 (or negative). Left unclamped, messages[-0:] would keep
-        # the *entire* history instead of none — the opposite of what this depth
-        # is meant to limit. Clamp here rather than reject at config-load time so a
-        # misconfigured global default degrades safely instead of crashing startup.
-        self._default_chat_history_depth = (
-            config.rag.chat_history_depth if config.rag.chat_history_depth >= 1 else self._CHAT_HISTORY_DEPTH_DEFAULT
-        )
 
     async def refresh_partition_configs(self) -> None:
         await self._retrieval.refresh_partition_configs()
 
     def _resolve_chat_history_depth(self, partition: list[str] | None) -> int:
-        """Effective chat-history depth for this request.
+        """Effective chat-history depth for this request (``chat_history_depth``).
 
-        Honors a partition's configured ``chat_history_depth`` (set via the
-        admin API) over the global default. The admin API now requires an
-        explicit ``chat_history_depth >= 1`` on create/update (``ge=1`` in
-        ``CreatePartitionRequest``/``UpdatePartitionRequest``), and
-        ``PartitionService.resolve_partition_row`` normalizes any pre-existing
-        row still holding the legacy ``0`` sentinel to the global default
-        value before it reaches ``Settings.partitions``. So in practice
-        ``cfg.chat_history_depth`` is always >= 1 here; the ``> 0`` filter
-        below is kept only as a defensive backstop — it must never reach the
-        ``messages[-depth:]`` slice, where ``0`` would select the *entire*
-        history rather than none.
-
-        The ``"all"`` sentinel (``openrag-all``) reaches this layer un-expanded
-        (retrieval resolves it to concrete partitions downstream) and is a
-        cross-partition query with no single owning partition, so it uses the
-        global default. A request scoped to one or more named partitions takes
-        the largest explicit (>0) value among them.
+        The router's token preflight counts the same window, so a long
+        conversation is checked on what is sent, not on what is cut.
         """
-        if partition and "all" not in partition:
-            explicit = [
-                cfg.chat_history_depth
-                for name in partition
-                if (cfg := self._config.partitions.get(name)) is not None and cfg.chat_history_depth > 0
-            ]
-            if explicit:
-                return max(explicit)
-        return self._default_chat_history_depth
+        return chat_history_depth(self._config, partition)
 
     def _resolve_llm(self, partition: list[str] | None) -> LLM:
         """Effective LLM for this request — query generation and answering.

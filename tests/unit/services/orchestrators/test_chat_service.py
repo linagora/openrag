@@ -287,8 +287,8 @@ def test_default_chat_history_depth_clamps_invalid_global_config(global_depth):
         prompt_service=_disk_prompt_service(),
         document_repo=FakeDocumentRepo(),
     )
-    assert svc._default_chat_history_depth == 4
     assert svc._resolve_chat_history_depth(None) == 4
+    assert svc._resolve_chat_history_depth(["all"]) == 4
 
 
 # --------------------------------------------------------------------------- #

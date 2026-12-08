@@ -1,7 +1,9 @@
 """The token budget of a chat or text-completion request, checked before anything runs.
 
 The caller's own input (messages, tool definitions, prompt) plus the output it
-asks for must fit in the window of the endpoint that will answer
+asks for must fit in the window of the endpoint that will answer. Of a
+conversation only what is sent counts: the pinned system prompt and the last
+``chat_history_depth`` messages, as ``ChatService`` cuts it
 (``api.dependencies.model_limits``); otherwise the request is refused with a
 413 before retrieval or the model is called. Retrieved context is capped
 separately, inside what ``max_prompt_tokens_for`` leaves. Shared by the chat
@@ -13,6 +15,7 @@ from typing import TYPE_CHECKING
 
 from api.dependencies.model_limits import effective_max_output_tokens, get_max_model_tokens
 from api.schemas.user.chat import OpenAIChatCompletionRequest, OpenAICompletionRequest
+from core.chat.history import chat_history_depth, sent_history
 from core.config import load_config
 from core.config.endpoints import client_llm_override, custom_endpoint_override_enabled
 from core.prompts import message_tokens, tool_definition_tokens
@@ -68,7 +71,8 @@ def validate_tokens_limit(
 
     if isinstance(request, OpenAIChatCompletionRequest):
         body = request.model_dump(exclude_none=True)
-        messages_tokens = sum(message_tokens(m, _length_function) for m in body["messages"])
+        sent = sent_history(body["messages"], chat_history_depth(config, partitions))
+        messages_tokens = sum(message_tokens(m, _length_function) for m in sent)
         tools_tokens = tool_definition_tokens(body, _length_function)
         default_output_tokens = effective_max_output_tokens(config, partitions)
         requested_tokens = request.max_tokens or default_output_tokens

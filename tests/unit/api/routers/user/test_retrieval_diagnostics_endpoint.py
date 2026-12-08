@@ -32,7 +32,7 @@ def _config(max_context_tokens=4096):
         models=models,
         partitions={},
         llm_context=SimpleNamespace(max_llm_context_size=max_context_tokens, max_output_tokens=1),
-        rag=SimpleNamespace(max_contextualized_query_len=2),
+        rag=SimpleNamespace(max_contextualized_query_len=2, chat_history_depth=4),
     )
 
 

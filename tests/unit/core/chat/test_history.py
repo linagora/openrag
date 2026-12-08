@@ -1,6 +1,16 @@
 """The conversation as the request sends it: windowing, the pinned system prompt, cleanup."""
 
-from core.chat.history import history_window, latest_user_query, sanitize_messages, split_leading_system_prompt
+from types import SimpleNamespace
+
+from core.chat.history import (
+    DEFAULT_CHAT_HISTORY_DEPTH,
+    chat_history_depth,
+    history_window,
+    latest_user_query,
+    sanitize_messages,
+    sent_history,
+    split_leading_system_prompt,
+)
 
 # --------------------------------------------------------------------------- #
 # history_window: a conversation ending with the results of tool calls
@@ -219,3 +229,37 @@ def test_sanitize_system_message_preserved():
         {"role": "assistant", "content": "hi"},
     ]
     assert sanitize_messages(msgs) == msgs
+
+
+# --------------------------------------------------------------------------- #
+# sent_history / chat_history_depth: what the model is sent, and how deep
+# --------------------------------------------------------------------------- #
+
+
+def test_sent_history_is_the_pinned_system_prompt_and_the_window():
+    pinned = [{"role": "system", "content": "be brief"}]
+    turns = [{"role": "user" if i % 2 == 0 else "assistant", "content": str(i)} for i in range(7)]
+    assert sent_history(pinned + turns, 4) == pinned + turns[-4:]
+    assert sent_history(turns, 4) == turns[-4:]
+
+
+def test_sent_history_counts_a_pinned_prompt_inside_the_window_once():
+    messages = [{"role": "system", "content": "be brief"}, {"role": "user", "content": "hi"}]
+    assert sent_history(messages, 4) == messages
+
+
+def _settings(depth, partitions=None):
+    return SimpleNamespace(rag=SimpleNamespace(chat_history_depth=depth), partitions=partitions or {})
+
+
+def test_chat_history_depth_takes_the_partition_s_own_then_the_global_one():
+    parts = {"a": SimpleNamespace(chat_history_depth=6), "b": SimpleNamespace(chat_history_depth=2)}
+    assert chat_history_depth(_settings(4, parts), ["a", "b"]) == 6, "the largest of the partitions'"
+    assert chat_history_depth(_settings(4, parts), ["unknown"]) == 4
+    assert chat_history_depth(_settings(4, parts), ["all"]) == 4, "openrag-all has no owning partition"
+    assert chat_history_depth(_settings(4, parts), None) == 4
+
+
+def test_chat_history_depth_below_one_falls_back_to_the_default():
+    # messages[-0:] would keep the whole conversation.
+    assert chat_history_depth(_settings(0), None) == DEFAULT_CHAT_HISTORY_DEPTH

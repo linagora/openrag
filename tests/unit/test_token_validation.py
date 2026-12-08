@@ -6,6 +6,7 @@ file named ``routers/test_*.py`` would shadow the third-party
 ``openai`` package during import resolution, causing a circular import.
 """
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -223,6 +224,46 @@ class TestValidateTokensLimit:
             with pytest.raises(RuntimeError) as error:
                 validate_tokens_limit(_chat_request("hello"), max_tokens_allowed=2000)
         assert error.value is failure
+
+
+class TestOnlySentHistoryCounts:
+    """A conversation is checked on what the model is sent: the pinned system
+    prompt and the last ``chat_history_depth`` messages, not what is cut."""
+
+    @staticmethod
+    def _conversation(turns: int, system: bool = False) -> OpenAIChatCompletionRequest:
+        messages = [{"role": "system", "content": "pinned " * 10}] if system else []
+        for i in range(turns):
+            messages.append({"role": "user" if i % 2 == 0 else "assistant", "content": "word " * 50})
+        return OpenAIChatCompletionRequest(messages=messages, max_tokens=100)
+
+    def test_a_long_conversation_is_checked_on_its_window(self):
+        from core.config.root import Settings
+
+        s = Settings(rag={"chat_history_depth": 4})
+        # 4 messages of 50 words + 4 overhead each + 100 output = 316; all 9 would be 586.
+        req = self._conversation(9)
+        assert validate_tokens_limit(req, max_tokens_allowed=316, settings=s)[0] is True
+        assert validate_tokens_limit(req, max_tokens_allowed=315, settings=s)[0] is False
+
+    def test_the_pinned_system_prompt_still_counts(self):
+        from core.config.root import Settings
+
+        s = Settings(rag={"chat_history_depth": 4})
+        # + the system prompt: 10 words + 4 overhead.
+        req = self._conversation(9, system=True)
+        assert validate_tokens_limit(req, max_tokens_allowed=330, settings=s)[0] is True
+        assert validate_tokens_limit(req, max_tokens_allowed=329, settings=s)[0] is False
+
+    def test_a_partition_depth_widens_the_window(self):
+        from core.config.root import Settings
+
+        s = Settings(rag={"chat_history_depth": 4})
+        s.partitions["deep"] = SimpleNamespace(chat_history_depth=6, chat_llm=None)
+        req = self._conversation(9)
+        # 6 messages: 6 * 54 + 100 = 424.
+        assert validate_tokens_limit(req, max_tokens_allowed=424, settings=s, partitions=["deep"])[0] is True
+        assert validate_tokens_limit(req, max_tokens_allowed=423, settings=s, partitions=["deep"])[0] is False
 
 
 # ---------------------------------------------------------------------------
