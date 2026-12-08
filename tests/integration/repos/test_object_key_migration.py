@@ -172,6 +172,27 @@ async def test_upgrade_goes_through_every_batch(previous_db):
     assert keys == {f"f{n}": f"legacy/{n}.pdf" for n in range(count)}
 
 
+async def test_downgrade_goes_through_every_batch(previous_db):
+    conn, cfg = previous_db
+    count = 2 * 1000 + 5  # three batches
+    await conn.execute("INSERT INTO partitions (partition, created_at) VALUES ('p', NOW())")
+    await conn.executemany(
+        "INSERT INTO files (file_id, partition_name, file_metadata) VALUES ($1, 'p', $2::json)",
+        [(f"f{n}", json.dumps({"source": f"{DATA_DIR}/{n}.pdf"})) for n in range(count)],
+    )
+    await asyncio.to_thread(command.upgrade, cfg, REVISION)
+    # A JSON null is removed too.
+    await conn.execute(
+        "UPDATE files SET file_metadata = (file_metadata::jsonb || '{\"object_key\": null}')::json WHERE file_id = 'f7'"
+    )
+
+    await asyncio.to_thread(command.downgrade, cfg, PREVIOUS)
+
+    rows = await _metadata(conn)
+    assert len(rows) == count
+    assert all("object_key" not in row for row in rows.values())
+
+
 async def test_downgrade_removes_every_key_and_a_new_upgrade_records_them_again(previous_db):
     conn, cfg = previous_db
     await _insert(conn, "legacy", {"source": f"{DATA_DIR}/1713700000000_a1b2_report.pdf"})

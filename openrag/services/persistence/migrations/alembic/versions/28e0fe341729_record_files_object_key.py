@@ -168,9 +168,31 @@ def downgrade() -> None:
     for name in _INDEXES:
         if _index_validity(name) is not None:
             _drop_index_concurrently(name)
-    op.execute(
-        sa.text(
-            f"UPDATE {_TABLE} SET file_metadata = (file_metadata::jsonb - 'object_key')::json "
-            "WHERE file_metadata ->> 'object_key' IS NOT NULL"
-        )
-    )
+    _remove_object_keys()
+
+
+def _remove_object_keys() -> None:
+    """Remove ``object_key`` from every row, in batches committed one by one, as the upgrade sets it."""
+    bind = op.get_bind()
+    after = 0
+    with op.get_context().autocommit_block():
+        while True:
+            ids = bind.execute(
+                sa.text(
+                    f"""
+                    WITH batch AS (
+                        SELECT id FROM {_TABLE}
+                        WHERE id > :after AND file_metadata -> 'object_key' IS NOT NULL
+                        ORDER BY id LIMIT :batch
+                    )
+                    UPDATE {_TABLE} AS f
+                    SET file_metadata = (f.file_metadata::jsonb - 'object_key')::json
+                    FROM batch WHERE f.id = batch.id
+                    RETURNING f.id
+                    """,
+                ),
+                {"after": after, "batch": _BATCH},
+            ).scalars().all()
+            if not ids:
+                return
+            after = max(ids)
