@@ -19,6 +19,7 @@ shown as thinking. ``step_line`` tells the client a tool call started or ended.
 from __future__ import annotations
 
 import json
+import re
 import time
 import uuid
 from collections.abc import Callable
@@ -257,13 +258,18 @@ class ReplyLines:
     it with no tool call, or the reply's end without one. When a tool call
     comes first, the text was the model saying what it is about to do, and
     goes out as thinking. ``reply`` is the reply put back together.
+
+    With *hold_answer* the text is held to the reply's end however long it
+    is, so the caller can still drop it: ``end`` sends it, and not calling
+    ``end`` drops it.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, hold_answer: bool = False) -> None:
         self.reply = StreamedReply()
         self._held: list[tuple[dict, str]] = []
         self._held_chars = 0
         self._answering = False
+        self._hold_answer = hold_answer
 
     def add(self, chunk: dict) -> list[str]:
         """Take one chunk; return the lines to send for it."""
@@ -280,7 +286,7 @@ class ReplyLines:
         elif text:
             self._held.append((chunk, text))
             self._held_chars += len(text)
-            if self._held_chars >= HELD_TEXT_CHARS:
+            if self._held_chars >= HELD_TEXT_CHARS and not self._hold_answer:
                 self._answering = True
                 lines += self._release(as_answer=True)
         return lines
@@ -293,6 +299,23 @@ class ReplyLines:
         held, self._held, self._held_chars = self._held, [], 0
         line = text_line if as_answer else reasoning_line
         return [line(chunk, text) for chunk, text in held]
+
+
+#: The tag the prompt asks for on a reply that needs no document: a greeting, thanks, a farewell.
+_NO_SOURCES_TAG = re.compile(r"\[\s*Sources\s*:\s*none\s*\]", re.IGNORECASE)
+
+
+def skipped_search(message: dict) -> bool:
+    """Whether *message*, the turn's first reply, answers without searching when it should have.
+
+    The prompt has the model search before any question about the documents,
+    and end a reply that needs none (greetings, thanks) with ``[Sources: none]``.
+    A first reply with neither a tool call nor that tag answered from memory
+    or from earlier answers, which are not sources.
+    """
+    if message.get("tool_calls") or message.get("function_call"):
+        return False
+    return not _NO_SOURCES_TAG.search(message.get("content") or "")
 
 
 def finish_line(response: dict) -> str:
@@ -317,6 +340,7 @@ __all__ = [
     "call_signature",
     "describe_call",
     "finish_line",
+    "skipped_search",
     "leave_out_old_results",
     "reasoning_line",
     "sse_chunk",

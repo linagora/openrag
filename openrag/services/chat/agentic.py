@@ -47,6 +47,7 @@ from core.chat.agent import (
     finish_line,
     leave_out_old_results,
     result_summary,
+    skipped_search,
     sse_chunk,
     step_line,
     tool_calls,
@@ -58,7 +59,7 @@ from core.chat.history import sanitize_messages
 from core.models.prompt import PromptType
 from core.prompts import calendar_anchors, custom_prompt_block, tool_definition_tokens
 from core.tools import ToolCall, ToolContext, ToolRegistry, ToolResult, run_tool
-from core.utils.exceptions import ConfigError
+from core.utils.exceptions import ConfigError, InferenceError
 from core.utils.logging import get_logger
 from core.utils.text import get_num_tokens
 from services.chat.classic import messages_tokens
@@ -124,18 +125,33 @@ class AgentSteps:
     """
 
     async def agent(self, state: AgentState, ctx: AgentContext, emit: Emit | None = None) -> dict:
-        """One reply of the model, offered the tools: calls to run, or the answer."""
-        started = time.perf_counter()
-        response = await self._reply(state["messages"], ctx, with_tools=True, emit=emit)
-        if ctx.trace is not None:
-            ctx.trace.reply(
-                "agent",
-                round=state.get("rounds", 0) + 1,
-                duration_seconds=time.perf_counter() - started,
-                prompt_tokens=self.prompt_tokens(state["messages"], ctx, with_tools=True),
-                response=response,
-            )
+        """One reply of the model, offered the tools: calls to run, or the answer.
+
+        The turn's first reply must search (``skipped_search``): a model shown
+        earlier answers in the conversation may answer from them, which are not
+        sources, or say it has no results. Its text is held to its end, and a
+        reply that neither calls a tool nor ends with ``[Sources: none]`` is
+        dropped and asked again with a tool call required.
+        """
+        first = not state.get("rounds")
+        dropped: list[str] = []
+        response = await self._agent_reply(state, ctx, emit, dropped=dropped if first else None)
         message = _message(response)
+        if first and skipped_search(message):
+            logger.bind(profile=ctx.profile.name).info(
+                "The first reply skipped the search: asking again with a tool call required"
+            )
+            try:
+                response = await self._agent_reply(state, ctx, emit, tool_choice="required")
+            except InferenceError as error:
+                # A provider that refuses a required tool call keeps the reply it gave.
+                logger.bind(error=str(error)).warning(
+                    "A required tool call was refused: keeping the reply that skipped the search"
+                )
+                if emit is not None and ctx.stream:
+                    for line in dropped:
+                        emit(line)
+            message = _message(response)
         calls = tool_calls(message)
         if calls:
             return {
@@ -238,25 +254,79 @@ class AgentSteps:
             emit(finish_line(response))
         return {"response": response, "messages": messages, "calls": [], "finalized": True}
 
-    async def _reply(self, messages: list[dict], ctx: AgentContext, *, with_tools: bool, emit: Emit | None) -> dict:
+    async def _agent_reply(
+        self,
+        state: AgentState,
+        ctx: AgentContext,
+        emit: Emit | None,
+        *,
+        dropped: list[str] | None = None,
+        tool_choice: str | None = None,
+    ) -> dict:
+        """One reply offered the tools, traced.
+
+        With *dropped*, an answer that skipped the search is not sent: its
+        lines go into *dropped* instead.
+        """
+        started = time.perf_counter()
+        response = await self._reply(
+            state["messages"],
+            ctx,
+            with_tools=True,
+            emit=emit,
+            tool_choice=tool_choice,
+            keep_answer=(lambda reply: not skipped_search(_message(reply))) if dropped is not None else None,
+            dropped=dropped,
+        )
+        if ctx.trace is not None:
+            ctx.trace.reply(
+                "agent",
+                round=state.get("rounds", 0) + 1,
+                duration_seconds=time.perf_counter() - started,
+                prompt_tokens=self.prompt_tokens(state["messages"], ctx, with_tools=True),
+                response=response,
+            )
+        return response
+
+    async def _reply(
+        self,
+        messages: list[dict],
+        ctx: AgentContext,
+        *,
+        with_tools: bool,
+        emit: Emit | None,
+        tool_choice: str | None = None,
+        keep_answer: Callable[[dict], bool] | None = None,
+        dropped: list[str] | None = None,
+    ) -> dict:
         """The model's reply to *messages*, as a chat completion.
 
         When the request streams, the reply is streamed: its text is written
-        to *emit* as it comes, and the whole reply put back together.
+        to *emit* as it comes, and the whole reply put back together. With
+        *keep_answer*, the text is held to the reply's end and sent only if
+        *keep_answer* accepts the reply; otherwise its lines go into
+        *dropped*, for a caller that may end up keeping it after all.
         """
         kwargs = {**ctx.sampling, "tools": ctx.tools.schemas()} if with_tools else dict(ctx.sampling)
+        if tool_choice is not None:
+            kwargs["tool_choice"] = tool_choice
         messages = sanitize_messages(messages)
         if not ctx.stream or emit is None:
             return await ctx.llm.chat(messages, **kwargs)
-        lines = ReplyLines()
+        lines = ReplyLines(hold_answer=keep_answer is not None)
         async for line in ctx.llm.stream_chat(messages, **kwargs):
             chunk = sse_chunk(line)
             if chunk is not None:
                 for out in lines.add(chunk):
                     emit(out)
-        for out in lines.end():
-            emit(out)
-        return lines.reply.response()
+        response = lines.reply.response()
+        held = lines.end()
+        if keep_answer is None or keep_answer(response):
+            for out in held:
+                emit(out)
+        elif dropped is not None:
+            dropped.extend(held)
+        return response
 
     def wants_tools(self, state: AgentState) -> bool:
         """Whether the model's reply calls tools, rather than answering."""

@@ -16,6 +16,7 @@ from core.chat.agent import (
     describe_call,
     finish_line,
     leave_out_old_results,
+    skipped_search,
     sse_chunk,
     step_line,
     text_line,
@@ -334,3 +335,32 @@ def test_step_lines_carry_their_event_in_extra():
 
     assert chunk["extra"] == {"agent_step": {"type": "tool_call", "tool": "find_files", "arguments": {"name": "été"}}}
     assert chunk["choices"] == [{"index": 0, "delta": {}, "finish_reason": None}]
+
+
+def test_held_to_its_end_a_long_answer_goes_out_only_with_end():
+    words = [_delta(content="word ") for _ in range(HELD_TEXT_CHARS // 5 + 3)]
+    reply = ReplyLines(hold_answer=True)
+
+    assert all(reply.add(chunk) == [] for chunk in words), "nothing released while the reply runs"
+    assert len(reply.end()) == len(words)
+
+
+def test_held_to_its_end_thinking_still_streams():
+    reply = ReplyLines(hold_answer=True)
+
+    assert _seen(reply.add(_delta(reasoning="Search first."))) == [("thinking", "Search first.")]
+
+
+@pytest.mark.parametrize(
+    ("message", "skipped"),
+    [
+        ({"role": "assistant", "content": "Macron said X."}, True),
+        ({"role": "assistant", "content": "I would need to run a search."}, True),
+        ({"role": "assistant", "content": None}, True),
+        ({"role": "assistant", "content": "Hello!\n\n[Sources: none]"}, False),
+        ({"role": "assistant", "content": "Thanks! [ sources : None ]"}, False),
+        ({"role": "assistant", "content": None, "tool_calls": [{"id": "c"}]}, False),
+    ],
+)
+def test_a_first_reply_skipped_the_search_unless_it_calls_a_tool_or_needs_no_document(message, skipped):
+    assert skipped_search(message) is skipped

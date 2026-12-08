@@ -128,7 +128,7 @@ async def test_the_profile_picks_the_prompt_and_the_tools():
         "files": AgentProfileConfig(prompt_name="librarian", tools=["find_files"]),
     }
     prompts = Prompts()
-    llm = LLM(_reply("ok"), _reply("ok"))
+    llm = LLM(_reply("ok [Sources: none]"), _reply("ok [Sources: none]"))
     agentic = _agentic(profiles, prompts)
 
     await _run(agentic, llm)
@@ -158,7 +158,7 @@ async def test_the_request_s_temperature_wins_and_the_profile_s_fills_in(
     payload = {key: value for key, value in _PAYLOAD.items() if key != "temperature"}
     if request_temperature is not None:
         payload["temperature"] = request_temperature
-    llm = LLM(_reply("ok"))
+    llm = LLM(_reply("ok [Sources: none]"))
 
     await _run(_agentic(profiles), llm, payload=payload)
 

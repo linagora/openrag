@@ -19,6 +19,7 @@ from core.chat.agent_trace import AgentTrace
 from core.chat.scope import Scope
 from core.models.chunk import Chunk
 from core.tools import ToolContext, ToolRegistry, tool
+from core.utils.exceptions import InferenceError
 from services.chat.agentic import AgentContext, AgentSteps
 from services.chat.graphs.agentic import build_agent_graph
 
@@ -592,3 +593,86 @@ async def test_traced_finalize_is_recorded_with_why_the_model_answers_without_to
     assert [step["reason"] for step in out["steps"][:-1] if step["step"] != "tools"] == [None] * (
         len([s for s in out["steps"][:-1] if s["step"] != "tools"])
     )
+
+
+# --------------------------------------------------------------------------- #
+# The turn's first reply must search
+# --------------------------------------------------------------------------- #
+
+
+class Refuses(ScriptedLLM):
+    """A provider that refuses a required tool call."""
+
+    async def chat(self, messages, **kwargs):
+        if kwargs.get("tool_choice") == "required":
+            raise InferenceError("tool_choice required is not supported")
+        return await super().chat(messages, **kwargs)
+
+    async def stream_chat(self, messages, **kwargs):
+        if kwargs.get("tool_choice") == "required":
+            raise InferenceError("tool_choice required is not supported")
+        reply = self._replies.pop(0)
+        for line in _streamed(reply):
+            yield line
+
+
+@pytest.mark.asyncio
+async def test_a_first_reply_that_skips_the_search_is_asked_again_with_a_tool_call_required():
+    toys = Lookup()
+    # A follow-up answered from an earlier answer in the conversation, not from a search.
+    llm = ScriptedLLM(_answer("Macron said X."), _calls("macron"), _answer("He said Y. [Sources: 1]"))
+
+    state = await _run(_context(llm, toys))
+
+    assert state["response"]["choices"][0]["message"]["content"] == "He said Y. [Sources: 1]"
+    assert toys.words == ["macron"]
+    assert [call.get("tool_choice") for call in llm.calls] == [None, "required", None]
+
+
+@pytest.mark.asyncio
+async def test_a_reply_that_needs_no_document_is_not_asked_again():
+    llm = ScriptedLLM(_answer("You're welcome! [sources: none]"))
+
+    state = await _run(_context(llm))
+
+    assert state["response"]["choices"][0]["message"]["content"] == "You're welcome! [sources: none]"
+    assert len(llm.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_only_the_first_reply_must_search():
+    # After a search, an answer is the answer, tag or not.
+    llm = ScriptedLLM(_calls("acme"), _answer("ACME is a client."))
+
+    state = await _run(_context(llm))
+
+    assert state["response"]["choices"][0]["message"]["content"] == "ACME is a client."
+    assert len(llm.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_streamed_the_reply_that_skipped_the_search_never_reaches_the_client():
+    long_guess = "Macron said " + "something " * 60  # past the held text, which would otherwise stream
+    llm = StreamingLLM(_answer(long_guess), _calls("macron"), _answer("He said Y. [Sources: 1]"))
+    ctx = replace(_context(llm), stream=True)
+
+    lines, state = await _stream(ctx)
+
+    answer = "".join(text or "" for text in _texts(lines))
+    assert "Macron said" not in answer and "something" not in answer
+    assert answer == "He said Y. [Sources: 1]"
+    assert [step["type"] for step in _steps(lines)] == ["tool_call", "tool_result"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_provider_that_refuses_a_required_call_keeps_the_first_reply(stream):
+    llm = Refuses(_answer("Macron said X."))
+    ctx = replace(_context(llm), stream=stream)
+
+    if stream:
+        lines, state = await _stream(ctx)
+        assert "".join(text or "" for text in _texts(lines)) == "Macron said X."
+    else:
+        state = await _run(ctx)
+    assert state["response"]["choices"][0]["message"]["content"] == "Macron said X."
