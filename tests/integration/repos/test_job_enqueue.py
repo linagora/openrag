@@ -235,8 +235,54 @@ async def test_a_superseded_job_loses_its_callback_token_and_keeps_the_rest_of_i
     assert (await repository.get_job(older.id)).superseded_by == newer.id
     after = await _payload(postgres_store, older.id)
     assert "callback_token_encrypted" not in after
-    assert after == {key: value for key, value in before.items() if key != "callback_token_encrypted"}
+    expected = {key: value for key, value in before.items() if key != "callback_token_encrypted"}
+    assert after == {**expected, "callback_done": True}
     assert "callback_token_encrypted" in await _payload(postgres_store, newer.id)
+
+
+@pytest.mark.parametrize(
+    "retry_token",
+    [
+        pytest.param("older-secret", id="its-own-token"),
+        pytest.param("another-secret", id="another-token"),
+        pytest.param(None, id="no-token"),
+    ],
+)
+async def test_a_retry_of_a_superseded_job_gets_its_record_whatever_token_it_carries(
+    postgres_store, submission, monkeypatch, retry_token
+):
+    # The server dropped the token: it has nothing to compare the retry's with.
+    monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
+    repository = postgres_store.job_repo
+    await repository.enqueue(submission, default_quota=-1, callback_token="older-secret", replace=True)
+    newer = submission.model_copy(update={"id": "newer-replace", "object_key": _upload_key("newer-replace")})
+    await repository.enqueue(newer, default_quota=-1, callback_token="newer-secret", replace=True)
+
+    retried = await repository.enqueue(submission, default_quota=-1, callback_token=retry_token, replace=True)
+
+    assert (retried.id, retried.status, retried.superseded_by) == (submission.id, DocumentStatus.CANCELLED, newer.id)
+    assert "callback_token_encrypted" not in await _payload(postgres_store, submission.id)
+    assert (await repository.get_job(newer.id)).status == DocumentStatus.QUEUED
+
+
+async def test_a_retry_bringing_a_token_its_live_job_never_had_is_still_refused(
+    postgres_store, submission, monkeypatch
+):
+    # Only a token the server dropped is waived: a job still waiting on its
+    # callback compares the retry's token as before.
+    monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
+    repository = postgres_store.job_repo
+    await repository.enqueue(submission, default_quota=-1)
+
+    with pytest.raises(ConflictError, match="INDEXING_JOB_ID_CONFLICT"):
+        await repository.enqueue(submission, default_quota=-1, callback_token="a-token")
+
+
+async def test_callback_done_is_the_servers_to_set(postgres_store, submission):
+    with pytest.raises(ValueError, match="callback token"):
+        await postgres_store.job_repo.enqueue(
+            submission.model_copy(update={"payload": {"callback_done": True}}), default_quota=-1
+        )
 
 
 async def test_a_replacement_refused_at_quota_leaves_the_job_it_would_supersede_untouched(

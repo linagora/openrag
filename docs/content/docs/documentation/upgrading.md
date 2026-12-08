@@ -13,6 +13,40 @@ The commands are written for bash. In zsh, run `setopt interactive_comments sh_w
 first. Without it, zsh does not treat `#` as the start of a comment and does not
 split `$DC` into `docker compose`, so the commands below fail.
 
+## OpenRAG UNRELEASED: Marker memory on large PDFs
+
+Marker no longer extracts the images of a PDF whose partition does not caption
+them: they were rendered, copied between processes and held until the file's
+last chunk, then dropped unread. The images it does extract leave the Marker
+child PNG-encoded instead of decoded; one that cannot be encoded leaves decoded,
+as before. A chunk of pages whose largest page would render above
+`MARKER_MAX_PAGE_MEGAPIXELS` is rendered at a lower dpi, all its pages alike. At
+the default of 16, a chunk whose pages are all A2 or smaller is untouched. See
+`env_vars.md`.
+
+This release moves the indexer actors to a new generation, `v24`: the pipeline
+now tells the parser whether to extract images, which an older worker never does.
+With Ray inside the OpenRAG pod or container, the default, the upgrade restarts
+Ray and both the indexer workers and the detached `MarkerPool` actor are
+replaced, so nothing more is needed. On a shared Ray cluster (`ray.enabled:
+true`, or an external cluster), the previous release's indexer workers keep
+running: stop traffic and wait until no indexing task is active before the
+first replica of this release starts, as in
+[Upgrades that change the indexer generation](/openrag/documentation/kubernetes/#upgrades-that-change-the-indexer-generation).
+On an external cluster, retire the previous generation there (`v22` from 2.3.7,
+`v23` on a build of `develop`), as described in
+[Retire an old indexer actor generation](/openrag/documentation/deploy_ray_cluster/#retire-an-old-indexer-actor-generation).
+
+The `MarkerPool` actor is detached too. On an external Ray cluster it survives
+the upgrade, and keeps the previous behavior, with a warning in the indexer
+logs, until it is restarted:
+
+```sh
+curl -X POST -H "Authorization: Bearer $AUTH_TOKEN" "$OPENRAG_URL/actors/MarkerPool/restart"
+```
+
+Restart it while no PDF is being parsed: the restart stops the parses in progress.
+
 ## OpenRAG UNRELEASED: query expansion removed
 
 Retrieval no longer expands a query. The `multiQuery` retriever had the LLM write
