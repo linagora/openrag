@@ -87,11 +87,14 @@ class FileFenceRepository(ABC):
 
     @abstractmethod
     async def get_live(self, *, partition: str, file_id: str) -> FileFence | None:
-        """The fence whose lease still runs, or ``None``.
+        """The fence an operation may still be writing under, or ``None``.
 
-        The lease is what a running holder keeps renewing, so this is the
-        fence an operation may still be writing under. Unlike ``acquire``, a
-        terminal ``jobs`` row does not free an ``INDEX`` fence here: a job can
-        turn terminal while its worker still writes. A row whose release
+        That is a fence whose lease still runs, since the lease is what a
+        running holder keeps renewing, or an ``INDEX`` fence held by a queue
+        job not yet finished (``QUEUED`` or ``SERIALIZING``), whatever its
+        lease says: a queued job renews nothing while it waits for a worker,
+        and ``acquire`` keeps its fence too. Unlike ``acquire``, a terminal
+        ``jobs`` row does not free an ``INDEX`` fence here: a job can turn
+        terminal while its worker still writes. Any other row whose release
         failed stops counting once its lease ends.
         """

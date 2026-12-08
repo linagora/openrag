@@ -37,6 +37,18 @@ async def _job(store, status: DocumentStatus) -> str:
     return job_id
 
 
+async def _queue_job(store, status: DocumentStatus) -> str:
+    job_id = uuid.uuid4().hex
+    await store.pool.execute(
+        "INSERT INTO jobs (id, status, partition, file_id, lane) VALUES ($1, $2, $3, $4, 'cpu')",
+        job_id,
+        status.value,
+        PARTITION,
+        FILE_ID,
+    )
+    return job_id
+
+
 async def _wait_until_blocked_by(store, conn, timeout=5.0) -> None:
     """Return once another backend waits on a lock that *conn* holds."""
     blocker = await conn.fetchval("SELECT pg_backend_pid()")
@@ -278,6 +290,34 @@ async def test_an_index_fence_whose_job_runs_is_live(store, status):
     await _acquire(store, holder)
 
     assert (await store.file_fence_repo.get_live(partition=PARTITION, file_id=FILE_ID)).holder_id == holder
+
+
+@pytest.mark.parametrize("status", [DocumentStatus.QUEUED, DocumentStatus.SERIALIZING])
+async def test_an_expired_index_fence_of_an_unfinished_queue_job_is_live(store, status):
+    # A queued job renews nothing while it waits for a worker, and acquire
+    # keeps its fence past the lease: what may still write the file says so too.
+    holder = await _queue_job(store, status)
+    await _acquire(store, holder, ttl=0)
+
+    assert (await store.file_fence_repo.get_live(partition=PARTITION, file_id=FILE_ID)).holder_id == holder
+
+    await store.pool.execute("UPDATE jobs SET status = 'COMPLETED' WHERE id = $1", holder)
+    assert await store.file_fence_repo.get_live(partition=PARTITION, file_id=FILE_ID) is None
+
+
+@pytest.mark.parametrize("status", [DocumentStatus.QUEUED, DocumentStatus.SERIALIZING])
+async def test_an_expired_index_fence_of_an_unfinished_ray_job_is_not_live(store, status):
+    holder = await _job(store, status)
+    await _acquire(store, holder, ttl=0)
+
+    assert await store.file_fence_repo.get_live(partition=PARTITION, file_id=FILE_ID) is None
+
+
+async def test_an_expired_delete_fence_is_not_live_whatever_its_job_row_says(store):
+    holder = await _queue_job(store, DocumentStatus.QUEUED)
+    await _acquire(store, holder, kind=FileFenceKind.DELETE, ttl=0)
+
+    assert await store.file_fence_repo.get_live(partition=PARTITION, file_id=FILE_ID) is None
 
 
 async def test_a_delete_fence_is_live_whatever_its_job_row_says(store):

@@ -204,8 +204,9 @@ class FileFences:
         """Refuse with 409 if an operation other than *own_holder_id* holds the file."""
         if self._repo is None:
             return
-        # Only a fence whose lease runs counts: a row left by a release that
-        # failed stops refusing once its lease ends.
+        # A fence whose lease runs counts, and so does one held by an
+        # unfinished queue job: a row left by a release that failed stops
+        # refusing once its lease ends.
         fence = await self._repo.get_live(partition=partition, file_id=file_id)
         if fence is not None and fence.holder_id != own_holder_id:
             raise busy(fence)
