@@ -1024,6 +1024,41 @@ async def test_pipeline_skips_embedded_image_caption_when_partition_disables_it(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("captioning", "with_vlm", "expected"),
+    [
+        (False, True, False),  # the preset doesn't caption
+        (True, False, False),  # nothing can caption
+        (True, True, True),
+    ],
+)
+async def test_pipeline_tells_the_parser_before_the_parse_whether_images_are_wanted(captioning, with_vlm, expected):
+    """#1533: Marker extracted, copied and held every image of a PDF even when the
+    preset doesn't caption, only for the pipeline to drop them after the parse."""
+    seen: list[bool] = []
+
+    class RecordingParser(FakeParser):
+        async def parse(self, document: Document) -> ProcessedDocument:
+            seen.append(document.extract_images)
+            return await super().parse(document)
+
+    document = Document(filename="report.pdf", content_type=DocumentType.PDF, raw_bytes=b"%PDF", partition="tenant-a")
+    processed = ProcessedDocument(document_id=document.id, text_blocks=[TextBlock(text="hello")])
+    pipeline = build_indexing_pipeline(
+        parser=RecordingParser(processed),
+        chunker=FakeChunker([Chunk(id="c1", text="hello", partition="tenant-a")]),
+        embedder=FakeEmbedder([[1.0]]),
+        vector_store=FakeVectorStore(),
+        vlm=FakeVLM() if with_vlm else None,
+        indexation_config=IndexationPipelineConfig(enable_image_captioning=captioning),
+    )
+
+    await pipeline.run({"document": document, "partition": "tenant-a", "filename": "report.pdf"})
+
+    assert seen == [expected]
+
+
+@pytest.mark.asyncio
 async def test_pipeline_indexation_config_disables_topic_tagging():
     document = Document(filename="note.txt", text="hello", partition="tenant-a")
     processed = ProcessedDocument(document_id=document.id, text_blocks=[TextBlock(text="hello")])

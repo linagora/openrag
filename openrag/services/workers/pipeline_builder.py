@@ -334,6 +334,13 @@ class IndexingPipeline:
                 ).warning(f"{name} stage failed; indexing the file without it: {exc}")
 
         try:
+            # Decided before the parse: it reads the document's type and the
+            # preset, not the parse's output, and a parser that extracts images
+            # needs it (``Document.extract_images``): a PDF whose images won't be
+            # captioned no longer has them rendered, copied and held (#1533).
+            vlm, vlm_name = self._select_vlm(config) if self._should_caption(row, config) else (None, None)
+            if isinstance(document, Document):
+                document.extract_images = vlm is not None
             if _processed is None:
                 await _timed("parse", parse_stage(row, parser, timeout=self.timeouts.parse))
             else:
@@ -341,9 +348,6 @@ class IndexingPipeline:
                 row["stage"] = "parsed"
                 row.pop("error", None)
             _release_raw_bytes(row)
-            # The caption decision needs the parsed document (standalone images
-            # always caption), so the VLM is resolved after parse.
-            vlm, vlm_name = self._select_vlm(config) if self._should_caption(row, config) else (None, None)
             logger.bind(
                 task_id=row.get("task_id"),
                 filename=row.get("filename", ""),

@@ -15,7 +15,9 @@ from core.models.catalog import (
     CONTENT_CLAIM_TOKEN_METADATA_KEY,
     FILE_FENCE_RENEW_INTERVAL_SECONDS,
     FILE_FENCE_TTL_SECONDS,
+    FileFenceKind,
 )
+from core.observability.file_fence_metrics import record_file_fence_renewal_failure, start_file_fence_series
 from core.observability.inference_metrics import DEFAULT_PROVIDER, set_provider_name
 from core.utils.error_summary import failure_reason_from_exception
 from core.utils.exceptions import ConfigError, NotFoundError
@@ -98,11 +100,13 @@ _MISSING_WORKER_REF_ERROR = "Indexer worker did not receive a registered task re
 # v22: the API accepts .xls uploads, which an old worker would parse as text.
 # v23: error callbacks carry error_code and retryable (#1536); a detached v22
 # worker reused by name on an external Ray cluster would keep sending neither.
-# v24: workers read, delete and write uploads through the object store. A v23
+# v24: the pipeline sets Document.extract_images before the parse (#1533); a
+# detached v23 worker reused by name on an external Ray cluster would not.
+# v25: workers read, delete and write uploads through the object store. A v24
 # worker reused by name deletes an upload not kept after indexing by its path,
 # leaving the store's hidden .meta file beside it, which the orphan scan never
 # lists.
-_INDEXER_ACTOR_PROTOCOL_VERSION = "v24"
+_INDEXER_ACTOR_PROTOCOL_VERSION = "v25"
 _INDEXER_POOL_DISPATCHER_ACTOR_NAME = f"IndexerPoolDispatcher-{_INDEXER_ACTOR_PROTOCOL_VERSION}"
 
 # Detached actors default to max_restarts=0, so one that dies — an OOM on a
@@ -296,6 +300,9 @@ class IndexerWorkerActor:
         # Read only for an upload stored before its key said whether it is
         # kept (``legacy/``): see ``_settle_upload``.
         self._save_uploaded_files = cfg.loader.save_uploaded_files
+        if cfg.loader.file_fences == "postgres":
+            # This worker's refused commits and renewals are counted from 0.
+            start_file_fence_series()
 
     async def _ensure_catalog(self) -> None:
         if self._catalog_initialized:
@@ -1220,6 +1227,8 @@ class IndexerPool:
 
     def _start_fence_renewal(self) -> None:
         if self._fence_renewal is None or self._fence_renewal.done():
+            # A round before any renewal can fail: the series is scraped at 0 first.
+            start_file_fence_series()
             self._fence_renewal = asyncio.create_task(self._keep_file_fences_alive())
 
     async def _keep_file_fences_alive(self) -> None:
@@ -1239,6 +1248,7 @@ class IndexerPool:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - renewal retries until the tasks settle
+                record_file_fence_renewal_failure(holder_kind=FileFenceKind.INDEX.value)
                 from core.utils.logging import get_logger
 
                 get_logger().warning("Failed to renew file fences; retrying.", fences=len(fences), error=str(exc))
