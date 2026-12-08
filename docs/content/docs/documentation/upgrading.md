@@ -99,9 +99,9 @@ Each file's catalog row now names its stored file by an `object_key`, the key it
 is stored under. A database migration sets it for every row, from the path the row
 records, resolving `DATA_DIR` from the configuration of the process that runs it:
 run it with the API's `DATA_DIR`. A row whose path is outside `DATA_DIR` (an
-earlier `DATA_DIR`, an `index_url` download in `/tmp`) gets none, and is served and
-deleted as before. An `object_key` a client sent in a file's metadata before the
-upgrade is replaced or removed.
+earlier `DATA_DIR`, an `index_url` download in `/tmp`) gets none: as before,
+`/static` answers `404` for it and its file is not deleted. An `object_key` a
+client sent in a file's metadata before the upgrade is replaced or removed.
 
 Stop every API and MCP server of the previous release before the migration runs:
 they still let a client set `object_key`, which the new release would then act on.
