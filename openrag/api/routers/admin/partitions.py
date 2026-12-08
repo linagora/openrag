@@ -688,7 +688,7 @@ async def get_related_files(
 ):
     """Return files sharing a relationship identifier."""
     files = await service.get_related_files(partition=partition, relationship_id=relationship_id)
-    return JSONResponse(status_code=status.HTTP_200_OK, content={"files": files})
+    return JSONResponse(status_code=status.HTTP_200_OK, content={"files": [without_store_keys(f) for f in files]})
 
 
 @router.get(
@@ -733,4 +733,6 @@ async def get_file_ancestors(
     ancestors = await service.get_file_ancestors(
         partition=partition, file_id=file_id, max_ancestor_depth=max_ancestor_depth
     )
-    return JSONResponse(status_code=status.HTTP_200_OK, content={"ancestors": ancestors})
+    return JSONResponse(
+        status_code=status.HTTP_200_OK, content={"ancestors": [without_store_keys(a) for a in ancestors]}
+    )

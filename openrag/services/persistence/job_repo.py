@@ -1076,11 +1076,13 @@ class PgJobRepository(JobRepository):
         A record is skipped while its object is in use: an unfinished queue
         job reads the same key, a catalog row was indexed by a queue job that
         had that key (only a queue job's commit writes ``indexed_by_job``, and
-        the lane filter keeps both lookups on ``ix_jobs_object_key``), or a
-        catalog row's ``source`` is the path an ``originals/`` or
-        ``uploads/`` key names under ``source_prefix`` (the resolved data
-        directory, with a trailing ``/``; ``source`` holds that absolute path
-        for an upload on ``fs``). A ``legacy/`` key isn't matched by path: the
+        the lane filter keeps both lookups on ``ix_jobs_object_key``), a
+        catalog row names the key as its ``object_key`` (on
+        ``ix_files_object_key``), or a catalog row's ``source`` is the path
+        an ``originals/`` or ``uploads/`` key names under ``source_prefix``
+        (the resolved data directory, with a trailing ``/``; ``source`` holds
+        that absolute path for an upload on ``fs``, and for a row written
+        before ``object_key`` was recorded). A ``legacy/`` key isn't matched by path: the
         sweep never deletes one, only drops its record, and a record kept
         would refuse every later job of that key.
         """
@@ -1101,6 +1103,10 @@ class PgJobRepository(JobRepository):
                                    AND files.file_id = indexer.file_id
                                    AND files.indexed_by_job = indexer.id
                         WHERE indexer.object_key = cleanup.object_key AND indexer.lane IS NOT NULL
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM files
+                        WHERE file_metadata ->> 'object_key' = cleanup.object_key
                    )
                    AND NOT EXISTS (
                        SELECT 1 FROM files

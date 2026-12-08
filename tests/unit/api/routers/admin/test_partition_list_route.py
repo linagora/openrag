@@ -63,6 +63,15 @@ class _FakeService:
     async def get_file_metadata(self, partition: str, file_id: str) -> dict:
         return {"filename": "catalog.pdf", "degraded_stages": ["caption"], **self.stored}
 
+    async def file_exists(self, file_id: str, partition: str) -> bool:
+        return True
+
+    async def get_related_files(self, partition: str, relationship_id: str) -> list[dict]:
+        return list(self.files)
+
+    async def get_file_ancestors(self, partition: str, file_id: str, max_ancestor_depth=None) -> list[dict]:
+        return list(self.files)
+
     async def get_file_topic_tags(self, partition: str, file_id: str) -> list[str]:
         """Record the lookup and replay the canned tags."""
         self.topic_tag_calls.append({"partition": partition, "file_id": file_id})
@@ -173,8 +182,11 @@ async def test_file_reads_do_not_show_where_a_file_is_stored(async_client_factor
     async with async_client_factory(app) as client:
         listed = (await client.get("/partition/legal")).json()["files"]
         detail = (await client.get("/partition/legal/file/f1")).json()["metadata"]
+        related = (await client.get("/partition/legal/relationships/r1")).json()["files"]
+        ancestors = (await client.get("/partition/legal/file/f1/ancestors")).json()["ancestors"]
 
-    for metadata in (*listed, detail):
+    assert related and ancestors
+    for metadata in (*listed, detail, *related, *ancestors):
         assert "object_key" not in metadata
         assert metadata["source"] == "/d/a.pdf"
 
