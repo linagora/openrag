@@ -37,10 +37,13 @@ class FileFenceRepository(ABC):
         """Take the fence if it is free, and return whoever holds it now.
 
         The caller holds the fence when the returned ``holder_id`` is its own.
-        A fence is free when nobody holds it, when its lease has expired, or,
-        with ``take_over_finished_task``, when it is an ``INDEX`` fence whose
-        task's ``jobs`` row is in a terminal state. Acquiring again with the same ``holder_id`` renews it,
-        so a retried admission is harmless. The partition row must exist.
+        A fence is free when nobody holds it, when its lease has expired and
+        its holder is not an unfinished Postgres queue job, or, with
+        ``take_over_finished_task``, when it is an ``INDEX`` fence whose task's
+        ``jobs`` row is terminal. When the fence becomes free, a waiting
+        Postgres queue job takes priority over new indexing and metadata
+        operations. Acquiring again with the same ``holder_id`` renews the
+        lease, so a retried admission is harmless. The partition row must exist.
         """
 
     @abstractmethod
@@ -84,11 +87,14 @@ class FileFenceRepository(ABC):
 
     @abstractmethod
     async def get_live(self, *, partition: str, file_id: str) -> FileFence | None:
-        """The fence whose lease still runs, or ``None``.
+        """The fence an operation may still be writing under, or ``None``.
 
-        The lease is what a running holder keeps renewing, so this is the
-        fence an operation may still be writing under. Unlike ``acquire``, a
-        terminal ``jobs`` row does not free an ``INDEX`` fence here: a job can
-        turn terminal while its worker still writes. A row whose release
+        That is a fence whose lease still runs, since the lease is what a
+        running holder keeps renewing, or an ``INDEX`` fence held by a queue
+        job not yet finished (``QUEUED`` or ``SERIALIZING``), whatever its
+        lease says: a queued job renews nothing while it waits for a worker,
+        and ``acquire`` keeps its fence too. Unlike ``acquire``, a terminal
+        ``jobs`` row does not free an ``INDEX`` fence here: a job can turn
+        terminal while its worker still writes. Any other row whose release
         failed stops counting once its lease ends.
         """

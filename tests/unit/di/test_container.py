@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -279,7 +281,9 @@ class TestCatalogStoreWiring:
         ]
 
     @staticmethod
-    def _seeding_container(calls: list, seed_users: list, seed_error: Exception | None = None) -> ServiceContainer:
+    def _seeding_container(
+        calls: list, seed_users: list, seed_error: Exception | None = None, *, file_fences: str = "ray"
+    ) -> ServiceContainer:
         """A container whose startup steps only record their order."""
 
         async def ensure_admin_user(token):
@@ -290,13 +294,24 @@ class TestCatalogStoreWiring:
             if seed_error is not None:
                 raise seed_error
 
+        async def claim_superseded_uploads(*, limit, source_prefix):
+            calls.append(("claim_superseded_uploads", source_prefix))
+            return []
+
         class FakeCatalogStore:
+            job_repo = SimpleNamespace(claim_superseded_uploads=claim_superseded_uploads)
             user_repo = SimpleNamespace(ensure_admin_user=ensure_admin_user, ensure_seed_users=ensure_seed_users)
 
             async def initialize(self):
                 calls.append("initialize")
 
-        settings = _settings().model_copy(update={"auth": AuthConfig(seed_users=seed_users)})
+        settings = _settings()
+        settings = settings.model_copy(
+            update={
+                "auth": AuthConfig(seed_users=seed_users),
+                "loader": settings.loader.model_copy(update={"file_fences": file_fences}),
+            }
+        )
         c = ServiceContainer(settings)
         c._catalog_store = FakeCatalogStore()
         c._model_endpoint_service = SimpleNamespace(
@@ -314,6 +329,79 @@ class TestCatalogStoreWiring:
         )
         c._embedder_swap_service = SimpleNamespace(watch=lambda: _async_call(calls, "swaps.watch"))
         return c
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("file_fences", ["ray", "postgres"])
+    async def test_superseded_upload_sweep_runs_only_with_postgres_fences(self, file_fences):
+        """The sweep deletes originals, so it follows D11: on only with FILE_FENCES=postgres."""
+        calls: list = []
+        c = self._seeding_container(calls, [], file_fences=file_fences)
+
+        await c.initialize(seed_users=True)
+        task = c._superseded_upload_cleanup
+        try:
+            if file_fences == "ray":
+                assert task is None
+            else:
+                assert task is not None
+                for _ in range(100):
+                    if any(isinstance(call, tuple) and call[0] == "claim_superseded_uploads" for call in calls):
+                        break
+                    await asyncio.sleep(0)
+                data_dir = Path(c._settings.paths.data_dir).resolve()
+                assert ("claim_superseded_uploads", f"{data_dir}/") in calls
+        finally:
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("file_fences", ["ray", "postgres"])
+    async def test_superseded_upload_sweep_runs_only_in_the_api_process(self, file_fences):
+        """Ray workers build a container too (seed_users=False): only the API process sweeps."""
+        calls: list = []
+        c = self._seeding_container(calls, [], file_fences=file_fences)
+
+        await c.initialize(seed_users=False)
+
+        assert c._superseded_upload_cleanup is None
+
+    @pytest.mark.asyncio
+    async def test_a_second_initialize_keeps_the_running_sweep(self):
+        calls: list = []
+        c = self._seeding_container(calls, [], file_fences="postgres")
+        await c.initialize(seed_users=True)
+        first = c._superseded_upload_cleanup
+        assert first is not None
+        try:
+            await c.initialize(seed_users=True)
+
+            assert c._superseded_upload_cleanup is first
+            assert [task for task in asyncio.all_tasks() if task.get_name() == "superseded-upload-cleanup"] == [first]
+        finally:
+            for task in [first, c._superseded_upload_cleanup]:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    async def test_shutdown_cancels_the_superseded_upload_sweep(self):
+        """The sweep loops for good: shutdown cancels it before closing the pool under it."""
+        calls: list = []
+        c = self._seeding_container(calls, [], file_fences="postgres")
+
+        await c.initialize(seed_users=True)
+        task = c._superseded_upload_cleanup
+        assert task is not None
+        # Nothing else to close: the sweep is what this test watches.
+        c._embedder_swap_service = None
+        c._catalog_store = None
+        try:
+            await asyncio.wait_for(c.shutdown(), timeout=5)
+            assert task.cancelled()
+            assert c._superseded_upload_cleanup is None
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     @pytest.mark.asyncio
     async def test_seed_users_run_after_the_partitions_when_asked(self):

@@ -7,15 +7,17 @@ holder the dispatcher handed it.
 from __future__ import annotations
 
 import asyncio
+import uuid
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
 from core.utils.exceptions import ConflictError, FileFenceLostError, PartitionNotFoundError
+from core.utils.object_keys import new_upload_id, upload_key
 from services.workers.dispatcher import WorkerDispatcher
 
-from .test_file_quota_reservations import _create_user
+from .test_file_quota_reservations import _create_user, _file_count, _reservations
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")]
 
@@ -240,6 +242,104 @@ async def test_a_copy_of_a_file_being_replaced_is_refused(store):
     assert caught.value.code == "DOCUMENT_INDEXING_IN_PROGRESS"
     chunks.insert_entities.assert_not_awaited()
     assert await store.file_fence_repo.get(partition=PARTITION, file_id="copy-1") is None
+
+
+async def _source_held_by(store, *, lane: str | None, status: str, expired: bool) -> str:
+    """The copy's source, cataloged, with an INDEX fence held by a job in *status*."""
+    await store.document_repo.add_file_to_partition(file_id=FILE_ID, partition=PARTITION)
+    holder = f"holder-{uuid.uuid4().hex[:8]}"
+    await store.pool.execute(
+        """
+        INSERT INTO jobs (id, partition, file_id, status, lane, object_key)
+        VALUES ($1, $2, $3, $4, $5, $6)
+        """,
+        holder,
+        PARTITION,
+        FILE_ID,
+        status,
+        lane,
+        upload_key(new_upload_id(), ".pdf") if lane else None,
+    )
+    await store.pool.execute(
+        """
+        INSERT INTO file_fences (partition_name, file_id, holder_kind, holder_id, expires_at)
+        VALUES ($1, $2, 'index', $3, now() + make_interval(secs => $4))
+        """,
+        PARTITION,
+        FILE_ID,
+        holder,
+        -60.0 if expired else 600.0,
+    )
+    return holder
+
+
+async def _copy_with_a_reserved_slot(store) -> tuple[ConflictError | None, MagicMock, int]:
+    """Copy FILE_ID to ``copy-1`` as the copy route does, slot reserved and released after."""
+    user_id = await _create_user(store, file_quota=5)
+    reservation = f"copy-{uuid.uuid4().hex[:8]}"
+    await store.user_repo.try_reserve_file_slot(user_id, reservation, default_quota=-1)
+    copying, _ = _dispatcher(store)
+    chunks = _with_chunks(copying, FILE_ID)
+    refusal = None
+    try:
+        await copying.copy_file(
+            FILE_ID,
+            {"file_id": "copy-1", "partition": PARTITION},
+            PARTITION,
+            {"id": user_id},
+            quota_reservation_id=reservation,
+        )
+    except ConflictError as exc:
+        refusal = exc
+    # The route's teardown: a no-op once the copy's insert consumed the slot.
+    await store.user_repo.release_file_slot(reservation)
+    return refusal, chunks, user_id
+
+
+@pytest.mark.parametrize("status", ["QUEUED", "SERIALIZING"])
+async def test_a_copy_of_a_file_an_unfinished_queue_job_holds_is_refused_once_its_lease_ends(store, status):
+    # A queued job renews nothing while it waits for a worker: its fence holds
+    # on its job, not on its lease, for a copy as for any acquire.
+    holder = await _source_held_by(store, lane="cpu", status=status, expired=True)
+
+    refusal, chunks, user_id = await _copy_with_a_reserved_slot(store)
+
+    assert refusal is not None
+    assert (refusal.code, refusal.extra) == ("DOCUMENT_INDEXING_IN_PROGRESS", {"existing_task_id": holder})
+    chunks.insert_entities.assert_not_awaited()
+    assert not await store.pool.fetchval(
+        "SELECT 1 FROM files WHERE partition_name = $1 AND file_id = 'copy-1'", PARTITION
+    )
+    assert await store.file_fence_repo.get(partition=PARTITION, file_id="copy-1") is None
+    assert await _reservations(store, user_id) == 0
+    assert await _file_count(store, user_id) == 0
+
+
+@pytest.mark.parametrize(
+    ("lane", "status", "expired", "refused"),
+    [
+        pytest.param(None, "SERIALIZING", True, False, id="expired-ray-holder"),
+        pytest.param("cpu", "COMPLETED", True, False, id="expired-completed-queue-job"),
+        pytest.param("cpu", "FAILED", True, False, id="expired-failed-queue-job"),
+        pytest.param("cpu", "CANCELLED", True, False, id="expired-cancelled-queue-job"),
+        pytest.param(None, "SERIALIZING", False, True, id="live-ray-holder"),
+        pytest.param("cpu", "COMPLETED", False, True, id="live-completed-queue-job"),
+        pytest.param("cpu", "QUEUED", False, True, id="live-queued-queue-job"),
+    ],
+)
+async def test_a_copy_goes_ahead_once_no_holder_can_still_write(store, lane, status, expired, refused):
+    await _source_held_by(store, lane=lane, status=status, expired=expired)
+
+    refusal, chunks, user_id = await _copy_with_a_reserved_slot(store)
+
+    assert (refusal is not None) == refused
+    assert chunks.insert_entities.await_count == (0 if refused else 1)
+    assert bool(
+        await store.pool.fetchval("SELECT 1 FROM files WHERE partition_name = $1 AND file_id = 'copy-1'", PARTITION)
+    ) == (not refused)
+    assert await store.file_fence_repo.get(partition=PARTITION, file_id="copy-1") is None
+    assert await _reservations(store, user_id) == 0
+    assert await _file_count(store, user_id) == (0 if refused else 1)
 
 
 @pytest.mark.parametrize(
