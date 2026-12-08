@@ -199,7 +199,19 @@ class PgJobRepository(JobRepository):
                     return existing.model_copy(update={"payload": None})
                 raise ConflictError("The job ID belongs to a different submission.", code="INDEXING_JOB_ID_CONFLICT")
 
-            await conn.execute("SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE", job.partition)
+            # Held until commit: a partition delete waits for this enqueue, and
+            # one that committed while this waited leaves no row, so the
+            # enqueue can't carry on into a partition recreated after it.
+            partition_locked = await conn.fetchval(
+                "SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE",
+                job.partition,
+            )
+            if partition_locked is None:
+                raise OpenRAGError(
+                    "The requested partition does not exist.",
+                    code="PARTITION_NOT_FOUND",
+                    status_code=404,
+                )
 
             if max_unfinished_per_user is not None:
                 # Hold the lock until commit so the next submission counts
@@ -219,17 +231,6 @@ class PgJobRepository(JobRepository):
                         status_code=429,
                         retry_after=60,
                     )
-
-            partition_locked = await conn.fetchval(
-                "SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE",
-                job.partition,
-            )
-            if partition_locked is None:
-                raise OpenRAGError(
-                    "The requested partition does not exist.",
-                    code="PARTITION_NOT_FOUND",
-                    status_code=404,
-                )
 
             fence = await self._file_fence_repo.acquire(
                 partition=job.partition,
@@ -308,8 +309,13 @@ class PgJobRepository(JobRepository):
             row = await conn.fetchrow(
                 f"""
                 INSERT INTO jobs (id, partition, file_id, filename, user_id, status, lane, payload, object_key,
-                                  max_attempts, priority)
-                VALUES ($1, $2, $3, $4, $5, 'QUEUED', $6, $7, $8, $9, $10)
+                                  max_attempts, priority, created_at)
+                VALUES ($1, $2, $3, $4, $5, 'QUEUED', $6, $7, $8, $9, $10,
+                        -- The claim skips a job older than its partition, as one
+                        -- of a partition deleted and recreated. This job's
+                        -- transaction may have started before the partition
+                        -- row it locked was created.
+                        GREATEST(now(), (SELECT created_at FROM partitions WHERE partition = $2::varchar)))
                 RETURNING {_COLUMNS}, payload
                 """,
                 job.id,

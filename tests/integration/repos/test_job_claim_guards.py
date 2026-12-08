@@ -1,8 +1,13 @@
-"""T2's guards and priority (IDX_03B_SPEC section 3): what a claim never takes, and what it takes first."""
+"""T2's guards and priority (IDX_03B_SPEC section 3): what a claim never takes, what it takes first,
+and the enqueue and heartbeat edges a claim depends on."""
+
+import asyncio
 
 import pytest
 from core.models.catalog import IndexationJob
+from core.utils.exceptions import OpenRAGError
 
+from .test_file_fences import _wait_until_blocked_by
 from .test_file_quota_reservations import _create_user
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")]
@@ -72,3 +77,74 @@ async def test_claim_takes_the_higher_priority_job_first(postgres_store, same_pa
 
     assert await _claim(postgres_store) == [high.id]
     assert await _claim(postgres_store) == [low.id]
+
+
+async def test_an_enqueue_that_waited_behind_a_partition_delete_is_refused(postgres_store):
+    # The enqueue waits on the partition row behind its delete, then on the
+    # user's lock while the client recreates the partition. Carrying on, it
+    # would insert a job older than the new partition, which the claim skips
+    # as one of the deleted partition: never claimed, holding the file.
+    pool = postgres_store.pool
+    user_id = await _create_user(postgres_store, file_quota=-1)
+    partition = "guard-reset"
+    await postgres_store.partition_repo.create_partition(partition)
+    job = IndexationJob(partition=partition, file_id="reset-file", user_id=user_id, lane="cpu", object_key="uploads/r")
+    async with pool.acquire() as user_lock, pool.acquire() as deleter:
+        held_user = user_lock.transaction()
+        await held_user.start()
+        await user_lock.execute(
+            "SELECT pg_advisory_xact_lock(hashtext('openrag.indexing.enqueue.user'), $1::integer)", user_id
+        )
+        deletion = deleter.transaction()
+        await deletion.start()
+        await deleter.execute("SELECT 1 FROM partitions WHERE partition = $1 FOR UPDATE", partition)
+        enqueue = asyncio.create_task(
+            postgres_store.job_repo.enqueue(job, default_quota=-1, max_unfinished_per_user=100)
+        )
+        try:
+            await _wait_until_blocked_by(postgres_store, deleter)
+            await deleter.execute("DELETE FROM partitions WHERE partition = $1", partition)
+            await deletion.commit()
+            await postgres_store.partition_repo.create_partition(partition)
+        finally:
+            await held_user.commit()
+            with pytest.raises(OpenRAGError, match="PARTITION_NOT_FOUND") as refusal:
+                await asyncio.wait_for(enqueue, timeout=10)
+
+    assert refusal.value.status_code == 404
+    assert await postgres_store.job_repo.get_job(job.id) is None
+    retried = await postgres_store.job_repo.enqueue(job.model_copy(update={"id": "after-reset"}), default_quota=-1)
+    assert await _claim(postgres_store) == [retried.id]
+
+
+async def test_a_job_is_never_dated_before_its_partition(postgres_store):
+    # The enqueue's transaction starts, then waits; meanwhile the partition is
+    # deleted and recreated. The job finds the new partition, and must be
+    # claimable there: its created_at is not before the partition's.
+    pool = postgres_store.pool
+    user_id = await _create_user(postgres_store, file_quota=-1)
+    partition = "guard-dated"
+    await postgres_store.partition_repo.create_partition(partition)
+    job = IndexationJob(partition=partition, file_id="dated-file", user_id=user_id, lane="cpu", object_key="uploads/d")
+    async with pool.acquire() as retry_lock:
+        held = retry_lock.transaction()
+        await held.start()
+        # The lock a retry of the same job id would hold: taken first in the enqueue.
+        await retry_lock.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"indexing-enqueue:{job.id}")
+        enqueue = asyncio.create_task(postgres_store.job_repo.enqueue(job, default_quota=-1))
+        try:
+            await _wait_until_blocked_by(postgres_store, retry_lock)
+            await pool.execute("DELETE FROM partitions WHERE partition = $1", partition)
+            await postgres_store.partition_repo.create_partition(partition)
+        finally:
+            await held.commit()
+            await asyncio.wait_for(enqueue, timeout=10)
+
+    assert await pool.fetchval(
+        """
+        SELECT p.created_at <= j.created_at FROM jobs j JOIN partitions p ON p.partition = j.partition
+         WHERE j.id = $1
+        """,
+        job.id,
+    )
+    assert await _claim(postgres_store) == [job.id]
