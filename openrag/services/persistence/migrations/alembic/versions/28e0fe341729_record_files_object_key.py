@@ -177,7 +177,7 @@ def _remove_object_keys() -> None:
     after = 0
     with op.get_context().autocommit_block():
         while True:
-            ids = bind.execute(
+            batch = bind.execute(
                 sa.text(
                     f"""
                     WITH batch AS (
@@ -192,7 +192,8 @@ def _remove_object_keys() -> None:
                     """,
                 ),
                 {"after": after, "batch": _BATCH},
-            ).scalars().all()
+            )
+            ids = batch.scalars().all()
             if not ids:
                 return
             after = max(ids)
