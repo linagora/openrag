@@ -11,36 +11,35 @@ from core.ports.file_fence_repo import FileFenceRepository
 
 _TERMINAL_JOB_STATUSES = sorted(state.value for state in TERMINAL_TASK_STATES)
 
-# Takes a free fence, renews our own, or takes one whose holder is gone; returns
-# nothing when another holder keeps it. Who that holder is comes from a second
-# statement: a fallback branch in this one would read the snapshot the statement
-# started with, so after waiting on a concurrent take-over it would name the
-# holder that was just replaced.
-_ACQUIRE_SQL = """
-WITH taken AS (
-    INSERT INTO file_fences (partition_name, file_id, holder_kind, holder_id, expires_at)
-    VALUES ($1, $2, $3, $4, clock_timestamp() + make_interval(secs => $5))
-    ON CONFLICT (partition_name, file_id) DO UPDATE
-       SET holder_kind = EXCLUDED.holder_kind,
-           holder_id = EXCLUDED.holder_id,
-           acquired_at = CASE
-               WHEN file_fences.holder_id = EXCLUDED.holder_id THEN file_fences.acquired_at
-               ELSE clock_timestamp()
-           END,
-           expires_at = clock_timestamp() + make_interval(secs => $5)
-     WHERE file_fences.holder_id = EXCLUDED.holder_id
-        OR file_fences.expires_at <= clock_timestamp()
-        OR (
-            file_fences.holder_kind = 'index'
-            AND EXISTS (
-                SELECT 1 FROM jobs
-                 WHERE jobs.id = file_fences.holder_id
-                   AND jobs.status = ANY($6::text[])
-            )
-        )
-    RETURNING partition_name, file_id, holder_kind, holder_id, acquired_at, expires_at
-)
-SELECT partition_name, file_id, holder_kind, holder_id, acquired_at, expires_at FROM taken
+_INSERT_SQL = """
+INSERT INTO file_fences (partition_name, file_id, holder_kind, holder_id, expires_at)
+VALUES ($1, $2, $3, $4, clock_timestamp() + make_interval(secs => $5))
+ON CONFLICT (partition_name, file_id) DO NOTHING
+RETURNING partition_name, file_id, holder_kind, holder_id, acquired_at, expires_at
+"""
+
+_UPDATE_SQL = """
+UPDATE file_fences
+   SET holder_kind = $3,
+       holder_id = $4,
+       acquired_at = CASE WHEN holder_id = $4 THEN acquired_at ELSE clock_timestamp() END,
+       expires_at = clock_timestamp() + make_interval(secs => $5)
+ WHERE partition_name = $1 AND file_id = $2
+   AND (
+       holder_id = $4
+       OR (expires_at <= clock_timestamp() AND NOT EXISTS (
+           SELECT 1 FROM jobs
+            WHERE jobs.id = file_fences.holder_id
+              AND file_fences.holder_kind = 'index'
+              AND jobs.lane IS NOT NULL
+              AND jobs.status <> ALL($6::text[])
+       ))
+       OR (holder_kind = 'index' AND EXISTS (
+           SELECT 1 FROM jobs
+            WHERE jobs.id = file_fences.holder_id AND jobs.status = ANY($7::text[])
+       ))
+   )
+RETURNING partition_name, file_id, holder_kind, holder_id, acquired_at, expires_at
 """
 
 _HOLDER_SQL = """
@@ -49,15 +48,49 @@ SELECT partition_name, file_id, holder_kind, holder_id, acquired_at, expires_at
  WHERE partition_name = $1 AND file_id = $2
 """
 
-# The fence while its lease runs. Unlike _ACQUIRE_SQL, a terminal job does not
-# free an index fence here: a job can turn FAILED while its worker still writes
-# (fail_orphaned_jobs at startup), and only the lease is kept fresh by the
-# holder that is actually running.
+# Hands a released fence to the file's oldest QUEUED queue job. Safe only once
+# T12 and T13 (IDX_03B_SPEC) cancel a file's or a partition's queued jobs in
+# the delete's own transaction: until then a replacement still queued behind a
+# file delete gets the fence and would index the deleted file again, and since
+# ``jobs`` has no foreign key to ``partitions``, a partition deleted and
+# recreated hands it to a stale QUEUED job of the old one. Nothing claims queue
+# jobs yet, so the queue must stay disabled until T12 and T13 land.
+_HANDOFF_SQL = """
+UPDATE file_fences AS fence
+   SET holder_kind = 'index', holder_id = pending.id
+  FROM (
+      SELECT id FROM jobs
+       WHERE partition = $1 AND file_id = $2 AND lane IS NOT NULL AND status = 'QUEUED'
+       ORDER BY created_at, id
+       LIMIT 1
+  ) AS pending
+ WHERE fence.partition_name = $1 AND fence.file_id = $2
+   AND (fence.holder_kind <> 'index' OR fence.holder_id <> pending.id)
+RETURNING fence.partition_name, fence.file_id, fence.holder_kind, fence.holder_id,
+          fence.acquired_at, fence.expires_at
+"""
+
+# The fence while its lease runs, or while the queue job holding it is
+# unfinished. Unlike _UPDATE_SQL, a terminal job does not free an index fence
+# here: a job can turn FAILED while its worker still writes (fail_orphaned_jobs
+# at startup), and only the lease is kept fresh by the holder that is actually
+# running. The other way round, an expired fence held by a QUEUED or
+# SERIALIZING queue job is still live, as _UPDATE_SQL keeps it: a queue job
+# waiting for a worker renews nothing, and a copy that read the file meanwhile
+# would copy what that job is about to replace.
 _LIVE_SQL = """
 SELECT partition_name, file_id, holder_kind, holder_id, acquired_at, expires_at
   FROM file_fences
  WHERE partition_name = $1 AND file_id = $2
-   AND expires_at > now()
+   AND (
+       expires_at > now()
+       OR (holder_kind = 'index' AND EXISTS (
+           SELECT 1 FROM jobs
+            WHERE jobs.id = file_fences.holder_id
+              AND jobs.lane IS NOT NULL
+              AND jobs.status <> ALL($3::text[])
+       ))
+   )
 """
 
 # Each retry means the holder released the fence between the two statements;
@@ -85,24 +118,44 @@ class PgFileFenceRepository(FileFenceRepository):
         _connection: asyncpg.Connection | None = None,
     ) -> FileFence:
         """Use the caller's transaction when acquiring a fence for queue admission."""
-        connection = self.pool if _connection is None else _connection
+        args = (partition, file_id, kind.value, holder_id, float(ttl_seconds))
         # No status matches an empty list: an unexpired INDEX fence then stays
         # with its task whatever its jobs row says.
         finished_statuses = _TERMINAL_JOB_STATUSES if take_over_finished_task else []
+        if _connection is not None:
+            return await self._acquire_in_transaction(_connection, args, finished_statuses)
+        async with self.pool.acquire() as connection, connection.transaction(isolation="read_committed"):
+            return await self._acquire_in_transaction(connection, args, finished_statuses)
+
+    async def _acquire_in_transaction(
+        self,
+        connection: asyncpg.Connection,
+        args: tuple[str, str, str, str, float],
+        finished_statuses: list[str],
+    ) -> FileFence:
         for _ in range(_ACQUIRE_ATTEMPTS):
-            row = await connection.fetchrow(
-                _ACQUIRE_SQL,
-                partition,
-                file_id,
-                kind.value,
-                holder_id,
-                float(ttl_seconds),
-                finished_statuses,
-            )
-            if row is None:
-                row = await connection.fetchrow(_HOLDER_SQL, partition, file_id)
-            if row is not None:
-                return _row_to_fence(row)
+            granted = await connection.fetchrow(_INSERT_SQL, *args)
+            if granted is None:
+                holder = await connection.fetchrow(_HOLDER_SQL + " FOR UPDATE", *args[:2])
+                if holder is None:
+                    continue
+                # Read job state after locking the fence so a concurrent enqueue's
+                # committed job is visible, even if the fence lock made us wait.
+                granted = await connection.fetchrow(_UPDATE_SQL, *args, _TERMINAL_JOB_STATUSES, finished_statuses)
+                if granted is None:
+                    return _row_to_fence(holder)
+                if holder["holder_id"] == args[3]:
+                    return _row_to_fence(granted)
+
+            # Deletes already take priority over indexing.
+            if args[2] == FileFenceKind.DELETE.value:
+                return _row_to_fence(granted)
+
+            # A waiting replacement can outlive the previous holder and its row.
+            # Give it the fence before exposing the new grant to the caller.
+            pending = await connection.fetchrow(_HANDOFF_SQL, *args[:2])
+            return _row_to_fence(granted if pending is None else pending)
+        partition, file_id = args[:2]
         raise RuntimeError(f"Could not read the fence of file {file_id!r} in partition {partition!r}")
 
     async def take_over(
@@ -207,7 +260,7 @@ class PgFileFenceRepository(FileFenceRepository):
         return _row_to_fence(row) if row is not None else None
 
     async def get_live(self, *, partition: str, file_id: str) -> FileFence | None:
-        row = await self.pool.fetchrow(_LIVE_SQL, partition, file_id)
+        row = await self.pool.fetchrow(_LIVE_SQL, partition, file_id, _TERMINAL_JOB_STATUSES)
         return _row_to_fence(row) if row is not None else None
 
 

@@ -37,6 +37,18 @@ async def _job(store, status: DocumentStatus) -> str:
     return job_id
 
 
+async def _queue_job(store, status: DocumentStatus) -> str:
+    job_id = uuid.uuid4().hex
+    await store.pool.execute(
+        "INSERT INTO jobs (id, status, partition, file_id, lane) VALUES ($1, $2, $3, $4, 'cpu')",
+        job_id,
+        status.value,
+        PARTITION,
+        FILE_ID,
+    )
+    return job_id
+
+
 async def _wait_until_blocked_by(store, conn, timeout=5.0) -> None:
     """Return once another backend waits on a lock that *conn* holds."""
     blocker = await conn.fetchval("SELECT pg_backend_pid()")
@@ -161,6 +173,44 @@ async def test_an_expired_fence_is_taken(store):
     assert fence.holder_id == "task-b"
 
 
+async def test_a_holder_acquiring_again_keeps_its_fence_while_a_queue_job_waits(store):
+    # The handoff to a waiting queue job is for a fence just freed, never for
+    # one its holder is renewing.
+    await _acquire(store, "task-a")
+    await _queue_job(store, DocumentStatus.QUEUED)
+
+    fence = await _acquire(store, "task-a")
+
+    assert fence.holder_id == "task-a"
+
+
+async def test_expired_ray_job_fence_is_taken(store):
+    holder = await _job(store, DocumentStatus.QUEUED)
+    await _acquire(store, holder, ttl=0)
+
+    fence = await _acquire(store, "task-b")
+
+    assert fence.holder_id == "task-b"
+
+
+@pytest.mark.parametrize("status", [DocumentStatus.QUEUED, DocumentStatus.SERIALIZING])
+async def test_expired_queue_fence_stays_held_until_job_finishes(store, status):
+    holder = uuid.uuid4().hex
+    await store.pool.execute(
+        "INSERT INTO jobs (id, status, partition, file_id, lane) VALUES ($1, $2, $3, $4, 'cpu')",
+        holder,
+        status.value,
+        PARTITION,
+        FILE_ID,
+    )
+    await _acquire(store, holder, ttl=0)
+
+    assert (await _acquire(store, "other", kind=FileFenceKind.METADATA)).holder_id == holder
+
+    await store.pool.execute("UPDATE jobs SET status = 'CANCELLED' WHERE id = $1", holder)
+    assert (await _acquire(store, "other", kind=FileFenceKind.METADATA)).holder_id == "other"
+
+
 @pytest.mark.parametrize("status", [DocumentStatus.COMPLETED, DocumentStatus.FAILED, DocumentStatus.CANCELLED])
 async def test_an_index_fence_whose_job_is_over_is_taken(store, status):
     holder = await _job(store, status)
@@ -251,6 +301,34 @@ async def test_an_index_fence_whose_job_runs_is_live(store, status):
     await _acquire(store, holder)
 
     assert (await store.file_fence_repo.get_live(partition=PARTITION, file_id=FILE_ID)).holder_id == holder
+
+
+@pytest.mark.parametrize("status", [DocumentStatus.QUEUED, DocumentStatus.SERIALIZING])
+async def test_an_expired_index_fence_of_an_unfinished_queue_job_is_live(store, status):
+    # A queued job renews nothing while it waits for a worker, and acquire
+    # keeps its fence past the lease: what may still write the file says so too.
+    holder = await _queue_job(store, status)
+    await _acquire(store, holder, ttl=0)
+
+    assert (await store.file_fence_repo.get_live(partition=PARTITION, file_id=FILE_ID)).holder_id == holder
+
+    await store.pool.execute("UPDATE jobs SET status = 'COMPLETED' WHERE id = $1", holder)
+    assert await store.file_fence_repo.get_live(partition=PARTITION, file_id=FILE_ID) is None
+
+
+@pytest.mark.parametrize("status", [DocumentStatus.QUEUED, DocumentStatus.SERIALIZING])
+async def test_an_expired_index_fence_of_an_unfinished_ray_job_is_not_live(store, status):
+    holder = await _job(store, status)
+    await _acquire(store, holder, ttl=0)
+
+    assert await store.file_fence_repo.get_live(partition=PARTITION, file_id=FILE_ID) is None
+
+
+async def test_an_expired_delete_fence_is_not_live_whatever_its_job_row_says(store):
+    holder = await _queue_job(store, DocumentStatus.QUEUED)
+    await _acquire(store, holder, kind=FileFenceKind.DELETE, ttl=0)
+
+    assert await store.file_fence_repo.get_live(partition=PARTITION, file_id=FILE_ID) is None
 
 
 async def test_a_delete_fence_is_live_whatever_its_job_row_says(store):
