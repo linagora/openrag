@@ -135,7 +135,8 @@ startup refuses to start until then. One that doesn't
 and lets clients set `object_key` again, and neither `helm rollback` nor its
 migration Job (a `pre-upgrade` hook) runs the downgrade. Run it before rolling
 back, from a pod of this release, `d9e2e59a7a4e` being the revision before this
-one:
+one (to roll back further, downgrade to the last revision of the release you go
+back to):
 
 ```bash
 kubectl exec -n <release namespace> deploy/<fullname>-openrag -- \

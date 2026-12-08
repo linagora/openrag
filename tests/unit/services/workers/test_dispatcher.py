@@ -4214,6 +4214,18 @@ async def test_a_copy_interrupted_once_its_object_is_written_deletes_it(memory_o
 
 
 @pytest.mark.asyncio
+async def test_a_copy_does_not_copy_an_original_stored_for_another_file(memory_object_store) -> None:
+    # A key a client could set before the upgrade: another file's original.
+    document_repo = _document_repo()
+    other = object_keys.original_key("tenant-c", "secret", object_keys.new_upload_id(), ".pdf")
+    await _source_row(memory_object_store, document_repo, key=other)
+
+    await _copy_into_tenant_b(_copying_dispatcher(memory_object_store, document_repo=document_repo))
+
+    assert set(memory_object_store.objects) == {other}
+
+
+@pytest.mark.asyncio
 async def test_a_copy_cancelled_by_an_anyio_scope_still_removes_what_it_wrote(memory_object_store) -> None:
     # An MCP tool call runs in an anyio cancel scope, which cancels every await
     # of the task once it is cancelled, the copy's own clean-up included.

@@ -987,7 +987,9 @@ class WorkerDispatcher(IndexingDispatcher):
             file_metadata = dict(source_file_metadata)
             file_metadata.update(public_metadata)
             file_metadata["indexed_at"] = indexed_at.isoformat()
-            own_object = await self._copy_original(source_file_metadata, target_partition, target_file_id)
+            own_object = await self._copy_original(
+                source_file_metadata, (partition, file_id), target_partition, target_file_id
+            )
             if own_object is not None:
                 # So deleting either file never takes the other's original.
                 file_metadata["object_key"] = own_object
@@ -1095,12 +1097,15 @@ class WorkerDispatcher(IndexingDispatcher):
                     claim_token=claim_token,
                 )
 
-    async def _copy_original(self, source_row: Mapping[str, Any], partition: str, file_id: str) -> str | None:
+    async def _copy_original(
+        self, source_row: Mapping[str, Any], source: tuple[str, str], partition: str, file_id: str
+    ) -> str | None:
         """Copy the source file's original to the copy's own key, and return that key.
 
         ``None`` when there is nothing to copy: no store, a row naming no
-        object the store keeps (a ``source`` from an older ``DATA_DIR``), an
-        upload stored with ``SAVE_UPLOADED_FILES=false`` (deleted once indexed,
+        object the store keeps (a ``source`` from an older ``DATA_DIR``, an
+        ``originals/`` key stored for another file than ``source``), an upload
+        stored with ``SAVE_UPLOADED_FILES=false`` (deleted once indexed,
         gone or about to be), or an original already gone. The copy then keeps
         its source's ``object_key`` and ``source``, as copies always kept the
         ``source``.
@@ -1113,7 +1118,8 @@ class WorkerDispatcher(IndexingDispatcher):
         # Checked whatever the source holds, as at upload: an id too long for
         # a key is refused even when there is no original to copy.
         object_keys.original_key(partition, file_id, object_keys.new_upload_id())
-        source_key = store.key_of(source_row)
+        # An original stored for another file is never the source's to copy.
+        source_key = store.key_of(source_row, partition=source[0], file_id=source[1])
         if source_key is None or object_keys.parse_key(source_key).prefix == object_keys.UPLOADS:
             return None
         key = object_keys.original_key(
