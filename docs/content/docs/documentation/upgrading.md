@@ -215,7 +215,10 @@ gone.
 it now serves spreadsheets too: their chunks name only the file name, and
 `/static` answered `404` for them. A request for several byte ranges gets the
 whole file instead of a multipart answer, which was sent cut short; a single
-range, as media players send, is served as before.
+range, as media players send, is served as before. A download paused before the
+upgrade and resumed with a date in `If-Range` (the `Last-Modified` the previous
+release sent) starts over from the beginning once: the route sends no
+`Last-Modified`, and resumes only on its ETag.
 
 `scripts/find_orphan_originals.py` lists the files under the new directories too.
 
