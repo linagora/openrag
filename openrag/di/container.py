@@ -226,7 +226,10 @@ class ServiceContainer:
 
         ``seed_users`` provisions ``auth.seed_users``. Only the API process
         passes it: Chainlit and the MCP server build their own container in a
-        separate process, and the accounts must have one writer.
+        separate process, and the accounts must have one writer. With
+        ``FILE_FENCES=postgres`` it also starts the sweep that deletes the
+        uploads of superseded queue jobs, so that sweep runs in each API
+        process; ``shutdown()`` cancels it.
         """
         if self._catalog_store is not None:
             await self._initialize_step("initializing catalog store", self._catalog_store.initialize)

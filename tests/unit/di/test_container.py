@@ -356,6 +356,26 @@ class TestCatalogStoreWiring:
                 await asyncio.gather(task, return_exceptions=True)
 
     @pytest.mark.asyncio
+    async def test_shutdown_cancels_the_superseded_upload_sweep(self):
+        """The sweep loops for good: shutdown cancels it before closing the pool under it."""
+        calls: list = []
+        c = self._seeding_container(calls, [], file_fences="postgres")
+
+        await c.initialize(seed_users=True)
+        task = c._superseded_upload_cleanup
+        assert task is not None
+        # Nothing else to close: the sweep is what this test watches.
+        c._embedder_swap_service = None
+        c._catalog_store = None
+        try:
+            await asyncio.wait_for(c.shutdown(), timeout=5)
+            assert task.cancelled()
+            assert c._superseded_upload_cleanup is None
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    @pytest.mark.asyncio
     async def test_seed_users_run_after_the_partitions_when_asked(self):
         """The API process seeds auth.seed_users once the partitions exist."""
         calls: list = []
