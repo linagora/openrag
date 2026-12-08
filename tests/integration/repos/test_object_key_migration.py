@@ -202,7 +202,9 @@ async def test_downgrade_removes_every_key_and_a_new_upgrade_records_them_again(
         'UPDATE files SET file_metadata = (file_metadata::jsonb || \'{"object_key": "legacy/other.pdf"}\')::json'
     )
 
-    await asyncio.to_thread(command.downgrade, cfg, PREVIOUS)
+    # As upgrading.md runs it: relative to this revision, whatever its parent.
+    await asyncio.to_thread(command.downgrade, cfg, f"{REVISION}-1")
+    assert await conn.fetchval("SELECT version_num FROM alembic_version") == PREVIOUS
     assert "object_key" not in (await _metadata(conn))["legacy"]
     assert not await _has_index(conn)
 
