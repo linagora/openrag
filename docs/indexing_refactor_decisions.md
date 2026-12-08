@@ -165,14 +165,14 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Why:** `data_dir` holds more than uploads, and the catalog stores paths as the API sees them. Run on the host, or against another database, every upload would look unreferenced.
 - **Rejected:** a `--force` past that refusal. A catalog that really references no upload is rare, and the list shows what to remove by hand.
 
-## D14. Keep the 50-claimer claim-latency gate
+## D14. The claim-latency gate is measured at the final 3b head
 
-**#1431**, `claim_jobs` (#1539). Status: confirmed by Hedi, 2026-12-02.
+**#1431**, `claim_jobs` (#1539). Status: taken, decided 2026-12-03 in the review of #1539. It replaces this PR's first gate, confirmed by Hedi on 2026-12-02.
 
-- **Decision:** preserve exact per-user fairness and require p95 at or below 20 ms with 100k queued jobs and 50 claimers, in both back-to-back and 0–2 second think-time runs.
-- **Why:** this is the gate confirmed for this PR. The review comment's roughly 125 ms result used a one-job, reset-per-batch workload and recommends treating concurrent latency as informational; it does not change the confirmed gate. On PostgreSQL 15.19 with 100k queued jobs, 200 users, 300 running jobs, 50 separate claim processes and `limit=1`, the best uninstrumented back-to-back p95 was 177.7 ms with a 4-row initial / 16-row refill window. An instrumented run of the same window measured 181.2 ms back-to-back and 16.5 ms with 0–2 seconds of think time, with no duplicate claims. The instrumentation counted 25 claim-lock attempts per call at p50 and 48 at p95. The 4/16 window was fastest in the no-think window sweep.
-- **Rejected:** lowering the target to a single claimer or making the 50-claimer result informational.
-- **Impact:** the concurrent performance gate remains open; fairness and the latency requirement are unchanged.
+- **Decision:** one claimer, p95 under 20 ms with 10k and with 100k queued jobs. 50 claimers starting together: no job claimed twice, no deadlock, and p95 under 250 ms as a regression bound. Both measured with claims of 1 and of 4, at the final head of 3b (after #1540), whose claim is fair per partition instead of this PR's per user.
+- **Why:** 50 claimers spend their time skipping jobs another claimer has just locked, the same at 10k as at 100k queued, and each claim hands out a file whose parse takes seconds or minutes, so that time costs no throughput. A measurement of this PR's per-user claim says nothing about the claim 3b ships.
+- **Rejected:** p95 under 20 ms for 50 claimers, this PR's first gate. With 100k queued jobs, 200 users and 300 running, the best back-to-back run of the per-user claim measured 177.7 ms at p95, and an instrumented run 16.5 ms with 0–2 s of think time, with no duplicate claims. Also rejected: keeping the per-user claim's measurements.
+- **Impact:** this PR isn't gated on latency. #1540 runs the benchmark and records it here.
 
 ## D15. A superseded replacement's staged upload is deleted by a sweep in each API process, only with `FILE_FENCES=postgres`
 
