@@ -17,6 +17,8 @@ depends_on: str | Sequence[str] | None = None
 
 TABLE = "queue_superseded_uploads"
 INDEX = "ix_queue_superseded_uploads_due"
+KEY_INDEX = "ix_queue_superseded_uploads_object_key"
+JOBS_KEY_INDEX = "ix_jobs_object_key"
 
 
 def upgrade() -> None:
@@ -29,10 +31,20 @@ def upgrade() -> None:
         )
     if not index_exists(TABLE, INDEX):
         op.create_index(INDEX, TABLE, ["retry_at", "job_id"])
+    # Every queue enqueue checks its key in the table, and the sweep looks up
+    # queue jobs by key: without these both scan, and the table grows for as
+    # long as nothing sweeps it (FILE_FENCES=ray).
+    if not index_exists(TABLE, KEY_INDEX):
+        op.create_index(KEY_INDEX, TABLE, ["object_key"])
+    if not index_exists("jobs", JOBS_KEY_INDEX):
+        op.create_index(JOBS_KEY_INDEX, "jobs", ["object_key"], postgresql_where=sa.text("lane IS NOT NULL"))
 
-    # Capture supersessions already committed by the preceding code. Keyed on
-    # ``superseded_by``, not on the ``'superseded'`` code, which moves from
-    # ``error_reason`` to ``error_code`` with 3b-2 (IDX_03B_SPEC, T11).
+    # Record the supersessions already written by this branch's earlier
+    # revisions: only a database that ran them has any, since nothing on
+    # develop writes ``superseded_by``. Keyed on ``superseded_by``, not on the
+    # ``'superseded'`` code, which moves from ``error_reason`` to
+    # ``error_code`` with 3b-2 (IDX_03B_SPEC, T11). A job whose successor
+    # staged the same key is left out: that object is still in use.
     op.execute(
         """
         INSERT INTO queue_superseded_uploads (job_id, object_key)
@@ -46,5 +58,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    if index_exists("jobs", JOBS_KEY_INDEX):
+        op.drop_index(JOBS_KEY_INDEX, table_name="jobs")
     if table_exists(TABLE):
         op.drop_table(TABLE)

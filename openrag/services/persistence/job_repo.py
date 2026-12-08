@@ -336,11 +336,14 @@ class PgJobRepository(JobRepository):
                 # A committed job (``files.indexed_by_job`` is its id) back in
                 # QUEUED to finish what follows its commit is not superseded:
                 # it can only end COMPLETED (IDX_03B_SPEC I8, P10). It keeps
-                # the fence, and this replace gets it when that job ends.
+                # the fence, and this replace gets it when that job ends. A
+                # superseded job never sends its callback, so its token goes
+                # in the same statement; the rest of its payload stays.
                 superseded = await conn.fetch(
                     """
                     UPDATE jobs
                        SET status = 'CANCELLED', error_reason = 'superseded', superseded_by = $3,
+                           payload = payload - 'callback_token_encrypted',
                            completed_at = clock_timestamp(), updated_at = clock_timestamp()
                      WHERE partition = $1 AND file_id = $2 AND lane IS NOT NULL
                        AND status = 'QUEUED' AND id <> $3
@@ -1513,9 +1516,11 @@ class PgJobRepository(JobRepository):
         """Lease cleanup records without holding a transaction during object deletion.
 
         A record is skipped while its object is in use: an unfinished queue
-        job reads the same key, a catalog row was indexed by a job that had
-        that key, or a catalog row's ``source`` is the path an ``originals/``
-        or ``uploads/`` key names under ``source_prefix`` (the resolved data
+        job reads the same key, a catalog row was indexed by a queue job that
+        had that key (only a queue job's commit writes ``indexed_by_job``, and
+        the lane filter keeps both lookups on ``ix_jobs_object_key``), or a
+        catalog row's ``source`` is the path an ``originals/`` or
+        ``uploads/`` key names under ``source_prefix`` (the resolved data
         directory, with a trailing ``/``; ``source`` holds that absolute path
         for an upload on ``fs``). A ``legacy/`` key isn't matched by path: the
         sweep never deletes one, only drops its record, and a record kept
@@ -1537,7 +1542,7 @@ class PgJobRepository(JobRepository):
                          JOIN files ON files.partition_name = indexer.partition
                                    AND files.file_id = indexer.file_id
                                    AND files.indexed_by_job = indexer.id
-                        WHERE indexer.object_key = cleanup.object_key
+                        WHERE indexer.object_key = cleanup.object_key AND indexer.lane IS NOT NULL
                    )
                    AND NOT EXISTS (
                        SELECT 1 FROM files

@@ -356,6 +356,34 @@ class TestCatalogStoreWiring:
                 await asyncio.gather(task, return_exceptions=True)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("file_fences", ["ray", "postgres"])
+    async def test_superseded_upload_sweep_runs_only_in_the_api_process(self, file_fences):
+        """Ray workers build a container too (seed_users=False): only the API process sweeps."""
+        calls: list = []
+        c = self._seeding_container(calls, [], file_fences=file_fences)
+
+        await c.initialize(seed_users=False)
+
+        assert c._superseded_upload_cleanup is None
+
+    @pytest.mark.asyncio
+    async def test_a_second_initialize_keeps_the_running_sweep(self):
+        calls: list = []
+        c = self._seeding_container(calls, [], file_fences="postgres")
+        await c.initialize(seed_users=True)
+        first = c._superseded_upload_cleanup
+        assert first is not None
+        try:
+            await c.initialize(seed_users=True)
+
+            assert c._superseded_upload_cleanup is first
+            assert [task for task in asyncio.all_tasks() if task.get_name() == "superseded-upload-cleanup"] == [first]
+        finally:
+            for task in [first, c._superseded_upload_cleanup]:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    @pytest.mark.asyncio
     async def test_shutdown_cancels_the_superseded_upload_sweep(self):
         """The sweep loops for good: shutdown cancels it before closing the pool under it."""
         calls: list = []

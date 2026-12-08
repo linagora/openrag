@@ -11,6 +11,7 @@ import asyncpg
 import pytest
 import pytest_asyncio
 from alembic import command
+from alembic.script import ScriptDirectory
 from core.models.catalog import QUEUE_LANES, DocumentStatus, IndexationJob
 from services.persistence.schema import metadata
 from sqlalchemy import CheckConstraint, create_engine
@@ -149,26 +150,82 @@ async def test_upgrade_after_metadata_created_columns_and_indexes(migration_data
         await conn.close()
 
 
+CLEANUP_PARENT = "d9e2e59a7a4e"
+_OBJECT_KEY_INDEXES = {
+    "queue_superseded_uploads": "ix_queue_superseded_uploads_object_key",
+    "jobs": "ix_jobs_object_key",
+}
+
+
+async def _object_key_indexes(conn: asyncpg.Connection) -> dict[str, str]:
+    rows = await conn.fetch(
+        "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = 'public' AND indexname = ANY($1::text[])",
+        list(_OBJECT_KEY_INDEXES.values()),
+    )
+    return {row["indexname"]: row["indexdef"] for row in rows}
+
+
+def _assert_object_key_indexes(indexes: dict[str, str]) -> None:
+    assert set(indexes) == set(_OBJECT_KEY_INDEXES.values())
+    assert "(object_key)" in indexes["ix_queue_superseded_uploads_object_key"]
+    assert "(object_key) WHERE (lane IS NOT NULL)" in indexes["ix_jobs_object_key"]
+
+
 async def test_superseded_upload_cleanup_migration_backfills_pending_uploads(migration_database):
     cfg, dsn = migration_database
-    queue_columns_revision = "d9f1c27b5e40"
-    await asyncio.to_thread(command.upgrade, cfg, queue_columns_revision)
+    await asyncio.to_thread(command.upgrade, cfg, CLEANUP_PARENT)
     conn = await asyncpg.connect(dsn)
     try:
+        # Only a queue job cancelled by a supersession, whose successor staged
+        # another key (or is gone), leaves an object nothing will read.
         await conn.execute(
             """
             INSERT INTO jobs (id, partition, status, lane, object_key, superseded_by)
             VALUES ('superseded', 'default', 'CANCELLED', 'cpu', 'uploads/old', 'pending'),
-                   ('cancelled', 'default', 'CANCELLED', 'cpu', 'uploads/cancelled', NULL),
-                   ('pending', 'default', 'QUEUED', 'cpu', 'uploads/new', NULL)
+                   ('pending', 'default', 'QUEUED', 'cpu', 'uploads/new', NULL),
+                   ('successor-purged', 'default', 'CANCELLED', 'cpu', 'uploads/purged', 'gone'),
+                   ('same-key', 'default', 'CANCELLED', 'cpu', 'uploads/shared', 'same-key-successor'),
+                   ('same-key-successor', 'default', 'QUEUED', 'cpu', 'uploads/shared', NULL),
+                   ('ray', 'default', 'CANCELLED', NULL, 'uploads/ray', 'pending'),
+                   ('not-cancelled', 'default', 'QUEUED', 'cpu', 'uploads/queued', 'pending'),
+                   ('no-key', 'default', 'CANCELLED', 'cpu', NULL, 'pending'),
+                   ('cancelled', 'default', 'CANCELLED', 'cpu', 'uploads/cancelled', NULL)
             """
         )
         for _ in range(2):
             await asyncio.to_thread(command.upgrade, cfg, "head")
-            records = await conn.fetch("SELECT job_id, object_key FROM queue_superseded_uploads")
-            assert [tuple(record) for record in records] == [("superseded", "uploads/old")]
-            await asyncio.to_thread(command.downgrade, cfg, queue_columns_revision)
+            records = await conn.fetch("SELECT job_id, object_key FROM queue_superseded_uploads ORDER BY job_id")
+            assert [tuple(record) for record in records] == [
+                ("successor-purged", "uploads/purged"),
+                ("superseded", "uploads/old"),
+            ]
+            _assert_object_key_indexes(await _object_key_indexes(conn))
+            await asyncio.to_thread(command.downgrade, cfg, CLEANUP_PARENT)
             assert await conn.fetchval("SELECT to_regclass('queue_superseded_uploads')") is None
+            assert await _object_key_indexes(conn) == {}
+    finally:
+        await conn.close()
+
+
+async def test_object_key_indexes_on_a_database_created_from_the_models(migration_database):
+    # create_all builds the current models at startup, then alembic runs over
+    # them: the indexes must come out the same, and the upgrade must skip them.
+    cfg, dsn = migration_database
+    engine = create_engine(cfg.get_main_option("sqlalchemy.url"))
+    try:
+        await asyncio.to_thread(metadata.create_all, engine)
+    finally:
+        engine.dispose()
+    conn = await asyncpg.connect(dsn)
+    try:
+        created = await _object_key_indexes(conn)
+        _assert_object_key_indexes(created)
+        await asyncio.to_thread(command.stamp, cfg, CLEANUP_PARENT)
+        await asyncio.to_thread(command.upgrade, cfg, "head")
+        # The graph's head: the cleanup revision, or a merge revision over it.
+        head = ScriptDirectory.from_config(cfg).get_current_head()
+        assert await conn.fetchval("SELECT version_num FROM alembic_version") == head
+        assert await _object_key_indexes(conn) == created
     finally:
         await conn.close()
 

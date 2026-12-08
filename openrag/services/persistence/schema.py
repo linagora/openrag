@@ -368,6 +368,8 @@ queue_superseded_uploads = Table(
     Column("object_key", Text, nullable=False),
     Column("retry_at", DateTime(timezone=True), nullable=False, server_default=text("now()")),
     Index("ix_queue_superseded_uploads_due", "retry_at", "job_id"),
+    # Every queue enqueue checks its key here.
+    Index("ix_queue_superseded_uploads_object_key", "object_key"),
 )
 
 
@@ -474,6 +476,13 @@ jobs = Table(
     Index("ix_jobs_settled_at", text("COALESCE(completed_at, created_at)")),
     # Incident lookups start from a file, not a task id.
     Index("ix_jobs_partition_file_id", "partition", "file_id"),
+    # The superseded-upload sweep looks up queue jobs by their staged upload.
+    # Ray rows are left out: most have no key, the rest a legacy one.
+    Index(
+        "ix_jobs_object_key",
+        "object_key",
+        postgresql_where=text("lane IS NOT NULL"),
+    ),
     CheckConstraint(
         "stage_tracking_version IS NULL OR stage_tracking_version IN (0, 1)",
         name="ck_jobs_stage_tracking_version",
