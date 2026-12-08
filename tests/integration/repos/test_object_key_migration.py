@@ -103,6 +103,28 @@ async def test_upgrade_records_the_key_of_each_file_the_store_keeps(previous_db)
     assert await _has_index(conn)
 
 
+async def test_upgrade_records_the_key_of_a_relative_source_from_before_data_dir_was_resolved(
+    previous_db, tmp_path, monkeypatch
+):
+    # Up to v1.1.7 a row recorded DATA_DIR joined to the name, unresolved:
+    # "../data/<name>" with the default DATA_DIR, which the API resolved from
+    # its working directory. The migration runs in that directory too.
+    conn, cfg = previous_db
+    (tmp_path / "app" / "openrag").mkdir(parents=True)
+    data_dir = tmp_path / "app" / "data"
+    data_dir.mkdir()
+    monkeypatch.setattr("core.config.load_config", lambda: SimpleNamespace(paths=SimpleNamespace(data_dir=data_dir)))
+    monkeypatch.chdir(tmp_path / "app" / "openrag")
+    await _insert(conn, "relative", {"source": "../data/1700000000000_ab12_report.pdf"})
+    await _insert(conn, "relative-outside", {"source": "../elsewhere/1700000000000_ab12_report.pdf"})
+
+    await asyncio.to_thread(command.upgrade, cfg, REVISION)
+
+    rows = await _metadata(conn)
+    assert rows["relative"]["object_key"] == "legacy/1700000000000_ab12_report.pdf"
+    assert "object_key" not in rows["relative-outside"]
+
+
 async def test_upgrade_replaces_or_removes_a_key_a_caller_set_before_it(previous_db):
     # The previous release didn't protect the key: an upload's or a metadata
     # update's caller could name another partition's file with it.

@@ -19,7 +19,8 @@ gives the same keys.
 
 ``DATA_DIR`` is read from the configuration and resolved as the API resolves
 it: a relative one against the working directory of the process migrating,
-which is the API's when the API runs the migrations at startup.
+which is the API's when the API runs the migrations at startup. So is a
+relative ``source``, which releases up to 1.1.7 recorded (``../data/<name>``).
 
 The ``ix_files_object_key`` index makes the "does another row still name this
 original?" lookup an index scan. It is built ``CONCURRENTLY``, so writes to
@@ -85,7 +86,7 @@ def _data_dir() -> Path:
 
 
 def _backfill_object_keys() -> None:
-    from core.utils.object_keys import key_for_path
+    from core.utils.object_keys import absolute_source, key_for_path
 
     data_dir = _data_dir()
     bind = op.get_bind()
@@ -113,7 +114,7 @@ def _backfill_object_keys() -> None:
             after = rows[-1].id
             changed = []
             for row in rows:
-                key = key_for_path(row.source, data_dir) if row.source else None
+                key = key_for_path(absolute_source(row.source), data_dir) if row.source else None
                 # A JSON null or a non-string value is replaced too.
                 if key != row.object_key or (key is None and row.has_key):
                     changed.append((row.id, key))

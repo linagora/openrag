@@ -216,6 +216,28 @@ async def test_an_upload_recorded_before_the_store_is_read_by_its_source(store, 
     assert await read_all(store, key) == b"%PDF legacy"
 
 
+async def test_a_relative_source_from_before_data_dir_was_resolved_is_read_against_the_working_directory(
+    tmp_path, monkeypatch
+):
+    # Up to v1.1.7 the upload routes recorded ``source`` as DATA_DIR joined to
+    # the name, unresolved: "../data/<name>" with the default DATA_DIR, read
+    # from the API's working directory (/app/openrag).
+    (tmp_path / "app" / "openrag").mkdir(parents=True)
+    data = tmp_path / "app" / "data"
+    data.mkdir()
+    (data / "1700000000000_ab12_report.pdf").write_bytes(b"%PDF old")
+    monkeypatch.chdir(tmp_path / "app" / "openrag")
+    store = FsObjectStore("../data")
+
+    key = store.key_for_source("../data/1700000000000_ab12_report.pdf")
+
+    assert key == "legacy/1700000000000_ab12_report.pdf"
+    assert await read_all(store, key) == b"%PDF old"
+    # One that leads out of the root names nothing, as an absolute one does.
+    assert store.key_for_source("../data/../outside.pdf") is None
+    assert store.key_for_source("../elsewhere/1700000000000_ab12_report.pdf") is None
+
+
 def test_a_source_is_read_against_the_resolved_root(tmp_path):
     real = tmp_path / "real"
     real.mkdir()

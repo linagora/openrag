@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import os
 import re
 import uuid
 from dataclasses import dataclass
@@ -180,6 +181,20 @@ def key_for_path(path: str | PurePath, root: str | PurePath) -> str | None:
             return None
     # legacy_key refuses a path under any prefix, legacy/ included.
     return legacy_key_for_source(path, root)
+
+
+def absolute_source(source: str) -> str:
+    """A catalog row's ``source`` as an absolute path, to read a key back from.
+
+    Releases up to 1.1.7 recorded ``DATA_DIR`` joined to the name without
+    resolving it: ``../data/<name>`` with the default ``DATA_DIR``, read from
+    the API's working directory, where the process reading it runs too. Such a
+    path is joined to the working directory and normalized; an absolute one is
+    returned as it is, and so is an empty one, which names nothing.
+    """
+    if not source or os.path.isabs(source):
+        return source
+    return os.path.normpath(os.path.join(os.getcwd(), source))
 
 
 def markdown_sidecar_key(key: str) -> str:
@@ -333,6 +348,7 @@ __all__ = [
     "TMP",
     "UPLOADS",
     "ParsedKey",
+    "absolute_source",
     "decode_component",
     "encode_component",
     "key_for_path",

@@ -172,6 +172,22 @@ async def test_a_file_stored_before_the_object_store_is_served(store, tmp_path):
     assert "etag" not in response.headers
 
 
+def test_a_file_whose_row_records_a_relative_source_is_served(tmp_path, monkeypatch):
+    # A row written by v1.1.7 or earlier, with the default DATA_DIR: the
+    # source was never resolved, and /static resolved it from its working directory.
+    (tmp_path / "app" / "openrag").mkdir(parents=True)
+    data = tmp_path / "app" / "data"
+    data.mkdir()
+    (data / "1700000000000_ab12_report.pdf").write_bytes(CONTENT)
+    monkeypatch.chdir(tmp_path / "app" / "openrag")
+    record = {"source": "../data/1700000000000_ab12_report.pdf", "filename": "report.pdf"}
+    client, _ = _client(_chunk(), ["p1"], records={("p1", "f1"): record}, store=FsObjectStore("../data"))
+
+    response = client.get("/static/123")
+
+    assert response.status_code == 200 and response.content == CONTENT
+
+
 @pytest.mark.parametrize(
     "record",
     [

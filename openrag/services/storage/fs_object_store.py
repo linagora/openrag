@@ -66,7 +66,15 @@ from core.utils import consts
 from core.utils.cancellation import wait_out
 from core.utils.exceptions import InvalidObjectKeyError, ObjectNotFoundError, ObjectStoreError
 from core.utils.logging import get_logger
-from core.utils.object_keys import LEGACY, MAX_COMPONENT_BYTES, ORIGINALS, key_for_path, parse_key, validate_suffix
+from core.utils.object_keys import (
+    LEGACY,
+    MAX_COMPONENT_BYTES,
+    ORIGINALS,
+    absolute_source,
+    key_for_path,
+    parse_key,
+    validate_suffix,
+)
 
 logger = get_logger()
 
@@ -211,9 +219,10 @@ class FsObjectStore(ObjectStore):
         if not isinstance(source, str):
             return None
         # Lexical against the resolved root: the upload routes record
-        # ``source`` resolved. Whether the path really stays under the root,
-        # symlinks followed, is checked when the key is used.
-        return key_for_path(source, self._root)
+        # ``source`` resolved (a relative one is from before they did).
+        # Whether the path really stays under the root, symlinks followed, is
+        # checked when the key is used.
+        return key_for_path(absolute_source(source), self._root)
 
     # --- helpers, on the event loop -----------------------------------------------
 
