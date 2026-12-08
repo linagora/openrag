@@ -23,9 +23,11 @@ which is the API's when the API runs the migrations at startup. So is a
 relative ``source``, which releases up to 1.1.7 recorded (``../data/<name>``).
 
 The ``ix_files_object_key`` index makes the "does another row still name this
-original?" lookup an index scan. It is built ``CONCURRENTLY``, so writes to
-``files`` go on while it builds; a build that failed leaves an invalid index
-behind, which the next upgrade drops and builds again.
+original?" lookup an index scan, and ``ix_files_keyless_relative_source`` the
+same lookup for a row without a key that records a relative ``source``. They
+are built ``CONCURRENTLY``, so writes to ``files`` go on while they build; a
+build that failed leaves an invalid index behind, which the next upgrade drops
+and builds again.
 
 The downgrade removes ``object_key`` from every row, so that a release that
 doesn't protect the key can't be given one through a metadata update and act
@@ -50,10 +52,19 @@ depends_on: str | Sequence[str] | None = None
 
 _TABLE = "files"
 _INDEX = "ix_files_object_key"
+# Keyless rows naming their file by a relative ``source``, as releases up to
+# 1.1.7 recorded it: the reference check normalizes their sources. Normally
+# empty once the backfill has run.
+_RELATIVE_INDEX = "ix_files_keyless_relative_source"
+_INDEXES = {
+    _INDEX: "((file_metadata ->> 'object_key'))",
+    _RELATIVE_INDEX: "((file_metadata ->> 'source')) "
+    "WHERE file_metadata ->> 'object_key' IS NULL AND left(file_metadata ->> 'source', 1) <> '/'",
+}
 _BATCH = 1000
 
 
-def _index_validity() -> bool | None:
+def _index_validity(name: str) -> bool | None:
     """``True`` for a usable index, ``False`` for one a failed build left, ``None`` for none."""
     result = op.get_bind().execute(
         sa.text(
@@ -68,15 +79,15 @@ def _index_validity() -> bool | None:
               AND index_class.relname = :index_name
             """,
         ),
-        {"table_name": _TABLE, "index_name": _INDEX},
+        {"table_name": _TABLE, "index_name": name},
     )
     validity = result.scalar()
     return bool(validity) if validity is not None else None
 
 
-def _drop_index_concurrently() -> None:
+def _drop_index_concurrently(name: str) -> None:
     with op.get_context().autocommit_block():
-        op.execute(sa.text(f"DROP INDEX CONCURRENTLY {_INDEX}"))
+        op.execute(sa.text(f"DROP INDEX CONCURRENTLY {name}"))
 
 
 def _data_dir() -> Path:
@@ -139,22 +150,24 @@ def upgrade() -> None:
     if not table_exists(_TABLE):
         return
     _backfill_object_keys()
-    # ``metadata.create_all()`` runs at startup and may have built it already.
-    validity = _index_validity()
-    if validity is True:
-        return
-    if validity is False:
-        _drop_index_concurrently()
-    # Outside alembic's transaction, which ``CONCURRENTLY`` refuses.
-    with op.get_context().autocommit_block():
-        op.execute(sa.text(f"CREATE INDEX CONCURRENTLY {_INDEX} ON {_TABLE} ((file_metadata ->> 'object_key'))"))
+    for name, definition in _INDEXES.items():
+        # ``metadata.create_all()`` runs at startup and may have built it already.
+        validity = _index_validity(name)
+        if validity is True:
+            continue
+        if validity is False:
+            _drop_index_concurrently(name)
+        # Outside alembic's transaction, which ``CONCURRENTLY`` refuses.
+        with op.get_context().autocommit_block():
+            op.execute(sa.text(f"CREATE INDEX CONCURRENTLY {name} ON {_TABLE} {definition}"))
 
 
 def downgrade() -> None:
     if not table_exists(_TABLE):
         return
-    if _index_validity() is not None:
-        _drop_index_concurrently()
+    for name in _INDEXES:
+        if _index_validity(name) is not None:
+            _drop_index_concurrently(name)
     op.execute(
         sa.text(
             f"UPDATE {_TABLE} SET file_metadata = (file_metadata::jsonb - 'object_key')::json "

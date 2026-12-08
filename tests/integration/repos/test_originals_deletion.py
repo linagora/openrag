@@ -220,10 +220,16 @@ async def test_the_orphan_scan_deletes_only_what_no_row_references(postgres_stor
     assert (await scan())[-1]["orphans"] == 0
 
 
-async def test_a_file_whose_row_records_a_relative_source_is_kept(postgres_store, tmp_path, monkeypatch):
-    # Releases up to 1.1.7 recorded ``../data/<name>`` from the API's working
-    # directory; /static still serves such a row without a key, so neither the
-    # cleaner nor the orphan scan may take its file.
+@pytest.mark.parametrize(
+    "spelling",
+    # The default ``DATA_DIR`` (``../data``), and a custom one that names the
+    # same directory through the working directory.
+    ["../data/1713700000000_a1b2_relative.pdf", "../openrag/../data/1713700000000_a1b2_relative.pdf"],
+)
+async def test_a_file_whose_row_records_a_relative_source_is_kept(postgres_store, tmp_path, monkeypatch, spelling):
+    # Releases up to 1.1.7 recorded ``DATA_DIR`` joined to the name from the
+    # API's working directory; /static still serves such a row without a key,
+    # so neither the cleaner nor the orphan scan may take its file.
     store = postgres_store
     data_dir = tmp_path / "data"
     data_dir.mkdir()
@@ -232,12 +238,13 @@ async def test_a_file_whose_row_records_a_relative_source_is_kept(postgres_store
     await store.partition_repo.create_partition("p")
     kept = original(data_dir, "1713700000000_a1b2_relative.pdf")
     os.remove(markdown_sidecar_path(kept))
-    await upload(store, "old", "../data/1713700000000_a1b2_relative.pdf")
+    await upload(store, "old", spelling)
     day_ago = time.time() - 24 * 3600 - 60
     os.utime(kept, (day_ago, day_ago))
 
     fs = FsObjectStore(data_dir)
-    key = fs.key_for_source(kept)
+    key = fs.key_for_source(spelling)
+    assert key == fs.key_for_source(kept)
     assert await OriginalsCleaner(store.document_repo, fs).delete_unreferenced([key], strict=True) == 0
     events = [
         e

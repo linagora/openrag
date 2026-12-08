@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from collections.abc import Callable, Collection, Mapping
 from typing import TYPE_CHECKING, Any
 
@@ -39,8 +40,9 @@ from core.utils.exceptions import (
     ValidationError,
 )
 from core.utils.logging import get_logger
-from core.utils.object_keys import source_spellings
+from core.utils.object_keys import absolute_source
 from services.persistence.file_count import decrement_file_counts
+from services.persistence.schema import KEYLESS_RELATIVE_SOURCE
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -504,14 +506,7 @@ class PgDocumentRepository(DocumentRepository):
         keys = sorted(key for key in sources_by_key if key)
         if not keys:
             return set()
-        # A row written by 1.1.7 or earlier may record its source relative to
-        # the working directory, which the store's reads accept too.
-        key_by_source = {
-            spelling: key
-            for key, source in sources_by_key.items()
-            if key and source
-            for spelling in source_spellings(source)
-        }
+        key_by_source = {source: key for key, source in sources_by_key.items() if key and source}
         # Each side matches an expression index (``ix_files_object_key``,
         # ``ix_files_source``), so the lookup is a bitmap OR of index scans.
         rows = await self.pool.fetch(
@@ -521,7 +516,24 @@ class PgDocumentRepository(DocumentRepository):
             keys,
             sorted(key_by_source),
         )
-        return {row["object_key"] if row["object_key"] is not None else key_by_source[row["source"]] for row in rows}
+        found = {row["object_key"] if row["object_key"] is not None else key_by_source[row["source"]] for row in rows}
+        # A row written by 1.1.7 or earlier may record its source relative to
+        # the working directory, in any spelling (``../data/x``,
+        # ``../openrag/../data/x``). A download reads it normalized
+        # (``absolute_source``), so this check does too, for the keyless rows
+        # whose file name matches (``ix_files_keyless_relative_source``).
+        names = sorted({os.path.basename(source) for source in key_by_source})
+        if names:
+            relative = await self.pool.fetch(
+                "SELECT DISTINCT file_metadata ->> 'source' AS source FROM files "
+                f"WHERE {KEYLESS_RELATIVE_SOURCE} "
+                "AND regexp_replace(file_metadata ->> 'source', '^.*/', '') = ANY($1::text[])",
+                names,
+            )
+            for row in relative:
+                if (key := key_by_source.get(absolute_source(row["source"]))) is not None:
+                    found.add(key)
+        return found
 
     async def list_partition_originals(self, partition: str) -> list[dict[str, str | None]]:
         return await fetch_partition_originals(self.pool, partition)

@@ -73,8 +73,14 @@ async def _metadata(conn: asyncpg.Connection) -> dict[str, dict | None]:
     return {row["file_id"]: json.loads(row["file_metadata"]) if row["file_metadata"] else None for row in rows}
 
 
+INDEXES = ("ix_files_object_key", "ix_files_keyless_relative_source")
+
+
 async def _has_index(conn: asyncpg.Connection) -> bool:
-    return bool(await conn.fetchval("SELECT to_regclass('public.ix_files_object_key') IS NOT NULL"))
+    """Whether both indexes are there; asserts it is never only one of them."""
+    present = [bool(await conn.fetchval(f"SELECT to_regclass('public.{name}') IS NOT NULL")) for name in INDEXES]
+    assert len(set(present)) == 1, present
+    return present[0]
 
 
 async def test_upgrade_records_the_key_of_each_file_the_store_keeps(previous_db):

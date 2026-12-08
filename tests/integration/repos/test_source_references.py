@@ -11,6 +11,7 @@ import pytest
 import pytest_asyncio
 from alembic import command
 from core.models.catalog import DocumentStatus, IndexationJob
+from services.persistence.schema import KEYLESS_RELATIVE_SOURCE
 from services.storage.postgres_store import PostgresStore
 
 from .conftest import _admin_dsn, _connect_admin
@@ -124,6 +125,22 @@ async def test_the_lookup_is_an_index_scan(postgres_store):
     # Both sides by index: a row's key, and a row without one (which the
     # planner may find through either index).
     assert "ix_files_object_key" in text and "Seq Scan" not in text
+
+
+async def test_the_lookup_of_keyless_relative_sources_is_an_index_scan(postgres_store):
+    await postgres_store.partition_repo.create_partition("a")
+    await _add(postgres_store, "f1", "a", "../data/1713700000000_a1b2_old.pdf")
+    async with postgres_store.document_repo.pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SET LOCAL enable_seqscan = off")
+            plan = await conn.fetch(
+                "EXPLAIN SELECT DISTINCT file_metadata ->> 'source' AS source FROM files "
+                f"WHERE {KEYLESS_RELATIVE_SOURCE} "
+                "AND regexp_replace(file_metadata ->> 'source', '^.*/', '') = ANY($1::text[])",
+                ["1713700000000_a1b2_old.pdf"],
+            )
+    text = "\n".join(row[0] for row in plan)
+    assert "ix_files_keyless_relative_source" in text and "Seq Scan" not in text
 
 
 # --- the migration ------------------------------------------------------------------
