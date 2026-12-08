@@ -2,10 +2,11 @@
 and the enqueue and heartbeat edges a claim depends on."""
 
 import asyncio
+from contextlib import asynccontextmanager
 
 import asyncpg
 import pytest
-from core.models.catalog import IndexationJob
+from core.models.catalog import FileFenceKind, IndexationJob
 from core.utils.exceptions import OpenRAGError
 from services.persistence.connection import _init_connection
 from services.persistence.job_repo import PgJobRepository
@@ -28,6 +29,26 @@ async def _enqueue(store, *, partition: str, file_id: str, user_id: int, priorit
         priority=priority,
     )
     return await store.job_repo.enqueue(job, default_quota=-1)
+
+
+@asynccontextmanager
+async def _repeatable_read_repository(config):
+    """A job repository on a pool whose server default isolation is REPEATABLE READ."""
+    pool = await asyncpg.create_pool(
+        host=config.host,
+        port=config.port,
+        user=config.user,
+        password=config.password,
+        database=config.database,
+        min_size=1,
+        max_size=1,
+        init=_init_connection,
+        server_settings={"default_transaction_isolation": "repeatable read"},
+    )
+    try:
+        yield PgJobRepository(lambda: pool)
+    finally:
+        await pool.close()
 
 
 async def _claim(store, limit: int = 1) -> list[str]:
@@ -161,19 +182,7 @@ async def test_heartbeat_renews_a_cancelled_job_under_a_repeatable_read_default(
     queued = await _enqueue(postgres_store, partition="guard-rr", file_id="rr-file", user_id=user_id)
     [claimed] = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="rr-worker", lease_seconds=90)
     assert claimed.id == queued.id
-    rr_pool = await asyncpg.create_pool(
-        host=test_rdb_config.host,
-        port=test_rdb_config.port,
-        user=test_rdb_config.user,
-        password=test_rdb_config.password,
-        database=test_rdb_config.database,
-        min_size=1,
-        max_size=1,
-        init=_init_connection,
-        server_settings={"default_transaction_isolation": "repeatable read"},
-    )
-    try:
-        rr_repo = PgJobRepository(lambda: rr_pool)
+    async with _repeatable_read_repository(test_rdb_config) as rr_repo:
         async with postgres_store.pool.acquire() as canceller:
             cancel = canceller.transaction()
             await cancel.start()
@@ -186,11 +195,56 @@ async def test_heartbeat_renews_a_cancelled_job_under_a_repeatable_read_default(
             finally:
                 await cancel.commit()
             assert await asyncio.wait_for(heartbeat, timeout=10) == {claimed.id: True}
-    finally:
-        await rr_pool.close()
 
 
 @pytest.mark.parametrize("lease_seconds", [0, -1])
 async def test_heartbeat_refuses_a_lease_that_is_not_positive(postgres_store, lease_seconds):
     with pytest.raises(ValueError, match="lease_seconds must be positive"):
         await postgres_store.job_repo.heartbeat_jobs(claims=[("any", 1)], owner="w", lease_seconds=lease_seconds)
+
+
+async def test_claim_sees_a_fence_taken_after_it_started_under_a_repeatable_read_default(
+    postgres_store, test_rdb_config, monkeypatch
+):
+    # The claim reads its candidates first, then, for a job whose fence is
+    # gone, takes the creation lock and checks again before inserting one.
+    # A delete that took the fence in between must make it skip the job.
+    # Under a REPEATABLE READ default the check reads the claim's first
+    # snapshot, misses the delete's fence, and the insert that follows
+    # fails with a serialization error.
+    user_id = await _create_user(postgres_store, file_quota=-1)
+    queued = await _enqueue(postgres_store, partition="guard-rr-claim", file_id="rr-claim-file", user_id=user_id)
+    # Its fence was released (a replacement waiting behind a finished job has none).
+    await postgres_store.pool.execute(
+        "DELETE FROM file_fences WHERE partition_name = $1 AND file_id = $2", queued.partition, queued.file_id
+    )
+
+    async with _repeatable_read_repository(test_rdb_config) as rr_repo:
+        fence_repo = rr_repo._file_fence_repo
+        try_lock_creation = fence_repo.try_lock_creation
+        paused, resume = asyncio.Event(), asyncio.Event()
+
+        async def try_lock_after_a_delete(connection, partition, file_id):
+            paused.set()
+            await resume.wait()
+            return await try_lock_creation(connection, partition, file_id)
+
+        monkeypatch.setattr(fence_repo, "try_lock_creation", try_lock_after_a_delete)
+        claim = asyncio.create_task(rr_repo.claim_jobs(lanes=["cpu"], limit=1, owner="rr-claimer", lease_seconds=90))
+        try:
+            await asyncio.wait_for(paused.wait(), timeout=5)
+            delete_fence = await postgres_store.file_fence_repo.acquire(
+                partition=queued.partition,
+                file_id=queued.file_id,
+                kind=FileFenceKind.DELETE,
+                holder_id="file-delete",
+                ttl_seconds=120,
+            )
+            assert delete_fence.holder_id == "file-delete"
+        finally:
+            resume.set()
+        assert await asyncio.wait_for(claim, timeout=10) == []
+
+    fence = await postgres_store.file_fence_repo.get(partition=queued.partition, file_id=queued.file_id)
+    assert (fence.kind, fence.holder_id) == (FileFenceKind.DELETE, "file-delete")
+    assert await postgres_store.pool.fetchval("SELECT status FROM jobs WHERE id = $1", queued.id) == "QUEUED"
