@@ -285,16 +285,17 @@ async def _caption_document(
     limiter = (
         asyncio.Semaphore(max_concurrency) if max_concurrency is not None and max_concurrency > 0 else nullcontext()
     )
+    label = processed_document.metadata.get("filename") or processed_document.document_id
 
     async def caption_one(index: int, image: ImageBlock) -> str | None:
-        if image.source_url:
-            # Remote markdown images are never fetched.
-            return None
         if not image.image_bytes:
+            # Remote markdown images are never fetched.
+            if image.source_url:
+                return None
             # Encoding failures have already been logged.
             if index not in failed_encoding:
                 ref = image.metadata.get("markdown_ref") or "without a ref"
-                logger.warning(f"Image {ref} has no bytes; skipping captioning")
+                logger.warning(f"Document {label}: image {ref} has no bytes; skipping captioning")
             return None
         # Bound the fan-out cluster-wide so every indexer actor shares one VLM budget.
         async with limiter, get_vlm_semaphore():
@@ -302,7 +303,6 @@ async def _caption_document(
 
     # gather cancels and awaits every child if it is itself cancelled (stage
     # timeout), so nothing keeps holding the shared VLM semaphore afterwards.
-    label = processed_document.metadata.get("filename") or processed_document.document_id
     results = await gather_with_progress(
         *(caption_one(index, image) for index, image in enumerate(images)),
         desc=f"Captioning images of *{label}*",
