@@ -1438,6 +1438,63 @@ def test_encode_images_sends_png_and_lets_go_of_each_decoded_image():
     assert encoded["_page_1_Figure_1.jpeg"] is unreadable, "a figure that can't be encoded goes on decoded"
 
 
+def test_encode_images_is_lossless_at_the_fast_level_and_keeps_the_order():
+    from io import BytesIO
+
+    from PIL import Image
+
+    noise = Image.frombytes("RGB", (64, 48), os.urandom(64 * 48 * 3))
+    keys = [f"_page_{i}_Picture_0.jpeg" for i in range(6)]
+    images = {key: noise.copy() for key in keys}
+
+    encoded = marker_workers._encode_images(images)
+
+    assert list(encoded) == keys
+    for png_bytes in encoded.values():
+        with Image.open(BytesIO(png_bytes)) as png:
+            assert png.tobytes() == noise.tobytes()
+
+
+def test_encode_images_encodes_at_the_fast_level_on_several_threads(monkeypatch):
+    from core.indexing import image_preprocessor
+
+    # Two encodings that each wait for the other: one at a time, the barrier times out.
+    both_running = threading.Barrier(2, timeout=5)
+    levels = []
+
+    def encode(image, *, compress_level):
+        levels.append(compress_level)
+        both_running.wait()
+        return b"png"
+
+    monkeypatch.setattr(image_preprocessor, "pil_to_png_bytes", encode)
+
+    encoded = marker_workers._encode_images({"a": object(), "b": object()})
+
+    assert encoded == {"a": b"png", "b": b"png"}
+    assert levels == [marker_workers._PNG_COMPRESS_LEVEL] * 2
+    assert marker_workers._PNG_COMPRESS_LEVEL == 1
+
+
+def test_encode_images_lets_a_memory_error_fail_the_chunk(monkeypatch):
+    from core.indexing import image_preprocessor
+
+    def encode(image, *, compress_level):
+        raise MemoryError
+
+    monkeypatch.setattr(image_preprocessor, "pil_to_png_bytes", encode)
+
+    with pytest.raises(MemoryError):
+        marker_workers._encode_images({"a": object(), "b": object()})
+
+
+def test_encode_images_of_a_chunk_without_images_starts_no_thread():
+    before = threading.active_count()
+
+    assert marker_workers._encode_images({}) == {}
+    assert threading.active_count() == before
+
+
 def test_the_child_renders_oversized_pages_lower_and_sends_png(monkeypatch, tmp_path):
     from PIL import Image
 

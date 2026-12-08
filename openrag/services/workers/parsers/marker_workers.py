@@ -235,6 +235,16 @@ def _render_dpi_override(file_path: str, page_range: list[int] | None, max_page_
     return {"highres_image_dpi": capped_high, "lowres_image_dpi": max(1, round(capped_high * low / high))}
 
 
+#: zlib level of the PNGs the child sends. Lossless like any level; against
+#: Pillow's default 6, about 3x faster for files about 20 % larger, which only
+#: the caption model reads.
+_PNG_COMPRESS_LEVEL = 1
+
+#: Threads encoding one chunk's images. Pillow releases the GIL while zlib
+#: compresses, so they run in parallel; the slot waits for the slowest batch.
+_PNG_ENCODE_THREADS = 4
+
+
 def _encode_images(images: dict) -> dict:
     """PNG-encode Marker's decoded images, dropping each as it is encoded (#1533).
 
@@ -243,20 +253,34 @@ def _encode_images(images: dict) -> dict:
     times its decoded pixels. The caption stage sends PNG bytes as they are. A
     figure that fails to encode is passed on decoded; the caption stage tries
     again and logs it, as before.
+
+    The chunk's slot waits for this, so it is kept short: a fast zlib level,
+    and a few threads (see the constants above).
     """
+    from concurrent.futures import ThreadPoolExecutor
+
     from core.indexing.image_preprocessor import pil_to_png_bytes
 
-    encoded = {}
-    for key in list(images):
-        image = images.pop(key)
+    def encode(key: str, image: object) -> object:
         try:
-            encoded[key] = pil_to_png_bytes(image)
+            return pil_to_png_bytes(image, compress_level=_PNG_COMPRESS_LEVEL)
         except MemoryError:
             raise
         except Exception as exc:  # noqa: BLE001 - one unreadable figure must not fail the chunk
             logger.warning(f"Could not encode Marker image {key}; passing it on decoded: {exc}")
-            encoded[key] = image
-    return encoded
+            return image
+
+    if not images:
+        return {}
+    executor = ThreadPoolExecutor(max_workers=min(_PNG_ENCODE_THREADS, len(images)), thread_name_prefix="marker-png")
+    try:
+        # Each decoded image leaves the dict here; the executor drops its
+        # reference once that image is encoded.
+        futures = {key: executor.submit(encode, key, images.pop(key)) for key in list(images)}
+        return {key: future.result() for key, future in futures.items()}
+    finally:
+        # After a MemoryError, the images still queued are not encoded.
+        executor.shutdown(wait=True, cancel_futures=True)
 
 
 @ray.remote
