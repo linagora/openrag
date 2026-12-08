@@ -169,6 +169,12 @@ class Document(BaseModel):
     tags: list[str] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    # A hint for parsers: whether anything will read this document's images.
+    # The pipeline sets it to False when they won't be captioned, so a parser
+    # that pays to extract images (Marker, #1533) can skip them; their refs then
+    # never reach the text, where an uncaptioned ref is dropped anyway. A parser
+    # may ignore it. True, today's behavior, unless a caller knows better.
+    extract_images: bool = Field(True, exclude=True)
 
     @staticmethod
     def type_extension(filename: str, mimetype: str | None = None) -> str:
