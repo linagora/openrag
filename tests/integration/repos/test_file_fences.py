@@ -173,6 +173,17 @@ async def test_an_expired_fence_is_taken(store):
     assert fence.holder_id == "task-b"
 
 
+async def test_a_holder_acquiring_again_keeps_its_fence_while_a_queue_job_waits(store):
+    # The handoff to a waiting queue job is for a fence just freed, never for
+    # one its holder is renewing.
+    await _acquire(store, "task-a")
+    await _queue_job(store, DocumentStatus.QUEUED)
+
+    fence = await _acquire(store, "task-a")
+
+    assert fence.holder_id == "task-a"
+
+
 async def test_expired_ray_job_fence_is_taken(store):
     holder = await _job(store, DocumentStatus.QUEUED)
     await _acquire(store, holder, ttl=0)

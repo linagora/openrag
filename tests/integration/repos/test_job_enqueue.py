@@ -159,6 +159,116 @@ async def test_a_replacement_refused_at_quota_leaves_the_job_it_would_supersede_
     assert await _reservations(postgres_store, submission.user_id) == 1
 
 
+async def test_a_replace_never_supersedes_a_ray_job_of_the_same_file(postgres_store, submission):
+    # T11 is a queue rule: a Ray row of the file is the Ray path's to settle.
+    await postgres_store.pool.execute(
+        "INSERT INTO jobs (id, status, partition, file_id, object_key) VALUES ('ray-job', 'QUEUED', $1, $2, $3)",
+        submission.partition,
+        submission.file_id,
+        _upload_key("ray-job"),
+    )
+
+    await postgres_store.job_repo.enqueue(submission, default_quota=-1, replace=True)
+
+    ray_job = await postgres_store.job_repo.get_job("ray-job")
+    assert (ray_job.status, ray_job.superseded_by) == (DocumentStatus.QUEUED, None)
+    assert await postgres_store.pool.fetchval("SELECT count(*) FROM queue_superseded_uploads") == 0
+
+
+async def test_a_freed_fence_goes_to_the_oldest_waiting_queue_job(postgres_store, submission):
+    # The oldest is the one that must run first: a committed job back in
+    # QUEUED (R34) is older than the replace waiting behind it.
+    for job_id, age in (("newer-waiting", 60.0), ("oldest-waiting", 120.0)):
+        await postgres_store.pool.execute(
+            """
+            INSERT INTO jobs (id, status, partition, file_id, lane, object_key, created_at)
+            VALUES ($1, 'QUEUED', $2, $3, 'cpu', $4, now() - make_interval(secs => $5))
+            """,
+            job_id,
+            submission.partition,
+            submission.file_id,
+            _upload_key(job_id),
+            age,
+        )
+
+    fence = await postgres_store.file_fence_repo.acquire(
+        partition=submission.partition,
+        file_id=submission.file_id,
+        kind=FileFenceKind.INDEX,
+        holder_id="plain-upload",
+        ttl_seconds=120,
+    )
+
+    assert fence.holder_id == "oldest-waiting"
+
+
+@pytest.mark.parametrize(
+    ("case", "slot_goes_to"),
+    [
+        pytest.param("newest-replace", "newer", id="newest-replace-takes-it"),
+        pytest.param("cataloged", None, id="cataloged-file-needs-none"),
+        pytest.param("not-a-replace", None, id="plain-upload-is-not-a-successor"),
+        pytest.param("holds-its-own", None, id="successor-with-its-own-slot-keeps-it"),
+        pytest.param("other-user", None, id="another-users-job-is-not-a-successor"),
+        pytest.param("still-running", None, id="a-running-jobs-slot-is-released-not-handed-on"),
+    ],
+)
+async def test_a_settled_jobs_slot_goes_only_to_the_newest_replace_that_needs_one(
+    postgres_store, submission, case, slot_goes_to
+):
+    # The slot moves only to a replace of a file not in the catalog, by the
+    # same user, that holds none: any other waiting job either needs no slot
+    # or already has its own. Among several, the newest is the one left once
+    # T11 supersedes the rest.
+    store = postgres_store
+    user_id = submission.user_id
+    await store.pool.execute("UPDATE users SET file_quota = 5 WHERE id = $1", user_id)
+    await store.user_repo.try_reserve_file_slot(user_id, "settled", default_quota=-1)
+    await store.pool.execute(
+        "INSERT INTO jobs (id, status, partition, file_id, lane) VALUES ('settled', $3, $1, $2, 'cpu')",
+        submission.partition,
+        submission.file_id,
+        "SERIALIZING" if case == "still-running" else "FAILED",
+    )
+    waiting_user = await _create_user(store, file_quota=5) if case == "other-user" else user_id
+    payload = {} if case == "not-a-replace" else {"replace": True}
+    for job_id, age in (("older", 120.0), ("newer", 60.0)):
+        await store.pool.execute(
+            """
+            INSERT INTO jobs (id, status, partition, file_id, lane, user_id, payload, created_at)
+            VALUES ($1, 'QUEUED', $2, $3, 'cpu', $4, $5, now() - make_interval(secs => $6))
+            """,
+            job_id,
+            submission.partition,
+            submission.file_id,
+            waiting_user,
+            payload,
+            age,
+        )
+    if case == "cataloged":
+        await store.pool.execute(
+            "INSERT INTO files (file_id, partition_name, file_metadata) VALUES ($1, $2, '{}'::jsonb)",
+            submission.file_id,
+            submission.partition,
+        )
+    if case == "holds-its-own":
+        for job_id in ("older", "newer"):
+            await store.user_repo.try_reserve_file_slot(user_id, job_id, default_quota=-1)
+    held_before = await _reservations(store, user_id)
+
+    await store.user_repo.release_file_slot("settled")
+
+    slots = {row["id"] for row in await store.pool.fetch("SELECT id FROM file_quota_reservations")}
+    assert "settled" not in slots
+    if slot_goes_to is not None:
+        assert slots == {slot_goes_to}
+        assert await _reservations(store, user_id) == held_before
+    else:
+        assert slots == ({"older", "newer"} if case == "holds-its-own" else set())
+        assert await _reservations(store, user_id) == held_before - 1
+    assert await _file_count(store, user_id) == await _reservations(store, user_id)
+
+
 async def test_superseded_upload_cleanup_survives_failed_delete_and_job_retention(postgres_store, submission, tmp_path):
     from core.utils.object_keys import new_upload_id, upload_key
     from services.storage.fs_object_store import FsObjectStore
@@ -895,8 +1005,14 @@ async def test_cross_user_replacements_lock_both_users_in_id_order(postgres_stor
     u = await _create_user(postgres_store, file_quota=2)
     v = await _create_user(postgres_store, file_quota=2)
     assert u < v
-    v_upload = submission.model_copy(update={"id": "v-upload-f1", "file_id": "f1", "user_id": v})
-    u_upload = submission.model_copy(update={"id": "u-upload-f2", "file_id": "f2", "user_id": u})
+    # Each upload stages its own key: with a shared one, E2 would wait on
+    # E1's upload-key lock and never reach the user locks this test is about.
+    v_upload = submission.model_copy(
+        update={"id": "v-upload-f1", "file_id": "f1", "user_id": v, "object_key": _upload_key("v-up-f1")}
+    )
+    u_upload = submission.model_copy(
+        update={"id": "u-upload-f2", "file_id": "f2", "user_id": u, "object_key": _upload_key("u-up-f2")}
+    )
     await repository.enqueue(v_upload, default_quota=-1)
     await repository.enqueue(u_upload, default_quota=-1)
     await postgres_store.pool.execute(
