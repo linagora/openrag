@@ -13,6 +13,7 @@ from api.dependencies.model_limits import (
     max_model_tokens_probe_pending,
     prime_max_model_tokens,
     probed_max_model_tokens,
+    served_max_model_len,
 )
 from api.schemas.admin.model_endpoint_schemas import (
     CreateModelEndpointRequest,
@@ -347,13 +348,21 @@ async def validate_endpoint_draft(
                 detail="Stored API key can only be reused with its saved endpoint URL.",
             )
         api_key = endpoint.extra.get("api_key")
-    return await service.validate_endpoint(
+    result = await service.validate_endpoint(
         url=body.endpoint,
         model_type=body.model_type,
         model_name=body.model_name,
         api_key=api_key,
         timeout=body.timeout,
         extra=body.extra or None,
+    )
+    return await _with_served_context(
+        result,
+        model_type=body.model_type,
+        url=body.endpoint,
+        model_name=body.model_name,
+        api_key=api_key,
+        timeout=body.timeout,
     )
 
 
@@ -370,7 +379,7 @@ async def validate_model_endpoint(
         if model_type == "stt"
         else {key: value for key, value in endpoint.extra.items() if key != "api_key"}
     )
-    return await service.validate_endpoint(
+    result = await service.validate_endpoint(
         url=endpoint.endpoint,
         model_type=model_type,
         model_name=endpoint.model_name,
@@ -378,3 +387,32 @@ async def validate_model_endpoint(
         timeout=endpoint.timeout,
         extra=validation_extra or None,
     )
+    return await _with_served_context(
+        result,
+        model_type=model_type,
+        url=endpoint.endpoint,
+        model_name=endpoint.model_name,
+        api_key=endpoint.extra.get("api_key"),
+        timeout=endpoint.timeout,
+    )
+
+
+async def _with_served_context(
+    result: dict,
+    *,
+    model_type: str | None,
+    url: str,
+    model_name: str | None,
+    api_key: str | None,
+    timeout: float | None,
+) -> dict:
+    """*result* with the ``max_model_len`` the endpoint reports, for an LLM it serves.
+
+    A blank context size falls back to it, else to the system default, which
+    is usually far smaller than the model's window: the form says which applies.
+    """
+    name = (model_name or "").strip()
+    if model_type != "llm" or not name or not result.get("reachable") or result.get("model_found") is False:
+        return result
+    served = await served_max_model_len(base_url=url, model_id=name, api_key=api_key or "", timeout=timeout or 5.0)
+    return {**result, "max_model_len": served}

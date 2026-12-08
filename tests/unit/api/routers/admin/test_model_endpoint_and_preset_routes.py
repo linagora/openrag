@@ -402,6 +402,87 @@ async def test_model_endpoint_reveal_api_key_returns_stored_secret(async_client_
     ]
 
 
+@pytest.fixture(autouse=True)
+def served_context_probes(monkeypatch):
+    """Record the context-window probes LLM validation makes, answering *served*, never reaching a server."""
+    probes: list[dict[str, Any]] = []
+    probes_served = SimpleNamespace(value=None)
+
+    async def served_max_model_len(**kwargs):
+        probes.append(kwargs)
+        return probes_served.value
+
+    monkeypatch.setattr(model_endpoints, "served_max_model_len", served_max_model_len)
+    return SimpleNamespace(calls=probes, served=probes_served)
+
+
+@pytest.mark.asyncio
+async def test_validate_llm_reports_the_window_the_endpoint_serves(async_client_factory, served_context_probes):
+    """The form says before saving whether a blank context size gets the model's window or the system default."""
+    served_context_probes.served.value = 32768
+    model_service = FakeModelEndpointService()
+    model_service.endpoint_extra = {"api_key": "secret-token"}
+    app = _build_app(model_service=model_service)
+
+    async with async_client_factory(app) as client:
+        stored = await client.post("/model-endpoints/llm/default/validate")
+        draft = await client.post(
+            "/model-endpoints/validate",
+            json={
+                "endpoint": "http://candidate:8000/v1",
+                "model_type": "llm",
+                "model_name": " mistral ",
+                "timeout": 12,
+            },
+        )
+
+    assert stored.json()["max_model_len"] == 32768
+    assert draft.json()["max_model_len"] == 32768
+    assert served_context_probes.calls == [
+        {"base_url": "http://llm:8000/v1", "model_id": "mistral", "api_key": "secret-token", "timeout": 30.0},
+        {"base_url": "http://candidate:8000/v1", "model_id": "mistral", "api_key": "", "timeout": 12.0},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_validate_reports_no_window_when_the_endpoint_reports_none(async_client_factory, served_context_probes):
+    app = _build_app(model_service=FakeModelEndpointService())
+
+    async with async_client_factory(app) as client:
+        response = await client.post("/model-endpoints/llm/default/validate")
+
+    assert response.json()["max_model_len"] is None
+    assert len(served_context_probes.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_validate_probes_no_window_for_other_models_or_a_model_not_served(
+    async_client_factory, served_context_probes
+):
+    """Only an LLM the endpoint serves has a window worth asking for."""
+    model_service = FakeModelEndpointService()
+    app = _build_app(model_service=model_service)
+
+    async with async_client_factory(app) as client:
+        reranker = await client.post(
+            "/model-endpoints/validate",
+            json={"endpoint": "http://candidate:8000/v1", "model_type": "reranker", "model_name": "bge"},
+        )
+
+        async def not_served(*args, **kwargs):
+            return {"reachable": True, "model_found": False, "models_served": ["other"], "detail": None}
+
+        model_service.validate_endpoint = not_served
+        missing = await client.post(
+            "/model-endpoints/validate",
+            json={"endpoint": "http://candidate:8000/v1", "model_type": "llm", "model_name": "mistral"},
+        )
+
+    assert reranker.json()["max_model_len"] is None
+    assert missing.json()["max_model_len"] is None
+    assert served_context_probes.calls == []
+
+
 @pytest.mark.asyncio
 async def test_validate_model_endpoint_uses_route_identity(async_client_factory):
     """Endpoint validation should resolve route identity before probing."""

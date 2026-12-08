@@ -146,6 +146,16 @@ function budgetPlaceholder(budget: LlmBudget): string {
   return budget.source === "detected" ? `Detected: ${n}` : `System default: ${n}`;
 }
 
+/** Why a blank context size on an endpoint that reports no window needs a value. */
+function contextDefaultWarning(defaultSize: number | null): string {
+  const size = defaultSize === null ? "the system default" : `the system default of ${defaultSize.toLocaleString("en-US")} tokens`;
+  return (
+    `This endpoint doesn't report its context window, so OpenRAG assumes ${size}. ` +
+    "Set Max context size to the model's real window: a smaller one cuts the documents given to the model " +
+    "and stops the agent after its first searches."
+  );
+}
+
 function LabelWithInfo({ label, tooltip }: { label: string; tooltip: string }) {
   return (
     <div className="flex items-center gap-1.5">
@@ -684,9 +694,22 @@ function EndpointDialog({
   // What a blank budget falls back to: the endpoint's own detected window when
   // editing; a new endpoint is only probed once saved, so it starts on the
   // deployment defaults.
-  const contextFallback: LlmBudget = liveEditing
-    ? llmContextSize(liveEditing, { ignoreSet: true })
-    : { value: llmDefaults?.default_max_llm_context_size ?? null, source: "default" };
+  // What validation found the endpoint reports as its window: undefined until
+  // it ran, null when it reports none. A new endpoint is probed by it before saving.
+  const [servedContextSize, setServedContextSize] = useState<number | null | undefined>(undefined);
+  const contextFallback: LlmBudget =
+    typeof servedContextSize === "number"
+      ? { value: servedContextSize, source: "detected" }
+      : liveEditing
+        ? llmContextSize(liveEditing, { ignoreSet: true })
+        : { value: llmDefaults?.default_max_llm_context_size ?? null, source: "default" };
+  // A blank context size that lands on the system default: usually far below
+  // the model's window, which cuts the documents and stops the agent early.
+  const contextFallsBackToDefault =
+    isLlm &&
+    !maxContextSize.trim() &&
+    contextFallback.source === "default" &&
+    (Boolean(liveEditing) || servedContextSize === null);
   const outputFallback: LlmBudget = liveEditing
     ? llmOutputTokens(liveEditing, { ignoreSet: true })
     : { value: llmDefaults?.default_max_output_tokens ?? null, source: "default" };
@@ -882,6 +905,7 @@ function EndpointDialog({
     }
     setValidated(null);
     setValidationMsg(null);
+    setServedContextSize(undefined);
   }, [
     endpoint,
     modelName,
@@ -1070,6 +1094,12 @@ function EndpointDialog({
         toast.warning(msg);
       } else {
         setValidated(true);
+        if (isLlm && res.max_model_len !== undefined) {
+          setServedContextSize(res.max_model_len ?? null);
+          if (res.max_model_len == null && !maxContextSize.trim()) {
+            toast.warning(contextDefaultWarning(llmDefaults?.default_max_llm_context_size ?? null));
+          }
+        }
         const msg = res.model_found
           ? isStt
             ? `Reachable — "${modelName}" is served and audio transcription is supported.`
@@ -1248,6 +1278,11 @@ function EndpointDialog({
                   placeholder={budgetPlaceholder(outputFallback)}
                 />
               </div>
+              {contextFallsBackToDefault && (
+                <p className="col-span-2 text-xs text-amber-600 dark:text-amber-500" role="status">
+                  {contextDefaultWarning(contextFallback.value)}
+                </p>
+              )}
               <p className="col-span-2 text-xs text-muted-foreground">
                 Token budgets for this endpoint. Leave blank to use the value shown. Applied whenever this
                 endpoint answers a request — as the default LLM, or as a partition&apos;s chat LLM preset.

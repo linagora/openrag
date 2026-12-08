@@ -1124,6 +1124,60 @@ describe("ModelsPage LLM context size", () => {
     expect(within(dialog).getByPlaceholderText("System default: 1,024")).toBeTruthy();
   });
 
+  const noWindowWarning = /doesn't report its context window, so OpenRAG assumes the system default of 8,192 tokens/;
+
+  it("warns in the edit form of an endpoint that reports no window", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await openLlmTab(user);
+    await user.click(within(cardFor("gateway-mistral")).getByRole("button", { name: /Edit/ }));
+
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(noWindowWarning)).toBeTruthy();
+    await user.type(within(dialog).getByPlaceholderText("System default: 8,192"), "32768");
+    expect(within(dialog).queryByText(noWindowWarning)).toBeNull();
+  });
+
+  it("doesn't warn an endpoint that reports its window", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await openLlmTab(user);
+    await user.click(within(cardFor("vllm-qwen")).getByRole("button", { name: /Edit/ }));
+
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).queryByText(/doesn't report its context window/)).toBeNull();
+  });
+
+  it.each([
+    [null, "System default: 8,192", true],
+    [32768, "Detected: 32,768", false],
+  ])(
+    "tells a new endpoint after validation which window a blank field gets (served %s)",
+    async (served, placeholder, warns) => {
+      validateModelEndpointMock.mockReset().mockResolvedValue({
+        reachable: true,
+        model_found: true,
+        max_model_len: served,
+      });
+      const user = userEvent.setup();
+      renderPage();
+      await openLlmTab(user);
+      await user.click(screen.getByRole("button", { name: /add endpoint/i }));
+
+      const dialog = await screen.findByRole("dialog");
+      const textboxes = within(dialog).getAllByRole("textbox");
+      await user.type(textboxes[0], "gateway-qwen");
+      await user.type(textboxes[1], "http://gateway:4000/v1");
+      await user.type(textboxes[2], "qwen3.8");
+      // Unknown until validation asked the endpoint.
+      expect(within(dialog).queryByText(noWindowWarning)).toBeNull();
+      await user.click(within(dialog).getByRole("button", { name: "Validate" }));
+
+      await waitFor(() => expect(within(dialog).getByPlaceholderText(placeholder)).toBeTruthy());
+      expect(Boolean(within(dialog).queryByText(noWindowWarning))).toBe(warns);
+    },
+  );
+
   it("polls until a pending detection lands", async () => {
     listModelEndpointsMock
       .mockReset()

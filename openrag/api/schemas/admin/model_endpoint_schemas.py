@@ -370,6 +370,10 @@ class ValidateEndpointResponse(BaseModel):
     models_served: list[str] | None = None
     transcription_supported: bool | None = None
     detail: str | None = None
+    #: LLM only: the ``max_model_len`` the endpoint reports for the model, ``None``
+    #: when it reports none (most gateways and hosted APIs): a blank context size
+    #: then falls back to the system default.
+    max_model_len: int | None = None
 
 
 class RevealApiKeyResponse(BaseModel):

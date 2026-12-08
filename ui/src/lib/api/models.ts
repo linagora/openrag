@@ -76,6 +76,8 @@ export interface ValidateModelEndpointResponse {
   models_served?: string[] | null;
   transcription_supported?: boolean | null;
   detail?: string | null;
+  /** LLM only: the max_model_len the endpoint reports, null when it reports none. */
+  max_model_len?: number | null;
 }
 
 export interface RevealApiKeyResponse {

@@ -218,6 +218,17 @@ async def _fetch_max_model_tokens(
         return None
 
 
+async def served_max_model_len(
+    *, base_url: str, model_id: str, api_key: str, timeout: float | None = None
+) -> int | None:
+    """The ``max_model_len`` an endpoint reports for *model_id* on ``/v1/models``, ``None`` when it reports none.
+
+    What a blank context size on an LLM endpoint resolves to before the system
+    default, so the endpoint form can say which of the two applies before saving.
+    """
+    return await _fetch_max_model_tokens(base_url=base_url, model_id=model_id, api_key=api_key, timeout=timeout)
+
+
 def resolve_llm_endpoint_name(config: "Settings", partitions: list[str] | None) -> str:
     """Effective LLM endpoint registry name for *partitions*.
 
@@ -278,4 +289,5 @@ __all__ = [
     "prime_max_model_tokens",
     "probed_max_model_tokens",
     "resolve_llm_endpoint_name",
+    "served_max_model_len",
 ]
