@@ -39,6 +39,7 @@ from core.utils.exceptions import (
     ValidationError,
 )
 from core.utils.logging import get_logger
+from core.utils.object_keys import source_spellings
 from services.persistence.file_count import decrement_file_counts
 
 if TYPE_CHECKING:
@@ -503,7 +504,14 @@ class PgDocumentRepository(DocumentRepository):
         keys = sorted(key for key in sources_by_key if key)
         if not keys:
             return set()
-        key_by_source = {source: key for key, source in sources_by_key.items() if key and source}
+        # A row written by 1.1.7 or earlier may record its source relative to
+        # the working directory, which the store's reads accept too.
+        key_by_source = {
+            spelling: key
+            for key, source in sources_by_key.items()
+            if key and source
+            for spelling in source_spellings(source)
+        }
         # Each side matches an expression index (``ix_files_object_key``,
         # ``ix_files_source``), so the lookup is a bitmap OR of index scans.
         rows = await self.pool.fetch(

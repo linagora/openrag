@@ -218,3 +218,32 @@ async def test_the_orphan_scan_deletes_only_what_no_row_references(postgres_stor
     assert not Path(orphan).exists() and not markdown_sidecar_path(orphan).exists()
     assert all(Path(path).exists() and markdown_sidecar_path(path).exists() for path in (kept, copied, young))
     assert (await scan())[-1]["orphans"] == 0
+
+
+async def test_a_file_whose_row_records_a_relative_source_is_kept(postgres_store, tmp_path, monkeypatch):
+    # Releases up to 1.1.7 recorded ``../data/<name>`` from the API's working
+    # directory; /static still serves such a row without a key, so neither the
+    # cleaner nor the orphan scan may take its file.
+    store = postgres_store
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (tmp_path / "openrag").mkdir()
+    monkeypatch.chdir(tmp_path / "openrag")
+    await store.partition_repo.create_partition("p")
+    kept = original(data_dir, "1713700000000_a1b2_relative.pdf")
+    os.remove(markdown_sidecar_path(kept))
+    await upload(store, "old", "../data/1713700000000_a1b2_relative.pdf")
+    day_ago = time.time() - 24 * 3600 - 60
+    os.utime(kept, (day_ago, day_ago))
+
+    fs = FsObjectStore(data_dir)
+    key = fs.key_for_source(kept)
+    assert await OriginalsCleaner(store.document_repo, fs).delete_unreferenced([key], strict=True) == 0
+    events = [
+        e
+        async for e in scan_orphan_originals(
+            store.document_repo, data_dir, min_age_seconds=24 * 3600, job_repo=store.job_repo, delete=True
+        )
+    ]
+    assert events[-1]["orphans"] == 0 and events[-1]["referenced"] == 1
+    assert Path(kept).exists()

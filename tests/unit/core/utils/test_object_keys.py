@@ -399,3 +399,13 @@ def test_suffix_of(key, suffix):
 )
 def test_storable_suffix(suffix, stored):
     assert keys.storable_suffix(suffix) == stored
+
+
+def test_source_spellings_are_the_path_and_the_path_from_the_working_directory(tmp_path, monkeypatch):
+    (tmp_path / "openrag").mkdir()
+    monkeypatch.chdir(tmp_path / "openrag")
+    source = str(tmp_path / "data" / "1713700000000_a1b2_x.pdf")
+    assert keys.source_spellings(source) == (source, "../data/1713700000000_a1b2_x.pdf")
+    assert all(keys.absolute_source(s) == source for s in keys.source_spellings(source))
+    assert keys.source_spellings("../data/x.pdf") == ("../data/x.pdf",)
+    assert keys.source_spellings("") == ()

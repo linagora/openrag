@@ -197,6 +197,21 @@ def absolute_source(source: str) -> str:
     return os.path.normpath(os.path.join(os.getcwd(), source))
 
 
+def source_spellings(source: str) -> tuple[str, ...]:
+    """The ``source`` values a catalog row may record for the file at ``source``, an absolute path.
+
+    The path itself, and the path relative to the working directory, as
+    releases up to 1.1.7 recorded it: :func:`absolute_source` reads both back
+    to ``source``, so a check of whether a row still names the file looks
+    for both.
+    """
+    if not source:
+        return ()
+    if not os.path.isabs(source):
+        return (source,)
+    return (source, os.path.relpath(source))
+
+
 def markdown_sidecar_key(key: str) -> str:
     """The key of the markdown copy of an upload's parse: ``{key}.md``.
 
@@ -358,6 +373,7 @@ __all__ = [
     "new_upload_id",
     "original_key",
     "parse_key",
+    "source_spellings",
     "storable_suffix",
     "suffix_of",
     "tmp_key",
