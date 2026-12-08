@@ -1001,6 +1001,36 @@ class TestStreamClosedWithoutDone:
             await _collect(stream_with_source_filtering(stream, self.SOURCES, "test-model"))
 
     @pytest.mark.asyncio
+    async def test_upstream_raises_after_progress_only_reraises(self):
+        # A thinking model timed out after thinking and announcing a tool call,
+        # before writing any answer: the progress already went out, but an empty
+        # "successful" answer would hide the failure, so the error propagates.
+        from core.utils.exceptions import InferenceTimeoutError
+
+        lines = [
+            _make_preamble(),
+            f"data: {json.dumps({'choices': [{'index': 0, 'delta': {'reasoning_content': 'Search the minutes.'}}]})}\n\n",
+            f"data: {json.dumps({'choices': [{'index': 0, 'delta': {}}], 'extra': {'agent_step': {'type': 'tool_call'}}})}\n\n",
+        ]
+        stream = _stream_then_raise(lines, InferenceTimeoutError("LLM streaming request timed out"))
+        result: list[str] = []
+        with pytest.raises(InferenceTimeoutError):
+            async for line in stream_with_source_filtering(stream, self.SOURCES, "test-model"):
+                result.append(line)
+        # The progress reached the client before the error did.
+        assert any("reasoning_content" in line for line in result)
+        assert any("agent_step" in line for line in result)
+        assert not any("[DONE]" in line for line in result)
+
+    @pytest.mark.asyncio
+    async def test_upstream_raises_after_preamble_only_reraises(self):
+        from core.utils.exceptions import InferenceConnectionError
+
+        stream = _stream_then_raise([_make_preamble()], InferenceConnectionError("Cannot reach LLM"))
+        with pytest.raises(InferenceConnectionError):
+            await _collect(stream_with_source_filtering(stream, self.SOURCES, "test-model"))
+
+    @pytest.mark.asyncio
     async def test_client_disconnect_propagates_without_flush(self):
         # CancelledError (client disconnect) is BaseException, not Exception, so it
         # must propagate untouched rather than be captured as a truncation: no flush,

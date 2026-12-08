@@ -311,9 +311,11 @@ async def stream_with_source_filtering(
     Otherwise a dropped upstream stream silently loses the answer's tail and all
     sources with no error surfaced to the caller. A non-clean exit is flagged
     with ``extra.truncated = true`` so the client can tell a cut-off answer from
-    a clean completion; if nothing was ever streamed there is no tail to salvage,
-    so a mid-stream error is re-raised to surface the real failure instead of a
-    silent empty ``[DONE]``.
+    a clean completion; if no answer text was streamed there is no tail to
+    salvage, so a mid-stream error is re-raised to surface the real failure
+    instead of a silent empty ``[DONE]``. Thinking and agent steps already passed
+    on don't change that: they are progress, not answer, and a model that timed
+    out after thinking has answered nothing.
 
     ``sources`` is read at the answer's first text and again at its end, not
     when the stream starts: in ``agentic`` the list fills while the agent's
@@ -480,10 +482,11 @@ async def stream_with_source_filtering(
     # fall back to any earlier chunk so a preamble-only stream still gets flagged.
     template = chunk_template or last_chunk
 
-    # Nothing was ever streamed to the client, so there is no partial answer to
-    # salvage. Surface the real error instead of a silent, clean-looking empty
-    # `[DONE]` the caller can't distinguish from success.
-    if stream_error is not None and template is None:
+    # No answer text was streamed, so there is no partial answer to salvage:
+    # what went out (a role preamble, thinking, agent steps) is not an answer.
+    # Surface the real error instead of a silent, clean-looking empty `[DONE]`
+    # the caller can't distinguish from success.
+    if stream_error is not None and not seen_text:
         logger.warning("Upstream stream raised before any content; surfacing error", error=str(stream_error))
         raise stream_error
 
