@@ -103,21 +103,46 @@ earlier `DATA_DIR`, an `index_url` download in `/tmp`) gets none: as before,
 `/static` answers `404` for it and its file is not deleted. An `object_key` a
 client sent in a file's metadata before the upgrade is replaced or removed.
 
-Stop every API and MCP server of the previous release before the migration runs:
-they still let a client set `object_key`, which the new release would then act on.
-Docker Compose's `up` stops the old container before the new one starts, and so
-does the chart with the embedded Ray (its `Recreate` strategy). With a Ray cluster
-the chart replaces its pods one at a time, and with
+Stop every API and MCP server of the previous release, and let its indexing
+finish, before the migration runs: they still let a client set `object_key`, and
+its workers write it to the row of a file they are still indexing, which the new
+release would then act on. Stop traffic and wait until no indexing task is active
+(`GET /queue/tasks?task_status=active` returns no task). Docker Compose's `up`
+stops the old container before the new one starts, and so does the chart with the
+embedded Ray (its `Recreate` strategy).
+
+On a shared Ray cluster (`ray.enabled: true`, or an external cluster set through
+`RAY_ADDRESS`) this is required, and not enough: this release moves the indexer
+to generation `v24`, so follow
+[Upgrades that change the indexer generation](/openrag/documentation/kubernetes/#upgrades-that-change-the-indexer-generation).
+The chart replaces OpenRAG pods one at a time, and with
 `postgresProvisioning.migrationJob.enabled` the migration Job runs while the
 previous release still serves: scale the OpenRAG Deployment to zero before
-`helm upgrade`.
+`helm upgrade`. That does not stop what the previous release runs on the Ray
+cluster: its workers, and under Ray Serve its API, which keeps serving after the
+OpenRAG pods are gone. Delete every Ray pod too, as in
+[recreate the Ray pods](#openrag-235-on-kubernetes-recreate-the-ray-pods), and on
+an external cluster retire the `v23` generation there.
 
 The migration updates `files` in batches of 1,000 rows, each committed on its own,
 so a row is locked only while its batch is written; then it builds an index on
 `files` concurrently, so writes go on meanwhile.
 
-Rolling back keeps working once the migration is downgraded, which the previous
-release needs to start: the downgrade removes `object_key` from every row. Each new
+Rolling back keeps working once the migration is downgraded: the downgrade
+removes `object_key` from every row. A previous release that applies migrations at
+startup refuses to start until then. One that doesn't
+(`postgresProvisioning.runMigrationsInApp: false`) starts on the upgraded database
+and lets clients set `object_key` again, and neither `helm rollback` nor its
+migration Job (a `pre-upgrade` hook) runs the downgrade. Run it before rolling
+back, from a pod of this release, `d9e2e59a7a4e` being the revision before this
+one:
+
+```bash
+kubectl exec -n <release namespace> deploy/<fullname>-openrag -- \
+  uv run --no-dev alembic -c /app/openrag/services/persistence/migrations/alembic/alembic.ini downgrade d9e2e59a7a4e
+```
+
+Each new
 file's row still names its path, and the previous release offers it for "Save as"
 under its upload id.
 Only spreadsheets lose their download again: their chunks name only the file
@@ -127,9 +152,18 @@ which `scripts/find_orphan_originals.py` doesn't list: its documentation says wh
 to delete those.
 
 Do not create `originals`, `uploads`, `tmp` or `legacy` at the top of `DATA_DIR`.
+`DATA_DIR` must be on a case-sensitive filesystem: partition names and file ids are
+stored base64-encoded, and `aaa` and `aaG` encode to `YWFh` and `YWFH`.
 
 A partition name or file id longer than 191 bytes is now refused with `400` at
-upload, copy and `index_url`: it cannot be stored under its own directory.
+upload, copy and `index_url`: it cannot be stored under its own directory. Such a
+partition can still be created, but takes no upload, and a file already indexed
+under such an id can be deleted but no longer replaced. To find them:
+
+```sql
+SELECT partition FROM partitions WHERE octet_length(partition) > 191;
+SELECT partition_name, file_id FROM files WHERE octet_length(file_id) > 191;
+```
 
 A copy of a file gets its own original, so deleting either no longer takes the
 other's. It takes as much space as its source's, and with the default
