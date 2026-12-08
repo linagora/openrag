@@ -56,6 +56,9 @@ def _marker_num_gpus(config) -> float:
 _RECYCLE_CANCEL_RETRIES = 3
 _RECYCLE_CANCEL_RETRY_DELAY = 0.5
 
+#: Older ``MarkerPool`` actors have no ``convert_pdf``; warned about once.
+_warned_about_older_pool = False
+
 
 @ray.remote
 class MarkerWorker:
@@ -146,12 +149,18 @@ class MarkerWorker:
     _worker_init = staticmethod(marker_runtime.init_child)
     _process_pdf = staticmethod(marker_runtime.convert_in_child)
 
-    async def process_pdf(self, file_path: str, page_range: list[int] | None = None, *, slot: int):
+    async def process_pdf(
+        self, file_path: str, page_range: list[int] | None = None, *, slot: int, extract_images: bool = True
+    ):
         from concurrent.futures import TimeoutError as FuturesTimeoutError
 
         converter_config = self.converter_config.copy()
         if page_range is not None:
             converter_config["page_range"] = page_range
+        # Marker's renderer reads it: no image is cropped, encoded or sent back
+        # for a file whose images nothing will caption (#1533).
+        converter_config["extract_images"] = extract_images
+        max_page_megapixels = self.config.loader.marker_max_page_megapixels
 
         loop = asyncio.get_event_loop()
         # Expires before the bounds wrapping this call, so the recycle below
@@ -167,7 +176,7 @@ class MarkerWorker:
         def run_with_timeout():
             with self._executor_locks[slot]:
                 current_executor = self.executors[slot]
-                future = current_executor.submit(self._process_pdf, file_path, converter_config)
+                future = current_executor.submit(self._process_pdf, file_path, converter_config, max_page_megapixels)
             try:
                 result = future.result(timeout=timeout)
                 return result
@@ -188,8 +197,7 @@ class MarkerWorker:
                 self.logger.exception("Error processing with MarkerWorker", path=file_path)
                 raise
 
-        result = await loop.run_in_executor(None, run_with_timeout)
-        return result.markdown, result.images
+        return await loop.run_in_executor(None, run_with_timeout)
 
     def is_pool_broken(self, slot: int):
         # ProcessPoolExecutor auto-replaces dead/finished workers on next
@@ -266,10 +274,12 @@ class MarkerPool:
             self.logger.warning(f"Worker ProcessPoolExecutor for slot {worker[1]} is broken. Reinitializing it...")
             await self._reset_worker_pool(worker)
 
-    async def _run_chunk(self, worker, file_path: str, page_range: list[int] | None, label: str):
+    async def _run_chunk(
+        self, worker, file_path: str, page_range: list[int] | None, label: str, *, extract_images: bool = True
+    ):
         actor, slot = worker
         return await call_ray_actor_with_timeout(
-            actor.process_pdf.remote(file_path, page_range=page_range, slot=slot),
+            actor.process_pdf.remote(file_path, page_range=page_range, slot=slot, extract_images=extract_images),
             timeout=self.config.loader.marker_timeout,
             task_description=f"MarkerPool PDF {label} ({Path(file_path).name})",
         )
@@ -320,7 +330,13 @@ class MarkerPool:
         self.logger.debug(f"MarkerWorker returned to pool for {label}")
 
     async def _process_chunk(
-        self, file_path: str, page_range: list[int] | None, label: str, *, owner: Hashable | None = None
+        self,
+        file_path: str,
+        page_range: list[int] | None,
+        label: str,
+        *,
+        extract_images: bool = True,
+        owner: Hashable | None = None,
     ):
         """Acquire a worker slot, process a PDF chunk, and release the slot.
 
@@ -338,7 +354,7 @@ class MarkerPool:
             try:
                 self.logger.info(f"MarkerWorker allocated for {label}")
                 await self.ensure_worker_pool_healthy(worker)
-                result = await self._run_chunk(worker, file_path, page_range, label)
+                result = await self._run_chunk(worker, file_path, page_range, label, extract_images=extract_images)
                 completed = True
                 return result
             except (TimeoutError, asyncio.CancelledError, TaskCancelledError):
@@ -399,6 +415,18 @@ class MarkerPool:
             raise MemoryError(f"Marker parse of {label} ran out of memory") from exc
 
     async def process_pdf(self, file_path: str):
+        """``convert_pdf`` with images extracted: the call of loaders from before it."""
+        return await self.convert_pdf(file_path)
+
+    async def convert_pdf(self, file_path: str, *, extract_images: bool = True):
+        """Convert a PDF: ``(markdown, {key: PNG bytes})``, in page order.
+
+        ``extract_images`` False skips Marker's image extraction for a file whose
+        images nothing will caption (#1533). A new method rather than a keyword
+        on ``process_pdf``: the pool is detached, so a loader can meet one from
+        an earlier release, whose handle has no ``convert_pdf`` (Ray builds it
+        from the running actor). ``MarkerLoader`` checks for it and falls back.
+        """
         chunk_size = self.config.loader.marker_chunk_size
         # One owner per conversion, not per path: the same file converted twice
         # at once is two files to share slots between.
@@ -414,7 +442,9 @@ class MarkerPool:
 
         if len(chunks) == 1:
             page_range, label = chunks[0]
-            return await self._process_chunk(file_path, page_range=page_range, label=label, owner=owner)
+            return await self._process_chunk(
+                file_path, page_range=page_range, label=label, extract_images=extract_images, owner=owner
+            )
 
         page_count = cap if capped else total_pages
         self.logger.info(
@@ -422,7 +452,9 @@ class MarkerPool:
         )
 
         tasks = [
-            asyncio.create_task(self._process_chunk(file_path, page_range, label, owner=owner))
+            asyncio.create_task(
+                self._process_chunk(file_path, page_range, label, extract_images=extract_images, owner=owner)
+            )
             for page_range, label in chunks
         ]
         try:
@@ -479,11 +511,27 @@ class RayMarkerConversion:
 
         return get_or_create_actor("MarkerPool", MarkerPool, lifetime="detached")
 
-    async def convert(self, file_path: str) -> tuple[str, dict]:
+    async def convert(self, file_path: str, *, extract_images: bool = True) -> tuple[str, dict]:
+        global _warned_about_older_pool
+
         pool = self._pool()
+        # A detached pool from an earlier release has no ``convert_pdf``, and
+        # Ray builds the handle from the running actor: ask it the old way. It
+        # extracts every image, decoded, as before (#1533).
+        convert_pdf = getattr(pool, "convert_pdf", None)
+        if convert_pdf is not None:
+            call = convert_pdf.remote(file_path, extract_images=extract_images)
+        else:
+            if not _warned_about_older_pool:
+                _warned_about_older_pool = True
+                logger.warning(
+                    "MarkerPool predates convert_pdf: it extracts every image, decoded. "
+                    "Restart it (POST /actors/MarkerPool/restart) to apply the image memory fixes of #1533."
+                )
+            call = pool.process_pdf.remote(file_path)
         try:
             return await call_ray_actor_with_timeout(
-                pool.process_pdf.remote(file_path),
+                call,
                 timeout=self.config.loader.marker_timeout,
                 # The name, not the path: this ends up in the task's error.
                 task_description=f"MarkerLoader PDF loading ({Path(file_path).name})",
@@ -540,11 +588,10 @@ class MarkerLoader(BasePooledParser):
 
         report_parser_substage("parse.convert", "Converting PDF with Marker")
         async with document.as_temporary_file() as path:
-            markdown, images = await self._dispatch(str(path))
+            markdown, images = await self._dispatch(str(path), extract_images=document.extract_images)
 
-        # The figures are handed over unencoded (see ``_build_image_blocks``);
-        # splitting the markdown of a long PDF still runs off the loop, which
-        # also renews the leases of every other file on this worker.
+        # Splitting the markdown of a long PDF runs off the loop, which also
+        # renews the leases of every other file on this worker.
         pages, image_blocks = await asyncio.to_thread(self._postprocess, markdown, images)
         text_blocks = [TextBlock(text=text, page_number=page) for page, text in pages]
 
@@ -561,9 +608,9 @@ class MarkerLoader(BasePooledParser):
     def _postprocess(self, markdown: str, images: dict) -> tuple[list[tuple[int, str]], list[ImageBlock]]:
         return self._split_pages(markdown), self._build_image_blocks(images)
 
-    async def _convert_pdf(self, file_path: str):
+    async def _convert_pdf(self, file_path: str, *, extract_images: bool = True):
         try:
-            return await self._conversion.convert(file_path)
+            return await self._conversion.convert(file_path, extract_images=extract_images)
         except MemoryError as exc:
             # The conversion's message names the remote cause, but only as
             # "MemoryError" at the end of a chain of task names. Name the memory
@@ -580,10 +627,10 @@ class MarkerLoader(BasePooledParser):
             )
         return "Marker ran out of memory parsing this PDF."
 
-    async def _dispatch(self, file_path: str) -> tuple[str, dict]:
+    async def _dispatch(self, file_path: str, *, extract_images: bool = True) -> tuple[str, dict]:
         start = time.time()
         try:
-            markdown, images = await self._convert_pdf(file_path)
+            markdown, images = await self._convert_pdf(file_path, extract_images=extract_images)
             if not markdown:
                 raise RuntimeError("Marker returned no Markdown for this PDF.")
             duration = time.time() - start
@@ -599,7 +646,7 @@ class MarkerLoader(BasePooledParser):
 
     @staticmethod
     def _build_image_blocks(images: dict) -> list[ImageBlock]:
-        """Convert Marker's ``{key: PIL_image}`` dict into ``ImageBlock``s.
+        """Convert Marker's ``{key: image}`` dict into ``ImageBlock``s.
 
         Each block records the ``![](key)`` markdown ref in
         ``metadata['markdown_ref']`` so a downstream caption stage can
@@ -608,15 +655,18 @@ class MarkerLoader(BasePooledParser):
         (``_page_{N}_Picture_{i}.{ext}``) and stored 1-indexed to match
         the ``[PAGE_N]`` markers in the post-processed markdown.
 
-        Each image is kept decoded in ``pil_image``: the caption stage
-        PNG-encodes it only when it captions the document, so a partition
-        without captioning never pays for it.
+        The pool sends each image PNG-encoded (``marker_runtime._encode_images``), so it
+        goes to ``image_bytes``, which the caption stage sends as it is. A pool
+        from an earlier release sends it decoded: it goes to ``pil_image``,
+        which the caption stage encodes. Either way the images only exist
+        when the file will be captioned (``Document.extract_images``).
         """
         blocks: list[ImageBlock] = []
-        for key, pil_image in images.items():
+        for key, image in images.items():
+            payload = {"image_bytes": image} if isinstance(image, bytes) else {"pil_image": image}
             blocks.append(
                 ImageBlock(
-                    pil_image=pil_image,
+                    **payload,
                     page_number=_marker_key_to_page(str(key)),
                     mime_type="image/png",
                     metadata={"markdown_ref": f"![]({key})", "marker_key": str(key)},

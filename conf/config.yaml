@@ -273,8 +273,10 @@ loader:
   #      MARKER_NUM_GPUS, MARKER_TIMEOUT, MARKER_CHILD_TIMEOUT_RATIO,
   #      MARKER_CHUNK_SIZE,
   #      MARKER_PARSE_MEMORY_LIMIT_MB (0 = off; per-child RLIMIT_DATA ceiling,
-  #      must sit well above the child's baseline — see env_vars.md)
+  #      must sit well above the child's baseline — see env_vars.md),
+  #      MARKER_MAX_PAGE_MEGAPIXELS (0 = off; largest page rendered at full dpi)
   marker_max_tasks_per_child: 20
+  marker_max_page_megapixels: 16.0
   marker_pool_size: 1
   marker_max_processes: 2
   marker_num_gpus: 0.01

@@ -318,7 +318,12 @@ def _bare_marker_worker(slots: int = 1):
     worker.model_dict = {}
     worker.converter_config = {}
     worker.config = SimpleNamespace(
-        loader=SimpleNamespace(marker_max_tasks_per_child=1, marker_child_timeout=1, marker_parse_memory_limit_mb=0)
+        loader=SimpleNamespace(
+            marker_max_tasks_per_child=1,
+            marker_child_timeout=1,
+            marker_parse_memory_limit_mb=0,
+            marker_max_page_megapixels=0,
+        )
     )
     return worker
 
@@ -517,14 +522,16 @@ async def test_pool_helpers_address_the_slot_not_the_whole_actor(monkeypatch):
     assert calls == [
         ("is_pool_broken", (2,), {}),
         ("setup_mp", (2,), {}),
-        ("process_pdf", ("f.pdf",), {"page_range": [0, 1], "slot": 2}),
+        ("process_pdf", ("f.pdf",), {"page_range": [0, 1], "slot": 2, "extract_images": True}),
     ]
 
 
 async def test_process_chunk_returns_worker_to_queue_on_success(monkeypatch):
     pool = _bare_marker_pool()
     monkeypatch.setattr(pool, "ensure_worker_pool_healthy", lambda worker: _noop())
-    monkeypatch.setattr(pool, "_run_chunk", lambda worker, file_path, page_range, label: _return("ok"))
+    monkeypatch.setattr(
+        pool, "_run_chunk", lambda worker, file_path, page_range, label, *, extract_images=True: _return("ok")
+    )
 
     result = await pool._process_chunk("f.pdf", None, "(all pages)")
 
@@ -542,7 +549,7 @@ async def test_process_chunk_recycles_before_releasing_on_cancellation(monkeypat
     async def fake_reset(worker):
         reset_calls.append(worker)
 
-    async def fake_run_chunk(worker, file_path, page_range, label):
+    async def fake_run_chunk(worker, file_path, page_range, label, *, extract_images=True):
         raise asyncio.CancelledError()
 
     monkeypatch.setattr(pool, "ensure_worker_pool_healthy", lambda worker: _noop())
@@ -571,7 +578,7 @@ async def test_process_chunk_never_returns_worker_when_recycle_keeps_failing(mon
     hand back a worker that might still be running the previous parse."""
     pool = _bare_marker_pool()
 
-    async def fake_run_chunk(worker, file_path, page_range, label):
+    async def fake_run_chunk(worker, file_path, page_range, label, *, extract_images=True):
         raise TimeoutError("parse timed out")
 
     async def failing_reset(worker):
@@ -624,7 +631,7 @@ async def test_process_chunk_returns_worker_without_recycling_on_ordinary_except
     async def fake_reset(worker):
         reset_calls.append(worker)
 
-    async def fake_run_chunk(worker, file_path, page_range, label):
+    async def fake_run_chunk(worker, file_path, page_range, label, *, extract_images=True):
         raise RuntimeError("parse error")
 
     monkeypatch.setattr(pool, "ensure_worker_pool_healthy", lambda worker: _noop())
@@ -834,7 +841,7 @@ async def test_process_chunk_recycles_the_slot_after_a_memory_error(monkeypatch)
     async def fake_reset(worker):
         reset_calls.append(worker)
 
-    async def fake_run_chunk(worker, file_path, page_range, label):
+    async def fake_run_chunk(worker, file_path, page_range, label, *, extract_images=True):
         raise _as_production_raises_it()
 
     monkeypatch.setattr(pool, "ensure_worker_pool_healthy", lambda worker: _noop())
@@ -861,7 +868,7 @@ async def test_process_chunk_does_not_retry_a_memory_error(monkeypatch):
     pool.config.loader.marker_max_task_retry = 3
     attempts = []
 
-    async def fake_run_chunk(worker, file_path, page_range, label):
+    async def fake_run_chunk(worker, file_path, page_range, label, *, extract_images=True):
         attempts.append(1)
         raise _as_production_raises_it()
 
@@ -946,7 +953,7 @@ async def test_an_ordinary_error_still_uses_the_retry_budget(monkeypatch):
     pool.config.loader.marker_max_task_retry = 3
     attempts = []
 
-    async def fake_run_chunk(worker, file_path, page_range, label):
+    async def fake_run_chunk(worker, file_path, page_range, label, *, extract_images=True):
         attempts.append(1)
         raise RuntimeError("parse error")
 
@@ -1171,7 +1178,7 @@ async def _pool_failure(monkeypatch, child_failure: BaseException) -> BaseExcept
     """Run the real `_process_chunk` over a child failure; return what the pool raises."""
     pool = _bare_marker_pool()
 
-    async def fake_run_chunk(worker, file_path, page_range, label):
+    async def fake_run_chunk(worker, file_path, page_range, label, *, extract_images=True):
         raise child_failure
 
     monkeypatch.setattr(pool, "ensure_worker_pool_healthy", lambda worker: _noop())
@@ -1274,7 +1281,7 @@ async def test_parse_splits_the_pages_off_the_event_loop(monkeypatch):
     # temporary-file write around the dispatch.
     window: list[int] = []
 
-    async def _fake_dispatch(path):
+    async def _fake_dispatch(path, *, extract_images=True):
         return "<page1>{1}[PAGE_SEP]text", {"_page_1_Picture_0.png": object()}
 
     def _slow_split(markdown):
@@ -1304,16 +1311,16 @@ async def test_parse_splits_the_pages_off_the_event_loop(monkeypatch):
     assert during_split >= 20, f"event loop was blocked while splitting the pages (ticks={during_split})"
 
 
-async def test_parse_hands_the_figures_over_unencoded(monkeypatch):
-    """Only the caption stage reads the bytes, and a partition may not caption:
-    the figures stay decoded for it to encode if it runs."""
+async def test_parse_takes_decoded_figures_from_an_older_pool(monkeypatch):
+    """A pool from before #1533 sends the figures decoded: they stay decoded for
+    the caption stage to encode if it runs."""
     from core.models.document import Document, DocumentType
 
     loader = marker_workers.MarkerLoader.__new__(marker_workers.MarkerLoader)
     # Not images at all: encoding either of them would fail and drop its block.
     figures = {"_page_0_Picture_0.png": object(), "_page_2_Figure_1.jpeg": object()}
 
-    async def _fake_dispatch(path):
+    async def _fake_dispatch(path, *, extract_images=True):
         return "<page1>{1}[PAGE_SEP]text", figures
 
     monkeypatch.setattr(loader, "_dispatch", _fake_dispatch)
@@ -1347,6 +1354,304 @@ def test_a_page_separator_has_at_most_nine_digits():
 
 
 # ---------------------------------------------------------------------------
+# #1533: no image nobody captions, images encoded in the child, bounded renders
+# ---------------------------------------------------------------------------
+
+
+def _pdf_with_pages(path, sizes):
+    """A real PDF whose pages have the given (width, height) boxes, in points."""
+    import pypdfium2
+
+    pdf = pypdfium2.PdfDocument.new()
+    try:
+        for width, height in sizes:
+            pdf.new_page(width, height)
+        pdf.save(str(path))
+    finally:
+        pdf.close()
+    return str(path)
+
+
+A4 = (595, 842)
+# A 300-dpi A4 scan whose page box says one point per pixel: 34 x 48 inches.
+SCAN_AT_ONE_POINT_PER_PIXEL = (2480, 3508)
+
+
+def test_render_dpi_override_leaves_a_chunk_of_ordinary_pages_alone(tmp_path):
+    path = _pdf_with_pages(tmp_path / "a.pdf", [A4, SCAN_AT_ONE_POINT_PER_PIXEL])
+
+    assert marker_runtime._render_dpi_override(path, [0], 16.0) == {}
+
+
+@pytest.mark.parametrize("page_range", [[1], None])
+def test_render_dpi_override_brings_the_largest_page_of_the_chunk_under_the_cap(tmp_path, page_range):
+    path = _pdf_with_pages(tmp_path / "a.pdf", [A4, SCAN_AT_ONE_POINT_PER_PIXEL])
+    width, height = SCAN_AT_ONE_POINT_PER_PIXEL
+
+    override = marker_runtime._render_dpi_override(path, page_range, 16.0)
+
+    def pixels(dpi):
+        return (width * dpi / 72) * (height * dpi / 72)
+
+    high = override["highres_image_dpi"]
+    assert pixels(192) > 16e6, "guard: the page must be over the cap at Marker's own dpi"
+    assert pixels(high) <= 16e6 < pixels(high + 1), "the cap is reached, not undershot"
+    assert override["lowres_image_dpi"] == round(high * 96 / 192), "both renders keep Marker's ratio"
+
+
+def test_render_dpi_override_is_off_at_zero(tmp_path):
+    path = _pdf_with_pages(tmp_path / "a.pdf", [SCAN_AT_ONE_POINT_PER_PIXEL])
+
+    assert marker_runtime._render_dpi_override(path, None, 0) == {}
+
+
+def test_render_dpi_override_never_goes_below_72_dpi(tmp_path):
+    # 5000 x 5000 points is 25 MP even at 72 dpi: the cap cannot be met at a
+    # readable dpi, so the page renders above it rather than at, say, 57 dpi.
+    path = _pdf_with_pages(tmp_path / "a.pdf", [(5000, 5000)])
+
+    override = marker_runtime._render_dpi_override(path, None, 16.0)
+
+    assert override == {"highres_image_dpi": 72, "lowres_image_dpi": 36}
+
+
+def test_render_dpi_override_leaves_an_unreadable_pdf_to_marker(tmp_path):
+    path = tmp_path / "a.pdf"
+    path.write_bytes(b"not a pdf at all")
+
+    assert marker_runtime._render_dpi_override(str(path), None, 16.0) == {}
+
+
+def test_encode_images_sends_png_and_lets_go_of_each_decoded_image():
+    from io import BytesIO
+
+    from PIL import Image
+
+    unreadable = object()
+    images = {"_page_0_Picture_0.jpeg": Image.new("RGB", (4, 3)), "_page_1_Figure_1.jpeg": unreadable}
+
+    encoded = marker_runtime._encode_images(images)
+
+    assert images == {}, "each decoded image is dropped as it is encoded"
+    with Image.open(BytesIO(encoded["_page_0_Picture_0.jpeg"])) as png:
+        assert (png.format, png.size) == ("PNG", (4, 3))
+    assert encoded["_page_1_Figure_1.jpeg"] is unreadable, "a figure that can't be encoded goes on decoded"
+
+
+def test_encode_images_is_lossless_at_the_fast_level_and_keeps_the_order():
+    from io import BytesIO
+
+    from PIL import Image
+
+    noise = Image.frombytes("RGB", (64, 48), os.urandom(64 * 48 * 3))
+    keys = [f"_page_{i}_Picture_0.jpeg" for i in range(6)]
+    images = {key: noise.copy() for key in keys}
+
+    encoded = marker_runtime._encode_images(images)
+
+    assert list(encoded) == keys
+    for png_bytes in encoded.values():
+        with Image.open(BytesIO(png_bytes)) as png:
+            assert png.tobytes() == noise.tobytes()
+
+
+def test_encode_images_encodes_at_the_fast_level_on_several_threads(monkeypatch):
+    from core.indexing import image_preprocessor
+
+    # Two encodings that each wait for the other: one at a time, the barrier times out.
+    both_running = threading.Barrier(2, timeout=5)
+    levels = []
+
+    def encode(image, *, compress_level):
+        levels.append(compress_level)
+        both_running.wait()
+        return b"png"
+
+    monkeypatch.setattr(image_preprocessor, "pil_to_png_bytes", encode)
+
+    encoded = marker_runtime._encode_images({"a": object(), "b": object()})
+
+    assert encoded == {"a": b"png", "b": b"png"}
+    assert levels == [marker_runtime._PNG_COMPRESS_LEVEL] * 2
+    assert marker_runtime._PNG_COMPRESS_LEVEL == 1
+
+
+def test_encode_images_lets_a_memory_error_fail_the_chunk(monkeypatch):
+    from core.indexing import image_preprocessor
+
+    def encode(image, *, compress_level):
+        raise MemoryError
+
+    monkeypatch.setattr(image_preprocessor, "pil_to_png_bytes", encode)
+
+    with pytest.raises(MemoryError):
+        marker_runtime._encode_images({"a": object(), "b": object()})
+
+
+def test_encode_images_of_a_chunk_without_images_starts_no_thread():
+    before = threading.active_count()
+
+    assert marker_runtime._encode_images({}) == {}
+    assert threading.active_count() == before
+
+
+def test_the_child_renders_oversized_pages_lower_and_sends_png(monkeypatch, tmp_path):
+    from PIL import Image
+
+    path = _pdf_with_pages(tmp_path / "a.pdf", [SCAN_AT_ONE_POINT_PER_PIXEL])
+    seen_config = {}
+
+    class FakeConverter:
+        def __init__(self, artifact_dict, config):
+            seen_config.update(config)
+
+        def __call__(self, file_path):
+            return SimpleNamespace(markdown="md", images={"_page_0_Picture_0.jpeg": Image.new("RGB", (2, 2))})
+
+    monkeypatch.setattr(marker_runtime, "PdfConverter", FakeConverter)
+    monkeypatch.setattr(marker_runtime, "worker_model_dict", {}, raising=False)
+
+    markdown, images = marker_workers.MarkerWorker._process_pdf(path, {"page_range": [0], "extract_images": True}, 16.0)
+
+    assert markdown == "md"
+    assert isinstance(images["_page_0_Picture_0.jpeg"], bytes)
+    assert seen_config["highres_image_dpi"] < 192
+    assert seen_config["extract_images"] is True
+
+
+@pytest.mark.parametrize("extract_images", [True, False])
+async def test_the_worker_hands_the_image_hint_to_marker(extract_images):
+    worker = _bare_marker_worker()
+    submitted = []
+
+    class RecordingExecutor:
+        def submit(self, fn, *args):
+            submitted.append(args)
+            future = concurrent.futures.Future()
+            future.set_result(("md", {}))
+            return future
+
+    worker.executors = [RecordingExecutor()]
+
+    assert await worker.process_pdf("f.pdf", [0, 1], slot=0, extract_images=extract_images) == ("md", {})
+    file_path, converter_config, max_page_megapixels = submitted[0]
+    assert converter_config["extract_images"] is extract_images
+    assert converter_config["page_range"] == [0, 1]
+    assert worker.converter_config == {}, "the shared config is copied, never changed"
+
+
+async def test_convert_pdf_hands_the_image_hint_to_every_chunk(monkeypatch):
+    pool = _bare_marker_pool()
+    pool.config.loader.marker_chunk_size = 10
+    monkeypatch.setattr(pool, "_get_page_count", lambda _path: 25)
+    seen = []
+
+    async def fake_process_chunk(file_path, page_range, label, *, extract_images=True, owner=None):
+        seen.append(extract_images)
+        return f"md{page_range[0]}", {}
+
+    monkeypatch.setattr(pool, "_process_chunk", fake_process_chunk)
+
+    assert (await pool.convert_pdf("f.pdf", extract_images=False))[0] == "md0\n\nmd10\n\nmd20"
+    assert seen == [False, False, False]
+
+    seen.clear()
+    await pool.process_pdf("f.pdf")
+    assert seen == [True, True, True], "process_pdf, the older loaders' call, still extracts"
+
+
+class _RecordingHandle:
+    """A Ray actor handle with only the methods its actor class defines."""
+
+    def __init__(self, methods):
+        self.calls = []
+        for name in methods:
+            setattr(self, name, SimpleNamespace(remote=self._recorder(name)))
+
+    def _recorder(self, name):
+        def remote(*args, **kwargs):
+            self.calls.append((name, args, kwargs))
+            return _return(("md", {}))
+
+        return remote
+
+
+def _loader_on(monkeypatch, handle):
+    config = SimpleNamespace(loader=SimpleNamespace(marker_timeout=60, marker_parse_memory_limit_mb=0))
+    conversion = marker_workers.RayMarkerConversion.__new__(marker_workers.RayMarkerConversion)
+    conversion.config = config
+    monkeypatch.setattr(conversion, "_pool", lambda: handle)
+    loader = marker_workers.MarkerLoader.__new__(marker_workers.MarkerLoader)
+    loader.config = config
+    loader._conversion = conversion
+
+    async def await_ref(ref, **_kwargs):
+        return await ref
+
+    monkeypatch.setattr(marker_workers, "call_ray_actor_with_timeout", await_ref)
+    return loader
+
+
+async def test_the_loader_asks_a_current_pool_for_images_only_when_wanted(monkeypatch):
+    handle = _RecordingHandle(["process_pdf", "convert_pdf"])
+    loader = _loader_on(monkeypatch, handle)
+
+    await loader._convert_pdf("f.pdf", extract_images=False)
+
+    assert handle.calls == [("convert_pdf", ("f.pdf",), {"extract_images": False})]
+
+
+async def test_the_loader_still_works_with_a_pool_from_an_earlier_release(monkeypatch):
+    """The pool is detached: after an upgrade the loader can meet the previous
+    release's, whose handle has no ``convert_pdf``. It is asked the old way."""
+    handle = _RecordingHandle(["process_pdf"])
+    loader = _loader_on(monkeypatch, handle)
+    monkeypatch.setattr(marker_workers, "_warned_about_older_pool", False)
+
+    for _ in range(2):
+        assert await loader._convert_pdf("f.pdf", extract_images=False) == ("md", {})
+
+    assert handle.calls == [("process_pdf", ("f.pdf",), {})] * 2
+    assert marker_workers._warned_about_older_pool is True
+
+
+async def test_parse_hands_the_documents_image_hint_to_the_pool(monkeypatch):
+    from core.models.document import Document, DocumentType
+
+    loader = marker_workers.MarkerLoader.__new__(marker_workers.MarkerLoader)
+    seen = []
+
+    async def _fake_dispatch(path, *, extract_images=True):
+        seen.append(extract_images)
+        return "<page1>{1}[PAGE_SEP]text", {}
+
+    monkeypatch.setattr(loader, "_dispatch", _fake_dispatch)
+
+    await loader.parse(
+        Document(id="d", filename="f.pdf", content_type=DocumentType.PDF, raw_bytes=b"%PDF", extract_images=False)
+    )
+
+    assert seen == [False]
+
+
+async def test_parse_hands_encoded_figures_over_as_bytes(monkeypatch):
+    from core.models.document import Document, DocumentType
+
+    loader = marker_workers.MarkerLoader.__new__(marker_workers.MarkerLoader)
+    figures = {"_page_0_Picture_0.jpeg": b"\x89PNG-one", "_page_2_Figure_1.jpeg": b"\x89PNG-two"}
+
+    async def _fake_dispatch(path, *, extract_images=True):
+        return "<page1>{1}[PAGE_SEP]text", figures
+
+    monkeypatch.setattr(loader, "_dispatch", _fake_dispatch)
+
+    parsed = await loader.parse(Document(id="d", filename="f.pdf", content_type=DocumentType.PDF, raw_bytes=b"%PDF"))
+
+    assert [image.image_bytes for image in parsed.images] == list(figures.values())
+    assert all(image.pil_image is None for image in parsed.images)
+    assert [image.page_number for image in parsed.images] == [1, 3]
+
+
 # #1534: a large PDF no longer holds every slot until it is done
 # ---------------------------------------------------------------------------
 
@@ -1372,7 +1677,7 @@ async def test_a_small_pdf_is_not_parsed_after_every_chunk_of_a_large_one(monkey
     monkeypatch.setattr(pool, "ensure_worker_pool_healthy", lambda worker: _noop())
     finished: list[str] = []
 
-    async def fake_run_chunk(worker, file_path, page_range, label):
+    async def fake_run_chunk(worker, file_path, page_range, label, *, extract_images=True):
         for _ in range(3):
             await asyncio.sleep(0)
         finished.append(file_path)

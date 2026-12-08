@@ -17,8 +17,12 @@ if TYPE_CHECKING:
 
 
 class MarkerConversion(Protocol):
-    async def convert(self, file_path: str) -> tuple[str, dict[str, Any]]:
+    async def convert(self, file_path: str, *, extract_images: bool = True) -> tuple[str, dict[str, Any]]:
         """Marker's markdown of the PDF at *file_path*, and its images by key.
+
+        ``extract_images`` False extracts none, for a file whose images nothing
+        will caption (#1533). An image is PNG bytes, or a decoded image from a
+        conversion that does not encode them.
 
         Raises ``MemoryError`` when the conversion ran out of memory, and
         ``InvalidDocumentError`` for a file that is not a readable PDF.

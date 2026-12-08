@@ -27,9 +27,11 @@ class _Conversion:
         self.result = result
         self.error = error
         self.paths: list[str] = []
+        self.extract_images: list[bool] = []
 
-    async def convert(self, file_path: str):
+    async def convert(self, file_path: str, *, extract_images: bool = True):
         self.paths.append(file_path)
+        self.extract_images.append(extract_images)
         if self.error is not None:
             raise self.error
         return self.result
@@ -50,6 +52,18 @@ async def test_the_marker_loader_builds_its_pages_from_its_conversion():
     assert len(conversion.paths) == 1
     assert [(block.page_number, block.text) for block in processed.text_blocks] == [(1, "first"), (2, "second")]
     assert processed.page_count == 2
+
+
+@pytest.mark.parametrize("extract_images", [True, False])
+async def test_the_marker_loader_hands_its_conversion_the_documents_image_hint(extract_images):
+    conversion = _Conversion(result=("[PAGE_SEP]first{1}[PAGE_SEP]", {}))
+    document = Document(
+        filename="a.pdf", content_type=DocumentType.PDF, raw_bytes=b"%PDF-1.7", extract_images=extract_images
+    )
+
+    await marker_workers.MarkerLoader(conversion).parse(document)
+
+    assert conversion.extract_images == [extract_images]
 
 
 @pytest.mark.parametrize(("limit_mb", "named"), [(1418, True), (0, False)])
