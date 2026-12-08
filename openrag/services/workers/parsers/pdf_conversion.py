@@ -39,7 +39,7 @@ class DoclingResult(Protocol):
 
 class DoclingConversion(Protocol):
     async def convert(self, file_path: str) -> DoclingResult:
-        """Docling's conversion of the whole PDF at *file_path*.
+        """Docling's conversion of the PDF at *file_path*, up to ``pdf_page_cap()`` pages.
 
         Raises ``InvalidDocumentError`` for a file that is not a readable PDF.
         """

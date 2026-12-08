@@ -1,6 +1,7 @@
-"""What any PDF conversion needs, whichever parser converts.
+"""What a PDF conversion in child processes needs, whichever parser converts.
 
-The page count, the chunk plan (up to the shared page cap), the force-kill of
+Marker's Ray pool uses it today; the local engine shares it. The page count,
+the chunk plan (up to the shared page cap), the force-kill of
 a wedged child, and the mapping of an allocator failure to ``MemoryError``. It
 imports neither Marker nor Docling, so a process that converts with one parser
 never loads the other.
@@ -22,7 +23,7 @@ _TORCH_CPU_ALLOC_FAILURE = "DefaultCPUAllocator: can't allocate memory"
 
 def page_count(file_path: str) -> int:
     """Raises ``InvalidDocumentError`` for a file pdfium cannot open, which
-    Marker could not parse either: before a slot is taken and outside the
+    no parser could convert either: before a slot is taken and outside the
     retries, since the same bytes fail the same way every time."""
     return pdfium_page_count(file_path)
 
@@ -39,6 +40,12 @@ def create_chunks(page_count: int, chunk_size: int) -> list[tuple[list[int], str
     return chunks
 
 
+def capped_page_count(total_pages: int) -> int:
+    """How many of a PDF's *total_pages* are converted: at most ``pdf_page_cap()``."""
+    cap = pdf_page_cap()
+    return cap if cap is not None and total_pages > cap else total_pages
+
+
 def plan_chunks(total_pages: int, chunk_size: int) -> list[tuple[list[int] | None, str]]:
     """The ``(page_range, label)`` chunks a PDF of *total_pages* pages is converted in.
 
@@ -47,9 +54,8 @@ def plan_chunks(total_pages: int, chunk_size: int) -> list[tuple[list[int] | Non
     whole file and bypass the cap. ``chunk_size`` 0 or below converts the PDF in
     one piece.
     """
-    cap = pdf_page_cap()
-    capped = cap is not None and total_pages > cap
-    page_count = cap if capped else total_pages
+    page_count = capped_page_count(total_pages)
+    capped = page_count < total_pages
     if chunk_size <= 0:
         # When capped, restrict to the first page_count pages instead of all.
         return [(list(range(page_count)), f"(first {page_count}p)") if capped else (None, "(all pages)")]
@@ -68,7 +74,7 @@ def force_kill_executor(executor, log) -> None:
     so a plain shutdown leaves it running — holding its pool slot and the GPU
     indefinitely (#659). Killing the OS processes directly is the only way to
     reclaim a wedged worker. ``ProcessPoolExecutor`` doesn't expose which
-    process ran a given task, which is why ``MarkerWorker`` gives every slot its
+    process ran a given task, which is why every slot gets its
     own single-process executor: killing one never touches another slot's parse.
 
     Each worker leads its own process group (``tie_to_parent``), and the whole
@@ -87,11 +93,11 @@ def force_kill_executor(executor, log) -> None:
                 continue
             kill_process_group(proc.pid)
         except Exception:  # noqa: BLE001 - one unkillable proc must not block the rest
-            log.warning("Failed to kill Marker worker process", exc_info=True)
+            log.warning("Failed to kill a PDF child process", exc_info=True)
     try:
         executor.shutdown(wait=False, cancel_futures=True)
     except Exception:  # noqa: BLE001 - teardown is best-effort; a fresh pool follows
-        log.warning("Failed to shut down Marker executor", exc_info=True)
+        log.warning("Failed to shut down a PDF child executor", exc_info=True)
     for proc in procs:
         try:
             proc.join(timeout=5)
@@ -104,7 +110,7 @@ def as_parse_memory_error(exc: BaseException) -> MemoryError | None:
 
     Only the top-level exception *type* crosses the process pool back to the
     parent — ``concurrent.futures`` replaces the chain with a remote traceback —
-    so the guards in ``_process_chunk`` see ``MemoryError`` only if the child
+    so the caller's guards see ``MemoryError`` only if the child
     raises exactly that. Two shapes would otherwise arrive as something else:
     torch's allocator ``RuntimeError``, and a ``MemoryError`` a library wrapped in
     its own exception. ``None`` when *exc* already is one, or is unrelated.
@@ -125,6 +131,7 @@ def as_parse_memory_error(exc: BaseException) -> MemoryError | None:
 
 __all__ = [
     "as_parse_memory_error",
+    "capped_page_count",
     "create_chunks",
     "force_kill_executor",
     "page_count",

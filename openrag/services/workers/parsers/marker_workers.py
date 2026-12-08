@@ -11,7 +11,6 @@ import torch
 from core.config import load_config
 from core.indexing.parsers.document_parser import BasePooledParser
 from core.indexing.parsers.progress import report_parser_substage
-from core.indexing.pdf_page_cap import pdf_page_cap
 from core.models.document import (
     Document,
     DocumentType,
@@ -434,10 +433,9 @@ class MarkerPool:
 
         # Off the loop, which every other chunk's bookkeeping runs on.
         total_pages = await asyncio.to_thread(self._get_page_count, file_path)
-        cap = pdf_page_cap()
-        capped = cap is not None and total_pages > cap
-        if capped:
-            self.logger.warning(f"PDF has {total_pages} pages; processing only the first {cap} (max page cap)")
+        page_count = pdf_runtime.capped_page_count(total_pages)
+        if page_count < total_pages:
+            self.logger.warning(f"PDF has {total_pages} pages; processing only the first {page_count} (max page cap)")
         chunks = pdf_runtime.plan_chunks(total_pages, chunk_size)
 
         if len(chunks) == 1:
@@ -446,7 +444,6 @@ class MarkerPool:
                 file_path, page_range=page_range, label=label, extract_images=extract_images, owner=owner
             )
 
-        page_count = cap if capped else total_pages
         self.logger.info(
             f"Splitting {page_count}-page PDF into {len(chunks)} chunks of ~{chunk_size} pages for parallel processing"
         )
