@@ -14,6 +14,7 @@ Chainlit's audio and video players seek with ``Range`` requests.
 """
 
 import mimetypes
+import re
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import aclosing
 from pathlib import PurePosixPath
@@ -96,9 +97,15 @@ def _save_as_name(filename: str, key: str) -> str:
     download name.
     """
     suffix = suffix_of(key)
-    if suffix and not filename.lower().endswith(suffix.lower()):
-        return filename + suffix
-    return filename
+    if suffix and filename.lower().endswith(suffix.lower()):
+        # As the client spelled it: ``REPORT.PDF`` stays so.
+        filename, suffix = filename[: len(filename) - len(suffix)], filename[len(filename) - len(suffix) :]
+    # A metadata update can set ``filename`` to any length: the name, not the
+    # header, is cut to what a filesystem takes, keeping its suffix.
+    return filename[: max(_MAX_SAVE_AS_CHARS - len(suffix), 1)] + suffix
+
+
+_MAX_SAVE_AS_CHARS = 255
 
 
 def _object_response(store: ObjectStore, info: ObjectInfo, filename: str, request: Request) -> "_ObjectResponse":
@@ -166,10 +173,14 @@ async def _read(store: ObjectStore, key: str, byte_range: ByteRange | None) -> A
             yield chunk
 
 
+# One range: digits only, no sign and no ``_`` as ``int()`` would take.
+_RANGE_SPEC_RE = re.compile(r"(?P<start>[0-9]*)[ \t]*-[ \t]*(?P<end>[0-9]*)")
+
+
 def _requested_range(request: Request, size: int, etag: str | None) -> ByteRange | None:
     """The one byte range ``Range`` asks for, or ``None`` to send the whole object.
 
-    A malformed header is 400, and 416 when no range starts before the end
+    A malformed header is 400, any malformed range in it included, and 416 when no range starts before the end
     (RFC 9110 15.5.17; Starlette's ``FileResponse`` answered 416 as soon as
     one didn't). Several ranges get the whole object, which HTTP allows, and
     so does an ``If-Range`` that doesn't hold (:func:`_if_range_holds`).
@@ -185,18 +196,19 @@ def _requested_range(request: Request, size: int, etag: str | None) -> ByteRange
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Malformed Range header.")
     ranges: list[tuple[int, int]] = []
     for part in (part.strip() for part in spec.split(",")):
-        start_text, dash, end_text = part.partition("-")
-        if not dash or not (start_text.strip() or end_text.strip()):
+        if not part:
+            # An empty list element, which HTTP lists allow.
             continue
-        try:
-            if start_text.strip():
-                start = int(start_text)
-                end = int(end_text) if end_text.strip() else size - 1
-            else:
-                # The last N bytes; more than the object is all of it.
-                start, end = max(size - int(end_text), 0), size - 1
-        except ValueError:
-            continue
+        match = _RANGE_SPEC_RE.fullmatch(part)
+        if match is None or not (match["start"] or match["end"]):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Malformed Range header.")
+        start_text, end_text = match["start"], match["end"]
+        if start_text:
+            start = int(start_text)
+            end = int(end_text) if end_text else size - 1
+        else:
+            # The last N bytes; more than the object is all of it.
+            start, end = max(size - int(end_text), 0), size - 1
         ranges.append((start, end))
     if not ranges:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Malformed Range header.")

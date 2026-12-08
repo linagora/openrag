@@ -285,6 +285,20 @@ async def test_a_filename_that_is_no_name_saves_as_the_key_s_name(store, filenam
     assert "filename=" in response.headers["content-disposition"]
 
 
+@pytest.mark.parametrize(
+    ("filename", "kept"),
+    [("a" * 1000 + ".pdf", "a" * 251 + ".pdf"), ("b" * 1000, "b" * 251 + ".pdf")],
+    ids=["with-suffix", "without"],
+)
+async def test_a_long_filename_is_cut_keeping_its_suffix(store, filename, kept):
+    # A metadata update can set ``filename`` to any length.
+    client = await _file_client(store, filename=filename)
+
+    disposition = client.get("/static/123").headers["content-disposition"]
+
+    assert disposition == f'inline; filename="{kept}"'
+
+
 async def test_an_original_stored_for_another_file_is_not_served(store):
     # A key a client could set before the upgrade: another file's original.
     other = await _stored(store, partition="p2", file_id="secret", data=b"%PDF secret")
@@ -341,7 +355,22 @@ async def test_a_range_past_the_end_is_416(store, header):
     assert response.headers["content-range"] == f"bytes */{len(CONTENT)}"
 
 
-@pytest.mark.parametrize("header", ["bytes", "items=0-5", "bytes=abc", "bytes=5-2"])
+@pytest.mark.parametrize(
+    "header",
+    [
+        "bytes",
+        "items=0-5",
+        "bytes=abc",
+        "bytes=5-2",
+        "bytes=-",
+        # One malformed range makes the whole header malformed.
+        "bytes=0-1,abc",
+        # What int() takes but a range can't hold.
+        "bytes=+5-",
+        "bytes=1_0-",
+        "bytes=0-+3",
+    ],
+)
 async def test_a_malformed_range_is_400(store, header):
     client = await _file_client(store)
     assert client.get("/static/123", headers={"Range": header}).status_code == 400
