@@ -19,6 +19,7 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Decision:** keys end with `{upload_id}{suffix}` (`…/0123…cdef.pdf`). The suffix is checked as a dot plus 1 to 16 letters or digits. The filename stays out of the key.
 - **Why:** on the filesystem, `local_copy` must yield the stored file itself, not a copy, *and* keep the suffix the file is parsed as. Both hold only if the stored path ends with the suffix.
 - **Rejected:** symlinking or copying to a suffixed path on every parse.
+- **Also (#1429, writers on the store):** a suffix no key can end with (`minutes.cozy-note`, which MCP `index_url` can fetch) is left out of the key rather than refused: the file is stored without one, and a parser that needs it gets a copy under it.
 
 ## D2. A partition or file id over 191 bytes is refused (400)
 
@@ -129,6 +130,7 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Decision:** `OriginalsCleaner` deletes a path, with its `.md`, only if it resolves under `data_dir` (symlinks followed) and `referenced_sources` no longer names it. The `.md` is checked too, and a `.md` stays while its upload is referenced. If the check fails, the whole batch stays.
 - **Why:** a copy keeps its source's `source`, possibly in another partition. The resolve keeps a bad path from reaching outside the data directory.
 - **Impact:** since #1474 (closing #1003), an MCP `index_url` download is stored in `data_dir` like an upload, and deleted like one. A URL indexed before that kept its download in the node's temp directory, which is left alone.
+- **Since #1429:** the delete goes through the upload store. A row naming no key the store keeps (D14) is left alone, and the filesystem store refuses a key whose path leaves `data_dir` through a symlink, so the rule holds without the cleaner resolving paths itself.
 
 ## D11. Originals are deleted only with `FILE_FENCES=postgres`
 
@@ -152,6 +154,7 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
   - a move (a copy, then a delete) is safe, since the route answers 201 only once the copy's row is written.
 - **Rejected:** holding the source's fence for the whole copy. A delete or replace of the source would then wait on the copy, a change to #1459's code for a rare case.
 - **Impact:** the orphan script can't bring that file back. If it happens in practice, the fence above is the fix.
+- **Since #1429:** a copy stores its own object of the original right after it reads the source's row (none for an upload stored with `SAVE_UPLOADED_FILES=false`, deleted once indexed: the copy names it, as before), so the gap is that moment only: a delete in it leaves the copy on the source's `source`, which no longer names an object. A copy that fails or is cancelled deletes its object and its chunks unless its row is in: after the failure it reads the row back and compares its `indexed_at`, as #1464's copies do for their chunks. A row it can't read counts as in, and keeps both: if no row names them, retrieval skips the chunks and the orphan tools remove them and the object.
 
 ## D13. The orphan script considers only uploads, and deletes nothing where the catalog knows none
 
@@ -164,6 +167,16 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
   - it isn't gated by `FILE_FENCES` (D11): an operator runs it on purpose, and listing is the default.
 - **Why:** `data_dir` holds more than uploads, and the catalog stores paths as the API sees them. Run on the host, or against another database, every upload would look unreferenced.
 - **Rejected:** a `--force` past that refusal. A catalog that really references no upload is rare, and the list shows what to remove by hand.
+- **Since #1429:** it also lists every object the upload store wrote under `originals/`, `uploads/` and `tmp/` (a path whose key reads back; never the store's hidden metadata or temporary files, nor a symlinked directory), by the same rules. A `tmp/` object is never referenced, so an old one is always listed.
+
+## D14. A row names its object by `object_key`; `source` stays for older rows and rollbacks
+
+**#1429**, `ObjectStore.key_of`, migration `28e0fe341729`. Status: taken.
+
+- **Decision:** an upload, an `index_url` download and a copy record the key the store wrote them under as `object_key`, in the row's metadata and on its chunks. The task carries it to the worker (`process_file(object_key=…)`). Every reader (worker, `/static`, the originals cleaner, the markdown copy, the orphan script) acts on `object_key`, through `ObjectStore.key_of`. Only a row without one reads its `source` as a key. A migration sets `object_key` on every row from its `source`, replacing or removing any value already there (the previous release let a caller set it); a `source` outside `data_dir` gets none. `source` keeps its value, so a rollback still finds every file (D3). `object_key` is protected like `source` (`PROTECTED_METADATA_KEYS`, `UPLOAD_METADATA_SERVER_KEYS`), indexed for the reference check (`ix_files_object_key`), and dropped from the `chunk` of a chat source. `/static` and a file's delete read its key with the row's partition and file id: an `originals/` key built for another file names nothing there, whoever set it.
+- **Why:** a key is the file's identity under any store and any mount; a path is one deployment's location. Moving the volume, restoring elsewhere or moving to S3 would otherwise mean rewriting every row, and a worker whose `data_dir` resolves differently already found no key. With one form, a store needs no mapping of several `source` forms onto one key, and the catalog names a file the way the job queue does (`jobs.object_key`).
+- **Rejected:** `source` alone, read back as a key by each process (this PR's first version): a path ties the catalog to a mount, and every store would have to keep reading old forms for good.
+- **Impact:** the migration's downgrade removes `object_key` from every row: the previous release doesn't protect it, and a value set there through a metadata update must not be acted on after an upgrade. The reference check matches a row by `object_key`, or by `source` for a row without one, so a row a previous release wrote still keeps its original.
 
 ## D15. A superseded replacement's staged upload is deleted by a sweep in the API process, only with `FILE_FENCES=postgres`
 
@@ -173,9 +186,27 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
   - when a replace cancels older `QUEUED` replacements of the file (T11), the same transaction records each one's `object_key` in `queue_superseded_uploads`, unless the new job reuses that key, and drops each one's callback token, marking it `callback_done`: a superseded job never calls back. A retry of a superseded job still gets its record, whatever token it carries. A queue enqueue whose key still has a record is refused (409 `INDEXING_UPLOAD_CLEANUP_PENDING`), since the sweep may delete that object under it;
   - the migration backfills the supersessions already written, keyed on `superseded_by`. Only a database that ran this branch's earlier revisions has any: nothing on `develop` writes `superseded_by`. A job whose successor staged the same key is left out;
   - the API process runs a sweep every 30 s that leases up to 10 records (2 min lease, `SKIP LOCKED`), deletes each `originals/` or `uploads/` object (30 s per delete), and drops the record; a failed or timed-out delete retries once the lease expires. Other keys (`tmp/`, `legacy/`, a `.md` sidecar, a key that doesn't parse) are dropped without deleting anything. Ray workers build the container too, without `seed_users`, and start no sweep;
-  - a record isn't leased while its object is in use: an unfinished queue job has the same key, a catalog row was indexed by a queue job with that key (`indexed_by_job`, which only a queue commit writes), or a catalog row's `source` is the path an `originals/` or `uploads/` key names under the resolved `data_dir`. A `legacy/` record isn't held back by its path: nothing deletes its object, and a record kept would refuse later jobs of that key;
+  - a record isn't leased while its object is in use: an unfinished queue job has the same key, a catalog row was indexed by a queue job with that key (`indexed_by_job`, which only a queue commit writes), a catalog row names the key as its `object_key` (D14), or a catalog row's `source` is the path an `originals/` or `uploads/` key names under the resolved `data_dir`. A `legacy/` record isn't held back by its path: nothing deletes its object, and a record kept would refuse later jobs of that key;
   - `ix_queue_superseded_uploads_object_key` serves the enqueue check, and `ix_jobs_object_key` (partial, `lane IS NOT NULL`) the sweep's two job lookups, which both filter on the lane. Without them every enqueue scans the records and every sweep round scans `jobs`;
   - the sweep starts only with `FILE_FENCES=postgres`, like every other deletion of originals (D11). Otherwise the records accumulate and the objects stay, as every original does then.
 - **Why:** the superseded job never runs, so no settle deletes its upload (D9), and its key exists nowhere else once job history is purged. Deleting inside the enqueue transaction would run before it commits, or lose the key if the delete fails.
 - **Rejected:** leaving the object to the orphan script (D13), which only knows `data_dir` uploads named like `make_unique_filename`, not object keys.
 - **Impact:** with `FILE_FENCES=ray`, superseded uploads stay on disk until the setting changes; the sweep then deletes the backlog.
+
+## D16. `/static` streams through the store, with its own range handling
+
+**#1429**, `api/routers/user/download.py`. Status: taken.
+
+- **Decision:** the route reads the file's catalog row (never the chunk), takes its object's key from it (`ObjectStore.key_of`, D14) and streams the object with `open_stream`, one byte range when asked, for every store. The type is guessed from the stored suffix, the one the file was parsed as; "Save as" takes the catalog filename, with that suffix added when the name lacks it (`report` sent as `application/pdf` is saved as `report.pdf`). The ETag is the SHA-256 when known (none for a file stored before the store).
+- **Why:** one code path for the filesystem and for an S3 store that can't presign, through the port. Starlette's `FileResponse` needs a path, which another store doesn't have.
+- **Rejected:** `FileResponse` on the filesystem only: two paths to test, and the route would build the path itself.
+- **Impact:** like `FileResponse`, a malformed `Range` is 400 and one past the end 416. Several ranges now get the whole file instead of a multipart body, which `FileResponse` sent cut short (HTTP allows it; media players ask for one range), and there is no `Last-Modified`. An `If-Range` gets the range only with the strong ETag served: a weak tag, a date (no `Last-Modified` to match) or a file without an ETag gets the whole file, as RFC 9110 requires. So a download paused before the upgrade, resumed with the `Last-Modified` date the previous release sent, starts over once; one paused after it resumes on its ETag, when the file has one. A release from before this route serves a file uploaded after it under its stored name (`<upload id>.pdf`).
+
+## D17. No filename on the stored object
+
+**#1429**, `store_upload` (`api/dependencies/files.py`). Status: taken.
+
+- **Decision:** an upload is stored with no object metadata. Its filename stays in the catalog row, where the download reads the "Save as" name.
+- **Why:** the download looks the row up by partition and file id anyway, and with S3 a signed URL carries the name as a response parameter. Object metadata is capped at 640 bytes (D4): a long name, a non-ASCII one above all, would fail the upload with a 400 it doesn't get today. A rename through a metadata update would leave the object's copy stale.
+- **Rejected:** the filename as object metadata.
+- **Impact:** a bucket listing alone shows no names: the key holds the partition and file id (base64), the catalog the rest.

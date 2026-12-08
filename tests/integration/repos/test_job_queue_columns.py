@@ -215,7 +215,7 @@ async def test_object_key_indexes_on_a_database_created_from_the_models(migratio
         created = await _object_key_indexes(conn)
         _assert_object_key_indexes(created)
         await asyncio.to_thread(command.stamp, cfg, CLEANUP_PARENT)
-        await asyncio.to_thread(command.upgrade, cfg, "head")
+        await asyncio.to_thread(command.upgrade, cfg, CLEANUP_REVISION)
         assert await conn.fetchval("SELECT version_num FROM alembic_version") == CLEANUP_REVISION
         assert await _object_key_indexes(conn) == created
     finally:

@@ -25,6 +25,7 @@ from api.schemas.admin.partition_schemas import (
     StartEmbedderSwapRequest,
     UpdatePartitionRequest,
 )
+from core.utils.consts import without_store_keys
 from core.utils.exceptions import ConfigError
 from core.utils.logging import get_logger
 from core.utils.partition_limits import max_partitions_for_user
@@ -163,7 +164,7 @@ async def list_files(
                     file_id=_quote_param_value(file_dict.get("file_id")),
                 )
             ),
-            **file_dict,
+            **without_store_keys(file_dict),
         }
 
     return JSONResponse(
@@ -207,7 +208,7 @@ async def get_file(
     # Preserve the legacy first-page hint, but do not merge an entire chunk
     # into file metadata: chunks also carry vectors, text and internal fields.
     first_page = {"page": rows[0]["page"]} if rows and "page" in rows[0] else {}
-    metadata = {**first_page, **catalog_metadata}
+    metadata = without_store_keys({**first_page, **catalog_metadata})
 
     return JSONResponse(
         status_code=status.HTTP_200_OK,
@@ -259,7 +260,7 @@ async def list_all_chunks(
         {
             "link": str(request.url_for("get_extract", extract_id=it["metadata"]["_id"])),
             "content": it["content"],
-            "metadata": it["metadata"],
+            "metadata": without_store_keys(it["metadata"]),
         }
         for it in items
     ]
@@ -687,7 +688,7 @@ async def get_related_files(
 ):
     """Return files sharing a relationship identifier."""
     files = await service.get_related_files(partition=partition, relationship_id=relationship_id)
-    return JSONResponse(status_code=status.HTTP_200_OK, content={"files": files})
+    return JSONResponse(status_code=status.HTTP_200_OK, content={"files": [without_store_keys(f) for f in files]})
 
 
 @router.get(
@@ -732,4 +733,6 @@ async def get_file_ancestors(
     ancestors = await service.get_file_ancestors(
         partition=partition, file_id=file_id, max_ancestor_depth=max_ancestor_depth
     )
-    return JSONResponse(status_code=status.HTTP_200_OK, content={"ancestors": ancestors})
+    return JSONResponse(
+        status_code=status.HTTP_200_OK, content={"ancestors": [without_store_keys(a) for a in ancestors]}
+    )

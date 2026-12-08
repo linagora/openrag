@@ -22,6 +22,7 @@ from core.observability.inference_metrics import DEFAULT_PROVIDER, set_provider_
 from core.utils.error_summary import failure_reason_from_exception
 from core.utils.exceptions import ConfigError, NotFoundError
 from core.utils.failure_kind import classify_failure
+from core.utils.object_keys import LEGACY, UPLOADS, parse_key
 from services.storage.originals import originals_cleaner_for
 from services.workers.failure_reporting import log_interrupted_failure, log_task_failure, submit_task_failure
 from services.workers.indexer_actor import IndexerWorker, _display_filename, delete_uploaded_file
@@ -97,10 +98,15 @@ _MISSING_WORKER_REF_ERROR = "Indexer worker did not receive a registered task re
 # until its task settles and the user's next upload can be refused; a worker
 # from a v20 build of #664 alone would not take fence_holder_id.
 # v22: the API accepts .xls uploads, which an old worker would parse as text.
-# v23: error callbacks carry error_code and retryable (#1536).
+# v23: error callbacks carry error_code and retryable (#1536); a detached v22
+# worker reused by name on an external Ray cluster would keep sending neither.
 # v24: the pipeline sets Document.extract_images before the parse (#1533); a
 # detached v23 worker reused by name on an external Ray cluster would not.
-_INDEXER_ACTOR_PROTOCOL_VERSION = "v24"
+# v25: workers read, delete and write uploads through the object store. A v24
+# worker reused by name deletes an upload not kept after indexing by its path,
+# leaving the store's hidden .meta file beside it, which the orphan scan never
+# lists.
+_INDEXER_ACTOR_PROTOCOL_VERSION = "v25"
 _INDEXER_POOL_DISPATCHER_ACTOR_NAME = f"IndexerPoolDispatcher-{_INDEXER_ACTOR_PROTOCOL_VERSION}"
 
 # Detached actors default to max_restarts=0, so one that dies — an OOM on a
@@ -160,6 +166,7 @@ class IndexerWorkerActor:
         from core.utils.logging import get_logger
         from services.storage.milvus_store import MilvusVectorStore
         from services.storage.postgres_store import PostgresStore
+        from services.storage.upload_store import upload_store_for
         from services.workers.parsers.parser_dispatcher import (
             build_caption_vlm,
             build_parser_dispatcher,
@@ -170,6 +177,8 @@ class IndexerWorkerActor:
 
         self._namespace = namespace
         cfg = load_config()
+        # The same store the API wrote the upload to, built from the same settings.
+        self._upload_store = upload_store_for(cfg)
         # Indexing is where PDFs are parsed in bulk, so the PyMuPDF pool lives
         # here; the API replicas keep the dedicated thread (#997).
         configure_pymupdf_pool(cfg)
@@ -234,10 +243,10 @@ class IndexerWorkerActor:
             # gate than the gate will ever admit at once.
             caption_concurrency=cfg.semaphore.vlm_semaphore,
             save_markdown=cfg.loader.save_markdown,
-            data_dir=cfg.paths.data_dir,
+            upload_store=self._upload_store,
         )
         self._catalog_store = PostgresStore(_catalog_rdb_config(cfg), run_migrations=False)
-        self._originals_cleaner = originals_cleaner_for(cfg, self._catalog_store.document_repo)
+        self._originals_cleaner = originals_cleaner_for(cfg, self._catalog_store.document_repo, self._upload_store)
         self._catalog_initialized = False
         self._catalog_init_lock = asyncio.Lock()
         # Model-endpoint registry hydration. Unlike the API process, the indexer
@@ -286,11 +295,10 @@ class IndexerWorkerActor:
             collection=cfg.vectordb.collection_name,
             stage_writer_max_active_tasks=cfg.ray.indexer.max_tasks_per_worker,
             originals_cleaner=self._originals_cleaner,
+            upload_store=self._upload_store,
         )
-        # When False (e.g. Twake, which keeps its own copy), the raw upload is
-        # purged from ``paths.data_dir`` once indexing settles. Enforced at this
-        # actor boundary — not in the worker — so cleanup also covers failures
-        # that never reach the worker (catalog/registry init, state updates).
+        # Read only for an upload stored before its key said whether it is
+        # kept (``legacy/``): see ``_settle_upload``.
         self._save_uploaded_files = cfg.loader.save_uploaded_files
         if cfg.loader.file_fences == "postgres":
             # This worker's refused commits and renewals are counted from 0.
@@ -547,6 +555,7 @@ class IndexerWorkerActor:
         callback_token: str | None = None,
         require_existing_partition: bool = False,
         fence_holder_id: str | None = None,
+        object_key: str | None = None,
     ) -> dict[str, Any]:
         content_claim_token = metadata.get(CONTENT_CLAIM_TOKEN_METADATA_KEY)
         worker_metadata = {key: value for key, value in metadata.items() if key != CONTENT_CLAIM_TOKEN_METADATA_KEY}
@@ -701,6 +710,7 @@ class IndexerWorkerActor:
                 result = await self._worker.process_file(
                     task_id=task_id,
                     path=path,
+                    object_key=object_key,
                     metadata=worker_metadata,
                     partition=partition,
                     user=user,
@@ -775,17 +785,12 @@ class IndexerWorkerActor:
                     )
                 except Exception as exc:  # noqa: BLE001 - stale claims expire automatically
                     self._logger.warning(f"Failed to release content deduplication claim for {file_id}: {exc}")
-            # Purge the raw upload (when configured) after indexing settles —
-            # success or failure. Enforced here rather than in the worker so it
-            # also covers pre-processing failures (catalog/registry init, or the
-            # SERIALIZING state update) that never enter the worker's try block.
+            # Settle the upload once indexing has, success or failure. Done
+            # here rather than in the worker so it also covers pre-processing
+            # failures (catalog/registry init, or the SERIALIZING state update)
+            # that never enter the worker's try block.
             try:
-                if not self._save_uploaded_files:
-                    await delete_uploaded_file(path, self._logger)
-                elif not succeeded and self._originals_cleaner is not None:
-                    # A failed job's upload, unless the job wrote its row
-                    # before it failed and the file is indexed after all.
-                    await self._originals_cleaner.delete_unreferenced([path])
+                await self._settle_upload(object_key, path, succeeded=succeeded)
             finally:
                 worker_lease.cancel()
                 await asyncio.gather(
@@ -793,6 +798,33 @@ class IndexerWorkerActor:
                 )
                 await end_worker_lease(self._task_state_manager, task_id, logger=self._logger)
                 await self._remove_stage_progress_snapshot(task_id)
+
+    async def _settle_upload(self, object_key: str | None, path: str, *, succeeded: bool) -> None:
+        """Delete a settled task's upload if its key says it isn't kept, or if its job failed.
+
+        The key, not this worker's ``SAVE_UPLOADED_FILES``: a worker reused by
+        name keeps the value it was created with, and a ``helm upgrade``
+        changing the setting doesn't restart it. An ``uploads/`` key goes
+        whatever the outcome. An ``originals/`` one stays, unless the job
+        failed and no row references it: the job may have written its row
+        before it failed. A ``legacy/`` upload, stored before a key said
+        which, follows the setting.
+        """
+        store = self._upload_store
+        if store is None:
+            return
+        key = store.key_of({"object_key": object_key, "source": path})
+        if key is None:
+            self._logger.warning(
+                f"The upload store doesn't keep {path}, so the task's upload was not deleted. "
+                "Does this worker's DATA_DIR resolve to the API's?"
+            )
+            return
+        prefix = parse_key(key).prefix
+        if prefix == UPLOADS or (prefix == LEGACY and not self._save_uploaded_files):
+            await delete_uploaded_file(store, key, self._logger)
+        elif not succeeded and self._originals_cleaner is not None:
+            await self._originals_cleaner.delete_unreferenced([key])
 
     async def _remove_stage_progress_snapshot(self, task_id: str) -> None:
         manager = getattr(self, "_stage_progress_manager", None)

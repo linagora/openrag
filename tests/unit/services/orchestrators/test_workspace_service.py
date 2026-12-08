@@ -912,7 +912,7 @@ class RecordingCleaner:
         self.deleted: list[list[str]] = []
         self.finalized_before: list[list[tuple[str, str]]] = []
 
-    async def source_of(self, file_id: str, partition: str) -> str | None:
+    async def original_of(self, file_id: str, partition: str) -> str | None:
         return f"/data/{file_id}"
 
     async def delete_unreferenced(self, sources) -> int:
@@ -989,9 +989,9 @@ class SessionCheckingCleaner(RecordingCleaner):
         super().__init__(wrepo)
         self.sessions_open_at: list[int] = []
 
-    async def source_of(self, file_id, partition):
+    async def original_of(self, file_id, partition):
         self.sessions_open_at.append(self.wrepo.open_sessions)
-        return await super().source_of(file_id, partition)
+        return await super().original_of(file_id, partition)
 
     async def delete_unreferenced(self, sources):
         self.sessions_open_at.append(self.wrepo.open_sessions)
@@ -1022,9 +1022,9 @@ class FenceCheckingCleaner(RecordingCleaner):
         self._fences = fences
         self.own_fence_held: list[bool] = []
 
-    async def source_of(self, file_id, partition):
+    async def original_of(self, file_id, partition):
         self.own_fence_held.append(("p", file_id) in self._fences.fences)
-        return await super().source_of(file_id, partition)
+        return await super().original_of(file_id, partition)
 
     async def delete_unreferenced(self, sources):
         sources = list(sources)

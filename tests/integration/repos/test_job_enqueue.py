@@ -383,7 +383,7 @@ async def test_only_one_sweeper_leases_a_superseded_upload(postgres_store, submi
     assert await postgres_store.pool.fetchval("SELECT count(*) FROM queue_superseded_uploads") == 0
 
 
-@pytest.mark.parametrize("reference", ["queued_job", "indexed_by_job", "source"])
+@pytest.mark.parametrize("reference", ["queued_job", "indexed_by_job", "source", "object_key"])
 async def test_superseded_upload_is_not_claimed_while_its_object_is_referenced(postgres_store, submission, reference):
     repository = postgres_store.job_repo
     shared_key = _upload_key("shared-staged-key")
@@ -404,13 +404,18 @@ async def test_superseded_upload_is_not_claimed_while_its_object_is_referenced(p
         release_sql, release_args = "UPDATE jobs SET status = 'FAILED' WHERE id = $1", (other.id,)
     else:
         await postgres_store.pool.execute("UPDATE jobs SET status = 'COMPLETED' WHERE id = $1", other.id)
-        metadata = {"source": f"{_SOURCE_PREFIX}{shared_key}"} if reference == "source" else {}
+        by_catalog = reference in ("source", "object_key")
+        metadata = {
+            "source": {"source": f"{_SOURCE_PREFIX}{shared_key}"},
+            # A row naming the key, whatever its source says (another mount, another store).
+            "object_key": {"object_key": shared_key, "source": "/elsewhere/report.pdf"},
+        }.get(reference, {})
         await postgres_store.pool.execute(
             "INSERT INTO files (file_id, partition_name, file_metadata, indexed_by_job) VALUES ($1, $2, $3::json, $4)",
-            "cataloged-file" if reference == "source" else other.file_id,
+            "cataloged-file" if by_catalog else other.file_id,
             other.partition,
             metadata,
-            None if reference == "source" else other.id,
+            None if by_catalog else other.id,
         )
         release_sql, release_args = "DELETE FROM files", ()
 
