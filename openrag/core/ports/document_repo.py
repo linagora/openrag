@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -96,17 +96,19 @@ class DocumentRepository(ABC):
         ...
 
     @abstractmethod
-    async def referenced_sources(self, sources: Iterable[str]) -> set[str]:
-        """The paths among ``sources`` that a catalog row still holds as its ``source``.
+    async def referenced_object_keys(self, sources_by_key: Mapping[str, str]) -> set[str]:
+        """The keys of ``sources_by_key`` that a catalog row still names.
 
-        A copy of a file keeps its source's ``source``, so an uploaded original
-        is only deleted once no row references it.
+        A row names a key by its ``object_key``; a row written before the key
+        was recorded, by its ``source``, the value ``sources_by_key`` maps the
+        key to. A copy made before copies got their own object names its
+        source's, so an uploaded original is only deleted once no row names it.
         """
         ...
 
     @abstractmethod
-    async def list_partition_sources(self, partition: str) -> list[str]:
-        """The distinct ``source`` paths of a partition's files."""
+    async def list_partition_originals(self, partition: str) -> list[dict[str, str | None]]:
+        """The distinct ``object_key`` and ``source`` pairs of a partition's files."""
         ...
 
     @abstractmethod

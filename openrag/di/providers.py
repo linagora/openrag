@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 from fastapi import HTTPException, Request, status
 
 if TYPE_CHECKING:
+    from core.ports.object_store import ObjectStore
     from di.container import ServiceContainer
     from services.orchestrators.auth_service import AuthService
     from services.orchestrators.chat_service import ChatService
@@ -171,6 +172,11 @@ def get_config(request: Request = None):
     return _require_initialized(request).config
 
 
+def get_upload_store(request: Request = None) -> ObjectStore:
+    """Resolve the store that holds uploaded files from the active container."""
+    return _require_initialized(request).upload_store
+
+
 __all__ = [
     "get_auth_service",
     "get_config",
@@ -186,6 +192,7 @@ __all__ = [
     "get_chat_service",
     "get_retrieval_service",
     "get_retrieval_snapshot_service",
+    "get_upload_store",
     "get_user_service",
     "get_workspace_service",
     "set_container",

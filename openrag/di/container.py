@@ -594,7 +594,7 @@ class ServiceContainer:
 
     @property
     def originals_cleaner(self) -> OriginalsCleaner | None:
-        """Deletes uploaded originals under ``paths.data_dir`` once no row references them.
+        """Deletes uploaded originals from the upload store once no row references them.
 
         ``None`` unless ``FILE_FENCES=postgres`` (``originals_cleaner_for``).
         """
@@ -602,7 +602,7 @@ class ServiceContainer:
         if self._originals_cleaner is None:
             from services.storage.originals import originals_cleaner_for
 
-            self._originals_cleaner = originals_cleaner_for(settings, self.document_repo)
+            self._originals_cleaner = originals_cleaner_for(settings, self.document_repo, self.upload_store)
         return self._originals_cleaner
 
     @property
@@ -776,11 +776,13 @@ class ServiceContainer:
                         self.catalog_store.file_fence_repo if settings.loader.file_fences == "postgres" else None
                     ),
                     originals_cleaner=self.originals_cleaner,
+                    upload_store=self.upload_store,
                 ),
                 config=settings,
                 partition_service=self.partition_service,
                 preset_service=self.preset_service,
                 embedder_factory=lambda name: self.embedder_factory(name),
+                upload_store=self.upload_store,
             )
         return self._indexing_service
 
@@ -839,6 +841,7 @@ class ServiceContainer:
                 ),
                 vector_store=self.vector_store,
                 collection=settings.vectordb.collection_name,
+                document_repo=self.document_repo,
             )
         return self._conversion_service
 
@@ -864,7 +867,8 @@ class ServiceContainer:
                 conversion_service=self.conversion_service,
                 vector_store=self.vector_store,
                 collection=settings.vectordb.collection_name,
-                data_dir=settings.paths.data_dir,
+                upload_store=self.upload_store,
+                save_uploaded_files=settings.loader.save_uploaded_files,
                 default_top_k=mcp_cfg.default_top_k,
                 max_top_k=mcp_cfg.max_top_k,
                 similarity_threshold=mcp_cfg.similarity_threshold,

@@ -361,6 +361,13 @@ class ObjectStoreConformance:
         assert await read_all(store, key) == b"two"
         assert dict((await store.stat(key)).metadata) == {}
 
+    async def test_discard_deletes_and_never_raises(self, store):
+        key = original()
+        await store.put_bytes(key, b"x")
+        await store.discard(key)
+        assert not await store.exists(key)
+        await store.discard(key)
+
     async def test_delete_many(self, store):
         present = [keys.tmp_key(".txt") for _ in range(self.DELETE_MANY_COUNT)]
         await asyncio.gather(*(store.put_bytes(k, b"x") for k in present))
@@ -473,6 +480,77 @@ class ObjectStoreConformance:
     async def test_presign_get_refuses_a_ttl_that_is_not_positive(self, store, ttl):
         with pytest.raises(ValueError):
             await store.presign_get(original(), ttl)
+
+    # --- sources -----------------------------------------------------------------------
+
+    @pytest.mark.parametrize(
+        "make_key",
+        [
+            lambda: original(),
+            lambda: keys.original_key("..", "a/b", keys.new_upload_id(), ".pdf"),
+            lambda: keys.upload_key(keys.new_upload_id(), ".docx"),
+            lambda: keys.upload_key(keys.new_upload_id()),
+            lambda: keys.tmp_key(".txt"),
+            lambda: keys.legacy_key("1713700000000_a1b2_rapport été.pdf"),
+            lambda: keys.legacy_key("x/y.pdf"),
+            lambda: keys.markdown_sidecar_key(original()),
+            lambda: keys.markdown_sidecar_key(keys.legacy_key("1713700000000_a1b2_report.pdf")),
+        ],
+        ids=[
+            "original",
+            "hostile-ids",
+            "upload",
+            "upload-no-suffix",
+            "tmp",
+            "legacy",
+            "legacy-nested",
+            "sidecar",
+            "legacy-sidecar",
+        ],
+    )
+    async def test_a_source_names_its_key(self, store, make_key):
+        key = make_key()
+        source = store.source_for(key)
+        assert isinstance(source, str) and source
+        assert store.key_for_source(source) == key
+        # The source a row records reads the object back.
+        await store.put_bytes(key, b"by source")
+        assert await read_all(store, store.key_for_source(source)) == b"by source"
+
+    async def test_sources_of_different_keys_differ(self, store):
+        upload_id = keys.new_upload_id()
+        made = [
+            keys.original_key("docs", "a", upload_id, ".pdf"),
+            keys.original_key("docs", "b", upload_id, ".pdf"),
+            keys.original_key("other", "a", upload_id, ".pdf"),
+            keys.upload_key(upload_id, ".pdf"),
+            keys.legacy_key(f"{upload_id}.pdf"),
+        ]
+        assert len({store.source_for(key) for key in made}) == len(made)
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            "",
+            "report.pdf",
+            "/etc/passwd",
+            "../etc/passwd",
+            "s3://bucket/originals/x",
+            "unknown/x",
+            "legacy/../x",
+            "originals/a/b",
+            "legacy/\ud800x.pdf",
+            None,
+            42,
+        ],
+    )
+    def test_a_source_that_names_no_key_is_none(self, store, source):
+        assert store.key_for_source(source) is None
+
+    @pytest.mark.parametrize("key", invalid_keys())
+    def test_source_for_refuses_an_invalid_key(self, store, key):
+        with pytest.raises(InvalidObjectKeyError):
+            store.source_for(key)
 
     # --- invalid keys -------------------------------------------------------------------
 

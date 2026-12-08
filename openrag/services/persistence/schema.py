@@ -238,6 +238,11 @@ partition_embedder_swaps = Table(
 )
 
 
+# Rows naming their file by a relative ``source`` and no ``object_key``: see
+# ``ix_files_keyless_relative_source``. The lookup must use this exact text for
+# the planner to pick the index.
+KEYLESS_RELATIVE_SOURCE = "file_metadata ->> 'object_key' IS NULL AND left(file_metadata ->> 'source', 1) <> '/'"
+
 files = Table(
     "files",
     metadata,
@@ -282,9 +287,21 @@ files = Table(
     Index("ix_partition_file", "partition_name", "file_id"),
     Index("ix_relationship_partition", "relationship_id", "partition_name"),
     Index("ix_parent_partition", "parent_id", "partition_name"),
-    # Before an uploaded original is deleted, a lookup by its path checks that
-    # no other row still references it (a copy keeps its source's ``source``).
+    # Before an uploaded original is deleted, a lookup by its key checks that
+    # no other row still names it (a copy made before copies got their own
+    # object names its source's): by ``object_key``, or by ``source`` for a row
+    # written before the key was recorded.
+    Index("ix_files_object_key", text("(file_metadata ->> 'object_key')")),
     Index("ix_files_source", text("(file_metadata ->> 'source')")),
+    # A row written by 1.1.7 or earlier may record its source relative to the
+    # working directory; without a key, the lookup normalizes those rows'
+    # sources, as a download does. The migration gives them a key, so this
+    # index is normally empty.
+    Index(
+        "ix_files_keyless_relative_source",
+        text("(file_metadata ->> 'source')"),
+        postgresql_where=text(KEYLESS_RELATIVE_SOURCE),
+    ),
     Index(
         "uix_files_partition_content_sha256",
         "partition_name",

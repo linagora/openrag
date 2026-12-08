@@ -11,7 +11,6 @@ import asyncpg
 import pytest
 import pytest_asyncio
 from alembic import command
-from alembic.script import ScriptDirectory
 from core.models.catalog import QUEUE_LANES, DocumentStatus, IndexationJob
 from services.persistence.schema import metadata
 from sqlalchemy import CheckConstraint, create_engine
@@ -150,6 +149,7 @@ async def test_upgrade_after_metadata_created_columns_and_indexes(migration_data
         await conn.close()
 
 
+CLEANUP_REVISION = "ab304ea03541"
 CLEANUP_PARENT = "d9e2e59a7a4e"
 _OBJECT_KEY_INDEXES = {
     "queue_superseded_uploads": "ix_queue_superseded_uploads_object_key",
@@ -221,10 +221,8 @@ async def test_object_key_indexes_on_a_database_created_from_the_models(migratio
         created = await _object_key_indexes(conn)
         _assert_object_key_indexes(created)
         await asyncio.to_thread(command.stamp, cfg, CLEANUP_PARENT)
-        await asyncio.to_thread(command.upgrade, cfg, "head")
-        # The graph's head: the cleanup revision, or a merge revision over it.
-        head = ScriptDirectory.from_config(cfg).get_current_head()
-        assert await conn.fetchval("SELECT version_num FROM alembic_version") == head
+        await asyncio.to_thread(command.upgrade, cfg, CLEANUP_REVISION)
+        assert await conn.fetchval("SELECT version_num FROM alembic_version") == CLEANUP_REVISION
         assert await _object_key_indexes(conn) == created
     finally:
         await conn.close()

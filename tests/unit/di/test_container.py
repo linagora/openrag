@@ -1032,14 +1032,15 @@ class TestPhase14ServiceWiring:
         assert service._partition_service is c.partition_service
         assert c.partition_service._config is settings
 
-    def test_mcp_service_downloads_into_the_data_dir(self):
-        """index_url stores its download where the upload routes store a file."""
+    def test_mcp_service_downloads_into_the_upload_store(self):
+        """index_url stores its download where the upload routes store a file, by the same rule."""
         settings = _settings()
         c = ServiceContainer(settings)
         for name in ("retrieval", "indexing", "job", "conversion"):
             setattr(c, f"_{name}_service", object())
 
-        assert c.mcp_service._data_dir == settings.paths.data_dir
+        assert c.mcp_service._upload_store is c.upload_store
+        assert c.mcp_service._save_uploaded_files == settings.loader.save_uploaded_files
 
     def test_prompt_service_is_lazy_cached_on_shared_prompt_repo(self):
         """Expose PromptService wired to the shared prompt_repo."""
@@ -1177,7 +1178,7 @@ class TestPhase14ServiceWiring:
 
 
 class TestOriginalsCleanerWiring:
-    """One cleaner, under ``paths.data_dir``, shared by the services that delete files.
+    """One cleaner, on the upload store, shared by the services that delete files.
 
     Built only with ``FILE_FENCES=postgres``, the v2.4.0 default.
     """
@@ -1206,11 +1207,11 @@ class TestOriginalsCleanerWiring:
         _ = container.indexing_service
         return seen
 
-    def test_the_cleaner_works_under_data_dir_and_is_built_once(self, tmp_path):
+    def test_the_cleaner_deletes_from_the_upload_store_and_is_built_once(self, tmp_path):
         c = ServiceContainer(self._settings(tmp_path / "data"))
         cleaner = c.originals_cleaner
         assert cleaner is c.originals_cleaner
-        assert cleaner._data_dir == (tmp_path / "data").resolve()
+        assert cleaner._store is c.upload_store
         assert cleaner._document_repo is c.document_repo
 
     def test_the_workspace_service_gets_it(self, tmp_path):

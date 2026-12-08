@@ -5,7 +5,7 @@ existence/workspace checks, and task dispatch. Indexing jobs are routed
 through :class:`~core.indexing.dispatcher.IndexingDispatcher` so this
 service stays Ray-free.
 
-The thin router keeps HTTP transport only: file save to disk (IO),
+The thin router keeps HTTP transport only: the upload's write to the store,
 ``request.url_for`` link building, the shared ``Depends`` auth wrappers,
 and the guards whose exact ``{"detail": ...}`` body the legacy endpoints
 returned via ``HTTPException``.
@@ -14,15 +14,14 @@ returned via ``HTTPException``.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, nullcontext
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from core.config.model_endpoints import embedder_fingerprint
 from core.indexing.pdf_integrity import check_pdf_opens
 from core.models.preset import PartitionConfig
+from core.utils import object_keys
 from core.utils.consts import is_reserved_partition_name, strip_protected_metadata
 from core.utils.exceptions import (
     AuthError,
@@ -42,6 +41,7 @@ if TYPE_CHECKING:
     from core.embeddings.embedder import Embedder
     from core.indexing.dispatcher import IndexingDispatcher
     from core.ports.document_repo import DocumentRepository
+    from core.ports.object_store import ObjectStore
     from core.ports.workspace_repo import WorkspaceRepository
     from services.orchestrators.preset_service import PresetService
 
@@ -80,14 +80,6 @@ def _refuse_reserved_partition(partition: str) -> None:
         )
 
 
-def _sha256_file(path: str) -> str:
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 class IndexingService:
     """File upload/delete/copy/metadata orchestration over the worker layer."""
 
@@ -101,6 +93,7 @@ class IndexingService:
         partition_service: PartitionService | None = None,
         preset_service: PresetService | None = None,
         embedder_factory: Callable[[str], Embedder] | None = None,
+        upload_store: ObjectStore | None = None,
     ) -> None:
         self._document_repo = document_repo
         self._workspace_repo = workspace_repo
@@ -109,6 +102,16 @@ class IndexingService:
         self._partition_service = partition_service
         self._preset_service = preset_service
         self._embedder_factory = embedder_factory
+        self._upload_store = upload_store
+
+    async def _ensure_pdf_opens(self, object_key: str | None, source: str) -> None:
+        """Check a PDF upload opens, through a local copy when the store keeps it elsewhere."""
+        store = self._upload_store
+        key = store.key_of({"object_key": object_key, "source": source}) if store is not None else None
+        if key is None:
+            return
+        async with self._upload_store.local_copy(key) as local:
+            await asyncio.to_thread(check_pdf_opens, local)
 
     # ------------------------------------------------------------------
     # Lookups (used by the thin router for its byte-identical guards)
@@ -140,10 +143,15 @@ class IndexingService:
         sanitized_filename: str,
         original_filename: str | None,
         content_sha256: str | None,
+        file_size: int,
+        object_key: str | None = None,
     ) -> dict:
         """Assemble the indexing metadata exactly as the legacy router did.
 
         The keys added below must match ``UPLOAD_METADATA_SERVER_KEYS`` exactly.
+        *file_size* is the size the store measured while writing the upload:
+        nothing here reads the file. *object_key* is the key the store wrote
+        it under, which the row and its chunks then name it by.
         """
         metadata, dropped = strip_protected_metadata(metadata)
         if dropped:
@@ -155,8 +163,9 @@ class IndexingService:
                 "original_filename": original_filename,
             }
         )
-        file_stat = Path(file_path).stat()
-        metadata["file_size"] = _human_readable_size(file_stat.st_size)
+        if object_key is not None:
+            metadata["object_key"] = object_key
+        metadata["file_size"] = _human_readable_size(file_size)
         metadata["file_id"] = file_id
         metadata["content_sha256"] = content_sha256
         metadata.update(extract_temporal_fields(metadata, temporal_fields=TEMPORAL_FIELDS))
@@ -310,14 +319,21 @@ class IndexingService:
         sanitized_filename: str,
         original_filename: str | None,
         user: dict | None,
+        file_size: int,
         workspace_ids: list[str] | None = None,
         replace: bool = False,
         content_sha256: str | None = None,
         callback_url: str | None = None,
         callback_token: str | None = None,
         task_id: str | None = None,
+        object_key: str | None = None,
     ) -> str:
         """Assemble metadata and queue an (re)indexing job; return its task id.
+
+        *object_key* is the key the store wrote the upload under, and
+        *file_path* its ``source``; *file_size* and *content_sha256* are what
+        the store measured while writing it. The file itself is never read
+        here: it may not be a local path.
 
         Workspace association happens inside the worker's ``add_file``
         after a successful index — the router only pre-validates the ids.
@@ -330,13 +346,11 @@ class IndexingService:
         Raises ``InvalidDocumentError`` (422) for a PDF that no PDF loader can
         open, before anything is queued.
         """
-        if Path(file_path).suffix.lower() == ".pdf":
-            # The upload is saved under the suffix it is parsed as. A PDF no
-            # loader can open is refused now, with a 422, rather than queued to
-            # fail once a worker reaches it; the caller deletes the file.
-            await asyncio.to_thread(check_pdf_opens, file_path)
-        if self._deduplication_enabled() and content_sha256 is None:
-            content_sha256 = await asyncio.to_thread(_sha256_file, file_path)
+        if file_path.lower().endswith(".pdf"):
+            # A PDF no loader can open is refused now, with a 422, rather than
+            # queued to fail once a worker reaches it; the caller discards the
+            # upload.
+            await self._ensure_pdf_opens(object_key, file_path)
         if not self._deduplication_enabled():
             content_sha256 = None
 
@@ -347,6 +361,8 @@ class IndexingService:
             sanitized_filename=sanitized_filename,
             original_filename=original_filename,
             content_sha256=content_sha256,
+            file_size=file_size,
+            object_key=object_key,
         )
         dispatched_task_id: str | None = None
         worker_may_run = False
@@ -446,6 +462,9 @@ class IndexingService:
         """
         _refuse_reserved_partition(source_partition)
         _refuse_reserved_partition(target_partition)
+        # An id too long for a key is refused before the target partition is
+        # made, as index_url does; the dispatcher builds the key itself.
+        object_keys.original_key(target_partition, target_file_id, object_keys.new_upload_id())
         # Refuse a missing source before creating or pinning the destination.
         if not await self._document_repo.file_exists_in_partition(file_id=source_file_id, partition=source_partition):
             raise DocumentNotFoundError(f"File '{source_file_id}' not found in partition '{source_partition}'.")
