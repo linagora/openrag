@@ -170,7 +170,12 @@ def _uploads_by_age(root: Path, cutoff: float) -> tuple[list[tuple[Path, os.stat
     # Stored before the object store: directly under root, named like an upload.
     with os.scandir(root) as entries:
         for entry in entries:
-            if UPLOAD_NAME.match(entry.name) and entry.is_file(follow_symlinks=False):
+            # A name no key can carry (a backslash, a control character) is skipped.
+            if (
+                UPLOAD_NAME.match(entry.name)
+                and entry.is_file(follow_symlinks=False)
+                and key_for_path(entry.path, root) is not None
+            ):
                 if (stat := _lstat(entry.path)) is not None:
                     sort(entry.path, stat)
     # Stored by the object store: every key under its prefixes. A symlinked

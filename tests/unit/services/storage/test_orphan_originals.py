@@ -336,6 +336,17 @@ async def test_never_lists_what_no_key_names_under_the_stores_prefixes(data_dir,
     assert orphans == [] and summary["uploads"] == 0
 
 
+@pytest.mark.parametrize("name", ["1713700000000_a1b2_dir\\report.pdf", "1713700000000_a1b2_bad\x01.pdf"])
+async def test_an_old_upload_no_key_can_name_is_skipped_and_the_others_still_go(data_dir, name):
+    # Old uploads kept the client's file name, which can hold what no key may.
+    put(data_dir, name)
+    orphan = put(data_dir, "1713700000000_a1b2_report.pdf")
+
+    orphans, summary = await scan(FakeDocumentRepo(), data_dir)
+
+    assert orphans == [orphan] and summary["uploads"] == 1
+
+
 async def test_a_file_deleted_while_the_scan_runs_is_skipped(data_dir, monkeypatch):
     from services.storage import orphan_originals
 
