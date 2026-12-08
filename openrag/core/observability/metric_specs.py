@@ -220,8 +220,9 @@ TOKEN_KIND_VALUES: tuple[str, ...] = ("prompt", "completion")
 #: a metadata update, or a copy (into the file, or of it).
 FILE_OPERATION_VALUES: tuple[str, ...] = ("index", "delete", "metadata", "copy")
 
-#: What held the file: ``FileFenceKind``'s values, one per operation that takes a fence.
-FILE_FENCE_HOLDER_KIND_VALUES: tuple[str, ...] = ("index", "delete", "metadata")
+#: What held the file: ``FileFenceKind``'s values, one per operation that takes a fence,
+#: and ``copy`` for a copy into the file, which holds it as an ``index`` fence.
+FILE_FENCE_HOLDER_KIND_VALUES: tuple[str, ...] = ("index", "delete", "metadata", "copy")
 
 
 # ---------------------------------------------------------------------------

@@ -54,13 +54,13 @@ def test_every_series_starts_at_zero_before_its_first_event() -> None:
     module.start_file_fence_series()
 
     for file_operation in ("index", "delete", "metadata", "copy"):
-        for holder_kind in ("index", "delete", "metadata"):
+        for holder_kind in ("index", "delete", "metadata", "copy"):
             sample = prometheus_client.REGISTRY.get_sample_value(
                 "openrag_file_fence_conflicts_total", {"file_operation": file_operation, "holder_kind": holder_kind}
             )
             assert sample is not None
     assert prometheus_client.REGISTRY.get_sample_value("openrag_file_fence_commits_refused_total", {}) is not None
-    for holder_kind in ("index", "delete", "metadata"):
+    for holder_kind in ("index", "delete", "metadata", "copy"):
         assert (
             prometheus_client.REGISTRY.get_sample_value(
                 "openrag_file_fence_renewal_failures_total", {"holder_kind": holder_kind}

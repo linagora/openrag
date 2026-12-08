@@ -642,3 +642,40 @@ async def test_a_failed_renewal_is_counted_by_holder_kind(monkeypatch: pytest.Mo
         )
 
     assert recorded == [{"holder_kind": "delete"}]
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_by_a_copy_is_counted_as_held_by_a_copy(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A copy holds its target as an index fence; the metric still tells it from an upload.
+    recorded: list[dict] = []
+    monkeypatch.setattr(module, "record_file_fence_conflict", lambda **labels: recorded.append(labels))
+    repo = _Fences()
+    repo.hold(FileFenceKind.INDEX, "copy:abc")
+
+    with pytest.raises(ConflictError):
+        await FileFences(repo, wait_timeout=0).acquire_for_metadata(partition=PARTITION, file_id=FILE_ID, holder_id="m")
+
+    assert recorded == [{"file_operation": "metadata", "holder_kind": "copy"}]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_renewal_of_a_copy_is_counted_as_a_copy(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(module, "FILE_FENCE_RENEW_INTERVAL_SECONDS", 0)
+    recorded: list[dict] = []
+    monkeypatch.setattr(module, "record_file_fence_renewal_failure", lambda **labels: recorded.append(labels))
+    repo = _Fences()
+    repo.renew_results = [RuntimeError("pg down"), False]
+
+    with pytest.raises(FileFenceLostError):
+        await asyncio.wait_for(
+            FileFences(repo).run_holding(
+                partition=PARTITION,
+                file_id=FILE_ID,
+                holder_id="copy:abc",
+                holder_kind=FileFenceKind.INDEX,
+                work=lambda: asyncio.Event().wait(),
+            ),
+            timeout=5,
+        )
+
+    assert recorded == [{"holder_kind": "copy"}]

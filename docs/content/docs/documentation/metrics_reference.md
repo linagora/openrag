@@ -137,7 +137,7 @@ Label values:
 - `pool` — `marker`, `docling`, `pymupdf`, `pdf_client`, `local_whisper`, `audio_client` for PDF and audio; any other format is labelled by its document type (`text`, `docx`, `eml`, `image`, ...)
 - `name` — `llm`, `embedder`, `vlm`, `reranker`
 - `file_operation` — `index` (an upload or a replace), `delete`, `metadata`, `copy` (into the file, or of it)
-- `holder_kind` — `index`, `delete`, `metadata`
+- `holder_kind` — `index` (an upload or a replace), `delete`, `metadata`, `copy` (a copy into the file)
 
 ## No metric carries `partition`
 

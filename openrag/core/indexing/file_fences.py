@@ -100,10 +100,20 @@ def _retrieve_outcome(task: asyncio.Future[Any]) -> None:
         task.exception()
 
 
+def _held_by_copy(kind: FileFenceKind, holder_id: str) -> bool:
+    """Whether a copy into the file holds it: a copy takes the target's fence as an index fence."""
+    return kind is FileFenceKind.INDEX and holder_id.startswith(COPY_CONTENT_CLAIM_TOKEN_PREFIX)
+
+
+def _holder_label(kind: FileFenceKind, holder_id: str) -> str:
+    """The ``holder_kind`` a metric reports: the fence's kind, or ``copy`` for a copy's fence."""
+    return "copy" if _held_by_copy(kind, holder_id) else kind.value
+
+
 def busy(fence: FileFence) -> ConflictError:
     """The 409 for a file another operation holds."""
     if fence.kind is FileFenceKind.INDEX:
-        if fence.holder_id.startswith(COPY_CONTENT_CLAIM_TOKEN_PREFIX):
+        if _held_by_copy(fence.kind, fence.holder_id):
             # A copy into the file: no task a client could poll.
             return copy_in_progress(fence.file_id, fence.partition)
         return indexing_in_progress(fence.file_id, fence.partition, fence.holder_id)
@@ -361,13 +371,13 @@ class FileFences:
                 renewal.cancel()
                 renewal.add_done_callback(_retrieve_outcome)
         if renewal not in done:
-            record_file_fence_renewal_failure(holder_kind=holder_kind.value)
+            record_file_fence_renewal_failure(holder_kind=_holder_label(holder_kind, holder_id))
             log.warning("The file fence renewal did not answer before its lease ends; stopping")
             raise FileFenceUnavailableError(file_id, partition)
         try:
             held = renewal.result()
         except Exception as exc:  # noqa: BLE001 - retried at the next round, up to the deadline
-            record_file_fence_renewal_failure(holder_kind=holder_kind.value)
+            record_file_fence_renewal_failure(holder_kind=_holder_label(holder_kind, holder_id))
             if monotonic() >= deadline:
                 log.warning("Failed to renew the file fence before its lease ends; stopping", error=str(exc))
                 raise FileFenceUnavailableError(file_id, partition) from exc
@@ -379,7 +389,7 @@ class FileFences:
 
     @staticmethod
     def _refused(fence: FileFence, operation: str) -> ConflictError:
-        record_file_fence_conflict(file_operation=operation, holder_kind=fence.kind.value)
+        record_file_fence_conflict(file_operation=operation, holder_kind=_holder_label(fence.kind, fence.holder_id))
         return busy(fence)
 
     async def renew(self, *, partition: str, file_id: str, holder_id: str) -> bool:
