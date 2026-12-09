@@ -222,6 +222,12 @@ release sent) starts over from the beginning once: the route sends no
 
 `scripts/find_orphan_originals.py` lists the files under the new directories too.
 
+A chat source no longer carries a `file_url` when `/static` would answer `404`
+for it: a file uploaded with `SAVE_UPLOADED_FILES=false`, before this release
+too, whose upload is deleted once indexed, and a copy that names an original
+which is gone. `chunk_url` is unchanged, and Chainlit shows the passage of such
+a source, a PDF's included, instead of leaving it out.
+
 ## OpenRAG 2.3.7: the reranker model revision
 
 On 2026-11-21, `Alibaba-NLP/gte-multilingual-reranker-base`, the default reranker
