@@ -144,19 +144,115 @@ async def test_a_search_needs_the_latest_user_message_non_empty(client):
     assert response.json()["detail"] == "A search needs the latest user message to be non-empty"
 
 
-def test_a_source_s_file_url_follows_whether_its_original_is_kept(tmp_path):
+class _Catalog:
+    """The catalog rows ``/static`` reads, by ``(partition, file_id)``; counts the reads."""
+
+    def __init__(self, rows: dict, *, fail: bool = False) -> None:
+        self.rows, self.fail, self.reads = rows, fail, []
+
+    async def get_file_metadata(self, file_id, partition):
+        self.reads.append((partition, file_id))
+        if self.fail:
+            raise ConnectionError("catalog down")
+        return self.rows.get((partition, file_id))
+
+
+def _request(store, catalog):
+    container = SimpleNamespace(upload_store=store, conversion_service=catalog)
+    return SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(container=container)),
+        url_for=lambda name, extract_id: f"https://host/{name}/{extract_id}",
+    )
+
+
+def _doc(file_id: str, **metadata):
+    return SimpleNamespace(metadata={"_id": f"chunk-{file_id}", "partition": "p", "file_id": file_id, **metadata})
+
+
+async def _links(request, docs) -> dict:
+    return {link["chunk"]["file_id"]: link.get("file_url") for link in await chat._source_preparer(request)(docs, [])}
+
+
+async def test_a_source_s_file_url_follows_its_catalog_row_not_its_chunk(tmp_path):
     from core.utils import object_keys
     from services.storage.fs_object_store import FsObjectStore
 
     store = FsObjectStore(tmp_path / "data")
-    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(container=SimpleNamespace(upload_store=store))))
-    kept = chat._original_kept(request)
+    kept = object_keys.original_key("p", "kept", object_keys.new_upload_id(), ".pdf")
+    await store.put_bytes(kept, b"%PDF")
+    upload = object_keys.upload_key(object_keys.new_upload_id(), ".pdf")
+    other_kept = object_keys.original_key("p", "deleted", object_keys.new_upload_id(), ".pdf")
+    await store.put_bytes(other_kept, b"%PDF")
+    catalog = _Catalog({("p", "kept"): {"object_key": kept}, ("p", "deleted"): {"object_key": upload}})
 
-    assert kept({"object_key": object_keys.original_key("p", "f", object_keys.new_upload_id(), ".pdf")})
-    assert not kept({"object_key": object_keys.upload_key(object_keys.new_upload_id(), ".pdf")})
+    links = await _links(
+        _request(store, catalog),
+        # Each chunk names the other key than its row: the row decides, as for /static.
+        [_doc("kept", source="a.pdf", object_key=upload), _doc("deleted", source="b.pdf", object_key=other_kept)],
+    )
+
+    assert links == {"kept": "https://host/download_source/chunk-kept", "deleted": None}
 
 
-def test_without_a_container_every_source_keeps_its_file_url():
-    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(container=None)))
+async def test_a_source_whose_original_is_gone_gets_no_file_url(tmp_path):
+    from core.utils import object_keys
+    from services.storage.fs_object_store import FsObjectStore
 
-    assert chat._original_kept(request)({"source": "/data/uploads/x.pdf"})
+    store = FsObjectStore(tmp_path / "data")
+    source_key = object_keys.original_key("p", "source", object_keys.new_upload_id(), ".pdf")
+    await store.put_bytes(source_key, b"%PDF")
+    catalog = _Catalog(
+        {
+            # Uploaded before the store and deleted once indexed.
+            ("p", "older"): {"source": store.source_for(object_keys.legacy_key("1713700000000_a1b2_a.pdf"))},
+            # Copied as its source was deleted: it names the source's original.
+            ("p", "copy"): {"object_key": source_key},
+        }
+    )
+
+    links = await _links(_request(store, catalog), [_doc("older", source="a.pdf"), _doc("copy", source="b.pdf")])
+
+    assert links == {"older": None, "copy": None}
+
+
+async def test_each_file_s_original_is_checked_once_per_request(tmp_path):
+    from services.storage.fs_object_store import FsObjectStore
+
+    catalog = _Catalog({})
+    prepare = chat._source_preparer(_request(FsObjectStore(tmp_path / "data"), catalog))
+
+    await prepare([_doc("a", source="a.pdf"), _doc("a", source="a.pdf"), _doc("b", source="b.pdf")], [])
+    # The retrieved sources, read after the answer's, share its checks.
+    await prepare([_doc("a", source="a.pdf"), _doc("c", source="c.pdf")], [])
+
+    assert sorted(catalog.reads) == [("p", "a"), ("p", "b"), ("p", "c")]
+
+
+async def test_a_source_naming_no_file_gets_no_file_url(tmp_path):
+    from services.storage.fs_object_store import FsObjectStore
+
+    request = _request(FsObjectStore(tmp_path / "data"), _Catalog({}))
+    links = await chat._source_preparer(request)([SimpleNamespace(metadata={"_id": "x", "source": "a.pdf"})], [])
+
+    assert "file_url" not in links[0]
+
+
+async def test_a_failed_check_keeps_the_file_url(tmp_path):
+    from services.storage.fs_object_store import FsObjectStore
+
+    links = await _links(
+        _request(FsObjectStore(tmp_path / "data"), _Catalog({}, fail=True)), [_doc("a", source="a.pdf")]
+    )
+
+    assert links == {"a": "https://host/download_source/chunk-a"}
+
+
+async def test_without_a_container_every_source_keeps_its_file_url():
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(container=None)),
+        url_for=lambda name, extract_id: f"https://host/{name}/{extract_id}",
+    )
+
+    assert await _links(request, [_doc("a", source="/data/uploads/x.pdf")]) == {
+        "a": "https://host/download_source/chunk-a"
+    }

@@ -162,10 +162,13 @@ Each document source entry (`build_document_source_link`) is shaped:
 it. Two consequences worth knowing: `source_type`, `chunk_url` and `file_url` are
 authoritative and are scrubbed from `chunk` as well as overridden at the top level, so
 metadata can't spoof them in either place (the guard is structural now, not a manual
-overwrite); and `file_url` is still omitted entirely when the chunk has no `source`, or when the
-key it names (`object_key`, else the one its `source` maps to) is an upload deleted once indexed
-(`uploads/`, with `SAVE_UPLOADED_FILES=false`) or a file read once (`tmp/`): `original_may_be_kept`
-in `source_links.py`. Chainlit then shows the chunk's passage through `chunk_url`.
+overwrite); and `file_url` is still omitted entirely when the chunk has no `source`, or when
+`/static` would not serve its file's original: read as `/static` reads it, from the file's catalog
+row and never the chunk (`original_is_served` in `source_links.py`), no link for an upload deleted
+once indexed (`uploads/`, with `SAVE_UPLOADED_FILES=false`), a file read once (`tmp/`), or a key
+the store no longer holds. Checked once per file and per request (`_source_preparer` in
+`user/chat.py`, which makes `PrepareSources` async); a failed check keeps the link. Chainlit then
+shows the chunk's passage through `chunk_url`.
 
 Web entries (`source_type: "web"`) are unchanged and flat — `url`, `title`, `snippet`,
 no `chunk`. Clients switch on `source_type`, as before.

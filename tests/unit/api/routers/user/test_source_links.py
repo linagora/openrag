@@ -113,7 +113,7 @@ def test_the_store_key_is_not_handed_to_the_client():
     assert link["chunk"]["source"] == "/data/originals/a/b/c.pdf"
 
 
-# --- file_url only when the original is kept (SAVE_UPLOADED_FILES) --------------------------
+# --- file_url only when /static serves the file's original ----------------------------------
 
 
 def _store(tmp_path):
@@ -122,51 +122,13 @@ def _store(tmp_path):
     return FsObjectStore(tmp_path / "data")
 
 
-def _kept_link(tmp_path, source: str, object_key: str | None = None) -> dict:
-    from api.routers.user.source_links import original_may_be_kept
+async def _served(store, record, partition="p", file_id="f") -> bool:
+    from api.routers.user.source_links import original_is_served
 
-    store = _store(tmp_path)
-    metadata = {"_id": "x", "source": source}
-    if object_key is not None:
-        metadata["object_key"] = object_key
-    return build_document_source_link(metadata, _static, _chunk, lambda m: original_may_be_kept(store, m))
+    return await original_is_served(store, record, partition=partition, file_id=file_id)
 
 
-def test_an_upload_deleted_once_indexed_gets_no_file_url(tmp_path):
-    from core.utils import object_keys
-
-    for key in (object_keys.upload_key(object_keys.new_upload_id(), ".pdf"), object_keys.tmp_key(".pdf")):
-        # A chunk named by its source only, and one that carries its key.
-        for link in (_kept_link(tmp_path, _store(tmp_path).source_for(key)), _kept_link(tmp_path, "x.pdf", key)):
-            assert "file_url" not in link and link["chunk_url"] == "https://host/extract/x"
-
-
-def test_a_spreadsheet_uploaded_to_be_deleted_once_indexed_gets_no_file_url(tmp_path):
-    from core.utils import object_keys
-
-    # Its chunks name only the file name; their object_key says where the upload went.
-    link = _kept_link(tmp_path, "report.xlsx", object_keys.upload_key(object_keys.new_upload_id(), ".xlsx"))
-    assert "file_url" not in link
-
-
-def test_a_kept_spreadsheet_gets_its_file_url(tmp_path):
-    from core.utils import object_keys
-
-    key = object_keys.original_key("p", "f", object_keys.new_upload_id(), ".xlsx")
-    assert _kept_link(tmp_path, "report.xlsx", key)["file_url"] == "https://host/static/x"
-
-
-def test_the_chunk_s_key_wins_over_its_source(tmp_path):
-    from core.utils import object_keys
-
-    store = _store(tmp_path)
-    # A copy's chunks name the copy's own original; their source may still be the source's.
-    kept_key = object_keys.original_key("p", "f", object_keys.new_upload_id(), ".pdf")
-    deleted_source = store.source_for(object_keys.upload_key(object_keys.new_upload_id(), ".pdf"))
-    assert _kept_link(tmp_path, deleted_source, kept_key)["file_url"] == "https://host/static/x"
-
-
-def test_a_kept_original_gets_its_file_url(tmp_path):
+async def test_a_kept_original_is_served(tmp_path):
     from core.utils import object_keys
 
     store = _store(tmp_path)
@@ -174,10 +136,64 @@ def test_a_kept_original_gets_its_file_url(tmp_path):
         object_keys.original_key("p", "f", object_keys.new_upload_id(), ".pdf"),
         object_keys.legacy_key("1713700000000_a1b2_report.pdf"),
     ):
-        assert _kept_link(tmp_path, store.source_for(key))["file_url"] == "https://host/static/x"
-        assert _kept_link(tmp_path, "x.pdf", key)["file_url"] == "https://host/static/x"
+        await store.put_bytes(key, b"%PDF")
+        assert await _served(store, {"object_key": key, "source": store.source_for(key)})
+        # A row written before the key was recorded names its file by its source.
+        assert await _served(store, {"source": store.source_for(key)})
 
 
-def test_a_source_the_store_cannot_map_keeps_its_file_url(tmp_path):
-    # An older spreadsheet's chunks name only the file name and no key: /static reads the file's row.
-    assert _kept_link(tmp_path, "report.xlsx")["file_url"] == "https://host/static/x"
+async def test_a_kept_spreadsheet_is_served_by_its_row_s_key(tmp_path):
+    from core.utils import object_keys
+
+    store = _store(tmp_path)
+    key = object_keys.original_key("p", "f", object_keys.new_upload_id(), ".xlsx")
+    await store.put_bytes(key, b"PK")
+    # Its chunks name only the file name as source: the row's key says where it is.
+    assert await _served(store, {"object_key": key, "source": "report.xlsx"})
+
+
+async def test_an_upload_deleted_once_indexed_is_not_served_even_before_it_is_gone(tmp_path):
+    from core.utils import object_keys
+
+    store = _store(tmp_path)
+    for key in (object_keys.upload_key(object_keys.new_upload_id(), ".pdf"), object_keys.tmp_key(".pdf")):
+        assert not await _served(store, {"object_key": key})
+        await store.put_bytes(key, b"%PDF")
+        assert not await _served(store, {"object_key": key})
+
+
+async def test_an_older_upload_deleted_once_indexed_is_not_served(tmp_path):
+    from core.utils import object_keys
+
+    store = _store(tmp_path)
+    # Stored directly under DATA_DIR before the store, then deleted once indexed.
+    source = store.source_for(object_keys.legacy_key("1713700000000_a1b2_report.pdf"))
+    assert not await _served(store, {"source": source})
+
+
+async def test_a_copy_naming_its_source_s_original_is_not_served(tmp_path):
+    from core.utils import object_keys
+
+    store = _store(tmp_path)
+    # A copy made as its source was deleted names the source's original: /static refuses it.
+    key = object_keys.original_key("p", "source", object_keys.new_upload_id(), ".pdf")
+    await store.put_bytes(key, b"%PDF")
+    assert not await _served(store, {"object_key": key}, file_id="copy")
+    assert await _served(store, {"object_key": key}, file_id="source")
+
+
+async def test_a_file_without_a_row_or_a_key_is_not_served(tmp_path):
+    store = _store(tmp_path)
+    assert not await _served(store, None)
+    assert not await _served(store, {"filename": "report.pdf"})
+    assert not await _served(store, {"object_key": "../escape.pdf"})
+
+
+def test_file_url_follows_original_kept():
+    assert _build_kept({"_id": "x", "source": "a.pdf"}, True)["file_url"] == "https://host/static/x"
+    link = _build_kept({"_id": "x", "source": "a.pdf"}, False)
+    assert "file_url" not in link and link["chunk_url"] == "https://host/extract/x"
+
+
+def _build_kept(doc_metadata: dict, kept: bool) -> dict:
+    return build_document_source_link(doc_metadata, _static, _chunk, lambda _metadata: kept)

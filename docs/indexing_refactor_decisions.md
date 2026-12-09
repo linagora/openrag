@@ -220,11 +220,11 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Rejected:** p95 under 20 ms for 50 claimers, this PR's first gate. With 100k queued jobs, 200 users and 300 running, the best back-to-back run of the per-user claim measured 177.7 ms at p95, and an instrumented run 16.5 ms with 0–2 s of think time, with no duplicate claims. Also rejected: keeping the per-user claim's measurements.
 - **Impact:** this PR isn't gated on latency. #1540 runs the benchmark and records it here.
 
-## D19. `file_url` is left out only for an upload known to be deleted
+## D19. `file_url` only for an original `/static` serves
 
-**#1429**, `original_may_be_kept` (`api/routers/user/source_links.py`). Status: taken.
+**#1429**, `original_is_served` (`api/routers/user/source_links.py`), `_source_preparer` (`api/routers/user/chat.py`). Status: taken.
 
-- **Decision:** a chat source gets no `file_url` when the key its chunk names (`object_key`, else the one its `source` maps to, as `/static` reads it: D16) is under `uploads/` or `tmp/`: the upload of a `SAVE_UPLOADED_FILES=false` file, deleted once indexed, or a file read once. Any other chunk keeps its link, one naming no key included.
-- **Why:** the key tells it without I/O while the answer is built. A spreadsheet's chunks name only the file name as `source`, so their `object_key` is read first; an older one names no key, yet `/static` serves it from its catalog row.
-- **Rejected:** a `stat` or a catalog read per source (one more round trip per answer); a link only for an `originals/` or `legacy/` key (older spreadsheets would lose theirs).
-- **Impact:** a file stored before this release with `SAVE_UPLOADED_FILES=false` (a path directly under `DATA_DIR`) still gets a link, which answers 404 once its upload is gone, as before. Chainlit shows the passage of a source without a link, through `chunk_url`, instead of leaving it out.
+- **Decision:** a chat source gets a `file_url` only when `/static` would serve its file's original, read as it reads it (D16): the key the file's catalog row names (`ObjectStore.key_of` with the row's partition and file id, D14), never the chunk's, and an object the store holds under it. No link for a key under `uploads/` (a `SAVE_UPLOADED_FILES=false` upload, deleted once indexed, even before it is) or `tmp/` (a file read once), for a row naming no key, or for a key the store no longer holds. Checked once per file and per request, at most 8 at once, for the answer's sources and `all_retrieved_sources` alike. A check that fails, and every one while the container is unavailable, keeps the link.
+- **Why:** a chunk can name another key than its row (an `object_key` a client set before this release, which the migration corrected in the catalog only): read from the chunk, chat hid a download that works, or offered one that answers 404. A copy made once its source's original was gone names that original in its row, which `/static` refuses for another file. Without the existence check, an upload stored before this release and deleted once indexed (a path directly under `DATA_DIR`) kept a link that answers 404.
+- **Rejected:** the key the chunk names, without I/O (both cases above); a link only for an `originals/` or `legacy/` key (older spreadsheets would lose theirs, and a kept key can still be gone).
+- **Impact:** one catalog read and one existence check per distinct file of an answer. `PrepareSources` is async. Chainlit shows the passage of a source without a link, through `chunk_url`, instead of leaving it out.

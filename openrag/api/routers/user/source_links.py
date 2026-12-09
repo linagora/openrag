@@ -1,6 +1,6 @@
-"""Pure helpers for assembling source-link dicts in API responses.
+"""Helpers for assembling source-link dicts in API responses.
 
-Kept import-light (stdlib plus one constants module) so the logic can be
+Kept import-light (stdlib plus the constants and key modules) so the logic can be
 unit-tested without importing :mod:`api.routers.user.chat`, which pulls in Ray,
 the audio loaders, and the OpenAI SDK.
 """
@@ -37,19 +37,24 @@ _AUTHORITATIVE_KEYS = ("source_type", "chunk_url", "file_url")
 _SCORE_KEYS = RETRIEVAL_SCORE_KEYS
 
 
-def original_may_be_kept(store: ObjectStore, metadata: Mapping[str, object]) -> bool:
-    """Whether the original a chunk was indexed from may still be served from ``/static``.
+async def original_is_served(
+    store: ObjectStore, record: Mapping[str, object] | None, *, partition: str, file_id: str
+) -> bool:
+    """Whether ``/static`` serves the original of a file, read as it reads it.
 
-    Read from the key the chunk names, as ``/static`` reads its row's
-    (:meth:`ObjectStore.key_of`): its ``object_key``, which a spreadsheet's
-    chunks carry too although their ``source`` is only the file name; else the
-    key its ``source`` maps to. ``False`` for an upload under ``uploads/``,
-    deleted once indexed (``SAVE_UPLOADED_FILES=false``), and for a file under
-    ``tmp/``, read once. ``True`` otherwise, a chunk naming no key included:
-    ``/static`` serves an older spreadsheet from its file's catalog row.
+    The key is the one the file's catalog row names (``record``), never a
+    chunk's: :meth:`ObjectStore.key_of` with the row's partition and file id,
+    so an ``originals/`` key built for another file names nothing, as for
+    ``/static``. ``False`` with no such key; for an upload under ``uploads/``,
+    deleted once indexed (``SAVE_UPLOADED_FILES=false``), or a file under
+    ``tmp/``, read once, whether still there or not; and when the store holds
+    no object under the key, as for an upload a release before the store
+    deleted once indexed, or a copy made after its source's original was gone.
     """
-    key = store.key_of(metadata)
-    return key is None or key.split("/", 1)[0] not in (UPLOADS, TMP)
+    key = store.key_of(record, partition=partition, file_id=file_id)
+    if key is None or key.split("/", 1)[0] in (UPLOADS, TMP):
+        return False
+    return await store.exists(key)
 
 
 def build_document_source_link(
@@ -68,9 +73,9 @@ def build_document_source_link(
     collide with an authoritative one, because they no longer share a namespace.
 
     ``file_url`` is emitted only when the chunk has a non-empty ``source``
-    filename and its original is kept (``original_kept``, see
-    :func:`original_may_be_kept`), so a chunk with no source, or one whose
-    upload was deleted once indexed, never produces a download URL. The URL
+    filename and ``/static`` serves its file's original (``original_kept``, see
+    :func:`original_is_served`), so a chunk with no source, or one whose
+    original is gone, never produces a download URL. The URL
     is keyed by the chunk id (``_id``): the download is authorized server-side
     by partition membership, so it never exposes a raw, unguarded filesystem
     path. The URL is percent-encoded.
@@ -79,7 +84,7 @@ def build_document_source_link(
         doc_metadata: The chunk metadata (must contain ``_id``).
         static_url_builder: Maps an extract id to its authorized download URL.
         chunk_url_builder: Maps an extract id to its chunk URL.
-        original_kept: Whether the original the chunk metadata names is kept.
+        original_kept: Whether ``/static`` serves the original of the chunk's file.
     """
     source = doc_metadata.get("source") or ""
     filename = Path(source).name
