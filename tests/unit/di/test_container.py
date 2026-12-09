@@ -356,6 +356,54 @@ class TestCatalogStoreWiring:
                 await asyncio.gather(task, return_exceptions=True)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("file_fences", ["ray", "postgres"])
+    async def test_superseded_upload_sweep_runs_only_in_the_api_process(self, file_fences):
+        """Ray workers build a container too (seed_users=False): only the API process sweeps."""
+        calls: list = []
+        c = self._seeding_container(calls, [], file_fences=file_fences)
+
+        await c.initialize(seed_users=False)
+
+        assert c._superseded_upload_cleanup is None
+
+    @pytest.mark.asyncio
+    async def test_a_second_initialize_keeps_the_running_sweep(self):
+        calls: list = []
+        c = self._seeding_container(calls, [], file_fences="postgres")
+        await c.initialize(seed_users=True)
+        first = c._superseded_upload_cleanup
+        assert first is not None
+        try:
+            await c.initialize(seed_users=True)
+
+            assert c._superseded_upload_cleanup is first
+            assert [task for task in asyncio.all_tasks() if task.get_name() == "superseded-upload-cleanup"] == [first]
+        finally:
+            for task in [first, c._superseded_upload_cleanup]:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    async def test_shutdown_cancels_the_superseded_upload_sweep(self):
+        """The sweep loops for good: shutdown cancels it before closing the pool under it."""
+        calls: list = []
+        c = self._seeding_container(calls, [], file_fences="postgres")
+
+        await c.initialize(seed_users=True)
+        task = c._superseded_upload_cleanup
+        assert task is not None
+        # Nothing else to close: the sweep is what this test watches.
+        c._embedder_swap_service = None
+        c._catalog_store = None
+        try:
+            await asyncio.wait_for(c.shutdown(), timeout=5)
+            assert task.cancelled()
+            assert c._superseded_upload_cleanup is None
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    @pytest.mark.asyncio
     async def test_seed_users_run_after_the_partitions_when_asked(self):
         """The API process seeds auth.seed_users once the partitions exist."""
         calls: list = []
@@ -523,7 +571,7 @@ _ORCHESTRATORS = [
     ("workspace_service", "get_workspace_service"),
     ("retrieval_service", "get_retrieval_service"),
     ("retrieval_snapshot_service", "get_retrieval_snapshot_service"),
-    ("query_service", "get_query_service"),
+    ("chat_service", "get_chat_service"),
     ("indexing_service", "get_indexing_service"),
     ("job_service", "get_job_service"),
     ("conversion_service", "get_conversion_service"),
@@ -553,7 +601,7 @@ class TestPhase8OrchestratorWiring:
         monkeypatch.setattr(container.document_repo, "get_indexed_documents", AsyncMock(return_value={}))
 
         service = container.retrieval_service
-        for searcher in (service._searcher, service._searcher_factory("named")):
+        for searcher in (service._pipelines._searcher, service._pipelines._searcher_factory("named")):
             assert await searcher.search("q", ["a"], 5, with_surrounding_chunks=False) == []
 
     def test_clients_built_from_static_settings_are_labelled_default(self, monkeypatch):
@@ -577,10 +625,10 @@ class TestPhase8OrchestratorWiring:
         monkeypatch.setattr("services.websearch.WebSearchFactory.create_service", lambda settings: None)
 
         container.retrieval_service
-        container.query_service
+        container.chat_service
 
-        assert len(built) == 4
-        assert [getattr(client, PROVIDER_NAME_ATTR, None) for client in built] == ["default"] * 4
+        assert len(built) == 3
+        assert [getattr(client, PROVIDER_NAME_ATTR, None) for client in built] == ["default"] * 3
 
     @pytest.mark.parametrize("prop,_provider", _ORCHESTRATORS)
     def test_property_is_lazy_and_cache_slot_starts_none(self, prop, _provider):
@@ -984,14 +1032,15 @@ class TestPhase14ServiceWiring:
         assert service._partition_service is c.partition_service
         assert c.partition_service._config is settings
 
-    def test_mcp_service_downloads_into_the_data_dir(self):
-        """index_url stores its download where the upload routes store a file."""
+    def test_mcp_service_downloads_into_the_upload_store(self):
+        """index_url stores its download where the upload routes store a file, by the same rule."""
         settings = _settings()
         c = ServiceContainer(settings)
         for name in ("retrieval", "indexing", "job", "conversion"):
             setattr(c, f"_{name}_service", object())
 
-        assert c.mcp_service._data_dir == settings.paths.data_dir
+        assert c.mcp_service._upload_store is c.upload_store
+        assert c.mcp_service._save_uploaded_files == settings.loader.save_uploaded_files
 
     def test_prompt_service_is_lazy_cached_on_shared_prompt_repo(self):
         """Expose PromptService wired to the shared prompt_repo."""
@@ -1129,7 +1178,7 @@ class TestPhase14ServiceWiring:
 
 
 class TestOriginalsCleanerWiring:
-    """One cleaner, under ``paths.data_dir``, shared by the services that delete files.
+    """One cleaner, on the upload store, shared by the services that delete files.
 
     Built only with ``FILE_FENCES=postgres``, the v2.4.0 default.
     """
@@ -1158,11 +1207,11 @@ class TestOriginalsCleanerWiring:
         _ = container.indexing_service
         return seen
 
-    def test_the_cleaner_works_under_data_dir_and_is_built_once(self, tmp_path):
+    def test_the_cleaner_deletes_from_the_upload_store_and_is_built_once(self, tmp_path):
         c = ServiceContainer(self._settings(tmp_path / "data"))
         cleaner = c.originals_cleaner
         assert cleaner is c.originals_cleaner
-        assert cleaner._data_dir == (tmp_path / "data").resolve()
+        assert cleaner._store is c.upload_store
         assert cleaner._document_repo is c.document_repo
 
     def test_the_workspace_service_gets_it(self, tmp_path):

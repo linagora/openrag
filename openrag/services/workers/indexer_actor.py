@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import traceback
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -11,11 +12,13 @@ from core.models.catalog import (
     FILE_FENCE_RENEW_INTERVAL_SECONDS,
     FILE_FENCE_TTL_SECONDS,
     DocumentStatus,
+    FileFenceKind,
     IndexationJob,
     normalize_degraded_stages,
 )
 from core.models.document import Document, DocumentType
 from core.models.stage_progress import StageProgressWorkerSnapshot, StageTaskPhase
+from core.observability.file_fence_metrics import record_file_fence_renewal_failure
 from core.observability.ray_metrics import initialize_stage_writer_counters
 from core.utils.error_summary import failure_reason_from_exception
 from core.utils.exceptions import NoIndexableContentError
@@ -35,6 +38,7 @@ from services.workers.stages._common import run_with_optional_timeout
 from services.workers.stages.store import INDEXING_TASK_ID_METADATA_KEY
 
 if TYPE_CHECKING:
+    from core.ports.object_store import ObjectStore
     from services.storage.originals import OriginalsCleaner
 
 logger = get_logger()
@@ -78,6 +82,7 @@ class IndexerWorker:
         stage_writer_max_active_tasks: int = 1,
         file_fence_repo: Any = None,
         originals_cleaner: OriginalsCleaner | None = None,
+        upload_store: ObjectStore | None = None,
     ) -> None:
         self._pipeline = pipeline
         self._tsm = task_state_manager
@@ -88,6 +93,9 @@ class IndexerWorker:
         self._job_repo = job_repo
         self._file_fence_repo = file_fence_repo
         self._originals_cleaner = originals_cleaner
+        # Where the upload is read from. Without one (tests), the task's path
+        # is read where it is.
+        self._upload_store = upload_store
         initialize_stage_writer_counters()
         self._stage_writer = (
             StageEventWriter(
@@ -132,6 +140,7 @@ class IndexerWorker:
                     partition=partition, file_id=file_id, holder_id=holder_id, ttl_seconds=FILE_FENCE_TTL_SECONDS
                 )
             except Exception as exc:  # noqa: BLE001 - the next round retries, and the lease outlasts three misses
+                record_file_fence_renewal_failure(holder_kind=FileFenceKind.INDEX.value)
                 logger.bind(file_id=file_id, partition=partition).warning(
                     "Failed to renew the file fence; retrying.", error=str(exc)
                 )
@@ -215,6 +224,29 @@ class IndexerWorker:
         except Exception as exc:
             logger.warning("Failed to repair completed indexing job", task_id=task_id, error=str(exc))
 
+    @asynccontextmanager
+    async def _local_upload(self, object_key: str | None, source: str) -> AsyncIterator[str]:
+        """A path on this node holding the task's upload, named by its key.
+
+        The store's local copy, valid until the context exits: on the
+        filesystem, the stored file itself. A task without a key (one queued
+        before keys were recorded) names it by its ``source``. One the store
+        doesn't keep (a path outside ``data_dir``) is read where it is, as
+        before the object store.
+        """
+        store = self._upload_store
+        key = store.key_of({"object_key": object_key, "source": source}) if store is not None else None
+        if key is None:
+            if store is not None:
+                logger.warning(
+                    f"The upload store doesn't keep {source}: reading it where it is. "
+                    "Does this worker's DATA_DIR resolve to the API's?"
+                )
+            yield source
+            return
+        async with self._upload_store.local_copy(key) as local:
+            yield str(local)
+
     async def process_file(
         self,
         *,
@@ -222,6 +254,7 @@ class IndexerWorker:
         path: str,
         metadata: dict[str, Any],
         partition: str,
+        object_key: str | None = None,
         user: dict[str, Any] | None = None,
         workspace_ids: list[str] | None = None,
         replace: bool = False,
@@ -262,6 +295,9 @@ class IndexerWorker:
         catalog_written = False
         stage_tracker: StageTracker | None = None
         stage_tracker_finalization_attempted = False
+        # Holds the upload's local copy from the load to the end of the
+        # pipeline run, which is all that reads it.
+        local_upload = AsyncExitStack()
 
         def finish_stage_tracker_once() -> None:
             nonlocal stage_tracker_finalization_attempted
@@ -291,7 +327,8 @@ class IndexerWorker:
             if self._stage_writer is not None:
                 self._stage_writer.register_tracker(stage_tracker)
             await self._record_started(task_id, partition=partition, metadata=metadata, user=user)
-            document = await _load_document(path, metadata, partition)
+            local_path = await local_upload.enter_async_context(self._local_upload(object_key, path))
+            document = await _load_document(local_path, metadata, partition)
             # One indexation timestamp for this file, shared by the Milvus chunks
             # (via the store stage) and the Postgres catalog row, so they agree.
             row: dict[str, Any] = {
@@ -316,6 +353,7 @@ class IndexerWorker:
                 row = await self._pipeline.run(row, stage_tracker=stage_tracker)
             else:
                 row = await self._pipeline.run(row)
+            await _release_local_upload(local_upload, log)
             _safe_stage_tracker_call(stage_tracker, "set_phase", StageTaskPhase.FINALIZING)
             stored_count = row.get("stored_count", 0)
             if stored_count == 0:
@@ -327,8 +365,8 @@ class IndexerWorker:
             if self._document_repo is not None:
                 cleaner = self._originals_cleaner
                 # Read under the fence, before the commit points the row elsewhere.
-                replaced_source = (
-                    await cleaner.source_of(file_id, partition) if replace and cleaner is not None else None
+                replaced_original = (
+                    await cleaner.original_of(file_id, partition) if replace and cleaner is not None else None
                 )
                 wrote_catalog = await _write_catalog_record(
                     doc_repo=self._document_repo,
@@ -354,10 +392,10 @@ class IndexerWorker:
                     row=row,
                     timeout=getattr(getattr(self._pipeline, "timeouts", None), "store", None),
                 )
-                if cleaner is not None and replaced_source is not None:
+                if cleaner is not None and replaced_original is not None:
                     # Before the fence is released: once it is, another
                     # replace of this file can start.
-                    await cleaner.delete_unreferenced([replaced_source])
+                    await cleaner.delete_unreferenced([replaced_original])
             if self._topic_tag_repo is not None:
                 await _replace_topic_tags_if_needed(
                     topic_tag_repo=self._topic_tag_repo,
@@ -468,10 +506,19 @@ class IndexerWorker:
             # failure handler. Close the observed sequence without inventing an
             # end transition for an invocation that was interrupted.
             finish_stage_tracker_once()
+            await _release_local_upload(local_upload, log)
         # The raw upload is purged (when configured) by the enclosing actor, not
         # here: cleanup must also cover failures that happen *before* this method
         # runs (catalog/registry init, the SERIALIZING state update). See
         # ``delete_uploaded_file`` and ``IndexerWorkerActor.process_file``.
+
+
+async def _release_local_upload(local_upload: AsyncExitStack, log: Any) -> None:
+    """Release the upload's local copy; again is a no-op. A failure is only logged."""
+    try:
+        await local_upload.aclose()
+    except Exception as exc:  # noqa: BLE001 - a leftover local copy must not change the task's outcome
+        log.warning(f"Could not release the local copy of the upload: {exc}")
 
 
 def _safe_stage_tracker_call(tracker: StageTracker, method: str, *args: Any, **kwargs: Any) -> None:
@@ -688,16 +735,13 @@ async def _load_document(
         id=file_id,
         filename=filename,
         raw_bytes=raw_bytes,
-        # The file the caller supplied, so path-based parsers can hand it
-        # across the actor boundary instead of writing a node-local temp
-        # (#911). It outlives the pipeline: ``indexer_pool`` purges the upload
-        # only after indexing settles, and only when ``save_uploaded_files``
-        # is off.
+        # The upload's local copy (``IndexerWorker._local_upload``), so
+        # path-based parsers can hand it across the actor boundary instead of
+        # writing a node-local temp (#911). Valid for the whole pipeline run.
         #
-        # Placeable only when that file is on shared storage, which is a
-        # property of the caller, not of this function. The upload routes and
-        # ``MCPService.index_url`` save under ``config.paths.data_dir`` (Helm
-        # RWX volume, Compose bind mount), so they are.
+        # Placeable only when that path is on shared storage. With the
+        # filesystem store it is the stored file itself, under
+        # ``config.paths.data_dir`` (Helm RWX volume, Compose bind mount).
         source_path=str(p),
         content_type=content_type,
         partition=partition,
@@ -714,20 +758,20 @@ def _display_filename(path: str, metadata: dict[str, Any]) -> str:
     return Path(path).name
 
 
-async def delete_uploaded_file(path: str, logger: Any) -> None:
-    """Remove the raw upload from disk, swallowing any cleanup error.
+async def delete_uploaded_file(store: ObjectStore, key: str, logger: Any) -> None:
+    """Delete a task's upload, swallowing any cleanup error.
 
-    Called from the actor boundary (``IndexerWorkerActor.process_file``) when
-    ``save_uploaded_files`` is off, so a client that manages its own files never
-    has a disk copy left behind — even when indexing fails before the pipeline
-    runs. A failed delete must never turn indexing into a failure, so the error
-    is logged and discarded.
+    Called from the actor boundary (``IndexerWorkerActor.process_file``) for an
+    upload not kept after indexing, so a client that manages its own files
+    never has a stored copy left behind — even when indexing fails before the
+    pipeline runs. A failed delete must never turn indexing into a failure, so
+    the error is logged and discarded.
     """
     try:
-        await asyncio.to_thread(Path(path).unlink, missing_ok=True)
-        logger.debug(f"Deleted input file: {path}")
+        await store.delete(key)
+        logger.debug(f"Deleted input file: {key}")
     except Exception as cleanup_err:  # noqa: BLE001 - cleanup must not fail the task
-        logger.warning(f"Failed to delete input file {path}: {cleanup_err}")
+        logger.warning(f"Failed to delete input file {key}: {cleanup_err}")
 
 
 __all__ = ["IndexerWorker", "delete_uploaded_file"]

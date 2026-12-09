@@ -1,16 +1,21 @@
 """The pure parts of the ObjectStore port: byte ranges, metadata rules, put_bytes."""
 
+import asyncio
 from collections.abc import AsyncIterable
+from types import SimpleNamespace
 
+import anyio
 import pytest
 from core.ports import ObjectStore
+from core.ports import object_store as object_store_module
 from core.ports.object_store import (
     MAX_METADATA_BYTES,
     ByteRange,
     ObjectInfo,
     validate_metadata,
 )
-from core.utils.exceptions import InvalidByteRangeError, ValidationError
+from core.utils import object_keys
+from core.utils.exceptions import InvalidByteRangeError, ObjectStoreError, ValidationError
 
 # --- ByteRange -----------------------------------------------------------------
 
@@ -137,3 +142,125 @@ def test_object_info_metadata_defaults_to_empty_and_read_only():
     assert dict(info.metadata) == {}
     with pytest.raises(TypeError):
         info.metadata["x"] = "y"  # type: ignore[index]
+
+
+# --- discard -------------------------------------------------------------------------
+
+
+class _SlowDeleteStore(_RecordingStore):
+    """A store whose delete waits until released, recording what it deleted."""
+
+    def __init__(self, *, fail: bool = False):
+        super().__init__()
+        self.release = asyncio.Event()
+        self.deleted: list[str] = []
+        self.fail = fail
+
+    async def delete(self, key):
+        await self.release.wait()
+        if self.fail:
+            raise ObjectStoreError(f"Could not delete {key!r}.")
+        self.deleted.append(key)
+
+
+async def test_discard_deletes_the_object():
+    store = _SlowDeleteStore()
+    store.release.set()
+    await store.discard("uploads/x.pdf")
+    assert store.deleted == ["uploads/x.pdf"]
+
+
+@pytest.mark.parametrize("fail", [False, True], ids=["deleted", "delete-failed"])
+async def test_discard_finishes_its_delete_then_passes_its_callers_cancellation_on(fail):
+    # A client that goes away cancels the request while its upload is deleted:
+    # the delete still runs to its end, and the request still ends cancelled,
+    # the delete's own failure notwithstanding.
+    store = _SlowDeleteStore(fail=fail)
+    request = asyncio.ensure_future(store.discard("uploads/x.pdf"))
+    await asyncio.sleep(0)
+    request.cancel()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not request.done()
+
+    store.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await request
+    assert store.deleted == ([] if fail else ["uploads/x.pdf"])
+
+
+async def test_discard_under_an_expired_anyio_scope_ends_once_its_delete_has():
+    # MCP tool calls run in anyio scopes, which cancel again on every pass of
+    # the event loop: the wait for the delete must not give in to the second.
+    store = _SlowDeleteStore()
+    asyncio.get_running_loop().call_later(0.1, store.release.set)
+    with anyio.move_on_after(0.01) as scope:
+        await store.discard("uploads/x.pdf")
+        await anyio.sleep(5)  # where the scope's cancel lands
+    assert scope.cancelled_caught
+    assert store.deleted == ["uploads/x.pdf"]
+
+
+async def test_discard_logs_a_failed_delete_instead_of_raising(monkeypatch):
+    warnings = []
+    monkeypatch.setattr(object_store_module.logger, "bind", lambda **extra: SimpleNamespace(warning=warnings.append))
+    store = _SlowDeleteStore(fail=True)
+    store.release.set()
+
+    await store.discard("uploads/x.pdf")
+    await asyncio.sleep(0)
+
+    assert len(warnings) == 1
+
+
+# --- key_of ----------------------------------------------------------------------
+
+_UPLOAD = "uploads/0123456789abcdef0123456789abcdef.pdf"
+_OTHER = "uploads/fedcba9876543210fedcba9876543210.pdf"
+
+
+@pytest.mark.parametrize(
+    ("metadata", "expected"),
+    [
+        # The row's key, whatever its source says: a moved volume, another store.
+        ({"object_key": _UPLOAD, "source": "/old/mount/x.pdf"}, _UPLOAD),
+        ({"object_key": _UPLOAD}, _UPLOAD),
+        # A row written before keys were recorded: its source, read as a key.
+        ({"source": _OTHER}, _OTHER),
+        ({"object_key": None, "source": _OTHER}, _OTHER),
+        # An invalid key names nothing, and its source isn't read in its place.
+        ({"object_key": "../etc/passwd", "source": _OTHER}, None),
+        ({"object_key": 7, "source": _OTHER}, None),
+        ({"source": "/not/a/key"}, None),
+        ({}, None),
+        (None, None),
+    ],
+)
+def test_key_of_reads_the_object_key_then_the_source(metadata, expected):
+    assert _RecordingStore().key_of(metadata) == expected
+
+
+_P1_F1 = object_keys.original_key("p1", "f1", "0123456789abcdef0123456789abcdef", ".pdf")
+_P2_F1 = object_keys.original_key("p2", "f1", "0123456789abcdef0123456789abcdef", ".pdf")
+_P1_F2 = object_keys.original_key("p1", "f2", "0123456789abcdef0123456789abcdef", ".pdf")
+
+
+@pytest.mark.parametrize(
+    ("metadata", "expected"),
+    [
+        ({"object_key": _P1_F1}, _P1_F1),
+        ({"source": _P1_F1}, _P1_F1),
+        # Another file's original, whether named by the key or the source.
+        ({"object_key": _P2_F1}, None),
+        ({"object_key": _P1_F2}, None),
+        ({"source": _P1_F2}, None),
+        # Other prefixes carry no file to compare.
+        ({"object_key": _UPLOAD}, _UPLOAD),
+        ({"object_key": "legacy/report.pdf"}, "legacy/report.pdf"),
+    ],
+)
+def test_key_of_a_file_names_no_original_stored_for_another(metadata, expected):
+    store = _RecordingStore()
+    assert store.key_of(metadata, partition="p1", file_id="f1") == expected
+    # Without the file's identity, nothing is compared.
+    assert store.key_of(metadata) == metadata.get("object_key", metadata.get("source"))

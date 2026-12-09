@@ -1,4 +1,4 @@
-"""The claim benchmark (IDX_03 "Claiming", D14), as a test with its targets.
+"""The claim benchmark (IDX_03 "Claiming", D18), as a test with its targets.
 
 Runs only with ``CLAIM_BENCH_DSN`` set to a Postgres database it may fill: it
 seeds 100k jobs and starts 50 claimer processes, minutes of work. The harness
@@ -10,7 +10,9 @@ creates the database if needed and migrates it (``--migrate``). It lives under
 
 ``CLAIM_BENCH_OUT`` writes the JSON report to a file; ``CLAIM_BENCH_SIZES``,
 ``CLAIM_BENCH_LIMITS`` and ``CLAIM_BENCH_CLAIMERS`` override the defaults (10k
-and 100k queued, claims of 1 and 4, 50 claimers).
+and 100k queued, claims of 1 and 4, 50 claimers). ``CLAIM_BENCH_FENCES=none``
+seeds the jobs without their fences (the claim's slowest path) instead of as
+enqueue leaves them.
 """
 
 from __future__ import annotations
@@ -45,6 +47,8 @@ def test_claim_benchmark_meets_its_targets():
         os.environ.get("CLAIM_BENCH_LIMITS", "1,4"),
         "--claimers",
         os.environ.get("CLAIM_BENCH_CLAIMERS", "50"),
+        "--fences",
+        os.environ.get("CLAIM_BENCH_FENCES", "enqueue"),
     ]
     if os.environ.get("CLAIM_BENCH_OUT"):
         command += ["--out", os.environ["CLAIM_BENCH_OUT"]]

@@ -104,3 +104,10 @@ def test_metadata_file_url_is_removed_when_source_is_missing():
     link = _build({"_id": "42", "file_url": "https://attacker.example/file"})
 
     assert "file_url" not in link
+
+
+def test_the_store_key_is_not_handed_to_the_client():
+    # The server's handle on the file; a client gets it through file_url.
+    link = _build({"_id": "x", "source": "/data/originals/a/b/c.pdf", "object_key": "originals/a/b/c.pdf"})
+    assert "object_key" not in link["chunk"] and "object_key" not in link
+    assert link["chunk"]["source"] == "/data/originals/a/b/c.pdf"
