@@ -1,4 +1,4 @@
-"""Reproducible benchmark of the queue's claim (IDX_03 "Claiming", D14).
+"""Reproducible benchmark of the queue's claim (IDX_03 "Claiming", D18).
 
 Seeds a lane with N queued jobs spread over P partitions, R running jobs and a
 claim history (so partitions have turns), then measures ``claim_jobs``:
@@ -9,8 +9,13 @@ claim history (so partitions have turns), then measures ``claim_jobs``:
 
 Every claimed job is put back in the queue right after its claim (outside the
 timed call), so the queue keeps its size and its partitions keep their turns.
+
+Each queued job holds its file's fence, as enqueue leaves it, and gets it back
+when put back. ``--fences none`` seeds them without: every claim then creates
+the fence first, the path of a replacement whose fence was released, the
+claim's slowest.
 Each run checks that no ``(job, attempt)`` was claimed twice and that no claim
-raised (a deadlock would). Targets (decided 2026-12-03, D14): one claimer p95
+raised (a deadlock would). Targets (decided 2026-12-03, D18): one claimer p95
 under 20 ms at 10k and 100k queued; 50 claimers p95 under 250 ms.
 
     python tests/load/claim_benchmark.py --dsn postgresql://.../db --sizes 10000,100000
@@ -92,7 +97,7 @@ async def migrate(dsn: str) -> None:
     await store.shutdown()
 
 
-async def seed(dsn: str, *, queued: int, partitions: int, running: int, history: int) -> None:
+async def seed(dsn: str, *, queued: int, partitions: int, running: int, history: int, fences: bool = True) -> None:
     """A lane with ``queued`` jobs over ``partitions`` partitions, ``running`` running, and a claim history."""
     conn = await asyncpg.connect(dsn)
     try:
@@ -145,18 +150,58 @@ async def seed(dsn: str, *, queued: int, partitions: int, running: int, history:
             partitions,
             LANE,
         )
-        await conn.execute("ANALYZE jobs")
-        await conn.execute("ANALYZE partitions")
+        if fences:
+            # Enqueue takes the file's fence for its job (holder: the job), and
+            # a running job keeps it under its lease.
+            await conn.execute(
+                """
+                INSERT INTO file_fences (partition_name, file_id, holder_kind, holder_id, expires_at)
+                SELECT partition, file_id, 'index', id, COALESCE(lease_expires_at, now() + interval '1 day')
+                  FROM jobs
+                 WHERE partition LIKE 'bench-%' AND status IN ('QUEUED', 'SERIALIZING')
+                """
+            )
+        # VACUUM, not only ANALYZE: the deletes above leave the previous seed's
+        # rows dead, 100k of them after a 100k run, and every claim would read
+        # past them until autovacuum came by. A queue in use has no such mass.
+        for table in ("jobs", "file_fences", "partitions"):
+            await conn.execute(f"VACUUM ANALYZE {table}")
     finally:
         await conn.close()
 
 
-async def _put_back(conn: asyncpg.Connection, ids: list[str]) -> None:
-    """Return claimed jobs to the queue, fence before job as the claim locks them."""
+async def _put_back(conn: asyncpg.Connection, ids: list[str], *, fences: bool = True) -> None:
+    """Return claimed jobs to the queue, fence before job as the claim locks them.
+
+    With ``fences``, each job keeps its fence, as a queued job holds it;
+    without, the fence goes, as the seed left the job.
+    """
     if not ids:
         return
     async with conn.transaction():
-        await conn.execute("DELETE FROM file_fences WHERE holder_id = ANY($1::text[])", ids)
+        # By the fences' key, (partition, file), read from the jobs: holder_id
+        # has no index, and a scan of 100k fences per claim would load the
+        # database the claims are timed on.
+        if fences:
+            await conn.execute(
+                """
+                UPDATE file_fences f SET expires_at = now() + interval '1 day'
+                  FROM jobs j
+                 WHERE j.id = ANY($1::text[])
+                   AND f.partition_name = j.partition AND f.file_id = j.file_id AND f.holder_id = j.id
+                """,
+                ids,
+            )
+        else:
+            await conn.execute(
+                """
+                DELETE FROM file_fences f
+                 USING jobs j
+                 WHERE j.id = ANY($1::text[])
+                   AND f.partition_name = j.partition AND f.file_id = j.file_id AND f.holder_id = j.id
+                """,
+                ids,
+            )
         await conn.execute(
             """
             UPDATE jobs SET status = 'QUEUED', lease_owner = NULL, lease_expires_at = NULL, heartbeat_at = NULL
@@ -175,6 +220,7 @@ async def claim_loop(
     think_max: float,
     start_at: float | None,
     warmup: int = 0,
+    fences: bool = True,
 ) -> dict:
     """Claim ``claims`` times; returns the timings and every ``(job, attempt)`` claimed."""
     from services.persistence.job_repo import PgJobRepository
@@ -188,7 +234,7 @@ async def claim_loop(
     try:
         for _ in range(warmup):
             jobs = await repository.claim_jobs(lanes=[LANE], limit=limit, owner=owner, lease_seconds=90)
-            await _put_back(reset, [job.id for job in jobs])
+            await _put_back(reset, [job.id for job in jobs], fences=fences)
         if start_at is not None:
             await asyncio.sleep(max(0.0, start_at - time.time()))
         for _ in range(claims):
@@ -200,7 +246,7 @@ async def claim_loop(
                 continue
             timings.append((time.perf_counter() - started) * 1000)
             claimed.extend((job.id, job.attempt) for job in jobs)
-            await _put_back(reset, [job.id for job in jobs])
+            await _put_back(reset, [job.id for job in jobs], fences=fences)
             if think_max:
                 await asyncio.sleep(random.uniform(0, think_max))
     finally:
@@ -209,7 +255,7 @@ async def claim_loop(
     return {"timings": timings, "claimed": claimed, "errors": errors}
 
 
-def _concurrent(dsn: str, *, claimers: int, limit: int, claims: int, think_max: float) -> dict:
+def _concurrent(dsn: str, *, claimers: int, limit: int, claims: int, think_max: float, fences: bool) -> dict:
     start_at = time.time() + 5.0
     processes = [
         subprocess.Popen(
@@ -229,6 +275,8 @@ def _concurrent(dsn: str, *, claimers: int, limit: int, claims: int, think_max: 
                 str(think_max),
                 "--start-at",
                 str(start_at),
+                "--fences",
+                "enqueue" if fences else "none",
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -270,11 +318,20 @@ def run(args: argparse.Namespace) -> dict:
         "running": args.running,
         "history": args.history,
         "claimers": args.claimers,
+        "fences": args.fences,
         "runs": [],
     }
+    fences = args.fences == "enqueue"
     for size in [int(item) for item in args.sizes.split(",")]:
         asyncio.run(
-            seed(args.dsn, queued=size, partitions=args.partitions, running=args.running, history=args.history)
+            seed(
+                args.dsn,
+                queued=size,
+                partitions=args.partitions,
+                running=args.running,
+                history=args.history,
+                fences=fences,
+            )
         )
         for limit in [int(item) for item in args.limits.split(",")]:
             single = asyncio.run(
@@ -286,6 +343,7 @@ def run(args: argparse.Namespace) -> dict:
                     think_max=0.0,
                     start_at=None,
                     warmup=20,
+                    fences=fences,
                 )
             )
             report["runs"].append(
@@ -302,7 +360,12 @@ def run(args: argparse.Namespace) -> dict:
             )
             for think_max, label in ((0.0, "none"), (2.0, "0-2 s")):
                 result = _concurrent(
-                    args.dsn, claimers=args.claimers, limit=limit, claims=args.concurrent_claims, think_max=think_max
+                    args.dsn,
+                    claimers=args.claimers,
+                    limit=limit,
+                    claims=args.concurrent_claims,
+                    think_max=think_max,
+                    fences=fences,
                 )
                 report["runs"].append(
                     {
@@ -332,6 +395,12 @@ def main() -> None:
     full.add_argument("--claimers", type=int, default=50)
     full.add_argument("--single-claims", type=int, default=300)
     full.add_argument("--concurrent-claims", type=int, default=20)
+    full.add_argument(
+        "--fences",
+        choices=("enqueue", "none"),
+        default="enqueue",
+        help="queued jobs hold their fence (enqueue) or have none",
+    )
     full.add_argument("--out")
     full.add_argument("--migrate", action="store_true", help="create the database and run the migrations first")
     one = sub.add_parser("claimer")
@@ -341,7 +410,15 @@ def main() -> None:
     one.add_argument("--claims", type=int, required=True)
     one.add_argument("--think-max", type=float, default=0.0)
     one.add_argument("--start-at", type=float)
-    args = parser.parse_args(sys.argv[1:] if len(sys.argv) > 1 and sys.argv[1] in {"run", "claimer"} else ["run", *sys.argv[1:]])
+    one.add_argument(
+        "--fences",
+        choices=("enqueue", "none"),
+        default="enqueue",
+        help="queued jobs hold their fence (enqueue) or have none",
+    )
+    args = parser.parse_args(
+        sys.argv[1:] if len(sys.argv) > 1 and sys.argv[1] in {"run", "claimer"} else ["run", *sys.argv[1:]]
+    )
     if args.mode == "claimer":
         result = asyncio.run(
             claim_loop(
@@ -351,6 +428,7 @@ def main() -> None:
                 claims=args.claims,
                 think_max=args.think_max,
                 start_at=args.start_at,
+                fences=args.fences == "enqueue",
             )
         )
         print(json.dumps(result))
