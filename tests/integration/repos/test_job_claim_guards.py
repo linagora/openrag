@@ -248,3 +248,31 @@ async def test_claim_sees_a_fence_taken_after_it_started_under_a_repeatable_read
     fence = await postgres_store.file_fence_repo.get(partition=queued.partition, file_id=queued.file_id)
     assert (fence.kind, fence.holder_id) == (FileFenceKind.DELETE, "file-delete")
     assert await postgres_store.pool.fetchval("SELECT status FROM jobs WHERE id = $1", queued.id) == "QUEUED"
+
+
+async def test_a_claim_returns_what_the_worker_needs_to_run_the_job(postgres_store):
+    # The port (IDX_03B_SPEC section 8): a claim returns the job's id, attempt,
+    # partition, file id, user, payload and object key. Unlike enqueue's
+    # return, the payload is the job's arguments a worker runs it with.
+    user_id = await _create_user(postgres_store, file_quota=-1)
+    await postgres_store.partition_repo.create_partition("guard-payload")
+    submitted = IndexationJob(
+        partition="guard-payload",
+        file_id="payload-file",
+        filename="report.pdf",
+        user_id=user_id,
+        lane="cpu",
+        object_key="uploads/payload-file",
+        payload={"metadata": {"title": "Q3 report"}, "workspace_ids": ["w1"]},
+    )
+    queued = await postgres_store.job_repo.enqueue(submitted, default_quota=-1)
+
+    [claimed] = await postgres_store.job_repo.claim_jobs(
+        lanes=["cpu"], limit=1, owner="payload-worker", lease_seconds=90
+    )
+
+    assert (claimed.id, claimed.attempt) == (queued.id, 1)
+    assert (claimed.partition, claimed.file_id, claimed.user_id) == ("guard-payload", "payload-file", user_id)
+    assert (claimed.filename, claimed.object_key, claimed.lane) == ("report.pdf", "uploads/payload-file", "cpu")
+    assert claimed.payload == {"metadata": {"title": "Q3 report"}, "workspace_ids": ["w1"], "replace": False}
+    assert claimed.lease_owner == "payload-worker"
