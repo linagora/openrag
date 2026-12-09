@@ -143,12 +143,15 @@ def _source_preparer(request: Request) -> PrepareSources:
     """Builds the sources of one request: a ``file_url`` only for an original ``/static`` serves.
 
     Whether it does is read once per file and per request (:func:`_check_originals`),
-    for the answer's sources and its ``all_retrieved_sources`` alike.
+    for the answer's sources and its ``all_retrieved_sources`` alike, with
+    :data:`_ORIGINAL_CHECKS_IN_FLIGHT` slots for the whole request: a check the
+    first list gave up on holds its slot until its I/O ends.
     """
     served: dict[tuple[str, str], bool] = {}
+    slots = asyncio.Semaphore(_ORIGINAL_CHECKS_IN_FLIGHT)
 
     async def prepare(docs: list, web_results: list | None = None) -> list:
-        await _check_originals(request, docs, served)
+        await _check_originals(request, docs, served, slots)
         return __prepare_sources(request, docs, web_results, served)
 
     return prepare
@@ -162,14 +165,16 @@ def _file_of(metadata) -> tuple[str, str] | None:
     return None
 
 
-# Catalog reads and store checks in flight at once for one answer's sources.
+# Catalog reads and store checks in flight at once for one request's sources.
 _ORIGINAL_CHECKS_IN_FLIGHT = 8
 # How long the answer waits for them, once per source list: a check still
 # running then keeps its file's link, and the answer goes on.
 _ORIGINAL_CHECKS_DEADLINE_SECONDS = 1.0
 
 
-async def _check_originals(request: Request, docs: list, served: dict[tuple[str, str], bool]) -> None:
+async def _check_originals(
+    request: Request, docs: list, served: dict[tuple[str, str], bool], slots: asyncio.Semaphore
+) -> None:
     """Record in *served* whether ``/static`` serves the original of each file of *docs* not yet checked.
 
     Read as ``/static`` reads it, from the file's catalog row
@@ -188,7 +193,6 @@ async def _check_originals(request: Request, docs: list, served: dict[tuple[str,
     except HTTPException:  # a 503 from a degraded container: the links stay as they were
         served.update(dict.fromkeys(files, True))
         return
-    slots = asyncio.Semaphore(_ORIGINAL_CHECKS_IN_FLIGHT)
 
     async def served_from_catalog(partition: str, file_id: str) -> bool:
         async with slots:

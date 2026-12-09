@@ -179,7 +179,11 @@ def _doc(file_id: str, **metadata):
 
 
 async def _links(request, docs) -> dict:
-    return {link["chunk"]["file_id"]: link.get("file_url") for link in await chat._source_preparer(request)(docs, [])}
+    return _links_of(await chat._source_preparer(request)(docs, []))
+
+
+def _links_of(links: list) -> dict:
+    return {link["chunk"]["file_id"]: link.get("file_url") for link in links}
 
 
 async def test_a_source_s_file_url_follows_its_catalog_row_not_its_chunk(tmp_path):
@@ -330,3 +334,37 @@ async def test_a_stalled_check_doesn_t_hold_the_answer_back(async_client_factory
     # Checked once in the request, and the stalled lookup was given up.
     assert catalog.reads == [("p", "a")]
     await asyncio.wait_for(catalog.cancelled.wait(), timeout=5)
+
+
+class _UnwindingCatalog:
+    """A lookup that, once cancelled, still finishes its I/O before it unwinds, as the filesystem store does."""
+
+    def __init__(self) -> None:
+        self.reads, self.release = [], asyncio.Event()
+
+    async def get_file_metadata(self, file_id, partition):
+        self.reads.append((partition, file_id))
+        try:
+            await self.release.wait()
+        except asyncio.CancelledError:
+            await self.release.wait()
+            raise
+        return None
+
+
+async def test_the_checks_in_flight_are_capped_for_the_whole_request(monkeypatch, tmp_path):
+    from services.storage.fs_object_store import FsObjectStore
+
+    monkeypatch.setattr(chat, "_ORIGINAL_CHECKS_IN_FLIGHT", 1)
+    monkeypatch.setattr(chat, "_ORIGINAL_CHECKS_DEADLINE_SECONDS", 0.05)
+    catalog = _UnwindingCatalog()
+    prepare = chat._source_preparer(_request(FsObjectStore(tmp_path / "data"), catalog))
+
+    await prepare([_doc("a", source="a.pdf")], [])
+    # The retrieved sources' check waits for the slot the answer's late check still holds.
+    links = _links_of(await prepare([_doc("b", source="b.pdf")], []))
+
+    assert catalog.reads == [("p", "a")]
+    assert links == {"b": "https://host/download_source/chunk-b"}
+    catalog.release.set()
+    await asyncio.sleep(0.01)  # the given-up checks unwind before the loop closes
