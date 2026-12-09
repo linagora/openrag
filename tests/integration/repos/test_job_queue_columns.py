@@ -21,7 +21,7 @@ from .test_similarity_threshold_migration import _alembic_config
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")]
 
 PREVIOUS = "9ed228e7ea17"
-REVISION = "d9f1c27b5e40"
+REVISION = "a9e3b2c4d5f6"
 
 
 @pytest_asyncio.fixture(loop_scope="session")
@@ -75,6 +75,8 @@ async def test_upgrade_downgrade_upgrade_preserves_ray_jobs(migration_database):
         assert "QUEUED" in indexes["ix_jobs_queue_claim"]
         assert "lane IS NOT NULL" in indexes["ix_jobs_queue_claim"]
         assert "lane IS NOT NULL" in indexes["ix_jobs_queue_running_user"]
+        assert "(lane, user_id, priority DESC, created_at, id)" in indexes["ix_jobs_queue_user_claim"]
+        assert "QUEUED" in indexes["ix_jobs_queue_user_claim"]
         options = await conn.fetchval("SELECT reloptions FROM pg_class WHERE oid = 'jobs'::regclass")
         assert {"fillfactor=80", "autovacuum_vacuum_scale_factor=0.01"} <= set(options)
 
@@ -130,7 +132,11 @@ async def test_upgrade_after_metadata_created_columns_and_indexes(migration_data
     conn = await asyncpg.connect(dsn)
     try:
         indexes_before = await _queue_indexes(conn)
-        assert set(indexes_before) == {"ix_jobs_queue_claim", "ix_jobs_queue_running_user"}
+        assert set(indexes_before) == {
+            "ix_jobs_queue_claim",
+            "ix_jobs_queue_running_user",
+            "ix_jobs_queue_user_claim",
+        }
         await conn.execute(
             "INSERT INTO jobs (id, partition, status, lane) VALUES ('existing', 'default', 'QUEUED', 'cpu')"
         )
