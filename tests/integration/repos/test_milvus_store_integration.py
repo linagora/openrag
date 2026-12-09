@@ -594,7 +594,7 @@ class TestQueueAttemptVectors:
         common = {"partition": "p1", "file_id": "file-1", "job_id": "job-1"}
 
         # Attempt 2 starts by removing what earlier attempts left, then writes.
-        await remove_earlier_attempt_vectors(store, **common, attempt=2)
+        await remove_earlier_attempt_vectors(store, **common, attempt=2, indexed_by_job=None)
         await store.upsert([attempt_chunk("a2", 0.4, 2), attempt_chunk("b2", 0.5, 2)], vector_field=_FIELD)
         # Attempt 1, cut off but still alive, cleans up its own late insert:
         # never attempt 2's chunks (I3).

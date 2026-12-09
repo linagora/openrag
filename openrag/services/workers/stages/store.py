@@ -58,9 +58,24 @@ async def remove_attempt_vectors(
 
 
 async def remove_earlier_attempt_vectors(
-    vector_store: VectorStore, *, partition: str, file_id: str, job_id: str, attempt: int
+    vector_store: VectorStore,
+    *,
+    partition: str,
+    file_id: str,
+    job_id: str,
+    attempt: int,
+    indexed_by_job: str | None,
 ) -> int:
-    """Remove what earlier attempts of a job left, before this attempt writes (section 4)."""
+    """Remove what earlier attempts of a job left, before this attempt writes (section 4).
+
+    ``indexed_by_job`` is the file's catalog row's (``get_indexed_by_job``).
+    When it names this job, an earlier attempt committed: its chunks are the
+    file's vectors, and this attempt only finishes what follows the commit
+    (R8, P10). Removing them would leave the file in the catalog with nothing
+    for search to find, so nothing is removed.
+    """
+    if indexed_by_job == str(job_id):
+        return 0
     return await vector_store.delete_by_filter(
         earlier_attempts_vector_filter(partition=partition, file_id=file_id, job_id=job_id, attempt=attempt)
     )

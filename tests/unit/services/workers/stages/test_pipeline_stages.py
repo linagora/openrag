@@ -814,7 +814,7 @@ async def test_attempt_cleanup_removes_only_its_own_or_earlier_attempts():
     common = {"partition": "p", "file_id": "f", "job_id": "job-1", "attempt": 3}
 
     assert await remove_attempt_vectors(store, **common) == 2
-    assert await remove_earlier_attempt_vectors(store, **common) == 2
+    assert await remove_earlier_attempt_vectors(store, **common, indexed_by_job=None) == 2
 
     owner = {"partition": "p", "file_id": "f", "_openrag_indexing_task_id": "job-1"}
     assert filters == [
@@ -823,6 +823,33 @@ async def test_attempt_cleanup_removes_only_its_own_or_earlier_attempts():
     ]
     with pytest.raises(ValueError):
         await remove_attempt_vectors(store, **{**common, "attempt": 0})
+
+
+@pytest.mark.asyncio
+async def test_a_retry_of_a_committed_job_keeps_the_committed_vectors():
+    """R8, P10: an earlier attempt committed, so its chunks are the file's vectors."""
+    store = FakeVectorStore(count=2)
+    filters: list[dict] = []
+
+    async def record(found: dict) -> int:
+        filters.append(found)
+        return 2
+
+    store.delete_by_filter = record
+    common = {"partition": "p", "file_id": "f", "job_id": "job-1", "attempt": 2}
+
+    assert await remove_earlier_attempt_vectors(store, **common, indexed_by_job="job-1") == 0
+    assert filters == []
+    # Another job's commit (a replace) leaves this job's earlier chunks to remove.
+    assert await remove_earlier_attempt_vectors(store, **common, indexed_by_job="job-0") == 2
+    assert filters == [
+        {
+            "partition": "p",
+            "file_id": "f",
+            "_openrag_indexing_task_id": "job-1",
+            "expr": "_openrag_indexing_attempt < 2",
+        }
+    ]
 
 
 @pytest.mark.asyncio

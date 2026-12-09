@@ -40,7 +40,14 @@ from core.models.stage_progress import (
 )
 from core.models.user import FileSlotGrant
 from core.observability.metric_specs import STAGE_VALUES
-from core.ports.job_repo import JobListSnapshot, JobRepository, QueueCallback, QueueFailOutcome, QueueSweepResult
+from core.ports.job_repo import (
+    JobListSnapshot,
+    JobRepository,
+    QueueCallback,
+    QueueFailOutcome,
+    QueueSettleOutcome,
+    QueueSweepResult,
+)
 from core.utils.exceptions import AuthError, ConflictError, OpenRAGError
 from core.utils.failure_kind import CANCELLED as CANCELLED_CODE
 from core.utils.failure_kind import DELETED as DELETED_CODE
@@ -983,6 +990,25 @@ class PgJobRepository(JobRepository):
             )
         )
 
+    @staticmethod
+    async def _deleting(connection: asyncpg.Connection, partition: str, file_id: str | None) -> bool:
+        """Whether a delete holds the file's fence: it took the file over from its jobs (I4, T12).
+
+        The one exception to I8 (D19): a committed job whose file is being
+        deleted ends ``CANCELLED`` with ``deleted``. Put back in the queue, it
+        would lose the delete's cancel and, once the delete removed the
+        catalog row, index the deleted file again from scratch.
+        """
+        if file_id is None:
+            return False
+        return bool(
+            await connection.fetchval(
+                "SELECT 1 FROM file_fences WHERE partition_name = $1 AND file_id = $2 AND holder_kind = 'delete'",
+                partition,
+                file_id,
+            )
+        )
+
     async def _end_job(
         self,
         connection: asyncpg.Connection,
@@ -1042,17 +1068,31 @@ class PgJobRepository(JobRepository):
         attempt: int,
         owner: str,
         status: Literal[DocumentStatus.COMPLETED, DocumentStatus.CANCELLED],
-    ) -> bool:
+    ) -> QueueSettleOutcome:
         if status not in (DocumentStatus.COMPLETED, DocumentStatus.CANCELLED):
             raise ValueError("settle_job ends an attempt COMPLETED or CANCELLED; failures go through fail_job.")
         completed = status is DocumentStatus.COMPLETED
         async with self.pool.acquire() as connection, connection.transaction():
             located = await self._lock_queue_file(connection, job_id)
             if located is None:
-                return False
+                return "stale"
+            code = None if completed else CANCELLED_CODE
             if not completed and await self._committed_by(connection, located["partition"], located["file_id"], job_id):
-                # A committed job ends COMPLETED, never CANCELLED (I8, I6).
-                return False
+                if not await self._deleting(connection, located["partition"], located["file_id"]):
+                    # A committed job ends COMPLETED, never CANCELLED (I8, I6):
+                    # the worker still owns it and finishes it. Checked under
+                    # the token, so a stale attempt still reads "stale".
+                    live = await connection.fetchval(
+                        """
+                        SELECT 1 FROM jobs
+                         WHERE id = $1 AND attempt = $2 AND lease_owner = $3 AND status = 'SERIALIZING'
+                        """,
+                        job_id,
+                        attempt,
+                        owner,
+                    )
+                    return "committed" if live else "stale"
+                code = DELETED_CODE
             row = await self._end_job(
                 connection,
                 job_id=job_id,
@@ -1060,11 +1100,11 @@ class PgJobRepository(JobRepository):
                 # A completed job leaves no failure behind; T6 may have written one.
                 error=None,
                 error_reason=None,
-                error_code=None if completed else CANCELLED_CODE,
+                error_code=code,
                 charge=False,
                 token_guard=(attempt, owner),
             )
-            return row is not None
+            return "settled" if row is not None else "stale"
 
     async def fail_job(
         self,
@@ -1110,6 +1150,11 @@ class PgJobRepository(JobRepository):
 
             now: datetime = row["now"]
             if await self._committed_by(connection, located["partition"], located["file_id"], job_id):
+                if await self._deleting(connection, located["partition"], located["file_id"]):
+                    # The file is being deleted (D19): the delete removes what
+                    # the job wrote, and the job must not come back to redo it.
+                    await end(DocumentStatus.CANCELLED, DELETED_CODE, charge=False)
+                    return "cancelled"
                 # The commit is the point of no return (I8, P10): whatever its
                 # kind, a failure after it waits with the dependency delay,
                 # uncharged and with no budget, and a cancel is a no-op (I6).
@@ -1250,16 +1295,18 @@ class PgJobRepository(JobRepository):
             )
             if row is None:
                 return False
-            if row["cancel_requested"] and not await self._committed_by(
-                connection, located["partition"], located["file_id"], job_id
-            ):
+            committed = await self._committed_by(connection, located["partition"], located["file_id"], job_id)
+            deleted = committed and await self._deleting(connection, located["partition"], located["file_id"])
+            if (row["cancel_requested"] and not committed) or deleted:
+                # A cancel before the commit, or a delete of the committed file
+                # (D19): nothing else would settle the job.
                 await self._end_job(
                     connection,
                     job_id=job_id,
                     status=DocumentStatus.CANCELLED,
                     error=None,
                     error_reason=None,
-                    error_code=CANCELLED_CODE,
+                    error_code=DELETED_CODE if deleted else CANCELLED_CODE,
                     charge=False,
                     token_guard=(attempt, owner),
                 )
@@ -1467,6 +1514,11 @@ class PgJobRepository(JobRepository):
         if not partition_gone and await self._committed_by(
             connection, candidate["partition"], candidate["file_id"], row["id"]
         ):
+            if await self._deleting(connection, candidate["partition"], candidate["file_id"]):
+                # Its file is being deleted (D19): ended, not put back to
+                # index the deleted file again once the catalog row is gone.
+                await end(DocumentStatus.CANCELLED, DELETED_CODE, charge=False)
+                return "cancelled"
             # A committed job is never charged nor poisoned, solo or not, and a
             # cancel after its commit is a no-op (I8); the next attempt finishes
             # what is left (R8). A shared crash goes back at once, as T8 does;

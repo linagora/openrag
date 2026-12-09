@@ -158,8 +158,11 @@ async def test_complete_releases_fence_unconsumed_slot_and_content_claim(postgre
     [running] = await _claim(postgres_store)
     assert await _reservations(postgres_store, job.user_id) == 1
 
-    assert await postgres_store.job_repo.settle_job(
-        job_id=job.id, attempt=running.attempt, owner="worker-a", status=DocumentStatus.COMPLETED
+    assert (
+        await postgres_store.job_repo.settle_job(
+            job_id=job.id, attempt=running.attempt, owner="worker-a", status=DocumentStatus.COMPLETED
+        )
+        == "settled"
     )
 
     row = await _row(postgres_store, job.id)
@@ -174,8 +177,11 @@ async def test_commit_consumes_the_slot_and_records_its_job(postgres_store, subm
     [running] = await _claim(postgres_store)
 
     assert await _commit(postgres_store, running)
-    assert await postgres_store.job_repo.settle_job(
-        job_id=job.id, attempt=running.attempt, owner="worker-a", status=DocumentStatus.COMPLETED
+    assert (
+        await postgres_store.job_repo.settle_job(
+            job_id=job.id, attempt=running.attempt, owner="worker-a", status=DocumentStatus.COMPLETED
+        )
+        == "settled"
     )
 
     assert await postgres_store.document_repo.get_indexed_by_job(job.file_id, PARTITION) == job.id
@@ -188,8 +194,11 @@ async def test_settle_with_a_stale_token_changes_nothing(postgres_store, submiss
     [running] = await _claim(postgres_store)
 
     for attempt, owner in ((running.attempt + 1, "worker-a"), (running.attempt, "worker-b")):
-        assert not await postgres_store.job_repo.settle_job(
-            job_id=job.id, attempt=attempt, owner=owner, status=DocumentStatus.COMPLETED
+        assert (
+            await postgres_store.job_repo.settle_job(
+                job_id=job.id, attempt=attempt, owner=owner, status=DocumentStatus.COMPLETED
+            )
+            == "stale"
         )
         assert (
             await _fail(
@@ -207,8 +216,11 @@ async def test_settle_cancelled_clears_the_callback_token(postgres_store, submis
     job = await _enqueue(postgres_store, submission, callback=True)
     [running] = await _claim(postgres_store)
 
-    assert await postgres_store.job_repo.settle_job(
-        job_id=job.id, attempt=running.attempt, owner="worker-a", status=DocumentStatus.CANCELLED
+    assert (
+        await postgres_store.job_repo.settle_job(
+            job_id=job.id, attempt=running.attempt, owner="worker-a", status=DocumentStatus.CANCELLED
+        )
+        == "settled"
     )
 
     row = await _row(postgres_store, job.id)
@@ -236,8 +248,11 @@ async def test_r2_a_stale_attempt_commits_heartbeats_and_settles_nothing(postgre
     assert fresh.attempt == slow.attempt + 1
 
     assert await _commit(postgres_store, fresh)
-    assert await postgres_store.job_repo.settle_job(
-        job_id=job.id, attempt=fresh.attempt, owner="fresh-worker", status=DocumentStatus.COMPLETED
+    assert (
+        await postgres_store.job_repo.settle_job(
+            job_id=job.id, attempt=fresh.attempt, owner="fresh-worker", status=DocumentStatus.COMPLETED
+        )
+        == "settled"
     )
 
     with pytest.raises(FileFenceLostError):
@@ -253,8 +268,11 @@ async def test_r2_a_stale_attempt_commits_heartbeats_and_settles_nothing(postgre
         claims=[(job.id, slow.attempt)], owner="slow-worker", lease_seconds=90
     )
     assert renewed == {}
-    assert not await postgres_store.job_repo.settle_job(
-        job_id=job.id, attempt=slow.attempt, owner="slow-worker", status=DocumentStatus.COMPLETED
+    assert (
+        await postgres_store.job_repo.settle_job(
+            job_id=job.id, attempt=slow.attempt, owner="slow-worker", status=DocumentStatus.COMPLETED
+        )
+        == "stale"
     )
     assert await _fail(postgres_store, slow, RuntimeError("late")) == "stale"
     row = await _row(postgres_store, job.id)
@@ -296,8 +314,11 @@ async def test_r8_a_retried_attempt_finds_its_own_commit_and_settles(postgres_st
 
     [second] = await _claim(postgres_store, owner="worker-b")
     assert await postgres_store.document_repo.get_indexed_by_job(job.file_id, PARTITION) == job.id
-    assert await postgres_store.job_repo.settle_job(
-        job_id=job.id, attempt=second.attempt, owner="worker-b", status=DocumentStatus.COMPLETED
+    assert (
+        await postgres_store.job_repo.settle_job(
+            job_id=job.id, attempt=second.attempt, owner="worker-b", status=DocumentStatus.COMPLETED
+        )
+        == "settled"
     )
 
     row = await _row(postgres_store, job.id)
@@ -328,8 +349,11 @@ async def test_r14_a_settle_that_dies_before_its_commit_leaves_the_job_running(p
     await _expire(postgres_store, job.id)
     await _sweep(postgres_store)
     [second] = await _claim(postgres_store)
-    assert await repository.settle_job(
-        job_id=job.id, attempt=second.attempt, owner="worker-a", status=DocumentStatus.COMPLETED
+    assert (
+        await repository.settle_job(
+            job_id=job.id, attempt=second.attempt, owner="worker-a", status=DocumentStatus.COMPLETED
+        )
+        == "settled"
     )
     assert await _fence_holder(postgres_store, job.file_id) is None
 
@@ -418,8 +442,11 @@ async def test_r12b_r12c_a_shared_crash_sends_every_job_back_solo(postgres_store
             await _expire(postgres_store, bad)
             await _sweep(postgres_store)
         else:
-            assert await postgres_store.job_repo.settle_job(
-                job_id=one.id, attempt=one.attempt, owner="solo-worker", status=DocumentStatus.COMPLETED
+            assert (
+                await postgres_store.job_repo.settle_job(
+                    job_id=one.id, attempt=one.attempt, owner="solo-worker", status=DocumentStatus.COMPLETED
+                )
+                == "settled"
             )
             settled.add(one.id)
     bad_row = await _row(postgres_store, bad)
@@ -453,8 +480,11 @@ async def test_r9_heartbeat_and_sweeper_at_the_lease_boundary(postgres_store, su
         row = await _row(postgres_store, job.id)
         if job.id in heartbeat:
             assert (row["status"], row["lease_owner"]) == ("SERIALIZING", "worker-a")
-            assert await postgres_store.job_repo.settle_job(
-                job_id=job.id, attempt=running.attempt, owner="worker-a", status=DocumentStatus.COMPLETED
+            assert (
+                await postgres_store.job_repo.settle_job(
+                    job_id=job.id, attempt=running.attempt, owner="worker-a", status=DocumentStatus.COMPLETED
+                )
+                == "settled"
             )
         else:
             assert row["status"] in {"QUEUED", "SERIALIZING"}
@@ -663,8 +693,11 @@ async def test_r25_ten_dependency_failures_then_success(postgres_store, submissi
             delay,
         )
     [last] = await _claim(postgres_store)
-    assert await postgres_store.job_repo.settle_job(
-        job_id=job.id, attempt=last.attempt, owner="worker-a", status=DocumentStatus.COMPLETED
+    assert (
+        await postgres_store.job_repo.settle_job(
+            job_id=job.id, attempt=last.attempt, owner="worker-a", status=DocumentStatus.COMPLETED
+        )
+        == "settled"
     )
     row = await _row(postgres_store, job.id)
     assert (row["status"], row["failures"], row["attempt"], row["error_code"]) == ("COMPLETED", 0, 11, None)
@@ -781,8 +814,11 @@ async def test_r24_a_sender_that_died_before_its_send_loses_its_token_after_an_h
     """R24: the sweeper clears the token; no callback is sent twice."""
     job = await _enqueue(postgres_store, submission, callback=True)
     [running] = await _claim(postgres_store)
-    assert await postgres_store.job_repo.settle_job(
-        job_id=job.id, attempt=running.attempt, owner="worker-a", status=DocumentStatus.COMPLETED
+    assert (
+        await postgres_store.job_repo.settle_job(
+            job_id=job.id, attempt=running.attempt, owner="worker-a", status=DocumentStatus.COMPLETED
+        )
+        == "settled"
     )
     sender = _Sender()
     sweeper = QueueSweeper(postgres_store.job_repo, callback_sender=sender)
@@ -960,8 +996,11 @@ async def test_r17b_a_stream_of_newcomers_does_not_starve_a_batch(postgres_store
         await _partitions(postgres_store, name)
         await _partition_job(postgres_store, submission, name, 0)
         finished = running.pop(0)  # the oldest running job settles
-        assert await postgres_store.job_repo.settle_job(
-            job_id=finished.id, attempt=finished.attempt, owner="worker-a", status=DocumentStatus.COMPLETED
+        assert (
+            await postgres_store.job_repo.settle_job(
+                job_id=finished.id, attempt=finished.attempt, owner="worker-a", status=DocumentStatus.COMPLETED
+            )
+            == "settled"
         )
         [claimed] = await _claim(postgres_store)
         order.append("pa" if claimed.partition == "pa" else "new")
@@ -1065,8 +1104,11 @@ async def test_r32_a_committed_job_survives_every_kind_of_failure(postgres_store
     await _make_due(postgres_store, job.id)
     [last] = await _claim(postgres_store)
     assert await postgres_store.document_repo.get_indexed_by_job(job.file_id, PARTITION) == job.id
-    assert await postgres_store.job_repo.settle_job(
-        job_id=job.id, attempt=last.attempt, owner="worker-a", status=DocumentStatus.COMPLETED
+    assert (
+        await postgres_store.job_repo.settle_job(
+            job_id=job.id, attempt=last.attempt, owner="worker-a", status=DocumentStatus.COMPLETED
+        )
+        == "settled"
     )
     sender = _Sender()
     assert await send_queue_callback(postgres_store.job_repo, job.id, sender)
@@ -1117,8 +1159,11 @@ async def test_a_committed_job_is_not_cancelled(postgres_store, submission):
         await postgres_store.pool.execute("UPDATE jobs SET cancel_requested = true WHERE id = $1", job.id)
 
     await cancel_after_the_commit()
-    assert not await postgres_store.job_repo.settle_job(
-        job_id=job.id, attempt=running.attempt, owner="worker-a", status=DocumentStatus.CANCELLED
+    assert (
+        await postgres_store.job_repo.settle_job(
+            job_id=job.id, attempt=running.attempt, owner="worker-a", status=DocumentStatus.CANCELLED
+        )
+        == "committed"
     )
     assert await _fail(postgres_store, running, FileFenceLostError(job.file_id, PARTITION)) == "requeued"
     assert not (await _row(postgres_store, job.id))["cancel_requested"]
@@ -1141,10 +1186,85 @@ async def test_a_committed_job_is_not_cancelled(postgres_store, submission):
     await _make_due(postgres_store, job.id)
     [again] = await _claim(postgres_store)
     assert again.id == job.id
-    assert await postgres_store.job_repo.settle_job(
-        job_id=job.id, attempt=again.attempt, owner="worker-a", status=DocumentStatus.COMPLETED
+    assert (
+        await postgres_store.job_repo.settle_job(
+            job_id=job.id, attempt=again.attempt, owner="worker-a", status=DocumentStatus.COMPLETED
+        )
+        == "settled"
     )
     assert (await _row(postgres_store, job.id))["status"] == "COMPLETED"
+
+
+async def _delete_takes_the_file(store, job: IndexationJob) -> None:
+    """What a file delete does to a running job (T12): flag it and take its fence over."""
+    async with store.pool.acquire() as connection, connection.transaction():
+        await connection.execute("UPDATE jobs SET cancel_requested = true WHERE id = $1", job.id)
+        await connection.execute(
+            """
+            UPDATE file_fences SET holder_kind = 'delete', holder_id = 'file-delete'
+             WHERE partition_name = $1 AND file_id = $2
+            """,
+            job.partition,
+            job.file_id,
+        )
+
+
+@pytest.mark.parametrize("path", ["fail", "give_back", "sweep", "settle"])
+async def test_a_committed_job_whose_file_is_being_deleted_ends_cancelled(postgres_store, submission, path):
+    """D19: a delete after the commit wins over I8.
+
+    Put back in the queue with the delete's cancel dropped, the job would be
+    claimed once the delete removed the catalog row, miss its commit, and
+    index the deleted file again. Each path that would put it back ends it
+    CANCELLED with ``deleted`` instead, records its vector removal, and leaves
+    the delete's fence alone.
+    """
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    assert await _commit(postgres_store, running)
+    await _delete_takes_the_file(postgres_store, running)
+
+    if path == "fail":
+        assert await _fail(postgres_store, running, ConnectionResetError("post-commit step")) == "cancelled"
+    elif path == "give_back":
+        assert await postgres_store.job_repo.give_back_job(job_id=job.id, attempt=running.attempt, owner="worker-a")
+    elif path == "sweep":
+        await _expire(postgres_store, job.id)
+        result = await _sweep(postgres_store)
+        assert (result.cancelled, result.committed) == (1, 0)
+    else:
+        assert (
+            await postgres_store.job_repo.settle_job(
+                job_id=job.id, attempt=running.attempt, owner="worker-a", status=DocumentStatus.CANCELLED
+            )
+            == "settled"
+        )
+
+    row = await _row(postgres_store, job.id)
+    assert (row["status"], row["error_code"]) == ("CANCELLED", "deleted")
+    assert await postgres_store.pool.fetchval("SELECT vector_removal_pending FROM jobs WHERE id = $1", job.id)
+    assert await _fence_holder(postgres_store, job.file_id) == "file-delete"
+    assert await _claim(postgres_store) == []
+
+
+async def test_a_cancel_of_a_committed_job_tells_the_worker_it_still_owns_it(postgres_store, submission):
+    """A committed job's cancel is a no-op (I6): ``committed``, not ``stale``, and only for the live token."""
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    assert await _commit(postgres_store, running)
+    await postgres_store.pool.execute("UPDATE jobs SET cancel_requested = true WHERE id = $1", job.id)
+
+    settle = postgres_store.job_repo.settle_job
+    assert await settle(job_id=job.id, attempt=running.attempt, owner="worker-b", status=DocumentStatus.CANCELLED) == (
+        "stale"
+    )
+    assert await settle(job_id=job.id, attempt=running.attempt, owner="worker-a", status=DocumentStatus.CANCELLED) == (
+        "committed"
+    )
+    assert (await _row(postgres_store, job.id))["status"] == "SERIALIZING"
+    assert await settle(job_id=job.id, attempt=running.attempt, owner="worker-a", status=DocumentStatus.COMPLETED) == (
+        "settled"
+    )
 
 
 # --- Solo runs, explicitly (section 1) ---------------------------------------
@@ -1258,8 +1378,14 @@ async def test_only_a_job_that_ran_and_did_not_complete_records_a_removal(postgr
     claimed = {job.id: job for job in await _claim(postgres_store, limit=2)}
 
     assert await _fail(postgres_store, claimed[failed.id], ValueError("bad file")) == "failed"
-    assert await postgres_store.job_repo.settle_job(
-        job_id=completed.id, attempt=claimed[completed.id].attempt, owner="worker-a", status=DocumentStatus.COMPLETED
+    assert (
+        await postgres_store.job_repo.settle_job(
+            job_id=completed.id,
+            attempt=claimed[completed.id].attempt,
+            owner="worker-a",
+            status=DocumentStatus.COMPLETED,
+        )
+        == "settled"
     )
 
     assert await _pending_removal(postgres_store, failed.id)
@@ -1297,7 +1423,7 @@ async def test_concurrent_settles_in_one_partition_all_succeed(postgres_store, s
         )
     )
 
-    assert results == [True] * len(claimed)
+    assert results == ["settled"] * len(claimed)
 
 
 async def test_the_sweeper_reclaims_while_another_file_of_the_partition_is_busy(postgres_store, submission):
