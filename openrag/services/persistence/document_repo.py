@@ -24,21 +24,31 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Collection, Iterable, Mapping
+import os
+from collections.abc import Callable, Collection, Mapping
 from typing import TYPE_CHECKING, Any
 
 from core.config.model_endpoints import DEFAULT_ENDPOINT_ALIAS, embedder_fingerprint
 from core.models.catalog import INDEXING_CONTENT_CLAIM_TOKEN_PREFIX, DocumentRecord, DocumentStatus
 from core.ports.document_repo import ContentClaimLease, DocumentRepository, IndexedCorpusState
 from core.utils.consts import is_reserved_partition_name
-from core.utils.exceptions import ConflictError, FileFenceLostError, OpenRAGError, ValidationError
+from core.utils.exceptions import (
+    CatalogWriteNotStartedError,
+    ConflictError,
+    FileFenceLostError,
+    OpenRAGError,
+    ValidationError,
+)
 from core.utils.logging import get_logger
+from core.utils.object_keys import absolute_source
 from services.persistence.file_count import decrement_file_counts
+from services.persistence.schema import KEYLESS_RELATIVE_SOURCE
 
 if TYPE_CHECKING:
     from datetime import datetime
 
     import asyncpg
+from core.observability.file_fence_metrics import record_file_fence_commit_refused
 
 # Note on JSON: ``ConnectionManager.initialize`` registers a json/jsonb codec
 # on every connection, so reading a JSON column yields a Python dict and
@@ -58,6 +68,27 @@ _LOCK_EMBEDDER_ENDPOINT_SQL = """
     WHERE model_type = 'embedder' AND (name = $1 OR ($1 = $2 AND is_default))
     FOR SHARE
     """
+
+
+class _BeforeTheWrite:
+    """Enter what a write needs before its transaction begins (a connection, the BEGIN).
+
+    A failure to enter it raises :class:`CatalogWriteNotStartedError` from the
+    error, since nothing is written yet. Leaving it is left to the wrapped
+    context: the COMMIT, a rollback, the release of the connection.
+    """
+
+    def __init__(self, context: Any) -> None:
+        self._context = context
+
+    async def __aenter__(self) -> Any:
+        try:
+            return await self._context.__aenter__()
+        except Exception as exc:
+            raise CatalogWriteNotStartedError("The catalog could not be reached to begin the write.") from exc
+
+    async def __aexit__(self, *exc_info: Any) -> Any:
+        return await self._context.__aexit__(*exc_info)
 
 
 async def _require_file_fence(conn: asyncpg.Connection, partition: str, file_id: str, holder_id: str) -> None:
@@ -86,6 +117,7 @@ async def _require_file_fence(conn: asyncpg.Connection, partition: str, file_id:
         holder_id,
     )
     if not held:
+        record_file_fence_commit_refused()
         raise FileFenceLostError(file_id, partition)
 
 
@@ -163,14 +195,17 @@ async def _refuse_if_embedder_changed(
         )
 
 
-async def fetch_partition_sources(executor: asyncpg.Pool | asyncpg.Connection, partition: str) -> list[str]:
-    """The distinct ``source`` paths of a partition's files, read on ``executor``."""
+async def fetch_partition_originals(
+    executor: asyncpg.Pool | asyncpg.Connection, partition: str
+) -> list[dict[str, str | None]]:
+    """The distinct ``object_key`` and ``source`` pairs of a partition's files, read on ``executor``."""
     rows = await executor.fetch(
-        "SELECT DISTINCT file_metadata ->> 'source' AS source FROM files "
-        "WHERE partition_name = $1 AND file_metadata ->> 'source' IS NOT NULL",
+        "SELECT DISTINCT file_metadata ->> 'object_key' AS object_key, file_metadata ->> 'source' AS source "
+        "FROM files WHERE partition_name = $1 "
+        "AND (file_metadata ->> 'object_key' IS NOT NULL OR file_metadata ->> 'source' IS NOT NULL)",
         partition,
     )
-    return [row["source"] for row in rows]
+    return [{"object_key": row["object_key"], "source": row["source"]} for row in rows]
 
 
 class PgDocumentRepository(DocumentRepository):
@@ -505,20 +540,41 @@ class PgDocumentRepository(DocumentRepository):
             "indexed_at": indexed_at.isoformat() if indexed_at else None,
         }
 
-    async def referenced_sources(self, sources: Iterable[str]) -> set[str]:
-        wanted = sorted({source for source in sources if source})
-        if not wanted:
+    async def referenced_object_keys(self, sources_by_key: Mapping[str, str]) -> set[str]:
+        keys = sorted(key for key in sources_by_key if key)
+        if not keys:
             return set()
-        # Matches the ``ix_files_source`` expression, so the lookup is an index scan.
+        key_by_source = {source: key for key, source in sources_by_key.items() if key and source}
+        # Each side matches an expression index (``ix_files_object_key``,
+        # ``ix_files_source``), so the lookup is a bitmap OR of index scans.
         rows = await self.pool.fetch(
-            "SELECT DISTINCT file_metadata ->> 'source' AS source FROM files "
-            "WHERE file_metadata ->> 'source' = ANY($1::text[])",
-            wanted,
+            "SELECT DISTINCT file_metadata ->> 'object_key' AS object_key, file_metadata ->> 'source' AS source "
+            "FROM files WHERE file_metadata ->> 'object_key' = ANY($1::text[]) "
+            "OR (file_metadata ->> 'source' = ANY($2::text[]) AND file_metadata ->> 'object_key' IS NULL)",
+            keys,
+            sorted(key_by_source),
         )
-        return {row["source"] for row in rows}
+        found = {row["object_key"] if row["object_key"] is not None else key_by_source[row["source"]] for row in rows}
+        # A row written by 1.1.7 or earlier may record its source relative to
+        # the working directory, in any spelling (``../data/x``,
+        # ``../openrag/../data/x``). A download reads it normalized
+        # (``absolute_source``), so this check does too, for the keyless rows
+        # whose file name matches (``ix_files_keyless_relative_source``).
+        names = sorted({os.path.basename(source) for source in key_by_source})
+        if names:
+            relative = await self.pool.fetch(
+                "SELECT DISTINCT file_metadata ->> 'source' AS source FROM files "
+                f"WHERE {KEYLESS_RELATIVE_SOURCE} "
+                "AND regexp_replace(file_metadata ->> 'source', '^.*/', '') = ANY($1::text[])",
+                names,
+            )
+            for row in relative:
+                if (key := key_by_source.get(absolute_source(row["source"]))) is not None:
+                    found.add(key)
+        return found
 
-    async def list_partition_sources(self, partition: str) -> list[str]:
-        return await fetch_partition_sources(self.pool, partition)
+    async def list_partition_originals(self, partition: str) -> list[dict[str, str | None]]:
+        return await fetch_partition_originals(self.pool, partition)
 
     async def get_indexation_config(self, file_id: str, partition: str) -> dict[str, Any] | None:
         config = await self.pool.fetchval(
@@ -760,10 +816,14 @@ class PgDocumentRepository(DocumentRepository):
         fencing token and no cancel, or :class:`FileFenceLostError`, and the
         row records the job in ``indexed_by_job`` so a retried attempt can
         recognise a commit its job already made (IDX_03B_SPEC R8).
+
+        A failure to get a connection or to BEGIN raises
+        :class:`CatalogWriteNotStartedError`: a caller can then tell that
+        nothing was written from a connection lost at the COMMIT.
         """
         queued = _queue_attempt_args(fence_holder_id, queue_attempt, queue_owner)
-        async with self.pool.acquire() as conn:
-            async with conn.transaction():
+        async with _BeforeTheWrite(self.pool.acquire()) as conn:
+            async with _BeforeTheWrite(conn.transaction()):
                 if fence_holder_id is not None:
                     await _require_file_fence(conn, partition, file_id, fence_holder_id)
                 if queued:

@@ -36,7 +36,7 @@ UPDATE file_fences
        ))
        OR (holder_kind = 'index' AND EXISTS (
            SELECT 1 FROM jobs
-            WHERE jobs.id = file_fences.holder_id AND jobs.status = ANY($6::text[])
+            WHERE jobs.id = file_fences.holder_id AND jobs.status = ANY($7::text[])
        ))
    )
 RETURNING partition_name, file_id, holder_kind, holder_id, acquired_at, expires_at
@@ -70,6 +70,29 @@ RETURNING fence.partition_name, fence.file_id, fence.holder_kind, fence.holder_i
           fence.acquired_at, fence.expires_at
 """
 
+# The fence while its lease runs, or while the queue job holding it is
+# unfinished. Unlike _UPDATE_SQL, a terminal job does not free an index fence
+# here: a job can turn FAILED while its worker still writes (fail_orphaned_jobs
+# at startup), and only the lease is kept fresh by the holder that is actually
+# running. The other way round, an expired fence held by a QUEUED or
+# SERIALIZING queue job is still live, as _UPDATE_SQL keeps it: a queue job
+# waiting for a worker renews nothing, and a copy that read the file meanwhile
+# would copy what that job is about to replace.
+_LIVE_SQL = """
+SELECT partition_name, file_id, holder_kind, holder_id, acquired_at, expires_at
+  FROM file_fences
+ WHERE partition_name = $1 AND file_id = $2
+   AND (
+       expires_at > now()
+       OR (holder_kind = 'index' AND EXISTS (
+           SELECT 1 FROM jobs
+            WHERE jobs.id = file_fences.holder_id
+              AND jobs.lane IS NOT NULL
+              AND jobs.status <> ALL($3::text[])
+       ))
+   )
+"""
+
 # Each retry means the holder released the fence between the two statements;
 # a handful bounds a pathological loop without ever being reached in practice.
 _ACQUIRE_ATTEMPTS = 5
@@ -93,21 +116,28 @@ class PgFileFenceRepository(FileFenceRepository):
         kind: FileFenceKind,
         holder_id: str,
         ttl_seconds: float,
+        take_over_finished_task: bool = True,
         _connection: asyncpg.Connection | None = None,
     ) -> FileFence:
         """Use the caller's transaction when acquiring a fence for queue admission."""
         args = (partition, file_id, kind.value, holder_id, float(ttl_seconds))
+        # No status matches an empty list: an unexpired INDEX fence then stays
+        # with its task whatever its jobs row says.
+        finished_statuses = _TERMINAL_JOB_STATUSES if take_over_finished_task else []
         if _connection is not None:
-            return await self._acquire_in_transaction(_connection, args)
+            return await self._acquire_in_transaction(_connection, args, finished_statuses)
         async with self.pool.acquire() as connection, connection.transaction(isolation="read_committed"):
-            return await self._acquire_in_transaction(connection, args)
+            return await self._acquire_in_transaction(connection, args, finished_statuses)
 
     @staticmethod
     async def try_lock_creation(connection: asyncpg.Connection, partition: str, file_id: str) -> bool:
         return await connection.fetchval(f"SELECT pg_try_advisory_xact_lock({_CREATION_LOCK_KEY})", partition, file_id)
 
     async def _acquire_in_transaction(
-        self, connection: asyncpg.Connection, args: tuple[str, str, str, str, float]
+        self,
+        connection: asyncpg.Connection,
+        args: tuple[str, str, str, str, float],
+        finished_statuses: list[str],
     ) -> FileFence:
         await connection.execute(f"SELECT pg_advisory_xact_lock({_CREATION_LOCK_KEY})", *args[:2])
         for _ in range(_ACQUIRE_ATTEMPTS):
@@ -118,7 +148,7 @@ class PgFileFenceRepository(FileFenceRepository):
                     continue
                 # Read job state after locking the fence so a concurrent enqueue's
                 # committed job is visible, even if the fence lock made us wait.
-                granted = await connection.fetchrow(_UPDATE_SQL, *args, _TERMINAL_JOB_STATUSES)
+                granted = await connection.fetchrow(_UPDATE_SQL, *args, _TERMINAL_JOB_STATUSES, finished_statuses)
                 if granted is None:
                     return _row_to_fence(holder)
                 if holder["holder_id"] == args[3]:
@@ -234,6 +264,10 @@ class PgFileFenceRepository(FileFenceRepository):
             partition,
             file_id,
         )
+        return _row_to_fence(row) if row is not None else None
+
+    async def get_live(self, *, partition: str, file_id: str) -> FileFence | None:
+        row = await self.pool.fetchrow(_LIVE_SQL, partition, file_id, _TERMINAL_JOB_STATUSES)
         return _row_to_fence(row) if row is not None else None
 
 

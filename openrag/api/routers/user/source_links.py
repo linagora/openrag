@@ -9,7 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import quote
 
-from core.utils.consts import RETRIEVAL_SCORE_KEYS
+from core.utils.consts import RETRIEVAL_SCORE_KEYS, STORE_METADATA_KEYS
 
 # Server-computed and authoritative: never taken from chunk metadata, which a
 # write path could have injected them into. Stripped from the nested ``chunk``
@@ -63,7 +63,7 @@ def build_document_source_link(
         "chunk": {
             key: value
             for key, value in doc_metadata.items()
-            if key not in _AUTHORITATIVE_KEYS and key not in _SCORE_KEYS
+            if key not in _AUTHORITATIVE_KEYS and key not in _SCORE_KEYS and key not in STORE_METADATA_KEYS
         },
     }
     link.update({key: doc_metadata[key] for key in _SCORE_KEYS if key in doc_metadata})

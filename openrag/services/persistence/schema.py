@@ -123,6 +123,7 @@ preset_configuration_revision = Table(
 # The canonical prompt types — kept in sync with core.models.prompt.PromptType.
 # Used by the CHECK constraint on the prompts table so a junk type can never be
 # stored. (Mirrors the ck_model_endpoint_type / ck_pipeline_preset_type pattern.)
+# The retired types (hyde, multi_query) stay listed so stored rows remain valid.
 _PROMPT_TYPE_VALUES = (
     "sys_prompt",
     "query_contextualizer",
@@ -237,6 +238,11 @@ partition_embedder_swaps = Table(
 )
 
 
+# Rows naming their file by a relative ``source`` and no ``object_key``: see
+# ``ix_files_keyless_relative_source``. The lookup must use this exact text for
+# the planner to pick the index.
+KEYLESS_RELATIVE_SOURCE = "file_metadata ->> 'object_key' IS NULL AND left(file_metadata ->> 'source', 1) <> '/'"
+
 files = Table(
     "files",
     metadata,
@@ -281,9 +287,21 @@ files = Table(
     Index("ix_partition_file", "partition_name", "file_id"),
     Index("ix_relationship_partition", "relationship_id", "partition_name"),
     Index("ix_parent_partition", "parent_id", "partition_name"),
-    # Before an uploaded original is deleted, a lookup by its path checks that
-    # no other row still references it (a copy keeps its source's ``source``).
+    # Before an uploaded original is deleted, a lookup by its key checks that
+    # no other row still names it (a copy made before copies got their own
+    # object names its source's): by ``object_key``, or by ``source`` for a row
+    # written before the key was recorded.
+    Index("ix_files_object_key", text("(file_metadata ->> 'object_key')")),
     Index("ix_files_source", text("(file_metadata ->> 'source')")),
+    # A row written by 1.1.7 or earlier may record its source relative to the
+    # working directory; without a key, the lookup normalizes those rows'
+    # sources, as a download does. The migration gives them a key, so this
+    # index is normally empty.
+    Index(
+        "ix_files_keyless_relative_source",
+        text("(file_metadata ->> 'source')"),
+        postgresql_where=text(KEYLESS_RELATIVE_SOURCE),
+    ),
     Index(
         "uix_files_partition_content_sha256",
         "partition_name",
@@ -329,8 +347,8 @@ _FILE_FENCE_KIND_CHECK = "holder_kind IN ({})".format(",".join(f"'{kind.value}'"
 
 
 # One row per file an operation is changing right now (#1430): indexing (a new
-# file or a replace) or a delete; metadata updates and copies don't take one
-# yet. The primary key is what makes it exclusive. ``holder_id`` is the fencing token:
+# file, a replace or a copy into it), a delete or a metadata update. The
+# primary key is what makes it exclusive. ``holder_id`` is the fencing token:
 # the indexing task id, or a fresh id for a request. A row rather than an
 # advisory lock, because the process that takes an indexing fence (the API at
 # admission) is not the one that releases it (whatever settles the task).
@@ -367,6 +385,8 @@ queue_superseded_uploads = Table(
     Column("object_key", Text, nullable=False),
     Column("retry_at", DateTime(timezone=True), nullable=False, server_default=text("now()")),
     Index("ix_queue_superseded_uploads_due", "retry_at", "job_id"),
+    # Every queue enqueue checks its key here.
+    Index("ix_queue_superseded_uploads_object_key", "object_key"),
 )
 
 
@@ -512,6 +532,13 @@ jobs = Table(
     Index("ix_jobs_settled_at", text("COALESCE(completed_at, created_at)")),
     # Incident lookups start from a file, not a task id.
     Index("ix_jobs_partition_file_id", "partition", "file_id"),
+    # The superseded-upload sweep looks up queue jobs by their staged upload.
+    # Ray rows are left out: most have no key, the rest a legacy one.
+    Index(
+        "ix_jobs_object_key",
+        "object_key",
+        postgresql_where=text("lane IS NOT NULL"),
+    ),
     CheckConstraint(
         "stage_tracking_version IS NULL OR stage_tracking_version IN (0, 1)",
         name="ck_jobs_stage_tracking_version",
