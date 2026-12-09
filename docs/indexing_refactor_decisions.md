@@ -228,3 +228,12 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Why:** a chunk can name another key than its row (an `object_key` a client set before this release, which the migration corrected in the catalog only): read from the chunk, chat hid a download that works, or offered one that answers 404. A copy made once its source's original was gone names that original in its row, which `/static` refuses for another file. Without the existence check, an upload stored before this release and deleted once indexed (a path directly under `DATA_DIR`) kept a link that answers 404.
 - **Rejected:** the key the chunk names, without I/O (both cases above); a link only for an `originals/` or `legacy/` key (older spreadsheets would lose theirs, and a kept key can still be gone).
 - **Impact:** one catalog read and one existence check per distinct file of an answer, which can hold its first token back by at most 1 s per source list. `PrepareSources` is async. Chainlit shows the passage of a source without a link, through `chunk_url`, instead of leaving it out.
+
+## D20. An S3 write is held until its SHA-256 is known, then sent
+
+**#1429**, `S3ObjectStore.put_stream` (`services/storage/s3_object_store.py`). Status: taken.
+
+- **Decision:** up to one part (8 MiB by default) the bytes stay in memory and go in one `PutObject`. Above that, they are spooled to the process's temporary directory while hashed, then uploaded in parts, with the SHA-256 in the object's metadata. The spool is deleted once sent, when the stream fails, or when the call is cancelled before the stream ends.
+- **Why:** S3 fixes an object's metadata when its upload starts, and the SHA-256 `stat` returns is known only at the end of the stream. A reader then sees the object whole with its metadata, as on the filesystem.
+- **Rejected:** parts sent while streaming, then the SHA-256 added by copying the object onto itself: a second write of every large object, and a moment without its SHA-256. Parts sent to a temporary key, then copied: the same second write, and temporary objects left by a crash.
+- **Impact:** a large upload reaches the bucket only once received whole. On the API it takes its size twice on the temporary disk until it is sent: the request body the server spools, and this spool. An `index_url` download, streamed into the store, takes it once.

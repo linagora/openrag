@@ -33,7 +33,11 @@ The contract, for every adapter:
 * **Nested keys.** Only ``legacy/`` keys can nest (``legacy/a.pdf`` and
   ``legacy/a.pdf/b.pdf``). A store holds at most one of a key and the keys
   under it, as a filesystem path is a file or a directory: writing the other
-  raises ``ObjectStoreError`` and leaves both keys as they were.
+  raises ``ObjectStoreError`` and leaves both keys as they were. Only the
+  migration of files stored before the port writes ``legacy/`` keys, one at a
+  time, from a filesystem that can't hold both: on a store without
+  directories (S3) the check runs before the write, so two writers racing on
+  a key and a key under it could both succeed.
 * **Missing objects.** ``open_stream``, ``local_copy``, ``stat`` and ``copy``
   raise ``ObjectNotFoundError``. ``delete`` and ``delete_many`` treat a
   missing key as already deleted.
@@ -42,7 +46,9 @@ The contract, for every adapter:
   (:func:`validate_metadata` has the rules). ``copy`` carries it over.
 * **Failures.** Anything else the backend reports is an ``ObjectStoreError``.
   Its message can reach the client: it names the key and the reason, never a
-  path or an address of the backend.
+  path or an address of the backend. An outage, one that trying again later
+  may clear (backend unreachable, timeout, 5xx answer, throttling), is its
+  subclass ``ObjectStoreUnavailableError`` (503), which a job is retried on.
 * **Keys and sources.** A catalog row names its upload by ``object_key``,
   and also records the ``source`` :meth:`ObjectStore.source_for` gives for
   that key, which releases before the key was recorded read.
