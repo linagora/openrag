@@ -1756,6 +1756,77 @@ async def test_claim_scans_past_locked_jobs_to_fill_available_slots(postgres_sto
         await postgres_store.pool.release(connection)
 
 
+async def test_claim_batch_skips_only_the_partition_being_deleted(postgres_store):
+    # The claim locks every partition of its candidates in one statement,
+    # without waiting: the one a delete holds is skipped, the others claimed.
+    repository = postgres_store.job_repo
+    user_id = await _create_user(postgres_store, file_quota=-1)
+    jobs = {}
+    for name, priority in (("a", 30), ("b", 20), ("c", 10)):
+        partition = f"batch-delete-race-{name}"
+        await postgres_store.partition_repo.create_partition(partition)
+        jobs[name] = await repository.enqueue(
+            IndexationJob(
+                partition=partition,
+                file_id=f"batch-delete-race-file-{name}",
+                user_id=user_id,
+                lane="cpu",
+                object_key=_upload_key(f"batch-delete-race-file-{name}"),
+                priority=priority,
+            ),
+            default_quota=-1,
+        )
+
+    async with postgres_store.pool.acquire() as connection, connection.transaction():
+        # The order of a partition delete: its row first, then the cascade.
+        await connection.execute(
+            "SELECT partition FROM partitions WHERE partition = $1 FOR UPDATE", "batch-delete-race-a"
+        )
+        claimed = await asyncio.wait_for(
+            repository.claim_jobs(lanes=["cpu"], limit=3, owner="worker", lease_seconds=90), timeout=5
+        )
+
+    assert [job.id for job in claimed] == [jobs["b"].id, jobs["c"].id]
+    assert await postgres_store.pool.fetchval("SELECT status FROM jobs WHERE id = $1", jobs["a"].id) == "QUEUED"
+    fence = await postgres_store.file_fence_repo.get(
+        partition="batch-delete-race-a", file_id="batch-delete-race-file-a"
+    )
+    assert (fence.kind, fence.holder_id) == (FileFenceKind.INDEX, jobs["a"].id)
+
+
+async def test_claim_refills_past_the_first_candidates_when_other_claimers_hold_them(postgres_store):
+    # The first read returns a few candidates; when other claimers hold them
+    # all, the claim reads again, more this time, past the ones it tried.
+    repository = postgres_store.job_repo
+    user_id = await _create_user(postgres_store, file_quota=-1)
+    jobs = []
+    for index in range(20):
+        partition = f"refill-burst-{index:02d}"
+        await postgres_store.partition_repo.create_partition(partition)
+        jobs.append(
+            await repository.enqueue(
+                IndexationJob(
+                    partition=partition,
+                    file_id=f"refill-burst-file-{index:02d}",
+                    user_id=user_id,
+                    lane="cpu",
+                    object_key=_upload_key(f"refill-burst-file-{index:02d}"),
+                    priority=100 - index,
+                ),
+                default_quota=-1,
+            )
+        )
+
+    async with postgres_store.pool.acquire() as connection, connection.transaction():
+        # More than the first read returns, as claimers in a burst hold them.
+        await connection.fetch(
+            "SELECT id FROM jobs WHERE id = ANY($1::text[]) FOR UPDATE", [job.id for job in jobs[:17]]
+        )
+        claimed = await repository.claim_jobs(lanes=["cpu"], limit=2, owner="worker", lease_seconds=90)
+
+    assert [job.id for job in claimed] == [jobs[17].id, jobs[18].id]
+
+
 async def test_claim_does_not_take_an_expired_fence_from_a_running_queue_job(postgres_store, submission):
     repository = postgres_store.job_repo
     await repository.enqueue(submission, default_quota=-1)

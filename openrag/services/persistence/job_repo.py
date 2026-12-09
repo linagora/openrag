@@ -62,7 +62,12 @@ _MAX_ERROR_CHARS = 8_000
 _MAX_STAGE_BATCH_EVENTS = 32
 _MAX_STAGE_HISTORY_PAGE = 200
 _CLAIM_CANDIDATE_WINDOW = 4
-_CLAIM_REFILL_CANDIDATE_WINDOW = 16
+# Rows the candidate query returns: few on the first read, which usually
+# suffices; more on a refill, which means other claimers took the first ones.
+# The query's cost is the walk over the partitions, not the rows it returns,
+# so a refill that brings more spares a claim in a burst the reads after it.
+_CLAIM_FIRST_CANDIDATE_CAP = 16
+_CLAIM_REFILL_CANDIDATE_CAP = 64
 # One sweeper round per cluster (IDX_03B_SPEC section 7): a transaction-level
 # advisory lock, so a process that dies mid-round lets go of it at once.
 _SWEEPER_LOCK_KEY = 0x0B5E_E9E7  # "openrag queue sweeper"
@@ -667,7 +672,7 @@ class PgJobRepository(JobRepository):
             """
 
             tried_ids: set[str] = set()
-            fetch_cap = max(4 * limit, _CLAIM_REFILL_CANDIDATE_WINDOW)
+            fetch_cap = max(4 * limit, _CLAIM_FIRST_CANDIDATE_CAP)
 
             async def fetch_candidates() -> list[asyncpg.Record]:
                 return await connection.fetch(
@@ -754,6 +759,23 @@ class PgJobRepository(JobRepository):
                     candidates_by_group.setdefault(group, []).append(row)
                     running_counts[group] = row["running"]
                     turns[group] = row["turn"]
+                # Partition deletion locks the partition before cascading to
+                # file fences. Take the same first lock without waiting before
+                # touching a fence, so a deletion race skips its candidates
+                # cleanly: for every new partition of this batch in one
+                # statement, not one per candidate tried. Held until this
+                # transaction ends, hence cached.
+                unlocked = list({row["partition"] for row in rows} - partition_lock_results.keys())
+                if unlocked:
+                    locked = {
+                        record["partition"]
+                        for record in await connection.fetch(
+                            "SELECT partition FROM partitions WHERE partition = ANY($1::varchar[])"
+                            " FOR KEY SHARE SKIP LOCKED",
+                            unlocked,
+                        )
+                    }
+                    partition_lock_results.update({name: name in locked for name in unlocked})
                 # More may exist past the cap, or past a partition's window.
                 return len(rows) == fetch_cap or any(
                     len(group_rows) == candidate_window for group_rows in candidates_by_group.values()
@@ -781,6 +803,7 @@ class PgJobRepository(JobRepository):
                         break
                     # Every fetched candidate was tried (taken, or locked by
                     # another claimer): read the next ones, with fresh counts.
+                    fetch_cap = max(4 * limit, _CLAIM_REFILL_CANDIDATE_CAP)
                     more = await load_candidates()
                     continue
                 group, candidate = min(group_heads, key=order_key)
@@ -791,22 +814,9 @@ class PgJobRepository(JobRepository):
                     # Next in line, and this worker is busy: drain first.
                     break
 
-                # Partition deletion locks the partition before cascading to file
-                # fences. Take the same first lock without waiting before touching
-                # a fence, so a deletion race skips this candidate cleanly.
-                partition = candidate["partition"]
-                if partition not in partition_lock_results:
-                    partition_lock_results[partition] = (
-                        await connection.fetchval(
-                            "SELECT partition FROM partitions WHERE partition = $1 FOR KEY SHARE SKIP LOCKED",
-                            partition,
-                        )
-                        is not None
-                    )
-                if partition_lock_results[partition]:
+                if partition_lock_results[candidate["partition"]]:
                     # The statement locks the fence before the job, then grants
-                    # both leases atomically. Cache the partition lock above
-                    # because it is held until this transaction ends.
+                    # both leases atomically.
                     job = await claim_candidate(candidate)
                     if job is not None:
                         claimed.append(job)
