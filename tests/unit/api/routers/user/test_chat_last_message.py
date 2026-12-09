@@ -4,6 +4,8 @@ goes on from it (an agentic loop)."""
 
 from __future__ import annotations
 
+import asyncio
+import json
 from types import SimpleNamespace
 from typing import Any
 
@@ -147,13 +149,20 @@ async def test_a_search_needs_the_latest_user_message_non_empty(client):
 class _Catalog:
     """The catalog rows ``/static`` reads, by ``(partition, file_id)``; counts the reads."""
 
-    def __init__(self, rows: dict, *, fail: bool = False) -> None:
-        self.rows, self.fail, self.reads = rows, fail, []
+    def __init__(self, rows: dict, *, fail: bool = False, stall: bool = False) -> None:
+        self.rows, self.fail, self.stall, self.reads = rows, fail, stall, []
+        self.cancelled = asyncio.Event()
 
     async def get_file_metadata(self, file_id, partition):
         self.reads.append((partition, file_id))
         if self.fail:
             raise ConnectionError("catalog down")
+        if self.stall:
+            try:
+                await asyncio.Event().wait()  # a lookup that never answers
+            except asyncio.CancelledError:
+                self.cancelled.set()
+                raise
         return self.rows.get((partition, file_id))
 
 
@@ -256,3 +265,68 @@ async def test_without_a_container_every_source_keeps_its_file_url():
     assert await _links(request, [_doc("a", source="/data/uploads/x.pdf")]) == {
         "a": "https://host/download_source/chunk-a"
     }
+
+
+async def test_a_failed_check_is_not_run_again_for_the_retrieved_sources(tmp_path):
+    from services.storage.fs_object_store import FsObjectStore
+
+    catalog = _Catalog({}, fail=True)
+    prepare = chat._source_preparer(_request(FsObjectStore(tmp_path / "data"), catalog))
+
+    answer = await prepare([_doc("a", source="a.pdf")], [])
+    retrieved = await prepare([_doc("a", source="a.pdf"), _doc("b", source="b.pdf")], [])
+
+    assert catalog.reads == [("p", "a"), ("p", "b")]
+    assert [link["file_url"] for link in answer + retrieved] == [
+        "https://host/download_source/chunk-a",
+        "https://host/download_source/chunk-a",
+        "https://host/download_source/chunk-b",
+    ]
+
+
+class _StreamingChatService(RecordingChatService):
+    """Builds its sources once the search is done, then streams the answer, as the classic workflow does."""
+
+    async def chat_stream(self, *, prepare_sources, **_kwargs):
+        sources = await prepare_sources([_doc("a", source="a.pdf")], [])
+        retrieved = await prepare_sources([_doc("a", source="a.pdf")], [])
+        yield f"data: {json.dumps({'sources': sources, 'retrieved': retrieved})}\n\n"
+
+
+async def test_a_stalled_check_doesn_t_hold_the_answer_back(async_client_factory, monkeypatch, tmp_path):
+    from services.storage.fs_object_store import FsObjectStore
+
+    monkeypatch.setattr(model_limits, "_max_model_tokens_by_name", {})
+    monkeypatch.setattr(chat, "_ORIGINAL_CHECKS_DEADLINE_SECONDS", 0.05)
+    catalog = _Catalog({}, stall=True)
+    app = FastAPI()
+    register_error_handlers(app)
+    app.include_router(chat.router, prefix="/v1")
+    # The routes the links name.
+    app.add_api_route("/extract/{extract_id}", lambda extract_id: None, name="get_extract")
+    app.add_api_route("/static/{extract_id}", lambda extract_id: None, name="download_source")
+    app.state.container = SimpleNamespace(upload_store=FsObjectStore(tmp_path / "data"), conversion_service=catalog)
+    app.dependency_overrides[current_user] = lambda: {"id": 2, "is_admin": False}
+    app.dependency_overrides[current_user_or_admin_partitions_list] = lambda: ["p"]
+    app.dependency_overrides[get_chat_service] = _StreamingChatService
+    app.dependency_overrides[get_partition_service] = FakePartitionService
+    app.dependency_overrides[get_config] = lambda: Settings()
+
+    async with async_client_factory(app) as client:
+        # Bounded: an answer waiting on the stalled lookup fails here, it doesn't hang.
+        response = await asyncio.wait_for(
+            client.post(
+                "/v1/chat/completions",
+                json={"model": "openrag-p", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+            ),
+            timeout=5,
+        )
+
+    assert response.status_code == 200, response.text
+    sent = json.loads(response.text.removeprefix("data: "))
+    # The answer went on past the deadline, with the link the check couldn't settle.
+    assert sent["sources"][0]["file_url"] == sent["retrieved"][0]["file_url"]
+    assert sent["sources"][0]["file_url"].endswith("/static/chunk-a")
+    # Checked once in the request, and the stalled lookup was given up.
+    assert catalog.reads == [("p", "a")]
+    await asyncio.wait_for(catalog.cancelled.wait(), timeout=5)

@@ -164,6 +164,9 @@ def _file_of(metadata) -> tuple[str, str] | None:
 
 # Catalog reads and store checks in flight at once for one answer's sources.
 _ORIGINAL_CHECKS_IN_FLIGHT = 8
+# How long the answer waits for them, once per source list: a check still
+# running then keeps its file's link, and the answer goes on.
+_ORIGINAL_CHECKS_DEADLINE_SECONDS = 1.0
 
 
 async def _check_originals(request: Request, docs: list, served: dict[tuple[str, str], bool]) -> None:
@@ -171,8 +174,10 @@ async def _check_originals(request: Request, docs: list, served: dict[tuple[str,
 
     Read as ``/static`` reads it, from the file's catalog row
     (:func:`original_is_served`), never from the chunk, which can name another
-    key than its row. A file whose check fails, and every file while
-    the container is unavailable, is left out, and its sources keep their link.
+    key than its row. A file whose check fails or is still running after
+    :data:`_ORIGINAL_CHECKS_DEADLINE_SECONDS`, and every file while the
+    container is unavailable, is recorded as served: its sources keep their
+    link, and it isn't checked again in this request.
     """
     files = sorted({file for doc in docs if (file := _file_of(doc.metadata)) is not None} - served.keys())
     if not files:
@@ -181,6 +186,7 @@ async def _check_originals(request: Request, docs: list, served: dict[tuple[str,
         store = get_upload_store(request)
         catalog = get_conversion_service(request)
     except HTTPException:  # a 503 from a degraded container: the links stay as they were
+        served.update(dict.fromkeys(files, True))
         return
     slots = asyncio.Semaphore(_ORIGINAL_CHECKS_IN_FLIGHT)
 
@@ -189,16 +195,40 @@ async def _check_originals(request: Request, docs: list, served: dict[tuple[str,
             record = await catalog.get_file_metadata(file_id, partition)
             return await original_is_served(store, record, partition=partition, file_id=file_id)
 
-    results = await asyncio.gather(*(served_from_catalog(*file) for file in files), return_exceptions=True)
-    for (partition, file_id), result in zip(files, results, strict=True):
-        if isinstance(result, Exception):
-            logger.bind(partition=partition, file_id=file_id, error=str(result)).warning(
+    checks = {asyncio.ensure_future(served_from_catalog(*file)): file for file in files}
+    try:
+        _, late = await asyncio.wait(checks, timeout=_ORIGINAL_CHECKS_DEADLINE_SECONDS)
+    except BaseException:  # the request is cancelled: so are its checks
+        for check in checks:
+            check.cancel()
+            check.add_done_callback(_settle_late_check)
+        raise
+    for check, (partition, file_id) in checks.items():
+        # Every outcome is recorded, so a file is checked once per request even
+        # when its check fails or runs late: its sources keep their link.
+        if check in late:
+            served[(partition, file_id)] = True
+        elif (error := check.exception()) is not None:
+            served[(partition, file_id)] = True
+            logger.bind(partition=partition, file_id=file_id, error=str(error)).warning(
                 "Can't tell whether a source's original is kept: its file_url is kept."
             )
-        elif isinstance(result, BaseException):  # a cancellation, not a failed check
-            raise result
         else:
-            served[(partition, file_id)] = result
+            served[(partition, file_id)] = check.result()
+    if late:
+        # Not awaited: the answer doesn't wait for a check stuck in I/O to unwind.
+        for check in late:
+            check.cancel()
+            check.add_done_callback(_settle_late_check)
+        logger.bind(files=len(late), deadline_seconds=_ORIGINAL_CHECKS_DEADLINE_SECONDS).warning(
+            "Source original checks ran past their deadline: those sources keep their file_url."
+        )
+
+
+def _settle_late_check(check: asyncio.Future) -> None:
+    """Retrieve how a check nobody awaits ended, so asyncio doesn't report it as never retrieved."""
+    if not check.cancelled():
+        check.exception()
 
 
 def is_direct_llm_model(

@@ -167,7 +167,8 @@ overwrite); and `file_url` is still omitted entirely when the chunk has no `sour
 row and never the chunk (`original_is_served` in `source_links.py`), no link for an upload deleted
 once indexed (`uploads/`, with `SAVE_UPLOADED_FILES=false`), a file read once (`tmp/`), or a key
 the store no longer holds. Checked once per file and per request (`_source_preparer` in
-`user/chat.py`, which makes `PrepareSources` async); a failed check keeps the link. Chainlit then
+`user/chat.py`, which makes `PrepareSources` async); a failed check, or one past its 1 s deadline
+(the answer doesn't wait longer), keeps the link and isn't run again in the request. Chainlit then
 shows the chunk's passage through `chunk_url`.
 
 Web entries (`source_type: "web"`) are unchanged and flat — `url`, `title`, `snippet`,
