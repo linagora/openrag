@@ -17,6 +17,8 @@ from core.utils.exceptions import (
     ChunkTimeoutError,
     EmbeddingAPIError,
     FileFenceLostError,
+    ObjectNotFoundError,
+    ObjectStoreError,
     ParseTimeoutError,
     PostgresError,
     VDBUnavailableError,
@@ -588,6 +590,25 @@ async def test_r20_an_embedder_503_waits_and_a_400_fails(postgres_store, submiss
     assert await _fence_holder(postgres_store, failing.file_id) is None
 
 
+async def test_r19a_an_object_store_that_does_not_answer_waits_and_a_missing_upload_fails(postgres_store, submission):
+    """R19a (P8): a store that can't be reached answers 503, a dependency; a missing upload is not_found."""
+    waiting = await _enqueue(postgres_store, submission, 1)
+    failing = await _enqueue(postgres_store, submission, 2)
+    claimed = {job.id: job for job in await _claim(postgres_store, limit=2)}
+
+    unreachable = ObjectStoreError("SlowDown: the store is busy", status_code=503)
+    assert await _fail(postgres_store, claimed[waiting.id], unreachable) == "requeued"
+    missing = ObjectNotFoundError("No object is stored under uploads/file-2.")
+    assert await _fail(postgres_store, claimed[failing.id], missing) == "failed"
+
+    row = await _row(postgres_store, waiting.id)
+    assert (row["status"], row["error_code"], row["failures"]) == ("QUEUED", "dependency_unavailable", 0)
+    assert row["first_failed_at"] is not None
+    row = await _row(postgres_store, failing.id)
+    assert (row["status"], row["error_code"], row["failures"]) == ("FAILED", "not_found", 1)
+    assert await _fence_holder(postgres_store, failing.file_id) is None
+
+
 async def test_r21_a_dependency_down_past_its_budget_fails_and_calls_back(postgres_store, submission, callback_key):
     """R21: holds released, one callback with dependency_unavailable, retryable (I5)."""
     repository = PgJobRepository(lambda: postgres_store.pool, dependency_retry_budget_seconds=60)
@@ -883,7 +904,7 @@ async def _partitions(store, *names: str) -> None:
 
 
 async def test_r17_a_partition_with_nothing_running_goes_first(postgres_store, submission):
-    """R17."""
+    """R17, and R17f: both partitions' jobs come from one uploader, who plays no part."""
     await _partitions(postgres_store, "pa", "pb")
     for index in range(5):
         await _partition_job(postgres_store, submission, "pa", index)
