@@ -142,3 +142,21 @@ async def test_a_search_needs_the_latest_user_message_non_empty(client):
 
     assert response.status_code == 400
     assert response.json()["detail"] == "A search needs the latest user message to be non-empty"
+
+
+def test_a_source_s_file_url_follows_whether_its_original_is_kept(tmp_path):
+    from core.utils import object_keys
+    from services.storage.fs_object_store import FsObjectStore
+
+    store = FsObjectStore(tmp_path / "data")
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(container=SimpleNamespace(upload_store=store))))
+    kept = chat._original_kept(request)
+
+    assert kept({"object_key": object_keys.original_key("p", "f", object_keys.new_upload_id(), ".pdf")})
+    assert not kept({"object_key": object_keys.upload_key(object_keys.new_upload_id(), ".pdf")})
+
+
+def test_without_a_container_every_source_keeps_its_file_url():
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(container=None)))
+
+    assert chat._original_kept(request)({"source": "/data/uploads/x.pdf"})

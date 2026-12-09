@@ -26,7 +26,7 @@ from api.dependencies.model_limits import token_budget
 from api.dependencies.retrieval_diagnostics import get_retrieval_diagnostics_guard
 from api.dependencies.token_budget import apply_default_max_tokens, check_tokens_limit, max_prompt_tokens_for
 from api.error_handlers import log_level_for
-from api.routers.user.source_links import build_document_source_link
+from api.routers.user.source_links import build_document_source_link, original_may_be_kept
 from api.schemas.user.chat import OpenAIChatCompletionRequest, OpenAICompletionRequest
 from core.chat.routing import is_direct_llm_model as _names_the_llm
 from core.chat.routing import resolve_route
@@ -37,7 +37,7 @@ from core.utils.exceptions import OpenRAGError
 from core.utils.logging import get_logger
 from core.utils.text import sanitize_text
 from core.utils.web_url import normalize_web_url
-from di.providers import get_chat_service, get_config, get_partition_service
+from di.providers import get_chat_service, get_config, get_partition_service, get_upload_store
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse, StreamingResponse
 
@@ -108,10 +108,11 @@ def __prepare_sources(request: Request, docs: list, web_results: list | None = N
     def chunk_url(extract_id) -> str:
         return str(request.url_for("get_extract", extract_id=extract_id))
 
+    original_kept = _original_kept(request)
     links = []
     for doc in docs:
         doc_metadata = dict(doc.metadata)
-        links.append(build_document_source_link(doc_metadata, static_url, chunk_url))
+        links.append(build_document_source_link(doc_metadata, static_url, chunk_url, original_kept))
     for result in web_results or []:
         url = normalize_web_url(result.url)
         if url is None:
@@ -125,6 +126,15 @@ def __prepare_sources(request: Request, docs: list, web_results: list | None = N
             }
         )
     return links
+
+
+def _original_kept(request: Request):
+    """Whether a chunk's original is kept, for its ``file_url``: every one while the container is unavailable."""
+    try:
+        store = get_upload_store(request)
+    except HTTPException:  # a 503 from a degraded container: the links stay as they were
+        return lambda metadata: True
+    return lambda metadata: original_may_be_kept(store, metadata)
 
 
 def is_direct_llm_model(
@@ -172,7 +182,7 @@ Each entry in those arrays is shaped `{"source_type": "document", "chunk": {...}
 "rerank_score": 0.64, "chunk_url": "...", "file_url": "..."}` — `chunk` holds the
 chunk's own metadata, its siblings are what the server computed about it.
 `rerank_score` is absent when no reranker ran, and `file_url` when the chunk has
-no source file. Web entries (`source_type: "web"`) are flat: `url`, `title`,
+no source file or its upload was deleted once indexed (`SAVE_UPLOADED_FILES=false`). Web entries (`source_type: "web"`) are flat: `url`, `title`,
 `snippet`, no `chunk`.
 
 **Streaming:**
@@ -338,7 +348,7 @@ Each entry in those arrays is shaped `{"source_type": "document", "chunk": {...}
 "rerank_score": 0.64, "chunk_url": "...", "file_url": "..."}` — `chunk` holds the
 chunk's own metadata, its siblings are what the server computed about it.
 `rerank_score` is absent when no reranker ran, and `file_url` when the chunk has
-no source file. Web entries (`source_type: "web"`) are flat: `url`, `title`,
+no source file or its upload was deleted once indexed (`SAVE_UPLOADED_FILES=false`). Web entries (`source_type: "web"`) are flat: `url`, `title`,
 `snippet`, no `chunk`.
 
 **Note:** Streaming is not supported for this endpoint.

@@ -210,3 +210,12 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Why:** the download looks the row up by partition and file id anyway, and with S3 a signed URL carries the name as a response parameter. Object metadata is capped at 640 bytes (D4): a long name, a non-ASCII one above all, would fail the upload with a 400 it doesn't get today. A rename through a metadata update would leave the object's copy stale.
 - **Rejected:** the filename as object metadata.
 - **Impact:** a bucket listing alone shows no names: the key holds the partition and file id (base64), the catalog the rest.
+
+## D18. `file_url` is left out only for an upload known to be deleted
+
+**#1429**, `original_may_be_kept` (`api/routers/user/source_links.py`). Status: taken.
+
+- **Decision:** a chat source gets no `file_url` when the key its chunk names (`object_key`, else the one its `source` maps to, as `/static` reads it: D16) is under `uploads/` or `tmp/`: the upload of a `SAVE_UPLOADED_FILES=false` file, deleted once indexed, or a file read once. Any other chunk keeps its link, one naming no key included.
+- **Why:** the key tells it without I/O while the answer is built. A spreadsheet's chunks name only the file name as `source`, so their `object_key` is read first; an older one names no key, yet `/static` serves it from its catalog row.
+- **Rejected:** a `stat` or a catalog read per source (one more round trip per answer); a link only for an `originals/` or `legacy/` key (older spreadsheets would lose theirs).
+- **Impact:** a file stored before this release with `SAVE_UPLOADED_FILES=false` (a path directly under `DATA_DIR`) still gets a link, which answers 404 once its upload is gone, as before. Chainlit shows the passage of a source without a link, through `chunk_url`, instead of leaving it out.
