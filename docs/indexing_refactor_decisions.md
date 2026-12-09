@@ -241,3 +241,29 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Claims of 1 meet the latency targets**, except one claimer at 100k: 21.5 ms at p95, 18.4 ms in the previous full run at the same commit. That is borderline, not a clear pass.
 - **Claims of 4 miss the latency targets** back to back: about 28 ms at p95 for one claimer, about 370 ms for 50. Each claimed job costs about five round trips (its fence's creation, the claim statement, the partition's lock), so a claim of 4 costs about four times a claim of 1. With a 0-2 s think time, 50 claimers of 4 stay under 250 ms.
 - **Open, required for 3b's completion:** bring claims of 4 under the targets, or confirm that claims of 4 are judged with think time, as a worker fills its free slots. The likely fix is claiming the chosen candidates in one statement instead of one per job.
+
+**Measured 2026-12-09, after two changes to the claim** (#1540), same benchmark and conditions as above unless said:
+
+- **What changed in the claim:** the partitions of a read's candidates are locked in one statement (the same `FOR KEY SHARE SKIP LOCKED`), not one per candidate tried; and a refill reads 64 candidates instead of 16 (the first read stays at 16). The claim statement, the fence's creation and the order are unchanged. In a burst of 50 claimers of 4, with fences as enqueue leaves them, a claim went from about 127 statements to about 70 (partition locks from 53 to 2, candidate reads from 4.3 to 2.2); without fences, from about 219 to about 157. They all chase the same first candidates, so most of what is left, about 60 claim attempts per claim, is jobs another claimer has just taken.
+- **What changed in the benchmark, which makes the one-claimer rows above not comparable:** each queued job now holds its fence, as enqueue leaves it (`--fences enqueue`, the default). The runs above seeded none, so every claim created its fence first, the path of a replacement whose fence was released; `--fences none` keeps that measure. The seed ends with `VACUUM ANALYZE`: its deletes left the previous seed's 100k rows dead, and claims read past them until autovacuum ran (p50 22 ms before, 14 ms after, at 100k). Claimed jobs get their fence back by its key, not by `holder_id`, which has no index: a scan of 100k fences after every claim loaded the database being measured.
+
+| Queued | Claim of | Claimers | Think time | p50 | p95 | p99 | Duplicates | Errors | Target | Met |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 10k | 1 | 1 | none | 8.79 ms | 19.04 ms | 22.49 ms | 0 | 0 | < 20 ms | yes |
+| 10k | 1 | 50 | none | 29.32 ms | 92.51 ms | 176.11 ms | 0 | 0 | < 250 ms | yes |
+| 10k | 1 | 50 | 0-2 s | 24.01 ms | 40.17 ms | 179.13 ms | 0 | 0 | < 250 ms | yes |
+| 10k | 4 | 1 | none | 12.22 ms | 20.62 ms | 25.46 ms | 0 | 0 | < 20 ms | **no** |
+| 10k | 4 | 50 | none | 79.32 ms | 177.58 ms | 274.93 ms | 0 | 0 | < 250 ms | yes |
+| 10k | 4 | 50 | 0-2 s | 32.44 ms | 78.97 ms | 267.22 ms | 0 | 0 | < 250 ms | yes |
+| 100k | 1 | 1 | none | 11.24 ms | 18.04 ms | 26.46 ms | 0 | 0 | < 20 ms | yes |
+| 100k | 1 | 50 | none | 31.4 ms | 103.4 ms | 175.65 ms | 0 | 0 | < 250 ms | yes |
+| 100k | 1 | 50 | 0-2 s | 28.29 ms | 52.55 ms | 165.54 ms | 0 | 0 | < 250 ms | yes |
+| 100k | 4 | 1 | none | 13.76 ms | 14.77 ms | 19.57 ms | 0 | 0 | < 20 ms | yes |
+| 100k | 4 | 50 | none | 81.43 ms | 175.7 ms | 278.03 ms | 0 | 0 | < 250 ms | yes |
+| 100k | 4 | 50 | 0-2 s | 33.68 ms | 68.37 ms | 271.48 ms | 0 | 0 | < 250 ms | yes |
+
+- **50 claimers meet the target** for claims of 1 and of 4, at both sizes: 176-178 ms at p95 for claims of 4, against 366-387 ms before. No job was claimed twice and no claim failed, here and in 20 consecutive runs of the 20-worker claim tests (R1).
+- **One claimer meets it except claims of 4 at 10k**, 20.62 ms at p95 for a p50 of 12.22 ms. These runs were on a shared host (load average 3 to 6): the candidate read, with the same plan, took from 7 to 19 ms across runs. **Open:** confirm the one-claimer rows on a dedicated machine (`CLAIM_BENCH_DSN=... pytest tests/load/test_claim_benchmark.py`).
+- **Without fences** (`--fences none`, every claim creates its fence): one claimer meets the target in every row (p95 17.4 to 19.95 ms), 50 claimers of 1 too (117-119 ms); 50 claimers of 4 are just over, 257-263 ms at p95.
+- **The cost grows with the partitions that have queued jobs**, not with the queued jobs: the candidate read visits each such partition (its next jobs, running count and turn). One claimer, claims of 4, 100k queued: the read takes about 7 ms at 50 or 200 partitions, 33 ms at 1000, 94 ms at 3000. Past a few thousand partitions with queued jobs at once, the claim needs a per-partition queue state it can read in order instead; not in 3b.
+- **A refill works from one read.** Its running counts are those of that read; jobs other claimers take meanwhile count from the next read, the next claim at the latest. This can't claim a job twice (the claim statement locks the row and checks it is still queued), but in a burst it can add a job to a partition that just got busier, for the rest of one claim. It was the same with 16 rows; 64 lets a claim go a few more candidates on the same read.
