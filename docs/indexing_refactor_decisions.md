@@ -211,7 +211,16 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Rejected:** the filename as object metadata.
 - **Impact:** a bucket listing alone shows no names: the key holds the partition and file id (base64), the catalog the rest.
 
-## D18. `file_url` is left out only for an upload known to be deleted
+## D18. The claim-latency gate is measured at the final 3b head
+
+**#1431**, `claim_jobs` (#1539). Status: taken, decided 2026-12-03 in the review of #1539. It replaces this PR's first gate, confirmed by Hedi on 2026-12-02.
+
+- **Decision:** one claimer, p95 under 20 ms with 10k and with 100k queued jobs. 50 claimers starting together: no job claimed twice, no deadlock, and p95 under 250 ms as a regression bound. Both measured with claims of 1 and of 4, at the final head of 3b (after #1540), whose claim is fair per partition instead of this PR's per user.
+- **Why:** 50 claimers spend their time skipping jobs another claimer has just locked, the same at 10k as at 100k queued, and each claim hands out a file whose parse takes seconds or minutes, so that time costs no throughput. A measurement of this PR's per-user claim says nothing about the claim 3b ships.
+- **Rejected:** p95 under 20 ms for 50 claimers, this PR's first gate. With 100k queued jobs, 200 users and 300 running, the best back-to-back run of the per-user claim measured 177.7 ms at p95, and an instrumented run 16.5 ms with 0–2 s of think time, with no duplicate claims. Also rejected: keeping the per-user claim's measurements.
+- **Impact:** this PR isn't gated on latency. #1540 runs the benchmark and records it here.
+
+## D19. `file_url` is left out only for an upload known to be deleted
 
 **#1429**, `original_may_be_kept` (`api/routers/user/source_links.py`). Status: taken.
 

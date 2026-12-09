@@ -472,6 +472,15 @@ jobs = Table(
         postgresql_where=text("status = 'QUEUED' AND lane IS NOT NULL"),
     ),
     Index(
+        "ix_jobs_queue_user_claim",
+        "lane",
+        "user_id",
+        text("priority DESC"),
+        "created_at",
+        "id",
+        postgresql_where=text("status = 'QUEUED'"),
+    ),
+    Index(
         "ix_jobs_queue_running_user",
         "user_id",
         postgresql_where=text("status = 'SERIALIZING' AND lane IS NOT NULL"),
