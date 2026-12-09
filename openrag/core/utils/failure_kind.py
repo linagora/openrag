@@ -180,6 +180,7 @@ def _classify_one(error: BaseException) -> Failure | None:
     if isinstance(error, ValidationError):  # ContextWindowExceededError included
         return Failure("fatal", VALIDATION, retryable=False)
     if isinstance(error, (DocumentNotFoundError, PartitionNotFoundError, ObjectNotFoundError)):
+        # A task whose upload is gone: deleted with its file meanwhile.
         return Failure("fatal", NOT_FOUND, retryable=False)
     if isinstance(error, (FileFenceLostError, WorkerUnavailableError)):
         # A dead worker may have been killed by this very file; the Ray path

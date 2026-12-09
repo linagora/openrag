@@ -192,7 +192,7 @@ def _marker_pool(chunk_size: int):
     pool.config = SimpleNamespace(loader=SimpleNamespace(marker_chunk_size=chunk_size))
     pool.converted: list[int] = []
 
-    async def process_chunk(file_path, page_range, label, owner=None):
+    async def process_chunk(file_path, page_range, label, owner=None, extract_images=True):
         pool.converted.extend(
             page_range if page_range is not None else range(marker_workers.pdfium_page_count(file_path))
         )

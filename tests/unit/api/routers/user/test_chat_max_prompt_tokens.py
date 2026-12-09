@@ -1,4 +1,4 @@
-"""The chat routes hand ``QueryService`` what the answering model's window leaves
+"""The chat routes hand ``ChatService`` what the answering model's window leaves
 for the prompt: its context size minus the output budget (``max_prompt_tokens``),
 and report a prompt that doesn't fit in it as a 413.
 """
@@ -11,6 +11,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from api.dependencies import model_limits, token_budget
 from api.dependencies.auth import current_user, current_user_or_admin_partitions_list
 from api.error_handlers import register_error_handlers
 from api.routers.user import chat
@@ -18,20 +19,20 @@ from core.config.model_endpoints import LLM_CONTEXT_SIZE_KEY, LLM_OUTPUT_TOKENS_
 from core.config.root import Settings
 from core.models.preset import PartitionConfig
 from core.utils.exceptions import ContextWindowExceededError
-from di.providers import get_config, get_partition_service, get_query_service
+from di.chat import create_chat_service
+from di.providers import get_chat_service, get_config, get_partition_service
 from fastapi import FastAPI
-from services.orchestrators.query_service import QueryService
 
 WINDOW = 16384
 
 
 @pytest.fixture(autouse=True)
 def _deterministic_token_counter(monkeypatch):
-    monkeypatch.setattr(chat, "get_num_tokens", lambda: lambda text: len(text.split()))
+    monkeypatch.setattr(token_budget, "get_num_tokens", lambda: lambda text: len(text.split()))
 
 
-class RecordingQueryService:
-    """Records the keyword arguments each QueryService entry point is called with."""
+class RecordingChatService:
+    """Records the keyword arguments each ChatService entry point is called with."""
 
     def __init__(self) -> None:
         self.calls: dict[str, dict[str, Any]] = {}
@@ -55,7 +56,7 @@ class RecordingQueryService:
         return {"choices": [], "extra": {}}
 
 
-class OverWindowQueryService:
+class OverWindowChatService:
     """Answers every request as one whose instructions and conversation overflow the window."""
 
     async def refresh_partition_configs(self) -> None:
@@ -81,8 +82,8 @@ class FakePartitionService:
 
 
 @pytest.fixture
-def service() -> RecordingQueryService:
-    return RecordingQueryService()
+def service() -> RecordingChatService:
+    return RecordingChatService()
 
 
 @pytest.fixture
@@ -96,7 +97,7 @@ def settings():
 
 @pytest.fixture
 def make_client(async_client_factory, monkeypatch, settings):
-    monkeypatch.setattr(chat, "_max_model_tokens_by_name", {})
+    monkeypatch.setattr(model_limits, "_max_model_tokens_by_name", {})
 
     def _make(service):
         app = FastAPI()
@@ -104,7 +105,7 @@ def make_client(async_client_factory, monkeypatch, settings):
         app.include_router(chat.router, prefix="/v1")
         app.dependency_overrides[current_user] = lambda: {"id": 2, "is_admin": False}
         app.dependency_overrides[current_user_or_admin_partitions_list] = lambda: ["p"]
-        app.dependency_overrides[get_query_service] = lambda: service
+        app.dependency_overrides[get_chat_service] = lambda: service
         app.dependency_overrides[get_partition_service] = FakePartitionService
         app.dependency_overrides[get_config] = lambda: settings
         return async_client_factory(app)
@@ -198,7 +199,7 @@ async def test_budget_and_generation_use_the_same_model_after_cache_refresh(
         return SimpleNamespace(chat=answer, stream_chat=stream, generate=complete)
 
     llms = {name: make_llm(name) for name in defaults}
-    service = QueryService(
+    service = create_chat_service(
         retrieval_service=SimpleNamespace(
             refresh_partition_configs=AsyncMock(), retrieve_multi=AsyncMock(return_value=[])
         ),
@@ -209,7 +210,7 @@ async def test_budget_and_generation_use_the_same_model_after_cache_refresh(
         prompt_service=SimpleNamespace(resolve_prompt=AsyncMock(return_value="Answer using {context}")),
         llm_factory=llms.__getitem__,
     )
-    prepare_method = "_prepare_completions" if entry_point == "complete" else "_prepare_chat"
+    prepare_method = "_prepare_completions" if entry_point == "complete" else "_prepare_answer"
     prepare = getattr(service, prepare_method)
     prompt_budgets = []
 
@@ -223,7 +224,7 @@ async def test_budget_and_generation_use_the_same_model_after_cache_refresh(
         settings.partitions["p"] = after
         return len(text.split())
 
-    monkeypatch.setattr(chat, "get_num_tokens", lambda: count_and_refresh)
+    monkeypatch.setattr(token_budget, "get_num_tokens", lambda: count_and_refresh)
     if entry_point == "complete":
         path, body = "/v1/completions", {"prompt": "What is the plan?"}
     else:
@@ -249,7 +250,7 @@ async def test_budget_and_generation_use_the_same_model_after_cache_refresh(
     ],
 )
 async def test_a_prompt_over_the_window_is_a_413(make_client, path, body):
-    async with make_client(OverWindowQueryService()) as client:
+    async with make_client(OverWindowChatService()) as client:
         response = await client.post(path, json=body)
 
     assert response.status_code == 413
@@ -260,7 +261,7 @@ async def test_a_prompt_over_the_window_is_a_413(make_client, path, body):
 async def test_a_streamed_prompt_over_the_window_is_an_error_event(make_client):
     """The stream's headers are sent before the prompt is built, so the 413 comes as an error event."""
     body = {"model": "openrag-p", "messages": [{"role": "user", "content": "hello"}], "stream": True}
-    async with make_client(OverWindowQueryService()) as client:
+    async with make_client(OverWindowChatService()) as client:
         response = await client.post("/v1/chat/completions", json=body)
 
     events = [line[len("data: ") :] for line in response.text.splitlines() if line.startswith("data: ")]
@@ -286,7 +287,7 @@ async def test_counter_failure_returns_503_before_processing(
         raise RuntimeError("secret tokenizer details")
 
     monkeypatch.setattr(
-        chat, "get_num_tokens", fail_counting if failure_stage == "initialization" else lambda: fail_counting
+        token_budget, "get_num_tokens", fail_counting if failure_stage == "initialization" else lambda: fail_counting
     )
     async with client:
         response = await client.post(path, json={**body, "model": model})
@@ -375,7 +376,7 @@ async def test_token_limit_is_counted_off_the_event_loop(client, monkeypatch, pa
         counting_threads.add(threading.get_ident())
         return len(text.split())
 
-    monkeypatch.setattr(chat, "get_num_tokens", lambda: counter)
+    monkeypatch.setattr(token_budget, "get_num_tokens", lambda: counter)
     async with client:
         response = await client.post(path, json={**body, "model": "openrag-p"})
 

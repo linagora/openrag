@@ -102,6 +102,8 @@ def _raised_from(outer: BaseException, cause: BaseException) -> BaseException:
         (QuotaExceededError("file quota reached"), _fatal("quota_exceeded")),
         (DocumentNotFoundError("gone"), _fatal("not_found")),
         (PartitionNotFoundError("gone"), _fatal("not_found")),
+        # The task's upload is gone: deleted with its file meanwhile.
+        (ObjectNotFoundError("No object is stored under uploads/x.pdf."), _fatal("not_found")),
         (FileFenceLostError(file_id="f1", partition="p"), UNEXPECTED),
         # Anything else, a parser's own timeout and a refused write included.
         (TimeoutError("Marker child exceeded its limit"), UNEXPECTED),

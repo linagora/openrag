@@ -1,8 +1,8 @@
 """Replay storage cleanup after a queued replacement commits.
 
-Runs in each API process, and only with ``FILE_FENCES=postgres`` (D11 in
-``docs/indexing_refactor_decisions.md``): that is the setting under which
-OpenRag deletes uploaded originals at all.
+Runs in the API process (never in a Ray worker), and only with
+``FILE_FENCES=postgres`` (D11 and D15 in ``docs/indexing_refactor_decisions.md``):
+that is the setting under which OpenRag deletes uploaded originals at all.
 """
 
 import asyncio
@@ -17,6 +17,10 @@ from core.utils.logging import get_logger
 from core.utils.object_keys import ORIGINALS, UPLOADS, parse_key
 
 logger = get_logger()
+
+# A delete that hangs keeps its record for the next round instead of the sweep.
+DELETE_TIMEOUT_SECONDS = 30.0
+SWEEP_INTERVAL_SECONDS = 30.0
 
 
 async def sweep_superseded_uploads(
@@ -36,7 +40,7 @@ async def sweep_superseded_uploads(
             except InvalidObjectKeyError:
                 key = None
             if key is not None and key.prefix in {ORIGINALS, UPLOADS} and not key.markdown_sidecar:
-                async with asyncio.timeout(30):
+                async with asyncio.timeout(DELETE_TIMEOUT_SECONDS):
                     await store.delete(object_key)
             else:
                 # A legacy path can alias an original still served by the catalog.
@@ -57,4 +61,4 @@ async def watch_superseded_uploads(
             await sweep_superseded_uploads(repository, store, data_dir=data_dir)
         except Exception as exc:  # noqa: BLE001 - resume once Postgres is available
             logger.warning("Superseded upload sweep will retry", error_type=type(exc).__name__)
-        await asyncio.sleep(30)
+        await asyncio.sleep(SWEEP_INTERVAL_SECONDS)
