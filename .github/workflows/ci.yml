@@ -284,6 +284,17 @@ jobs:
         run: |
           uv run pytest tests/unit/
 
+      # The OIDC lifecycle test sits with the API tests but starts no server:
+      # it stubs the repositories and fakes the IdP. The API job's bare Python
+      # lacks its libraries, so it skips itself there. It gets its own process
+      # because it replaces modules in sys.modules at import, and a skip here
+      # fails the step, since uv installs everything it needs.
+      - name: Run the OIDC lifecycle test
+        run: |
+          set -o pipefail
+          uv run pytest tests/integration/api/test_oidc_lifecycle.py -v --tb=short -rs | tee "$RUNNER_TEMP/oidc-lifecycle.log"
+          ! grep -qE '[0-9]+ skipped' "$RUNNER_TEMP/oidc-lifecycle.log"
+
   api-tests:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.backend != 'false' }}

@@ -127,6 +127,7 @@ _ENV_OVERRIDES: list[tuple[str, str, type]] = [
     ("AUDIOLOADER", "loader.file_loaders.wav", str),
     ("MARKER_MAX_TASKS_PER_CHILD", "loader.marker_max_tasks_per_child", int),
     ("MARKER_PARSE_MEMORY_LIMIT_MB", "loader.marker_parse_memory_limit_mb", int),
+    ("MARKER_MAX_PAGE_MEGAPIXELS", "loader.marker_max_page_megapixels", float),
     ("PYMUPDF_POOL_SIZE", "loader.pymupdf_pool_size", int),
     ("PYMUPDF_PARSE_MEMORY_LIMIT_MB", "loader.pymupdf_parse_memory_limit_mb", int),
     ("PYMUPDF_MAX_TASKS_PER_CHILD", "loader.pymupdf_max_tasks_per_child", int),
@@ -177,7 +178,6 @@ _ENV_OVERRIDES: list[tuple[str, str, type]] = [
     ("CHUNK_SIZE", "chunker.chunk_size", int),
     ("CHUNK_OVERLAP_RATE", "chunker.chunk_overlap_rate", float),
     # Retriever
-    ("RETRIEVER_TYPE", "retriever.type", str),
     ("RETRIEVER_TOP_K", "retriever.top_k", int),
     ("SIMILARITY_THRESHOLD", "retriever.similarity_threshold", float),
     ("WITH_SURROUNDING_CHUNKS", "retriever.with_surrounding_chunks", bool),

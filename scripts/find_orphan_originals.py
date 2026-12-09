@@ -63,7 +63,10 @@ def main(argv=None) -> int:
         "--min-age-hours",
         type=float,
         default=24,
-        help="Skip files younger than this (at least 1): an upload is on disk before its job writes its row.",
+        help=(
+            "Skip files younger than this (at least 1): an upload is on disk before its job writes its row, "
+            "and a copy's file before the copy writes its."
+        ),
     )
     parser.add_argument(
         "--delete",

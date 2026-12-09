@@ -51,6 +51,13 @@ class JobListSnapshot(Protocol):
 #: ``stale``: the fencing token no longer matches, nothing changed.
 QueueFailOutcome = Literal["requeued", "failed", "poisoned", "budget_exhausted", "cancelled", "stale"]
 
+#: What ``settle_job`` did. ``settled``: the job ended as asked. ``stale``: the
+#: fencing token no longer matches, nothing changed: the worker drops its
+#: result. ``committed``: a cancel of a job whose catalog commit happened,
+#: which only ends ``COMPLETED`` (I8): the worker still owns the job and
+#: finishes it.
+QueueSettleOutcome = Literal["settled", "stale", "committed"]
+
 
 #: What ``cancel_job`` did (IDX_03B_SPEC T9, T10). ``cancelled``: the job was
 #: queued and is now ``CANCELLED``. ``requested``: it is running, and stops at
@@ -139,14 +146,16 @@ class JobRepository(ABC):
         attempt: int,
         owner: str,
         status: Literal[DocumentStatus.COMPLETED, DocumentStatus.CANCELLED],
-    ) -> bool:
+    ) -> QueueSettleOutcome:
         """End a live attempt ``COMPLETED`` (T4) or ``CANCELLED`` (T10's end).
 
         Guarded by the fencing token ``(job_id, attempt, owner)`` and
         ``SERIALIZING``; the same transaction releases the file's fence, the
         quota slot when the commit did not consume it, and the content claim.
-        ``False``: the attempt is stale, or it asked to cancel a committed job,
-        which only ends ``COMPLETED`` (I8), and nothing changed.
+        A cancel of a committed job returns ``committed`` and changes nothing
+        (I6, I8), unless a delete holds the file's fence: the delete removes
+        what the job wrote, so the job ends ``CANCELLED`` with ``deleted``
+        (D19).
         """
 
     @abstractmethod
@@ -168,7 +177,9 @@ class JobRepository(ABC):
         one releases them in the same transaction, and keeps its callback token
         for the caller to send (``get_queue_callback``) and then clear. A
         committed job is never failed (I8): any failure after its commit is
-        requeued, uncharged, with the dependency delay and no budget.
+        requeued, uncharged, with the dependency delay and no budget, unless
+        a delete holds the file's fence: then it ends ``CANCELLED`` with
+        ``deleted`` (``cancelled``, D19).
         """
 
     @abstractmethod
@@ -176,7 +187,8 @@ class JobRepository(ABC):
         """Return a live attempt to the queue on shutdown, uncharged (T7).
 
         A job with a cancel requested ends ``CANCELLED`` instead, since nothing
-        else would settle it. ``False``: the attempt is stale.
+        else would settle it; so does a committed job whose file a delete holds
+        (D19). ``False``: the attempt is stale.
         """
 
     @abstractmethod

@@ -95,8 +95,11 @@ async def test_cancel_a_running_job_asks_it_to_stop(postgres_store, submission):
     ) == {job.id: True}
     with pytest.raises(FileFenceLostError):
         await _commit(postgres_store, running)
-    assert await postgres_store.job_repo.settle_job(
-        job_id=job.id, attempt=running.attempt, owner="worker-a", status=DocumentStatus.CANCELLED
+    assert (
+        await postgres_store.job_repo.settle_job(
+            job_id=job.id, attempt=running.attempt, owner="worker-a", status=DocumentStatus.CANCELLED
+        )
+        == "settled"
     )
     row = await _row(postgres_store, job.id)
     assert (row["status"], row["error_code"]) == ("CANCELLED", "cancelled")
@@ -118,8 +121,11 @@ async def test_r4_a_cancel_after_the_commit_is_a_no_op(postgres_store, submissio
     assert (await _row(postgres_store, job.id))["status"] == "QUEUED"
     assert await postgres_store.job_repo.cancel_job(job.id) == "committed"
     [second] = await _claim(postgres_store)
-    assert await postgres_store.job_repo.settle_job(
-        job_id=job.id, attempt=second.attempt, owner="worker-a", status=DocumentStatus.COMPLETED
+    assert (
+        await postgres_store.job_repo.settle_job(
+            job_id=job.id, attempt=second.attempt, owner="worker-a", status=DocumentStatus.COMPLETED
+        )
+        == "settled"
     )
     assert (await _row(postgres_store, job.id))["status"] == "COMPLETED"
     assert await postgres_store.job_repo.cancel_job(job.id) == "already_terminal"
@@ -160,7 +166,7 @@ async def test_r11_a_settle_and_a_cancel_at_the_same_moment(postgres_store, subm
             ),
             postgres_store.job_repo.cancel_job(job.id),
         )
-        assert settled and outcome in {"committed", "already_terminal"}
+        assert settled == "settled" and outcome in {"committed", "already_terminal"}
         assert (await _row(postgres_store, job.id))["status"] == "COMPLETED"
 
 
@@ -172,8 +178,11 @@ async def test_r5_a_delete_cancels_a_queued_replace_and_keeps_the_file_gone(post
     first = await _enqueue(postgres_store, submission)
     [running] = await _claim(postgres_store)
     assert await _commit(postgres_store, running)
-    await postgres_store.job_repo.settle_job(
-        job_id=first.id, attempt=running.attempt, owner="worker-a", status=DocumentStatus.COMPLETED
+    assert (
+        await postgres_store.job_repo.settle_job(
+            job_id=first.id, attempt=running.attempt, owner="worker-a", status=DocumentStatus.COMPLETED
+        )
+        == "settled"
     )
     replace = submission.model_copy(update={"id": "replace", "file_id": first.file_id, "object_key": "uploads/r"})
     await postgres_store.job_repo.enqueue(replace, default_quota=50, replace=True)
@@ -204,6 +213,37 @@ async def test_r6_a_delete_refuses_the_commit_of_a_running_replace(postgres_stor
     assert (await _row(postgres_store, job.id))["status"] == "CANCELLED"
     # The settle released nothing it no longer held: the delete keeps its fence.
     assert await _fence_holder(postgres_store, job.file_id) == "delete-1"
+    assert not await postgres_store.document_repo.file_exists_in_partition(job.file_id, PARTITION)
+
+
+@pytest.mark.parametrize("path", ["fail", "sweep"])
+async def test_a_delete_after_the_commit_is_not_lost_when_the_job_goes_back(postgres_store, submission, path):
+    """D19, the review of #1540: the deleted file is not indexed again.
+
+    The job commits; the delete flags it and takes the fence; before the delete
+    removes the catalog row, a post-commit step fails or the lease expires.
+    Requeued with the flag cleared, the job would be claimed once the delete
+    let go of the file, miss its commit and index the deleted file again.
+    """
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    assert await _commit(postgres_store, running)
+    assert await postgres_store.job_repo.cancel_file_jobs(PARTITION, job.file_id, delete_holder_id="delete-1") == 1
+
+    if path == "fail":
+        assert await _fail(postgres_store, running, ConnectionResetError("post-commit step")) == "cancelled"
+    else:
+        await _expire(postgres_store, job.id)
+        assert (await _sweep(postgres_store)).cancelled == 1
+    row = await _row(postgres_store, job.id)
+    assert (row["status"], row["error_code"]) == ("CANCELLED", "deleted")
+    assert await _fence_holder(postgres_store, job.file_id) == "delete-1"
+
+    # The delete finishes: the catalog row goes, then its fence.
+    await postgres_store.document_repo.remove_file_from_partition(job.file_id, PARTITION)
+    await postgres_store.pool.execute("DELETE FROM file_fences WHERE holder_id = 'delete-1'")
+
+    assert await _claim(postgres_store) == []
     assert not await postgres_store.document_repo.file_exists_in_partition(job.file_id, PARTITION)
 
 
