@@ -1115,6 +1115,7 @@ class PgJobRepository(JobRepository):
                     first_failed_at=first_failed_at,
                     run_alone=row["run_alone"],
                     available_at=now + timedelta(seconds=_dependency_delay((now - first_failed_at).total_seconds())),
+                    clear_cancel=True,
                 )
                 return "requeued"
             if row["cancel_requested"]:
@@ -1190,15 +1191,22 @@ class PgJobRepository(JobRepository):
         first_failed_at: datetime | None,
         run_alone: bool,
         available_at: datetime,
+        clear_cancel: bool = False,
     ) -> None:
-        """T6/T7/T8's return to ``QUEUED``: the lease goes, every hold stays."""
+        """T6/T7/T8's return to ``QUEUED``: the lease goes, every hold stays.
+
+        ``clear_cancel`` is for a committed job: a cancel after its commit is
+        a no-op (I6), and a ``cancel_requested`` left set would keep the claim
+        from ever taking it again, so it would never complete (I2, I8).
+        """
         await connection.execute(
             """
             UPDATE jobs
                SET status = 'QUEUED', error = $2, error_reason = $3, error_code = $4,
                    failures = failures + $5::integer, first_failed_at = $6, run_alone = $7,
                    available_at = $8, lease_owner = NULL, lease_expires_at = NULL, heartbeat_at = NULL,
-                   completed_at = NULL, updated_at = clock_timestamp()
+                   completed_at = NULL, updated_at = clock_timestamp(),
+                   cancel_requested = cancel_requested AND NOT $9::boolean
              WHERE id = $1
             """,
             job_id,
@@ -1209,6 +1217,7 @@ class PgJobRepository(JobRepository):
             first_failed_at,
             run_alone,
             available_at,
+            clear_cancel,
         )
 
     async def give_back_job(self, *, job_id: str, attempt: int, owner: str) -> bool:
@@ -1246,7 +1255,9 @@ class PgJobRepository(JobRepository):
                 )
                 return True
             # A shutdown is never the file's fault: no charge, no delay, and
-            # the last failure stays visible on the row.
+            # the last failure stays visible on the row. A cancel still set
+            # here came after the commit (an earlier one ended the job just
+            # above): a no-op (I6), so it is cleared.
             await self._requeue(
                 connection,
                 job_id=job_id,
@@ -1257,6 +1268,7 @@ class PgJobRepository(JobRepository):
                 first_failed_at=row["first_failed_at"],
                 run_alone=row["run_alone"],
                 available_at=row["now"],
+                clear_cancel=True,
             )
             return True
 
@@ -1466,6 +1478,7 @@ class PgJobRepository(JobRepository):
                 first_failed_at=first_failed_at,
                 run_alone=True,
                 available_at=available_at,
+                clear_cancel=True,
             )
             return "committed"
         if row["cancel_requested"]:

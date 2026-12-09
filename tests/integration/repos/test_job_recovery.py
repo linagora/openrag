@@ -99,7 +99,7 @@ async def _row(store, job_id: str):
     return await store.pool.fetchrow(
         """
         SELECT status, attempt, failures, run_alone, error_code, error_reason, error, first_failed_at,
-               available_at, lease_owner, completed_at, clock_timestamp() AS now,
+               available_at, lease_owner, completed_at, cancel_requested, clock_timestamp() AS now,
                payload ? 'callback_token_encrypted' AS has_token
           FROM jobs WHERE id = $1
         """,
@@ -1082,30 +1082,48 @@ async def test_r33_a_post_commit_step_that_always_fails_never_fails_the_job(post
 
 
 async def test_a_committed_job_is_not_cancelled(postgres_store, submission):
-    """I8 and I6: a cancel after the commit, seen by the worker or the sweeper, is a no-op."""
+    """I8 and I6: a cancel after the commit, seen by the worker or the sweeper, is a no-op.
+
+    The job goes back to the queue through each path a committed job takes
+    (a failure, a give-back, an expired lease), and each time the next claim
+    takes it again: a cancel_requested left set would keep it QUEUED for good.
+    """
     job = await _enqueue(postgres_store, submission)
     [running] = await _claim(postgres_store)
     assert await _commit(postgres_store, running)
-    await postgres_store.pool.execute("UPDATE jobs SET cancel_requested = true WHERE id = $1", job.id)
 
+    async def cancel_after_the_commit():
+        await postgres_store.pool.execute("UPDATE jobs SET cancel_requested = true WHERE id = $1", job.id)
+
+    await cancel_after_the_commit()
     assert not await postgres_store.job_repo.settle_job(
         job_id=job.id, attempt=running.attempt, owner="worker-a", status=DocumentStatus.CANCELLED
     )
     assert await _fail(postgres_store, running, FileFenceLostError(job.file_id, PARTITION)) == "requeued"
-    [again] = await _claim(postgres_store) or [None]
-    assert again is None  # a cancel requested keeps it out of the claim
-    await postgres_store.pool.execute("UPDATE jobs SET cancel_requested = false WHERE id = $1", job.id)
+    assert not (await _row(postgres_store, job.id))["cancel_requested"]
     await _make_due(postgres_store, job.id)
     [again] = await _claim(postgres_store)
-    await postgres_store.pool.execute("UPDATE jobs SET cancel_requested = true WHERE id = $1", job.id)
+    assert again.id == job.id
+
+    await cancel_after_the_commit()
     assert await postgres_store.job_repo.give_back_job(job_id=job.id, attempt=again.attempt, owner="worker-a")
-    assert (await _row(postgres_store, job.id))["status"] == "QUEUED"
-    await postgres_store.pool.execute("UPDATE jobs SET cancel_requested = false WHERE id = $1", job.id)
+    row = await _row(postgres_store, job.id)
+    assert (row["status"], row["cancel_requested"]) == ("QUEUED", False)
     [again] = await _claim(postgres_store)
-    await postgres_store.pool.execute("UPDATE jobs SET cancel_requested = true WHERE id = $1", job.id)
+    assert again.id == job.id
+
+    await cancel_after_the_commit()
     await _expire(postgres_store, job.id)
     assert (await _sweep(postgres_store)).committed == 1
-    assert (await _row(postgres_store, job.id))["status"] == "QUEUED"
+    row = await _row(postgres_store, job.id)
+    assert (row["status"], row["cancel_requested"]) == ("QUEUED", False)
+    await _make_due(postgres_store, job.id)
+    [again] = await _claim(postgres_store)
+    assert again.id == job.id
+    assert await postgres_store.job_repo.settle_job(
+        job_id=job.id, attempt=again.attempt, owner="worker-a", status=DocumentStatus.COMPLETED
+    )
+    assert (await _row(postgres_store, job.id))["status"] == "COMPLETED"
 
 
 # --- Solo runs, explicitly (section 1) ---------------------------------------
