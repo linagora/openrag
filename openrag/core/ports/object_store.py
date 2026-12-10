@@ -43,10 +43,21 @@ The contract, for every adapter:
 * **Failures.** Anything else the backend reports is an ``ObjectStoreError``.
   Its message can reach the client: it names the key and the reason, never a
   path or an address of the backend.
+* **Keys and sources.** A catalog row names its upload by ``object_key``,
+  and also records the ``source`` :meth:`ObjectStore.source_for` gives for
+  that key, which releases before the key was recorded read.
+  :meth:`ObjectStore.key_of` is the key a row or a task names: its
+  ``object_key``, else, for a row written before it, the key
+  :meth:`ObjectStore.key_for_source` reads back from its ``source``, without
+  I/O. ``key_for_source(source_for(key)) == key`` for every key, and a
+  ``source`` that names no key gives ``None``, so nothing outside the store is
+  ever reached through one. Decision D14 in
+  ``docs/indexing_refactor_decisions.md``.
 """
 
 from __future__ import annotations
 
+import asyncio
 import re
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Mapping
@@ -55,7 +66,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 
-from core.utils.exceptions import InvalidByteRangeError, ValidationError
+from core.utils.cancellation import wait_out
+from core.utils.exceptions import InvalidByteRangeError, InvalidObjectKeyError, ValidationError
+from core.utils.logging import get_logger
+from core.utils.object_keys import ORIGINALS, parse_key, validate_key
+
+logger = get_logger()
 
 # S3 keeps 2 KiB of user metadata, and its headers are ASCII: the S3 adapter
 # percent-encodes values, which can triple them, and adds its own entries
@@ -214,6 +230,81 @@ class ObjectStore(ABC):
         serves the bytes itself. ``ttl_seconds`` must be positive.
         """
 
+    def source_for(self, key: str) -> str:
+        """The ``source`` a catalog row records for the object under ``key``.
+
+        The key itself, unless the adapter keeps a locator its rows have
+        always used: the filesystem gives the file's path. Refuses an invalid
+        key with ``InvalidObjectKeyError``.
+        """
+        return validate_key(key)
+
+    def key_for_source(self, source: str) -> str | None:
+        """The key of the object a row's ``source`` names, or ``None`` if it names none.
+
+        The inverse of :meth:`source_for`. An adapter that also reads
+        ``source`` values written before it existed (paths under ``data_dir``)
+        maps them here. Never raises: a ``source`` comes from the catalog, and
+        one this store can't read names nothing to open or delete.
+        """
+        if not isinstance(source, str):
+            return None
+        try:
+            return validate_key(source)
+        except InvalidObjectKeyError:
+            return None
+
+    def key_of(
+        self,
+        metadata: Mapping[str, object] | None,
+        *,
+        partition: str | None = None,
+        file_id: str | None = None,
+    ) -> str | None:
+        """The key of the object a catalog row's or a task's metadata names, or ``None``.
+
+        Its ``object_key``; for a row written before the key was recorded,
+        the key its ``source`` maps to (:meth:`key_for_source`). An
+        ``object_key`` that isn't a valid key names nothing, and its
+        ``source`` is not read in its place. Never raises.
+
+        Given the ``partition`` and ``file_id`` of the row, an ``originals/``
+        key built for another file names nothing either: every original is
+        stored under its own file's partition and id, so such a key was set
+        by a client, or is a copy's whose source had lost its original.
+        """
+        if not metadata:
+            return None
+        key = metadata.get("object_key")
+        if key is not None:
+            try:
+                key = validate_key(key) if isinstance(key, str) else None
+            except InvalidObjectKeyError:
+                return None
+        else:
+            source = metadata.get("source")
+            key = self.key_for_source(source) if isinstance(source, str) and source else None
+        if key is not None and partition is not None and file_id is not None:
+            parsed = parse_key(key)
+            if parsed.prefix == ORIGINALS and (parsed.partition, parsed.file_id) != (partition, file_id):
+                return None
+        return key
+
+    async def discard(self, key: str) -> None:
+        """Delete an object no one will read, best effort. Raises only its caller's cancellation.
+
+        For a write whose job never takes it (a rejected upload, a failed
+        download). Shielded: a caller cancelled meanwhile, a client that went
+        away, still deletes it, and is cancelled once the delete has settled,
+        by an anyio cancel scope too.
+        A failure is logged, and what stays is the orphan script's to find.
+        """
+        deleting = asyncio.ensure_future(self.delete(key))
+        deleting.add_done_callback(lambda task: _log_discard_failure(task, key))
+        # A failed delete is logged by the callback; the caller's error wins.
+        if (cancelled := await wait_out(deleting)) is not None:
+            raise cancelled
+
     async def put_bytes(self, key: str, data: bytes, metadata: Mapping[str, str] | None = None) -> ObjectInfo:
         """Store ``data`` under ``key``: :meth:`put_stream` for content already in memory."""
 
@@ -221,6 +312,16 @@ class ObjectStore(ABC):
             yield data
 
         return await self.put_stream(key, _one_chunk(), metadata)
+
+
+def _log_discard_failure(task: asyncio.Future, key: str) -> None:
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.bind(key=key, error=str(exc)).warning(
+            "Could not delete an object no one reads; the orphan script finds it."
+        )
 
 
 __all__ = [

@@ -80,7 +80,7 @@ async def test_the_marker_loader_names_the_memory_setting_whatever_ran_out(monke
 
 
 async def test_the_docling_loader_converts_through_its_conversion():
-    result = object()
+    result = [object()]
     conversion = _Conversion(result=result)
 
     assert await docling_workers.DoclingLoader(conversion)._dispatch("/tmp/doc.pdf") is result
@@ -162,7 +162,8 @@ async def test_the_docling_ray_conversion_calls_the_pool_as_the_loader_did(monke
     calls = _recording_call(monkeypatch, docling_workers, result)
     adapter = _adapter(docling_workers.RayDoclingConversion, docling_timeout=90)
 
-    assert await adapter.convert("/tmp/doc.pdf") is result
+    # The pool converts the file in one piece: one chunk.
+    assert await adapter.convert("/tmp/doc.pdf") == [result]
     assert calls == [
         {"future": "ref:/tmp/doc.pdf", "timeout": 90, "task_description": "DoclingLoader PDF loading (doc.pdf)"}
     ]

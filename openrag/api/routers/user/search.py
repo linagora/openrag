@@ -33,7 +33,7 @@ from core.retrieval.trace import (
     RetrievalTraceBuilder,
     canonical_fingerprint,
 )
-from core.utils.consts import MAX_RERANK_CANDIDATES, RETRIEVAL_SCORE_KEYS
+from core.utils.consts import MAX_RERANK_CANDIDATES, RETRIEVAL_SCORE_KEYS, without_store_keys
 from core.utils.filter_validation import validate_search_filter
 from core.utils.logging import get_logger
 from di.providers import (
@@ -132,7 +132,7 @@ def _documents(request: Request, chunks) -> list[dict]:
         # metadata into typed Chunk fields; to_langchain merges them back so
         # the API contract (metadata.file_id, _id, …) matches the
         # pre-Phase-8 router that returned the raw Document metadata.
-        meta = c.to_langchain().metadata
+        meta = without_store_keys(c.to_langchain().metadata)
         # Scores describe how this query ranked the chunk, not the chunk
         # itself: lift them out of metadata to sit beside it, as chat sources do.
         scores = {key: meta.pop(key) for key in RETRIEVAL_SCORE_KEYS if key in meta}

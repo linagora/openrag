@@ -301,7 +301,7 @@ class WorkspaceService:
         # the file is deleted, and orphans are deleted concurrently, so a read
         # inside either could wait on the pool forever.
         try:
-            source = await self._source_of_original(file_id, partition)
+            original = await self._original_of(file_id, partition)
         except asyncio.CancelledError:
             # The claim delete_workspace took must not stay CLAIMED.
             await self._release_cleanup_claim(file_id, partition)
@@ -312,7 +312,7 @@ class WorkspaceService:
             work=lambda: self._delete_claimed_file(file_id, partition),
             give_back=lambda: self._release_cleanup_claim(file_id, partition),
         )
-        await self._delete_original(source)
+        await self._delete_original(original)
 
     async def _release_cleanup_claim(self, file_id: str, partition: str) -> None:
         """Give back the claim ``delete_workspace`` took, as a cleanup that fails before touching vectors does."""
@@ -425,16 +425,16 @@ class WorkspaceService:
             raise
         logger.info("Deleted orphaned file", file_id=file_id, partition=partition)
 
-    async def _source_of_original(self, file_id: str, partition: str) -> str | None:
-        """The uploaded original of a file about to go; ``None`` keeps it."""
+    async def _original_of(self, file_id: str, partition: str) -> str | None:
+        """The key of the uploaded original of a file about to go; ``None`` keeps it."""
         if self._originals_cleaner is None:
             return None
-        return await self._originals_cleaner.source_of(file_id, partition)
+        return await self._originals_cleaner.original_of(file_id, partition)
 
-    async def _delete_original(self, source: str | None) -> None:
+    async def _delete_original(self, key: str | None) -> None:
         """Once the file's row is gone, its original goes too, unless a copy references it."""
-        if self._originals_cleaner is not None and source is not None:
-            await self._originals_cleaner.delete_unreferenced([source])
+        if self._originals_cleaner is not None and key is not None:
+            await self._originals_cleaner.delete_unreferenced([key])
 
     async def retry_failed_file_cleanup(self, file_id: str, partition: str) -> bool:
         """Retry a failed or abandoned cleanup while keeping attachment fenced.
@@ -445,7 +445,7 @@ class WorkspaceService:
         file that turns out not to be eligible costs no task its fence.
         """
         # Outside the cleanup session and the fence, as in _delete_file.
-        source = await self._source_of_original(file_id, partition)
+        original = await self._original_of(file_id, partition)
         retried = await self._with_delete_fence(
             file_id,
             partition,
@@ -453,7 +453,7 @@ class WorkspaceService:
             take_over_indexing=False,
         )
         if retried:
-            await self._delete_original(source)
+            await self._delete_original(original)
         return retried
 
     async def _retry_claimed_file_cleanup(self, file_id: str, partition: str) -> bool:

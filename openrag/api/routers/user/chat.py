@@ -26,10 +26,11 @@ from api.dependencies.model_limits import token_budget
 from api.dependencies.retrieval_diagnostics import get_retrieval_diagnostics_guard
 from api.dependencies.token_budget import apply_default_max_tokens, check_tokens_limit, max_prompt_tokens_for
 from api.error_handlers import log_level_for
-from api.routers.user.source_links import build_document_source_link
+from api.routers.user.source_links import build_document_source_link, original_is_served
 from api.schemas.user.chat import OpenAIChatCompletionRequest, OpenAICompletionRequest
 from core.chat.routing import is_direct_llm_model as _names_the_llm
 from core.chat.routing import resolve_route
+from core.chat.workflow import PrepareSources
 from core.config import load_config
 from core.models.chat import ChatOptions
 from core.utils import consts
@@ -37,7 +38,13 @@ from core.utils.exceptions import OpenRAGError
 from core.utils.logging import get_logger
 from core.utils.text import sanitize_text
 from core.utils.web_url import normalize_web_url
-from di.providers import get_chat_service, get_config, get_partition_service
+from di.providers import (
+    get_chat_service,
+    get_config,
+    get_conversion_service,
+    get_partition_service,
+    get_upload_store,
+)
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse, StreamingResponse
 
@@ -99,7 +106,7 @@ async def list_models(
     return JSONResponse(content={"object": "list", "data": models})
 
 
-def __prepare_sources(request: Request, docs: list, web_results: list | None = None):
+def __prepare_sources(request: Request, docs: list, web_results: list | None = None, served: dict | None = None):
     def static_url(extract_id) -> str:
         # Authorized, partition-checked download keyed by chunk id (replaces the
         # open /static mount). The file is resolved server-side from the chunk.
@@ -108,10 +115,15 @@ def __prepare_sources(request: Request, docs: list, web_results: list | None = N
     def chunk_url(extract_id) -> str:
         return str(request.url_for("get_extract", extract_id=extract_id))
 
+    def original_kept(metadata) -> bool:
+        file = _file_of(metadata)
+        # A chunk naming no file is a 404 at /static; a file not checked keeps its link.
+        return file is not None and (served or {}).get(file, True)
+
     links = []
     for doc in docs:
         doc_metadata = dict(doc.metadata)
-        links.append(build_document_source_link(doc_metadata, static_url, chunk_url))
+        links.append(build_document_source_link(doc_metadata, static_url, chunk_url, original_kept))
     for result in web_results or []:
         url = normalize_web_url(result.url)
         if url is None:
@@ -125,6 +137,102 @@ def __prepare_sources(request: Request, docs: list, web_results: list | None = N
             }
         )
     return links
+
+
+def _source_preparer(request: Request) -> PrepareSources:
+    """Builds the sources of one request: a ``file_url`` only for an original ``/static`` serves.
+
+    Whether it does is read once per file and per request (:func:`_check_originals`),
+    for the answer's sources and its ``all_retrieved_sources`` alike, with
+    :data:`_ORIGINAL_CHECKS_IN_FLIGHT` slots for the whole request: a check the
+    first list gave up on holds its slot until its I/O ends.
+    """
+    served: dict[tuple[str, str], bool] = {}
+    slots = asyncio.Semaphore(_ORIGINAL_CHECKS_IN_FLIGHT)
+
+    async def prepare(docs: list, web_results: list | None = None) -> list:
+        await _check_originals(request, docs, served, slots)
+        return __prepare_sources(request, docs, web_results, served)
+
+    return prepare
+
+
+def _file_of(metadata) -> tuple[str, str] | None:
+    """The ``(partition, file_id)`` a chunk's metadata names, as ``/static`` reads them."""
+    partition, file_id = metadata.get("partition"), metadata.get("file_id")
+    if isinstance(partition, str) and partition and isinstance(file_id, str) and file_id:
+        return partition, file_id
+    return None
+
+
+# Catalog reads and store checks in flight at once for one request's sources.
+_ORIGINAL_CHECKS_IN_FLIGHT = 8
+# How long the answer waits for them, once per source list: a check still
+# running then keeps its file's link, and the answer goes on.
+_ORIGINAL_CHECKS_DEADLINE_SECONDS = 1.0
+
+
+async def _check_originals(
+    request: Request, docs: list, served: dict[tuple[str, str], bool], slots: asyncio.Semaphore
+) -> None:
+    """Record in *served* whether ``/static`` serves the original of each file of *docs* not yet checked.
+
+    Read as ``/static`` reads it, from the file's catalog row
+    (:func:`original_is_served`), never from the chunk, which can name another
+    key than its row. A file whose check fails or is still running after
+    :data:`_ORIGINAL_CHECKS_DEADLINE_SECONDS`, and every file while the
+    container is unavailable, is recorded as served: its sources keep their
+    link, and it isn't checked again in this request.
+    """
+    files = sorted({file for doc in docs if (file := _file_of(doc.metadata)) is not None} - served.keys())
+    if not files:
+        return
+    try:
+        store = get_upload_store(request)
+        catalog = get_conversion_service(request)
+    except HTTPException:  # a 503 from a degraded container: the links stay as they were
+        served.update(dict.fromkeys(files, True))
+        return
+
+    async def served_from_catalog(partition: str, file_id: str) -> bool:
+        async with slots:
+            record = await catalog.get_file_metadata(file_id, partition)
+            return await original_is_served(store, record, partition=partition, file_id=file_id)
+
+    checks = {asyncio.ensure_future(served_from_catalog(*file)): file for file in files}
+    try:
+        _, late = await asyncio.wait(checks, timeout=_ORIGINAL_CHECKS_DEADLINE_SECONDS)
+    except BaseException:  # the request is cancelled: so are its checks
+        for check in checks:
+            check.cancel()
+            check.add_done_callback(_settle_late_check)
+        raise
+    for check, (partition, file_id) in checks.items():
+        # Every outcome is recorded, so a file is checked once per request even
+        # when its check fails or runs late: its sources keep their link.
+        if check in late:
+            served[(partition, file_id)] = True
+        elif (error := check.exception()) is not None:
+            served[(partition, file_id)] = True
+            logger.bind(partition=partition, file_id=file_id, error=str(error)).warning(
+                "Can't tell whether a source's original is kept: its file_url is kept."
+            )
+        else:
+            served[(partition, file_id)] = check.result()
+    if late:
+        # Not awaited: the answer doesn't wait for a check stuck in I/O to unwind.
+        for check in late:
+            check.cancel()
+            check.add_done_callback(_settle_late_check)
+        logger.bind(files=len(late), deadline_seconds=_ORIGINAL_CHECKS_DEADLINE_SECONDS).warning(
+            "Source original checks ran past their deadline: those sources keep their file_url."
+        )
+
+
+def _settle_late_check(check: asyncio.Future) -> None:
+    """Retrieve how a check nobody awaits ended, so asyncio doesn't report it as never retrieved."""
+    if not check.cancelled():
+        check.exception()
 
 
 def is_direct_llm_model(
@@ -172,7 +280,8 @@ Each entry in those arrays is shaped `{"source_type": "document", "chunk": {...}
 "rerank_score": 0.64, "chunk_url": "...", "file_url": "..."}` — `chunk` holds the
 chunk's own metadata, its siblings are what the server computed about it.
 `rerank_score` is absent when no reranker ran, and `file_url` when the chunk has
-no source file. Web entries (`source_type: "web"`) are flat: `url`, `title`,
+no source file or its original can't be downloaded (an upload deleted once indexed,
+`SAVE_UPLOADED_FILES=false`). Web entries (`source_type: "web"`) are flat: `url`, `title`,
 `snippet`, no `chunk`.
 
 **Streaming:**
@@ -253,8 +362,7 @@ async def openai_chat_completion(
     await asyncio.to_thread(check_tokens_limit, request, log, budget)
     max_prompt_tokens = max_prompt_tokens_for(request, budget)
 
-    def prep(docs, web):
-        return __prepare_sources(request2, docs, web)
+    prep = _source_preparer(request2)
 
     if request.stream:
 
@@ -338,7 +446,8 @@ Each entry in those arrays is shaped `{"source_type": "document", "chunk": {...}
 "rerank_score": 0.64, "chunk_url": "...", "file_url": "..."}` — `chunk` holds the
 chunk's own metadata, its siblings are what the server computed about it.
 `rerank_score` is absent when no reranker ran, and `file_url` when the chunk has
-no source file. Web entries (`source_type: "web"`) are flat: `url`, `title`,
+no source file or its original can't be downloaded (an upload deleted once indexed,
+`SAVE_UPLOADED_FILES=false`). Web entries (`source_type: "web"`) are flat: `url`, `title`,
 `snippet`, no `chunk`.
 
 **Note:** Streaming is not supported for this endpoint.
@@ -400,7 +509,7 @@ async def openai_completion(
     resp = await service.complete(
         partitions=partitions,
         payload=request.model_dump(exclude_none=True),
-        prepare_sources=lambda docs, _web: __prepare_sources(request2, docs),
+        prepare_sources=_source_preparer(request2),
         max_prompt_tokens=max_prompt_tokens_for(request, budget),
         resolved_request=resolved,
     )

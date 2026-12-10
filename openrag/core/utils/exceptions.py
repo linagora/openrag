@@ -339,6 +339,17 @@ class ServiceUnavailableError(OpenRAGError):
         super().__init__(message, code=code, status_code=status_code, **kwargs)
 
 
+class CatalogWriteNotStartedError(ServiceUnavailableError):
+    """A catalog write that failed before its transaction began: no connection, or no BEGIN.
+
+    Nothing was written, which the bare driver error doesn't say: a connection
+    lost at the COMMIT raises the same one. Raised only before the BEGIN.
+    """
+
+    def __init__(self, message: str, **kwargs):
+        super().__init__(message, code="CATALOG_UNAVAILABLE", **kwargs)
+
+
 class FileFenceUnavailableError(ServiceUnavailableError):
     """An operation stopped because its file fence could not be renewed (#1430).
 
@@ -642,6 +653,17 @@ def mark_indexing_worker_may_be_running(exc: BaseException) -> None:
 def indexing_worker_may_be_running(exc: BaseException) -> bool:
     """Whether ``exc`` was raised while an indexing worker may still be live."""
     return getattr(exc, _INDEXING_WORKER_MAY_BE_RUNNING_ATTR, False) is True
+
+
+class ChunkTimeoutError(TimeoutError):
+    """One chunk's own work ran past its bound (IDX_03B_SPEC P6).
+
+    A Marker child's limit, a chunk's call to its pool: the chunk already held
+    its slot, so the time is the file's own, whatever else was running. Fatal,
+    ``parse_timeout``, on either path. Still a ``TimeoutError`` for every
+    handler of a timeout; the class lets ``classify_failure`` tell it from a
+    whole-file deadline (:class:`ParseTimeoutError`) without a message.
+    """
 
 
 class ParseTimeoutError(TimeoutError):

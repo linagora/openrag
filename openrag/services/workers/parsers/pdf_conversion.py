@@ -31,15 +31,23 @@ class MarkerConversion(Protocol):
 
 
 class DoclingResult(Protocol):
-    """The part of a Docling conversion the loader reads: a ``ConversionResult`` has it."""
+    """The part of a Docling conversion the loader reads: a ``ConversionResult`` has it.
+
+    ``document`` numbers its pages, and its pictures' ``prov``, as the PDF does
+    (Docling keeps the PDF's numbers when it converts a page range); ``pages``
+    holds one entry per page converted.
+    """
 
     document: DoclingDocument
     pages: Sequence[Any]
 
 
 class DoclingConversion(Protocol):
-    async def convert(self, file_path: str) -> DoclingResult:
-        """Docling's conversion of the whole PDF at *file_path*.
+    async def convert(self, file_path: str) -> list[DoclingResult]:
+        """Docling's conversion of the PDF at *file_path*, up to ``pdf_page_cap()`` pages.
+
+        One result per page chunk, in page order, the chunks' pages not
+        overlapping. A conversion that does not split the file returns one.
 
         Raises ``InvalidDocumentError`` for a file that is not a readable PDF.
         """

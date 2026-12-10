@@ -26,7 +26,7 @@ from docling.document_converter import DocumentConverter, PdfFormatOption
 from docling.pipeline.base_pipeline import PaginatedPipeline
 from services.inference.parsers import _base_openai_parser
 from services.inference.parsers.dotsocr import DotsOCRPdfClient
-from services.workers.parsers import docling_workers, marker_workers
+from services.workers.parsers import docling_workers, marker_workers, pdf_runtime
 
 CAP = 3
 
@@ -68,7 +68,7 @@ def test_zero_or_a_negative_limit_disables_the_cap(monkeypatch, limit):
 
 def test_every_pdf_parser_reads_the_one_shared_cap():
     """One constant, not a copy each parser could let drift."""
-    assert marker_workers.pdf_page_cap is pdf_page_cap
+    assert pdf_runtime.pdf_page_cap is pdf_page_cap, "Marker reads the cap through pdf_runtime"
     assert docling_workers.pdf_page_cap is pdf_page_cap
     assert pymupdf_parser.pdf_page_cap is pdf_page_cap
     assert _base_openai_parser.pdf_page_cap is pdf_page_cap

@@ -381,7 +381,7 @@ class ChatService:
             payload={"messages": messages, "metadata": metadata},
             options=ChatOptions.from_metadata(metadata),
             llm=resolved.llm,
-            prepare_sources=lambda _docs, _web: [],
+            prepare_sources=_no_sources,
             started=started,
             partition_configs=resolved.configs,
             request_id=request_id,
@@ -505,12 +505,17 @@ class ChatService:
             )
         prepared = PreparedAnswer(
             payload=payload,
-            sources=prepare_sources(docs, []),
-            all_sources=prepare_sources(retrieved_docs, []) if include_all_retrieved else None,
+            sources=await prepare_sources(docs, []),
+            all_sources=await prepare_sources(retrieved_docs, []) if include_all_retrieved else None,
             include_all_retrieved=include_all_retrieved,
             citation_protocol_active=partitions is not None,
         )
         return await self._answer.complete(prepared, llm=llm)
+
+
+async def _no_sources(_docs: list, _web_results: list) -> list:
+    """No sources: a retrieval trace runs the search, not the answer."""
+    return []
 
 
 __all__ = ["ChatService", "ResolvedChatRequest"]

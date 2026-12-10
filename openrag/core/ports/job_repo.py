@@ -5,10 +5,11 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Protocol
+from typing import Any, Literal, Protocol
 
-from core.models.catalog import IndexationJob
+from core.models.catalog import DocumentStatus, IndexationJob
 from core.models.stage_progress import (
     DurableStageProgress,
     StageProgressEvent,
@@ -17,6 +18,7 @@ from core.models.stage_progress import (
     StageProgressSummary,
     StageProgressWriteResult,
 )
+from core.utils.failure_kind import Failure
 
 
 class JobListSnapshot(Protocol):
@@ -41,6 +43,60 @@ class JobListSnapshot(Protocol):
     ) -> list[tuple[str, IndexationJob | None]]: ...
 
 
+#: What ``fail_job`` did with a failed attempt (IDX_03B_SPEC sections 3 and 6).
+#: ``requeued``: T6, the job waits in the queue. ``failed``: T5. ``poisoned``:
+#: T5 because charged failures reached ``max_attempts``. ``budget_exhausted``:
+#: T5 because a dependency stayed down past the retry budget. ``cancelled``:
+#: a cancel was requested before the failure, so the job ends ``CANCELLED``.
+#: ``stale``: the fencing token no longer matches, nothing changed.
+QueueFailOutcome = Literal["requeued", "failed", "poisoned", "budget_exhausted", "cancelled", "stale"]
+
+#: What ``settle_job`` did. ``settled``: the job ended as asked. ``stale``: the
+#: fencing token no longer matches, nothing changed: the worker drops its
+#: result. ``committed``: a cancel of a job whose catalog commit happened,
+#: which only ends ``COMPLETED`` (I8): the worker still owns the job and
+#: finishes it.
+QueueSettleOutcome = Literal["settled", "stale", "committed"]
+
+
+@dataclass(frozen=True)
+class QueueSweepResult:
+    """What one sweeper round did (IDX_03B_SPEC T8 and section 5).
+
+    ``reclaimed``: expired solo runs charged and requeued with their backoff.
+    ``sent_solo``: expired shared runs requeued uncharged, with ``run_alone``.
+    ``committed``: expired runs of committed jobs, requeued uncharged (I8).
+    ``poisoned``: ids of the jobs the round failed as poison, whose callback
+    the sweeper sends after the round's transaction, outside its lock.
+    """
+
+    lock_acquired: bool = False
+    reclaimed: int = 0
+    sent_solo: int = 0
+    poisoned: tuple[str, ...] = field(default_factory=tuple)
+    cancelled: int = 0
+    committed: int = 0
+    released_slots: int = 0
+    released_fences: int = 0
+    released_claims: int = 0
+    tokens_cleared: int = 0
+    purged: int = 0
+
+
+@dataclass(frozen=True)
+class QueueCallback:
+    """A settled queue job's callback, for whoever settled it to send once."""
+
+    job_id: str
+    callback_url: str
+    partition: str
+    file_id: str
+    status: Literal["success", "error"]
+    metadata: dict[str, Any]
+    callback_token: str | None
+    failure: Failure | None
+
+
 class JobRepository(ABC):
     """Durable records for indexing tasks."""
 
@@ -55,6 +111,108 @@ class JobRepository(ABC):
         callback_token: str | None = None,
     ) -> IndexationJob:
         """Create a job and reserve its quota and fence atomically."""
+
+    @abstractmethod
+    async def claim_jobs(
+        self, *, lanes: Sequence[str], limit: int, owner: str, lease_seconds: int
+    ) -> list[IndexationJob]:
+        """Atomically claim due jobs from any supported lane."""
+
+    @abstractmethod
+    async def heartbeat_jobs(
+        self, *, claims: Sequence[tuple[str, int]], owner: str, lease_seconds: int
+    ) -> dict[str, bool]:
+        """Renew matching live ``(job_id, attempt)`` claims and return cancellation flags.
+
+        The result contains only claims that were renewed. ``False`` means the
+        claim was renewed without a cancellation request; ``True`` means it
+        was renewed with cancellation requested. A missing job ID means the
+        claim was not renewed.
+        """
+
+    @abstractmethod
+    async def settle_job(
+        self,
+        *,
+        job_id: str,
+        attempt: int,
+        owner: str,
+        status: Literal[DocumentStatus.COMPLETED, DocumentStatus.CANCELLED],
+    ) -> QueueSettleOutcome:
+        """End a live attempt ``COMPLETED`` (T4) or ``CANCELLED`` (T10's end).
+
+        Guarded by the fencing token ``(job_id, attempt, owner)`` and
+        ``SERIALIZING``; the same transaction releases the file's fence, the
+        quota slot when the commit did not consume it, and the content claim.
+        A cancel of a committed job returns ``committed`` and changes nothing
+        (I6, I8), unless a delete holds the file's fence: the delete removes
+        what the job wrote, so the job ends ``CANCELLED`` with ``deleted``
+        (D20).
+        """
+
+    @abstractmethod
+    async def fail_job(
+        self,
+        *,
+        job_id: str,
+        attempt: int,
+        owner: str,
+        error: str,
+        error_reason: str,
+        failure: Failure,
+    ) -> QueueFailOutcome:
+        """Apply IDX_03B_SPEC section 6's rule for ``failure.kind`` (T5, T6).
+
+        ``error`` is the full text (a traceback) and ``error_reason`` the short
+        ``"ExceptionType: message"`` admins read; ``failure`` is
+        ``classify_failure``'s result. A requeued job keeps its holds; a failed
+        one releases them in the same transaction, and keeps its callback token
+        for the caller to send (``get_queue_callback``) and then clear. A
+        committed job is never failed (I8): any failure after its commit is
+        requeued, uncharged, with the dependency delay and no budget, unless
+        a delete holds the file's fence: then it ends ``CANCELLED`` with
+        ``deleted`` (``cancelled``, D20).
+        """
+
+    @abstractmethod
+    async def give_back_job(self, *, job_id: str, attempt: int, owner: str) -> bool:
+        """Return a live attempt to the queue on shutdown, uncharged (T7).
+
+        A job with a cancel requested ends ``CANCELLED`` instead, since nothing
+        else would settle it; so does a committed job whose file a delete holds
+        (D20). ``False``: the attempt is stale.
+        """
+
+    @abstractmethod
+    async def sweep_queue(self, *, batch_size: int = 100, retention_days: int = 30) -> QueueSweepResult:
+        """Run one sweeper round under the cluster-wide advisory lock.
+
+        Reclaims expired leases (T8), repairs what a dead process left on
+        terminal jobs (fence, slot, content claim: I5), clears callback tokens
+        left on rows settled over an hour ago, and purges settled queue rows
+        past retention. Skips, with ``lock_acquired=False``, when another
+        process holds the lock.
+        """
+
+    @abstractmethod
+    async def pending_vector_removals(self, *, limit: int = 100) -> list[tuple[str, str, str]]:
+        """``(job_id, partition, file_id)`` of ended jobs whose chunks are still to remove (section 4)."""
+
+    @abstractmethod
+    async def complete_vector_removal(self, job_id: str) -> bool:
+        """Clear the record once every chunk of the job is removed."""
+
+    @abstractmethod
+    async def get_queue_callback(self, job_id: str) -> QueueCallback | None:
+        """The callback a settled queue job still owes, or ``None``.
+
+        ``None`` for a job with no callback URL, one not ``COMPLETED`` or
+        ``FAILED``, or one whose token was already cleared by its sender.
+        """
+
+    @abstractmethod
+    async def clear_queue_callback_token(self, job_id: str) -> bool:
+        """Drop a settled job's encrypted callback token after its send."""
 
     @abstractmethod
     async def upsert_job(self, job: IndexationJob) -> IndexationJob:
@@ -179,6 +337,19 @@ class JobRepository(ABC):
     @abstractmethod
     async def fail_orphaned_jobs(self, *, active_ids: list[str], error: str, before: datetime) -> int:
         """Fail unfinished Ray jobs no live actor task owns, e.g. after a restart."""
+
+    @abstractmethod
+    async def claim_superseded_uploads(self, *, limit: int, source_prefix: str) -> list[tuple[str, str, datetime]]:
+        """Lease staged uploads that are due for cleanup and that nothing still uses.
+
+        ``source_prefix`` is the resolved upload directory with a trailing
+        ``/``: a catalog row whose ``source`` is the path an ``originals/``
+        or ``uploads/`` key names under it still references that key's object.
+        """
+
+    @abstractmethod
+    async def complete_superseded_upload(self, *, job_id: str, lease: datetime) -> None:
+        """Acknowledge deletion only while the matching cleanup lease is current."""
 
     @abstractmethod
     async def purge_terminal_jobs(self, *, older_than: datetime) -> int:

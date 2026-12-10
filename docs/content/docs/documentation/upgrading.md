@@ -24,7 +24,7 @@ as before. A chunk of pages whose largest page would render above
 the default of 16, a chunk whose pages are all A2 or smaller is untouched. See
 `env_vars.md`.
 
-This release moves the indexer actors to a new generation, `v24`: the pipeline
+This release moves the indexer actors to a new generation, `v25`: the pipeline
 now tells the parser whether to extract images, which an older worker never does.
 With Ray inside the OpenRAG pod or container, the default, the upgrade restarts
 Ray and both the indexer workers and the detached `MarkerPool` actor are
@@ -34,7 +34,7 @@ running: stop traffic and wait until no indexing task is active before the
 first replica of this release starts, as in
 [Upgrades that change the indexer generation](/openrag/documentation/kubernetes/#upgrades-that-change-the-indexer-generation).
 On an external cluster, retire the previous generation there (`v22` from 2.3.7,
-`v23` on a build of `develop`), as described in
+`v23` or `v24` on a build of `develop`), as described in
 [Retire an old indexer actor generation](/openrag/documentation/deploy_ray_cluster/#retire-an-old-indexer-actor-generation).
 
 The `MarkerPool` actor is detached too. On an external Ray cluster it survives
@@ -118,6 +118,115 @@ As for `POSTGRES_RUN_MIGRATIONS`, the chart can check `env.secrets` only when it
 renders the Secret itself: a `POSTGRES_AUTO_CREATE_DB` in an `env.existingSecret` or
 in a secret from an external secrets operator replaces `autoCreateDatabase`
 unchecked.
+
+## OpenRAG UNRELEASED: where uploaded files are stored
+
+Uploads, `index_url` downloads and `extractText` files are stored under new
+directories of `DATA_DIR`: `originals/<partition>/<file id>/<upload id>.<ext>`
+for a file kept after indexing, `uploads/` with `SAVE_UPLOADED_FILES=false`, and
+`tmp/` for a file read once. The partition and file id are base64-encoded and the
+file name is an upload id: the name a user gave is in the catalog, and a download
+from `/static` still offers it for "Save as". Files uploaded before stay where they
+are and are served, copied and deleted as before.
+
+Each file's catalog row now names its stored file by an `object_key`, the key it
+is stored under. A database migration sets it for every row, from the path the row
+records, resolving `DATA_DIR` from the configuration of the process that runs it:
+run it with the API's `DATA_DIR`. A row whose path is outside `DATA_DIR` (an
+earlier `DATA_DIR`, an `index_url` download in `/tmp`) gets none: as before,
+`/static` answers `404` for it and its file is not deleted. An `object_key` a
+client sent in a file's metadata before the upgrade is replaced or removed.
+
+Stop every API and MCP server of the previous release, and let its indexing
+finish, before the migration runs: they still let a client set `object_key`, and
+its workers write it to the row of a file they are still indexing, which the new
+release would then act on. Stop traffic and wait until no indexing task is active
+(`GET /queue/tasks?task_status=active` returns no task). Docker Compose's `up`
+stops the old container before the new one starts, and so does the chart with the
+embedded Ray (its `Recreate` strategy).
+
+On a shared Ray cluster (`ray.enabled: true`, or an external cluster set through
+`RAY_ADDRESS`) this is required, and not enough: this release moves the indexer
+to generation `v25`, so follow
+[Upgrades that change the indexer generation](/openrag/documentation/kubernetes/#upgrades-that-change-the-indexer-generation).
+The chart replaces OpenRAG pods one at a time, and with
+`postgresProvisioning.migrationJob.enabled` the migration Job runs while the
+previous release still serves: scale the OpenRAG Deployment to zero before
+`helm upgrade`. That does not stop what the previous release runs on the Ray
+cluster: its workers, and under Ray Serve its API, which keeps serving after the
+OpenRAG pods are gone. Delete every Ray pod too, as in
+[recreate the Ray pods](#openrag-235-on-kubernetes-recreate-the-ray-pods), and on
+an external cluster retire the previous generation there, as described in
+[Retire an old indexer actor generation](/openrag/documentation/deploy_ray_cluster/#retire-an-old-indexer-actor-generation).
+
+The migration updates `files` in batches of 1,000 rows, each committed on its own,
+so a row is locked only while its batch is written; then it builds an index on
+`files` concurrently, so writes go on meanwhile.
+
+Rolling back keeps working once the migration is downgraded: the downgrade
+removes `object_key` from every row. A previous release that applies migrations at
+startup refuses to start until then. One that doesn't
+(`postgresProvisioning.runMigrationsInApp: false`) starts on the upgraded database
+and lets clients set `object_key` again, and neither `helm rollback` nor its
+migration Job (a `pre-upgrade` hook) runs the downgrade. Run it before rolling
+back, from a pod of this release. `28e0fe341729-1` is the revision before this
+migration, whichever it is; to roll back further, downgrade to the last revision
+of the release you go back to:
+
+```bash
+kubectl exec -n <release namespace> deploy/<fullname>-openrag -- \
+  uv run --no-dev alembic -c /app/openrag/services/persistence/migrations/alembic/alembic.ini downgrade 28e0fe341729-1
+```
+
+Each new
+file's row still names its path, and the previous release offers it for "Save as"
+under its upload id.
+Only spreadsheets lose their download again: their chunks name only the file
+name, so the previous release's `/static` answers `404` for them, as it did before.
+A new file the previous release deletes leaves its hidden `.<name>.meta` behind,
+which `scripts/find_orphan_originals.py` doesn't list: its documentation says when
+to delete those.
+
+Do not create `originals`, `uploads`, `tmp` or `legacy` at the top of `DATA_DIR`.
+`DATA_DIR` must be on a case-sensitive filesystem: partition names and file ids are
+stored base64-encoded, and `aaa` and `aaG` encode to `YWFh` and `YWFH`.
+
+A partition name or file id longer than 191 bytes is now refused with `400` at
+upload, copy and `index_url`: it cannot be stored under its own directory. Such a
+partition can still be created, but takes no upload, and a file already indexed
+under such an id can be deleted but no longer replaced. To find them:
+
+```sql
+SELECT partition FROM partitions WHERE octet_length(partition) > 191;
+SELECT partition_name, file_id FROM files WHERE octet_length(file_id) > 191;
+```
+
+A copy of a file gets its own original, so deleting either no longer takes the
+other's. It takes as much space as its source's, and with the default
+`FILE_FENCES=ray` neither is deleted with its file:
+`scripts/find_orphan_originals.py --delete` removes those no file uses. It is made
+from the source's original when the copy starts. A copy of a file uploaded with
+`SAVE_UPLOADED_FILES=false`, whose upload is deleted once indexed, gets none, and
+neither does one that starts while its source is being deleted: the copy names its
+source's, as copies did before, and `/static` answers `404` for it once that is
+gone.
+
+`/static` serves the original the file's catalog row names, never the chunk's, so
+it now serves spreadsheets too: their chunks name only the file name, and
+`/static` answered `404` for them. A request for several byte ranges gets the
+whole file instead of a multipart answer, which was sent cut short; a single
+range, as media players send, is served as before. A download paused before the
+upgrade and resumed with a date in `If-Range` (the `Last-Modified` the previous
+release sent) starts over from the beginning once: the route sends no
+`Last-Modified`, and resumes only on its ETag.
+
+`scripts/find_orphan_originals.py` lists the files under the new directories too.
+
+A chat source no longer carries a `file_url` when `/static` would answer `404`
+for it: a file uploaded with `SAVE_UPLOADED_FILES=false`, before this release
+too, whose upload is deleted once indexed, and a copy that names an original
+which is gone. `chunk_url` is unchanged, and Chainlit shows the passage of such
+a source, a PDF's included, instead of leaving it out.
 
 ## OpenRAG 2.3.7: the reranker model revision
 
