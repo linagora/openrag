@@ -279,6 +279,17 @@ async def test_a_milvus_that_does_not_answer_fails_before_the_iterator_is_built(
     store._client.query_iterator.assert_not_called()
 
 
+async def test_a_query_of_every_field_bounds_its_schema_read_for_page_sizing(store):
+    """``"*"`` carries the vectors, so the page size reads the live schema first: bounded too."""
+    store._client.query_iterator.return_value.next.return_value = []
+
+    await store.query_chunks_by_filter("test_collection", {"file_id": "f"}, output_fields=["*"])
+
+    describes = store._client.describe_collection.call_args_list
+    assert len(describes) == 2  # page sizing, then the iterator's
+    assert all(c.kwargs.get("timeout") == store._timeout for c in describes)
+
+
 async def test_metadata_scan_yields_pages_without_draining_and_closes(store):
     iterator = MagicMock()
     iterator.next.side_effect = [[{"_id": 1, "file_id": "f"}], [{"_id": 2, "file_id": "g"}], []]
@@ -330,9 +341,11 @@ async def test_filter_query_defaults_to_every_field_but_the_vectors(store):
 
     projections = [c.kwargs["output_fields"] for c in store._client.query_iterator.call_args_list]
     assert projections == [["_id", "text", "partition", "file_id", "created_at", "$meta"]] * 2
-    # Read for the projection once; the iterator's bounded describe is per query.
-    schema_reads = [c for c in store._client.describe_collection.call_args_list if "timeout" not in c.kwargs]
-    assert len(schema_reads) == 1
+    # Read for the projection once; the iterator's own describe is per query.
+    # Every describe on the path is bounded.
+    describes = store._client.describe_collection.call_args_list
+    assert all(c.kwargs.get("timeout") == store._timeout for c in describes)
+    assert len([c for c in describes if c.args]) == 1
     # Rows written back need their vectors, so an explicit "*" is kept.
     await store.query_chunks_by_filter("test_collection", {"file_id": "f"}, output_fields=["*"])
     assert store._client.query_iterator.call_args.kwargs["output_fields"] == ["*"]

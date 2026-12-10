@@ -1376,7 +1376,9 @@ class MilvusVectorStore(VectorStore):
         :meth:`initialize` value, then to :data:`_UNKNOWN_VECTOR_DIM`.
         """
         try:
-            width = sum(_dense_fields(self._client.describe_collection(self._collection_name)).values())
+            width = sum(
+                _dense_fields(self._client.describe_collection(self._collection_name, timeout=self._timeout)).values()
+            )
         except Exception:
             width = 0
         return width or self._embedding_dimension or _UNKNOWN_VECTOR_DIM
@@ -3184,7 +3186,9 @@ class MilvusVectorStore(VectorStore):
         expr = self._build_filter_expr(filters)
         if not output_fields:
             if self._scalar_output_fields is None:
-                description = await asyncio.to_thread(self._client.describe_collection, self._collection_name)
+                description = await asyncio.to_thread(
+                    self._client.describe_collection, self._collection_name, timeout=self._timeout
+                )
                 self._scalar_output_fields = _scalar_output_fields(description)
             output_fields = list(self._scalar_output_fields)
         return await asyncio.to_thread(self._iter_query, expr, output_fields, limit=limit)
