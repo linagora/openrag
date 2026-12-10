@@ -281,6 +281,38 @@ async def test_r2_a_stale_attempt_commits_heartbeats_and_settles_nothing(postgre
     assert metadata["source"] == job.object_key
 
 
+@pytest.mark.parametrize("next_owner", ["worker-a", "worker-b"])
+async def test_a_stale_attempt_cannot_commit_while_the_new_one_runs(postgres_store, submission, next_owner):
+    """Section 4: the commit checks the whole fencing token (I1, I3).
+
+    The job is reclaimed and claimed again, by its old worker or another,
+    and the old attempt commits while the new one is still running: the job
+    is SERIALIZING and the fence is the job's, so only the attempt and the
+    owner can refuse it.
+    """
+    job = await _enqueue(postgres_store, submission)
+    [old] = await _claim(postgres_store)
+    await _expire(postgres_store, job.id)
+    await _sweep(postgres_store)
+    [new] = await _claim(postgres_store, owner=next_owner)
+    assert (new.id, new.attempt) == (job.id, old.attempt + 1)
+
+    with pytest.raises(FileFenceLostError):
+        await _commit(postgres_store, old)
+    assert await postgres_store.document_repo.get_indexed_by_job(job.file_id, PARTITION) is None
+
+    assert await _commit(postgres_store, new)
+    with pytest.raises(FileFenceLostError):
+        await postgres_store.document_repo.update_file_in_partition(
+            job.file_id,
+            PARTITION,
+            file_metadata={"source": "late"},
+            fence_holder_id=job.id,
+            queue_attempt=old.attempt,
+            queue_owner=old.lease_owner,
+        )
+
+
 async def test_a_requested_cancel_refuses_the_commit(postgres_store, submission):
     """I6: a cancel acknowledged before the commit wins."""
     job = await _enqueue(postgres_store, submission)
@@ -302,6 +334,32 @@ async def test_a_queue_commit_needs_the_whole_fencing_token(postgres_store):
         await postgres_store.document_repo.add_file_to_partition("f", PARTITION, queue_attempt=1, queue_owner=None)
     with pytest.raises(ValueError, match="fence holder"):
         await postgres_store.document_repo.add_file_to_partition("f", PARTITION, queue_attempt=1, queue_owner="w")
+
+
+async def test_a_queue_commit_with_nothing_else_to_write_records_its_job(postgres_store, submission):
+    """A replace whose row needs no field still commits (review of #1540).
+
+    ``indexed_by_job`` is what makes a job committed (I8, R8): without it, a
+    cancel would end the job CANCELLED and a retry would index again.
+    """
+    first = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    assert await _commit(postgres_store, running)
+    await postgres_store.pool.execute(
+        "UPDATE files SET indexed_by_job = 'an-earlier-job' WHERE partition_name = $1 AND file_id = $2",
+        PARTITION,
+        first.file_id,
+    )
+    update = postgres_store.document_repo.update_file_in_partition
+
+    with pytest.raises(FileFenceLostError):
+        await update(first.file_id, PARTITION, fence_holder_id=first.id, queue_attempt=running.attempt, queue_owner="w")
+    assert await postgres_store.document_repo.get_indexed_by_job(first.file_id, PARTITION) == "an-earlier-job"
+
+    assert await update(
+        first.file_id, PARTITION, fence_holder_id=first.id, queue_attempt=running.attempt, queue_owner="worker-a"
+    )
+    assert await postgres_store.document_repo.get_indexed_by_job(first.file_id, PARTITION) == first.id
 
 
 async def test_r8_a_retried_attempt_finds_its_own_commit_and_settles(postgres_store, submission):
@@ -874,6 +932,28 @@ async def test_r15_the_sweeper_releases_what_a_terminal_job_still_holds(postgres
     assert (await _sweep(postgres_store)).released_slots == 0
 
 
+async def test_the_sweeper_leaves_a_busy_leftover_for_the_next_round(postgres_store, submission):
+    """Its repairs never wait on a file's fence (review of #1540).
+
+    A poison or cancel earlier in the round may hold the user's row through
+    its slot release, and an enqueue takes the file's fence before the user's
+    row: waiting on the fence here could deadlock with it.
+    """
+    job = await _enqueue(postgres_store, submission)
+    await _claim(postgres_store)
+    await postgres_store.pool.execute("UPDATE jobs SET status = 'FAILED' WHERE id = $1", job.id)
+
+    async with postgres_store.pool.acquire() as connection, connection.transaction():
+        await connection.execute(
+            "SELECT 1 FROM file_fences WHERE partition_name = $1 AND file_id = $2 FOR UPDATE", PARTITION, job.file_id
+        )
+        result = await asyncio.wait_for(_sweep(postgres_store), timeout=5)
+        assert (result.released_slots, result.released_fences) == (0, 0)
+
+    result = await _sweep(postgres_store)
+    assert (result.released_slots, result.released_fences) == (1, 1)
+
+
 async def test_the_sweeper_purges_settled_queue_jobs_past_retention(postgres_store, submission):
     old = await _enqueue(postgres_store, submission, 1)
     recent = await _enqueue(postgres_store, submission, 2)
@@ -949,6 +1029,106 @@ async def test_r17_a_partition_with_nothing_running_goes_first(postgres_store, s
 
     [claimed] = await _claim(postgres_store)
     assert claimed.partition == "pb"
+
+
+async def test_replaces_waiting_for_their_fence_do_not_hide_a_partitions_claimable_job(postgres_store, submission):
+    """I7 orders claimable jobs (review of #1540).
+
+    Partition A has nothing running on cpu; its first four queued cpu jobs are
+    replaces waiting behind gpu runs of their files, its fifth is claimable.
+    Partition B has one cpu job running. Counted in A's window and rank, the
+    waiting replaces would push A's claimable job out of every read, and B
+    would get every claim until they ended.
+    """
+    await _partitions(postgres_store, "blk-a", "blk-b")
+    for index in range(3):
+        await _partition_job(postgres_store, submission, "blk-b", index)
+    assert (await _claim(postgres_store, owner="other"))[0].partition == "blk-b"
+
+    for index in range(4):
+        await _partition_job(postgres_store, submission, "blk-a", index, lane="gpu-marker")
+    assert len(await _claim(postgres_store, owner="gpu", limit=4, lanes=("gpu-marker",))) == 4
+    for index in range(4):
+        waiting = submission.model_copy(
+            update={
+                "id": f"blk-a-replace-{index}",
+                "partition": "blk-a",
+                "file_id": f"file-blk-a-{index}",
+                "object_key": f"uploads/blk-a-replace-{index}",
+            }
+        )
+        await postgres_store.job_repo.enqueue(waiting, default_quota=50, replace=True)
+    free = await _partition_job(postgres_store, submission, "blk-a", "free")
+
+    [claimed] = await _claim(postgres_store)
+
+    assert claimed.id == free.id
+
+
+async def test_a_replace_holding_its_own_fence_is_claimed(postgres_store, submission):
+    """The claim's filter keeps a replace whose fence it holds itself, and one the claim gives a fence."""
+    own = submission.model_copy(update={"id": "own-fence", "object_key": "uploads/o"})
+    await postgres_store.job_repo.enqueue(own, default_quota=50, replace=True)
+    assert await _fence_holder(postgres_store, own.file_id) == "own-fence"
+    [claimed] = await _claim(postgres_store)
+    assert claimed.id == "own-fence"
+
+    # One that waited behind a running job gets a fence from the claim once that job ends.
+    first = await _enqueue(postgres_store, submission, 2)
+    [running] = await _claim(postgres_store)
+    waiting = submission.model_copy(update={"id": "waited", "file_id": first.file_id, "object_key": "uploads/w"})
+    await postgres_store.job_repo.enqueue(waiting, default_quota=50, replace=True)
+    assert await _claim(postgres_store) == []
+    assert await _commit(postgres_store, running)
+    assert (
+        await postgres_store.job_repo.settle_job(
+            job_id=first.id, attempt=running.attempt, owner="worker-a", status=DocumentStatus.COMPLETED
+        )
+        == "settled"
+    )
+    [claimed] = await _claim(postgres_store)
+    assert claimed.id == "waited"
+
+
+async def test_a_replace_behind_an_expired_fence_of_a_gone_holder_is_claimed(postgres_store, submission):
+    """The claim's filter keeps a replace the claim can take over a fence for: expired, its holder gone."""
+    replace = submission.model_copy(update={"id": "behind-expired", "object_key": "uploads/e"})
+    await postgres_store.job_repo.enqueue(replace, default_quota=50, replace=True)
+    await postgres_store.pool.execute(
+        """
+        UPDATE file_fences SET holder_id = 'a-gone-task', expires_at = clock_timestamp() - interval '1 minute'
+         WHERE partition_name = $1 AND file_id = $2
+        """,
+        PARTITION,
+        replace.file_id,
+    )
+
+    [claimed] = await _claim(postgres_store)
+    assert claimed.id == "behind-expired"
+    assert await _fence_holder(postgres_store, replace.file_id) == "behind-expired"
+
+
+async def test_a_partition_being_deleted_is_read_once_per_claim(postgres_store, submission, monkeypatch):
+    """The claim skips a partition a delete holds, and its refills don't read its jobs again (review of #1540)."""
+    import asyncpg
+
+    await _partitions(postgres_store, "being-deleted")
+    for index in range(40):
+        await _partition_job(postgres_store, submission, "being-deleted", index)
+    reads = 0
+    fetch = asyncpg.connection.Connection.fetch
+
+    async def counting_fetch(self, query, *args, **kwargs):
+        nonlocal reads
+        reads += "WITH RECURSIVE requested_lanes" in query
+        return await fetch(self, query, *args, **kwargs)
+
+    monkeypatch.setattr(asyncpg.connection.Connection, "fetch", counting_fetch)
+    async with postgres_store.pool.acquire() as connection, connection.transaction():
+        await connection.execute("SELECT 1 FROM partitions WHERE partition = 'being-deleted' FOR UPDATE")
+        assert await asyncio.wait_for(_claim(postgres_store, limit=4), timeout=5) == []
+
+    assert reads <= 2
 
 
 async def test_r17a_a_newcomer_is_served_at_the_third_settle(postgres_store, submission):
@@ -1211,7 +1391,7 @@ async def _delete_takes_the_file(store, job: IndexationJob) -> None:
 
 @pytest.mark.parametrize("path", ["fail", "give_back", "sweep", "settle"])
 async def test_a_committed_job_whose_file_is_being_deleted_ends_cancelled(postgres_store, submission, path):
-    """D19: a delete after the commit wins over I8.
+    """D20: a delete after the commit wins over I8.
 
     Put back in the queue with the delete's cancel dropped, the job would be
     claimed once the delete removed the catalog row, miss its commit, and

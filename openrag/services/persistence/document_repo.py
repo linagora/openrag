@@ -1137,7 +1137,9 @@ class PgDocumentRepository(DocumentRepository):
         if chunk_count is not self._UNSET:
             params.append(chunk_count)
             sets.append(f"chunk_count = ${len(params)}")
-        if queued and sets:
+        if queued:
+            # A queue commit records its job even with nothing else to write:
+            # ``indexed_by_job`` is what makes the job committed (I8, R8).
             params.append(fence_holder_id)
             sets.append(f"indexed_by_job = ${len(params)}")
         if not sets:
@@ -1146,10 +1148,6 @@ class PgDocumentRepository(DocumentRepository):
             if fence_holder_id is not None:
                 async with self.pool.acquire() as conn, conn.transaction():
                     await _require_file_fence(conn, partition, file_id, fence_holder_id)
-                    if queued:
-                        await _require_live_queue_attempt(
-                            conn, partition, file_id, fence_holder_id, queue_attempt, queue_owner
-                        )
             return await self.file_exists_in_partition(file_id, partition)
         params.extend([file_id, partition])
         sql = f"""

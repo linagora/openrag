@@ -218,7 +218,7 @@ async def test_r6_a_delete_refuses_the_commit_of_a_running_replace(postgres_stor
 
 @pytest.mark.parametrize("path", ["fail", "sweep"])
 async def test_a_delete_after_the_commit_is_not_lost_when_the_job_goes_back(postgres_store, submission, path):
-    """D19, the review of #1540: the deleted file is not indexed again.
+    """D20, the review of #1540: the deleted file is not indexed again.
 
     The job commits; the delete flags it and takes the fence; before the delete
     removes the catalog row, a post-commit step fails or the lease expires.
