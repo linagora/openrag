@@ -161,9 +161,10 @@ async def _object_response(
         headers["Content-Range"] = f"bytes {offset}-{offset + length - 1}/{info.size}"
     headers["Content-Length"] = str(length)
     with _store_errors(log):
-        body = await _opened(store, info.key, byte_range)
+        first, body = await _opened(store, info.key, byte_range)
     return _ObjectResponse(
         body,
+        first=first,
         status_code=status_code,
         media_type=media_type or "application/octet-stream",
         headers=headers,
@@ -175,10 +176,13 @@ class _ObjectResponse(StreamingResponse):
 
     Starlette doesn't close the body when the client goes away mid-download,
     and leaves the open file to whenever the garbage collector finalizes it.
+    ``body`` is closed itself, not the iterator around it: a client gone
+    while the headers are sent never starts that iterator, and the stream
+    ``first`` was read from is open already.
     """
 
-    def __init__(self, body: AsyncGenerator[bytes, None], **kwargs) -> None:
-        super().__init__(body, **kwargs)
+    def __init__(self, body: AsyncGenerator[bytes, None], *, first: bytes | None = None, **kwargs) -> None:
+        super().__init__(_from_first(first, body), **kwargs)
         self._body = body
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -192,23 +196,25 @@ async def _read(store: ObjectStore, key: str, byte_range: ByteRange | None) -> A
             yield chunk
 
 
-async def _opened(store: ObjectStore, key: str, byte_range: ByteRange | None) -> AsyncGenerator[bytes, None]:
-    """The object's stream, opened and its first chunk read: a failure here comes before the status is sent."""
+async def _opened(
+    store: ObjectStore, key: str, byte_range: ByteRange | None
+) -> tuple[bytes | None, AsyncGenerator[bytes, None]]:
+    """The object's first chunk, and its stream, open: a failure here comes before the status is sent."""
     body = _read(store, key, byte_range)
     try:
         first = await anext(body, None)
     except BaseException:
         await body.aclose()
         raise
-    return _from_first(first, body)
+    return first, body
 
 
 async def _from_first(first: bytes | None, body: AsyncGenerator[bytes, None]) -> AsyncGenerator[bytes, None]:
-    async with aclosing(body):
-        if first is not None:
-            yield first
-        async for chunk in body:
-            yield chunk
+    # Closing ``body`` is the response's (:class:`_ObjectResponse`).
+    if first is not None:
+        yield first
+    async for chunk in body:
+        yield chunk
 
 
 # One range: digits only, no sign and no ``_`` as ``int()`` would take.

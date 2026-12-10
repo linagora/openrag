@@ -12,7 +12,7 @@ from contextlib import asynccontextmanager
 
 import pytest
 from api.dependencies.auth import current_user_or_admin_partitions_list
-from api.routers.user.download import _ObjectResponse, _read
+from api.routers.user.download import _ObjectResponse, _opened, _read
 from api.routers.user.download import router as download_router
 from core.utils import object_keys
 from core.utils.exceptions import ObjectNotFoundError, ObjectStoreUnavailableError
@@ -527,4 +527,24 @@ async def test_the_object_s_stream_is_closed_when_the_client_goes_away():
         await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
 
     # Closed now, not when the garbage collector finalizes the suspended read.
+    assert store.closed
+
+
+@pytest.mark.parametrize("gone_on", ["http.response.start", "http.response.body"], ids=["headers", "body"])
+async def test_an_opened_stream_is_closed_when_the_client_goes_away(gone_on):
+    # As the route serves it: opened, its first chunk read, before the status.
+    store = _TwoChunkStore()
+    first, body = await _opened(store, "k", None)
+    response = _ObjectResponse(body, first=first)
+
+    async def send(message):
+        if message["type"] == gone_on:
+            raise OSError("client gone")
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    with pytest.raises(ClientDisconnect):
+        await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
+
     assert store.closed
