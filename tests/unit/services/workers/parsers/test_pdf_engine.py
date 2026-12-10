@@ -173,24 +173,36 @@ async def test_a_small_pdf_is_not_converted_after_every_chunk_of_a_large_one(eng
 
 async def test_a_file_past_its_own_bound_fails_as_a_parse_timeout(engines, tmp_path):
     from core.utils.exceptions import ParseTimeoutError
+    from core.utils.failure_kind import classify_failure
 
     # Each chunk is within the child's limit; the file as a whole is not.
     engine = engines(slots=1, child_timeout=30, file_timeout=2)
     slow = _Pdf(tmp_path, "slow", pages=30, delay=1)
 
-    with pytest.raises(ParseTimeoutError):
+    with pytest.raises(ParseTimeoutError) as raised:
         await engine.convert(slow.path)
+    assert classify_failure(raised.value).kind == "contended"
+    # The task's error names the file, never its path.
+    assert "slow.json" in str(raised.value)
+    assert str(tmp_path) not in str(raised.value)
 
 
-async def test_a_chunk_past_the_childs_limit_is_not_a_parse_timeout(engines, tmp_path):
-    from core.utils.exceptions import ParseTimeoutError
+async def test_a_chunk_past_the_childs_limit_fails_on_its_own_and_is_not_retried(engines, tmp_path):
+    from core.utils.exceptions import ChunkTimeoutError, ParseTimeoutError
+    from core.utils.failure_kind import classify_failure
 
-    engine = engines(slots=1, child_timeout=1, file_timeout=60)
+    engine = engines(slots=1, child_timeout=1, file_timeout=60, max_retries=2)
     slow = _Pdf(tmp_path, "slow", delay=60)
 
-    with pytest.raises(TimeoutError) as raised:
+    with pytest.raises(ChunkTimeoutError) as raised:
         await engine.convert(slow.path)
     assert not isinstance(raised.value, ParseTimeoutError)
+    failure = classify_failure(raised.value)
+    assert (failure.kind, failure.error_code, failure.retryable) == ("fatal", "parse_timeout", False)
+    # The time was the chunk's own, on its slot: another try would take it again.
+    assert len(slow.calls()) == 1
+    assert "slow.json" in str(raised.value)
+    assert str(tmp_path) not in str(raised.value)
 
 
 async def test_the_backend_is_prepared_once_off_the_loop(engines, tmp_path):

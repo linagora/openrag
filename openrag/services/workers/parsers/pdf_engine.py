@@ -16,11 +16,12 @@ import time
 from collections.abc import Callable, Hashable
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Protocol
 
 import torch.multiprocessing as mp
 from core.indexing.pdf_page_cap import pdf_page_cap
-from core.utils.exceptions import ParseTimeoutError
+from core.utils.exceptions import ChunkTimeoutError, ParseTimeoutError
 from core.utils.logging import get_logger
 from core.utils.retry import caused_by, retry_with_backoff
 
@@ -155,8 +156,11 @@ class LocalPdfEngine:
         """The backend's conversion of the PDF at *file_path*; *options* go to its ``chunk_args``.
 
         Raises ``ParseTimeoutError`` when the whole file runs past
-        ``file_timeout``, which counts the time its chunks waited for slots; a
-        chunk past ``child_timeout`` is a plain ``TimeoutError``.
+        ``file_timeout``, which counts the time its chunks waited for slots, and
+        ``ChunkTimeoutError``, not retried, when a chunk runs past
+        ``child_timeout`` on its slot: that time is the file's own.
+
+        Errors name the file, never its path: they end up in the task's error.
         """
         await self.start()
         deadline = asyncio.timeout(self._settings.file_timeout)
@@ -167,7 +171,7 @@ class LocalPdfEngine:
             if not deadline.expired():
                 raise
             raise ParseTimeoutError(
-                f"{self._backend.name} conversion of {file_path} ran past {self._settings.file_timeout}s"
+                f"{self._backend.name} conversion of {Path(file_path).name} ran past {self._settings.file_timeout}s"
             ) from exc
 
     async def close(self, grace: float) -> None:
@@ -227,9 +231,10 @@ class LocalPdfEngine:
                 lambda _attempt: self._convert_chunk(file_path, page_range, label, pages, options, owner),
                 max_retries=self._settings.max_retries,
                 base_delay=self._settings.retry_base_delay,
-                task_description=f"{name} PDF {label} ({file_path})",
-                # A chunk over the memory ceiling is over it again every time.
-                no_retry=(MemoryError, PdfEngineClosed),
+                task_description=f"{name} PDF {label} ({Path(file_path).name})",
+                # A chunk over the memory ceiling is over it again every time,
+                # and one past its child's limit took that time on its own slot.
+                no_retry=(MemoryError, ChunkTimeoutError, PdfEngineClosed),
             )
         except Exception as exc:
             if isinstance(exc, PdfEngineClosed) or not caused_by(exc, MemoryError):
@@ -270,7 +275,9 @@ class LocalPdfEngine:
                 raise
             if child not in done:
                 child.add_done_callback(_retrieve_outcome)
-                raise TimeoutError(f"{name} chunk {label} of {file_path} ran past {self._settings.child_timeout}s")
+                raise ChunkTimeoutError(
+                    f"{name} chunk {label} of {Path(file_path).name} ran past {self._settings.child_timeout}s"
+                )
             result = child.result()
             logger.info(
                 "PDF chunk converted",
