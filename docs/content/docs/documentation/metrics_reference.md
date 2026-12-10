@@ -109,7 +109,7 @@ Supporting metrics:
 | `openrag_object_store_requests_total` | counter | `store`, `method`, `outcome` | both | Is the store of uploaded files healthy |
 | `openrag_object_store_request_duration_seconds` | histogram | `store`, `method`, `outcome` | both | Is it slow: a write or a delete, opening a read, downloading a local copy; a timeout apart from a success |
 | `openrag_object_store_bytes_total` | counter | `store`, `direction` | both | How much is written to and read from it |
-| `openrag_object_store_temp_bytes` | gauge | `store` | both | Local copies and spooled writes on the process's temporary disk (S3 only); a local copy counts once downloaded |
+| `openrag_object_store_temp_bytes` | gauge | `store` | both | Local copies on the process's temporary disk (S3 only); a local copy counts once downloaded |
 
 The three `openrag_file_fence_*` metrics exist only with `FILE_FENCES=postgres`;
 with the default `ray`, none of them is created.

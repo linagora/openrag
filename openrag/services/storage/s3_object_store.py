@@ -7,15 +7,16 @@ when it is given that ``data_dir``: their files are copied to the bucket under
 the key the filesystem store gives them (decision D14 in
 ``docs/indexing_refactor_decisions.md``).
 
-Next to the caller's metadata, each object keeps its SHA-256 under the
-reserved prefix. S3 sets an object's metadata when its upload starts, and the
-digest is known only at the end of the stream, so ``put_stream`` holds the
-bytes until then: in memory up to one part, then in a file of this process's
-temporary directory. It then sends them in one request, or as a multipart
-upload that S3 shows only once complete, and that is aborted if it fails
-(decision D20 in ``docs/indexing_refactor_decisions.md``). Either way a reader
-sees the object whole, with its metadata, or not at all. Values are
-percent-encoded, since S3 sends metadata as ASCII headers.
+``put_stream`` sends an object of up to one part in one request, a larger one
+as a multipart upload whose parts go out as the stream fills them, at most one
+part in memory and nothing on disk. S3 shows a multipart upload only once it
+completes, and it is aborted if the write fails or is cancelled before the
+stream ends: a reader sees the object whole, with its metadata, or not at all.
+The SHA-256 is computed on the way and returned, but not kept on the object:
+S3 fixes an object's metadata when its upload starts, before the stream is
+read, so ``stat`` gives ``sha256=None`` (decision D20 in
+``docs/indexing_refactor_decisions.md``). Metadata values are percent-encoded,
+since S3 sends metadata as ASCII headers.
 
 S3 has no directories: ``legacy/a.pdf`` and ``legacy/a.pdf/b.pdf`` could both
 hold an object. The port allows only one of the two, as on a filesystem, so a
@@ -54,7 +55,7 @@ import uuid
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import IO, Any, TypeVar
@@ -111,7 +112,6 @@ _T = TypeVar("_T")
 MIN_PART_BYTES = 5 * 1024 * 1024
 # DeleteObjects takes at most this many keys per call.
 DELETE_BATCH = 1000
-_SHA256_META = f"{RESERVED_METADATA_PREFIX}sha256"
 _NOT_FOUND_CODES = frozenset({"404", "NoSuchKey", "NotFound"})
 # What a HEAD request answers for a missing key and for a missing bucket alike:
 # it has no body, so botocore has only the status.
@@ -146,8 +146,6 @@ _UNREACHABLE = (
     # Any other failure of the HTTP connection botocore reports.
     HTTPClientError,
 )
-# Spooled bytes go to disk in writes of about this size.
-_SPOOL_FLUSH_BYTES = 1024 * 1024
 _LOCAL_DIR_NAME = "openrag-object-store"
 
 
@@ -166,9 +164,9 @@ class S3StoreSettings:
     read_timeout: float = 60.0
     # Botocore's adaptive retry mode, this many attempts in all.
     max_attempts: int = 5
-    # Multipart part size, and the size above which a write is spooled.
+    # Multipart part size, and the size above which a write is a multipart upload.
     part_size: int = 8 * 1024 * 1024
-    # Where local copies and spooled writes go; the system's by default.
+    # Where local copies go; the system's by default.
     temp_dir: Path | None = None
 
     def __post_init__(self) -> None:
@@ -182,6 +180,14 @@ class S3StoreSettings:
             raise ValueError("max_attempts counts the first try: at least 1.")
         if self.addressing_style not in ("auto", "path", "virtual"):
             raise ValueError("The addressing style is auto, path or virtual.")
+
+
+@dataclass(slots=True)
+class _Multipart:
+    """A multipart upload in progress: its id, and the parts S3 took."""
+
+    upload_id: str
+    parts: list[dict[str, Any]] = field(default_factory=list)
 
 
 class S3ObjectStore(ObjectStore):
@@ -271,52 +277,51 @@ class S3ObjectStore(ObjectStore):
         stream: AsyncIterable[bytes],
         metadata: Mapping[str, str] | None = None,
     ) -> ObjectInfo:
+        """Up to one part, one ``PutObject``; above, a multipart upload whose parts go out as they fill.
+
+        The SHA-256 is computed on the way and returned, not stored: S3 fixes
+        an object's metadata when its upload starts, before the stream is read
+        (decision D20 in ``docs/indexing_refactor_decisions.md``). At most one
+        part is held in memory; nothing goes to disk.
+        """
         validate_key(key)
         checked = validate_metadata(metadata)
         await self._check_nesting(key)
+        extra = {"Metadata": _stored_metadata(checked), "ContentType": _content_type(key)}
+        part_size = self._settings.part_size
         hasher = hashlib.sha256()
         size = 0
         buffer = bytearray()
-        spool: tuple[Path, IO[bytes]] | None = None
-        spooled = 0
+        upload: _Multipart | None = None
         try:
             async for chunk in stream:
                 hasher.update(chunk)
                 size += len(chunk)
-                if spool is None and len(buffer) + len(chunk) > self._settings.part_size:
-                    spool = await self._call(key, self._open_spool, release=_discard_spool)
-                if spool is None:
-                    buffer += chunk
-                    continue
-                if len(buffer) + len(chunk) < _SPOOL_FLUSH_BYTES:
-                    buffer += chunk
-                    continue
-                # To the spool as they are: a large chunk (put_bytes hands the
-                # whole object at once) is never copied into the buffer.
-                for data in (buffer, chunk):
-                    if data:
-                        await self._call(key, spool[1].write, data)
-                        spooled += len(data)
-                        _temp_bytes_changed(len(data))
-                buffer.clear()
+                rest = memoryview(chunk)
+                while rest:
+                    if len(buffer) == part_size:
+                        # A full part, and more bytes to come: it goes out.
+                        if upload is None:
+                            upload = await self._start_multipart(key, extra)
+                        await self._send_part(key, upload, bytes(buffer))
+                        buffer.clear()
+                    room = part_size - len(buffer)
+                    buffer += rest[:room]
+                    rest = rest[room:]
         except BaseException:
-            if spool is not None:
-                try:
-                    await self._release_temp(key, spool[0], spooled, remove=lambda _path: _discard_spool(spool))
-                except ObjectStoreError as cleanup:
-                    logger.bind(key=key, error=str(cleanup)).warning("Could not remove a spooled write.")
+            if upload is not None:
+                await self._abort_multipart(key, upload)
             raise
-        digest = hasher.hexdigest()
         # The stream is read: from here the write completes, even if the
         # caller is cancelled, and the cancel is raised once it has.
-        commit = asyncio.ensure_future(self._commit(key, bytes(buffer), spool, spooled, digest, checked))
-        cancelled = await wait_out(commit)
+        finish = asyncio.ensure_future(self._finish_put(key, bytes(buffer), upload, extra))
+        cancelled = await wait_out(finish)
         if cancelled is not None:
-            if not commit.cancelled() and (error := commit.exception()) is not None:
+            if not finish.cancelled() and (error := finish.exception()) is not None:
                 logger.bind(key=key, error=str(error)).warning("A cancelled object store write failed.")
             raise cancelled
-        commit.result()
-        return ObjectInfo(key=key, size=size, sha256=digest, metadata=MappingProxyType(checked))
+        finish.result()
+        return ObjectInfo(key=key, size=size, sha256=hasher.hexdigest(), metadata=MappingProxyType(checked))
 
     async def copy(self, src: str, dst: str) -> ObjectInfo:
         validate_key(src)
@@ -324,11 +329,10 @@ class S3ObjectStore(ObjectStore):
         await self._check_nesting(dst)
         head = await self._call(src, self._client.head_object, Bucket=self._bucket, Key=src)
         stored = dict(head.get("Metadata") or {})
-        # Server side, carrying the metadata the head read: the SHA-256
-        # included, so the copy needn't be read again. Only the object the
-        # head read is copied (its ETag): a source replaced in between fails
-        # the copy, instead of storing its bytes under the SHA-256 of the
-        # bytes it replaced. A multipart copy above 5 GiB, where a single
+        # Server side, carrying the metadata the head read. Only the object
+        # the head read is copied (its ETag): a source replaced in between
+        # fails the copy, instead of pairing its bytes with the metadata of
+        # the object it replaced. A multipart copy above 5 GiB, where a single
         # CopyObject stops: each part is pinned the same way.
         try:
             await self._call(
@@ -351,8 +355,10 @@ class S3ObjectStore(ObjectStore):
             if _error_code(exc.__cause__) not in {"PreconditionFailed", "412"}:
                 raise
             raise ObjectStoreError(f"{src!r} was replaced while it was copied.", key=src) from exc
-        digest, user = _read_metadata(stored)
-        return ObjectInfo(key=dst, size=head["ContentLength"], sha256=digest, metadata=MappingProxyType(user))
+        # The SHA-256 isn't kept on S3 objects (D20): a copy's is unknown too.
+        return ObjectInfo(
+            key=dst, size=head["ContentLength"], sha256=None, metadata=MappingProxyType(_read_metadata(stored))
+        )
 
     async def delete(self, key: str) -> None:
         validate_key(key)
@@ -426,8 +432,9 @@ class S3ObjectStore(ObjectStore):
     async def stat(self, key: str) -> ObjectInfo:
         validate_key(key)
         head = await self._call(key, self._client.head_object, Bucket=self._bucket, Key=key)
-        digest, user = _read_metadata(head.get("Metadata") or {})
-        return ObjectInfo(key=key, size=head["ContentLength"], sha256=digest, metadata=MappingProxyType(user))
+        # No SHA-256: S3 objects don't keep it (D20).
+        metadata = _read_metadata(head.get("Metadata") or {})
+        return ObjectInfo(key=key, size=head["ContentLength"], sha256=None, metadata=MappingProxyType(metadata))
 
     async def exists(self, key: str) -> bool:
         validate_key(key)
@@ -467,50 +474,62 @@ class S3ObjectStore(ObjectStore):
 
     # --- helpers, on the event loop -----------------------------------------------
 
-    async def _commit(
-        self,
-        key: str,
-        data: bytes,
-        spool: tuple[Path, IO[bytes]] | None,
-        spooled: int,
-        digest: str,
-        metadata: Mapping[str, str],
-    ) -> None:
-        extra = {"Metadata": _stored_metadata(digest, metadata), "ContentType": _content_type(key)}
-        if spool is None:
-            await self._call(key, self._client.put_object, Bucket=self._bucket, Key=key, Body=data, **extra)
+    async def _start_multipart(self, key: str, extra: Mapping[str, Any]) -> _Multipart:
+        response = await self._call(key, self._client.create_multipart_upload, Bucket=self._bucket, Key=key, **extra)
+        return _Multipart(response["UploadId"])
+
+    async def _send_part(self, key: str, upload: _Multipart, data: bytes) -> None:
+        number = len(upload.parts) + 1
+        response = await self._call(
+            key,
+            self._client.upload_part,
+            Bucket=self._bucket,
+            Key=key,
+            UploadId=upload.upload_id,
+            PartNumber=number,
+            Body=data,
+            transfer=True,
+        )
+        upload.parts.append({"ETag": response["ETag"], "PartNumber": number})
+
+    async def _finish_put(self, key: str, tail: bytes, upload: _Multipart | None, extra: Mapping[str, Any]) -> None:
+        """Send what the stream left: the whole object, or the last part and the completion."""
+        if upload is None:
+            await self._call(
+                key, self._client.put_object, Bucket=self._bucket, Key=key, Body=tail, transfer=True, **extra
+            )
             return
-        path, file = spool
-        held = spooled
         try:
-            await self._call(key, _finish_spool, file, data)
-            held += len(data)
-            _temp_bytes_changed(len(data))
-            # Multipart above one part; s3transfer aborts the upload if it fails.
+            await self._send_part(key, upload, tail)
             await self._call(
                 key,
-                self._client.upload_file,
-                str(path),
-                self._bucket,
-                key,
-                ExtraArgs=extra,
-                Config=self._transfer,
-                transfer=True,
+                self._client.complete_multipart_upload,
+                Bucket=self._bucket,
+                Key=key,
+                UploadId=upload.upload_id,
+                MultipartUpload={"Parts": upload.parts},
             )
-        finally:
-            # The upload's outcome is the one to report: a spool left behind
-            # is only logged, stays on the gauge, and goes with the process
-            # directory.
-            try:
-                await self._release_temp(key, path, held)
-            except ObjectStoreError as cleanup:
-                logger.bind(key=key, error=str(cleanup)).warning("Could not remove a spooled write.")
+        except BaseException:
+            await self._abort_multipart(key, upload)
+            raise
 
-    async def _release_temp(
-        self, key: str, path: Path, size: int, remove: Callable[[Path], None] = lambda path: _remove(path)
-    ) -> None:
-        """Remove a local copy or a spool, and take its bytes off the gauge once it's gone, even if cancelled meanwhile."""
-        removing = asyncio.ensure_future(self._call(key, remove, path))
+    async def _abort_multipart(self, key: str, upload: _Multipart) -> None:
+        """Drop the parts sent, even if the caller is cancelled meanwhile; a failure is only logged.
+
+        A part left by a refused abort is the bucket's lifecycle rule to remove.
+        """
+        abort = asyncio.ensure_future(
+            self._call(
+                key, self._client.abort_multipart_upload, Bucket=self._bucket, Key=key, UploadId=upload.upload_id
+            )
+        )
+        await wait_out(abort)
+        if not abort.cancelled() and (error := abort.exception()) is not None:
+            logger.bind(key=key, error=str(error)).warning("Could not abort a multipart upload.")
+
+    async def _release_temp(self, key: str, path: Path, size: int) -> None:
+        """Remove a local copy, and take its bytes off the gauge once it's gone, even if cancelled meanwhile."""
+        removing = asyncio.ensure_future(self._call(key, _remove, path))
         cancelled = await wait_out(removing)
         if not removing.cancelled() and removing.exception() is None:
             _temp_bytes_changed(-size)
@@ -568,7 +587,7 @@ class S3ObjectStore(ObjectStore):
                 await self._check_bucket(key)
             raise error from exc
         except OSError as exc:
-            # The temporary disk (a spooled write, a local copy): the path is
+            # The temporary disk (a local copy): the path is
             # the server's, so it goes to the log only.
             logger.bind(key=key, error=str(exc)).warning("Local disk error in the S3 object store.")
             raise ObjectStoreError(
@@ -636,12 +655,6 @@ class S3ObjectStore(ObjectStore):
             yield chunk
 
     # --- helpers, in a thread -------------------------------------------------------
-
-    def _open_spool(self) -> tuple[Path, IO[bytes]]:
-        path = self._local_dir / f"spool-{uuid.uuid4().hex}"
-        # Owner-only: it holds an upload's bytes.
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        return path, os.fdopen(fd, "wb")  # noqa: SIM115 - closed by _finish_spool or _discard_spool
 
     def _download(self, key: str, target: Path) -> int:
         try:
@@ -716,34 +729,17 @@ def _is_bare_not_found(exc: BaseException) -> bool:
     return isinstance(exc, ClientError) and str(exc.response.get("Error", {}).get("Code")) in _BARE_NOT_FOUND_CODES
 
 
-def _stored_metadata(digest: str, metadata: Mapping[str, str]) -> dict[str, str]:
-    stored = {name: quote(value, safe="") for name, value in metadata.items()}
-    stored[_SHA256_META] = digest
-    return stored
+def _stored_metadata(metadata: Mapping[str, str]) -> dict[str, str]:
+    return {name: quote(value, safe="") for name, value in metadata.items()}
 
 
-def _read_metadata(stored: Mapping[str, str]) -> tuple[str | None, dict[str, str]]:
-    """The SHA-256 and the caller's metadata from what S3 returns; the store's other entries are dropped."""
-    digest = stored.get(_SHA256_META) or None
-    user = {name: unquote(value) for name, value in stored.items() if not name.startswith(RESERVED_METADATA_PREFIX)}
-    return digest, user
+def _read_metadata(stored: Mapping[str, str]) -> dict[str, str]:
+    """The caller's metadata from what S3 returns; entries under the reserved prefix are dropped."""
+    return {name: unquote(value) for name, value in stored.items() if not name.startswith(RESERVED_METADATA_PREFIX)}
 
 
 def _content_type(key: str) -> str:
     return mimetypes.guess_type(f"x{PurePosixPath(key).suffix}")[0] or "application/octet-stream"
-
-
-def _finish_spool(file: IO[bytes], tail: bytes) -> None:
-    with file:
-        file.write(tail)
-
-
-def _discard_spool(spool: tuple[Path, IO[bytes]]) -> None:
-    path, file = spool
-    try:
-        file.close()
-    finally:
-        path.unlink(missing_ok=True)
 
 
 def _close_body(response: Mapping[str, Any]) -> None:
@@ -774,7 +770,7 @@ _process_dirs_lock = threading.Lock()
 
 
 def process_temp_dir(temp_root: str | os.PathLike[str] | None = None) -> Path:
-    """This process's directory for local copies and spooled writes, made once per process.
+    """This process's directory for local copies, made once per process.
 
     Each directory has a lock file beside it, locked while its process lives.
     The first call in a process removes the directories whose lock is free:
@@ -790,7 +786,7 @@ def process_temp_dir(temp_root: str | os.PathLike[str] | None = None) -> Path:
         purge_dead_process_dirs(base)
         name, lock = _locked_name(base)
         directory = base / name
-        # Owner-only: spools and local copies hold uploads' bytes. The parent
+        # Owner-only: local copies hold uploads' bytes. The parent
         # is shared by every process of the system's temporary directory.
         directory.mkdir(mode=0o700)
         _process_dirs[(os.getpid(), base)] = (directory, lock)

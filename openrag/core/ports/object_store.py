@@ -100,8 +100,10 @@ class ObjectInfo:
     size: int
     # Hex SHA-256 of the content. Always set by ``put_stream``; ``copy`` and
     # ``stat`` give the one known for the object, ``None`` for a file the port
-    # didn't write (stored before the object store existed) or whose write
-    # failed while it stored (see the module docstring).
+    # didn't write (stored before the object store existed), whose write
+    # failed while it stored (see the module docstring), or on a store that
+    # doesn't keep it (S3: an object's metadata is fixed when its upload
+    # starts, before the stream is read).
     sha256: str | None
     metadata: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
 

@@ -491,7 +491,7 @@ OBJECT_STORE_BYTES_TOTAL = MetricSpec(
 
 OBJECT_STORE_TEMP_BYTES = MetricSpec(
     name="openrag_object_store_temp_bytes",
-    description="Bytes of finished local copies and spooled writes in this process's temporary directory",
+    description="Bytes of finished local copies in this process's temporary directory",
     kind="gauge",
     labels=("store",),
 )

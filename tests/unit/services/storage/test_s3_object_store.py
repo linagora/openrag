@@ -115,6 +115,7 @@ def make_store(session, bucket: str, tmp_path: Path, **overrides) -> S3ObjectSto
 
 class TestS3ObjectStore(ObjectStoreConformance):
     LOCAL_COPY_IS_STORED_FILE = False
+    KEEPS_SHA256 = False
 
     @pytest.fixture
     def store(self, s3_session, bucket, tmp_path):
@@ -134,18 +135,18 @@ def local_files(store: S3ObjectStore) -> list[str]:
 # --- what S3 holds ---------------------------------------------------------------------
 
 
-async def test_the_sha256_and_metadata_are_stored_with_the_object(store, s3_client, bucket):
+async def test_the_metadata_is_stored_without_a_sha256(store, s3_client, bucket):
     key = original()
-    await store.put_bytes(key, b"%PDF", {"filename": "rapport été.pdf"})
+    info = await store.put_bytes(key, b"%PDF", {"filename": "rapport été.pdf"})
 
     head = s3_client.head_object(Bucket=bucket, Key=key)
 
-    # Percent-encoded: S3 sends metadata as ASCII headers.
-    assert head["Metadata"] == {
-        "filename": "rapport%20%C3%A9t%C3%A9.pdf",
-        "openrag-sha256": hashlib.sha256(b"%PDF").hexdigest(),
-    }
+    # Percent-encoded: S3 sends metadata as ASCII headers. No SHA-256: it is
+    # known only once the stream is read, after S3 fixed the metadata (D20).
+    assert head["Metadata"] == {"filename": "rapport%20%C3%A9t%C3%A9.pdf"}
     assert head["ContentType"] == "application/pdf"
+    assert info.sha256 == hashlib.sha256(b"%PDF").hexdigest()
+    assert (await store.stat(key)).sha256 is None
 
 
 async def test_an_object_the_store_didnt_write_has_no_sha256(store, s3_client, bucket):
@@ -159,7 +160,7 @@ async def test_an_object_the_store_didnt_write_has_no_sha256(store, s3_client, b
     assert copied.sha256 is None
 
 
-async def test_a_large_write_is_one_multipart_upload_and_leaves_no_spool(store, s3_client, bucket):
+async def test_a_large_write_is_one_multipart_upload_and_leaves_no_local_file(store, s3_client, bucket):
     key = original()
     data = os.urandom(MIN_PART_BYTES * 2 + 17)
 
@@ -188,24 +189,26 @@ async def test_a_large_write_that_fails_leaves_nothing_anywhere(store, s3_client
     assert local_files(store) == []
 
 
-async def test_a_large_write_cancelled_while_streaming_leaves_nothing(store, bucket):
+async def test_a_large_write_cancelled_while_streaming_leaves_nothing(store, s3_client, bucket):
     key = original()
-    spooled = asyncio.Event()
+    part_sent = asyncio.Event()
 
     async def big_then_hangs():
         yield os.urandom(MIN_PART_BYTES + 1)
+        # A part is out once the next bytes come.
         yield b"x" * (1024 * 1024)
-        spooled.set()
+        part_sent.set()
         await asyncio.Event().wait()
         yield b"never"
 
     task = asyncio.create_task(store.put_stream(key, big_then_hangs()))
-    await asyncio.wait_for(spooled.wait(), timeout=10)
+    await asyncio.wait_for(part_sent.wait(), timeout=10)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
 
     assert not await store.exists(key)
+    assert s3_client.list_multipart_uploads(Bucket=bucket).get("Uploads", []) == []
     assert local_files(store) == []
 
 
@@ -302,17 +305,6 @@ async def test_a_source_replaced_while_it_is_copied_fails_the_copy(store, s3_cli
 
     # No object whose stored SHA-256 isn't its bytes'.
     assert not await store.exists(dst)
-
-
-async def test_a_copy_s_checksum_is_its_bytes(store, s3_client, bucket):
-    src, dst = original(), original()
-    await store.put_bytes(src, b"the bytes")
-
-    info = await store.copy(src, dst)
-
-    copied = s3_client.get_object(Bucket=bucket, Key=dst)["Body"].read()
-    assert info.sha256 == (await store.stat(dst)).sha256 == hashlib.sha256(copied).hexdigest()
-    assert info.size == len(copied)
 
 
 # --- presigned URLs ----------------------------------------------------------------------
@@ -437,7 +429,7 @@ def _upload_failed(cause: Exception) -> S3UploadFailedError:
         raise cause
     except Exception:
         try:
-            raise S3UploadFailedError("Failed to upload /tmp/spool to bucket/key: An error occurred")
+            raise S3UploadFailedError("Failed to upload /tmp/x.pdf to bucket/key: An error occurred")
         except S3UploadFailedError as wrapped:
             return wrapped
 
@@ -446,7 +438,7 @@ def test_a_multipart_upload_s_outage_is_read_through_boto3_s_wrapper():
     raised = s3_object_store._port_error("k", _upload_failed(_client_error("SlowDown", 503)))
 
     assert isinstance(raised, ObjectStoreUnavailableError)
-    assert "spool" not in str(raised)
+    assert "/tmp" not in str(raised)
 
 
 def test_a_multipart_upload_s_refusal_stays_a_plain_object_store_error():
@@ -632,25 +624,20 @@ async def test_a_local_copy_is_on_the_gauge_while_it_exists(store, temp_gauge):
     assert temp_gauge == [10, 0]
 
 
-async def test_a_spooled_write_is_on_the_gauge_until_it_is_sent(store, temp_gauge):
-    data = os.urandom(MIN_PART_BYTES + 3 * 1024 * 1024)
+async def test_a_large_write_uses_no_temporary_disk(store, temp_gauge, monkeypatch):
+    real = store._client.upload_part
+    seen: list[list[str]] = []
 
-    await store.put_stream(original(), chunks(data, size=1024 * 1024))
+    def watched(**kwargs):
+        seen.append(local_files(store))
+        return real(**kwargs)
 
-    assert max(temp_gauge) == len(data)
-    assert temp_gauge[-1] == 0
+    monkeypatch.setattr(store._client, "upload_part", watched)
 
+    await store.put_bytes(original(), b"x" * (MIN_PART_BYTES * 2 + 1))
 
-async def test_a_spooled_write_that_fails_leaves_the_gauge_at_zero(store, temp_gauge):
-    async def big_then_fails():
-        async for chunk in chunks(os.urandom(MIN_PART_BYTES + 2 * 1024 * 1024), size=1024 * 1024):
-            yield chunk
-        raise StreamFailed("client went away")
-
-    with pytest.raises(StreamFailed):
-        await store.put_stream(original(), big_then_fails())
-
-    assert max(temp_gauge) > 0 and temp_gauge[-1] == 0
+    assert len(seen) == 3 and seen == [[], [], []]
+    assert temp_gauge == []
 
 
 # --- what the review of this adapter found ---------------------------------------------------
@@ -779,25 +766,35 @@ async def test_a_local_copy_removed_while_cancelled_leaves_the_gauge_at_zero(sto
     assert temp_gauge[-1] == 0
 
 
-async def test_an_upload_outage_survives_a_spool_that_cannot_be_removed(store, monkeypatch):
-    def slow_down(*args, **kwargs):
-        # As s3transfer raises it: the ClientError is its context.
-        try:
-            raise _client_error("SlowDown", 503)
-        except ClientError:
-            raise S3UploadFailedError("Failed to upload") from None
+async def test_parts_go_out_while_the_stream_is_read(store, s3_client, bucket, monkeypatch):
+    real = store._client.upload_part
+    sent: list[int] = []
 
-    def stuck(path):
-        raise PermissionError(13, "Permission denied")
+    def counted(**kwargs):
+        sent.append(kwargs["PartNumber"])
+        return real(**kwargs)
 
-    monkeypatch.setattr(store._client, "upload_file", slow_down)
-    monkeypatch.setattr(s3_object_store, "_remove", stuck)
+    monkeypatch.setattr(store._client, "upload_part", counted)
+    part = b"p" * MIN_PART_BYTES
+    sent_before_the_end: list[int] = []
 
-    with pytest.raises(ObjectStoreUnavailableError):
-        await store.put_stream(original(), chunks(b"x" * (MIN_PART_BYTES + 1), 1 << 20))
+    async def stream():
+        for _ in range(3):
+            yield part
+        sent_before_the_end.extend(sent)
+        yield b"tail"
+
+    key = original()
+    info = await store.put_stream(key, stream())
+
+    # Two full parts were sent before the stream ended, not after.
+    assert sent_before_the_end == [1, 2]
+    data = part * 3 + b"tail"
+    assert info.size == len(data) and info.sha256 == hashlib.sha256(data).hexdigest()
+    assert s3_client.get_object(Bucket=bucket, Key=key)["Body"].read() == data
 
 
-async def test_a_large_chunk_is_spooled_and_stored_whole(store, s3_client, bucket):
+async def test_a_large_chunk_is_stored_whole(store, s3_client, bucket):
     data = os.urandom(MIN_PART_BYTES * 2 + 3)
     key = original()
 
@@ -805,7 +802,6 @@ async def test_a_large_chunk_is_spooled_and_stored_whole(store, s3_client, bucke
 
     assert info.size == len(data) and info.sha256 == hashlib.sha256(data).hexdigest()
     assert s3_client.get_object(Bucket=bucket, Key=key)["Body"].read() == data
-    assert local_files(store) == []
 
 
 async def test_a_legacy_name_with_a_long_suffix_gets_a_local_copy(store):
@@ -817,12 +813,8 @@ async def test_a_legacy_name_with_a_long_suffix_gets_a_local_copy(store):
         assert len(path.name) <= 255
 
 
-def test_the_process_directory_and_its_spools_are_owner_only(store):
+def test_the_process_directory_is_owner_only(store):
     assert store._local_dir.stat().st_mode & 0o777 == 0o700
-    path, file = store._open_spool()
-    with file:
-        assert path.stat().st_mode & 0o777 == 0o600
-    path.unlink()
 
 
 async def test_a_signed_url_is_at_most_seven_days(store):
@@ -867,33 +859,6 @@ def test_a_directory_that_could_not_be_removed_keeps_its_lock_file(tmp_path, mon
 
     assert purge_dead_process_dirs(base) == []
     assert (base / "dead.lock").exists()
-
-
-async def test_a_committed_upload_is_not_failed_by_its_spool_s_cleanup(store, temp_gauge, monkeypatch):
-    def stuck(path):
-        raise PermissionError(13, "Permission denied")
-
-    monkeypatch.setattr(s3_object_store, "_remove", stuck)
-    data = b"x" * (MIN_PART_BYTES + 1)
-    key = original()
-
-    info = await store.put_stream(key, chunks(data, 1 << 20))
-
-    assert info.size == len(data) and await store.exists(key)
-    # The spool is still on disk: still on the gauge.
-    assert temp_gauge[-1] == len(data)
-
-
-async def test_a_failed_stream_s_spool_that_stays_stays_on_the_gauge(store, temp_gauge, monkeypatch):
-    def stuck(spool):
-        raise PermissionError(13, "Permission denied")
-
-    monkeypatch.setattr(s3_object_store, "_discard_spool", stuck)
-
-    with pytest.raises(StreamFailed):
-        await store.put_stream(original(), failing(b"x" * (MIN_PART_BYTES + 2), MIN_PART_BYTES + 1))
-
-    assert temp_gauge[-1] > 0
 
 
 async def test_a_download_of_an_object_that_changed_is_an_object_store_error(store, monkeypatch):
@@ -1029,9 +994,10 @@ async def test_a_multipart_upload_whose_part_fails_is_aborted(store, s3_client, 
     assert local_files(store) == []
 
 
-async def test_a_multipart_upload_cancelled_while_it_is_sent_completes(store, s3_client, bucket, monkeypatch):
+async def test_a_multipart_upload_cancelled_before_the_stream_ends_leaves_nothing(
+    store, s3_client, bucket, monkeypatch
+):
     key = original()
-    data = os.urandom(MIN_PART_BYTES * 2 + 1)
     real = store._client.upload_part
     sending, finish = threading.Event(), threading.Event()
 
@@ -1042,7 +1008,7 @@ async def test_a_multipart_upload_cancelled_while_it_is_sent_completes(store, s3
 
     monkeypatch.setattr(store._client, "upload_part", held)
 
-    task = asyncio.create_task(store.put_bytes(key, data))
+    task = asyncio.create_task(store.put_bytes(key, os.urandom(MIN_PART_BYTES * 2 + 1)))
     try:
         assert await asyncio.to_thread(sending.wait, 10)
         task.cancel()
@@ -1052,8 +1018,36 @@ async def test_a_multipart_upload_cancelled_while_it_is_sent_completes(store, s3
     with pytest.raises(asyncio.CancelledError):
         await task
 
+    # The stream wasn't read whole: the upload is aborted.
+    assert not await store.exists(key)
+    assert s3_client.list_multipart_uploads(Bucket=bucket).get("Uploads", []) == []
+
+
+async def test_a_multipart_upload_cancelled_once_the_stream_is_read_completes(store, s3_client, bucket, monkeypatch):
+    key = original()
+    data = os.urandom(MIN_PART_BYTES + 1)
+    real = store._client.complete_multipart_upload
+    completing, finish = threading.Event(), threading.Event()
+
+    def held(**kwargs):
+        completing.set()
+        finish.wait(10)
+        return real(**kwargs)
+
+    monkeypatch.setattr(store._client, "complete_multipart_upload", held)
+
+    task = asyncio.create_task(store.put_bytes(key, data))
+    try:
+        assert await asyncio.to_thread(completing.wait, 10)
+        task.cancel()
+        await asyncio.sleep(0.05)
+    finally:
+        finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
     # The stream was read whole: the write completes, then the cancel is raised.
-    assert (await store.stat(key)).sha256 == hashlib.sha256(data).hexdigest()
+    assert s3_client.get_object(Bucket=bucket, Key=key)["Body"].read() == data
     assert s3_client.list_multipart_uploads(Bucket=bucket).get("Uploads", []) == []
 
 
