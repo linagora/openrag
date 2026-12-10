@@ -32,11 +32,15 @@ driver's error as `__cause__`.
   endpoint URL in it (#1330, `test_a_dropped_stream_raises_the_transport_error_as_it_is`).
 - **Postgres errors left raw** (`unexpected`), since none is shown transient yet (section 6:
   a class joins only once it is): a `TimeoutError` asyncpg's protocol did not raise (a
-  connect timeout, a pool acquire), and the `OSError("Multiple exceptions: ...")` asyncio
-  raises, with no `errno`, when every address of a host refuses the connection. The
-  client's `command_timeout` is translated, as `PostgresError` (`transient`): it is the
-  server's `statement_timeout` seen from the client, and is told apart by where it was
-  raised.
+  connect timeout, a pool acquire). Two are translated, each told apart by where it was
+  raised rather than by its message: the client's `command_timeout`, as `PostgresError`
+  (`transient`), since it is the server's `statement_timeout` seen from the client; and the
+  `OSError("Multiple exceptions: ...")` asyncio raises, with no `errno`, when every address
+  of a host refuses asyncpg's connection, as `PostgresUnavailableError`.
+- **Milvus writes fail fast on request.** `MilvusVectorStore(retry_on_rate_limit=False)`
+  sends every batch write with pymilvus's rate-limit retry off, so a refused write raises
+  `VDBUnavailableError` at once instead of after `VDB_TIMEOUT`. The Ray path keeps the
+  retry; the queue worker's store turns it off.
 - **Milvus deletes now have the store's timeout** (`VDB_TIMEOUT`, 120 s by default): a
   `delete_by_filter` over a very large partition that Milvus takes longer than that to
   apply ends `VDBDeleteUnavailableError` (503) while Milvus may still finish it. The delete

@@ -4024,3 +4024,51 @@ async def test_a_filter_read_whose_projection_lookup_milvus_cannot_answer_is_a_d
     assert isinstance(raised.value, VDBConnectionError) is unavailable
     if not unavailable:
         assert raised.value is error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry", [True, False])
+async def test_a_store_can_send_its_writes_without_pymilvuss_rate_limit_retry(vdb_config, monkeypatch, retry):
+    """Review of #1574 (section 6, fail fast): the queue worker's store turns the retry off; the Ray path's keeps it."""
+    monkeypatch.setattr(milvus_store_module, "MilvusClient", MagicMock())
+    monkeypatch.setattr(milvus_store_module, "AsyncMilvusClient", MagicMock())
+    store = MilvusVectorStore(vdb_config, retry_on_rate_limit=retry)
+    write = AsyncMock(return_value={"insert_count": 1})
+
+    await store._write_in_batches(write, [[{"_id": 1}]], operation="insert", count_key="insert_count")
+
+    sent = write.await_args.kwargs
+    assert sent["timeout"] == store._timeout
+    assert ("retry_on_rate_limit" in sent) is not retry
+    if not retry:
+        assert sent["retry_on_rate_limit"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("retry", "attempts"), [(False, 1), (True, 2)])
+async def test_pymilvus_retries_a_rate_limited_write_only_when_asked(retry, attempts) -> None:
+    """At the client boundary: the kwarg the store sends is the one pymilvus's own retry reads (pinned for
+    upgrades). Off, one attempt and the refusal at once, which the store raises as VDBUnavailableError."""
+    from pymilvus.decorators import retry_on_rpc_failure
+    from pymilvus.exceptions import ErrorCode
+
+    calls = 0
+
+    class Handler:
+        @retry_on_rpc_failure(initial_back_off=0.01, max_back_off=0.01)
+        async def insert_rows(self, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise MilvusException(code=ErrorCode.RATE_LIMIT, message="rate limit exceeded[rate=0]")
+            return {"insert_count": 1}
+
+    insert_rows = Handler().insert_rows
+    kwargs = {"timeout": 5} if retry else {"timeout": 5, "retry_on_rate_limit": False}
+    if retry:
+        assert await insert_rows(**kwargs) == {"insert_count": 1}
+    else:
+        with pytest.raises(MilvusException) as raised:
+            await insert_rows(**kwargs)
+        assert milvus_store_module._is_transient(raised.value)
+    assert calls == attempts

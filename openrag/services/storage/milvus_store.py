@@ -794,8 +794,15 @@ class MilvusVectorStore(VectorStore):
     argument so the schema does not need to import the embedder.
     """
 
-    def __init__(self, config: VectorDBConfig) -> None:
+    def __init__(self, config: VectorDBConfig, *, retry_on_rate_limit: bool = True) -> None:
+        """``retry_on_rate_limit=False`` fails a write Milvus refuses for its
+        rate limit at once, rather than retrying it in pymilvus until
+        ``vectordb.timeout``: the queue worker's store does, so the job goes back
+        to the queue as a dependency failure and frees its worker (IDX_03B_SPEC
+        section 6, fail fast). The Ray path keeps pymilvus's retry.
+        """
         self._config = config
+        self._write_retry_kwargs: dict[str, Any] = {} if retry_on_rate_limit else {"retry_on_rate_limit": False}
         self._collection_name = config.collection_name
         self._hybrid = config.hybrid_search
         self._uri = f"http://{config.host}:{config.port}"
@@ -1658,7 +1665,13 @@ class MilvusVectorStore(VectorStore):
             try:
                 result = await _finish_write(
                     asyncio.ensure_future(
-                        write(collection_name=self._collection_name, data=batch, timeout=self._timeout, **kwargs)
+                        write(
+                            collection_name=self._collection_name,
+                            data=batch,
+                            timeout=self._timeout,
+                            **self._write_retry_kwargs,
+                            **kwargs,
+                        )
                     )
                 )
             except MilvusException as e:

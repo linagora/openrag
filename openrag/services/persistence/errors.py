@@ -43,6 +43,25 @@ _TRANSIENT: tuple[type[BaseException], ...] = (
 )
 
 
+def _connection_attempt_refused(exc: BaseException) -> bool:
+    """A connection asyncpg tried to open, refused on every address of its host.
+
+    asyncio raises ``OSError("Multiple exceptions: ...")`` then, with no
+    ``errno`` and no cause, when the addresses' errors differ (a host resolving
+    to both ``::1`` and ``127.0.0.1``). Told apart by where it was raised, inside
+    asyncpg's connect, not by its message; an ``OSError`` with an ``errno`` (a
+    file asyncpg reads, say) is not this.
+    """
+    if type(exc) is not OSError or exc.errno is not None:
+        return False
+    tb = exc.__traceback__
+    while tb is not None:
+        if "asyncpg/connect_utils" in tb.tb_frame.f_code.co_filename.replace("\\", "/"):
+            return True
+        tb = tb.tb_next
+    return False
+
+
 def _command_timeout(exc: BaseException) -> bool:
     """asyncpg's ``command_timeout`` (or a call's ``timeout=``): a ``TimeoutError`` its protocol raised.
 
@@ -78,6 +97,8 @@ def translate_postgres_error(exc: BaseException) -> BaseException | None:
         return PostgresError("Postgres did not answer within the command timeout")
     if isinstance(exc, _UNAVAILABLE):
         return PostgresUnavailableError(f"Postgres is unavailable ({type(exc).__name__})")
+    if _connection_attempt_refused(exc):
+        return PostgresUnavailableError("Postgres is unavailable (every address refused the connection)")
     if isinstance(exc, _TRANSIENT):
         return PostgresError(f"Postgres rolled the operation back ({type(exc).__name__})")
     return None

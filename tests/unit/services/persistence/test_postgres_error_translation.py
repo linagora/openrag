@@ -225,3 +225,32 @@ async def test_a_cleanup_session_whose_connection_was_lost_is_unavailable():
     with pytest.raises(PostgresUnavailableError):
         await repository.finalize_claimed_file_cleanup("f", "p")
     connection.transaction.assert_not_called()
+
+
+def _raised_in(filename: str, error: OSError) -> OSError:
+    """``error`` raised from code whose frame says it lives in ``filename``."""
+    namespace: dict = {}
+    exec(compile("def connect(error):\n    raise error\n", filename, "exec"), namespace)
+    try:
+        namespace["connect"](error)
+    except OSError as raised:
+        return raised
+    raise AssertionError("not raised")
+
+
+def test_a_connection_every_address_refused_is_unavailable():
+    """Review of #1574: asyncio's dual-address refusal has no errno and no cause; it is told apart by being
+    raised inside asyncpg's connect."""
+    refused = OSError("Multiple exceptions: [Errno 111] Connect call failed ('::1', 5432, 0, 0), [Errno 111] ...")
+
+    translated = translate_postgres_error(_raised_in("/venv/site-packages/asyncpg/connect_utils.py", refused))
+
+    assert type(translated) is PostgresUnavailableError
+    assert classify_failure(translated).error_code == "dependency_unavailable"
+    # The same error raised anywhere else, and a file error inside asyncpg's connect, go through.
+    assert (
+        translate_postgres_error(_raised_in("/srv/openrag/services/other.py", OSError("Multiple exceptions"))) is None
+    )
+    assert (
+        translate_postgres_error(_raised_in("/venv/asyncpg/connect_utils.py", FileNotFoundError(2, "passfile"))) is None
+    )

@@ -89,3 +89,43 @@ async def test_a_command_timeout_is_transient_and_a_pool_timeout_is_not_translat
             await no_free_connection()
     finally:
         await asyncio.wait_for(pool.close(), timeout=10)
+
+
+async def test_a_database_that_refuses_on_every_address_requeues_the_job_uncharged(postgres_store, monkeypatch):
+    """Review of #1574: a host resolving to ::1 and 127.0.0.1, both refusing. asyncio raises one OSError with
+    no errno; it is a dependency outage, so the job goes back to the queue without a failure charged."""
+    loop = asyncio.get_running_loop()
+    resolve = loop.getaddrinfo
+
+    async def both_addresses(host, port, *args, **kwargs):
+        return await resolve("::1", port, *args, **kwargs) + await resolve("127.0.0.1", port, *args, **kwargs)
+
+    @_translating
+    async def connect():
+        await asyncpg.connect("postgresql://user:secret@dual-stack-host:1/db", timeout=5)
+
+    monkeypatch.setattr(loop, "getaddrinfo", both_addresses)
+    with pytest.raises(PostgresUnavailableError) as raised:
+        await connect()
+    monkeypatch.undo()
+    assert type(raised.value.__cause__) is OSError and raised.value.__cause__.errno is None
+
+    await postgres_store.partition_repo.create_partition("refused")
+    user_id = await _create_user(postgres_store, file_quota=5)
+    job = IndexationJob(
+        id="refused-job", partition="refused", file_id="f", user_id=user_id, lane="cpu", object_key="uploads/f"
+    )
+    await postgres_store.job_repo.enqueue(job, default_quota=5)
+    [running] = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="w", lease_seconds=90)
+    outcome = await postgres_store.job_repo.fail_job(
+        job_id=job.id,
+        attempt=running.attempt,
+        owner="w",
+        error="Traceback ...",
+        error_reason="PostgresUnavailableError",
+        failure=classify_failure(raised.value),
+    )
+
+    assert outcome == "requeued"
+    row = await postgres_store.pool.fetchrow("SELECT status, failures, error_code FROM jobs WHERE id = $1", job.id)
+    assert (row["status"], row["failures"], row["error_code"]) == ("QUEUED", 0, "dependency_unavailable")
