@@ -120,7 +120,7 @@ async def test_parse_builds_blocks_off_the_event_loop(monkeypatch):
         return "text"
 
     async def _fake_dispatch(path):
-        return _fake_conversion(n_pages=1, n_pictures=0)
+        return [_fake_conversion(n_pages=1, n_pictures=0)]
 
     monkeypatch.setattr(loader, "_dispatch", _fake_dispatch)
     monkeypatch.setattr(docling_workers, "_page_markdown", _slow_export)
@@ -169,7 +169,7 @@ async def test_cancelling_parse_stops_building_the_blocks(monkeypatch, slow_step
         monkeypatch.setattr(docling_workers, "decode_data_uri", _slow(b"png"))
 
     async def _fake_dispatch(path):
-        return result
+        return [result]
 
     monkeypatch.setattr(loader, "_dispatch", _fake_dispatch)
 
@@ -240,9 +240,9 @@ def test_a_parse_cancelled_while_the_index_is_built_exports_no_page(monkeypatch)
 # ----------------------------------------------------------------------------------
 
 
-def _docling_document(n_pages: int = 3) -> DoclingDocument:
+def _docling_document(n_pages: int = 3, first_page: int = 1) -> DoclingDocument:
     document = DoclingDocument(name="report")
-    for page_no in range(1, n_pages + 1):
+    for page_no in range(first_page, first_page + n_pages):
         document.add_page(page_no=page_no, size=Size(width=100, height=100))
     return document
 
@@ -264,7 +264,7 @@ def _add_picture(document: DoclingDocument, page_no: int | None, *, width: int =
 def _postprocess(document: DoclingDocument):
     loader = docling_workers.DoclingLoader.__new__(docling_workers.DoclingLoader)
     result = SimpleNamespace(pages=[None] * len(document.pages), document=document)
-    return loader._postprocess(result, threading.Event())
+    return loader._postprocess([result], threading.Event())
 
 
 def test_each_picture_is_printed_as_the_ref_of_its_own_block():
@@ -287,6 +287,54 @@ def test_each_picture_is_printed_as_the_ref_of_its_own_block():
     ]
     assert [b.metadata["markdown_ref"] for b in image_blocks] == [f"![](docling_img_{i})" for i in range(3)]
     assert [b.page_number for b in image_blocks] == [1, 1, 3]
+
+
+async def test_the_chunks_of_a_conversion_make_one_document(monkeypatch):
+    """A conversion can come back in page chunks, each numbering its pages as
+    the PDF does. Each page and picture keeps its own page, the picture refs run
+    on across chunks (each chunk's document numbers its pictures from 0), the
+    pages add up, and the progress runs on across chunks."""
+    first, second = _docling_document(3), _docling_document(2, first_page=4)
+    _add_text(first, 1, "Page one")
+    _add_picture(first, 1)
+    _add_picture(first, 3)
+    _add_text(second, 4, "Page four")
+    _add_picture(second, 4)
+    _add_text(second, 5, "Page five")
+    chunks = [
+        SimpleNamespace(pages=[None] * 3, document=first),
+        SimpleNamespace(pages=[None] * 2, document=second),
+    ]
+    loader = docling_workers.DoclingLoader.__new__(docling_workers.DoclingLoader)
+
+    async def _fake_dispatch(path):
+        return chunks
+
+    reported: list[tuple[int, int]] = []
+
+    def _report(substage, _message, progress=None, total=None):
+        if substage == "parse.text":
+            reported.append((progress, total))
+
+    monkeypatch.setattr(loader, "_dispatch", _fake_dispatch)
+    monkeypatch.setattr(docling_workers, "report_parser_substage", _report)
+
+    parsed = await loader.parse(_pdf())
+
+    assert parsed.page_count == 5
+    assert [(b.page_number, b.text) for b in parsed.text_blocks] == [
+        (1, "Page one\n\n![](docling_img_0)"),
+        (2, ""),
+        (3, "![](docling_img_1)"),
+        (4, "Page four\n\n![](docling_img_2)"),
+        (5, "Page five"),
+    ]
+    assert [(b.page_number, b.metadata["markdown_ref"]) for b in parsed.images] == [
+        (1, "![](docling_img_0)"),
+        (3, "![](docling_img_1)"),
+        (4, "![](docling_img_2)"),
+    ]
+    assert reported == [(0, 5), (1, 5), (2, 5), (3, 5), (4, 5), (5, 5)]
 
 
 def test_a_furniture_picture_does_not_stop_the_body_pictures_of_its_page_anchoring():
