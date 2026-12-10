@@ -302,6 +302,13 @@ loader:
   docling_timeout: 3600
   docling_max_task_retry: 3
   docling_retry_base_delay: 2.0
+  # Env: DOCLING_CHUNK_SIZE, DOCLING_PARSE_MEMORY_LIMIT_MB, DOCLING_MAX_TASKS_PER_CHILD
+  # Used where Docling converts in this process, in child processes like
+  # Marker's; the Ray pool ignores them. Chunking is off (0 = whole PDF in one
+  # child): a chunk boundary can cut a table. The memory ceiling is off (0).
+  docling_chunk_size: 0
+  docling_parse_memory_limit_mb: 0
+  docling_max_tasks_per_child: 20
 
   # Env: PARSE_TIMEOUT
   # Outer wall-clock bound (seconds) for a single file's parse stage. marker and
