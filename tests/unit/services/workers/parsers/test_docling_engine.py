@@ -7,7 +7,11 @@ chunks it sends back.
 
 from __future__ import annotations
 
+import itertools
+import multiprocessing
 import pickle
+import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -155,10 +159,30 @@ def test_a_child_failure_that_is_not_memory_keeps_its_type(monkeypatch):
         docling_runtime.convert_in_child("/tmp/doc.pdf", None)
 
 
-def test_a_child_ties_itself_to_its_parent_then_loads_the_converter_then_takes_its_ceiling(monkeypatch):
+class _Pipelines:
+    """A converter whose PDF pipeline build is recorded, in *order* and, with times, in *record*."""
+
+    def __init__(self, order: list[str] | None = None, record: Path | None = None, seconds: float = 0) -> None:
+        self._order = order
+        self._record = record
+        self._seconds = seconds
+
+    def initialize_pipeline(self, input_format) -> None:
+        if self._order is not None:
+            self._order.append(f"models {input_format.value}")
+        started = time.monotonic()
+        time.sleep(self._seconds)
+        if self._record is not None:
+            with self._record.open("a") as out:
+                out.write(f"{started} {time.monotonic()}\n")
+
+
+def test_a_child_ties_itself_to_its_parent_then_loads_the_models_then_takes_its_ceiling(monkeypatch, tmp_path):
     order: list[str] = []
+    converter = _Pipelines(order)
+    monkeypatch.setattr(docling_runtime, "_MODELS_LOCK", tmp_path / "models.lock")
     monkeypatch.setattr(docling_runtime, "tie_to_parent", lambda pid: order.append(f"tie {pid}"))
-    monkeypatch.setattr(docling_runtime, "build_converter", lambda: order.append("converter") or "converter")
+    monkeypatch.setattr(docling_runtime, "build_converter", lambda: order.append("converter") or converter)
 
     def ceiling(limit_mb, *, process, setting, min_headroom_mb):
         order.append(f"ceiling {limit_mb} {setting}")
@@ -167,8 +191,32 @@ def test_a_child_ties_itself_to_its_parent_then_loads_the_converter_then_takes_i
 
     docling_runtime.init_child(None, 2048, 42)
 
-    assert order == ["tie 42", "converter", "ceiling 2048 DOCLING_PARSE_MEMORY_LIMIT_MB"]
-    assert docling_runtime._converter == "converter"
+    # The models load before the ceiling, so they are part of its baseline.
+    assert order == ["tie 42", "converter", "models pdf", "ceiling 2048 DOCLING_PARSE_MEMORY_LIMIT_MB"]
+    assert docling_runtime._converter is converter
+
+
+def _load_in_a_child(record: Path) -> None:
+    docling_runtime._load_models(_Pipelines(record=record, seconds=0.5))
+
+
+def test_children_starting_together_load_their_models_one_at_a_time(monkeypatch, tmp_path):
+    """Two children downloading EasyOCR's models at once write the same file:
+    one read it half-written on the L4 (BadZipFile)."""
+    monkeypatch.setattr(docling_runtime, "_MODELS_LOCK", tmp_path / "models.lock")
+    record = tmp_path / "loads"
+    context = multiprocessing.get_context("fork")
+    children = [context.Process(target=_load_in_a_child, args=(record,)) for _ in range(3)]
+    for child in children:
+        child.start()
+    for child in children:
+        child.join(timeout=30)
+    assert [child.exitcode for child in children] == [0, 0, 0]
+
+    loads = sorted(tuple(map(float, line.split())) for line in record.read_text().splitlines())
+    assert len(loads) == 3
+    for (_, first_end), (second_start, _) in itertools.pairwise(loads):
+        assert second_start >= first_end
 
 
 def test_a_chunk_crosses_the_process_boundary_with_its_pictures():

@@ -7,8 +7,11 @@ initializer and conversion function are here too, in a module without Marker.
 
 from __future__ import annotations
 
+import fcntl
 import gc
+import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -37,6 +40,12 @@ logger = get_logger()
 _MIN_PARSE_HEADROOM_MB = 256
 
 _converter: DocumentConverter | None = None
+
+#: Held by a child while it builds the PDF pipeline. Children of one host share
+#: the models' directories, and EasyOCR's models are not in the Hugging Face
+#: cache: two children downloading them at once write the same file, and one
+#: reads it half-written (``BadZipFile``).
+_MODELS_LOCK = Path(tempfile.gettempdir()) / "openrag-docling-models.lock"
 
 
 @dataclass(frozen=True)
@@ -74,16 +83,19 @@ def build_converter() -> DocumentConverter:
 
 
 def init_child(_prepared: Any, memory_limit_mb: int = 0, parent_pid: int | None = None) -> None:
-    """Initializer of a slot's child process: the converter, then the memory ceiling.
+    """Initializer of a slot's child process: the converter and its models, then the memory ceiling.
 
-    The converter loads its models here, in the child: Docling's models are not
-    shared from the parent the way Marker's are. The ceiling comes after, so the
-    models are part of the baseline it is measured against.
+    The models load here, in the child: Docling's are not shared from the
+    parent the way Marker's are. Docling loads them when it builds its PDF
+    pipeline, otherwise at the first conversion; built here, they are part of
+    the baseline the ceiling is measured against, and out of the first chunk's
+    time.
     """
     global _converter
     if parent_pid is not None:
         tie_to_parent(parent_pid)
     _converter = build_converter()
+    _load_models(_converter)
     logger.debug("Docling child initialized with its converter")
     apply_parse_memory_limit(
         memory_limit_mb,
@@ -91,6 +103,16 @@ def init_child(_prepared: Any, memory_limit_mb: int = 0, parent_pid: int | None 
         setting="DOCLING_PARSE_MEMORY_LIMIT_MB",
         min_headroom_mb=_MIN_PARSE_HEADROOM_MB,
     )
+
+
+def _load_models(converter: DocumentConverter) -> None:
+    """Build *converter*'s PDF pipeline, which loads its models, downloading them on first use, one child at a time."""
+    with _MODELS_LOCK.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            converter.initialize_pipeline(InputFormat.PDF)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 def convert_in_child(file_path: str, page_range: list[int] | None) -> DoclingPages:
