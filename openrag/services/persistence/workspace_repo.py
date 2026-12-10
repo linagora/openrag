@@ -34,7 +34,7 @@ from core.ports.workspace_repo import WorkspaceRepository
 from core.utils.exceptions import PostgresUnavailableError
 from services.persistence.errors import translates_postgres_errors
 from services.persistence.file_count import decrement_file_counts
-from services.persistence.queue_cancel import cancel_file_queue_jobs_on
+from services.persistence.queue_cancel import cancel_queue_jobs_on, lock_file_for_delete_on
 
 CLEANUP_NONE = "NONE"
 CLEANUP_CLAIMED = "CLAIMED"
@@ -378,11 +378,13 @@ class PgWorkspaceRepository(WorkspaceRepository):
     async def finalize_claimed_file_cleanup(self, file_id: str, partition: str) -> bool:
         """Delete one claimed orphan and account for its uploader quota.
 
-        Cancels the file's queue jobs in the same transaction (#1604).
+        Cancels the file's queue jobs in the same transaction (#1604), and
+        only when it deletes the file: a cleanup that declines leaves them, and
+        what they hold, as they are.
         """
         conn = self._owned_connection(file_id, partition)
         async with conn.transaction():
-            await cancel_file_queue_jobs_on(conn, partition=partition, file_id=file_id)
+            await lock_file_for_delete_on(conn, partition=partition, file_id=file_id)
             row = await conn.fetchrow(
                 """
                     UPDATE files
@@ -403,6 +405,7 @@ class PgWorkspaceRepository(WorkspaceRepository):
                 CLEANUP_FAILED,
             )
             if row is not None:
+                await cancel_queue_jobs_on(conn, partition=partition, file_id=file_id)
                 await conn.execute(
                     "DELETE FROM files WHERE id = $1 AND workspace_cleanup_state = $2",
                     row["id"],
