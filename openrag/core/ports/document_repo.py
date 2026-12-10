@@ -91,6 +91,15 @@ class DocumentRepository(ABC):
     async def file_exists_in_partition(self, file_id: str, partition: str) -> bool: ...
 
     @abstractmethod
+    async def get_indexed_by_job(self, file_id: str, partition: str) -> str | None:
+        """The queue job whose commit wrote the file's catalog row, if one did.
+
+        A queue attempt that finds its own job id here was preceded by one
+        that committed and died before settling: it settles ``COMPLETED``
+        without indexing again (IDX_03B_SPEC R8).
+        """
+
+    @abstractmethod
     async def get_file_metadata(self, file_id: str, partition: str) -> dict[str, Any] | None:
         """Return file metadata with authoritative partition and ISO indexed_at columns."""
         ...
