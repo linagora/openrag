@@ -57,6 +57,24 @@ class JobRepository(ABC):
         """Create a job and reserve its quota and fence atomically."""
 
     @abstractmethod
+    async def claim_jobs(
+        self, *, lanes: Sequence[str], limit: int, owner: str, lease_seconds: int
+    ) -> list[IndexationJob]:
+        """Atomically claim due jobs from any supported lane."""
+
+    @abstractmethod
+    async def heartbeat_jobs(
+        self, *, claims: Sequence[tuple[str, int]], owner: str, lease_seconds: int
+    ) -> dict[str, bool]:
+        """Renew matching live ``(job_id, attempt)`` claims and return cancellation flags.
+
+        The result contains only claims that were renewed. ``False`` means the
+        claim was renewed without a cancellation request; ``True`` means it
+        was renewed with cancellation requested. A missing job ID means the
+        claim was not renewed.
+        """
+
+    @abstractmethod
     async def upsert_job(self, job: IndexationJob) -> IndexationJob:
         """Create the record, or advance it. Terminal states never regress."""
 
@@ -179,6 +197,19 @@ class JobRepository(ABC):
     @abstractmethod
     async def fail_orphaned_jobs(self, *, active_ids: list[str], error: str, before: datetime) -> int:
         """Fail unfinished Ray jobs no live actor task owns, e.g. after a restart."""
+
+    @abstractmethod
+    async def claim_superseded_uploads(self, *, limit: int, source_prefix: str) -> list[tuple[str, str, datetime]]:
+        """Lease staged uploads that are due for cleanup and that nothing still uses.
+
+        ``source_prefix`` is the resolved upload directory with a trailing
+        ``/``: a catalog row whose ``source`` is the path an ``originals/``
+        or ``uploads/`` key names under it still references that key's object.
+        """
+
+    @abstractmethod
+    async def complete_superseded_upload(self, *, job_id: str, lease: datetime) -> None:
+        """Acknowledge deletion only while the matching cleanup lease is current."""
 
     @abstractmethod
     async def purge_terminal_jobs(self, *, older_than: datetime) -> int:

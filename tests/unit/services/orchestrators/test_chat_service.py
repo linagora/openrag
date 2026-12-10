@@ -54,6 +54,15 @@ class _EmptyPromptRepo:
         return None
 
 
+def _sources(build):
+    """*build*, a plain function, as the async ``PrepareSources`` the service awaits."""
+
+    async def prepare_sources(docs, web_results):
+        return build(docs, web_results)
+
+    return prepare_sources
+
+
 def _disk_prompt_service():
     from services.orchestrators.prompt_service import PromptService
 
@@ -200,7 +209,7 @@ async def _prepare_chat(svc, partitions, payload, llm=None, trace=None, max_prom
         payload=payload,
         options=ChatOptions.from_metadata(payload.get("metadata")),
         llm=llm,
-        prepare_sources=lambda _docs, _web: [],
+        prepare_sources=_sources(lambda _docs, _web: []),
         started=0.0,
         partition_configs=svc._partition_configs_for_request(partitions),
         max_prompt_tokens=max_prompt_tokens,
@@ -406,7 +415,7 @@ async def test_chat_answers_with_partition_chat_llm():
     out = await svc.chat(
         partitions=["p"],
         payload={"messages": [{"role": "user", "content": "q"}], "metadata": {}},
-        prepare_sources=lambda d, w: [],
+        prepare_sources=_sources(lambda d, w: []),
         model_name="openrag-p",
     )
     assert out["choices"][0]["message"]["content"] == "preset answer"
@@ -426,7 +435,7 @@ async def test_chat_query_generation_uses_partition_chat_llm():
     out = await svc.chat(
         partitions=["p"],
         payload={"messages": [{"role": "user", "content": "q"}], "metadata": {}},
-        prepare_sources=lambda d, w: [],
+        prepare_sources=_sources(lambda d, w: []),
         model_name="openrag-p",
     )
     assert out["choices"][0]["message"]["content"] == "preset answer"
@@ -453,7 +462,7 @@ async def test_chat_direct_mode_skips_retrieval():
     out = await svc.chat(
         partitions=None,
         payload={"messages": [{"role": "user", "content": "hi"}], "metadata": {}},
-        prepare_sources=lambda d, w: [{"source_type": "document"}] if d or w else [],
+        prepare_sources=_sources(lambda d, w: [{"source_type": "document"}] if d or w else []),
         model_name="m1",
     )
     assert called["n"] == 0  # no retrieval in direct mode
@@ -472,7 +481,7 @@ async def test_chat_direct_trace_marks_contextualization_not_run():
             "messages": [{"role": "user", "content": "hi"}],
             "metadata": {"include_retrieval_trace": True},
         },
-        prepare_sources=lambda _d, _w: [],
+        prepare_sources=_sources(lambda _d, _w: []),
         model_name="m1",
     )
 
@@ -496,7 +505,7 @@ async def test_chat_extra_is_a_json_object_not_an_encoded_string():
     out = await svc.chat(
         partitions=None,
         payload={"messages": [{"role": "user", "content": "hi"}], "metadata": {}},
-        prepare_sources=lambda d, w: [],
+        prepare_sources=_sources(lambda d, w: []),
         model_name="m1",
     )
     assert isinstance(out["extra"], dict)
@@ -511,7 +520,7 @@ async def test_complete_extra_is_a_json_object_not_an_encoded_string():
     out = await svc.complete(
         partitions=None,
         payload={"prompt": "do x"},
-        prepare_sources=lambda d, w: [],
+        prepare_sources=_sources(lambda d, w: []),
     )
     assert isinstance(out["extra"], dict)
     assert json.loads(json.dumps(out["extra"]))["sources"] == []
@@ -525,7 +534,7 @@ async def test_chat_direct_mode_preserves_literal_source_marker():
     out = await svc.chat(
         partitions=None,
         payload={"messages": [{"role": "user", "content": "Explain [Source 1]"}], "metadata": {}},
-        prepare_sources=lambda d, w: [],
+        prepare_sources=_sources(lambda d, w: []),
         model_name="m1",
     )
 
@@ -541,7 +550,7 @@ async def test_chat_direct_mode_preserves_literal_terminal_sources_marker():
     out = await svc.chat(
         partitions=None,
         payload={"messages": [{"role": "user", "content": "Repeat [Sources: 1]"}], "metadata": {}},
-        prepare_sources=lambda d, w: [],
+        prepare_sources=_sources(lambda d, w: []),
         model_name="m1",
     )
 
@@ -559,7 +568,7 @@ async def test_chat_with_partition_retrieves_and_filters_sources():
             "messages": [{"role": "user", "content": "q"}],
             "metadata": {"include_all_retrieved_sources": True},
         },
-        prepare_sources=lambda d, w: sources,
+        prepare_sources=_sources(lambda d, w: sources),
         model_name="m",
     )
     extra = out["extra"]
@@ -579,7 +588,7 @@ async def test_chat_all_retrieved_sources_omitted_by_default():
     out = await svc.chat(
         partitions=["p"],
         payload={"messages": [{"role": "user", "content": "q"}], "metadata": {}},
-        prepare_sources=lambda d, w: sources,
+        prepare_sources=_sources(lambda d, w: sources),
         model_name="m",
     )
 
@@ -608,7 +617,7 @@ async def test_chat_all_retrieved_sources_survives_context_budget_truncation():
             "messages": [{"role": "user", "content": "q"}],
             "metadata": {"include_all_retrieved_sources": True},
         },
-        prepare_sources=lambda d, w: [{"id": doc.metadata.get("_id")} for doc in d],
+        prepare_sources=_sources(lambda d, w: [{"id": doc.metadata.get("_id")} for doc in d]),
         model_name="m",
     )
 
@@ -639,7 +648,7 @@ async def test_chat_stream_all_retrieved_sources_survives_context_budget_truncat
                 "messages": [{"role": "user", "content": "q"}],
                 "metadata": {"include_all_retrieved_sources": True},
             },
-            prepare_sources=lambda d, w: [{"id": doc.metadata.get("_id")} for doc in d],
+            prepare_sources=_sources(lambda d, w: [{"id": doc.metadata.get("_id")} for doc in d]),
             model_name="m",
         )
     ]
@@ -666,7 +675,7 @@ async def test_complete_all_retrieved_sources_survives_context_budget_truncation
     out = await svc.complete(
         partitions=["p"],
         payload={"prompt": "q", "metadata": {"include_all_retrieved_sources": True}},
-        prepare_sources=lambda d, w: [{"id": doc.metadata.get("_id")} for doc in d],
+        prepare_sources=_sources(lambda d, w: [{"id": doc.metadata.get("_id")} for doc in d]),
     )
 
     extra = out["extra"]
@@ -688,7 +697,7 @@ async def test_complete_presents_the_partition_top_n():
     out = await svc.complete(
         partitions=["p"],
         payload={"prompt": "q", "metadata": {"include_all_retrieved_sources": True}},
-        prepare_sources=lambda d, w: [{"id": doc.metadata.get("_id")} for doc in d],
+        prepare_sources=_sources(lambda d, w: [{"id": doc.metadata.get("_id")} for doc in d]),
     )
 
     extra = out["extra"]
@@ -710,7 +719,7 @@ async def test_chat_presents_the_partition_top_n():
     out = await svc.chat(
         partitions=["p"],
         payload={"messages": [{"role": "user", "content": "q"}], "metadata": {}},
-        prepare_sources=lambda d, w: [{"id": doc.metadata.get("_id")} for doc in d],
+        prepare_sources=_sources(lambda d, w: [{"id": doc.metadata.get("_id")} for doc in d]),
         model_name="m",
     )
 
@@ -732,7 +741,7 @@ async def _presented(svc, *, max_prompt_tokens, metadata=None, **request):
     out = await svc.chat(
         partitions=["p"],
         payload={"messages": [{"role": "user", "content": "q"}], "metadata": metadata or {}, **request},
-        prepare_sources=lambda d, w: [doc.metadata.get("_id") for doc in d] + [r.url for r in w],
+        prepare_sources=_sources(lambda d, w: [doc.metadata.get("_id") for doc in d] + [r.url for r in w]),
         model_name="m",
         max_prompt_tokens=max_prompt_tokens,
     )
@@ -821,7 +830,7 @@ async def test_chat_with_tools_never_sends_more_than_the_window_leaves(monkeypat
         await svc.chat(
             partitions=["p"],
             payload={"messages": [{"role": "user", "content": "q"}], "metadata": {}, "tools": tools},
-            prepare_sources=lambda d, w: [],
+            prepare_sources=_sources(lambda d, w: []),
             model_name="m",
             max_prompt_tokens=max_prompt_tokens,
         )
@@ -881,7 +890,7 @@ async def test_chat_never_sends_more_than_the_window_leaves(monkeypatch):
         await svc.chat(
             partitions=["p"],
             payload={"messages": [{"role": "user", "content": "q"}], "metadata": {"websearch": True}},
-            prepare_sources=lambda d, w: [],
+            prepare_sources=_sources(lambda d, w: []),
             model_name="m",
             max_prompt_tokens=max_prompt_tokens,
         )
@@ -910,7 +919,7 @@ async def test_complete_never_sends_more_than_the_window_leaves(monkeypatch):
         await svc.complete(
             partitions=["p"],
             payload={"prompt": "q", "metadata": {}},
-            prepare_sources=lambda d, w: [],
+            prepare_sources=_sources(lambda d, w: []),
             max_prompt_tokens=max_prompt_tokens,
         )
         return llm.generate_calls[-1][0]
@@ -939,7 +948,7 @@ async def test_chat_without_documents_never_sends_more_than_the_window_leaves():
         await svc.chat(
             partitions=["p"],
             payload={"messages": [{"role": "user", "content": "q"}], "metadata": {}},
-            prepare_sources=lambda d, w: [],
+            prepare_sources=_sources(lambda d, w: []),
             model_name="m",
             max_prompt_tokens=max_prompt_tokens,
         )
@@ -964,7 +973,7 @@ async def test_complete_without_documents_never_sends_more_than_the_window_leave
         await svc.complete(
             partitions=["p"],
             payload={"prompt": "q", "metadata": {"require_retrieval": True}},
-            prepare_sources=lambda d, w: [],
+            prepare_sources=_sources(lambda d, w: []),
             max_prompt_tokens=max_prompt_tokens,
         )
         prompt = llm.generate_calls[-1][0]
@@ -989,7 +998,7 @@ async def test_casual_answer_never_sends_more_than_the_window_leaves():
         await svc.chat(
             partitions=["p"],
             payload={"messages": [{"role": "user", "content": "Bonjour ! 👋"}], "metadata": {}},
-            prepare_sources=lambda d, w: [],
+            prepare_sources=_sources(lambda d, w: []),
             model_name="m",
             max_prompt_tokens=max_prompt_tokens,
         )
@@ -1019,7 +1028,7 @@ async def test_window_counts_an_empty_assistant_turn_as_sent(question):
         await svc.chat(
             partitions=["p"],
             payload={"messages": history, "metadata": {}},
-            prepare_sources=lambda d, w: [],
+            prepare_sources=_sources(lambda d, w: []),
             model_name="m",
             max_prompt_tokens=max_prompt_tokens,
         )
@@ -1055,7 +1064,7 @@ async def test_chat_stream_rejects_a_conversation_the_window_cannot_hold(monkeyp
         async for _ in svc.chat_stream(
             partitions=["p"],
             payload={"messages": [{"role": "user", "content": "q"}], "metadata": {}},
-            prepare_sources=lambda d, w: [],
+            prepare_sources=_sources(lambda d, w: []),
             model_name="m",
             max_prompt_tokens=99,
         ):
@@ -1092,7 +1101,7 @@ async def test_complete_caps_sources_at_what_the_model_window_leaves(monkeypatch
         out = await svc.complete(
             partitions=["p"],
             payload={"prompt": "q", "metadata": {}},
-            prepare_sources=lambda d, w: [doc.metadata.get("_id") for doc in d],
+            prepare_sources=_sources(lambda d, w: [doc.metadata.get("_id") for doc in d]),
             max_prompt_tokens=max_prompt_tokens,
         )
         return out["extra"]["presented_sources"]
@@ -1112,7 +1121,7 @@ async def test_chat_recovers_context_markers_as_citations():
     out = await svc.chat(
         partitions=["p"],
         payload={"messages": [{"role": "user", "content": "q"}], "metadata": {}},
-        prepare_sources=lambda d, w: sources,
+        prepare_sources=_sources(lambda d, w: sources),
         model_name="m",
     )
 
@@ -1129,7 +1138,7 @@ async def test_chat_casual_greeting_uses_the_dedicated_openrag_prompt_without_re
     out = await svc.chat(
         partitions=["p"],
         payload={"messages": [{"role": "user", "content": "Bonjour ! 👋"}], "metadata": {}},
-        prepare_sources=lambda d, w: [{"source_type": "document"}] if d or w else [],
+        prepare_sources=_sources(lambda d, w: [{"source_type": "document"}] if d or w else []),
         model_name="m",
     )
 
@@ -1171,7 +1180,7 @@ async def test_exact_capability_question_uses_casual_response_without_retrieval(
     kwargs = {
         "partitions": ["p"],
         "payload": {"messages": [{"role": "user", "content": message}], "metadata": {}},
-        "prepare_sources": lambda d, w: [{"source_type": "document"}] if d or w else [],
+        "prepare_sources": _sources(lambda d, w: [{"source_type": "document"}] if d or w else []),
         "model_name": "m",
     }
 
@@ -1199,7 +1208,7 @@ async def test_chat_casual_response_prompt_takes_priority_over_spoken_style():
             "messages": [{"role": "user", "content": "Thank you!"}],
             "metadata": {"spoken_style_answer": True},
         },
-        prepare_sources=lambda d, w: [],
+        prepare_sources=_sources(lambda d, w: []),
         model_name="m",
     )
 
@@ -1323,7 +1332,7 @@ async def test_chat_mixed_request_still_retrieves_documents():
     out = await svc.chat(
         partitions=["p"],
         payload={"messages": [{"role": "user", "content": "Hello, what was Product A revenue in Q1?"}]},
-        prepare_sources=lambda d, w: [{"source_type": "document", "filename": "report.pdf"}],
+        prepare_sources=_sources(lambda d, w: [{"source_type": "document", "filename": "report.pdf"}]),
         model_name="m",
     )
 
@@ -1359,7 +1368,7 @@ async def test_chat_trace_persists_exact_contextualized_query():
             "messages": [{"role": "user", "content": "Original legal question?"}],
             "metadata": {"include_retrieval_trace": True},
         },
-        prepare_sources=lambda _d, _w: [],
+        prepare_sources=_sources(lambda _d, _w: []),
         model_name="m",
     )
 
@@ -1389,7 +1398,7 @@ async def test_chat_trace_records_contextualizer_parse_fallback():
             "messages": [{"role": "user", "content": "Original legal question?"}],
             "metadata": {"include_retrieval_trace": True},
         },
-        prepare_sources=lambda _d, _w: [],
+        prepare_sources=_sources(lambda _d, _w: []),
         model_name="m",
     )
 
@@ -1416,7 +1425,7 @@ async def test_chat_contextualization_bypass_retrieves_exact_original_query_with
                 "bypass_query_contextualization": True,
             },
         },
-        prepare_sources=lambda docs, _web: [doc.metadata["_id"] for doc in docs],
+        prepare_sources=_sources(lambda docs, _web: [doc.metadata["_id"] for doc in docs]),
         model_name="m",
     )
 
@@ -1459,7 +1468,7 @@ async def test_chat_forwards_bounded_retrieval_diagnostic_overrides():
                 "retrieval_disable_expansion": True,
             },
         },
-        prepare_sources=lambda docs, _web: [doc.metadata["_id"] for doc in docs],
+        prepare_sources=_sources(lambda docs, _web: [doc.metadata["_id"] for doc in docs]),
         model_name="m",
     )
 
@@ -1481,7 +1490,7 @@ async def test_chat_trace_uses_http_request_id():
             "messages": [{"role": "user", "content": "question"}],
             "metadata": {"include_retrieval_trace": True},
         },
-        prepare_sources=lambda _docs, _web: [],
+        prepare_sources=_sources(lambda _docs, _web: []),
         model_name="m",
         request_id="http-request-id",
     )
@@ -1509,7 +1518,7 @@ async def test_traced_chat_uses_prompt_aware_retrieval_configuration_fingerprint
                 "bypass_query_contextualization": True,
             },
         },
-        prepare_sources=lambda docs, _web: [doc.metadata["_id"] for doc in docs],
+        prepare_sources=_sources(lambda docs, _web: [doc.metadata["_id"] for doc in docs]),
         model_name="m",
     )
 
@@ -1543,7 +1552,7 @@ async def test_traced_chat_reuses_one_resolved_plan_for_fingerprint_and_executio
                 "retrieval_similarity_threshold": 0.3,
             },
         },
-        prepare_sources=lambda docs, _web: [doc.metadata["_id"] for doc in docs],
+        prepare_sources=_sources(lambda docs, _web: [doc.metadata["_id"] for doc in docs]),
         model_name="m",
     )
 
@@ -1631,7 +1640,7 @@ async def test_contextualized_trace_fingerprints_the_prompt_identity_used_by_the
             "messages": [{"role": "user", "content": "original query"}],
             "metadata": {"include_retrieval_trace": True, "require_retrieval": True},
         },
-        prepare_sources=lambda docs, _web: [doc.metadata["_id"] for doc in docs],
+        prepare_sources=_sources(lambda docs, _web: [doc.metadata["_id"] for doc in docs]),
         model_name="m",
     )
 
@@ -1666,7 +1675,7 @@ async def test_original_query_comparison_never_changes_actual_documents():
                 "retrieval_disable_expansion": True,
             },
         },
-        prepare_sources=lambda docs, _web: [doc.metadata["_id"] for doc in docs],
+        prepare_sources=_sources(lambda docs, _web: [doc.metadata["_id"] for doc in docs]),
         model_name="m",
     )
 
@@ -1853,7 +1862,7 @@ async def test_empty_contextualized_casual_answer_retries_in_the_same_language(o
             ],
             "metadata": {},
         },
-        "prepare_sources": lambda docs, web: [],
+        "prepare_sources": _sources(lambda docs, web: []),
         "model_name": "m",
     }
 
@@ -1915,7 +1924,7 @@ async def test_empty_retrieval_answer_after_source_tag_retries(operation):
     kwargs = {
         "partitions": ["p"],
         "payload": {"messages": [{"role": "user", "content": "ok"}], "metadata": {}},
-        "prepare_sources": lambda docs, web: [{"source_type": "document", "filename": "answer.pdf"}],
+        "prepare_sources": _sources(lambda docs, web: [{"source_type": "document", "filename": "answer.pdf"}]),
         "model_name": "m",
     }
 
@@ -1956,7 +1965,7 @@ async def test_empty_response_retry_returns_fallback_if_retry_is_still_empty(ope
     kwargs = {
         "partitions": ["p"],
         "payload": {"messages": [{"role": "user", "content": "ok"}], "metadata": {}},
-        "prepare_sources": lambda docs, web: [],
+        "prepare_sources": _sources(lambda docs, web: []),
         "model_name": "m",
     }
 
@@ -1992,7 +2001,7 @@ async def test_empty_response_retry_failure_returns_fallback_and_marks_truncatio
     kwargs = {
         "partitions": ["p"],
         "payload": {"messages": [{"role": "user", "content": "ok"}], "metadata": {}},
-        "prepare_sources": lambda docs, web: [],
+        "prepare_sources": _sources(lambda docs, web: []),
         "model_name": "m",
     }
 
@@ -2051,7 +2060,7 @@ async def test_empty_response_retry_failure_logs_at_the_level_of_its_cause(pream
         async for _ in svc.chat_stream(
             partitions=["p"],
             payload={"messages": [{"role": "user", "content": "ok"}], "metadata": {}},
-            prepare_sources=lambda docs, web: [],
+            prepare_sources=_sources(lambda docs, web: []),
             model_name="m",
         ):
             pass
@@ -2101,7 +2110,7 @@ async def test_empty_response_retry_dropped_by_the_callers_endpoint_is_theirs(op
     kwargs = {
         "partitions": ["p"],
         "payload": {"messages": [{"role": "user", "content": "ok"}], "metadata": {"llm_override": override}},
-        "prepare_sources": lambda docs, web: [],
+        "prepare_sources": _sources(lambda docs, web: []),
         "model_name": "m",
     }
 
@@ -2146,7 +2155,7 @@ async def test_partial_retry_stream_failure_keeps_partial_text_and_truncation_fl
         async for line in svc.chat_stream(
             partitions=["p"],
             payload={"messages": [{"role": "user", "content": "ok"}], "metadata": {}},
-            prepare_sources=lambda docs, web: [],
+            prepare_sources=_sources(lambda docs, web: []),
             model_name="m",
         )
         if line.startswith("data: ") and line.strip() != "data: [DONE]"
@@ -2176,7 +2185,7 @@ async def test_empty_length_completion_uses_fallback_without_retry(operation):
     kwargs = {
         "partitions": ["p"],
         "payload": {"messages": [{"role": "user", "content": "How does this work?"}], "metadata": {}},
-        "prepare_sources": lambda docs, web: [],
+        "prepare_sources": _sources(lambda docs, web: []),
         "model_name": "m",
     }
 
@@ -2231,7 +2240,7 @@ async def test_empty_filtered_or_function_call_response_is_preserved(
     kwargs = {
         "partitions": ["p"],
         "payload": {"messages": [{"role": "user", "content": "Explain this."}], "metadata": {}},
-        "prepare_sources": lambda docs, web: [],
+        "prepare_sources": _sources(lambda docs, web: []),
         "model_name": "m",
     }
 
@@ -2271,7 +2280,7 @@ async def test_truncated_empty_contextualized_casual_stream_does_not_retry():
         async for line in svc.chat_stream(
             partitions=["p"],
             payload={"messages": [{"role": "user", "content": "ok"}], "metadata": {}},
-            prepare_sources=lambda docs, web: [],
+            prepare_sources=_sources(lambda docs, web: []),
             model_name="m",
         )
         if line.startswith("data: ") and line.strip() != "data: [DONE]"
@@ -2341,7 +2350,7 @@ async def test_chat_without_citation_keeps_retrieved_sources():
     out = await svc.chat(
         partitions=["p"],
         payload={"messages": [{"role": "user", "content": "What does the report say?"}], "metadata": {}},
-        prepare_sources=lambda d, w: sources,
+        prepare_sources=_sources(lambda d, w: sources),
         model_name="m",
     )
 
@@ -2365,7 +2374,7 @@ async def test_chat_invalid_citation_does_not_fallback_to_unrelated_sources():
     out = await svc.chat(
         partitions=["p"],
         payload={"messages": [{"role": "user", "content": "Question"}], "metadata": {}},
-        prepare_sources=lambda d, w: sources,
+        prepare_sources=_sources(lambda d, w: sources),
         model_name="m",
     )
 
@@ -2394,7 +2403,7 @@ async def test_chat_emphasized_value_inside_sources_tag_is_parsed(tag, expected_
     out = await svc.chat(
         partitions=["p"],
         payload={"messages": [{"role": "user", "content": "Question"}], "metadata": {}},
-        prepare_sources=lambda d, w: sources,
+        prepare_sources=_sources(lambda d, w: sources),
         model_name="m",
     )
 
@@ -2419,7 +2428,7 @@ async def test_chat_structured_output_keeps_retrieved_sources_without_citation_m
             "metadata": {},
             "response_format": {"type": "json_object"},
         },
-        prepare_sources=lambda d, w: sources,
+        prepare_sources=_sources(lambda d, w: sources),
         model_name="m",
     )
 
@@ -2458,7 +2467,7 @@ async def test_chat_stream_structured_output_preserves_source_like_json_values()
                 "metadata": {},
                 "response_format": {"type": "json_object"},
             },
-            prepare_sources=lambda d, w: sources,
+            prepare_sources=_sources(lambda d, w: sources),
             model_name="m",
         )
     ]
@@ -2505,7 +2514,7 @@ async def test_structured_websearch_returns_only_sources_included_in_context():
             "metadata": {"websearch": True, "include_all_retrieved_sources": True},
             "response_format": {"type": "json_object"},
         },
-        prepare_sources=lambda _docs, results: [{"url": result.url} for result in results],
+        prepare_sources=_sources(lambda _docs, results: [{"url": result.url} for result in results]),
         model_name="m",
     )
 
@@ -2694,7 +2703,7 @@ async def test_chat_keeps_partition_settings_when_the_cache_refreshes(entry_poin
     new.retrieval.query_contextualizer_prompt_name = "new-query"
     svc._config.partitions = {"p": old}
 
-    def prepare_sources(docs, _web):
+    async def prepare_sources(docs, _web):
         source_counts.append(len(docs))
         return []
 
@@ -2779,7 +2788,7 @@ async def test_chat_with_valid_workspace_scopes_search_to_file_ids():
     await svc.chat(
         partitions=["p1"],
         payload={"messages": [{"role": "user", "content": "q"}], "metadata": {"workspace": "w1"}},
-        prepare_sources=lambda d, w: [],
+        prepare_sources=_sources(lambda d, w: []),
         model_name="m",
     )
     assert len(retrieval.retrieve_multi_calls) == 1
@@ -2804,7 +2813,7 @@ async def test_chat_trace_labels_workspace_scope_for_diagnostics():
             "messages": [{"role": "user", "content": "q"}],
             "metadata": {"workspace": "w1", "include_retrieval_trace": True},
         },
-        prepare_sources=lambda d, w: [],
+        prepare_sources=_sources(lambda d, w: []),
         model_name="m",
     )
 
@@ -2827,7 +2836,7 @@ async def test_chat_workspace_restricts_openrag_all_to_owning_partition():
     await svc.chat(
         partitions=["all"],
         payload={"messages": [{"role": "user", "content": "q"}], "metadata": {"workspace": "w1"}},
-        prepare_sources=lambda d, w: [],
+        prepare_sources=_sources(lambda d, w: []),
         model_name="m",
     )
     call = retrieval.retrieve_multi_calls[0]
@@ -2844,7 +2853,7 @@ async def test_chat_empty_workspace_scopes_to_zero_files_not_full_partition():
     await svc.chat(
         partitions=["p1"],
         payload={"messages": [{"role": "user", "content": "q"}], "metadata": {"workspace": "w1"}},
-        prepare_sources=lambda d, w: [],
+        prepare_sources=_sources(lambda d, w: []),
         model_name="m",
     )
     call = retrieval.retrieve_multi_calls[0]
@@ -2860,7 +2869,7 @@ async def test_chat_invalid_workspace_raises_instead_of_falling_back():
         await svc.chat(
             partitions=["p1"],
             payload={"messages": [{"role": "user", "content": "q"}], "metadata": {"workspace": "ghost"}},
-            prepare_sources=lambda d, w: [],
+            prepare_sources=_sources(lambda d, w: []),
             model_name="m",
         )
 
@@ -2872,7 +2881,7 @@ async def test_chat_stream_invalid_workspace_raises_instead_of_falling_back():
         async for _ in svc.chat_stream(
             partitions=["p1"],
             payload={"messages": [{"role": "user", "content": "q"}], "metadata": {"workspace": "ghost"}},
-            prepare_sources=lambda d, w: [],
+            prepare_sources=_sources(lambda d, w: []),
             model_name="m",
         ):
             pass
@@ -2885,7 +2894,7 @@ async def test_chat_without_workspace_unaffected():
     await svc.chat(
         partitions=["p1"],
         payload={"messages": [{"role": "user", "content": "q"}], "metadata": {}},
-        prepare_sources=lambda d, w: [],
+        prepare_sources=_sources(lambda d, w: []),
         model_name="m",
     )
     call = retrieval.retrieve_multi_calls[0]
@@ -2908,7 +2917,7 @@ async def test_chat_with_valid_attachments_scopes_search_to_file_ids():
             "messages": [{"role": "user", "content": "q"}],
             "metadata": {"attachments": [{"id": "fa"}, {"id": "fb"}]},
         },
-        prepare_sources=lambda d, w: [],
+        prepare_sources=_sources(lambda d, w: []),
         model_name="m",
     )
     call = retrieval.retrieve_multi_calls[0]
@@ -2930,7 +2939,7 @@ async def test_chat_trace_labels_attachment_scope_for_diagnostics():
                 "include_retrieval_trace": True,
             },
         },
-        prepare_sources=lambda d, w: [],
+        prepare_sources=_sources(lambda d, w: []),
         model_name="m",
     )
 
@@ -2955,7 +2964,7 @@ async def test_chat_attachments_within_workspace_scope_search_to_the_attached_fi
             "messages": [{"role": "user", "content": "q"}],
             "metadata": {"workspace": "w1", "attachments": [{"id": "fc"}, {"id": "zz"}, {"id": "fa"}, {"id": "fc"}]},
         },
-        prepare_sources=lambda d, w: [],
+        prepare_sources=_sources(lambda d, w: []),
         model_name="m",
     )
     call = retrieval.retrieve_multi_calls[0]
@@ -2979,7 +2988,7 @@ async def test_chat_attachments_outside_workspace_scope_to_zero_files():
             "messages": [{"role": "user", "content": "q"}],
             "metadata": {"workspace": "w1", "attachments": [{"id": "zz"}]},
         },
-        prepare_sources=lambda d, w: [],
+        prepare_sources=_sources(lambda d, w: []),
         model_name="m",
     )
     calls = retrieval.retrieve_multi_calls
@@ -3003,7 +3012,7 @@ async def test_chat_attachments_force_retrieval_even_when_classifier_skips():
             "messages": [{"role": "user", "content": "Thank you!"}],
             "metadata": {"attachments": [{"id": "fa"}]},
         },
-        prepare_sources=lambda d, w: [],
+        prepare_sources=_sources(lambda d, w: []),
         model_name="m",
     )
 
@@ -3023,7 +3032,7 @@ async def test_chat_attachments_malformed_ignored():
             "messages": [{"role": "user", "content": "q"}],
             "metadata": {"attachments": [{"nope": "x"}, "raw-string", 123, {"id": ""}]},
         },
-        prepare_sources=lambda d, w: [],
+        prepare_sources=_sources(lambda d, w: []),
         model_name="m",
     )
     call = retrieval.retrieve_multi_calls[0]
@@ -3040,7 +3049,7 @@ async def test_chat_attachments_scalar_payload_is_unscoped(bad):
     await svc.chat(
         partitions=["p1"],
         payload={"messages": [{"role": "user", "content": "q"}], "metadata": {"attachments": bad}},
-        prepare_sources=lambda d, w: [],
+        prepare_sources=_sources(lambda d, w: []),
         model_name="m",
     )
     assert retrieval.retrieve_multi_calls[0]["filter_params"] is None
@@ -3056,7 +3065,7 @@ async def test_chat_attachments_non_string_ids_ignored():
             "messages": [{"role": "user", "content": "q"}],
             "metadata": {"attachments": [{"id": 123}, {"id": None}, {"id": ["x"]}]},
         },
-        prepare_sources=lambda d, w: [],
+        prepare_sources=_sources(lambda d, w: []),
         model_name="m",
     )
     assert retrieval.retrieve_multi_calls[0]["filter_params"] is None
@@ -3069,7 +3078,7 @@ async def test_chat_empty_attachments_unaffected():
     await svc.chat(
         partitions=["p1"],
         payload={"messages": [{"role": "user", "content": "q"}], "metadata": {"attachments": []}},
-        prepare_sources=lambda d, w: [],
+        prepare_sources=_sources(lambda d, w: []),
         model_name="m",
     )
     call = retrieval.retrieve_multi_calls[0]
@@ -3091,7 +3100,7 @@ async def test_chat_workspace_and_attachments_both_present_attachments_narrow_th
             "messages": [{"role": "user", "content": "q"}],
             "metadata": {"workspace": "w1", "attachments": [{"id": "wsb"}]},
         },
-        prepare_sources=lambda d, w: [],
+        prepare_sources=_sources(lambda d, w: []),
         model_name="m",
     )
     call = retrieval.retrieve_multi_calls[0]
@@ -3113,7 +3122,7 @@ async def test_chat_attachments_drops_unindexed_and_reports_in_extra():
             "messages": [{"role": "user", "content": "q"}],
             "metadata": {"attachments": [{"id": "fa"}, {"id": "fb"}]},
         },
-        prepare_sources=lambda d, w: [],
+        prepare_sources=_sources(lambda d, w: []),
         model_name="m",
     )
     # Only the indexed id drives the filter...
@@ -3136,7 +3145,7 @@ async def test_chat_attachments_duplicate_ids_deduped():
             "messages": [{"role": "user", "content": "q"}],
             "metadata": {"attachments": [{"id": "fa"}, {"id": "fa"}]},
         },
-        prepare_sources=lambda d, w: [],
+        prepare_sources=_sources(lambda d, w: []),
         model_name="m",
     )
     assert retrieval.retrieve_multi_calls[0]["filter_params"] == {"file_id": ["fa"]}
@@ -3155,7 +3164,7 @@ async def test_chat_stream_reports_indexed_attachments_in_extra():
                     "messages": [{"role": "user", "content": "q"}],
                     "metadata": {"attachments": [{"id": "fa"}, {"id": "fb"}]},
                 },
-                prepare_sources=lambda d, w: [],
+                prepare_sources=_sources(lambda d, w: []),
                 model_name="m",
             )
         ]
@@ -3178,7 +3187,7 @@ async def test_chat_attachments_all_partition_looks_up_any_partition():
             "messages": [{"role": "user", "content": "q"}],
             "metadata": {"attachments": [{"id": "fa"}, {"id": "fb"}]},
         },
-        prepare_sources=lambda d, w: [],
+        prepare_sources=_sources(lambda d, w: []),
         model_name="m",
     )
     assert retrieval.retrieve_multi_calls[0]["filter_params"] == {"file_id": ["fa"]}
@@ -3195,7 +3204,7 @@ async def test_chat_attachments_all_mixed_with_explicit_partition_raises():
                 "messages": [{"role": "user", "content": "q"}],
                 "metadata": {"attachments": [{"id": "fa"}]},
             },
-            prepare_sources=lambda d, w: [],
+            prepare_sources=_sources(lambda d, w: []),
             model_name="m",
         )
 
@@ -3207,7 +3216,7 @@ async def test_complete_direct_mode_preserves_literal_source_marker():
     out = await svc.complete(
         partitions=None,
         payload={"prompt": "do x"},
-        prepare_sources=lambda d, w: [{"x": 1}] if d or w else [],
+        prepare_sources=_sources(lambda d, w: [{"x": 1}] if d or w else []),
     )
     assert out["choices"][0]["text"] == answer
     assert out["extra"]["sources"] == []
@@ -3223,7 +3232,7 @@ async def test_complete_conversational_request_uses_openrag_prompt_without_retri
     out = await svc.complete(
         partitions=["p"],
         payload={"prompt": "Who are you?"},
-        prepare_sources=lambda d, w: [],
+        prepare_sources=_sources(lambda d, w: []),
     )
 
     assert retrieval.retrieve_multi_calls == []
@@ -3244,7 +3253,7 @@ async def test_complete_partition_request_keeps_context_and_filters_citations():
     out = await svc.complete(
         partitions=["p"],
         payload={"prompt": "What does the report say?"},
-        prepare_sources=lambda d, w: sources,
+        prepare_sources=_sources(lambda d, w: sources),
     )
 
     extra = out["extra"]
@@ -3267,7 +3276,7 @@ async def test_complete_without_citation_keeps_retrieved_sources():
     out = await svc.complete(
         partitions=["p"],
         payload={"prompt": "What does the report say?"},
-        prepare_sources=lambda d, w: sources,
+        prepare_sources=_sources(lambda d, w: sources),
     )
 
     extra = out["extra"]
@@ -3285,7 +3294,7 @@ async def test_chat_stream_yields_sse_and_done():
     async for line in svc.chat_stream(
         partitions=None,
         payload={"messages": [{"role": "user", "content": "hi"}], "metadata": {}},
-        prepare_sources=lambda d, w: [],
+        prepare_sources=_sources(lambda d, w: []),
         model_name="m",
     ):
         lines.append(line)
@@ -3303,7 +3312,7 @@ async def test_chat_stream_emits_trace_only_in_terminal_metadata():
                 "messages": [{"role": "user", "content": "original"}],
                 "metadata": {"include_retrieval_trace": True},
             },
-            prepare_sources=lambda _d, _w: [],
+            prepare_sources=_sources(lambda _d, _w: []),
             model_name="m",
             request_id="stream-request-id",
         )
@@ -3331,7 +3340,7 @@ async def test_chat_stream_direct_trace_marks_contextualization_not_run():
                 "messages": [{"role": "user", "content": "hi"}],
                 "metadata": {"include_retrieval_trace": True},
             },
-            prepare_sources=lambda _d, _w: [],
+            prepare_sources=_sources(lambda _d, _w: []),
             model_name="m",
         )
     ]
@@ -3371,7 +3380,7 @@ async def test_chat_stream_finalizes_trace_after_upstream_stream_closes(monkeypa
                 "messages": [{"role": "user", "content": "original"}],
                 "metadata": {"include_retrieval_trace": True},
             },
-            prepare_sources=lambda _d, _w: [],
+            prepare_sources=_sources(lambda _d, _w: []),
             model_name="m",
         )
     ]
@@ -3395,7 +3404,7 @@ async def test_empty_casual_trace_records_the_actual_no_retrieval_decision():
             "messages": [{"role": "user", "content": ""}],
             "metadata": {"include_retrieval_trace": True},
         },
-        prepare_sources=lambda _d, _w: [],
+        prepare_sources=_sources(lambda _d, _w: []),
         model_name="m",
     )
 
@@ -3430,7 +3439,7 @@ async def test_chat_all_retrieved_sources_survives_map_reduce_replacement():
             "messages": [{"role": "user", "content": "q"}],
             "metadata": {"use_map_reduce": True, "include_all_retrieved_sources": True},
         },
-        prepare_sources=lambda d, w: [{"id": doc.metadata.get("_id"), "text": doc.page_content} for doc in d],
+        prepare_sources=_sources(lambda d, w: [{"id": doc.metadata.get("_id"), "text": doc.page_content} for doc in d]),
         model_name="m",
     )
 
@@ -3486,7 +3495,7 @@ async def test_factual_chat_retrieves_when_contextualizer_mislabels_it_casual(op
             "messages": [{"role": "user", "content": message}],
             "metadata": {"include_all_retrieved_sources": True},
         },
-        "prepare_sources": lambda docs, web: [{"id": doc.metadata["_id"]} for doc in docs],
+        "prepare_sources": _sources(lambda docs, web: [{"id": doc.metadata["_id"]} for doc in docs]),
         "model_name": "m",
     }
 
@@ -3523,7 +3532,7 @@ async def test_partition_chat_retrieves_factual_statement_regardless_of_classifi
     kwargs = {
         "partitions": ["p"],
         "payload": payload,
-        "prepare_sources": lambda docs, web: [{"id": d.metadata["_id"]} for d in docs],
+        "prepare_sources": _sources(lambda docs, web: [{"id": d.metadata["_id"]} for d in docs]),
         "model_name": "m",
     }
     if operation == "chat_stream":
@@ -3558,7 +3567,7 @@ async def test_text_completion_retrieval_remains_opt_in(require_retrieval):
         await svc.complete(
             partitions=["p"],
             payload={"prompt": claim, "metadata": metadata},
-            prepare_sources=lambda docs, web: [{"id": d.metadata["_id"]} for d in docs],
+            prepare_sources=_sources(lambda docs, web: [{"id": d.metadata["_id"]} for d in docs]),
         )
     )["extra"]
 
@@ -3732,7 +3741,7 @@ async def test_chat_after_a_tool_result_retrieves_for_a_short_request():
     out = await svc.chat(
         partitions=["p"],
         payload={"messages": messages, "metadata": {}},
-        prepare_sources=lambda d, w: [{"source_type": "document"}] if d or w else [],
+        prepare_sources=_sources(lambda d, w: [{"source_type": "document"}] if d or w else []),
         model_name="m1",
     )
     assert len(retrieval.retrieve_multi_calls) == 1
@@ -3764,7 +3773,7 @@ async def test_chat_context_carries_each_sources_file_and_creation_date():
     await svc.chat(
         partitions=["p"],
         payload={"messages": [{"role": "user", "content": "summarize the last meeting"}]},
-        prepare_sources=lambda d, w: [],
+        prepare_sources=_sources(lambda d, w: []),
         model_name="m",
     )
     system = llm.chat_calls[-1][0][0]["content"]
@@ -3861,7 +3870,7 @@ async def test_chat_retrieval_keeps_the_partition_settings_from_request_start(en
 
     service = _svc(llm=RefreshingLLM(chat_responses=[query_json]), retrieval=retrieval, mode="ChatBotRag")
     service._config.partitions = retrieval._config.partitions
-    args = {"partitions": ["support"], "prepare_sources": lambda *_: []}
+    args = {"partitions": ["support"], "prepare_sources": _sources(lambda *_: [])}
 
     async def request():
         if entry_point == "complete":

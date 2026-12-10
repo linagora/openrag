@@ -21,6 +21,7 @@ queries.
 
 from __future__ import annotations
 
+import asyncio
 import os
 from collections.abc import Awaitable, Callable
 from functools import cached_property
@@ -114,6 +115,7 @@ class ServiceContainer:
         self._oidc_config = OIDCConfig.from_env()
 
         self._settings = settings
+        self._superseded_upload_cleanup: asyncio.Task[None] | None = None
         self._initialized = False
         self._inference_clients: list[Any] = []
         self._client_caches: list[dict[str, Any]] = []
@@ -224,7 +226,10 @@ class ServiceContainer:
 
         ``seed_users`` provisions ``auth.seed_users``. Only the API process
         passes it: Chainlit and the MCP server build their own container in a
-        separate process, and the accounts must have one writer.
+        separate process, and the accounts must have one writer. With
+        ``FILE_FENCES=postgres`` it also starts the sweep that deletes the
+        uploads of superseded queue jobs, so that sweep runs in each API
+        process; ``shutdown()`` cancels it.
         """
         if self._catalog_store is not None:
             await self._initialize_step("initializing catalog store", self._catalog_store.initialize)
@@ -251,6 +256,21 @@ class ServiceContainer:
             # stopped, and ones another process lets go of later are claimed
             # then. Only schedules the jobs; startup does not wait on them.
             await self._initialize_step("resuming embedder swaps", self.embedder_swap_service.watch)
+            # Deletes uploads, so on only with FILE_FENCES=postgres, like every
+            # other deletion of originals (D11).
+            if (
+                seed_users
+                and self._settings is not None
+                and self._settings.loader.file_fences == "postgres"
+                and self._upload_store is not None
+                and self._superseded_upload_cleanup is None
+            ):
+                from services.workers.superseded_upload_cleanup import watch_superseded_uploads
+
+                self._superseded_upload_cleanup = asyncio.create_task(
+                    watch_superseded_uploads(self.job_repo, self._upload_store, data_dir=self._settings.paths.data_dir),
+                    name="superseded-upload-cleanup",
+                )
         self._initialized = True
 
     async def _ensure_seed_users(self) -> None:
@@ -283,6 +303,10 @@ class ServiceContainer:
         Best-effort: a failure closing one client must not skip the
         remaining clients, the database pool, or the state reset.
         """
+        task, self._superseded_upload_cleanup = self._superseded_upload_cleanup, None
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         try:
             if self._embedder_swap_service is not None:
                 # Before the clients and the pool close under the jobs. Their
@@ -570,7 +594,7 @@ class ServiceContainer:
 
     @property
     def originals_cleaner(self) -> OriginalsCleaner | None:
-        """Deletes uploaded originals under ``paths.data_dir`` once no row references them.
+        """Deletes uploaded originals from the upload store once no row references them.
 
         ``None`` unless ``FILE_FENCES=postgres`` (``originals_cleaner_for``).
         """
@@ -578,7 +602,7 @@ class ServiceContainer:
         if self._originals_cleaner is None:
             from services.storage.originals import originals_cleaner_for
 
-            self._originals_cleaner = originals_cleaner_for(settings, self.document_repo)
+            self._originals_cleaner = originals_cleaner_for(settings, self.document_repo, self.upload_store)
         return self._originals_cleaner
 
     @property
@@ -752,11 +776,13 @@ class ServiceContainer:
                         self.catalog_store.file_fence_repo if settings.loader.file_fences == "postgres" else None
                     ),
                     originals_cleaner=self.originals_cleaner,
+                    upload_store=self.upload_store,
                 ),
                 config=settings,
                 partition_service=self.partition_service,
                 preset_service=self.preset_service,
                 embedder_factory=lambda name: self.embedder_factory(name),
+                upload_store=self.upload_store,
             )
         return self._indexing_service
 
@@ -815,6 +841,7 @@ class ServiceContainer:
                 ),
                 vector_store=self.vector_store,
                 collection=settings.vectordb.collection_name,
+                document_repo=self.document_repo,
             )
         return self._conversion_service
 
@@ -840,7 +867,8 @@ class ServiceContainer:
                 conversion_service=self.conversion_service,
                 vector_store=self.vector_store,
                 collection=settings.vectordb.collection_name,
-                data_dir=settings.paths.data_dir,
+                upload_store=self.upload_store,
+                save_uploaded_files=settings.loader.save_uploaded_files,
                 default_top_k=mcp_cfg.default_top_k,
                 max_top_k=mcp_cfg.max_top_k,
                 similarity_threshold=mcp_cfg.similarity_threshold,

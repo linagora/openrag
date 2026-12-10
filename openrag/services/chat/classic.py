@@ -593,13 +593,15 @@ class ClassicWorkflow:
         original_query = latest_user_query(request.payload.get("messages", []))
         trace = self.new_trace(request) if options.include_retrieval_trace else None
         run = await self.run(request, trace)
-        sources = request.prepare_sources(run.docs, run.web_results)
+        sources = await request.prepare_sources(run.docs, run.web_results)
         # `all_retrieved_sources` is debug/eval telemetry, not needed by most
         # callers — skip building it (and calling prepare_sources on the full,
         # uncapped retrieval set) unless the caller opted in (#847 review).
         include_all_retrieved = options.include_all_retrieved_sources
         all_sources = (
-            request.prepare_sources(run.retrieved_docs, run.retrieved_web_results) if include_all_retrieved else None
+            await request.prepare_sources(run.retrieved_docs, run.retrieved_web_results)
+            if include_all_retrieved
+            else None
         )
 
         finish_trace = None
