@@ -17,7 +17,7 @@ driver's error as `__cause__`.
 | Milvus writes (`_write_in_batches`, the partial upsert, the flush) | pymilvus, gRPC | `MilvusException` translated by #1551 (`_is_transient`). A raw `grpc.RpcError`, which pymilvus re-raises for a call's own deadline among others, was `UnexpectedVDBError`: `unexpected` | `UNAVAILABLE`, `DEADLINE_EXCEEDED` and `RESOURCE_EXHAUSTED` are `VDBUnavailableError` (`dependency_unavailable`), except a message over gRPC's size limit (`RESOURCE_EXHAUSTED` with gRPC's own "message larger than max" text), which waiting can't fix; any other gRPC code is `VDBInsertError`. The flush and its search probe carry `VDB_TIMEOUT` | `test_milvus_store.py::test_a_write_whose_raw_grpc_call_times_out_is_unavailable`, `test_a_refused_flush_is_classified_like_a_write`, `test_a_message_over_grpcs_size_limit_is_not_transient` |
 | Milvus filter reads (`query_ids_by_filter`: a replace's old chunks; `query_chunks_by_filter`: a copy's or a metadata update's) | pymilvus, gRPC | Every error raw: a Milvus outage or a call's deadline was `unexpected` | The errors a write is retried on (`_is_transient`, the transient gRPC codes) are `VDBConnectionError` (503, `dependency_unavailable`); any other error goes through as it is | `test_milvus_store.py::test_a_filter_read_milvus_cannot_answer_now_is_a_dependency` |
 | Milvus deletes (`delete`, `delete_by_filter`: an attempt's cleanup, the sweeper's chunk removal) | pymilvus, gRPC | `VDBDeleteError` for every failure, so `unexpected`: a Milvus outage at an attempt's start failed the job. No timeout on the call | `VDBDeleteUnavailableError` (503, `dependency_unavailable`) for the rate limit, pymilvus's own deadline and the transient gRPC codes; `VDBDeleteError` otherwise. Both calls carry `VDB_TIMEOUT` | `test_milvus_store.py::test_a_delete_refused_or_out_of_time_is_unavailable` |
-| LLM and VLM (`VLLMClient.chat`, `generate`, `stream_chat`, `caption_image`; `OllamaClient.chat`, `generate`, `stream_chat`) | httpx | Connect errors and timeouts translated; any other transport error raw (`RemoteProtocolError`, `ReadError`: a server closing the connection mid-response while it restarts): `unexpected` | A network error or a server's protocol error (`httpx.NetworkError`, `httpx.RemoteProtocolError`) is `InferenceConnectionError` (`dependency_unavailable`). An unsupported URL scheme or a local protocol error stays raw (`unexpected`): it needs a fix, not a wait | `test_vllm_client.py::test_a_connection_dropped_mid_response_is_a_connection_error`, `test_a_request_that_cannot_be_sent_is_not_an_outage` |
+| LLM and VLM (`VLLMClient.chat`, `generate`, `caption_image`; `OllamaClient.chat`, `generate`) | httpx | Connect errors and timeouts translated; any other transport error raw (`RemoteProtocolError`, `ReadError`: a server closing the connection mid-response while it restarts): `unexpected` | A network error or a server's protocol error (`httpx.NetworkError`, `httpx.RemoteProtocolError`) is `InferenceConnectionError` (`dependency_unavailable`). An unsupported URL scheme or a local protocol error stays raw (`unexpected`): it needs a fix, not a wait | `test_vllm_client.py::test_a_connection_dropped_mid_response_is_a_connection_error`, `test_a_request_that_cannot_be_sent_is_not_an_outage` |
 | Embedders (`VLLMClient.embed_*`, `OllamaClient.embed_*`) | httpx | Already translated, every transport error included | Unchanged | Existing tests |
 | Reranker (retrieval, not indexing) | httpx | As the LLM client | As the LLM client, for consistency | Existing tests |
 | Speech to text (`OpenAIAudioClient`) | OpenAI SDK | `APIConnectionError`, `APITimeoutError` and `APIStatusError` raw: an STT server down or answering 503 was `unexpected` | `InferenceConnectionError`, `InferenceTimeoutError` (`dependency_unavailable`), and `InferenceError` carrying the HTTP status, which the 429/502/503/504 rule reads | `test_openai_audio.py::test_sdk_transport_errors_are_translated` |
@@ -27,6 +27,20 @@ driver's error as `__cause__`.
 
 ## Found, not changed here
 
+- **Streamed chat** (`stream_chat`, both clients) is not on the indexing path and keeps
+  a dropped connection raw: a chat client then gets the generic error event, with no
+  endpoint URL in it (#1330, `test_a_dropped_stream_raises_the_transport_error_as_it_is`).
+- **Postgres errors left raw** (`unexpected`), since none is shown transient yet (section 6:
+  a class joins only once it is): a `TimeoutError` asyncpg's protocol did not raise (a
+  connect timeout, a pool acquire), and the `OSError("Multiple exceptions: ...")` asyncio
+  raises, with no `errno`, when every address of a host refuses the connection. The
+  client's `command_timeout` is translated, as `PostgresError` (`transient`): it is the
+  server's `statement_timeout` seen from the client, and is told apart by where it was
+  raised.
+- **Milvus deletes now have the store's timeout** (`VDB_TIMEOUT`, 120 s by default): a
+  `delete_by_filter` over a very large partition that Milvus takes longer than that to
+  apply ends `VDBDeleteUnavailableError` (503) while Milvus may still finish it. The delete
+  is idempotent, so a retry completes it.
 - **VLM OCR parsers** (`services/inference/parsers/_base_openai_parser.py`) catch every
   error of a page's VLM call and leave the page empty: a VLM outage during OCR gives
   a degraded file, not a failed or retried job. Changing that changes what a file

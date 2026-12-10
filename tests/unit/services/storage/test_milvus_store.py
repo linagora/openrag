@@ -3469,6 +3469,25 @@ class TestNewFieldIsMadeSearchable:
 
         assert isinstance(raised.value, VDBUnavailableError) is unavailable
 
+    @pytest.mark.parametrize(
+        ("error", "unavailable"),
+        [(_RpcError(grpc.StatusCode.UNAVAILABLE), True), (_RpcError(grpc.StatusCode.INVALID_ARGUMENT), False)],
+    )
+    async def test_a_schema_read_after_the_flush_is_classified_like_it(
+        self, store: MilvusVectorStore, error: grpc.RpcError, unavailable: bool
+    ) -> None:
+        """Review of #1574: the field's dimension is read after the flush, and must not leak a raw gRPC error."""
+        await self._new_field(store)
+        store._client.describe_collection.side_effect = error
+
+        with pytest.raises(VDBInsertError) as raised:
+            await store.make_searchable("vector_bge_m3")
+        assert isinstance(raised.value, VDBUnavailableError) is unavailable
+
+        # The write that flushed keeps the field to flush again on its next write.
+        await store._flush_new_fields(["vector_bge_m3"])
+        assert "vector_bge_m3" in store._unflushed_fields
+
     async def test_the_first_write_flushes_once(self, store: MilvusVectorStore) -> None:
         await self._new_field(store)
 
@@ -3940,8 +3959,20 @@ class _SizedRpcError(_RpcError):
 @pytest.mark.parametrize(
     ("error", "transient"),
     [
-        (_SizedRpcError(grpc.StatusCode.RESOURCE_EXHAUSTED, "Received message larger than max (5 vs. 4)"), False),
-        (_SizedRpcError(grpc.StatusCode.RESOURCE_EXHAUSTED, "Sent message larger than max (5 vs. 4)"), False),
+        # gRPC's C core (this client), as grpcio 1.67 words it.
+        (
+            _SizedRpcError(grpc.StatusCode.RESOURCE_EXHAUSTED, "CLIENT: Received message larger than max (5 vs. 4)"),
+            False,
+        ),
+        (_SizedRpcError(grpc.StatusCode.RESOURCE_EXHAUSTED, "SERVER: Sent message larger than max (5 vs. 4)"), False),
+        # grpc-go, Milvus's server, which is where an oversized insert is refused.
+        (_SizedRpcError(grpc.StatusCode.RESOURCE_EXHAUSTED, "grpc: received message larger than max (5 vs. 4)"), False),
+        (
+            _SizedRpcError(
+                grpc.StatusCode.RESOURCE_EXHAUSTED, "grpc: trying to send message larger than max (5 vs. 4)"
+            ),
+            False,
+        ),
         (_SizedRpcError(grpc.StatusCode.RESOURCE_EXHAUSTED, "server is out of memory"), True),
         (_RpcError(grpc.StatusCode.RESOURCE_EXHAUSTED), True),
     ],
@@ -3972,6 +4003,23 @@ async def test_a_filter_read_milvus_cannot_answer_now_is_a_dependency(store, rea
 
     with pytest.raises(Exception) as raised:
         await read
+
+    assert isinstance(raised.value, VDBConnectionError) is unavailable
+    if not unavailable:
+        assert raised.value is error
+
+
+@pytest.mark.parametrize(
+    ("error", "unavailable"),
+    [(_RpcError(grpc.StatusCode.UNAVAILABLE), True), (_RpcError(grpc.StatusCode.INVALID_ARGUMENT), False)],
+)
+async def test_a_filter_read_whose_projection_lookup_milvus_cannot_answer_is_a_dependency(store, error, unavailable):
+    """Review of #1574: with no projection given, the schema read for it is inside the translation too."""
+    store._scalar_output_fields = None
+    store._client.describe_collection.side_effect = error
+
+    with pytest.raises(Exception) as raised:
+        await store.query_chunks_by_filter("test_collection", {"partition": "p"})
 
     assert isinstance(raised.value, VDBConnectionError) is unavailable
     if not unavailable:

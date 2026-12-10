@@ -135,6 +135,21 @@ class TestOllamaClient:
         assert [c["outcome"] for c in recorded_inference] == ["error"]
 
     @pytest.mark.asyncio
+    async def test_a_dropped_stream_raises_the_transport_error_as_it_is(self):
+        """As vLLM's: a chat client gets the generic error event, with no endpoint URL in it (#1330)."""
+
+        class _Dropped(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'data: {"choices":[{"delta":{"content":"hi"}}]}\n'
+                raise httpx.RemoteProtocolError("peer closed connection")
+
+        client = self._make_client(lambda req: httpx.Response(200, stream=_Dropped()))
+
+        with pytest.raises(httpx.RemoteProtocolError):
+            async for _ in client.stream_chat([{"role": "user", "content": "hi"}]):
+                pass
+
+    @pytest.mark.asyncio
     async def test_stream_closed_after_done_is_a_success(self, recorded_inference):
         """``stream_with_source_filtering`` breaks on ``[DONE]`` and closes the
         generator, so the loop never runs to completion on a real chat. Success

@@ -4,8 +4,11 @@
 repositories translate: a server that can't be reached, or dropped the session,
 becomes :class:`PostgresUnavailableError` (a dependency outage); a transaction
 Postgres rolled back for a conflict (serialization failure, deadlock, lock not
-available, statement timeout) becomes :class:`PostgresError` (transient). Both
-keep the driver's error as ``__cause__``.
+available, statement timeout, the client's ``command_timeout``) becomes
+:class:`PostgresError` (transient). Both
+keep the driver's error as ``__cause__``, and name only its class in their own
+message: an API error body carries that message, and the driver's text can name
+the server's address.
 
 Every other error goes through unchanged: a constraint violation or bad data is
 not transient, and callers that catch a specific asyncpg error (a unique
@@ -40,6 +43,24 @@ _TRANSIENT: tuple[type[BaseException], ...] = (
 )
 
 
+def _command_timeout(exc: BaseException) -> bool:
+    """asyncpg's ``command_timeout`` (or a call's ``timeout=``): a ``TimeoutError`` its protocol raised.
+
+    The server's ``statement_timeout`` is ``QueryCanceledError``, already
+    transient; this is the client's own limit on the same wait. Told apart by
+    where it was raised, not by its class: a pool acquire's timeout and any
+    ``wait_for`` of ours raise the same ``TimeoutError``, from asyncio.
+    """
+    if not isinstance(exc, TimeoutError):
+        return False
+    tb = exc.__traceback__
+    if tb is None:
+        return False
+    while tb.tb_next is not None:
+        tb = tb.tb_next
+    return "asyncpg/protocol/" in tb.tb_frame.f_code.co_filename.replace("\\", "/")
+
+
 def translate_postgres_error(exc: BaseException) -> BaseException | None:
     """Our exception for a driver transport error, or ``None`` to let it through."""
     if isinstance(exc, PostgresError):
@@ -47,15 +68,18 @@ def translate_postgres_error(exc: BaseException) -> BaseException | None:
     if isinstance(exc, asyncpg.exceptions.InterfaceError):
         # A session that died inside a transaction: asyncpg raises this from
         # the transaction's exit ("the underlying connection is closed"), with
-        # the connection error as its context.
+        # the connection error as its context; or with our outage, when a
+        # decorated call inside the transaction translated it first.
         inner = exc.__cause__ or exc.__context__
-        if isinstance(inner, _UNAVAILABLE):
-            return PostgresUnavailableError(f"Postgres is unavailable: {type(inner).__name__}: {inner}")
+        if isinstance(inner, (*_UNAVAILABLE, PostgresUnavailableError)):
+            return PostgresUnavailableError(f"Postgres is unavailable ({type(inner).__name__})")
         return None
+    if _command_timeout(exc):
+        return PostgresError("Postgres did not answer within the command timeout")
     if isinstance(exc, _UNAVAILABLE):
-        return PostgresUnavailableError(f"Postgres is unavailable: {type(exc).__name__}: {exc}")
+        return PostgresUnavailableError(f"Postgres is unavailable ({type(exc).__name__})")
     if isinstance(exc, _TRANSIENT):
-        return PostgresError(f"Postgres rolled the operation back: {type(exc).__name__}: {exc}")
+        return PostgresError(f"Postgres rolled the operation back ({type(exc).__name__})")
     return None
 
 

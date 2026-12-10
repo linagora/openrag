@@ -184,9 +184,6 @@ class OllamaClient(LLM):
         except httpx.TimeoutException as exc:
             outcome = "timeout"
             raise InferenceTimeoutError(f"Ollama streaming request timed out at {self._endpoint}") from exc
-        except (httpx.NetworkError, httpx.RemoteProtocolError) as exc:
-            # A connection dropped mid-response (a restart): an outage, as a refused one is.
-            raise InferenceConnectionError(f"Lost the connection to Ollama at {self._endpoint}") from exc
         except (GeneratorExit, asyncio.CancelledError):
             # Closed or cancelled by the consumer. After `[DONE]` that is the
             # normal end; before it, the client gave up — not a provider error.

@@ -8,8 +8,9 @@ import urllib.parse
 import asyncpg
 import pytest
 from core.models.catalog import DocumentStatus, IndexationJob
-from core.utils.exceptions import PostgresUnavailableError
+from core.utils.exceptions import PostgresError, PostgresUnavailableError
 from core.utils.failure_kind import classify_failure
+from services.persistence.errors import _translating
 from services.persistence.job_repo import PgJobRepository
 
 from .conftest import _TEST_DB_NAME, _admin_dsn
@@ -59,4 +60,32 @@ async def test_a_session_killed_under_a_settle_is_an_outage(postgres_store):
         assert (await postgres_store.job_repo.get_job(job.id)).status is DocumentStatus.SERIALIZING
     finally:
         await holder.close()
+        await asyncio.wait_for(pool.close(), timeout=10)
+
+
+async def test_a_command_timeout_is_transient_and_a_pool_timeout_is_not_translated(postgres_store):
+    """Review of #1574: asyncpg's own limit on a query is the server's ``statement_timeout`` seen from the
+    client, so transient as that one is; a ``TimeoutError`` raised anywhere else is left as it is."""
+    dsn = urllib.parse.urlparse(_admin_dsn())._replace(path=f"/{_TEST_DB_NAME}").geturl()
+    pool = await asyncpg.create_pool(dsn, min_size=1, max_size=1)
+    try:
+
+        @_translating
+        async def slow_query():
+            return await pool.fetchval("SELECT pg_sleep(5)", timeout=0.2)
+
+        with pytest.raises(PostgresError) as raised:
+            await slow_query()
+        assert type(raised.value) is PostgresError
+        assert isinstance(raised.value.__cause__, TimeoutError)
+        assert classify_failure(raised.value).error_code == "transient"
+
+        @_translating
+        async def no_free_connection():
+            async with pool.acquire():
+                await pool.acquire(timeout=0.2)
+
+        with pytest.raises(TimeoutError):
+            await no_free_connection()
+    finally:
         await asyncio.wait_for(pool.close(), timeout=10)

@@ -736,14 +736,16 @@ def _is_transient_rpc(exc: grpc.RpcError) -> bool:
     details = getattr(exc, "details", None)
     text = details() if callable(details) else None
     return not (
-        code() == grpc.StatusCode.RESOURCE_EXHAUSTED
-        and isinstance(text, str)
-        and text.startswith(_MESSAGE_SIZE_DETAILS)
+        code() == grpc.StatusCode.RESOURCE_EXHAUSTED and isinstance(text, str) and _MESSAGE_SIZE_DETAILS in text.lower()
     )
 
 
-#: gRPC's own text for a message over its size limit (``RESOURCE_EXHAUSTED``).
-_MESSAGE_SIZE_DETAILS = ("Received message larger than max", "Sent message larger than max")
+#: gRPC's own text for a message over its size limit (``RESOURCE_EXHAUSTED``),
+#: in every form it takes: the C core's "CLIENT: Received message larger than
+#: max (5 vs. 4)" and "SERVER: Sent ...", grpc-go's (Milvus's server) "grpc:
+#: received message larger than max (5 vs. 4)" and "grpc: trying to send
+#: message larger than max ...". Matched lower-cased, anywhere in the details.
+_MESSAGE_SIZE_DETAILS = "message larger than max"
 
 
 def _read_unavailable(exc: BaseException) -> bool:
@@ -2858,7 +2860,15 @@ class MilvusVectorStore(VectorStore):
             raise (VDBUnavailableError if _is_transient_rpc(e) else VDBInsertError)(
                 f"Milvus flush failed: {e!s}", collection_name=self._collection_name
             ) from e
-        dimension = await self.vector_dimension(field)
+        try:
+            dimension = await self.vector_dimension(field)
+        except (MilvusException, grpc.RpcError) as e:
+            # Classified as the flush is: the caller keeps the field to flush
+            # again on its next write.
+            transient = _is_transient(e) if isinstance(e, MilvusException) else _is_transient_rpc(e)
+            raise (VDBUnavailableError if transient else VDBInsertError)(
+                f"Milvus schema read after a flush failed: {e!s}", collection_name=self._collection_name
+            ) from e
         if not dimension:
             return
         probe = [1.0] + [0.0] * (dimension - 1)
@@ -3259,12 +3269,12 @@ class MilvusVectorStore(VectorStore):
         if limit is not None and limit <= 0:
             return []
         expr = self._build_filter_expr(filters)
-        if not output_fields:
-            if self._scalar_output_fields is None:
-                description = await asyncio.to_thread(self._client.describe_collection, self._collection_name)
-                self._scalar_output_fields = _scalar_output_fields(description)
-            output_fields = list(self._scalar_output_fields)
         try:
+            if not output_fields:
+                if self._scalar_output_fields is None:
+                    description = await asyncio.to_thread(self._client.describe_collection, self._collection_name)
+                    self._scalar_output_fields = _scalar_output_fields(description)
+                output_fields = list(self._scalar_output_fields)
             return await asyncio.to_thread(self._iter_query, expr, output_fields, limit=limit)
         except (MilvusException, grpc.RpcError) as e:
             self._raise_if_read_unavailable(e)

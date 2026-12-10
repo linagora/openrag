@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import socket
 from contextlib import asynccontextmanager
 
@@ -67,6 +68,17 @@ def test_transport_errors_become_ours_and_classify(driver_error, expected, code)
         assert classify_failure(raised).error_code == code
 
 
+def test_our_message_names_the_drivers_error_class_and_not_its_text():
+    """The message reaches an API error body, and the driver's text can name the server's address."""
+    refused = ConnectionRefusedError(111, "Connect call failed ('10.0.0.5', 5432)")
+
+    translated = translate_postgres_error(refused)
+
+    assert "10.0.0.5" not in str(translated)
+    assert "ConnectionRefusedError" in str(translated)
+    assert translated.__class__ is PostgresUnavailableError
+
+
 def test_a_session_that_died_inside_a_transaction_is_unavailable():
     """asyncpg raises InterfaceError from the transaction's exit, the connection error as its context."""
     try:
@@ -78,6 +90,25 @@ def test_a_session_that_died_inside_a_transaction_is_unavailable():
         assert type(translate_postgres_error(error)) is PostgresUnavailableError
     # Without a connection error behind it, an InterfaceError is a bug, left as it is.
     assert translate_postgres_error(asyncpg.exceptions.InterfaceError("another operation is in progress")) is None
+
+
+def test_a_transaction_exit_after_an_outage_already_translated_is_unavailable():
+    """Review of #1574: a decorated call inside the transaction translated the dropped session first."""
+    try:
+        try:
+            raise PostgresUnavailableError("Postgres is unavailable (ConnectionDoesNotExistError)")
+        except PostgresUnavailableError:
+            raise asyncpg.exceptions.InterfaceError("cannot call Transaction.__aexit__(): the connection is closed")
+    except asyncpg.exceptions.InterfaceError as error:
+        assert type(translate_postgres_error(error)) is PostgresUnavailableError
+
+
+async def test_a_timeout_of_our_own_is_not_a_command_timeout():
+    """Only a TimeoutError asyncpg's protocol raised is its ``command_timeout``; ours, and a pool's, go through."""
+    with pytest.raises(TimeoutError) as raised:
+        await asyncio.wait_for(asyncio.sleep(1), timeout=0.01)
+    assert translate_postgres_error(raised.value) is None
+    assert translate_postgres_error(TimeoutError()) is None
 
 
 @pytest.mark.parametrize(
