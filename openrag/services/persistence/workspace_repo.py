@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING
 
 from core.models.workspace import Workspace
 from core.ports.workspace_repo import WorkspaceRepository
+from core.utils.exceptions import PostgresUnavailableError
 from services.persistence.errors import translates_postgres_errors
 from services.persistence.file_count import decrement_file_counts
 
@@ -79,6 +80,11 @@ class PgWorkspaceRepository(WorkspaceRepository):
     def _owned_connection(self, file_id: str, partition: str):
         if self._cleanup_conn is None or self._cleanup_target != (file_id, partition):
             raise RuntimeError("Cleanup requires an active owning session")
+        if self._cleanup_conn.is_closed():
+            # Lost while the cleanup waited on the vector store: asyncpg then
+            # raises a bare InterfaceError("connection is closed"), with no
+            # connection error behind it to translate.
+            raise PostgresUnavailableError("Postgres is unavailable (the cleanup session's connection is closed)")
         return self._cleanup_conn
 
     @property

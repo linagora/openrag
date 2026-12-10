@@ -22,7 +22,7 @@ driver's error as `__cause__`.
 | Reranker (retrieval, not indexing) | httpx | As the LLM client | As the LLM client, for consistency | Existing tests |
 | Speech to text (`OpenAIAudioClient`) | OpenAI SDK | `APIConnectionError`, `APITimeoutError` and `APIStatusError` raw: an STT server down or answering 503 was `unexpected` | `InferenceConnectionError`, `InferenceTimeoutError` (`dependency_unavailable`), and `InferenceError` carrying the HTTP status, which the 429/502/503/504 rule reads | `test_openai_audio.py::test_sdk_transport_errors_are_translated` |
 | Object store, filesystem (`FsObjectStore`) | local disk | `ObjectNotFoundError` for a missing key (`not_found`); any other `OSError` is `ObjectStoreError` (`unexpected`) | Unchanged: a local disk's error does not heal by waiting (section 6) | Existing tests |
-| Object store, S3 (1D, #1558, not merged) | botocore | — | `ObjectStoreUnavailableError` (P8) belongs to #1558; its real verification is R19a, tracked against #1558 | R19a, with #1558 |
+| Object store, S3 (1D, #1606, not merged) | botocore | — | `ObjectStoreUnavailableError` (P8) belongs to #1606; its real verification is R19a, tracked against #1606 | R19a, with #1606 |
 | Ray parser actors (Marker, Docling) | Ray | Translated by `call_ray_actor_with_timeout`: the remote error as `__cause__`, a dead actor as `WorkerUnavailableError` (`unexpected`, as section 6 says) | Unchanged | Existing tests |
 
 ## Found, not changed here

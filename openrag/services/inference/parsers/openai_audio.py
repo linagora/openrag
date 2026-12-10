@@ -33,6 +33,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+import httpx
 import openai
 from core.config.model_endpoints import (
     MOSS_SPEAKER_AWARE_KEY,
@@ -509,6 +510,11 @@ class OpenAIAudioClient(BaseClientParser):
             except openai.APIConnectionError as exc:
                 # The SDK's transport errors are ours to translate (3b's adapter
                 # audit): an STT server that is down or restarting is an outage.
+                # Not a request that can't be sent (an unsupported URL scheme, a
+                # local protocol error): that needs a fix, not a wait, and stays
+                # raw, as the LLM clients leave it.
+                if isinstance(exc.__cause__, httpx.UnsupportedProtocol | httpx.LocalProtocolError):
+                    raise
                 raise InferenceConnectionError(f"Cannot reach the transcription endpoint ({model})") from exc
             except openai.APIStatusError as exc:
                 # 429, 502, 503 and 504 are a service busy or away; the status

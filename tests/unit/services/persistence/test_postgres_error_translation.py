@@ -210,3 +210,18 @@ def test_the_repositories_context_managers_translate(repository, method):
     # Wrapped around the context manager itself, not just the generator it wraps.
     assert _is_async_context_manager(attribute.__wrapped__)
     assert attribute.__name__ == method
+
+
+async def test_a_cleanup_session_whose_connection_was_lost_is_unavailable():
+    """Review of #1574: asyncpg raises a bare InterfaceError on a connection it has seen close, with nothing
+    behind it to translate; the owning session checks its connection first."""
+    from unittest.mock import MagicMock
+
+    repository = PgWorkspaceRepository(lambda: None)
+    connection = MagicMock()
+    connection.is_closed.return_value = True
+    repository._cleanup_conn, repository._cleanup_target = connection, ("f", "p")
+
+    with pytest.raises(PostgresUnavailableError):
+        await repository.finalize_claimed_file_cleanup("f", "p")
+    connection.transaction.assert_not_called()
