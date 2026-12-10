@@ -145,8 +145,20 @@ class InstrumentedObjectStore(ObjectStore):
     async def exists(self, key: str) -> bool:
         return await self._timed("exists", lambda: self._inner.exists(key))
 
-    async def presign_get(self, key: str, ttl_seconds: int) -> str | None:
-        return await self._timed("presign_get", lambda: self._inner.presign_get(key, ttl_seconds))
+    async def presign_get(
+        self,
+        key: str,
+        ttl_seconds: int,
+        *,
+        content_type: str | None = None,
+        content_disposition: str | None = None,
+    ) -> str | None:
+        return await self._timed(
+            "presign_get",
+            lambda: self._inner.presign_get(
+                key, ttl_seconds, content_type=content_type, content_disposition=content_disposition
+            ),
+        )
 
     # --- sources: no I/O, nothing to record ------------------------------------------
 

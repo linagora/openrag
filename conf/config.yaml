@@ -167,7 +167,7 @@ paths:
 
 # --- Where uploaded files are kept ---
 # Env: UPLOAD_STORE (fs | s3), and for s3 S3_BUCKET, S3_ENDPOINT_URL, S3_REGION,
-#      and the tuning in env_vars.md. Credentials come from
+#      S3_PRESIGN_DOWNLOADS, and the tuning in env_vars.md. Credentials come from
 #      AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY (or the node's role), never from here.
 upload_store:
   type: fs

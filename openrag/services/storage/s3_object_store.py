@@ -175,6 +175,9 @@ class S3StoreSettings:
     part_size: int = 8 * 1024 * 1024
     # Where local copies go; the system's by default.
     temp_dir: Path | None = None
+    # The endpoint presigned URLs name, when the one this process reaches the
+    # store by is not the one a browser reaches it by.
+    presign_endpoint_url: str | None = None
 
     def __post_init__(self) -> None:
         if not self.bucket:
@@ -241,6 +244,13 @@ class S3ObjectStore(ObjectStore):
         )
         session = session or boto3.session.Session()
         self._client = session.client("s3", endpoint_url=settings.endpoint_url, config=config)
+        # Signs URLs only, it sends no request: SigV4 signs the host, so a URL
+        # for another endpoint needs a client of that endpoint.
+        self._presign_client = (
+            session.client("s3", endpoint_url=settings.presign_endpoint_url, config=config)
+            if settings.presign_endpoint_url and settings.presign_endpoint_url != settings.endpoint_url
+            else self._client
+        )
         self._transfer = TransferConfig(
             multipart_threshold=settings.part_size,
             multipart_chunksize=settings.part_size,
@@ -275,6 +285,8 @@ class S3ObjectStore(ObjectStore):
         self._executor.shutdown(wait=False, cancel_futures=True)
         self._transfers.shutdown(wait=False, cancel_futures=True)
         self._client.close()
+        if self._presign_client is not self._client:
+            self._presign_client.close()
 
     # --- writes -----------------------------------------------------------------
 
@@ -467,20 +479,32 @@ class S3ObjectStore(ObjectStore):
         validate_key(key)
         return await self._head_exists(key)
 
-    async def presign_get(self, key: str, ttl_seconds: int) -> str | None:
+    async def presign_get(
+        self,
+        key: str,
+        ttl_seconds: int,
+        *,
+        content_type: str | None = None,
+        content_disposition: str | None = None,
+    ) -> str | None:
         validate_key(key)
         if ttl_seconds <= 0:
             raise ValueError("ttl_seconds must be positive.")
         if ttl_seconds > _MAX_PRESIGN_SECONDS:
             # SigV4 caps a signed URL at seven days: a longer one isn't honored.
             raise ValueError(f"ttl_seconds can't exceed {_MAX_PRESIGN_SECONDS} (seven days).")
+        params = {"Bucket": self._bucket, "Key": key}
+        if content_type:
+            params["ResponseContentType"] = content_type
+        if content_disposition:
+            params["ResponseContentDisposition"] = content_disposition
         # Signed locally, no request to the store; in the pool all the same,
         # since loading credentials may block (a role's, from its endpoint).
         return await self._call(
             key,
-            self._client.generate_presigned_url,
+            self._presign_client.generate_presigned_url,
             "get_object",
-            Params={"Bucket": self._bucket, "Key": key},
+            Params=params,
             ExpiresIn=ttl_seconds,
         )
 

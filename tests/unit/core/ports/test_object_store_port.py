@@ -126,7 +126,7 @@ class _RecordingStore(ObjectStore):
     async def copy(self, src, dst):
         raise NotImplementedError
 
-    async def presign_get(self, key, ttl_seconds):
+    async def presign_get(self, key, ttl_seconds, *, content_type=None, content_disposition=None):
         raise NotImplementedError
 
 

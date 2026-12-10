@@ -133,10 +133,17 @@ class S3StoreConfig(ConfigMixin):
     part_size_mb: int = Field(default=8, ge=5)
     # Local copies; the system's temporary directory by default.
     temp_dir: Path | None = None
+    # ``/static`` answers with a redirect to a signed URL of the bucket instead
+    # of streaming the file: browsers must reach ``presign_endpoint_url`` (else
+    # ``endpoint_url``), and the bucket's CORS must allow the app's origin.
+    presign_downloads: bool = False
+    # SigV4 signs for 7 days at most.
+    presign_ttl_seconds: int = Field(default=900, ge=1, le=604800)
+    presign_endpoint_url: str | None = None
 
     model_config = {**ConfigMixin.model_config, "arbitrary_types_allowed": True}
 
-    @field_validator("endpoint_url", "region", mode="before")
+    @field_validator("endpoint_url", "region", "presign_endpoint_url", mode="before")
     @classmethod
     def _blank_is_unset(cls, value: object) -> object:
         return None if isinstance(value, str) and not value.strip() else value

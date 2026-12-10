@@ -241,7 +241,7 @@ class InMemoryObjectStore(ObjectStore):
         self._store(dst, data, digest, dict(metadata))
         return self._info(dst)
 
-    async def presign_get(self, key: str, ttl_seconds: int) -> str | None:
+    async def presign_get(self, key, ttl_seconds, *, content_type=None, content_disposition=None):
         validate_key(key)
         if ttl_seconds <= 0:
             raise ValueError("ttl_seconds must be positive.")

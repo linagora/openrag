@@ -123,6 +123,9 @@ _ENV_OVERRIDES: list[tuple[str, str, type]] = [
     ("S3_MAX_ATTEMPTS", "upload_store.s3.max_attempts", int),
     ("S3_PART_SIZE_MB", "upload_store.s3.part_size_mb", int),
     ("S3_TEMP_DIR", "upload_store.s3.temp_dir", str),
+    ("S3_PRESIGN_DOWNLOADS", "upload_store.s3.presign_downloads", bool),
+    ("S3_PRESIGN_TTL_SECONDS", "upload_store.s3.presign_ttl_seconds", int),
+    ("S3_PRESIGN_ENDPOINT_URL", "upload_store.s3.presign_endpoint_url", str),
     # Loader
     ("IMAGE_CAPTIONING", "loader.image_captioning", bool),
     ("SAVE_MARKDOWN", "loader.save_markdown", bool),

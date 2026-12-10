@@ -45,6 +45,7 @@ def upload_store_for(settings: Settings) -> ObjectStore:
                 max_attempts=s3.max_attempts,
                 part_size=s3.part_size_mb * 1024 * 1024,
                 temp_dir=s3.temp_dir,
+                presign_endpoint_url=s3.presign_endpoint_url,
             ),
             legacy_root=settings.paths.data_dir,
         )

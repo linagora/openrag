@@ -235,11 +235,20 @@ class ObjectStore(ABC):
         """
 
     @abstractmethod
-    async def presign_get(self, key: str, ttl_seconds: int) -> str | None:
+    async def presign_get(
+        self,
+        key: str,
+        ttl_seconds: int,
+        *,
+        content_type: str | None = None,
+        content_disposition: str | None = None,
+    ) -> str | None:
         """A URL that reads the object without credentials for ``ttl_seconds``.
 
         ``None`` when the store can't sign one (the filesystem), so the caller
         serves the bytes itself. ``ttl_seconds`` must be positive.
+        ``content_type`` and ``content_disposition``, when given, are the
+        headers the store answers that URL with, in place of the object's own.
         """
 
     def source_for(self, key: str) -> str:
