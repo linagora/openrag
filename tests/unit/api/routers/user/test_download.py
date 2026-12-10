@@ -15,6 +15,7 @@ from api.dependencies.auth import current_user_or_admin_partitions_list
 from api.routers.user.download import _ObjectResponse, _read
 from api.routers.user.download import router as download_router
 from core.utils import object_keys
+from core.utils.exceptions import ObjectStoreUnavailableError
 from di.providers import get_conversion_service, get_upload_store
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -216,6 +217,21 @@ async def test_download_404_when_the_original_is_gone(store):
         _chunk(), ["p1"], records={("p1", "f1"): {"source": store.source_for(key), "filename": "a.pdf"}}, store=store
     )
     assert client.get("/static/123").status_code == 404
+
+
+async def test_a_store_outage_is_503_not_a_missing_file(store, monkeypatch):
+    source = await _stored(store)
+    client, _ = _client(_chunk(), ["p1"], records={("p1", "f1"): {"source": source, "filename": "a.pdf"}}, store=store)
+
+    async def unavailable(key):
+        raise ObjectStoreUnavailableError(f"Object store unavailable for {key!r}: SlowDown.", key=key)
+
+    monkeypatch.setattr(store, "stat", unavailable)
+
+    response = client.get("/static/123")
+    # A 404 would tell the client the file is gone.
+    assert response.status_code == 503
+    assert "originals" not in response.text
 
 
 async def test_download_404_when_a_symlink_leads_out_of_the_data_dir(store, tmp_path):

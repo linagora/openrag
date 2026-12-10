@@ -23,7 +23,7 @@ from urllib.parse import quote
 from api.dependencies.auth import current_user_or_admin_partitions_list
 from core.indexing.validators import validate_file_id
 from core.ports.object_store import ByteRange, ObjectInfo, ObjectStore
-from core.utils.exceptions import ObjectNotFoundError, ObjectStoreError, ValidationError
+from core.utils.exceptions import ObjectNotFoundError, ObjectStoreError, ObjectStoreUnavailableError, ValidationError
 from core.utils.logging import get_logger
 from core.utils.object_keys import suffix_of
 from di.providers import get_conversion_service, get_upload_store
@@ -69,6 +69,12 @@ async def download_source(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found.")
     try:
         info = await store.stat(key)
+    except ObjectStoreUnavailableError as exc:
+        # An outage, not a missing file: the client may try again.
+        log.bind(error=str(exc)).warning("The store of uploaded files is unavailable.")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="The file store is unavailable. Try again later."
+        ) from exc
     except (ObjectNotFoundError, ObjectStoreError) as exc:
         # A missing original, or a path the filesystem store refuses (one
         # that leaves data_dir through a symlink): never served.
