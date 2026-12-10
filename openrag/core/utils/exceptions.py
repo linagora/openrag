@@ -655,6 +655,17 @@ def indexing_worker_may_be_running(exc: BaseException) -> bool:
     return getattr(exc, _INDEXING_WORKER_MAY_BE_RUNNING_ATTR, False) is True
 
 
+class ChunkTimeoutError(TimeoutError):
+    """One chunk's own work ran past its bound (IDX_03B_SPEC P6).
+
+    A Marker child's limit, a chunk's call to its pool: the chunk already held
+    its slot, so the time is the file's own, whatever else was running. Fatal,
+    ``parse_timeout``, on either path. Still a ``TimeoutError`` for every
+    handler of a timeout; the class lets ``classify_failure`` tell it from a
+    whole-file deadline (:class:`ParseTimeoutError`) without a message.
+    """
+
+
 class ParseTimeoutError(TimeoutError):
     """The parse stage's own deadline (``PARSE_TIMEOUT``) ran out (#1536).
 
