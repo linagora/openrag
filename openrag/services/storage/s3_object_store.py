@@ -20,10 +20,12 @@ percent-encoded, since S3 sends metadata as ASCII headers.
 S3 has no directories: ``legacy/a.pdf`` and ``legacy/a.pdf/b.pdf`` could both
 hold an object. The port allows only one of the two, as on a filesystem, so a
 write to a ``legacy/`` key first checks the keys above and under it. The check
-and the write aren't atomic: ``legacy/`` keys are written by the migration
-only, one at a time (the port's contract).
+and the write aren't atomic: the migration and the workers' markdown sidecars
+never write ``legacy/`` keys at once (the port's contract).
 
-boto3 blocks, so its calls run in a thread pool sized to the connection pool.
+boto3 blocks, so its calls run in thread pools: one for short calls, one for
+whole-object transfers, which would otherwise hold the short calls back. They
+are the process's that builds the store: a forked child builds its own.
 A thread can't be stopped: a cancelled call waits for its thread
 (:func:`core.utils.cancellation.wait_out`), releases what the thread opened
 for it, then raises ``CancelledError``. An error's message names the key and
@@ -68,7 +70,9 @@ from botocore.exceptions import (
     ConnectionClosedError,
     ConnectTimeoutError,
     EndpointConnectionError,
+    HTTPClientError,
     IncompleteReadError,
+    ProxyConnectionError,
     ReadTimeoutError,
     ResponseStreamingError,
 )
@@ -112,6 +116,8 @@ _NOT_FOUND_CODES = frozenset({"404", "NoSuchKey", "NotFound"})
 # What a HEAD request answers for a missing key and for a missing bucket alike:
 # it has no body, so botocore has only the status.
 _BARE_NOT_FOUND_CODES = frozenset({"404", "NotFound"})
+# A refusal to say anything about the bucket: the credentials may not ask.
+_REFUSED_CODES = frozenset({"403", "AccessDenied", "AllAccessDisabled"})
 # Seven days: the longest a SigV4 signed URL is honored.
 _MAX_PRESIGN_SECONDS = 7 * 24 * 3600
 _UNAVAILABLE_CODES = frozenset(
@@ -128,13 +134,17 @@ _UNAVAILABLE_CODES = frozenset(
     }
 )
 # The endpoint couldn't be reached, or the connection dropped mid-request or mid-download.
+# Not SSLError: a certificate that doesn't verify won't by waiting.
 _UNREACHABLE = (
     EndpointConnectionError,
+    ProxyConnectionError,
     ConnectTimeoutError,
     ReadTimeoutError,
     ConnectionClosedError,
     ResponseStreamingError,
     IncompleteReadError,
+    # Any other failure of the HTTP connection botocore reports.
+    HTTPClientError,
 )
 # Spooled bytes go to disk in writes of about this size.
 _SPOOL_FLUSH_BYTES = 1024 * 1024
@@ -175,7 +185,12 @@ class S3StoreSettings:
 
 
 class S3ObjectStore(ObjectStore):
-    """Objects in one S3 bucket."""
+    """Objects in one S3 bucket.
+
+    Built once per process: its thread pools and connections don't survive a
+    fork, and a forked child's call raises ``ObjectStoreError`` instead of
+    waiting forever. ``close`` releases them.
+    """
 
     def __init__(
         self,
@@ -193,18 +208,23 @@ class S3ObjectStore(ObjectStore):
             # read(0) returns b"", which ends a stream at its first chunk.
             raise ValueError("chunk_size must be positive.")
         self._chunk_size = chunk_size
-        # Each of the pool's threads may run a transfer that opens up to this
-        # many connections of its own (a multipart upload, a download).
+        # Each transfer thread may open up to this many connections of its own
+        # (the parts of a multipart upload, of a download), beside the short calls'.
         transfer_concurrency = min(4, settings.max_pool_connections)
         config = botocore.config.Config(
             region_name=settings.region,
-            max_pool_connections=settings.max_pool_connections * transfer_concurrency,
+            max_pool_connections=settings.max_pool_connections * (1 + transfer_concurrency),
             connect_timeout=settings.connect_timeout,
             read_timeout=settings.read_timeout,
             # total_max_attempts counts the first try; botocore's max_attempts doesn't.
             retries={"mode": "adaptive", "total_max_attempts": settings.max_attempts},
             s3={"addressing_style": settings.addressing_style},
             signature_version="s3v4",
+            # A checksum only where the store asks for one: by default botocore
+            # adds a CRC32 trailer to every upload, which some S3-compatible
+            # stores refuse.
+            request_checksum_calculation="when_required",
+            response_checksum_validation="when_required",
         )
         session = session or boto3.session.Session()
         self._client = session.client("s3", endpoint_url=settings.endpoint_url, config=config)
@@ -213,9 +233,19 @@ class S3ObjectStore(ObjectStore):
             multipart_chunksize=settings.part_size,
             max_concurrency=transfer_concurrency,
         )
+        # Short calls (a HEAD, a delete, a read of a stream) and whole-object
+        # transfers (an upload, a download, a copy) have pools of their own:
+        # a transfer holds its thread for the whole object, and a short call
+        # waiting behind it would take as long.
         self._executor = ThreadPoolExecutor(
             max_workers=settings.max_pool_connections, thread_name_prefix="s3-object-store"
         )
+        self._transfers = ThreadPoolExecutor(
+            max_workers=settings.max_pool_connections, thread_name_prefix="s3-object-store-transfer"
+        )
+        # The pools and the client are this process's: a forked child has
+        # neither the pools' threads nor safe connections.
+        self._pid = os.getpid()
         self._local_dir = process_temp_dir(settings.temp_dir)
         # Set once the bucket answered: a missing key is then only that.
         self._bucket_seen = False
@@ -223,6 +253,15 @@ class S3ObjectStore(ObjectStore):
     @property
     def bucket(self) -> str:
         return self._bucket
+
+    def close(self) -> None:
+        """Release the thread pools and the client's connections; the store can't be used afterwards.
+
+        Calls still running finish in their threads; calls not yet started are dropped.
+        """
+        self._executor.shutdown(wait=False, cancel_futures=True)
+        self._transfers.shutdown(wait=False, cancel_futures=True)
+        self._client.close()
 
     # --- writes -----------------------------------------------------------------
 
@@ -298,6 +337,7 @@ class S3ObjectStore(ObjectStore):
                 {"Bucket": self._bucket, "Key": src},
                 self._bucket,
                 dst,
+                transfer=True,
                 ExtraArgs={
                     "Metadata": stored,
                     "MetadataDirective": "REPLACE",
@@ -376,7 +416,7 @@ class S3ObjectStore(ObjectStore):
         target = self._local_dir / f"{uuid.uuid4().hex}{wanted}"
         # A cancel while the download runs: the thread's result is the size,
         # the file to take back is the target.
-        size = await self._call(key, self._download, key, target, release=lambda _size: _remove(target))
+        size = await self._call(key, self._download, key, target, release=lambda _size: _remove(target), transfer=True)
         _temp_bytes_changed(size)
         try:
             yield target
@@ -448,7 +488,14 @@ class S3ObjectStore(ObjectStore):
             _temp_bytes_changed(len(data))
             # Multipart above one part; s3transfer aborts the upload if it fails.
             await self._call(
-                key, self._client.upload_file, str(path), self._bucket, key, ExtraArgs=extra, Config=self._transfer
+                key,
+                self._client.upload_file,
+                str(path),
+                self._bucket,
+                key,
+                ExtraArgs=extra,
+                Config=self._transfer,
+                transfer=True,
             )
         finally:
             # The upload's outcome is the one to report: a spool left behind
@@ -492,16 +539,23 @@ class S3ObjectStore(ObjectStore):
         return True
 
     async def _call(
-        self, key: str, func: Callable[..., _T], *args: Any, release: Callable[[_T], None] | None = None, **kwargs: Any
+        self,
+        key: str,
+        func: Callable[..., _T],
+        *args: Any,
+        release: Callable[[_T], None] | None = None,
+        transfer: bool = False,
+        **kwargs: Any,
     ) -> _T:
-        """Run a blocking call in the pool; a boto error becomes the port's.
+        """Run a blocking call in a pool, the transfers' for a whole object; a boto error becomes the port's.
 
         A thread can't be stopped, so a call cancelled while its thread runs
         waits for it, then raises ``CancelledError``. ``release`` takes back
         what the thread opened when the cancelled caller won't.
         """
+        self._check_process(key)
         loop = asyncio.get_running_loop()
-        job = loop.run_in_executor(self._executor, lambda: func(*args, **kwargs))
+        job = loop.run_in_executor(self._transfers if transfer else self._executor, lambda: func(*args, **kwargs))
         cancelled = await wait_out(job)
         if cancelled is not None:
             await self._settle_cancelled(key, job, release)
@@ -526,11 +580,14 @@ class S3ObjectStore(ObjectStore):
 
         Raises ``ObjectStoreError`` when the bucket is missing: a misconfigured
         store, not a deleted upload. Asked until the bucket answers once. With
-        credentials that may read objects but not ask about the bucket, a
-        missing key is taken for what the HEAD said.
+        credentials that may read objects but not ask about the bucket (403),
+        a missing key is taken for what the HEAD said. Any other failure is
+        raised, and the bucket asked about again next time: it tells nothing
+        about the key.
         """
         if self._bucket_seen:
             return
+        self._check_process(key)
         job = asyncio.get_running_loop().run_in_executor(
             self._executor, lambda: self._client.head_bucket(Bucket=self._bucket)
         )
@@ -542,18 +599,22 @@ class S3ObjectStore(ObjectStore):
             if _error_code(exc) in _NOT_FOUND_CODES | {"NoSuchBucket"}:
                 logger.bind(key=key).warning("The bucket of the S3 object store is missing.")
                 raise ObjectStoreError(f"Object store error on {key!r}: NoSuchBucket.", key=key) from exc
-            error = _port_error(key, exc)
-            if isinstance(error, ObjectStoreUnavailableError):
-                # An outage tells nothing about the bucket, nor whether the key
-                # is missing: retryable, and the bucket is asked about again.
-                raise error from exc
-            # Not allowed to ask, say: the key's answer stands, and asking
-            # again would get the same.
-            self._bucket_seen = True
-            return
+            if _error_code(exc) in _REFUSED_CODES:
+                # Not allowed to ask: the key's answer stands, and asking
+                # again would get the same.
+                self._bucket_seen = True
+                return
+            # An outage (retryable) or any other error: neither says whether
+            # the key is missing.
+            raise _port_error(key, exc) from exc
         except (BotoCoreError, Boto3Error) as exc:
             raise _port_error(key, exc) from exc
         self._bucket_seen = True
+
+    def _check_process(self, key: str) -> None:
+        """Refuse a call from a forked child, whose pools have no threads: it would never return."""
+        if os.getpid() != self._pid:
+            raise ObjectStoreError(f"Object store error on {key!r}: the store was built in another process.", key=key)
 
     async def _settle_cancelled(self, key: str, job: asyncio.Future[_T], release: Callable[[_T], None] | None) -> None:
         if job.cancelled():
@@ -587,7 +648,12 @@ class S3ObjectStore(ObjectStore):
             self._client.download_file(self._bucket, key, str(target), Config=self._transfer)
             return target.stat().st_size
         except BaseException:
-            target.unlink(missing_ok=True)
+            # The download's error is the one to raise: a file left behind is
+            # only logged, and goes with the process directory.
+            try:
+                _remove(target)
+            except OSError as cleanup:
+                logger.bind(key=key, error=str(cleanup)).warning("Could not remove a failed download.")
             raise
 
 

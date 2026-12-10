@@ -27,8 +27,10 @@ from botocore.exceptions import (
     ConnectionClosedError,
     ConnectTimeoutError,
     EndpointConnectionError,
+    HTTPClientError,
     IncompleteReadError,
     NoCredentialsError,
+    ProxyConnectionError,
     ReadTimeoutError,
     ResponseStreamingError,
     SSLError,
@@ -389,7 +391,12 @@ _ENDPOINT = {"endpoint_url": "http://s3.internal:9000"}
         _client_error("TooManyRequests", 429),
         _client_error("Throttling", 400),
         _client_error("RequestLimitExceeded", 400),
+        # A 429 whatever its code says.
+        _client_error("429", 429),
+        _client_error("SomeOtherThrottle", 429),
         IncompleteReadError(actual_bytes=10, expected_bytes=100),
+        ProxyConnectionError(proxy_url="http://proxy.internal:3128", error="refused"),
+        HTTPClientError(error="connection broken"),
     ],
     ids=lambda error: type(error).__name__ if not isinstance(error, ClientError) else error.response["Error"]["Code"],
 )
@@ -912,6 +919,159 @@ def test_a_relative_temp_root_is_resolved_once(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     directory = process_temp_dir("scratch")
     assert directory.is_absolute() and directory.is_relative_to(tmp_path)
+
+
+async def test_a_transfer_doesn_t_hold_short_calls_back(s3_session, bucket, tmp_path, monkeypatch):
+    store = make_store(s3_session, bucket, tmp_path, max_pool_connections=1)
+    big, small = original(), original()
+    await store.put_bytes(big, b"x")
+    await store.put_bytes(small, b"y")
+    downloading, finish = threading.Event(), threading.Event()
+
+    def slow(bucket, key, filename, **kwargs):
+        downloading.set()
+        finish.wait(10)
+        Path(filename).write_bytes(b"x")
+
+    monkeypatch.setattr(store._client, "download_file", slow)
+
+    async def copy():
+        async with store.local_copy(big):
+            pass
+
+    task = asyncio.create_task(copy())
+    try:
+        assert await asyncio.to_thread(downloading.wait, 10)
+        # The download holds the only transfer thread: the HEAD has its own.
+        assert (await asyncio.wait_for(store.stat(small), 5)).size == 1
+    finally:
+        finish.set()
+    await task
+
+
+async def test_no_checksum_is_sent_unless_the_store_asks(store):
+    sent: list[dict] = []
+    store._client.meta.events.register("before-send.s3.*", lambda request, **kwargs: sent.append(dict(request.headers)))
+
+    await store.put_bytes(original(), b"small")
+    await store.put_bytes(original(), b"x" * (MIN_PART_BYTES + 1))
+
+    assert sent
+    for headers in sent:
+        names = {str(name).lower() for name in headers}
+        assert not {name for name in names if name.startswith("x-amz-checksum-")}
+        assert "x-amz-trailer" not in names and "x-amz-sdk-checksum-algorithm" not in names
+
+
+async def test_a_bucket_error_other_than_a_refusal_is_raised_and_asked_again(store, monkeypatch):
+    asked: list[str] = []
+    real = store._client.head_bucket
+
+    def bad_request_once(**kwargs):
+        asked.append(kwargs["Bucket"])
+        if len(asked) == 1:
+            raise _client_error("400", 400)
+        return real(**kwargs)
+
+    monkeypatch.setattr(store._client, "head_bucket", bad_request_once)
+
+    # It says nothing about the key: neither missing nor there.
+    with pytest.raises(ObjectStoreError) as raised:
+        await store.exists(original())
+    assert not isinstance(raised.value, ObjectNotFoundError | ObjectStoreUnavailableError)
+    assert not await store.exists(original())
+    assert len(asked) == 2
+
+
+async def test_a_download_outage_survives_a_file_that_cannot_be_removed(store, monkeypatch):
+    key = original()
+    await store.put_bytes(key, b"x")
+
+    def slow_down(bucket, key, filename, **kwargs):
+        Path(filename).write_bytes(b"part")
+        raise _client_error("SlowDown", 503)
+
+    real_unlink = Path.unlink
+
+    def stuck(path, *args, **kwargs):
+        if path.parent == store._local_dir:
+            raise PermissionError(13, "Permission denied")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(store._client, "download_file", slow_down)
+    monkeypatch.setattr(Path, "unlink", stuck)
+
+    with pytest.raises(ObjectStoreUnavailableError):
+        async with store.local_copy(key):
+            pass
+
+
+async def test_a_multipart_upload_whose_part_fails_is_aborted(store, s3_client, bucket, monkeypatch):
+    key = original()
+    real = store._client.upload_part
+    parts: list[int] = []
+
+    def second_part_fails(**kwargs):
+        parts.append(kwargs["PartNumber"])
+        if len(parts) == 2:
+            raise _client_error("InternalError", 500)
+        return real(**kwargs)
+
+    monkeypatch.setattr(store._client, "upload_part", second_part_fails)
+
+    with pytest.raises(ObjectStoreUnavailableError):
+        await store.put_bytes(key, os.urandom(MIN_PART_BYTES * 2 + 1))
+
+    # A part reached the bucket: the upload was aborted, nothing is left.
+    assert len(parts) >= 2
+    assert s3_client.list_multipart_uploads(Bucket=bucket).get("Uploads", []) == []
+    assert not await store.exists(key)
+    assert local_files(store) == []
+
+
+async def test_a_multipart_upload_cancelled_while_it_is_sent_completes(store, s3_client, bucket, monkeypatch):
+    key = original()
+    data = os.urandom(MIN_PART_BYTES * 2 + 1)
+    real = store._client.upload_part
+    sending, finish = threading.Event(), threading.Event()
+
+    def held(**kwargs):
+        sending.set()
+        finish.wait(10)
+        return real(**kwargs)
+
+    monkeypatch.setattr(store._client, "upload_part", held)
+
+    task = asyncio.create_task(store.put_bytes(key, data))
+    try:
+        assert await asyncio.to_thread(sending.wait, 10)
+        task.cancel()
+        await asyncio.sleep(0.05)
+    finally:
+        finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # The stream was read whole: the write completes, then the cancel is raised.
+    assert (await store.stat(key)).sha256 == hashlib.sha256(data).hexdigest()
+    assert s3_client.list_multipart_uploads(Bucket=bucket).get("Uploads", []) == []
+
+
+async def test_a_store_used_in_a_forked_child_fails_instead_of_hanging(store, monkeypatch):
+    monkeypatch.setattr(store, "_pid", os.getpid() + 1)
+
+    with pytest.raises(ObjectStoreError, match="another process"):
+        await store.exists(original())
+
+
+async def test_a_closed_store_releases_its_pools(s3_session, bucket, tmp_path):
+    store = make_store(s3_session, bucket, tmp_path)
+    assert not await store.exists(original())
+
+    store.close()
+
+    with pytest.raises(RuntimeError):
+        await store.exists(original())
 
 
 async def test_a_presign_that_fails_is_an_object_store_error(store, monkeypatch):
