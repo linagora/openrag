@@ -647,28 +647,35 @@ class PgDocumentRepository(DocumentRepository):
                     content_sha256,
                     QUEUE_CONTENT_CLAIM_TOKEN_PREFIX,
                 )
-                claimed = await conn.fetchval(
-                    """
-                    INSERT INTO file_content_claims (partition_name, content_sha256, file_id, claim_token)
-                    VALUES ($1, $2, $3, $4)
-                    ON CONFLICT (partition_name, content_sha256) DO NOTHING
-                    RETURNING file_id
-                    """,
-                    partition,
-                    content_sha256,
-                    file_id,
-                    claim_token,
-                )
-                if claimed is not None:
-                    return None
-                return await conn.fetchval(
-                    """
-                    SELECT file_id FROM file_content_claims
-                    WHERE partition_name = $1 AND content_sha256 = $2
-                    """,
-                    partition,
-                    content_sha256,
-                )
+                # A claim's release (a settle, a cancel, a supersede) doesn't
+                # take the advisory lock: the claim that refused the insert can
+                # be gone by the read after it. Insert again then, rather than
+                # answer "reserved" without a row.
+                while True:
+                    claimed = await conn.fetchval(
+                        """
+                        INSERT INTO file_content_claims (partition_name, content_sha256, file_id, claim_token)
+                        VALUES ($1, $2, $3, $4)
+                        ON CONFLICT (partition_name, content_sha256) DO NOTHING
+                        RETURNING file_id
+                        """,
+                        partition,
+                        content_sha256,
+                        file_id,
+                        claim_token,
+                    )
+                    if claimed is not None:
+                        return None
+                    holder = await conn.fetchval(
+                        """
+                        SELECT file_id FROM file_content_claims
+                        WHERE partition_name = $1 AND content_sha256 = $2
+                        """,
+                        partition,
+                        content_sha256,
+                    )
+                    if holder is not None:
+                        return holder
 
     async def get_recoverable_content_sha256_claim(
         self,
@@ -877,7 +884,7 @@ class PgDocumentRepository(DocumentRepository):
                     created = await conn.fetchval(
                         """
                         INSERT INTO partitions (partition, created_at)
-                        VALUES ($1, NOW())
+                        VALUES ($1, clock_timestamp())
                         ON CONFLICT (partition) DO NOTHING
                         RETURNING 1
                         """,
