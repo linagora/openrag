@@ -33,11 +33,15 @@ The contract, for every adapter:
 * **Nested keys.** Only ``legacy/`` keys can nest (``legacy/a.pdf`` and
   ``legacy/a.pdf/b.pdf``). A store holds at most one of a key and the keys
   under it, as a filesystem path is a file or a directory: writing the other
-  raises ``ObjectStoreError`` and leaves both keys as they were. Only the
-  migration of files stored before the port writes ``legacy/`` keys, one at a
-  time, from a filesystem that can't hold both: on a store without
-  directories (S3) the check runs before the write, so two writers racing on
-  a key and a key under it could both succeed.
+  raises ``ObjectStoreError`` and leaves both keys as they were. On a store
+  without directories (S3) the check runs before the write, so two writers
+  racing on a key and a key under it could both succeed. Two things write
+  ``legacy/`` keys, and never at once: the migration that copies the files
+  stored before the port into a new store, one at a time, from a filesystem
+  that can't hold both; and the worker, the markdown sidecar (``{key}.md``)
+  of a ``legacy/`` original it parses with ``SAVE_MARKDOWN``. The migration
+  runs before the deployment switches to that store (``UPLOAD_STORE``), so
+  before any worker writes to it.
 * **Missing objects.** ``open_stream``, ``local_copy``, ``stat`` and ``copy``
   raise ``ObjectNotFoundError``. ``delete`` and ``delete_many`` treat a
   missing key as already deleted.
