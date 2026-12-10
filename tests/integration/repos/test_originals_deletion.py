@@ -12,9 +12,16 @@ import pytest
 from core.models.workspace import Workspace
 from services.orchestrators.partition_service import PartitionService
 from services.orchestrators.workspace_service import WorkspaceService
-from services.storage.originals import OriginalsCleaner, markdown_sidecar_path
+from services.storage.fs_object_store import FsObjectStore
+from services.storage.originals import OriginalsCleaner
 from services.storage.orphan_originals import scan_orphan_originals
 from services.workers.indexer_actor import IndexerWorker, _write_catalog_record
+
+
+def markdown_sidecar_path(source_path) -> Path:
+    """Where a release before the object store wrote the ``SAVE_MARKDOWN`` copy of an upload."""
+    return Path(f"{source_path}.md")
+
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")]
 
@@ -50,7 +57,7 @@ def workspace_service(store, data_dir: Path) -> WorkspaceService:
         document_repo=store.document_repo,
         vector_store=vectors,
         collection="test",
-        originals_cleaner=OriginalsCleaner(store.document_repo, data_dir),
+        originals_cleaner=OriginalsCleaner(store.document_repo, FsObjectStore(data_dir)),
     )
 
 
@@ -77,7 +84,12 @@ async def test_deleting_a_workspace_deletes_its_orphans_originals_but_not_a_copy
 
     # Once the copy goes too, nothing references the original any more.
     await store.document_repo.remove_file_from_partition("shared-copy", "q")
-    assert await OriginalsCleaner(store.document_repo, data_dir).delete_unreferenced([shared]) == 1
+    assert (
+        await OriginalsCleaner(store.document_repo, FsObjectStore(data_dir)).delete_unreferenced(
+            ["legacy/2_shared.pdf"]
+        )
+        == 1
+    )
     assert sorted(p.name for p in data_dir.iterdir()) == []
 
 
@@ -117,7 +129,7 @@ async def test_deleting_a_partition_deletes_its_originals_but_not_a_copys(postgr
         vector_store=vectors,
         user_repo=store.user_repo,
         collection="test",
-        originals_cleaner=OriginalsCleaner(store.document_repo, data_dir),
+        originals_cleaner=OriginalsCleaner(store.document_repo, FsObjectStore(data_dir)),
     )
     await service.delete_partition("p")
     await asyncio.gather(*list(service._original_cleanups))
@@ -156,7 +168,7 @@ async def test_a_replace_deletes_the_previous_original_but_not_a_copys(postgres_
     await upload(store, "f", old)
     await upload(store, "g", copied)
     await upload(store, "g-copy", copied, partition="q")
-    cleaner = OriginalsCleaner(store.document_repo, data_dir)
+    cleaner = OriginalsCleaner(store.document_repo, FsObjectStore(data_dir))
 
     for file_id in ("f", "g"):
         new = original(data_dir, f"3_{file_id}_new.txt")
@@ -206,3 +218,39 @@ async def test_the_orphan_scan_deletes_only_what_no_row_references(postgres_stor
     assert not Path(orphan).exists() and not markdown_sidecar_path(orphan).exists()
     assert all(Path(path).exists() and markdown_sidecar_path(path).exists() for path in (kept, copied, young))
     assert (await scan())[-1]["orphans"] == 0
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    # The default ``DATA_DIR`` (``../data``), and a custom one that names the
+    # same directory through the working directory.
+    ["../data/1713700000000_a1b2_relative.pdf", "../openrag/../data/1713700000000_a1b2_relative.pdf"],
+)
+async def test_a_file_whose_row_records_a_relative_source_is_kept(postgres_store, tmp_path, monkeypatch, spelling):
+    # Releases up to 1.1.7 recorded ``DATA_DIR`` joined to the name from the
+    # API's working directory; /static still serves such a row without a key,
+    # so neither the cleaner nor the orphan scan may take its file.
+    store = postgres_store
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (tmp_path / "openrag").mkdir()
+    monkeypatch.chdir(tmp_path / "openrag")
+    await store.partition_repo.create_partition("p")
+    kept = original(data_dir, "1713700000000_a1b2_relative.pdf")
+    os.remove(markdown_sidecar_path(kept))
+    await upload(store, "old", spelling)
+    day_ago = time.time() - 24 * 3600 - 60
+    os.utime(kept, (day_ago, day_ago))
+
+    fs = FsObjectStore(data_dir)
+    key = fs.key_for_source(spelling)
+    assert key == fs.key_for_source(kept)
+    assert await OriginalsCleaner(store.document_repo, fs).delete_unreferenced([key], strict=True) == 0
+    events = [
+        e
+        async for e in scan_orphan_originals(
+            store.document_repo, data_dir, min_age_seconds=24 * 3600, job_repo=store.job_repo, delete=True
+        )
+    ]
+    assert events[-1]["orphans"] == 0 and events[-1]["referenced"] == 1
+    assert Path(kept).exists()

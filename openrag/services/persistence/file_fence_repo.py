@@ -96,6 +96,8 @@ SELECT partition_name, file_id, holder_kind, holder_id, acquired_at, expires_at
 # Each retry means the holder released the fence between the two statements;
 # a handful bounds a pathological loop without ever being reached in practice.
 _ACQUIRE_ATTEMPTS = 5
+# Coordinate inserts for a missing fence, where FOR UPDATE cannot lock a row.
+_CREATION_LOCK_KEY = "hashtextextended(json_build_array($1::text, $2::text)::text, 876326915)"
 
 
 class PgFileFenceRepository(FileFenceRepository):
@@ -127,12 +129,17 @@ class PgFileFenceRepository(FileFenceRepository):
         async with self.pool.acquire() as connection, connection.transaction(isolation="read_committed"):
             return await self._acquire_in_transaction(connection, args, finished_statuses)
 
+    @staticmethod
+    async def try_lock_creation(connection: asyncpg.Connection, partition: str, file_id: str) -> bool:
+        return await connection.fetchval(f"SELECT pg_try_advisory_xact_lock({_CREATION_LOCK_KEY})", partition, file_id)
+
     async def _acquire_in_transaction(
         self,
         connection: asyncpg.Connection,
         args: tuple[str, str, str, str, float],
         finished_statuses: list[str],
     ) -> FileFence:
+        await connection.execute(f"SELECT pg_advisory_xact_lock({_CREATION_LOCK_KEY})", *args[:2])
         for _ in range(_ACQUIRE_ATTEMPTS):
             granted = await connection.fetchrow(_INSERT_SQL, *args)
             if granted is None:

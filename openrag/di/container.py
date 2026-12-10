@@ -116,6 +116,8 @@ class ServiceContainer:
 
         self._settings = settings
         self._superseded_upload_cleanup: asyncio.Task[None] | None = None
+        self._queue_sweeper: Any = None
+        self._queue_sweeper_task: asyncio.Task[None] | None = None
         self._initialized = False
         self._inference_clients: list[Any] = []
         self._client_caches: list[dict[str, Any]] = []
@@ -271,7 +273,29 @@ class ServiceContainer:
                     watch_superseded_uploads(self.job_repo, self._upload_store, data_dir=self._settings.paths.data_dir),
                     name="superseded-upload-cleanup",
                 )
+            if seed_users and self._queue_sweeper_task is None:
+                self._start_queue_sweeper()
         self._initialized = True
+
+    def _start_queue_sweeper(self) -> None:
+        """Run the queue's sweeper in this API process (IDX_03B_SPEC section 5).
+
+        In every API process, one round at a time across the cluster. It reads
+        and writes only queue rows (``lane IS NOT NULL``), which nothing
+        creates before 3c, so a Ray-only deployment sees a few cheap index
+        probes per round. Never blocks or fails startup.
+        """
+        try:
+            from services.workers.queue_sweeper import QueueSweeper
+
+            # The vector store removes the chunks of jobs that ended with no
+            # later run; without one the records wait for a process that has.
+            self._queue_sweeper = QueueSweeper(self.job_repo, vector_store=self._vector_store)
+            self._queue_sweeper_task = asyncio.create_task(self._queue_sweeper.run_forever(), name="queue-sweeper")
+        except Exception:
+            logger.exception("Queue sweeper not started; expired queue leases wait for another process")
+            self._queue_sweeper = None
+            self._queue_sweeper_task = None
 
     async def _ensure_seed_users(self) -> None:
         """Provision ``auth.seed_users``; a failure is logged, never raised.
@@ -307,6 +331,17 @@ class ServiceContainer:
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+        sweeper_task, self._queue_sweeper_task = self._queue_sweeper_task, None
+        if sweeper_task is not None:
+            sweeper_task.cancel()
+            await asyncio.gather(sweeper_task, return_exceptions=True)
+        sweeper, self._queue_sweeper = self._queue_sweeper, None
+        if sweeper is not None:
+            # Before the pool closes: a callback in flight clears its token.
+            try:
+                await asyncio.wait_for(sweeper.drain(), timeout=10)
+            except Exception:  # the hourly token sweep clears what is left
+                logger.warning("Queue callbacks still in flight at shutdown were dropped")
         try:
             if self._embedder_swap_service is not None:
                 # Before the clients and the pool close under the jobs. Their
@@ -594,7 +629,7 @@ class ServiceContainer:
 
     @property
     def originals_cleaner(self) -> OriginalsCleaner | None:
-        """Deletes uploaded originals under ``paths.data_dir`` once no row references them.
+        """Deletes uploaded originals from the upload store once no row references them.
 
         ``None`` unless ``FILE_FENCES=postgres`` (``originals_cleaner_for``).
         """
@@ -602,7 +637,7 @@ class ServiceContainer:
         if self._originals_cleaner is None:
             from services.storage.originals import originals_cleaner_for
 
-            self._originals_cleaner = originals_cleaner_for(settings, self.document_repo)
+            self._originals_cleaner = originals_cleaner_for(settings, self.document_repo, self.upload_store)
         return self._originals_cleaner
 
     @property
@@ -776,11 +811,13 @@ class ServiceContainer:
                         self.catalog_store.file_fence_repo if settings.loader.file_fences == "postgres" else None
                     ),
                     originals_cleaner=self.originals_cleaner,
+                    upload_store=self.upload_store,
                 ),
                 config=settings,
                 partition_service=self.partition_service,
                 preset_service=self.preset_service,
                 embedder_factory=lambda name: self.embedder_factory(name),
+                upload_store=self.upload_store,
             )
         return self._indexing_service
 
@@ -839,6 +876,7 @@ class ServiceContainer:
                 ),
                 vector_store=self.vector_store,
                 collection=settings.vectordb.collection_name,
+                document_repo=self.document_repo,
             )
         return self._conversion_service
 
@@ -864,7 +902,8 @@ class ServiceContainer:
                 conversion_service=self.conversion_service,
                 vector_store=self.vector_store,
                 collection=settings.vectordb.collection_name,
-                data_dir=settings.paths.data_dir,
+                upload_store=self.upload_store,
+                save_uploaded_files=settings.loader.save_uploaded_files,
                 default_top_k=mcp_cfg.default_top_k,
                 max_top_k=mcp_cfg.max_top_k,
                 similarity_threshold=mcp_cfg.similarity_threshold,

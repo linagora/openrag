@@ -5,7 +5,7 @@ import traceback
 import uuid
 from collections.abc import Awaitable, Mapping
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from core.indexing.dispatcher import IndexingDispatcher
 from core.indexing.file_fences import FileFences, delete_in_progress, indexing_in_progress, target_exists
@@ -21,11 +21,15 @@ from core.models.catalog import (
     IndexationJob,
     reconcile_task_state,
 )
+from core.utils import object_keys
+from core.utils.cancellation import wait_out
 from core.utils.consts import is_internal_metadata_key, strip_internal_metadata
 from core.utils.error_summary import extract_task_error_reason, failure_reason_from_exception
 from core.utils.exceptions import (
+    CatalogWriteNotStartedError,
     ConflictError,
     DocumentNotFoundError,
+    ObjectNotFoundError,
     PartitionNotFoundError,
     ServiceUnavailableError,
     mark_indexing_worker_may_be_running,
@@ -43,6 +47,9 @@ from services.workers.ray_utils import (
 )
 from services.workers.stages.store import INDEXING_TASK_ID_METADATA_KEY
 from services.workers.task_cancellation import cancel_active_indexing_tasks
+
+if TYPE_CHECKING:
+    from core.ports.object_store import ObjectStore
 from services.workers.task_state import (
     QUEUE_REFUSED_CANCELLED,
     QUEUE_REFUSED_FILE_DELETING,
@@ -79,6 +86,7 @@ class WorkerDispatcher(IndexingDispatcher):
         job_repo: Any = None,
         file_fence_repo: Any = None,
         originals_cleaner: OriginalsCleaner | None = None,
+        upload_store: ObjectStore | None = None,
         timeout: float = DEFAULT_TIMEOUT,
     ) -> None:
         self._pool = pool
@@ -95,6 +103,9 @@ class WorkerDispatcher(IndexingDispatcher):
         self._timeout = timeout
         # Deletes a deleted file's uploaded original; ``None`` keeps it.
         self._originals_cleaner = originals_cleaner
+        # Where a copy gets its own object of the original; ``None`` (tests)
+        # leaves the copy on its source's ``source``.
+        self._upload_store = upload_store
 
     async def _call(self, future: Any, task_description: str) -> Any:
         from services.workers.ray_utils import call_ray_actor_with_timeout
@@ -418,6 +429,7 @@ class WorkerDispatcher(IndexingDispatcher):
             not in {
                 "file_id",
                 "source",
+                "object_key",
                 TASK_CREATED_AT_METADATA_KEY,
                 TASK_FINISHED_AT_METADATA_KEY,
                 TASK_JOB_OUTCOME_PENDING_METADATA_KEY,
@@ -500,6 +512,10 @@ class WorkerDispatcher(IndexingDispatcher):
                 "callback_url": callback_url,
                 "callback_token": callback_token,
             }
+            if metadata.get("object_key"):
+                # The worker reads, deletes and copies the upload by its key;
+                # ``path``, its ``source``, is read only without one.
+                submit_kwargs["object_key"] = metadata["object_key"]
             if require_existing_partition:
                 submit_kwargs[_REQUIRE_EXISTING_PARTITION_KWARG] = True
             if fenced:
@@ -748,16 +764,16 @@ class WorkerDispatcher(IndexingDispatcher):
             logger.info("Cancelled active indexing tasks before deleting file", file_id=file_id, partition=partition)
 
         cleaner = self._originals_cleaner
-        source = await cleaner.source_of(file_id, partition) if cleaner is not None else None
+        original = await cleaner.original_of(file_id, partition) if cleaner is not None else None
         collection_exists = await self._vector_store.collection_exists(self._collection)
         if collection_exists:
             await self._vector_store.delete_by_filter({"partition": partition, "file_id": file_id})
         await self._workspace_repo.remove_file_from_all_workspaces(file_id, partition)
         await self._document_repo.remove_file_from_partition(file_id=file_id, partition=partition)
-        if cleaner is not None and source is not None:
+        if cleaner is not None and original is not None:
             # Right after the row: a failure of the leftover-vector cleanup below
-            # fails the delete, and its retry no longer finds the row's source.
-            await cleaner.delete_unreferenced([source])
+            # fails the delete, and its retry no longer finds the row's original.
+            await cleaner.delete_unreferenced([original])
         if collection_exists:
             try:
                 await self._vector_store.delete_by_filter({"partition": partition, "file_id": file_id})
@@ -941,6 +957,10 @@ class WorkerDispatcher(IndexingDispatcher):
                 )
             claimed_content = True
 
+        # The copy's own object of the original, once made, and whether its
+        # catalog row may exist: until then, a failure deletes the object.
+        own_object: str | None = None
+        row_may_exist = False
         try:
             # Checked under the target's fence, which no upload can hold
             # meanwhile: the insert below would otherwise add these chunks to
@@ -974,11 +994,21 @@ class WorkerDispatcher(IndexingDispatcher):
             file_metadata = dict(source_file_metadata)
             file_metadata.update(public_metadata)
             file_metadata["indexed_at"] = indexed_at.isoformat()
+            own_object = await self._copy_original(
+                source_file_metadata, (partition, file_id), target_partition, target_file_id
+            )
+            if own_object is not None:
+                # So deleting either file never takes the other's original.
+                file_metadata["object_key"] = own_object
+                file_metadata["source"] = self._upload_store.source_for(own_object)
             entities = []
             for row in rows:
                 entity = strip_internal_metadata(row)
                 entity.pop("_id", None)
                 entity.update(public_metadata)
+                if own_object is not None:
+                    entity["object_key"] = own_object
+                    entity["source"] = file_metadata["source"]
                 entity["indexed_at"] = indexed_at.isoformat()
                 # Marks this copy's chunks, so a copy that fails removes exactly them.
                 entity[INDEXING_TASK_ID_METADATA_KEY] = claim_token
@@ -1000,6 +1030,8 @@ class WorkerDispatcher(IndexingDispatcher):
             if fenced:
                 catalog_kwargs["fence_holder_id"] = claim_token
             refused = False
+            # Until a failure shows the row isn't in, the copy's original stays.
+            row_may_exist = True
             try:
                 await self._insert_entities(entities, protected_metadata=file_metadata)
                 inserted = await self._document_repo.add_file_to_partition(
@@ -1030,19 +1062,39 @@ class WorkerDispatcher(IndexingDispatcher):
                     ):
                         raise target_exists(target_file_id, target_partition)
                     raise PartitionNotFoundError(f"Partition '{target_partition}' no longer exists.")
-            except (Exception, asyncio.CancelledError):
+            except (Exception, asyncio.CancelledError) as exc:
                 # A large file is inserted in several requests, so a failure or
                 # a cancel can come part way through them. Also a copy stopped
                 # because its target fence was lost: the vectors it inserted,
-                # all marked with its token, go with it,
-                # unless its catalog row committed after all (a failure at the
-                # commit itself), which must keep them. A refused insert is
-                # known not to have committed: no lookup can say otherwise.
-                if refused or not await self._copy_committed(target_file_id, target_partition, indexed_at):
-                    await self._cleanup_submitted_vectors(
-                        claim_token, metadata={"file_id": target_file_id}, partition=target_partition
-                    )
+                # all marked with its token, go with it, and so does its own
+                # original, unless its catalog row committed after all (a
+                # failure at the commit itself), which must keep both. A refused
+                # insert, or a catalog write that never began, is known not to
+                # have committed: no lookup can say otherwise.
+                # Shielded, as the cancel that stopped the copy would otherwise
+                # stop this too: an anyio cancel scope (an MCP tool call)
+                # cancels every await of the cancelled task.
+                nothing_written = refused or isinstance(exc, CatalogWriteNotStartedError)
+
+                async def settle() -> None:
+                    nonlocal row_may_exist
+                    if nothing_written or not await self._copy_committed(target_file_id, target_partition, indexed_at):
+                        row_may_exist = False
+                        await self._cleanup_submitted_vectors(
+                            claim_token, metadata={"file_id": target_file_id}, partition=target_partition
+                        )
+
+                settling = asyncio.ensure_future(settle())
+                cancelled = await wait_out(settling)
+                if (error := settling.exception()) is not None:
+                    raise error from exc
+                if cancelled is not None and not isinstance(exc, asyncio.CancelledError):
+                    raise cancelled from exc
                 raise
+        except BaseException:
+            if own_object is not None and not row_may_exist:
+                await self._upload_store.discard(own_object)
+            raise
         finally:
             if claimed_content:
                 await self._document_repo.release_content_sha256_claim(
@@ -1051,6 +1103,46 @@ class WorkerDispatcher(IndexingDispatcher):
                     content_sha256=content_sha256,
                     claim_token=claim_token,
                 )
+
+    async def _copy_original(
+        self, source_row: Mapping[str, Any], source: tuple[str, str], partition: str, file_id: str
+    ) -> str | None:
+        """Copy the source file's original to the copy's own key, and return that key.
+
+        ``None`` when there is nothing to copy: no store, a row naming no
+        object the store keeps (a ``source`` from an older ``DATA_DIR``, an
+        ``originals/`` key stored for another file than ``source``), an upload
+        stored with ``SAVE_UPLOADED_FILES=false`` (deleted once indexed,
+        gone or about to be), or an original already gone. The copy then keeps
+        its source's ``object_key`` and ``source``, as copies always kept the
+        ``source``.
+        A target partition or file id too long for a key is refused (400)
+        before anything is written.
+        """
+        store = self._upload_store
+        if store is None:
+            return None
+        # Checked whatever the source holds, as at upload: an id too long for
+        # a key is refused even when there is no original to copy.
+        object_keys.original_key(partition, file_id, object_keys.new_upload_id())
+        # An original stored for another file is never the source's to copy.
+        source_key = store.key_of(source_row, partition=source[0], file_id=source[1])
+        if source_key is None or object_keys.parse_key(source_key).prefix == object_keys.UPLOADS:
+            return None
+        key = object_keys.original_key(
+            partition, file_id, object_keys.new_upload_id(), object_keys.suffix_of(source_key)
+        )
+        try:
+            await store.copy(source_key, key)
+        except ObjectNotFoundError:
+            return None
+        except BaseException:
+            # A copy cancelled once its object is written (a filesystem copy
+            # runs to its end in a thread) raises before copy_file learns the
+            # key, so the object goes here.
+            await store.discard(key)
+            raise
+        return key
 
     async def _copy_committed(self, file_id: str, partition: str, indexed_at: datetime) -> bool:
         """Whether this copy's catalog row is in, told apart from any other by its ``indexed_at``.
@@ -1296,6 +1388,7 @@ def from_ray_namespace(
     job_repo: Any = None,
     file_fence_repo: Any = None,
     originals_cleaner: OriginalsCleaner | None = None,
+    upload_store: ObjectStore | None = None,
 ) -> WorkerDispatcher:
     import ray
     from services.workers.indexer_pool import build_indexer_pool
@@ -1311,6 +1404,7 @@ def from_ray_namespace(
         job_repo=job_repo,
         file_fence_repo=file_fence_repo,
         originals_cleaner=originals_cleaner,
+        upload_store=upload_store,
         timeout=timeout,
     )
 

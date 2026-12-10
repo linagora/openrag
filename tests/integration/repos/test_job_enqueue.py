@@ -85,7 +85,103 @@ async def test_concurrent_retries_return_the_same_job_and_reserve_one_slot(postg
         await postgres_store.job_repo.enqueue(submission.model_copy(update={"lane": "gpu-marker"}), default_quota=-1)
 
 
-async def test_enqueue_supersedes_queued_replacement_behind_running_holder(postgres_store, submission):
+async def test_claim_jobs_accepts_both_gpu_parser_lanes(postgres_store, submission):
+    marker = submission.model_copy(
+        update={"id": "marker-job", "file_id": "marker-file", "lane": "gpu-marker", "object_key": "uploads/marker"}
+    )
+    docling = submission.model_copy(
+        update={"id": "docling-job", "file_id": "docling-file", "lane": "gpu-docling", "object_key": "uploads/docling"}
+    )
+    for job in (marker, docling):
+        await postgres_store.job_repo.enqueue(job, default_quota=-1)
+
+    claimed = await postgres_store.job_repo.claim_jobs(
+        lanes=["gpu-marker", "gpu-docling"], limit=2, owner="dual-parser-worker", lease_seconds=90
+    )
+
+    assert {job.id: job.lane for job in claimed} == {
+        "marker-job": "gpu-marker",
+        "docling-job": "gpu-docling",
+    }
+    assert all(job.attempt == 1 and job.status == "SERIALIZING" for job in claimed)
+
+
+async def test_concurrent_claimers_return_a_job_only_once(postgres_store, submission):
+    await postgres_store.job_repo.enqueue(submission, default_quota=-1)
+
+    claims = await asyncio.gather(
+        *(
+            postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner=f"worker-{index}", lease_seconds=90)
+            for index in range(2)
+        )
+    )
+
+    claimed_jobs = [job for batch in claims for job in batch]
+    assert [job.id for job in claimed_jobs] == [submission.id]
+    assert claimed_jobs[0].attempt == 1
+
+
+@pytest.mark.parametrize(("expiry_seconds", "expected_claims"), [(-1, 1), (3600, 0)])
+async def test_claim_jobs_only_takes_over_expired_foreign_fences(
+    postgres_store, submission, expiry_seconds, expected_claims
+):
+    await postgres_store.job_repo.enqueue(submission, default_quota=-1)
+    await postgres_store.pool.execute(
+        "UPDATE file_fences SET holder_id = 'missing-holder', "
+        "expires_at = clock_timestamp() + make_interval(secs => $3) "
+        "WHERE partition_name = $1 AND file_id = $2",
+        submission.partition,
+        submission.file_id,
+        expiry_seconds,
+    )
+
+    claimed = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+
+    assert len(claimed) == expected_claims
+    fence = await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id)
+    assert fence.holder_id == (submission.id if expected_claims else "missing-holder")
+
+
+async def test_claim_jobs_rejects_nonpositive_lease(postgres_store, submission):
+    with pytest.raises(ValueError, match="lease_seconds must be positive"):
+        await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=0)
+
+
+async def test_claim_jobs_does_not_claim_a_job_from_a_recreated_partition(postgres_store, submission):
+    repository = postgres_store.job_repo
+    old_job = submission.model_copy(update={"id": "old-partition-job"})
+    await repository.enqueue(old_job, default_quota=-1)
+    await postgres_store.partition_repo.delete_partition(submission.partition)
+    await postgres_store.partition_repo.create_partition(submission.partition)
+
+    new_job = submission.model_copy(update={"id": "new-partition-job", "file_id": "new-file"})
+    await repository.enqueue(new_job, default_quota=-1)
+
+    claimed = await repository.claim_jobs(lanes=["cpu"], limit=2, owner="worker", lease_seconds=90)
+
+    assert [job.id for job in claimed] == [new_job.id]
+    assert (await repository.get_job(old_job.id)).status is DocumentStatus.QUEUED
+
+
+async def test_claim_refreshes_the_fence_already_held_by_the_job(postgres_store, submission):
+    repository = postgres_store.job_repo
+    await repository.enqueue(submission, default_quota=-1)
+    await postgres_store.pool.execute(
+        "UPDATE file_fences SET expires_at = clock_timestamp() - interval '1 second' "
+        "WHERE partition_name = $1 AND file_id = $2",
+        submission.partition,
+        submission.file_id,
+    )
+
+    [claimed] = await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+
+    fence = await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id)
+    assert fence.holder_id == claimed.id
+    assert fence.acquired_at == claimed.heartbeat_at
+    assert fence.expires_at == claimed.lease_expires_at
+
+
+async def test_claim_jobs_runs_only_the_latest_queued_replacement_per_file(postgres_store, submission):
     repository = postgres_store.job_repo
     holder = submission.model_copy(update={"id": "running-holder"})
     await repository.enqueue(holder, default_quota=-1)
@@ -108,6 +204,14 @@ async def test_enqueue_supersedes_queued_replacement_behind_running_holder(postg
     assert superseded.superseded_by == newest_replace.id
     fence = await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id)
     assert fence.holder_id == holder.id
+
+    # Once the incumbent settles, only the newest queued replacement may run.
+    await postgres_store.pool.execute("UPDATE jobs SET status = 'COMPLETED' WHERE id = $1", holder.id)
+    claimed = await repository.claim_jobs(lanes=["cpu"], limit=2, owner="worker", lease_seconds=90)
+
+    assert [job.id for job in claimed] == [newest_replace.id]
+    fence = await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id)
+    assert fence.holder_id == newest_replace.id
 
 
 async def _payload(store, job_id: str) -> dict:
@@ -383,7 +487,7 @@ async def test_only_one_sweeper_leases_a_superseded_upload(postgres_store, submi
     assert await postgres_store.pool.fetchval("SELECT count(*) FROM queue_superseded_uploads") == 0
 
 
-@pytest.mark.parametrize("reference", ["queued_job", "indexed_by_job", "source"])
+@pytest.mark.parametrize("reference", ["queued_job", "indexed_by_job", "source", "object_key"])
 async def test_superseded_upload_is_not_claimed_while_its_object_is_referenced(postgres_store, submission, reference):
     repository = postgres_store.job_repo
     shared_key = _upload_key("shared-staged-key")
@@ -404,13 +508,18 @@ async def test_superseded_upload_is_not_claimed_while_its_object_is_referenced(p
         release_sql, release_args = "UPDATE jobs SET status = 'FAILED' WHERE id = $1", (other.id,)
     else:
         await postgres_store.pool.execute("UPDATE jobs SET status = 'COMPLETED' WHERE id = $1", other.id)
-        metadata = {"source": f"{_SOURCE_PREFIX}{shared_key}"} if reference == "source" else {}
+        by_catalog = reference in ("source", "object_key")
+        metadata = {
+            "source": {"source": f"{_SOURCE_PREFIX}{shared_key}"},
+            # A row naming the key, whatever its source says (another mount, another store).
+            "object_key": {"object_key": shared_key, "source": "/elsewhere/report.pdf"},
+        }.get(reference, {})
         await postgres_store.pool.execute(
             "INSERT INTO files (file_id, partition_name, file_metadata, indexed_by_job) VALUES ($1, $2, $3::json, $4)",
-            "cataloged-file" if reference == "source" else other.file_id,
+            "cataloged-file" if by_catalog else other.file_id,
             other.partition,
             metadata,
-            None if reference == "source" else other.id,
+            None if by_catalog else other.id,
         )
         release_sql, release_args = "DELETE FROM files", ()
 
@@ -1252,6 +1361,492 @@ async def test_callback_tokens_use_dedicated_key_and_support_rotation(postgres_s
         cipher.decrypt(Fernet(oidc_key).encrypt(b"legacy-token"))
     with pytest.raises(ConflictError, match="INDEXING_JOB_ID_CONFLICT"):
         await postgres_store.job_repo.enqueue(submission, default_quota=-1, callback_token="different-secret")
+
+
+async def test_claim_competition_assigns_one_worker_and_keeps_fence_consistent(postgres_store, submission):
+    await postgres_store.job_repo.enqueue(submission, default_quota=-1)
+
+    claims = await asyncio.gather(
+        postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker-a", lease_seconds=90),
+        postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker-b", lease_seconds=90),
+    )
+
+    claimed = [job for batch in claims for job in batch]
+    assert len(claimed) == 1
+    assert claimed[0].attempt == 1
+    assert claimed[0].lease_owner in {"worker-a", "worker-b"}
+    fence = await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id)
+    assert fence.holder_id == claimed[0].id
+
+
+async def test_heartbeat_renews_only_matching_live_attempt_and_returns_cancel(postgres_store, submission):
+    await postgres_store.job_repo.enqueue(submission, default_quota=-1)
+    [job] = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+    await postgres_store.pool.execute("UPDATE jobs SET cancel_requested = true WHERE id = $1", job.id)
+
+    assert (
+        await postgres_store.job_repo.heartbeat_jobs(
+            claims=[(job.id, job.attempt - 1)], owner="worker", lease_seconds=90
+        )
+        == {}
+    )
+    assert (
+        await postgres_store.job_repo.heartbeat_jobs(
+            claims=[(job.id, job.attempt)], owner="stale-worker", lease_seconds=90
+        )
+        == {}
+    )
+    assert await postgres_store.job_repo.heartbeat_jobs(
+        claims=[(job.id, job.attempt)], owner="worker", lease_seconds=90
+    ) == {job.id: True}
+
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET lease_expires_at = clock_timestamp() + interval '1 second' WHERE id = $1", job.id
+    )
+    connection = await postgres_store.pool.acquire()
+    try:
+        async with connection.transaction():
+            await connection.fetchrow("SELECT id FROM jobs WHERE id = $1 FOR UPDATE", job.id)
+            heartbeat = asyncio.create_task(
+                postgres_store.job_repo.heartbeat_jobs(claims=[(job.id, job.attempt)], owner="worker", lease_seconds=90)
+            )
+            await _wait_until_blocked_by(postgres_store, connection)
+            await asyncio.sleep(1.1)
+    finally:
+        await postgres_store.pool.release(connection)
+    assert await heartbeat == {}
+
+
+async def test_batch_heartbeat_grants_leases_after_waiting_for_claim_locks(postgres_store, submission):
+    repository = postgres_store.job_repo
+    for job_id in ("first-claim", "second-claim"):
+        await repository.enqueue(
+            submission.model_copy(update={"id": job_id, "file_id": job_id}),
+            default_quota=-1,
+        )
+    first, second = await repository.claim_jobs(lanes=["cpu"], limit=2, owner="worker", lease_seconds=90)
+    async with postgres_store.pool.acquire() as connection, connection.transaction():
+        await connection.fetchval("SELECT id FROM jobs WHERE id = $1 FOR UPDATE", second.id)
+        heartbeat = asyncio.create_task(
+            repository.heartbeat_jobs(
+                claims=[(first.id, first.attempt), (second.id, second.attempt)], owner="worker", lease_seconds=1
+            )
+        )
+        await _wait_until_blocked_by(postgres_store, connection)
+        await asyncio.sleep(1.1)
+        released_after = await connection.fetchval("SELECT clock_timestamp()")
+
+    assert await heartbeat == {first.id: False, second.id: False}
+    for job in (first, second):
+        renewed = await repository.get_job(job.id)
+        assert renewed.heartbeat_at >= released_after
+        assert renewed.lease_expires_at > released_after
+
+
+async def test_heartbeat_does_not_wait_for_claims_expired_at_statement_start(postgres_store, submission):
+    repository = postgres_store.job_repo
+    for job_id in ("live-heartbeat-claim", "expired-heartbeat-claim"):
+        await repository.enqueue(
+            submission.model_copy(update={"id": job_id, "file_id": job_id}),
+            default_quota=-1,
+        )
+    live, expired = await repository.claim_jobs(lanes=["cpu"], limit=2, owner="worker", lease_seconds=90)
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1", expired.id
+    )
+
+    async with postgres_store.pool.acquire() as connection, connection.transaction():
+        await connection.fetchval("SELECT id FROM jobs WHERE id = $1 FOR UPDATE", expired.id)
+        renewed = await asyncio.wait_for(
+            repository.heartbeat_jobs(
+                claims=[(live.id, live.attempt), (expired.id, expired.attempt)], owner="worker", lease_seconds=90
+            ),
+            timeout=2,
+        )
+
+    assert renewed == {live.id: False}
+
+
+async def test_claim_skips_expired_fence_held_by_a_queued_job(postgres_store, submission):
+    repository = postgres_store.job_repo
+    holder = submission.model_copy(update={"id": "active-job", "lane": "gpu-marker"})
+    await repository.enqueue(holder, default_quota=-1)
+    # Model two persisted attempts for one file without exercising supersession.
+    await postgres_store.pool.execute(
+        "INSERT INTO jobs (id, partition, file_id, user_id, lane, status) VALUES ($1, $2, $3, $4, 'cpu', 'QUEUED')",
+        submission.id,
+        submission.partition,
+        submission.file_id,
+        submission.user_id,
+    )
+    await postgres_store.pool.execute(
+        "UPDATE file_fences SET expires_at = clock_timestamp() - interval '1 second' "
+        "WHERE partition_name = $1 AND file_id = $2",
+        submission.partition,
+        submission.file_id,
+    )
+
+    assert await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90) == []
+    fence = await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id)
+    assert fence.holder_id == holder.id
+
+
+async def test_claim_skips_queued_jobs_whose_partition_was_deleted(postgres_store, submission):
+    repository = postgres_store.job_repo
+    await postgres_store.pool.execute(
+        """
+        INSERT INTO jobs (id, partition, file_id, user_id, lane, status, priority)
+        VALUES ('orphaned-partition-job', $1, 'orphaned-file', $2, 'cpu', 'QUEUED', 100)
+        """,
+        submission.partition,
+        submission.user_id,
+    )
+    await postgres_store.partition_repo.delete_partition(submission.partition)
+
+    live_partition = "queue-claim-live-partition"
+    await postgres_store.partition_repo.create_partition(live_partition)
+    live_job = submission.model_copy(
+        update={"id": "live-partition-job", "partition": live_partition, "file_id": "live-file", "priority": 0}
+    )
+    await repository.enqueue(live_job, default_quota=-1)
+
+    claimed = await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+
+    assert [job.id for job in claimed] == [live_job.id]
+    orphan = await repository.get_job("orphaned-partition-job")
+    assert orphan.status is DocumentStatus.QUEUED
+
+
+async def test_claim_skips_a_partition_locked_for_concurrent_deletion(postgres_store, submission):
+    repository = postgres_store.job_repo
+    live_partition = "queue-claim-delete-race"
+    await postgres_store.partition_repo.create_partition(live_partition)
+    first = submission.model_copy(update={"id": "delete-race-first", "priority": 20})
+    ready = submission.model_copy(
+        update={"id": "delete-race-ready", "partition": live_partition, "file_id": "delete-race-ready", "priority": 10}
+    )
+    await repository.enqueue(first, default_quota=-1)
+    await repository.enqueue(ready, default_quota=-1)
+
+    async with postgres_store.pool.acquire() as connection, connection.transaction():
+        await connection.fetchval(
+            "SELECT partition FROM partitions WHERE partition = $1 FOR UPDATE", submission.partition
+        )
+        claimed = await asyncio.wait_for(
+            repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90), timeout=2
+        )
+
+    assert [job.id for job in claimed] == [ready.id]
+
+
+async def test_claim_refills_the_priority_window_after_skipping_locked_fence(postgres_store, submission):
+    repo = postgres_store.job_repo
+    first = submission.model_copy(update={"priority": 3})
+    second = submission.model_copy(update={"id": "second", "file_id": "second", "priority": 2})
+    other_user = await _create_user(postgres_store, file_quota=10)
+    other = submission.model_copy(update={"id": "other", "file_id": "other", "user_id": other_user, "priority": 1})
+    for job in (first, second, other):
+        await repo.enqueue(job, default_quota=-1)
+
+    async with postgres_store.pool.acquire() as conn, conn.transaction():
+        await conn.execute("SELECT holder_id FROM file_fences WHERE holder_id = $1 FOR UPDATE", first.id)
+        [claimed] = await repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+
+    assert claimed.id == second.id
+
+
+async def test_claim_batch_visits_other_partitions_before_second_job(postgres_store, submission):
+    # P7: fairness is between partitions, whoever uploaded the jobs.
+    submission.user_id = await _create_user(postgres_store, file_quota=10)
+    await postgres_store.partition_repo.create_partition("queue-admission-other")
+    same_partition_jobs = [
+        submission.model_copy(update={"id": f"same-{index}", "file_id": f"same-file-{index}"}) for index in range(8)
+    ]
+    other_partition_job = submission.model_copy(
+        update={"id": "other-partition-job", "file_id": "other-file", "partition": "queue-admission-other"}
+    )
+    for job in [*same_partition_jobs, other_partition_job]:
+        await postgres_store.job_repo.enqueue(job, default_quota=-1)
+
+    claimed = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=2, owner="worker", lease_seconds=90)
+
+    assert [job.partition for job in claimed] == [submission.partition, "queue-admission-other"]
+
+
+async def test_claim_refill_keeps_selected_counts_when_the_first_lease_expires(postgres_store, submission):
+    repository = postgres_store.job_repo
+    fair_user = await _create_user(postgres_store, file_quota=32)
+    jobs = [
+        submission.model_copy(
+            update={
+                "id": f"refill-fair-a-{index:02d}",
+                "file_id": f"refill-fair-file-{index:02d}",
+                "user_id": fair_user,
+                "priority": 1,
+            }
+        )
+        for index in range(17)
+    ]
+    for job in jobs[:16]:
+        await repository.enqueue(job, default_quota=-1)
+
+    other_user = await _create_user(postgres_store, file_quota=10)
+    await postgres_store.pool.execute(
+        """
+        INSERT INTO jobs (id, partition, file_id, user_id, lane, status, lease_owner, lease_expires_at)
+        VALUES ('refill-fair-running-b', $1, 'refill-fair-running-file', $2, 'cpu', 'SERIALIZING',
+                'other-worker', clock_timestamp() + interval '1 hour')
+        """,
+        submission.partition,
+        other_user,
+    )
+    other_queued = submission.model_copy(
+        update={"id": "refill-fair-queued-b", "file_id": "refill-fair-file-b", "user_id": other_user, "priority": 1}
+    )
+    await repository.enqueue(other_queued, default_quota=-1)
+    await repository.enqueue(jobs[16], default_quota=-1)
+
+    await postgres_store.pool.execute(
+        """
+        CREATE FUNCTION expire_first_refill_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF OLD.id = 'refill-fair-a-00' AND OLD.status = 'QUEUED' AND NEW.status = 'SERIALIZING' THEN
+                NEW.lease_expires_at := clock_timestamp() - interval '1 second';
+            END IF;
+            RETURN NEW;
+        END;
+        $$
+        """
+    )
+    try:
+        await postgres_store.pool.execute(
+            "CREATE TRIGGER expire_first_refill_claim BEFORE UPDATE ON jobs "
+            "FOR EACH ROW EXECUTE FUNCTION expire_first_refill_claim()"
+        )
+        async with postgres_store.pool.acquire() as connection, connection.transaction():
+            await connection.fetch(
+                "SELECT holder_id FROM file_fences WHERE holder_id = ANY($1::text[]) FOR UPDATE",
+                [job.id for job in jobs[1:16]],
+            )
+            claimed = await repository.claim_jobs(lanes=["cpu"], limit=2, owner="worker", lease_seconds=90)
+    finally:
+        await postgres_store.pool.execute("DROP TRIGGER IF EXISTS expire_first_refill_claim ON jobs")
+        await postgres_store.pool.execute("DROP FUNCTION IF EXISTS expire_first_refill_claim()")
+
+    assert [job.id for job in claimed] == [jobs[0].id, other_queued.id]
+
+
+async def test_claim_treats_jobs_of_a_deleted_user_like_any_partition(postgres_store, submission):
+    # R17g: a deleted uploader leaves user_id NULL; the partition still has its turn.
+    orphaned_jobs = [
+        submission.model_copy(update={"id": f"null-user-{index}", "file_id": f"null-file-{index}"})
+        for index in range(2)
+    ]
+    for job in orphaned_jobs:
+        await postgres_store.job_repo.enqueue(job, default_quota=-1)
+    await postgres_store.pool.execute("DELETE FROM users WHERE id = $1", submission.user_id)
+    await postgres_store.partition_repo.create_partition("queue-admission-other")
+    other_user = await _create_user(postgres_store, file_quota=10)
+    other_job = submission.model_copy(
+        update={
+            "id": "other-user-job",
+            "file_id": "other-file",
+            "user_id": other_user,
+            "partition": "queue-admission-other",
+        }
+    )
+    await postgres_store.job_repo.enqueue(other_job, default_quota=-1)
+
+    claimed = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=2, owner="worker", lease_seconds=90)
+
+    assert [(job.partition, job.user_id) for job in claimed] == [
+        (submission.partition, None),
+        ("queue-admission-other", other_user),
+    ]
+
+
+async def test_claim_skips_fence_locked_by_concurrent_delete(postgres_store, submission):
+    await postgres_store.job_repo.enqueue(submission, default_quota=-1)
+    conn = await postgres_store.pool.acquire()
+    try:
+        async with conn.transaction():
+            await conn.fetchrow(
+                "SELECT holder_id FROM file_fences WHERE partition_name = $1 AND file_id = $2 FOR UPDATE",
+                submission.partition,
+                submission.file_id,
+            )
+            claimed = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+            assert claimed == []
+            await conn.execute(
+                "UPDATE file_fences SET holder_kind = 'delete', holder_id = 'delete-op' WHERE partition_name = $1 AND file_id = $2",
+                submission.partition,
+                submission.file_id,
+            )
+            await conn.execute("UPDATE jobs SET status = 'CANCELLED' WHERE id = $1", submission.id)
+    finally:
+        await postgres_store.pool.release(conn)
+
+    assert await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90) == []
+
+
+@pytest.mark.parametrize("lock_fence", [False, True])
+async def test_claim_skips_busy_jobs_without_leaving_a_fence(postgres_store, submission, lock_fence):
+    repository = postgres_store.job_repo
+    await repository.enqueue(submission, default_quota=-1)
+    ready = submission.model_copy(update={"id": "ready-job", "file_id": "ready-file"})
+    await repository.enqueue(ready, default_quota=-1)
+    await postgres_store.pool.execute(
+        "DELETE FROM file_fences WHERE partition_name = $1 AND file_id = $2",
+        submission.partition,
+        submission.file_id,
+    )
+
+    async with postgres_store.pool.acquire() as connection, connection.transaction():
+        if lock_fence:
+            await postgres_store.file_fence_repo.acquire(
+                partition=submission.partition,
+                file_id=submission.file_id,
+                kind=FileFenceKind.DELETE,
+                holder_id="delete-op",
+                ttl_seconds=90,
+                _connection=connection,
+            )
+        else:
+            await connection.fetchval("SELECT id FROM jobs WHERE id = $1 FOR UPDATE", submission.id)
+
+        claimed = await asyncio.wait_for(
+            repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90),
+            timeout=3,
+        )
+        assert [job.id for job in claimed] == [ready.id]
+        visible_fence = await postgres_store.file_fence_repo.get(
+            partition=submission.partition, file_id=submission.file_id
+        )
+        assert visible_fence is None
+
+
+async def test_claim_scans_past_locked_jobs_to_fill_available_slots(postgres_store, submission):
+    repository = postgres_store.job_repo
+    user_id = await _create_user(postgres_store, file_quota=10)
+    jobs = [
+        submission.model_copy(
+            update={
+                "id": f"locked-scan-{index}",
+                "file_id": f"locked-scan-file-{index}",
+                "object_key": f"uploads/locked-scan-{index}",
+                "user_id": user_id,
+            }
+        )
+        for index in range(5)
+    ]
+    for job in jobs:
+        await repository.enqueue(job, default_quota=-1)
+
+    connection = await postgres_store.pool.acquire()
+    try:
+        async with connection.transaction():
+            await connection.fetch(
+                "SELECT id FROM jobs WHERE id = ANY($1::text[]) FOR UPDATE",
+                [job.id for job in jobs[:4]],
+            )
+
+            claimed = await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+            assert [job.id for job in claimed] == [jobs[-1].id]
+    finally:
+        await postgres_store.pool.release(connection)
+
+
+async def test_claim_batch_skips_only_the_partition_being_deleted(postgres_store):
+    # The claim locks every partition of its candidates in one statement,
+    # without waiting: the one a delete holds is skipped, the others claimed.
+    repository = postgres_store.job_repo
+    user_id = await _create_user(postgres_store, file_quota=-1)
+    jobs = {}
+    for name, priority in (("a", 30), ("b", 20), ("c", 10)):
+        partition = f"batch-delete-race-{name}"
+        await postgres_store.partition_repo.create_partition(partition)
+        jobs[name] = await repository.enqueue(
+            IndexationJob(
+                partition=partition,
+                file_id=f"batch-delete-race-file-{name}",
+                user_id=user_id,
+                lane="cpu",
+                object_key=_upload_key(f"batch-delete-race-file-{name}"),
+                priority=priority,
+            ),
+            default_quota=-1,
+        )
+
+    async with postgres_store.pool.acquire() as connection, connection.transaction():
+        # The order of a partition delete: its row first, then the cascade.
+        await connection.execute(
+            "SELECT partition FROM partitions WHERE partition = $1 FOR UPDATE", "batch-delete-race-a"
+        )
+        claimed = await asyncio.wait_for(
+            repository.claim_jobs(lanes=["cpu"], limit=3, owner="worker", lease_seconds=90), timeout=5
+        )
+
+    assert [job.id for job in claimed] == [jobs["b"].id, jobs["c"].id]
+    assert await postgres_store.pool.fetchval("SELECT status FROM jobs WHERE id = $1", jobs["a"].id) == "QUEUED"
+    fence = await postgres_store.file_fence_repo.get(
+        partition="batch-delete-race-a", file_id="batch-delete-race-file-a"
+    )
+    assert (fence.kind, fence.holder_id) == (FileFenceKind.INDEX, jobs["a"].id)
+
+
+async def test_claim_refills_past_the_first_candidates_when_other_claimers_hold_them(postgres_store):
+    # The first read returns a few candidates; when other claimers hold them
+    # all, the claim reads again, more this time, past the ones it tried.
+    repository = postgres_store.job_repo
+    user_id = await _create_user(postgres_store, file_quota=-1)
+    jobs = []
+    for index in range(20):
+        partition = f"refill-burst-{index:02d}"
+        await postgres_store.partition_repo.create_partition(partition)
+        jobs.append(
+            await repository.enqueue(
+                IndexationJob(
+                    partition=partition,
+                    file_id=f"refill-burst-file-{index:02d}",
+                    user_id=user_id,
+                    lane="cpu",
+                    object_key=_upload_key(f"refill-burst-file-{index:02d}"),
+                    priority=100 - index,
+                ),
+                default_quota=-1,
+            )
+        )
+
+    async with postgres_store.pool.acquire() as connection, connection.transaction():
+        # More than the first read returns, as claimers in a burst hold them.
+        await connection.fetch(
+            "SELECT id FROM jobs WHERE id = ANY($1::text[]) FOR UPDATE", [job.id for job in jobs[:17]]
+        )
+        claimed = await repository.claim_jobs(lanes=["cpu"], limit=2, owner="worker", lease_seconds=90)
+
+    assert [job.id for job in claimed] == [jobs[17].id, jobs[18].id]
+
+
+async def test_claim_does_not_take_an_expired_fence_from_a_running_queue_job(postgres_store, submission):
+    repository = postgres_store.job_repo
+    await repository.enqueue(submission, default_quota=-1)
+    [running] = await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker-a", lease_seconds=90)
+
+    replacement = submission.model_copy(update={"id": "waiting-replacement", "object_key": "uploads/replacement"})
+    await repository.enqueue(replacement, default_quota=-1, replace=True)
+    await postgres_store.pool.execute(
+        "UPDATE file_fences SET expires_at = clock_timestamp() - interval '1 second' "
+        "WHERE partition_name = $1 AND file_id = $2",
+        submission.partition,
+        submission.file_id,
+    )
+
+    assert await repository.claim_jobs(lanes=["cpu"], limit=1, owner="worker-b", lease_seconds=90) == []
+    still_running = await repository.get_job(running.id)
+    fence = await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id)
+    assert still_running.status is DocumentStatus.SERIALIZING
+    assert still_running.lease_owner == "worker-a"
+    assert fence.holder_id == running.id
 
 
 async def test_callback_token_requires_encryption_key_before_admission(postgres_store, submission, monkeypatch):

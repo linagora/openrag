@@ -24,16 +24,25 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Collection, Iterable, Mapping
+import os
+from collections.abc import Callable, Collection, Mapping
 from typing import TYPE_CHECKING, Any
 
 from core.config.model_endpoints import DEFAULT_ENDPOINT_ALIAS, embedder_fingerprint
 from core.models.catalog import INDEXING_CONTENT_CLAIM_TOKEN_PREFIX, DocumentRecord, DocumentStatus
 from core.ports.document_repo import ContentClaimLease, DocumentRepository, IndexedCorpusState
 from core.utils.consts import is_reserved_partition_name
-from core.utils.exceptions import ConflictError, FileFenceLostError, OpenRAGError, ValidationError
+from core.utils.exceptions import (
+    CatalogWriteNotStartedError,
+    ConflictError,
+    FileFenceLostError,
+    OpenRAGError,
+    ValidationError,
+)
 from core.utils.logging import get_logger
+from core.utils.object_keys import absolute_source
 from services.persistence.file_count import decrement_file_counts
+from services.persistence.schema import KEYLESS_RELATIVE_SOURCE
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -59,6 +68,27 @@ _LOCK_EMBEDDER_ENDPOINT_SQL = """
     WHERE model_type = 'embedder' AND (name = $1 OR ($1 = $2 AND is_default))
     FOR SHARE
     """
+
+
+class _BeforeTheWrite:
+    """Enter what a write needs before its transaction begins (a connection, the BEGIN).
+
+    A failure to enter it raises :class:`CatalogWriteNotStartedError` from the
+    error, since nothing is written yet. Leaving it is left to the wrapped
+    context: the COMMIT, a rollback, the release of the connection.
+    """
+
+    def __init__(self, context: Any) -> None:
+        self._context = context
+
+    async def __aenter__(self) -> Any:
+        try:
+            return await self._context.__aenter__()
+        except Exception as exc:
+            raise CatalogWriteNotStartedError("The catalog could not be reached to begin the write.") from exc
+
+    async def __aexit__(self, *exc_info: Any) -> Any:
+        return await self._context.__aexit__(*exc_info)
 
 
 async def _require_file_fence(conn: asyncpg.Connection, partition: str, file_id: str, holder_id: str) -> None:
@@ -89,6 +119,42 @@ async def _require_file_fence(conn: asyncpg.Connection, partition: str, file_id:
     if not held:
         record_file_fence_commit_refused()
         raise FileFenceLostError(file_id, partition)
+
+
+async def _require_live_queue_attempt(
+    conn: asyncpg.Connection, partition: str, file_id: str, job_id: str, attempt: int, owner: str
+) -> None:
+    """Refuse a queue attempt's catalog write unless it is still the live one (IDX_03B_SPEC section 4).
+
+    After the fence check, in the same transaction: the job row must still
+    carry this attempt's fencing token, be running, and have no cancel
+    requested. ``FOR SHARE`` holds it so: a sweeper reclaim, a settle and a
+    cancel all write the row, so none of them lands between this check and
+    the commit. The cancel check is what makes "cancel before commit wins"
+    (I6) exact. Locked after the fence, as every queue write does.
+    """
+    live = await conn.fetchval(
+        """
+        SELECT 1 FROM jobs
+         WHERE id = $1 AND attempt = $2 AND lease_owner = $3
+           AND status = 'SERIALIZING' AND NOT cancel_requested
+           FOR SHARE
+        """,
+        job_id,
+        attempt,
+        owner,
+    )
+    if not live:
+        raise FileFenceLostError(file_id, partition)
+
+
+def _queue_attempt_args(fence_holder_id: str | None, queue_attempt: int | None, queue_owner: str | None) -> bool:
+    """Whether a commit carries a queue attempt's fencing token, checked for shape."""
+    if queue_attempt is None and queue_owner is None:
+        return False
+    if queue_attempt is None or queue_attempt < 1 or not queue_owner or fence_holder_id is None:
+        raise ValueError("A queue attempt's commit needs its job id as fence holder, its attempt and its owner.")
+    return True
 
 
 async def _refuse_if_embedder_changed(
@@ -129,14 +195,17 @@ async def _refuse_if_embedder_changed(
         )
 
 
-async def fetch_partition_sources(executor: asyncpg.Pool | asyncpg.Connection, partition: str) -> list[str]:
-    """The distinct ``source`` paths of a partition's files, read on ``executor``."""
+async def fetch_partition_originals(
+    executor: asyncpg.Pool | asyncpg.Connection, partition: str
+) -> list[dict[str, str | None]]:
+    """The distinct ``object_key`` and ``source`` pairs of a partition's files, read on ``executor``."""
     rows = await executor.fetch(
-        "SELECT DISTINCT file_metadata ->> 'source' AS source FROM files "
-        "WHERE partition_name = $1 AND file_metadata ->> 'source' IS NOT NULL",
+        "SELECT DISTINCT file_metadata ->> 'object_key' AS object_key, file_metadata ->> 'source' AS source "
+        "FROM files WHERE partition_name = $1 "
+        "AND (file_metadata ->> 'object_key' IS NOT NULL OR file_metadata ->> 'source' IS NOT NULL)",
         partition,
     )
-    return [row["source"] for row in rows]
+    return [{"object_key": row["object_key"], "source": row["source"]} for row in rows]
 
 
 class PgDocumentRepository(DocumentRepository):
@@ -471,20 +540,41 @@ class PgDocumentRepository(DocumentRepository):
             "indexed_at": indexed_at.isoformat() if indexed_at else None,
         }
 
-    async def referenced_sources(self, sources: Iterable[str]) -> set[str]:
-        wanted = sorted({source for source in sources if source})
-        if not wanted:
+    async def referenced_object_keys(self, sources_by_key: Mapping[str, str]) -> set[str]:
+        keys = sorted(key for key in sources_by_key if key)
+        if not keys:
             return set()
-        # Matches the ``ix_files_source`` expression, so the lookup is an index scan.
+        key_by_source = {source: key for key, source in sources_by_key.items() if key and source}
+        # Each side matches an expression index (``ix_files_object_key``,
+        # ``ix_files_source``), so the lookup is a bitmap OR of index scans.
         rows = await self.pool.fetch(
-            "SELECT DISTINCT file_metadata ->> 'source' AS source FROM files "
-            "WHERE file_metadata ->> 'source' = ANY($1::text[])",
-            wanted,
+            "SELECT DISTINCT file_metadata ->> 'object_key' AS object_key, file_metadata ->> 'source' AS source "
+            "FROM files WHERE file_metadata ->> 'object_key' = ANY($1::text[]) "
+            "OR (file_metadata ->> 'source' = ANY($2::text[]) AND file_metadata ->> 'object_key' IS NULL)",
+            keys,
+            sorted(key_by_source),
         )
-        return {row["source"] for row in rows}
+        found = {row["object_key"] if row["object_key"] is not None else key_by_source[row["source"]] for row in rows}
+        # A row written by 1.1.7 or earlier may record its source relative to
+        # the working directory, in any spelling (``../data/x``,
+        # ``../openrag/../data/x``). A download reads it normalized
+        # (``absolute_source``), so this check does too, for the keyless rows
+        # whose file name matches (``ix_files_keyless_relative_source``).
+        names = sorted({os.path.basename(source) for source in key_by_source})
+        if names:
+            relative = await self.pool.fetch(
+                "SELECT DISTINCT file_metadata ->> 'source' AS source FROM files "
+                f"WHERE {KEYLESS_RELATIVE_SOURCE} "
+                "AND regexp_replace(file_metadata ->> 'source', '^.*/', '') = ANY($1::text[])",
+                names,
+            )
+            for row in relative:
+                if (key := key_by_source.get(absolute_source(row["source"]))) is not None:
+                    found.add(key)
+        return found
 
-    async def list_partition_sources(self, partition: str) -> list[str]:
-        return await fetch_partition_sources(self.pool, partition)
+    async def list_partition_originals(self, partition: str) -> list[dict[str, str | None]]:
+        return await fetch_partition_originals(self.pool, partition)
 
     async def get_indexation_config(self, file_id: str, partition: str) -> dict[str, Any] | None:
         config = await self.pool.fetchval(
@@ -688,6 +778,8 @@ class PgDocumentRepository(DocumentRepository):
         quota_reservation_id: str | None = None,
         recheck_quota_if_slot_gone: bool = False,
         fence_holder_id: str | None = None,
+        queue_attempt: int | None = None,
+        queue_owner: str | None = None,
     ) -> bool:
         """TODO(phase-9): remove. Mirror of legacy ``add_file_to_partition``.
 
@@ -718,11 +810,26 @@ class PgDocumentRepository(DocumentRepository):
         operation that took one. The insert then refuses with
         :class:`FileFenceLostError` unless that holder still holds it, checked
         in the same transaction. ``None`` writes without the check.
+
+        ``queue_attempt`` and ``queue_owner`` make it a queue attempt's commit
+        (``fence_holder_id`` is then the job id): the job must still carry that
+        fencing token and no cancel, or :class:`FileFenceLostError`, and the
+        row records the job in ``indexed_by_job`` so a retried attempt can
+        recognise a commit its job already made (IDX_03B_SPEC R8).
+
+        A failure to get a connection or to BEGIN raises
+        :class:`CatalogWriteNotStartedError`: a caller can then tell that
+        nothing was written from a connection lost at the COMMIT.
         """
-        async with self.pool.acquire() as conn:
-            async with conn.transaction():
+        queued = _queue_attempt_args(fence_holder_id, queue_attempt, queue_owner)
+        async with _BeforeTheWrite(self.pool.acquire()) as conn:
+            async with _BeforeTheWrite(conn.transaction()):
                 if fence_holder_id is not None:
                     await _require_file_fence(conn, partition, file_id, fence_holder_id)
+                if queued:
+                    await _require_live_queue_attempt(
+                        conn, partition, file_id, fence_holder_id, queue_attempt, queue_owner
+                    )
                 existing = await conn.fetchval(
                     "SELECT 1 FROM files WHERE file_id = $1 AND partition_name = $2",
                     file_id,
@@ -800,6 +907,9 @@ class PgDocumentRepository(DocumentRepository):
                 if indexed_at is not None:
                     columns.append("indexed_at")
                     values.append(indexed_at)
+                if queued:
+                    columns.append("indexed_by_job")
+                    values.append(fence_holder_id)
                 # file_metadata is JSON, indexation_config is JSONB; the rest bind directly.
                 casts = {"file_metadata": "::json", "indexation_config": "::jsonb"}
                 placeholders = ", ".join(f"${i}{casts.get(col, '')}" for i, col in enumerate(columns, start=1))
@@ -839,6 +949,13 @@ class PgDocumentRepository(DocumentRepository):
                             user_id,
                         )
                 return True
+
+    async def get_indexed_by_job(self, file_id: str, partition: str) -> str | None:
+        return await self.pool.fetchval(
+            "SELECT indexed_by_job FROM files WHERE file_id = $1 AND partition_name = $2",
+            file_id,
+            partition,
+        )
 
     async def mark_file_independently_indexed(self, file_id: str, partition: str) -> bool:
         """Protect an indexed file when requested workspace attachment fails."""
@@ -962,6 +1079,8 @@ class PgDocumentRepository(DocumentRepository):
         chunk_count: object = _UNSET,
         embedder_fingerprint: Mapping[str, str | None] | None = None,
         fence_holder_id: str | None = None,
+        queue_attempt: int | None = None,
+        queue_owner: str | None = None,
     ) -> bool:
         """TODO(phase-9): remove. PUT-style in-place update.
 
@@ -974,8 +1093,10 @@ class PgDocumentRepository(DocumentRepository):
 
         ``embedder_fingerprint`` refuses the update the way it refuses
         ``add_file_to_partition``'s insert, and ``fence_holder_id`` checks the
-        file's fence the same way.
+        file's fence the same way, as ``queue_attempt`` and ``queue_owner``
+        check a queue attempt's fencing token and record ``indexed_by_job``.
         """
+        queued = _queue_attempt_args(fence_holder_id, queue_attempt, queue_owner)
         sets: list[str] = []
         params: list[Any] = []
         if file_metadata is not None:
@@ -999,11 +1120,16 @@ class PgDocumentRepository(DocumentRepository):
         if chunk_count is not self._UNSET:
             params.append(chunk_count)
             sets.append(f"chunk_count = ${len(params)}")
+        if queued:
+            # A queue commit records its job even with nothing else to write:
+            # ``indexed_by_job`` is what makes the job committed (I8, R8).
+            params.append(fence_holder_id)
+            sets.append(f"indexed_by_job = ${len(params)}")
         if not sets:
             # Match legacy: report whether the row exists at all. A holder that
             # lost the fence is refused here too, as it would be with fields.
             if fence_holder_id is not None:
-                async with self.pool.acquire() as conn:
+                async with self.pool.acquire() as conn, conn.transaction():
                     await _require_file_fence(conn, partition, file_id, fence_holder_id)
             return await self.file_exists_in_partition(file_id, partition)
         params.extend([file_id, partition])
@@ -1018,6 +1144,10 @@ class PgDocumentRepository(DocumentRepository):
                 async with conn.transaction():
                     if fence_holder_id is not None:
                         await _require_file_fence(conn, partition, file_id, fence_holder_id)
+                    if queued:
+                        await _require_live_queue_attempt(
+                            conn, partition, file_id, fence_holder_id, queue_attempt, queue_owner
+                        )
                     if embedder_fingerprint is not None:
                         await _refuse_if_embedder_changed(conn, partition, embedder_fingerprint)
                     result = await conn.execute(sql, *params)
