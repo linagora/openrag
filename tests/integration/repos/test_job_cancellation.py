@@ -425,8 +425,10 @@ async def test_a_partition_cancel_is_all_or_nothing(postgres_store, submission, 
         assert (await _row(postgres_store, job.id))["status"] == "QUEUED"
 
 
-async def test_the_orphan_sweep_skips_a_job_whose_fence_is_held(postgres_store, submission):
-    """It locks the file before the job row, without waiting, as an enqueue locks the fence first."""
+@pytest.mark.parametrize("held", ["fence", "partition"])
+async def test_the_orphan_sweep_skips_a_job_whose_fence_is_held(postgres_store, submission, held):
+    """It locks the file before the job row, without waiting: an enqueue holds the fence first, a
+    partition delete the partition (and then the user the sweep's slot release would also take)."""
     job = await _enqueue(postgres_store, submission)
     await postgres_store.pool.execute("DELETE FROM partitions WHERE partition = $1", PARTITION)
     await postgres_store.partition_repo.create_partition(PARTITION)
@@ -440,9 +442,14 @@ async def test_the_orphan_sweep_skips_a_job_whose_fence_is_held(postgres_store, 
     )
 
     async with postgres_store.pool.acquire() as connection, connection.transaction():
-        await connection.execute(
-            "SELECT 1 FROM file_fences WHERE partition_name = $1 AND file_id = $2 FOR UPDATE", PARTITION, job.file_id
-        )
+        if held == "fence":
+            await connection.execute(
+                "SELECT 1 FROM file_fences WHERE partition_name = $1 AND file_id = $2 FOR UPDATE",
+                PARTITION,
+                job.file_id,
+            )
+        else:
+            await connection.execute("SELECT 1 FROM partitions WHERE partition = $1 FOR UPDATE", PARTITION)
         result = await asyncio.wait_for(_sweep(postgres_store), timeout=5)
         assert result.cancelled == 0
 
