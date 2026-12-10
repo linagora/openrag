@@ -434,6 +434,40 @@ async def test_a_partition_cancel_goes_through_its_files_in_bounded_batches(post
             assert (row["status"], row["error_code"]) == ("CANCELLED", "deleted")
 
 
+async def test_an_enqueue_into_the_partition_waits_for_a_cancel_batch(postgres_store, submission, monkeypatch):
+    """The partition's row, held FOR UPDATE: no enqueue adds a file between a batch's read and its cancels."""
+    first = await _enqueue(postgres_store, submission, 1)
+    repository = postgres_store.job_repo
+    cancel_file = repository._cancel_file_jobs_on
+    reading, resume = asyncio.Event(), asyncio.Event()
+    batch_connection = None
+
+    async def pause_in_the_batch(connection, *args, **kwargs):
+        nonlocal batch_connection
+        batch_connection = connection
+        reading.set()
+        await resume.wait()
+        return await cancel_file(connection, *args, **kwargs)
+
+    monkeypatch.setattr(repository, "_cancel_file_jobs_on", pause_in_the_batch)
+    cancel = asyncio.create_task(repository.cancel_partition_jobs(PARTITION))
+    enqueue = None
+    try:
+        await asyncio.wait_for(reading.wait(), timeout=5)
+        # Another file: neither its creation lock nor its fence is the batch's.
+        enqueue = asyncio.create_task(_enqueue(postgres_store, submission, 2))
+        await _wait_until_blocked_by(postgres_store, batch_connection)
+        assert not enqueue.done()
+    finally:
+        resume.set()
+
+    assert await asyncio.wait_for(cancel, timeout=5) == 1
+    late = await asyncio.wait_for(enqueue, timeout=5)
+    assert (await _row(postgres_store, first.id))["status"] == "CANCELLED"
+    # Admitted after the batch: the sweeper's repair is for it once the partition is gone.
+    assert (await _row(postgres_store, late.id))["status"] == "QUEUED"
+
+
 async def test_a_partition_cancel_that_fails_keeps_its_earlier_batches_and_a_retry_finishes(
     postgres_store, submission, monkeypatch
 ):
