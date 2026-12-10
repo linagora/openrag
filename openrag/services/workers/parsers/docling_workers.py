@@ -442,11 +442,22 @@ class RayDoclingConversion:
         return [result]
 
 
+def _out_of_memory_message() -> str:
+    limit_mb = load_config().loader.docling_parse_memory_limit_mb
+    if limit_mb > 0:
+        return (
+            "Docling ran out of memory parsing this PDF: the parse exceeded "
+            f"DOCLING_PARSE_MEMORY_LIMIT_MB={limit_mb} MiB. Raise that limit to index this file."
+        )
+    return "Docling ran out of memory parsing this PDF."
+
+
 class DoclingLoader(BasePooledParser):
     """``BasePooledParser`` facade over a Docling conversion.
 
     Materialises ``Document.raw_bytes`` to a temporary file, hands it to its
-    ``DoclingConversion`` (the Ray pool: ``RayDoclingConversion``), and converts
+    ``DoclingConversion`` (the Ray pool, ``RayDoclingConversion``, or the local
+    engine, ``local_docling_engine``), and converts
     the results of its page chunks into a ``ProcessedDocument`` with one
     ``TextBlock`` per page and one ``ImageBlock`` per picture.  Image captioning
     is left to the downstream caption stage: each picture is printed in its
@@ -564,7 +575,12 @@ class DoclingLoader(BasePooledParser):
         )
 
     async def _dispatch(self, file_path: str) -> list[DoclingResult]:
-        return await self._conversion.convert(file_path)
+        try:
+            return await self._conversion.convert(file_path)
+        except MemoryError as exc:
+            # Name the memory failure up front, and the setting that decides it,
+            # so an admin can act from the jobs view.
+            raise MemoryError(_out_of_memory_message()) from exc
 
     @staticmethod
     def _build_text_blocks(

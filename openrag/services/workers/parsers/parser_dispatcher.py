@@ -236,8 +236,12 @@ class ParserDispatcher(DocumentParser):
         from services.workers.parsers.docling_workers import DoclingLoader, RayDoclingConversion
 
         if self._pdf_engines == "local":
-            raise ValueError("Docling has no local engine yet; this process can only convert PDFs with marker")
-        return _create("core.indexing.parsers.pdf.docling", "docling", pool=DoclingLoader(RayDoclingConversion()))
+            from services.workers.parsers.docling_engine import local_docling_engine
+
+            conversion = local_docling_engine(self._config)
+        else:
+            conversion = RayDoclingConversion()
+        return _create("core.indexing.parsers.pdf.docling", "docling", pool=DoclingLoader(conversion))
 
     def _build_local_whisper(self) -> DocumentParser:
         from services.workers.parsers.whisper_workers import LocalWhisperLoader
