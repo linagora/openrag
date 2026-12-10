@@ -15,7 +15,7 @@ from api.dependencies.auth import current_user_or_admin_partitions_list
 from api.routers.user.download import _ObjectResponse, _read
 from api.routers.user.download import router as download_router
 from core.utils import object_keys
-from core.utils.exceptions import ObjectStoreUnavailableError
+from core.utils.exceptions import ObjectNotFoundError, ObjectStoreUnavailableError
 from di.providers import get_conversion_service, get_upload_store
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -231,6 +231,34 @@ async def test_a_store_outage_is_503_not_a_missing_file(store, monkeypatch):
     response = client.get("/static/123")
     # A 404 would tell the client the file is gone.
     assert response.status_code == 503
+    assert "originals" not in response.text
+
+
+@pytest.mark.parametrize(
+    ("error", "status_code"),
+    [
+        pytest.param(ObjectStoreUnavailableError("Object store unavailable: SlowDown."), 503, id="outage"),
+        # Deleted between the lookup and the read.
+        pytest.param(ObjectNotFoundError("No object."), 404, id="gone"),
+    ],
+)
+@pytest.mark.parametrize("asked", [{}, {"Range": "bytes=0-3"}], ids=["whole", "range"])
+async def test_an_object_that_can_t_be_opened_is_an_error_not_an_empty_200(
+    store, monkeypatch, error, status_code, asked
+):
+    source = await _stored(store)
+    client, _ = _client(_chunk(), ["p1"], records={("p1", "f1"): {"source": source, "filename": "a.pdf"}}, store=store)
+
+    # The lookup succeeds; the read fails before any byte.
+    @asynccontextmanager
+    async def unreadable(key, byte_range=None):
+        raise error
+        yield
+
+    monkeypatch.setattr(store, "open_stream", unreadable)
+
+    response = client.get("/static/123", headers=asked)
+    assert response.status_code == status_code
     assert "originals" not in response.text
 
 
