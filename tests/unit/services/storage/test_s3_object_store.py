@@ -14,6 +14,7 @@ import fcntl
 import hashlib
 import os
 import threading
+import tracemalloc
 import uuid
 from pathlib import Path
 
@@ -21,7 +22,7 @@ import boto3
 import botocore.config
 import httpx
 import pytest
-from boto3.exceptions import RetriesExceededError, S3UploadFailedError
+from boto3.exceptions import RetriesExceededError
 from botocore.exceptions import (
     ClientError,
     ConnectionClosedError,
@@ -294,7 +295,7 @@ async def test_a_source_replaced_while_it_is_copied_fails_the_copy(store, s3_cli
     real = store._client.copy
 
     def replaced_first(*args, **kwargs):
-        # Between the HEAD that read the SHA-256 and the copy.
+        # Between the HEAD that read the metadata and ETag, and the copy.
         s3_client.put_object(Bucket=bucket, Key=src, Body=b"new bytes, another size")
         return real(*args, **kwargs)
 
@@ -303,7 +304,7 @@ async def test_a_source_replaced_while_it_is_copied_fails_the_copy(store, s3_cli
     with pytest.raises(ObjectStoreError, match="replaced while it was copied"):
         await store.copy(src, dst)
 
-    # No object whose stored SHA-256 isn't its bytes'.
+    # No object whose metadata isn't its bytes'.
     assert not await store.exists(dst)
 
 
@@ -421,30 +422,6 @@ def test_what_retrying_wont_change_stays_a_plain_object_store_error(error):
 
 def test_a_missing_object_is_still_not_found():
     assert isinstance(s3_object_store._port_error("k", _client_error("NoSuchKey", 404)), ObjectNotFoundError)
-
-
-def _upload_failed(cause: Exception) -> S3UploadFailedError:
-    # As boto3's upload_file raises it: inside the handler of the ClientError.
-    try:
-        raise cause
-    except Exception:
-        try:
-            raise S3UploadFailedError("Failed to upload /tmp/x.pdf to bucket/key: An error occurred")
-        except S3UploadFailedError as wrapped:
-            return wrapped
-
-
-def test_a_multipart_upload_s_outage_is_read_through_boto3_s_wrapper():
-    raised = s3_object_store._port_error("k", _upload_failed(_client_error("SlowDown", 503)))
-
-    assert isinstance(raised, ObjectStoreUnavailableError)
-    assert "/tmp" not in str(raised)
-
-
-def test_a_multipart_upload_s_refusal_stays_a_plain_object_store_error():
-    raised = s3_object_store._port_error("k", _upload_failed(_client_error("AccessDenied", 403)))
-
-    assert type(raised) is ObjectStoreError
 
 
 def test_a_download_that_kept_failing_is_an_outage():
@@ -1111,3 +1088,211 @@ def test_a_forked_child_exiting_leaves_its_parent_s_directory(tmp_path):
         assert not directory.exists()
     finally:
         lock.close()
+
+
+# --- part sizes, and cancels around a multipart upload -------------------------------------
+
+P = MIN_PART_BYTES
+
+
+@pytest.mark.parametrize(
+    ("pieces", "put_objects", "part_sizes"),
+    [
+        pytest.param([], 1, [], id="empty"),
+        pytest.param([0, 0], 1, [], id="empty-chunks"),
+        pytest.param([P], 1, [], id="one-part"),
+        pytest.param([P // 2, 0, P - P // 2], 1, [], id="one-part-in-chunks"),
+        pytest.param([2 * P], 0, [P, P], id="two-parts"),
+        pytest.param([P, 1], 0, [P, 1], id="one-part-and-a-byte"),
+    ],
+)
+async def test_where_a_write_splits_into_parts(store, s3_client, bucket, monkeypatch, pieces, put_objects, part_sizes):
+    key, data = original(), os.urandom(sum(pieces))
+    puts, parts = [], []
+    real_put, real_part = store._client.put_object, store._client.upload_part
+
+    def put(**kwargs):
+        puts.append(len(kwargs["Body"]))
+        return real_put(**kwargs)
+
+    def part(**kwargs):
+        parts.append(len(kwargs["Body"]))
+        return real_part(**kwargs)
+
+    monkeypatch.setattr(store._client, "put_object", put)
+    monkeypatch.setattr(store._client, "upload_part", part)
+
+    async def stream():
+        start = 0
+        for size in pieces:
+            yield data[start : start + size]
+            start += size
+
+    info = await store.put_stream(key, stream())
+
+    assert (len(puts), parts) == (put_objects, part_sizes)
+    assert info.sha256 == hashlib.sha256(data).hexdigest()
+    assert s3_client.get_object(Bucket=bucket, Key=key)["Body"].read() == data
+
+
+def test_a_part_grows_by_the_part_size_every_thousand_parts():
+    base = 8 * 1024 * 1024
+    sizes = [s3_object_store._part_size(base, n) for n in (1, 1000, 1001, 2001, 10_000)]
+
+    assert sizes == [base, base, 2 * base, 3 * base, 10 * base]
+    # S3's 10,000 parts hold 55,000 part sizes: about 430 GiB with 8 MiB parts.
+    assert sum(s3_object_store._part_size(base, n) for n in range(1, 10_001)) == 55_000 * base
+    assert s3_object_store._part_size(1024**3, 10_000) == 5 * 1024**3
+
+
+async def test_parts_grow_as_the_write_goes_on(store, s3_client, bucket, monkeypatch):
+    monkeypatch.setattr(s3_object_store, "_PARTS_PER_STEP", 2)
+    key, data = original(), os.urandom(4 * P + 1)
+    real = store._client.upload_part
+    sizes: list[int] = []
+
+    def part(**kwargs):
+        sizes.append(len(kwargs["Body"]))
+        return real(**kwargs)
+
+    monkeypatch.setattr(store._client, "upload_part", part)
+
+    await store.put_stream(key, chunks(data, size=256 * 1024))
+
+    assert sizes == [P, P, 2 * P, 1]
+    assert s3_client.get_object(Bucket=bucket, Key=key)["Body"].read() == data
+
+
+async def test_a_stream_too_large_for_s3_s_parts_fails_before_the_last(store, s3_client, bucket, monkeypatch):
+    monkeypatch.setattr(s3_object_store, "_MAX_PARTS", 2)
+    fits, too_large = original(), original()
+
+    await store.put_bytes(fits, os.urandom(2 * P))
+    with pytest.raises(ObjectStoreError, match="parts hold"):
+        await store.put_bytes(too_large, os.urandom(2 * P + 1))
+
+    assert await store.exists(fits)
+    assert not await store.exists(too_large)
+    assert s3_client.list_multipart_uploads(Bucket=bucket).get("Uploads", []) == []
+
+
+async def test_a_write_holds_one_part_in_memory(store):
+    async def stream():
+        for _ in range(4 * P // (256 * 1024)):
+            yield os.urandom(256 * 1024)
+
+    tracemalloc.start()
+    try:
+        await store.put_stream(original(), stream())
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    # A part, and the chunk being read: no copy of the part beside it.
+    assert peak < 1.5 * P
+
+
+async def test_a_part_s_refusal_stays_a_plain_object_store_error(store, s3_client, bucket, monkeypatch):
+    def refused(**kwargs):
+        raise _client_error("AccessDenied", 403)
+
+    monkeypatch.setattr(store._client, "upload_part", refused)
+
+    with pytest.raises(ObjectStoreError) as raised:
+        await store.put_bytes(original(), os.urandom(P + 1))
+
+    assert not isinstance(raised.value, ObjectStoreUnavailableError)
+    assert s3_client.list_multipart_uploads(Bucket=bucket).get("Uploads", []) == []
+
+
+async def test_a_cancel_while_s3_opens_the_upload_leaves_nothing(store, s3_client, bucket, monkeypatch):
+    key = original()
+    real = store._client.create_multipart_upload
+    opening, finish = threading.Event(), threading.Event()
+
+    def held(**kwargs):
+        opening.set()
+        finish.wait(10)
+        return real(**kwargs)
+
+    monkeypatch.setattr(store._client, "create_multipart_upload", held)
+
+    task = asyncio.create_task(store.put_bytes(key, os.urandom(P + 1)))
+    try:
+        assert await asyncio.to_thread(opening.wait, 10)
+        task.cancel()
+        await asyncio.sleep(0.05)
+    finally:
+        finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # S3 opened the upload; the caller never had its id, and it is aborted.
+    assert s3_client.list_multipart_uploads(Bucket=bucket).get("Uploads", []) == []
+
+
+async def test_a_cancel_while_a_failed_write_is_aborted_is_raised(store, s3_client, bucket, monkeypatch):
+    key = original()
+    real = store._client.abort_multipart_upload
+    aborting, finish = threading.Event(), threading.Event()
+
+    def held(**kwargs):
+        aborting.set()
+        finish.wait(10)
+        return real(**kwargs)
+
+    monkeypatch.setattr(store._client, "abort_multipart_upload", held)
+
+    # A part goes out, then the stream fails.
+    data = os.urandom(P + 1)
+    task = asyncio.create_task(store.put_stream(key, failing(data, fail_after=len(data))))
+    try:
+        assert await asyncio.to_thread(aborting.wait, 10)
+        task.cancel()
+        await asyncio.sleep(0.05)
+    finally:
+        finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert task.cancelled()
+    assert s3_client.list_multipart_uploads(Bucket=bucket).get("Uploads", []) == []
+
+
+async def test_a_cancelled_local_copy_stays_cancelled_when_its_removal_fails(store, temp_gauge, monkeypatch):
+    key = original()
+    await store.put_bytes(key, b"abc")
+    entered = asyncio.Event()
+
+    def refused(path):
+        raise PermissionError(13, "Permission denied")
+
+    async def copy():
+        async with store.local_copy(key):
+            monkeypatch.setattr(s3_object_store, "_remove", refused)
+            entered.set()
+            await asyncio.sleep(10)
+
+    task = asyncio.create_task(copy())
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # The file stayed, and so did its bytes on the gauge.
+    assert len(local_files(store)) == 1
+    assert temp_gauge[-1] == 3
+
+
+async def test_a_local_copy_whose_removal_fails_is_an_error(store, temp_gauge, monkeypatch):
+    key = original()
+    await store.put_bytes(key, b"abc")
+
+    def refused(path):
+        raise PermissionError(13, "Permission denied")
+
+    with pytest.raises(ObjectStoreError, match="Local disk error"):
+        async with store.local_copy(key):
+            monkeypatch.setattr(s3_object_store, "_remove", refused)
+
+    assert temp_gauge[-1] == 3

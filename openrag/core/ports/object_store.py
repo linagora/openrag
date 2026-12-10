@@ -84,9 +84,9 @@ from core.utils.object_keys import ORIGINALS, parse_key, validate_key
 logger = get_logger()
 
 # S3 keeps 2 KiB of user metadata, and its headers are ASCII: the S3 adapter
-# percent-encodes values, which can triple them, and adds its own entries
-# (the SHA-256, under the reserved prefix). 640 UTF-8 bytes, tripled, still
-# leave room for those.
+# percent-encodes values, which can triple them. 640 UTF-8 bytes, tripled,
+# leave room for the names, and for entries an adapter would add under the
+# reserved prefix.
 MAX_METADATA_BYTES = 640
 RESERVED_METADATA_PREFIX = "openrag-"
 _METADATA_KEY_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")

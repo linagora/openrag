@@ -63,7 +63,7 @@ from urllib.parse import quote, unquote
 
 import boto3
 import botocore.config
-from boto3.exceptions import Boto3Error, RetriesExceededError, S3UploadFailedError
+from boto3.exceptions import Boto3Error, RetriesExceededError
 from boto3.s3.transfer import TransferConfig
 from botocore.exceptions import (
     BotoCoreError,
@@ -110,6 +110,12 @@ logger = get_logger()
 _T = TypeVar("_T")
 
 MIN_PART_BYTES = 5 * 1024 * 1024
+# S3 takes at most 10,000 parts in an upload, each at most 5 GiB. A part is
+# one more part size every 1,000 parts, so the 10,000 hold 55,000 part sizes
+# (about 430 GiB with 8 MiB parts) while an ordinary write keeps small parts.
+_MAX_PARTS = 10_000
+_MAX_PART_BYTES = 5 * 1024 * 1024 * 1024
+_PARTS_PER_STEP = 1_000
 # DeleteObjects takes at most this many keys per call.
 DELETE_BATCH = 1000
 _NOT_FOUND_CODES = frozenset({"404", "NoSuchKey", "NotFound"})
@@ -165,6 +171,7 @@ class S3StoreSettings:
     # Botocore's adaptive retry mode, this many attempts in all.
     max_attempts: int = 5
     # Multipart part size, and the size above which a write is a multipart upload.
+    # A write's parts grow by this size every 1,000 parts (S3 takes 10,000).
     part_size: int = 8 * 1024 * 1024
     # Where local copies go; the system's by default.
     temp_dir: Path | None = None
@@ -282,13 +289,16 @@ class S3ObjectStore(ObjectStore):
         The SHA-256 is computed on the way and returned, not stored: S3 fixes
         an object's metadata when its upload starts, before the stream is read
         (decision D20 in ``docs/indexing_refactor_decisions.md``). At most one
-        part is held in memory; nothing goes to disk.
+        part is held in memory; nothing goes to disk. Parts grow every 1,000
+        parts, and a stream too large for S3's 10,000 fails before the last.
         """
         validate_key(key)
         checked = validate_metadata(metadata)
         await self._check_nesting(key)
         extra = {"Metadata": _stored_metadata(checked), "ContentType": _content_type(key)}
-        part_size = self._settings.part_size
+        base = self._settings.part_size
+        # The part the buffer fills, and its size.
+        number, part_size = 1, base
         hasher = hashlib.sha256()
         size = 0
         buffer = bytearray()
@@ -301,20 +311,30 @@ class S3ObjectStore(ObjectStore):
                 while rest:
                     if len(buffer) == part_size:
                         # A full part, and more bytes to come: it goes out.
+                        if number == _MAX_PARTS:
+                            raise ObjectStoreError(
+                                f"{key!r} is larger than an S3 upload's {_MAX_PARTS} parts hold.", key=key
+                            )
                         if upload is None:
                             upload = await self._start_multipart(key, extra)
-                        await self._send_part(key, upload, bytes(buffer))
-                        buffer.clear()
+                        # Sent as is, then dropped: one part in memory, not a copy beside it.
+                        await self._send_part(key, upload, buffer)
+                        buffer = bytearray()
+                        number += 1
+                        part_size = _part_size(base, number)
                     room = part_size - len(buffer)
                     buffer += rest[:room]
                     rest = rest[room:]
-        except BaseException:
+        except BaseException as exc:
             if upload is not None:
-                await self._abort_multipart(key, upload)
+                cancelled = await self._abort_multipart(key, upload)
+                # A cancel while the abort ran wins over the stream's error.
+                if cancelled is not None and not isinstance(exc, asyncio.CancelledError):
+                    raise cancelled from None
             raise
         # The stream is read: from here the write completes, even if the
         # caller is cancelled, and the cancel is raised once it has.
-        finish = asyncio.ensure_future(self._finish_put(key, bytes(buffer), upload, extra))
+        finish = asyncio.ensure_future(self._finish_put(key, buffer, upload, extra))
         cancelled = await wait_out(finish)
         if cancelled is not None:
             if not finish.cancelled() and (error := finish.exception()) is not None:
@@ -426,8 +446,15 @@ class S3ObjectStore(ObjectStore):
         _temp_bytes_changed(size)
         try:
             yield target
-        finally:
-            await self._release_temp(key, target, size)
+        except BaseException:
+            # The body's error, a cancel among them, is the one raised: a
+            # failed removal is only logged, its bytes still counted.
+            try:
+                await self._release_temp(key, target, size)
+            except ObjectStoreError as error:
+                logger.bind(key=key, error=str(error)).warning("Could not remove a local copy.")
+            raise
+        await self._release_temp(key, target, size)
 
     async def stat(self, key: str) -> ObjectInfo:
         validate_key(key)
@@ -475,10 +502,17 @@ class S3ObjectStore(ObjectStore):
     # --- helpers, on the event loop -----------------------------------------------
 
     async def _start_multipart(self, key: str, extra: Mapping[str, Any]) -> _Multipart:
-        response = await self._call(key, self._client.create_multipart_upload, Bucket=self._bucket, Key=key, **extra)
+        # A cancel while S3 opens the upload: the caller never learns its id,
+        # so the abort is the thread's to send.
+        def abort(response: dict[str, Any]) -> None:
+            self._client.abort_multipart_upload(Bucket=self._bucket, Key=key, UploadId=response["UploadId"])
+
+        response = await self._call(
+            key, self._client.create_multipart_upload, Bucket=self._bucket, Key=key, release=abort, **extra
+        )
         return _Multipart(response["UploadId"])
 
-    async def _send_part(self, key: str, upload: _Multipart, data: bytes) -> None:
+    async def _send_part(self, key: str, upload: _Multipart, data: bytes | bytearray) -> None:
         number = len(upload.parts) + 1
         response = await self._call(
             key,
@@ -492,7 +526,9 @@ class S3ObjectStore(ObjectStore):
         )
         upload.parts.append({"ETag": response["ETag"], "PartNumber": number})
 
-    async def _finish_put(self, key: str, tail: bytes, upload: _Multipart | None, extra: Mapping[str, Any]) -> None:
+    async def _finish_put(
+        self, key: str, tail: bytes | bytearray, upload: _Multipart | None, extra: Mapping[str, Any]
+    ) -> None:
         """Send what the stream left: the whole object, or the last part and the completion."""
         if upload is None:
             await self._call(
@@ -509,23 +545,27 @@ class S3ObjectStore(ObjectStore):
                 UploadId=upload.upload_id,
                 MultipartUpload={"Parts": upload.parts},
             )
-        except BaseException:
-            await self._abort_multipart(key, upload)
+        except BaseException as exc:
+            cancelled = await self._abort_multipart(key, upload)
+            if cancelled is not None and not isinstance(exc, asyncio.CancelledError):
+                raise cancelled from None
             raise
 
-    async def _abort_multipart(self, key: str, upload: _Multipart) -> None:
+    async def _abort_multipart(self, key: str, upload: _Multipart) -> asyncio.CancelledError | None:
         """Drop the parts sent, even if the caller is cancelled meanwhile; a failure is only logged.
 
-        A part left by a refused abort is the bucket's lifecycle rule to remove.
+        Returns the cancel received meanwhile, for the caller to raise. A part
+        left by a refused abort is the bucket's lifecycle rule to remove.
         """
         abort = asyncio.ensure_future(
             self._call(
                 key, self._client.abort_multipart_upload, Bucket=self._bucket, Key=key, UploadId=upload.upload_id
             )
         )
-        await wait_out(abort)
+        cancelled = await wait_out(abort)
         if not abort.cancelled() and (error := abort.exception()) is not None:
             logger.bind(key=key, error=str(error)).warning("Could not abort a multipart upload.")
+        return cancelled
 
     async def _release_temp(self, key: str, path: Path, size: int) -> None:
         """Remove a local copy, and take its bytes off the gauge once it's gone, even if cancelled meanwhile."""
@@ -676,13 +716,11 @@ def _port_error(key: str, exc: ClientError | BotoCoreError | Boto3Error | S3Down
     An outage (unreachable endpoint, timeout, 5xx answer, throttling) is an
     ``ObjectStoreUnavailableError``, a 503 a job is retried on. Anything else,
     a refused credential or a missing bucket, is a plain ``ObjectStoreError``.
-    boto3's managed transfers wrap what failed: an upload's ``ClientError`` in
-    ``S3UploadFailedError``, a download's dropped connections, once retried,
-    in ``RetriesExceededError``.
+    boto3's managed download wraps what failed: a ``ClientError`` in
+    ``S3DownloadFailedError``, dropped connections, once retried, in
+    ``RetriesExceededError``.
     """
-    if isinstance(exc, S3UploadFailedError | S3DownloadFailedError) and isinstance(
-        exc.__context__, ClientError | BotoCoreError
-    ):
+    if isinstance(exc, S3DownloadFailedError) and isinstance(exc.__context__, ClientError | BotoCoreError):
         # A download's: the object changed between its HEAD and a ranged GET (412).
         exc = exc.__context__
     if isinstance(exc, RetriesExceededError):
@@ -714,8 +752,6 @@ def _is_unavailable_status(status: object) -> bool:
 
 def _error_code(exc: BaseException | None) -> str | None:
     """The S3 error code of a ``ClientError`` (its HTTP status when it has none), else ``None``."""
-    if isinstance(exc, S3UploadFailedError):
-        exc = exc.__context__
     if not isinstance(exc, ClientError):
         return None
     status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
@@ -724,9 +760,12 @@ def _error_code(exc: BaseException | None) -> str | None:
 
 def _is_bare_not_found(exc: BaseException) -> bool:
     """A 404 without an error code: the answer to a HEAD, for a missing key or bucket."""
-    if isinstance(exc, S3UploadFailedError):
-        exc = exc.__context__
     return isinstance(exc, ClientError) and str(exc.response.get("Error", {}).get("Code")) in _BARE_NOT_FOUND_CODES
+
+
+def _part_size(base: int, number: int) -> int:
+    """The size of part ``number`` (from 1): one more ``base`` every 1,000 parts, at most S3's 5 GiB."""
+    return min(base * (1 + (number - 1) // _PARTS_PER_STEP), _MAX_PART_BYTES)
 
 
 def _stored_metadata(metadata: Mapping[str, str]) -> dict[str, str]:
