@@ -25,10 +25,11 @@ the default of 16, a chunk whose pages are all A2 or smaller is untouched. See
 `env_vars.md`.
 
 This release moves the indexer actors to a new generation, `v26`: the pipeline
-now tells the parser whether to extract images, which an older worker never does.
+now tells the parser whether to extract images, which an older worker never does,
+and workers read uploads from the store `UPLOAD_STORE` picks.
 With Ray inside the OpenRAG pod or container, the default, the upgrade restarts
-Ray and both the indexer workers and the detached `MarkerPool` actor are
-replaced, so nothing more is needed. On a shared Ray cluster (`ray.enabled:
+Ray and the indexer workers and the parser pools are replaced, so nothing more
+is needed. On a shared Ray cluster (`ray.enabled:
 true`, or an external cluster), the previous release's indexer workers keep
 running: stop traffic and wait until no indexing task is active before the
 first replica of this release starts, as in

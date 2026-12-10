@@ -418,3 +418,9 @@ async def test_in_a_bucket_an_object_named_by_its_old_path_is_referenced(memory_
         False,
         True,
     ]
+
+
+async def test_a_data_dir_that_doesnt_exist_fails_the_scan(tmp_path):
+    # Another DATA_DIR than the API's: an error, not "no orphans".
+    with pytest.raises(FileNotFoundError, match="DATA_DIR"):
+        _ = [e async for e in scan_orphan_originals(FakeDocumentRepo(), tmp_path / "missing", min_age_seconds=DAY)]

@@ -39,6 +39,7 @@ Four rules keep the delete safe:
 
 from __future__ import annotations
 
+import asyncio
 import math
 import os
 import re
@@ -101,6 +102,11 @@ async def scan_orphan_originals(
     if not isinstance(store, ObjectStore):
         store = FsObjectStore(store)
     location = _location(store)
+    root = getattr(getattr(store, "inner", store), "root", None)
+    if root is not None and not await asyncio.to_thread(os.path.isdir, root):
+        # Most likely another DATA_DIR than the API's (a relative one resolved
+        # elsewhere): an error, not a scan that finds nothing.
+        raise FileNotFoundError(f"{root} is not a directory: run this with the API's DATA_DIR.")
     cutoff = (time.time() if now is None else now) - min_age_seconds
     uploads, young = await _uploads_by_age(store, cutoff)
 

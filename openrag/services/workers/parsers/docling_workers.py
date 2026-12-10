@@ -320,9 +320,8 @@ class DoclingWorker:
     async def convert(self, file: PooledFile | str, page_range: tuple[int, int] | None = None) -> ConversionResult:
         """Convert the PDF, only pages ``page_range`` (1-based, inclusive) when given.
 
-        Read from the store on this actor's node. ``page_range`` is optional so
-        a pool from the previous release, which does not pass it, can still
-        call a worker it created.
+        Read from the store on this actor's node, from the upload's key when
+        ``file`` carries one.
         """
         async with local_path(file) as file_path:
             with torch.no_grad():
@@ -414,7 +413,7 @@ class RayDoclingConversion:
         """Look up the named ``DoclingPool`` actor; call once per dispatch.
 
         Never cached: this conversion lives as long as its indexer worker, and
-        ``POST /actors/DoclingPool/restart`` replaces the pool with a new actor,
+        ``POST /actors/DoclingPool-v2/restart`` replaces the pool with a new actor,
         so a cached handle would keep dispatching to the killed one. Store the
         result before calling a method on it: Ray's ``ActorMethod`` holds its
         handle weakly, so ``self._pool().process_pdf.remote()`` raises

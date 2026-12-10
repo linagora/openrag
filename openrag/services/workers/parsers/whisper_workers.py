@@ -305,7 +305,7 @@ class LocalWhisperLoader(BasePooledParser):
         """Look up the named ``WhisperPool`` actor; call once per dispatch.
 
         Never cached: this loader lives as long as its indexer worker, and
-        ``POST /actors/WhisperPool/restart`` replaces the pool with a new actor,
+        ``POST /actors/WhisperPool-v2/restart`` replaces the pool with a new actor,
         so a cached handle would keep dispatching to the killed one. Store the
         result before calling a method on it: Ray's ``ActorMethod`` holds its
         handle weakly, so ``self._pool().transcribe.remote()`` raises
