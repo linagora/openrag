@@ -211,14 +211,62 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Rejected:** the filename as object metadata.
 - **Impact:** a bucket listing alone shows no names: the key holds the partition and file id (base64), the catalog the rest.
 
-## D18. The claim-latency gate is measured at the final 3b head
+## D18. Partition fairness, and the claim-latency gate measured at the final 3b head
 
-**#1431**, `claim_jobs` (#1539). Status: taken, decided 2026-12-03 in the review of #1539. It replaces this PR's first gate, confirmed by Hedi on 2026-12-02.
+**#1431**, `claim_jobs` (#1539, then #1540, 3b-2). Status: the gate taken in the review of #1539 (2026-12-03), replacing that PR's first gate (confirmed by Hedi on 2026-12-02); the partition fairness confirmed by Hedi, 2026-12-04.
 
-- **Decision:** one claimer, p95 under 20 ms with 10k and with 100k queued jobs. 50 claimers starting together: no job claimed twice, no deadlock, and p95 under 250 ms as a regression bound. Both measured with claims of 1 and of 4, at the final head of 3b (after #1540), whose claim is fair per partition instead of this PR's per user.
-- **Why:** 50 claimers spend their time skipping jobs another claimer has just locked, the same at 10k as at 100k queued, and each claim hands out a file whose parse takes seconds or minutes, so that time costs no throughput. A measurement of this PR's per-user claim says nothing about the claim 3b ships.
-- **Rejected:** p95 under 20 ms for 50 claimers, this PR's first gate. With 100k queued jobs, 200 users and 300 running, the best back-to-back run of the per-user claim measured 177.7 ms at p95, and an instrumented run 16.5 ms with 0–2 s of think time, with no duplicate claims. Also rejected: keeping the per-user claim's measurements.
-- **Impact:** this PR isn't gated on latency. #1540 runs the benchmark and records it here.
+- **Decision:** claim order is fair per `(lane, partition)`, not per uploader. Running jobs and the least-recently-served turn are counted within that key; a batch spreads its jobs across partitions before taking a second job from one partition. The gate: one claimer, p95 under 20 ms with 10k and with 100k queued jobs. 50 claimers starting together: no job claimed twice, no deadlock, and p95 under 250 ms as a regression bound. Both measured with claims of 1 and of 4, at the final head of 3b (after #1540), whose claim is fair per partition instead of #1539's per user.
+- **Why:** a single account can submit many partitions, so user fairness does not protect the actual workload boundary. The `claimed_at` turn and partition indexes are supplied by the additive 3b-2 migration. Measurements are only meaningful at the final 3b head and must record corpus size, claim limit, concurrency, think time, PostgreSQL version, and window sizes. 50 claimers spend their time skipping jobs another claimer has just locked, the same at 10k as at 100k queued, and each claim hands out a file whose parse takes seconds or minutes, so that time costs no throughput. A measurement of #1539's per-user claim says nothing about the claim 3b ships.
+- **Rejected:** restoring per-user claim order and retaining stale measurements from the pre-partition algorithm; p95 under 20 ms for 50 claimers, #1539's first gate. With 100k queued jobs, 200 users and 300 running, the best back-to-back run of the per-user claim measured 177.7 ms at p95, and an instrumented run 16.5 ms with 0–2 s of think time, with no duplicate claims. Also rejected: keeping the per-user claim's measurements.
+- **Impact:** #1539 isn't gated on latency; #1540 runs the benchmark at the final 3b head and records it below.
+
+**Measured 2026-12-07, at the final integrated 3b head** (`4528bc727`, the adapter audit on #1560 on #1540; the claim's code is #1540's), with `tests/load/claim_benchmark.py`: PostgreSQL 15.19, 200 partitions, 300 running jobs, 2000 settled claims (so partitions have turns), 300 timed claims for one claimer after 20 warm-up claims, 20 claims per claimer process for 50 processes starting together. Every claimed job is put back in the queue after its claim, outside the timed call.
+
+| Queued | Claim of | Claimers | Think time | p50 | p95 | p99 | Duplicates | Errors | Target | Met |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 10k | 1 | 1 | none | 12.34 ms | 14.61 ms | 20.91 ms | 0 | 0 | < 20 ms | yes |
+| 10k | 1 | 50 | none | 44.58 ms | 141.11 ms | 213.96 ms | 0 | 0 | < 250 ms | yes |
+| 10k | 1 | 50 | 0-2 s | 29.37 ms | 53.19 ms | 190.99 ms | 0 | 0 | < 250 ms | yes |
+| 10k | 4 | 1 | none | 17.94 ms | 28.41 ms | 37.95 ms | 0 | 0 | < 20 ms | **no** |
+| 10k | 4 | 50 | none | 181.18 ms | 366.36 ms | 480.97 ms | 0 | 0 | < 250 ms | **no** |
+| 10k | 4 | 50 | 0-2 s | 42.73 ms | 112.87 ms | 449.49 ms | 0 | 0 | < 250 ms | yes |
+| 100k | 1 | 1 | none | 11.39 ms | 21.47 ms | 25.33 ms | 0 | 0 | < 20 ms | **no** |
+| 100k | 1 | 50 | none | 40.0 ms | 139.98 ms | 233.91 ms | 0 | 0 | < 250 ms | yes |
+| 100k | 1 | 50 | 0-2 s | 26.24 ms | 48.54 ms | 177.49 ms | 0 | 0 | < 250 ms | yes |
+| 100k | 4 | 1 | none | 17.84 ms | 28.63 ms | 34.18 ms | 0 | 0 | < 20 ms | **no** |
+| 100k | 4 | 50 | none | 187.24 ms | 387.2 ms | 462.09 ms | 0 | 0 | < 250 ms | **no** |
+| 100k | 4 | 50 | 0-2 s | 36.2 ms | 89.28 ms | 400.79 ms | 0 | 0 | < 250 ms | yes |
+
+- **No job was claimed twice and no claim failed** in any run: the correctness half of the gate holds.
+- **Claims of 1 meet the latency targets**, except one claimer at 100k: 21.5 ms at p95, 18.4 ms in the previous full run at the same commit. That is borderline, not a clear pass.
+- **Claims of 4 miss the latency targets** back to back: about 28 ms at p95 for one claimer, about 370 ms for 50. Each claimed job costs about five round trips (its fence's creation, the claim statement, the partition's lock), so a claim of 4 costs about four times a claim of 1. With a 0-2 s think time, 50 claimers of 4 stay under 250 ms.
+- **Open, required for 3b's completion:** bring claims of 4 under the targets, or confirm that claims of 4 are judged with think time, as a worker fills its free slots. The likely fix is claiming the chosen candidates in one statement instead of one per job.
+
+**Measured 2026-12-09, after two changes to the claim** (#1540), same benchmark and conditions as above unless said:
+
+- **What changed in the claim:** the partitions of a read's candidates are locked in one statement (the same `FOR KEY SHARE SKIP LOCKED`), not one per candidate tried; and a refill reads 64 candidates instead of 16 (the first read stays at 16). The claim statement, the fence's creation and the order are unchanged. In a burst of 50 claimers of 4, with fences as enqueue leaves them, a claim went from about 127 statements to about 70 (partition locks from 53 to 2, candidate reads from 4.3 to 2.2); without fences, from about 219 to about 157. They all chase the same first candidates, so most of what is left, about 60 claim attempts per claim, is jobs another claimer has just taken.
+- **What changed in the benchmark, which makes the one-claimer rows above not comparable:** each queued job now holds its fence, as enqueue leaves it (`--fences enqueue`, the default). The runs above seeded none, so every claim created its fence first, the path of a replacement whose fence was released; `--fences none` keeps that measure. The seed ends with `VACUUM ANALYZE`: its deletes left the previous seed's 100k rows dead, and claims read past them until autovacuum ran (p50 22 ms before, 14 ms after, at 100k). Claimed jobs get their fence back by its key, not by `holder_id`, which has no index: a scan of 100k fences after every claim loaded the database being measured.
+
+| Queued | Claim of | Claimers | Think time | p50 | p95 | p99 | Duplicates | Errors | Target | Met |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 10k | 1 | 1 | none | 8.79 ms | 19.04 ms | 22.49 ms | 0 | 0 | < 20 ms | yes |
+| 10k | 1 | 50 | none | 29.32 ms | 92.51 ms | 176.11 ms | 0 | 0 | < 250 ms | yes |
+| 10k | 1 | 50 | 0-2 s | 24.01 ms | 40.17 ms | 179.13 ms | 0 | 0 | < 250 ms | yes |
+| 10k | 4 | 1 | none | 12.22 ms | 20.62 ms | 25.46 ms | 0 | 0 | < 20 ms | **no** |
+| 10k | 4 | 50 | none | 79.32 ms | 177.58 ms | 274.93 ms | 0 | 0 | < 250 ms | yes |
+| 10k | 4 | 50 | 0-2 s | 32.44 ms | 78.97 ms | 267.22 ms | 0 | 0 | < 250 ms | yes |
+| 100k | 1 | 1 | none | 11.24 ms | 18.04 ms | 26.46 ms | 0 | 0 | < 20 ms | yes |
+| 100k | 1 | 50 | none | 31.4 ms | 103.4 ms | 175.65 ms | 0 | 0 | < 250 ms | yes |
+| 100k | 1 | 50 | 0-2 s | 28.29 ms | 52.55 ms | 165.54 ms | 0 | 0 | < 250 ms | yes |
+| 100k | 4 | 1 | none | 13.76 ms | 14.77 ms | 19.57 ms | 0 | 0 | < 20 ms | yes |
+| 100k | 4 | 50 | none | 81.43 ms | 175.7 ms | 278.03 ms | 0 | 0 | < 250 ms | yes |
+| 100k | 4 | 50 | 0-2 s | 33.68 ms | 68.37 ms | 271.48 ms | 0 | 0 | < 250 ms | yes |
+
+- **50 claimers meet the target** for claims of 1 and of 4, at both sizes: 176-178 ms at p95 for claims of 4, against 366-387 ms before. No job was claimed twice and no claim failed, here and in 20 consecutive runs of the 20-worker claim tests (R1).
+- **One claimer meets it except claims of 4 at 10k**, 20.62 ms at p95 for a p50 of 12.22 ms. These runs were on a shared host (load average 3 to 6): the candidate read, with the same plan, took from 7 to 19 ms across runs. **Open:** confirm the one-claimer rows on a dedicated machine (`CLAIM_BENCH_DSN=... pytest tests/load/test_claim_benchmark.py`).
+- **Without fences** (`--fences none`, every claim creates its fence): one claimer meets the target in every row (p95 17.4 to 19.95 ms), 50 claimers of 1 too (117-119 ms); 50 claimers of 4 are just over, 257-263 ms at p95.
+- **The cost grows with the partitions that have queued jobs**, not with the queued jobs: the candidate read visits each such partition (its next jobs, running count and turn). One claimer, claims of 4, 100k queued: the read takes about 7 ms at 50 or 200 partitions, 33 ms at 1000, 94 ms at 3000. Past a few thousand partitions with queued jobs at once, the claim needs a per-partition queue state it can read in order instead; not in 3b.
+- **A refill works from one read.** Its running counts are those of that read; jobs other claimers take meanwhile count from the next read, the next claim at the latest. This can't claim a job twice (the claim statement locks the row and checks it is still queued), but in a burst it can add a job to a partition that just got busier, for the rest of one claim. It was the same with 16 rows; 64 lets a claim go a few more candidates on the same read.
 
 ## D19. `file_url` only for an original `/static` serves
 
@@ -229,7 +277,16 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Rejected:** the key the chunk names, without I/O (both cases above); a link only for an `originals/` or `legacy/` key (older spreadsheets would lose theirs, and a kept key can still be gone).
 - **Impact:** one catalog read and one existence check per distinct file of an answer, which can hold its first token back by at most 1 s per source list. `PrepareSources` is async. Chainlit shows the passage of a source without a link, through `chunk_url`, instead of leaving it out.
 
-## D20. An S3 write streams its parts; the object keeps no SHA-256
+## D20. A delete of a committed job's file ends the job `CANCELLED`
+
+**#1431**, `fail_job`, `give_back_job`, `settle_job` and the sweeper's reclaim (#1540, 3b-2, review of #1540). Status: taken.
+
+- **Decision:** a job whose catalog commit happened ends `COMPLETED` whatever fails after it, except when a delete holds its file's fence. Then each path that would put it back in the queue (a failure, a shutdown's give-back, an expired lease) and a worker's cancelled settle end it `CANCELLED` with `deleted` instead, and record its vector removal, as the delete does for a committed job still waiting in the queue (#1560). Without a delete, a cancel after the commit stays a no-op, and `settle_job` answers the worker `committed`, not `stale`: it still owns the job and finishes it.
+- **Why:** only a delete flags a committed job: a cancel leaves one alone, and the catalog commit refuses a flagged job. Put back in the queue with the flag cleared, the job would be claimed once the delete removed the catalog row, no longer find its commit, and index the deleted file again from scratch.
+- **Rejected:** keeping the flag on the requeued job (no claim takes a flagged job, so it would stay `QUEUED` for good), and letting it complete (the file is gone, and a `success` callback would announce it).
+- **Impact:** a committed job can now end `CANCELLED`, never `FAILED`. The delete removes the file's chunks; the job's own go through its recorded removal too.
+
+## D21. An S3 write streams its parts; the object keeps no SHA-256
 
 **#1429**, `S3ObjectStore.put_stream` (`services/storage/s3_object_store.py`). Status: taken.
 

@@ -143,7 +143,7 @@ async def test_the_metadata_is_stored_without_a_sha256(store, s3_client, bucket)
     head = s3_client.head_object(Bucket=bucket, Key=key)
 
     # Percent-encoded: S3 sends metadata as ASCII headers. No SHA-256: it is
-    # known only once the stream is read, after S3 fixed the metadata (D20).
+    # known only once the stream is read, after S3 fixed the metadata (D21).
     assert head["Metadata"] == {"filename": "rapport%20%C3%A9t%C3%A9.pdf"}
     assert head["ContentType"] == "application/pdf"
     assert info.sha256 == hashlib.sha256(b"%PDF").hexdigest()

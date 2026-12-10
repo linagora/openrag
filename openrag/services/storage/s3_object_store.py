@@ -14,7 +14,7 @@ completes, and it is aborted if the write fails or is cancelled before the
 stream ends: a reader sees the object whole, with its metadata, or not at all.
 The SHA-256 is computed on the way and returned, but not kept on the object:
 S3 fixes an object's metadata when its upload starts, before the stream is
-read, so ``stat`` gives ``sha256=None`` (decision D20 in
+read, so ``stat`` gives ``sha256=None`` (decision D21 in
 ``docs/indexing_refactor_decisions.md``). Metadata values are percent-encoded,
 since S3 sends metadata as ASCII headers.
 
@@ -288,7 +288,7 @@ class S3ObjectStore(ObjectStore):
 
         The SHA-256 is computed on the way and returned, not stored: S3 fixes
         an object's metadata when its upload starts, before the stream is read
-        (decision D20 in ``docs/indexing_refactor_decisions.md``). At most one
+        (decision D21 in ``docs/indexing_refactor_decisions.md``). At most one
         part is held in memory; nothing goes to disk. Parts grow every 1,000
         parts, and a stream too large for S3's 10,000 fails before the last.
         """
@@ -375,7 +375,7 @@ class S3ObjectStore(ObjectStore):
             if _error_code(exc.__cause__) not in {"PreconditionFailed", "412"}:
                 raise
             raise ObjectStoreError(f"{src!r} was replaced while it was copied.", key=src) from exc
-        # The SHA-256 isn't kept on S3 objects (D20): a copy's is unknown too.
+        # The SHA-256 isn't kept on S3 objects (D21): a copy's is unknown too.
         return ObjectInfo(
             key=dst, size=head["ContentLength"], sha256=None, metadata=MappingProxyType(_read_metadata(stored))
         )
@@ -459,7 +459,7 @@ class S3ObjectStore(ObjectStore):
     async def stat(self, key: str) -> ObjectInfo:
         validate_key(key)
         head = await self._call(key, self._client.head_object, Bucket=self._bucket, Key=key)
-        # No SHA-256: S3 objects don't keep it (D20).
+        # No SHA-256: S3 objects don't keep it (D21).
         metadata = _read_metadata(head.get("Metadata") or {})
         return ObjectInfo(key=key, size=head["ContentLength"], sha256=None, metadata=MappingProxyType(metadata))
 
