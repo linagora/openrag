@@ -229,6 +229,23 @@ async def test_settle_cancelled_clears_the_callback_token(postgres_store, submis
     assert await _reservations(postgres_store, job.user_id) == 0
 
 
+async def test_a_retried_enqueue_of_a_cancelled_job_gets_its_record(postgres_store, submission, callback_key):
+    """A cancelled job's token goes with ``callback_done``, so the same submission still matches it."""
+    job = await _enqueue(postgres_store, submission, callback=True)
+    [running] = await _claim(postgres_store)
+    await postgres_store.pool.execute("UPDATE jobs SET cancel_requested = true WHERE id = $1", job.id)
+    assert (
+        await postgres_store.job_repo.settle_job(
+            job_id=job.id, attempt=running.attempt, owner="worker-a", status=DocumentStatus.CANCELLED
+        )
+        == "settled"
+    )
+
+    retried = await _enqueue(postgres_store, submission, callback=True)
+
+    assert retried.id == job.id and retried.status == DocumentStatus.CANCELLED
+
+
 async def test_settle_job_refuses_a_failure(postgres_store, submission):
     with pytest.raises(ValueError, match="fail_job"):
         await postgres_store.job_repo.settle_job(job_id="x", attempt=1, owner="w", status=DocumentStatus.FAILED)
