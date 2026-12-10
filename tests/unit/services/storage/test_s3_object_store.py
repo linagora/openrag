@@ -1296,3 +1296,58 @@ async def test_a_local_copy_whose_removal_fails_is_an_error(store, temp_gauge, m
             monkeypatch.setattr(s3_object_store, "_remove", refused)
 
     assert temp_gauge[-1] == 3
+
+
+@pytest.mark.parametrize(
+    ("method", "transfer"),
+    [
+        pytest.param("put_object", True, id="small-write"),
+        pytest.param("upload_part", True, id="part"),
+        pytest.param("copy", True, id="copy"),
+        pytest.param("download_file", True, id="download"),
+        pytest.param("create_multipart_upload", False, id="open-upload"),
+        pytest.param("complete_multipart_upload", False, id="complete-upload"),
+        pytest.param("head_object", False, id="head"),
+    ],
+)
+async def test_each_call_runs_on_its_pool(store, monkeypatch, method, transfer):
+    threads: list[str] = []
+    real = getattr(store._client, method)
+
+    def watched(*args, **kwargs):
+        threads.append(threading.current_thread().name)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(store._client, method, watched)
+    src = original()
+    await store.put_bytes(src, b"x")
+    await store.put_bytes(original(), os.urandom(P + 1))
+    await store.copy(src, original())
+    async with store.local_copy(src):
+        pass
+
+    assert threads
+    # Whole-object transfers on their own pool, short calls on the other.
+    assert {name.startswith("s3-object-store-transfer") for name in threads} == {transfer}
+
+
+@pytest.mark.parametrize("failing_call", ["upload_part", "complete_multipart_upload"])
+async def test_a_write_that_fails_once_the_stream_is_read_leaves_no_parts(
+    store, s3_client, bucket, monkeypatch, failing_call
+):
+    key = original()
+    real = getattr(store._client, failing_call)
+
+    def last_fails(**kwargs):
+        # The last part (part 2), or the completion.
+        if failing_call == "complete_multipart_upload" or kwargs["PartNumber"] == 2:
+            raise _client_error("AccessDenied", 403)
+        return real(**kwargs)
+
+    monkeypatch.setattr(store._client, failing_call, last_fails)
+
+    with pytest.raises(ObjectStoreError):
+        await store.put_bytes(key, os.urandom(P + 1))
+
+    assert not await store.exists(key)
+    assert s3_client.list_multipart_uploads(Bucket=bucket).get("Uploads", []) == []
