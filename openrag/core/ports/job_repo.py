@@ -221,7 +221,12 @@ class JobRepository(ABC):
 
     @abstractmethod
     async def cancel_partition_jobs(self, partition: str, *, reason: str = "deleted") -> int:
-        """``cancel_file_jobs`` for every file of a partition being deleted (T13)."""
+        """``cancel_file_jobs`` for every file of a partition being deleted (T13).
+
+        In batches of files, each its own transaction with the partition's row
+        locked: a failure leaves the earlier batches cancelled, and a retry
+        goes on from there.
+        """
 
     @abstractmethod
     async def sweep_queue(self, *, batch_size: int = 100, retention_days: int = 30) -> QueueSweepResult:
