@@ -257,6 +257,26 @@ async def test_filter_queries_bound_each_page_with_the_configured_timeout(store)
     assert await store.query_ids_by_filter("test_collection", {"partition": "p"}) == ["1"]
 
     assert store._client.query_iterator.call_args.kwargs["timeout"] == store._timeout
+    # The iterator's constructor describes the collection without a deadline:
+    # a bounded describe goes first.
+    calls = [name for name, *_ in store._client.mock_calls if name in {"describe_collection", "query_iterator"}]
+    assert calls == ["describe_collection", "query_iterator"]
+    assert store._client.describe_collection.call_args.kwargs["timeout"] == store._timeout
+
+
+@pytest.mark.parametrize("scan", ["filter", "metadata"])
+async def test_a_milvus_that_does_not_answer_fails_before_the_iterator_is_built(store, scan):
+    store._client.describe_collection.side_effect = TimeoutError("deadline exceeded")
+    store._client.query_iterator.return_value.next.return_value = []
+
+    with pytest.raises(TimeoutError):
+        if scan == "filter":
+            await store.query_ids_by_filter("test_collection", {"partition": "p"})
+        else:
+            async for _ in store.iter_chunk_metadata("test_collection", partition="p"):
+                pass
+
+    store._client.query_iterator.assert_not_called()
 
 
 async def test_metadata_scan_yields_pages_without_draining_and_closes(store):
@@ -310,7 +330,9 @@ async def test_filter_query_defaults_to_every_field_but_the_vectors(store):
 
     projections = [c.kwargs["output_fields"] for c in store._client.query_iterator.call_args_list]
     assert projections == [["_id", "text", "partition", "file_id", "created_at", "$meta"]] * 2
-    store._client.describe_collection.assert_called_once()
+    # Read for the projection once; the iterator's bounded describe is per query.
+    schema_reads = [c for c in store._client.describe_collection.call_args_list if "timeout" not in c.kwargs]
+    assert len(schema_reads) == 1
     # Rows written back need their vectors, so an explicit "*" is kept.
     await store.query_chunks_by_filter("test_collection", {"file_id": "f"}, output_fields=["*"])
     assert store._client.query_iterator.call_args.kwargs["output_fields"] == ["*"]
