@@ -268,7 +268,7 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **The cost grows with the partitions that have queued jobs**, not with the queued jobs: the candidate read visits each such partition (its next jobs, running count and turn). One claimer, claims of 4, 100k queued: the read takes about 7 ms at 50 or 200 partitions, 33 ms at 1000, 94 ms at 3000. Past a few thousand partitions with queued jobs at once, the claim needs a per-partition queue state it can read in order instead; not in 3b.
 - **A refill works from one read.** Its running counts are those of that read; jobs other claimers take meanwhile count from the next read, the next claim at the latest. This can't claim a job twice (the claim statement locks the row and checks it is still queued), but in a burst it can add a job to a partition that just got busier, for the rest of one claim. It was the same with 16 rows; 64 lets a claim go a few more candidates on the same read.
 
-## D19. A delete of a committed job's file ends the job `CANCELLED`
+## D20. A delete of a committed job's file ends the job `CANCELLED`
 
 **#1431**, `fail_job`, `give_back_job`, `settle_job` and the sweeper's reclaim (#1540, 3b-2, review of #1540). Status: taken.
 
