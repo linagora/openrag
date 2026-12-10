@@ -287,7 +287,7 @@ class IndexerWorkerActor:
         self._tsm = task_state_manager
         self._worker = IndexerWorker(
             pipeline=pipeline,
-            task_state=RayTaskState(task_state_manager),
+            task_state=RayTaskState(task_state_manager, job_repo=self._catalog_store.job_repo),
             document_repo=self._catalog_store.document_repo,
             topic_tag_repo=self._catalog_store.topic_tag_repo,
             job_repo=self._catalog_store.job_repo,

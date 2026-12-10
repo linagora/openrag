@@ -4,23 +4,21 @@ import asyncio
 import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from core.models.catalog import (
     FILE_FENCE_RENEW_INTERVAL_SECONDS,
     FILE_FENCE_TTL_SECONDS,
-    DocumentStatus,
     FileFenceKind,
-    IndexationJob,
     normalize_degraded_stages,
 )
 from core.models.document import Document, DocumentType
 from core.models.stage_progress import StageProgressWorkerSnapshot, StageTaskPhase
 from core.observability.file_fence_metrics import record_file_fence_renewal_failure
 from core.observability.ray_metrics import initialize_stage_writer_counters
-from core.ports.task_state import TaskStatePort
+from core.ports.task_state import TaskRef, TaskStatePort
 from core.utils.error_summary import failure_reason_from_exception
 from core.utils.exceptions import NoIndexableContentError
 from core.utils.failure_kind import classify_failure
@@ -167,66 +165,6 @@ class IndexerWorker:
             return None
         return self._stage_writer.snapshot_for_task(task_id)
 
-    async def _record_started(
-        self,
-        task_id: str,
-        *,
-        partition: str,
-        metadata: dict[str, Any],
-        user: dict[str, Any] | None,
-    ) -> None:
-        """Stamp the durable row with the moment the task left the queue.
-
-        Best-effort like every other job write: history must never fail
-        indexing. Written here because this is the only place that observes the
-        queued-to-running transition, and ``started_at`` is what makes queue
-        wait separable from service time.
-        """
-        if self._job_repo is None:
-            return
-        try:
-            await self._job_repo.upsert_job(
-                IndexationJob(
-                    id=task_id,
-                    status=DocumentStatus.SERIALIZING,
-                    partition=partition,
-                    file_id=metadata.get("file_id"),
-                    user_id=(user or {}).get("id"),
-                    stage_tracking_version=1,
-                    started_at=datetime.now(UTC),
-                )
-            )
-        except Exception as exc:
-            logger.warning("Failed to record indexing job start", task_id=task_id, error=str(exc))
-
-    async def _record_completed(
-        self,
-        task_id: str,
-        *,
-        partition: str,
-        metadata: dict[str, Any],
-        user: dict[str, Any] | None,
-        degraded_stages: list[str],
-    ) -> None:
-        """Repair durable history when the in-memory task receipt was evicted."""
-        if self._job_repo is None:
-            return
-        try:
-            await self._job_repo.upsert_job(
-                IndexationJob(
-                    id=task_id,
-                    status=DocumentStatus.COMPLETED,
-                    partition=partition,
-                    file_id=metadata.get("file_id"),
-                    user_id=(user or {}).get("id"),
-                    degraded_stages=degraded_stages,
-                    stage_tracking_version=1,
-                    completed_at=datetime.now(UTC),
-                )
-            )
-        except Exception as exc:
-            logger.warning("Failed to repair completed indexing job", task_id=task_id, error=str(exc))
-
     @asynccontextmanager
     async def _local_upload(self, object_key: str | None, source: str) -> AsyncIterator[str]:
         """A path on this node holding the task's upload, named by its key.
@@ -293,6 +231,9 @@ class IndexerWorker:
         run fails like any other.
         """
         file_id = metadata.get("file_id", "")
+        task = TaskRef(
+            task_id=task_id, partition=partition, file_id=metadata.get("file_id"), user_id=(user or {}).get("id")
+        )
         log = logger.bind(file_id=file_id, partition=partition, task_id=task_id)
         row: dict[str, Any] | None = None
         catalog_written = False
@@ -317,7 +258,7 @@ class IndexerWorker:
                 await self._stage_writer.wait_for_summary_capacity()
             # Inside the try so a task-state outage here still reaches the
             # except block below and sends the error callback.
-            if not await self._task_state.start(task_id):
+            if not await self._task_state.start(task):
                 raise _TaskCancelledBeforeStart
             stage_tracker = StageTracker(
                 task_id,
@@ -325,7 +266,6 @@ class IndexerWorker:
             )
             if self._stage_writer is not None:
                 self._stage_writer.register_tracker(stage_tracker)
-            await self._record_started(task_id, partition=partition, metadata=metadata, user=user)
             local_path = await local_upload.enter_async_context(self._local_upload(object_key, path))
             document = await _load_document(local_path, metadata, partition)
             # One indexation timestamp for this file, shared by the Milvus chunks
@@ -407,17 +347,8 @@ class IndexerWorker:
                 await before_success()
             await self.release_file_fence(partition=partition, file_id=file_id, holder_id=fence_holder_id)
             finish_stage_tracker_once()
-            completion_outcome = await self._task_state.complete(task_id, degraded_stages)
-            if completion_outcome == "missing":
-                await self._record_completed(
-                    task_id,
-                    partition=partition,
-                    metadata=metadata,
-                    user=user,
-                    degraded_stages=degraded_stages,
-                )
-                log.warning("Task receipt was missing after the catalog commit; durable history was repaired")
-            elif completion_outcome == "cancelled":
+            completion_outcome = await self._task_state.complete(task, degraded_stages)
+            if completion_outcome == "cancelled":
                 log.info("Task was cancelled after the catalog commit; suppressing terminal callback")
                 return {
                     "stored_count": row.get("stored_count", 0),
@@ -432,6 +363,8 @@ class IndexerWorker:
             raise RuntimeError(f"Task {task_id} was cancelled before indexing started") from None
         except Exception as exc:
             error_reason = failure_reason_from_exception(exc)
+            # Once, for the task state and the callback alike: they can't disagree.
+            failure = classify_failure(exc)
             try:
                 finish_stage_tracker_once()
                 should_cleanup_vectors = row is not None and (
@@ -450,10 +383,17 @@ class IndexerWorker:
                 if on_failure_report is not None:
                     on_failure_report()
                 try:
-                    was_failed = await self._task_state.fail(task_id, tb, error_reason)
-                except Exception:
-                    # Task state still unreachable: treat as failed so the callback still fires.
-                    was_failed = True
+                    was_failed = await self._task_state.fail(task, failure, tb, error_reason)
+                except Exception as report_error:
+                    # The outcome is unknown: whatever settles the task later
+                    # tells the client. (The Ray adapter answers True itself
+                    # when its actor is unreachable.)
+                    log.opt(exception=exc).error(
+                        "File indexing failed; its outcome could not be recorded.",
+                        error_reason=error_reason,
+                        report_error=str(report_error),
+                    )
+                    was_failed = False
             except asyncio.CancelledError:
                 log_interrupted_failure(log, exc, error_reason)
                 raise
@@ -473,7 +413,7 @@ class IndexerWorker:
                     "error",
                     metadata,
                     callback_token=callback_token,
-                    failure=classify_failure(exc),
+                    failure=failure,
                 )
             raise
         else:

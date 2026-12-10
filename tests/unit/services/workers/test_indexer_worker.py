@@ -12,10 +12,16 @@ from core.models.catalog import DocumentStatus
 from core.models.chunk import Chunk
 from core.models.document import Document, DocumentType, ProcessedDocument, TextBlock
 from core.models.stage_progress import StageEventStatus, StageProgressWriteResult
-from core.ports.task_state import TaskCompletion, TaskStatePort
+from core.ports.task_state import TaskCompletion, TaskRef, TaskStatePort
 from core.utils import object_keys
 from core.utils.error_summary import failure_reason_from_exception
-from core.utils.exceptions import NoIndexableContentError, ObjectNotFoundError, ObjectStoreError, PipelineError
+from core.utils.exceptions import (
+    InferenceConnectionError,
+    NoIndexableContentError,
+    ObjectNotFoundError,
+    ObjectStoreError,
+    PipelineError,
+)
 from core.utils.failure_kind import Failure
 from loguru import logger
 from ray.exceptions import ActorUnavailableError
@@ -1451,8 +1457,6 @@ async def test_missing_task_state_after_catalog_commit_reports_success_and_repai
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from core.models.catalog import DocumentStatus
-
     path = tmp_path / "doc.txt"
     path.write_bytes(b"content")
     processed = ProcessedDocument(document_id="d1", text_blocks=[TextBlock(text="content")])
@@ -1464,9 +1468,8 @@ async def test_missing_task_state_after_catalog_commit_reports_success_and_repai
     monkeypatch.setattr("services.workers.indexer_actor.send_indexing_callback", callback)
     worker = IndexerWorker(
         pipeline=_make_pipeline(processed, chunks),
-        task_state=RayTaskState(tsm),
+        task_state=RayTaskState(tsm, job_repo=job_repo),
         document_repo=FakeDocumentRepo(),
-        job_repo=job_repo,
     )
 
     result = await worker.process_file(
@@ -2055,7 +2058,6 @@ class _RecordingJobRepo:
 @pytest.mark.asyncio
 async def test_process_file_stamps_started_at_when_the_task_leaves_the_queue(tmp_path: Path) -> None:
     """``started_at`` is what makes queue wait separable from service time."""
-    from core.models.catalog import DocumentStatus
 
     path = tmp_path / "doc.txt"
     path.write_bytes(b"content")
@@ -2065,8 +2067,7 @@ async def test_process_file_stamps_started_at_when_the_task_leaves_the_queue(tmp
 
     worker = IndexerWorker(
         pipeline=_make_pipeline(processed, chunks),
-        task_state=RayTaskState(_fake_tsm()),
-        job_repo=repo,
+        task_state=RayTaskState(_fake_tsm(), job_repo=repo),
     )
     await worker.process_file(
         task_id="t1",
@@ -2113,7 +2114,7 @@ async def test_process_file_persists_its_actual_pipeline_stage_events(
     tsm = _fake_tsm()
     worker = IndexerWorker(
         pipeline=_make_pipeline(processed, [Chunk(id="c1", text="content", partition="p")]),
-        task_state=RayTaskState(tsm),
+        task_state=RayTaskState(tsm, job_repo=repo),
         job_repo=repo,
     )
     assert worker._stage_writer is not None
@@ -2215,7 +2216,7 @@ async def test_process_file_does_not_stamp_a_task_cancelled_before_start(tmp_pat
     tsm.set_state.remote.return_value = False
     repo = _RecordingJobRepo()
 
-    worker = IndexerWorker(pipeline=AsyncMock(), task_state=RayTaskState(tsm), job_repo=repo)
+    worker = IndexerWorker(pipeline=AsyncMock(), task_state=RayTaskState(tsm, job_repo=repo), job_repo=repo)
 
     with pytest.raises(RuntimeError, match="cancelled before indexing started"):
         await worker.process_file(task_id="t1", path=str(path), metadata={"file_id": "f1"}, partition="p")
@@ -2597,27 +2598,40 @@ async def test_nothing_is_deleted_without_a_previous_original(tmp_path: Path, re
 # what it reports, and what it does with each answer, depends on the port alone.
 
 
+def _wrapped(cause: Exception) -> RuntimeError:
+    try:
+        raise cause
+    except Exception as exc:
+        try:
+            raise RuntimeError("remote parse failed") from exc
+        except RuntimeError as wrapper:
+            return wrapper
+
+
 class InMemoryTaskState(TaskStatePort):
     def __init__(self, *, started: bool = True, completion: TaskCompletion = "completed", failed: bool = True):
         self.calls: list[tuple[Any, ...]] = []
         self._started, self._completion, self._failed = started, completion, failed
 
-    async def start(self, task_id: str) -> bool:
-        self.calls.append(("start", task_id))
+    async def start(self, task: TaskRef) -> bool:
+        self.calls.append(("start", task))
         return self._started
 
-    async def complete(self, task_id: str, degraded_stages: list[str]) -> TaskCompletion:
-        self.calls.append(("complete", task_id, list(degraded_stages)))
+    async def complete(self, task: TaskRef, degraded_stages: list[str]) -> TaskCompletion:
+        self.calls.append(("complete", task.task_id, list(degraded_stages)))
         return self._completion
 
-    async def fail(self, task_id: str, traceback_text: str, error_reason: str) -> bool:
-        self.calls.append(("fail", task_id, error_reason))
+    async def fail(self, task: TaskRef, failure: Failure, traceback_text: str, error_reason: str) -> bool:
+        self.calls.append(("fail", task.task_id, failure, error_reason))
         return self._failed
 
 
 class _ExplodingParser:
+    def __init__(self, error: Exception | None = None) -> None:
+        self._error = error or RuntimeError("parser exploded")
+
     async def parse(self, document: Document) -> ProcessedDocument:
-        raise RuntimeError("parser exploded")
+        raise self._error
 
     def supported_types(self) -> list[str]:
         return [DocumentType.TEXT.value]
@@ -2642,9 +2656,9 @@ def _indexing_pipeline():
     return _make_pipeline(processed, [Chunk(id="c1", text="content", partition="p")])
 
 
-def _failing_pipeline():
+def _failing_pipeline(error: Exception | None = None):
     return build_indexing_pipeline(
-        parser=_ExplodingParser(), chunker=FakeChunker([]), embedder=FakeEmbedder(), vector_store=FakeVectorStore()
+        parser=_ExplodingParser(error), chunker=FakeChunker([]), embedder=FakeEmbedder(), vector_store=FakeVectorStore()
     )
 
 
@@ -2666,27 +2680,75 @@ async def test_a_success_starts_then_completes_and_sends_the_success_callback(up
 
     assert (await _run(worker, upload_file))["stored_count"] == 1
 
-    assert state.calls == [("start", "t1"), ("complete", "t1", [])]
+    assert state.calls == [
+        ("start", TaskRef(task_id="t1", partition="p", file_id="f1", user_id=7)),
+        ("complete", "t1", []),
+    ]
     assert [call.args[3] for call in sent_callbacks.await_args_list] == ["success"]
 
 
 @pytest.mark.asyncio
-async def test_a_failure_starts_then_fails_and_sends_the_error_callback(upload_file, sent_callbacks) -> None:
+async def test_the_worker_writes_no_task_state_of_its_own(upload_file, sent_callbacks) -> None:
+    """The port is the only way the task's state is reported: the jobs row is the adapter's to write."""
+    job_repo = _RecordingJobRepo()
+    worker = IndexerWorker(
+        pipeline=_indexing_pipeline(),
+        task_state=InMemoryTaskState(),
+        document_repo=FakeDocumentRepo(),
+        job_repo=job_repo,
+    )
+
+    await _run(worker, upload_file)
+
+    assert job_repo.saved == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "kind", "code"),
+    [
+        # A dependency outage, wrapped as Ray wraps a remote error: its cause decides.
+        (RuntimeError("parse stage failed"), "fatal", "unexpected"),
+        (_wrapped(InferenceConnectionError("Cannot reach VLM")), "dependency", "dependency_unavailable"),
+        (NoIndexableContentError("nothing to index"), "fatal", "no_indexable_content"),
+    ],
+)
+async def test_a_failure_reaches_the_task_state_classified(upload_file, sent_callbacks, error, kind, code) -> None:
     state = InMemoryTaskState()
-    worker = IndexerWorker(pipeline=_failing_pipeline(), task_state=state)
+    worker = IndexerWorker(pipeline=_failing_pipeline(error), task_state=state)
+
+    with pytest.raises(type(error)):
+        await _run(worker, upload_file)
+
+    [failed] = [call for call in state.calls if call[0] == "fail"]
+    assert (failed[2].kind, failed[2].error_code) == (kind, code)
+    # The callback carries the very same classification.
+    [callback] = sent_callbacks.await_args_list
+    assert (callback.args[3], callback.kwargs["failure"]) == ("error", failed[2])
+
+
+@pytest.mark.asyncio
+async def test_a_failure_the_task_state_does_not_end_the_task_with_sends_no_callback(
+    upload_file, sent_callbacks
+) -> None:
+    """A cancelled task, a stale attempt, a failure the state retries: no error callback."""
+    worker = IndexerWorker(pipeline=_failing_pipeline(), task_state=InMemoryTaskState(failed=False))
 
     with pytest.raises(RuntimeError, match="parser exploded"):
         await _run(worker, upload_file)
 
-    assert [call[0] for call in state.calls] == ["start", "fail"]
-    assert "parser exploded" in state.calls[1][2]
-    assert [call.args[3] for call in sent_callbacks.await_args_list] == ["error"]
+    sent_callbacks.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_a_failure_of_a_cancelled_task_sends_no_callback(upload_file, sent_callbacks) -> None:
-    state = InMemoryTaskState(failed=False)
-    worker = IndexerWorker(pipeline=_failing_pipeline(), task_state=state)
+async def test_a_failure_whose_outcome_is_unknown_sends_no_callback(upload_file, sent_callbacks) -> None:
+    """The state couldn't be reached: whatever settles the task later tells the client, not this worker."""
+
+    class Unreachable(InMemoryTaskState):
+        async def fail(self, task: TaskRef, failure: Failure, traceback_text: str, error_reason: str) -> bool:
+            raise RuntimeError("task state unreachable")
+
+    worker = IndexerWorker(pipeline=_failing_pipeline(), task_state=Unreachable())
 
     with pytest.raises(RuntimeError, match="parser exploded"):
         await _run(worker, upload_file)
@@ -2702,7 +2764,7 @@ async def test_a_task_cancelled_before_it_started_runs_nothing_and_reports_nothi
     with pytest.raises(RuntimeError, match="cancelled before indexing started"):
         await _run(worker, upload_file)
 
-    assert state.calls == [("start", "t1")]
+    assert [call[0] for call in state.calls] == ["start"]
     sent_callbacks.assert_not_awaited()
 
 
@@ -2718,20 +2780,6 @@ async def test_a_cancel_after_the_commit_completes_without_a_callback(upload_fil
 
 
 @pytest.mark.asyncio
-async def test_a_missing_task_repairs_its_durable_row_and_reports_success(upload_file, sent_callbacks) -> None:
-    state = InMemoryTaskState(completion="missing")
-    job_repo = _RecordingJobRepo()
-    worker = IndexerWorker(
-        pipeline=_indexing_pipeline(), task_state=state, document_repo=FakeDocumentRepo(), job_repo=job_repo
-    )
-
-    await _run(worker, upload_file)
-
-    assert [job.status for job in job_repo.saved] == [DocumentStatus.SERIALIZING, DocumentStatus.COMPLETED]
-    assert [call.args[3] for call in sent_callbacks.await_args_list] == ["success"]
-
-
-@pytest.mark.asyncio
 async def test_a_rejected_completion_fails_the_run(upload_file, sent_callbacks) -> None:
     state = InMemoryTaskState(completion="rejected")
     worker = IndexerWorker(pipeline=_indexing_pipeline(), task_state=state, document_repo=FakeDocumentRepo())
@@ -2740,18 +2788,4 @@ async def test_a_rejected_completion_fails_the_run(upload_file, sent_callbacks) 
         await _run(worker, upload_file)
 
     assert [call[0] for call in state.calls] == ["start", "complete", "fail"]
-    assert [call.args[3] for call in sent_callbacks.await_args_list] == ["error"]
-
-
-@pytest.mark.asyncio
-async def test_an_unreachable_task_state_still_sends_the_error_callback(upload_file, sent_callbacks) -> None:
-    class Unreachable(InMemoryTaskState):
-        async def fail(self, task_id: str, traceback_text: str, error_reason: str) -> bool:
-            raise RuntimeError("task state unreachable")
-
-    worker = IndexerWorker(pipeline=_failing_pipeline(), task_state=Unreachable())
-
-    with pytest.raises(RuntimeError, match="parser exploded"):
-        await _run(worker, upload_file)
-
     assert [call.args[3] for call in sent_callbacks.await_args_list] == ["error"]
