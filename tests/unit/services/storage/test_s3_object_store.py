@@ -1274,10 +1274,19 @@ async def test_a_cancelled_local_copy_stays_cancelled_when_its_removal_fails(sto
             await asyncio.sleep(10)
 
     task = asyncio.create_task(copy())
-    await entered.wait()
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    waiting = asyncio.create_task(entered.wait())
+    try:
+        # The body entered, or the copy failed first: its error, not a hang.
+        await asyncio.wait({task, waiting}, timeout=10, return_when=asyncio.FIRST_COMPLETED)
+        if not entered.is_set():
+            await asyncio.wait_for(task, 0.1)
+            pytest.fail("the copy never entered its body")
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        waiting.cancel()
+        task.cancel()
 
     # The file stayed, and so did its bytes on the gauge.
     assert len(local_files(store)) == 1
