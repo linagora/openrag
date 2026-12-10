@@ -27,6 +27,7 @@ from core.utils.exceptions import NotFoundError, ServiceUnavailableError, Valida
 from core.utils.logging import get_logger
 from services.persistence.document_repo import fetch_partition_originals
 from services.persistence.file_count import decrement_file_counts
+from services.persistence.queue_cancel import cancel_queue_jobs_on
 
 if TYPE_CHECKING:
     import asyncpg
@@ -520,6 +521,27 @@ class PgPartitionRepository(PartitionRepository):
                     counters_adjusted=0,
                 ).debug("Catalog partition deletion accounted")
                 return False
+            # Every user whose row this transaction updates, in id order, once:
+            # the uploaders of its files and the owners of its queued jobs'
+            # quota slots. Two passes in id order each could still cross with
+            # another transaction's.
+            await conn.execute(
+                """
+                SELECT 1 FROM users
+                 WHERE id IN (
+                       SELECT created_by FROM files WHERE partition_name = $1
+                       UNION
+                       SELECT r.user_id FROM file_quota_reservations r JOIN jobs j ON j.id = r.id
+                        WHERE j.partition = $1 AND j.lane IS NOT NULL AND j.status = 'QUEUED'
+                 )
+                 ORDER BY id
+                   FOR UPDATE
+                """,
+                name,
+            )
+            # In this transaction (#1604): once it commits, no queued job of
+            # the partition is left to be handed a recreated partition's fence.
+            await cancel_queue_jobs_on(conn, partition=name)
             deleted_rows = await conn.fetch(
                 "DELETE FROM files WHERE partition_name = $1 RETURNING created_by",
                 name,

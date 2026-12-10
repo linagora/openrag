@@ -48,6 +48,8 @@ class _DeleteConn:
 
     async def fetch(self, query: str, *params):
         self.operations.append((query, params))
+        if "jobs" in query or "file_quota_reservations" in query:
+            return []  # no queue job to cancel (#1604)
         return self.deleted_rows
 
     async def execute(self, query: str, *params):
@@ -81,9 +83,13 @@ async def test_scoped_delete_accounts_only_for_the_returned_row():
     repo = PgDocumentRepository(pool_getter=lambda: _DeletePool(conn))
 
     assert await repo.remove_file_from_partition("file-1", "tenant-a") is True
-    assert "DELETE FROM files" in _queries(conn)[0]
-    assert "RETURNING created_by" in _queries(conn)[0]
-    assert not any(query.lstrip().startswith("SELECT") for query in _queries(conn))
+    queries = _queries(conn)
+    delete = next(index for index, query in enumerate(queries) if "DELETE FROM files" in query)
+    assert "RETURNING created_by" in queries[delete]
+    # The file's queue jobs are cancelled first, in the same transaction (#1604).
+    assert any("UPDATE jobs" in query for query in queries[:delete])
+    # The count comes from the returned row, not from reading the files again.
+    assert not any("FROM files" in query and query.lstrip().startswith("SELECT") for query in queries)
     assert _counter_updates(conn) == [(1, 7)]
 
 
@@ -147,8 +153,10 @@ async def test_partition_delete_locks_then_accounts_for_returned_rows():
     assert await repo.delete_partition("tenant-a") is True
     queries = _queries(conn)
     assert "FOR UPDATE" in queries[0]
-    assert "DELETE FROM files" in queries[1]
-    assert "RETURNING created_by" in queries[1]
+    delete = next(index for index, query in enumerate(queries) if "DELETE FROM files" in query)
+    assert "RETURNING created_by" in queries[delete]
+    # The partition's queue jobs are cancelled first, in the same transaction (#1604).
+    assert any("UPDATE jobs" in query for query in queries[1:delete])
     assert _counter_updates(conn) == [(1, 2), (1, 9)]
     assert queries[-1] == "DELETE FROM partitions WHERE partition = $1"
 

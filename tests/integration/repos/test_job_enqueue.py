@@ -151,10 +151,14 @@ async def test_claim_jobs_does_not_claim_a_job_from_a_recreated_partition(postgr
     repository = postgres_store.job_repo
     old_job = submission.model_copy(update={"id": "old-partition-job"})
     await repository.enqueue(old_job, default_quota=-1)
-    await postgres_store.partition_repo.delete_partition(submission.partition)
+    # A delete that doesn't cancel the partition's jobs (a crash between the
+    # two, a manual delete): the repository's own delete cancels them (#1604).
+    await postgres_store.pool.execute("DELETE FROM partitions WHERE partition = $1", submission.partition)
     await postgres_store.partition_repo.create_partition(submission.partition)
 
-    new_job = submission.model_copy(update={"id": "new-partition-job", "file_id": "new-file"})
+    new_job = submission.model_copy(
+        update={"id": "new-partition-job", "file_id": "new-file", "object_key": _upload_key("new-partition-job")}
+    )
     await repository.enqueue(new_job, default_quota=-1)
 
     claimed = await repository.claim_jobs(lanes=["cpu"], limit=2, owner="worker", lease_seconds=90)
@@ -327,7 +331,12 @@ async def test_a_replace_never_supersedes_a_ray_job_of_the_same_file(postgres_st
 
 async def test_a_freed_fence_goes_to_the_oldest_waiting_queue_job(postgres_store, submission):
     # The oldest is the one that must run first: a committed job back in
-    # QUEUED (R34) is older than the replace waiting behind it.
+    # QUEUED (R34) is older than the replace waiting behind it. Both are newer
+    # than their partition, as every job of a live partition is: an older one
+    # belongs to a deleted partition of the same name and is never handed it.
+    await postgres_store.pool.execute(
+        "UPDATE partitions SET created_at = now() - interval '1 hour' WHERE partition = $1", submission.partition
+    )
     for job_id, age in (("newer-waiting", 60.0), ("oldest-waiting", 120.0)):
         await postgres_store.pool.execute(
             """
@@ -1501,7 +1510,9 @@ async def test_claim_skips_queued_jobs_whose_partition_was_deleted(postgres_stor
         submission.partition,
         submission.user_id,
     )
-    await postgres_store.partition_repo.delete_partition(submission.partition)
+    # A delete that doesn't cancel the partition's jobs: the repository's own
+    # delete cancels them (#1604).
+    await postgres_store.pool.execute("DELETE FROM partitions WHERE partition = $1", submission.partition)
 
     live_partition = "queue-claim-live-partition"
     await postgres_store.partition_repo.create_partition(live_partition)
