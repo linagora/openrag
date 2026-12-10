@@ -47,6 +47,7 @@ from core.utils.exceptions import (
 from core.utils.logging import get_logger
 from core.utils.object_keys import absolute_source
 from services.persistence.file_count import decrement_file_counts
+from services.persistence.queue_cancel import cancel_file_queue_jobs_on
 from services.persistence.schema import KEYLESS_RELATIVE_SOURCE
 
 if TYPE_CHECKING:
@@ -1034,9 +1035,13 @@ class PgDocumentRepository(DocumentRepository):
                 return row is not None
 
     async def remove_file_from_partition(self, file_id: str, partition: str) -> bool:
-        """TODO(phase-9): remove. Mirror of legacy ``remove_file_from_partition``."""
+        """TODO(phase-9): remove. Mirror of legacy ``remove_file_from_partition``.
+
+        Cancels the file's queue jobs in the same transaction (#1604).
+        """
         async with self.pool.acquire() as conn:
             async with conn.transaction():
+                await cancel_file_queue_jobs_on(conn, partition=partition, file_id=file_id)
                 row = await conn.fetchrow(
                     """
                     DELETE FROM files

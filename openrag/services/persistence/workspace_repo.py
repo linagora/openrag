@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING
 from core.models.workspace import Workspace
 from core.ports.workspace_repo import WorkspaceRepository
 from services.persistence.file_count import decrement_file_counts
+from services.persistence.queue_cancel import cancel_file_queue_jobs_on
 
 CLEANUP_NONE = "NONE"
 CLEANUP_CLAIMED = "CLAIMED"
@@ -367,9 +368,13 @@ class PgWorkspaceRepository(WorkspaceRepository):
         return missing
 
     async def finalize_claimed_file_cleanup(self, file_id: str, partition: str) -> bool:
-        """Delete one claimed orphan and account for its uploader quota."""
+        """Delete one claimed orphan and account for its uploader quota.
+
+        Cancels the file's queue jobs in the same transaction (#1604).
+        """
         conn = self._owned_connection(file_id, partition)
         async with conn.transaction():
+            await cancel_file_queue_jobs_on(conn, partition=partition, file_id=file_id)
             row = await conn.fetchrow(
                 """
                     UPDATE files

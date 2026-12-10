@@ -223,9 +223,10 @@ class JobRepository(ABC):
     async def cancel_partition_jobs(self, partition: str, *, reason: str = "deleted") -> int:
         """``cancel_file_jobs`` for every file of a partition being deleted (T13).
 
-        In batches of files, each its own transaction with the partition's row
-        locked: a failure leaves the earlier batches cancelled, and a retry
-        goes on from there.
+        One transaction with the partition's row locked, whatever its size: no
+        lock is taken per job. A partition delete does the same in its own
+        transaction (``PgPartitionRepository.delete_partition``), so a deleted
+        partition leaves no queued job behind (#1604).
         """
 
     @abstractmethod

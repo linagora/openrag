@@ -56,6 +56,7 @@ from core.utils.failure_kind import POISON, UNEXPECTED, Failure, failure_for_cod
 from cryptography.fernet import InvalidToken
 from services.persistence.file_fence_repo import PgFileFenceRepository
 from services.persistence.queue_callback import queue_callback_cipher
+from services.persistence.queue_cancel import cancel_queue_jobs_on
 from services.persistence.user_repo import PgUserRepository
 
 _COLUMNS = (
@@ -79,12 +80,6 @@ _CLAIM_REFILL_CANDIDATE_CAP = 64
 # One sweeper round per cluster (IDX_03B_SPEC section 7): a transaction-level
 # advisory lock, so a process that dies mid-round lets go of it at once.
 _SWEEPER_LOCK_KEY = 0x0B5E_E9E7  # "openrag queue sweeper"
-# Files per partition-cancel transaction. Each file takes an advisory lock and
-# each queued job one more, all held to commit in Postgres's shared lock table
-# (64 x max_connections slots by default): one transaction over a partition of
-# tens of thousands of queued files fails with "out of shared memory", and
-# fails the same way on every retry.
-_PARTITION_CANCEL_BATCH_FILES = 500
 _STAGE_EVENT_COLUMNS = (
     "event_id, task_id, attempt, sequence, invocation_id, stage_id, stage_rank, "
     "status, occurred_at, duration_ms, failure_effect"
@@ -303,10 +298,12 @@ class PgJobRepository(JobRepository):
 
             # The cleanup sweep deletes a recorded key once no unfinished job
             # has it, and it can't see a job still being enqueued. So this
-            # enqueue and every supersession that records a key hold the key's
-            # lock until they commit: a record and a job of one key are then
-            # never both in flight, and whichever commits second sees the
-            # other. A replace locks the keys of the jobs it may supersede too,
+            # enqueue holds the key's lock until it commits, and the sweep skips
+            # a key whose lock is held; a supersession or a single cancel that
+            # records a key holds it too, so whichever commits second sees the
+            # other. A delete's cancel records its jobs' keys without the locks
+            # (one per job would fill Postgres's lock table): the sweep's skip
+            # and this enqueue's record check cover it. A replace locks the keys of the jobs it may supersede too,
             # with its own, sorted: the file's unfinished jobs, since a running
             # one can be requeued before the supersede. The file's fence, held
             # above, keeps any new job of the file out until this commits.
@@ -1544,30 +1541,8 @@ class PgJobRepository(JobRepository):
             partition,
             file_id,
         )
-        jobs = await connection.fetch(
-            """
-            SELECT id, status, cancel_requested
-              FROM jobs
-             WHERE partition = $1 AND file_id = $2 AND lane IS NOT NULL
-               AND status IN ('QUEUED', 'SERIALIZING')
-             ORDER BY id
-               FOR UPDATE
-            """,
-            partition,
-            file_id,
-        )
-        stopped = 0
-        for job in jobs:
-            if job["status"] == DocumentStatus.QUEUED.value:
-                # Even one that committed: the delete removes what it wrote.
-                stopped += await self._cancel_queued(connection, job["id"], reason)
-            else:
-                if not job["cancel_requested"]:
-                    await connection.execute(
-                        "UPDATE jobs SET cancel_requested = true, updated_at = clock_timestamp() WHERE id = $1",
-                        job["id"],
-                    )
-                stopped += 1
+        # Even a queued job that committed: the delete removes what it wrote.
+        stopped = await cancel_queue_jobs_on(connection, partition=partition, file_id=file_id, reason=reason)
         if delete_holder_id is not None:
             # The delete takes the fence over (I4): a running job's commit is
             # refused from now on, and its settle releases nothing it holds.
@@ -1587,58 +1562,13 @@ class PgJobRepository(JobRepository):
         return stopped
 
     async def cancel_partition_jobs(self, partition: str, *, reason: str = DELETED_CODE) -> int:
-        stopped = 0
-        after: str | None = None
-        while True:
-            async with self.pool.acquire() as connection, connection.transaction():
-                # The partition's row first, as its delete takes it: no
-                # enqueue, claim, settle or commit of the partition runs while
-                # a batch reads and cancels its files. Batches by file, so the
-                # locks one transaction holds stay bounded; a failure leaves
-                # the earlier batches cancelled, and a retried delete goes on
-                # from there. A job enqueued between batches into a file
-                # already passed is cancelled by the sweeper once the
-                # partition is gone (T13's repair).
-                await connection.execute("SELECT 1 FROM partitions WHERE partition = $1 FOR UPDATE", partition)
-                files = [
-                    row["file_id"]
-                    for row in await connection.fetch(
-                        """
-                        SELECT DISTINCT file_id FROM jobs
-                         WHERE partition = $1 AND lane IS NOT NULL AND status IN ('QUEUED', 'SERIALIZING')
-                           AND file_id IS NOT NULL AND ($2::text IS NULL OR file_id > $2)
-                         ORDER BY file_id
-                         LIMIT $3
-                        """,
-                        partition,
-                        after,
-                        _PARTITION_CANCEL_BATCH_FILES,
-                    )
-                ]
-                if not files:
-                    return stopped
-                # The running jobs' rows by id, the order a heartbeat locks a
-                # worker's jobs in: by file they could close a cycle with it.
-                # Ahead of their fences, which only writers holding this
-                # partition's row (excluded above) lock before a job row.
-                await connection.execute(
-                    """
-                    SELECT 1 FROM jobs
-                     WHERE partition = $1 AND file_id = ANY($2::text[]) AND lane IS NOT NULL
-                       AND status = 'SERIALIZING'
-                     ORDER BY id
-                       FOR UPDATE
-                    """,
-                    partition,
-                    files,
-                )
-                for file_id in files:
-                    stopped += await self._cancel_file_jobs_on(
-                        connection, partition, file_id, reason=reason, delete_holder_id=None
-                    )
-            if len(files) < _PARTITION_CANCEL_BATCH_FILES:
-                return stopped
-            after = files[-1]
+        async with self.pool.acquire() as connection, connection.transaction():
+            # The partition's row first, as its delete takes it: no enqueue,
+            # claim, settle or commit of the partition runs between the read
+            # and the cancels. One transaction whatever the partition's size:
+            # cancel_queue_jobs_on takes no lock per job.
+            await connection.execute("SELECT 1 FROM partitions WHERE partition = $1 FOR UPDATE", partition)
+            return await cancel_queue_jobs_on(connection, partition=partition, reason=reason)
 
     async def sweep_queue(self, *, batch_size: int = 100, retention_days: int = 30) -> QueueSweepResult:
         if batch_size <= 0:
@@ -2730,6 +2660,11 @@ class PgJobRepository(JobRepository):
                        SELECT 1 FROM files
                         WHERE file_metadata ->> 'source' = $2::text || cleanup.object_key
                    )
+                   -- Not while an enqueue of the key holds its lock: that job
+                   -- isn't visible yet. A later enqueue of the key finds the
+                   -- record and is refused. A cancel can record a key without
+                   -- taking its lock (cancel_queue_jobs_on).
+                   AND pg_try_advisory_xact_lock(hashtextextended('indexing-upload-key:' || cleanup.object_key, 0))
                  ORDER BY cleanup.retry_at, cleanup.job_id
                  LIMIT $1 FOR UPDATE OF cleanup SKIP LOCKED
             )
