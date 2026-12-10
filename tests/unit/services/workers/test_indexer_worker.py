@@ -8,9 +8,11 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from core.models.catalog import DocumentStatus
 from core.models.chunk import Chunk
 from core.models.document import Document, DocumentType, ProcessedDocument, TextBlock
 from core.models.stage_progress import StageEventStatus, StageProgressWriteResult
+from core.ports.task_state import TaskCompletion, TaskStatePort
 from core.utils import object_keys
 from core.utils.error_summary import failure_reason_from_exception
 from core.utils.exceptions import NoIndexableContentError, ObjectNotFoundError, ObjectStoreError, PipelineError
@@ -24,6 +26,7 @@ from services.workers.pipeline_builder import (
     REPLACE_OLD_CHUNK_IDS_ROW_KEY,
     build_indexing_pipeline,
 )
+from services.workers.ray_task_state import RayTaskState
 
 # ---------------------------------------------------------------------------
 # Fakes
@@ -278,7 +281,7 @@ async def test_process_file_success_completes_atomically_and_returns_count(tmp_p
     pipeline = _make_pipeline(processed, chunks)
     tsm = _fake_tsm()
 
-    worker = IndexerWorker(pipeline=pipeline, task_state_manager=tsm)
+    worker = IndexerWorker(pipeline=pipeline, task_state=RayTaskState(tsm))
     result = await worker.process_file(
         task_id="t1",
         path=str(path),
@@ -304,7 +307,7 @@ async def test_process_file_stops_when_task_was_cancelled_before_start(tmp_path:
     tsm = _fake_tsm()
     tsm.set_state.remote.return_value = False
 
-    worker = IndexerWorker(pipeline=pipeline, task_state_manager=tsm)
+    worker = IndexerWorker(pipeline=pipeline, task_state=RayTaskState(tsm))
 
     with pytest.raises(RuntimeError, match="cancelled before indexing started"):
         await worker.process_file(
@@ -331,7 +334,7 @@ async def test_process_file_retries_state_write_during_actor_reconstruction(tmp_
         None,
     ]
 
-    worker = IndexerWorker(pipeline=pipeline, task_state_manager=tsm)
+    worker = IndexerWorker(pipeline=pipeline, task_state=RayTaskState(tsm))
     result = await worker.process_file(
         task_id="t1",
         path=str(path),
@@ -358,7 +361,7 @@ async def test_process_file_passes_task_id_to_pipeline_row(tmp_path: Path) -> No
             return row
 
     tsm = _fake_tsm()
-    worker = IndexerWorker(pipeline=RecordingPipeline(), task_state_manager=tsm)
+    worker = IndexerWorker(pipeline=RecordingPipeline(), task_state=RayTaskState(tsm))
 
     await worker.process_file(
         task_id="t1",
@@ -401,7 +404,7 @@ async def _stored_upload(store, data: bytes = b"%PDF-1.4 body") -> str:
 async def test_process_file_reads_the_upload_through_its_store_for_the_whole_run(memory_object_store) -> None:
     source = await _stored_upload(memory_object_store)
     pipeline = _ReadingPipeline()
-    worker = IndexerWorker(pipeline=pipeline, task_state_manager=_fake_tsm(), upload_store=memory_object_store)
+    worker = IndexerWorker(pipeline=pipeline, task_state=RayTaskState(_fake_tsm()), upload_store=memory_object_store)
 
     await worker.process_file(task_id="t1", path=source, metadata={"file_id": "f1", "filename": "a.pdf"}, partition="p")
 
@@ -415,7 +418,7 @@ async def test_process_file_reads_the_upload_through_its_store_for_the_whole_run
 async def test_a_failed_run_releases_the_uploads_local_copy(memory_object_store) -> None:
     source = await _stored_upload(memory_object_store)
     pipeline = _ReadingPipeline(error=RuntimeError("parser exploded"))
-    worker = IndexerWorker(pipeline=pipeline, task_state_manager=_fake_tsm(), upload_store=memory_object_store)
+    worker = IndexerWorker(pipeline=pipeline, task_state=RayTaskState(_fake_tsm()), upload_store=memory_object_store)
 
     with pytest.raises(RuntimeError, match="parser exploded"):
         await worker.process_file(
@@ -431,7 +434,7 @@ async def test_a_missing_upload_fails_the_task_before_the_pipeline_runs(memory_o
     key = object_keys.original_key("p", "f1", object_keys.new_upload_id(), ".pdf")
     pipeline = _ReadingPipeline()
     tsm = _fake_tsm()
-    worker = IndexerWorker(pipeline=pipeline, task_state_manager=tsm, upload_store=memory_object_store)
+    worker = IndexerWorker(pipeline=pipeline, task_state=RayTaskState(tsm), upload_store=memory_object_store)
 
     with pytest.raises(ObjectNotFoundError):
         await worker.process_file(
@@ -450,7 +453,7 @@ async def test_on_the_filesystem_the_pipeline_reads_the_stored_file_itself(tmp_p
     store = FsObjectStore(tmp_path / "data")
     source = await _stored_upload(store)
     pipeline = _ReadingPipeline()
-    worker = IndexerWorker(pipeline=pipeline, task_state_manager=_fake_tsm(), upload_store=store)
+    worker = IndexerWorker(pipeline=pipeline, task_state=RayTaskState(_fake_tsm()), upload_store=store)
 
     await worker.process_file(task_id="t1", path=source, metadata={"file_id": "f1", "filename": "a.pdf"}, partition="p")
 
@@ -467,7 +470,7 @@ async def test_the_upload_is_read_by_its_key_wherever_its_source_points(tmp_path
     key = object_keys.original_key("p", "f1", object_keys.new_upload_id(), ".pdf")
     await store.put_bytes(key, b"%PDF-1.4 body")
     pipeline = _ReadingPipeline()
-    worker = IndexerWorker(pipeline=pipeline, task_state_manager=_fake_tsm(), upload_store=store)
+    worker = IndexerWorker(pipeline=pipeline, task_state=RayTaskState(_fake_tsm()), upload_store=store)
 
     await worker.process_file(
         task_id="t1",
@@ -488,7 +491,7 @@ async def test_a_source_the_store_does_not_keep_is_read_where_it_is(tmp_path: Pa
     elsewhere.write_bytes(b"%PDF old")
     pipeline = _ReadingPipeline()
     worker = IndexerWorker(
-        pipeline=pipeline, task_state_manager=_fake_tsm(), upload_store=FsObjectStore(tmp_path / "data")
+        pipeline=pipeline, task_state=RayTaskState(_fake_tsm()), upload_store=FsObjectStore(tmp_path / "data")
     )
 
     await worker.process_file(
@@ -540,7 +543,7 @@ async def test_process_file_pipeline_failure_sets_failed_and_reraises(tmp_path: 
         vector_store=FakeVectorStore(),
     )
     tsm = _fake_tsm()
-    worker = IndexerWorker(pipeline=pipeline, task_state_manager=tsm)
+    worker = IndexerWorker(pipeline=pipeline, task_state=RayTaskState(tsm))
 
     with pytest.raises(RuntimeError, match="parser exploded"):
         await worker.process_file(
@@ -571,7 +574,7 @@ async def test_process_file_signals_the_failure_report_after_cleanup_and_before_
     )
     tsm = _fake_tsm()
     tsm.set_failed_if_not_cancelled.remote = AsyncMock(side_effect=lambda *_a: steps.append("report") or True)
-    worker = IndexerWorker(pipeline=_StoreFailedPipeline(), task_state_manager=tsm)
+    worker = IndexerWorker(pipeline=_StoreFailedPipeline(), task_state=RayTaskState(tsm))
 
     with pytest.raises(RuntimeError, match="boom"):
         await worker.process_file(
@@ -610,7 +613,7 @@ async def test_process_file_captures_reason_when_task_state_actor_supports_it(tm
     }
     tsm.set_failed_with_reason_if_not_cancelled = MagicMock()
     tsm.set_failed_with_reason_if_not_cancelled.remote = AsyncMock(return_value=True)
-    worker = IndexerWorker(pipeline=pipeline, task_state_manager=tsm)
+    worker = IndexerWorker(pipeline=pipeline, task_state=RayTaskState(tsm))
 
     with pytest.raises(RuntimeError, match="parser exploded"):
         await worker.process_file(
@@ -647,7 +650,7 @@ async def test_process_file_fails_when_no_chunks_are_produced(
     monkeypatch.setattr("services.workers.indexer_actor.send_indexing_callback", callback)
     worker = IndexerWorker(
         pipeline=_make_pipeline(processed, []),
-        task_state_manager=tsm,
+        task_state=RayTaskState(tsm),
         document_repo=repo,
     )
     metadata = {"file_id": "f-empty"}
@@ -700,7 +703,7 @@ async def test_process_file_zero_chunk_replacement_keeps_existing_catalog_and_ve
     vector_store = FakeVectorStore()
     worker = IndexerWorker(
         pipeline=EmptyReplacementPipeline(),
-        task_state_manager=_fake_tsm(),
+        task_state=RayTaskState(_fake_tsm()),
         document_repo=repo,
         vector_store=vector_store,
     )
@@ -747,7 +750,7 @@ async def test_process_file_failure_logs_reason_with_task_context(
     """#1296: a failed indexing task must leave one log line carrying its reason."""
     path = tmp_path / "doc.txt"
     path.write_bytes(b"content")
-    worker = IndexerWorker(pipeline=pipeline, task_state_manager=_fake_tsm())
+    worker = IndexerWorker(pipeline=pipeline, task_state=RayTaskState(_fake_tsm()))
 
     records: list[Any] = []
     sink = logger.add(lambda message: records.append(message.record), level="WARNING")
@@ -816,7 +819,9 @@ async def test_process_file_logs_no_failure_for_a_task_already_cancelled(
     tsm = _fake_tsm()
     tsm.set_failed_if_not_cancelled.remote = AsyncMock(return_value=False)
 
-    logs = await _logs_of_failing_file(IndexerWorker(pipeline=_ExplodingPipeline(), task_state_manager=tsm), tmp_path)
+    logs = await _logs_of_failing_file(
+        IndexerWorker(pipeline=_ExplodingPipeline(), task_state=RayTaskState(tsm)), tmp_path
+    )
 
     assert logs == []
     callback.assert_not_awaited()
@@ -832,7 +837,9 @@ async def test_process_file_logs_once_when_the_failure_transition_raises(
     tsm = _fake_tsm()
     tsm.set_failed_if_not_cancelled.remote = AsyncMock(side_effect=RuntimeError("tsm down"))
 
-    logs = await _logs_of_failing_file(IndexerWorker(pipeline=_ExplodingPipeline(), task_state_manager=tsm), tmp_path)
+    logs = await _logs_of_failing_file(
+        IndexerWorker(pipeline=_ExplodingPipeline(), task_state=RayTaskState(tsm)), tmp_path
+    )
 
     assert logs == [(FAILED_LINE, "boom")]
     callback.assert_awaited_once()
@@ -852,7 +859,7 @@ async def test_process_file_logs_the_original_failure_when_cleanup_raises(
     tsm = _fake_tsm()
 
     logs = await _logs_of_failing_file(
-        IndexerWorker(pipeline=_StoreFailedPipeline(), task_state_manager=tsm), tmp_path, match="cleanup down"
+        IndexerWorker(pipeline=_StoreFailedPipeline(), task_state=RayTaskState(tsm)), tmp_path, match="cleanup down"
     )
 
     assert logs == [(FAILED_LINE, "boom")]
@@ -879,7 +886,7 @@ async def test_process_file_keeps_the_reason_when_a_cancellation_interrupts_the_
         tsm.set_failed_if_not_cancelled.remote = AsyncMock(side_effect=asyncio.CancelledError())
 
     logs = await _logs_of_failing_file(
-        IndexerWorker(pipeline=_StoreFailedPipeline(), task_state_manager=tsm),
+        IndexerWorker(pipeline=_StoreFailedPipeline(), task_state=RayTaskState(tsm)),
         tmp_path,
         raises=asyncio.CancelledError,
         match=None,
@@ -899,7 +906,7 @@ async def test_process_file_logs_before_the_callback_a_cancellation_can_interrup
     )
 
     logs = await _logs_of_failing_file(
-        IndexerWorker(pipeline=_ExplodingPipeline(), task_state_manager=_fake_tsm()),
+        IndexerWorker(pipeline=_ExplodingPipeline(), task_state=RayTaskState(_fake_tsm())),
         tmp_path,
         raises=asyncio.CancelledError,
         match=None,
@@ -913,7 +920,7 @@ async def test_process_file_missing_path_raises_and_sets_failed() -> None:
     processed = ProcessedDocument(document_id="d1", text_blocks=[TextBlock(text="x")])
     pipeline = _make_pipeline(processed, [Chunk(id="c1", text="x")])
     tsm = _fake_tsm()
-    worker = IndexerWorker(pipeline=pipeline, task_state_manager=tsm)
+    worker = IndexerWorker(pipeline=pipeline, task_state=RayTaskState(tsm))
 
     with pytest.raises(FileNotFoundError):
         await worker.process_file(
@@ -954,7 +961,7 @@ async def test_process_file_passes_partition_and_filename_to_row(tmp_path: Path)
         vector_store=FakeVectorStore(),
     )
     tsm = _fake_tsm()
-    worker = IndexerWorker(pipeline=pipeline, task_state_manager=tsm)
+    worker = IndexerWorker(pipeline=pipeline, task_state=RayTaskState(tsm))
     await worker.process_file(
         task_id="t4",
         path=str(path),
@@ -978,7 +985,7 @@ async def test_process_file_creates_catalog_record_after_successful_pipeline(
     repo = FakeDocumentRepo()
     worker = IndexerWorker(
         pipeline=_make_pipeline(processed, chunks),
-        task_state_manager=_fake_tsm(),
+        task_state=RayTaskState(_fake_tsm()),
         document_repo=repo,
     )
 
@@ -1035,7 +1042,7 @@ async def test_process_file_shares_one_indexed_at_between_store_and_catalog(tmp_
         embedder=FakeEmbedder(),
         vector_store=store,
     )
-    worker = IndexerWorker(pipeline=pipeline, task_state_manager=_fake_tsm(), document_repo=repo)
+    worker = IndexerWorker(pipeline=pipeline, task_state=RayTaskState(_fake_tsm()), document_repo=repo)
 
     await worker.process_file(task_id="t1", path=str(path), metadata={"file_id": "f1"}, partition="p", user={"id": 1})
 
@@ -1055,7 +1062,7 @@ async def test_process_file_stores_indexation_config_snapshot_on_new_file(tmp_pa
     repo = FakeDocumentRepo()
     worker = IndexerWorker(
         pipeline=_make_pipeline(processed, chunks),
-        task_state_manager=_fake_tsm(),
+        task_state=RayTaskState(_fake_tsm()),
         document_repo=repo,
     )
     indexation_config = {"parsing_strategy": "pymupdf", "enable_image_captioning": False}
@@ -1088,7 +1095,7 @@ async def test_process_file_does_not_use_indexation_config_as_partition_policy(t
     repo = FakeDocumentRepo()
     worker = IndexerWorker(
         pipeline=_make_pipeline(processed, chunks),
-        task_state_manager=_fake_tsm(),
+        task_state=RayTaskState(_fake_tsm()),
         document_repo=repo,
     )
     indexation_config = {"parsing_strategy": "pymupdf"}
@@ -1117,7 +1124,7 @@ async def test_process_file_updates_catalog_record_on_replace(tmp_path: Path) ->
     repo = FakeDocumentRepo()
     worker = IndexerWorker(
         pipeline=_make_pipeline(processed, chunks),
-        task_state_manager=_fake_tsm(),
+        task_state=RayTaskState(_fake_tsm()),
         document_repo=repo,
     )
 
@@ -1165,7 +1172,7 @@ async def test_process_file_persists_only_degraded_stage_names(tmp_path: Path) -
     tsm = _fake_tsm()
     worker = IndexerWorker(
         pipeline=DegradedPipeline(),
-        task_state_manager=tsm,
+        task_state=RayTaskState(tsm),
         document_repo=repo,
     )
 
@@ -1202,7 +1209,7 @@ async def test_clean_reindex_clears_catalog_degradation(tmp_path: Path) -> None:
     repo = FakeDocumentRepo()
     worker = IndexerWorker(
         pipeline=CleanPipeline(),
-        task_state_manager=_fake_tsm(),
+        task_state=RayTaskState(_fake_tsm()),
         document_repo=repo,
     )
 
@@ -1234,7 +1241,7 @@ async def test_process_file_deletes_replaced_chunks_after_catalog_update(tmp_pat
     vector_store = FakeVectorStore()
     worker = IndexerWorker(
         pipeline=ReplacePipeline(),
-        task_state_manager=_fake_tsm(),
+        task_state=RayTaskState(_fake_tsm()),
         document_repo=repo,
         vector_store=vector_store,
     )
@@ -1272,7 +1279,7 @@ async def test_process_file_keeps_old_replace_chunks_when_catalog_update_fails(t
     vector_store = FakeVectorStore()
     worker = IndexerWorker(
         pipeline=ReplacePipeline(),
-        task_state_manager=_fake_tsm(),
+        task_state=RayTaskState(_fake_tsm()),
         document_repo=MissingCatalogRepo(),
         vector_store=vector_store,
     )
@@ -1301,7 +1308,7 @@ async def test_process_file_stores_indexation_config_snapshot_on_replace(tmp_pat
     repo = FakeDocumentRepo()
     worker = IndexerWorker(
         pipeline=_make_pipeline(processed, chunks),
-        task_state_manager=_fake_tsm(),
+        task_state=RayTaskState(_fake_tsm()),
         document_repo=repo,
     )
     indexation_config = {"parsing_strategy": "marker", "enable_contextualization": True}
@@ -1326,7 +1333,7 @@ async def test_process_file_success_sends_callback_with_status_and_metadata(
     path.write_bytes(b"content")
     processed = ProcessedDocument(document_id="d1", text_blocks=[TextBlock(text="content")])
     chunks = [Chunk(id="c1", text="content", partition="p")]
-    worker = IndexerWorker(pipeline=_make_pipeline(processed, chunks), task_state_manager=_fake_tsm())
+    worker = IndexerWorker(pipeline=_make_pipeline(processed, chunks), task_state=RayTaskState(_fake_tsm()))
 
     callback_mock = AsyncMock()
     monkeypatch.setattr("services.workers.indexer_actor.send_indexing_callback", callback_mock)
@@ -1359,7 +1366,7 @@ async def test_a_broken_success_callback_does_not_flip_a_completed_task_to_faile
     processed = ProcessedDocument(document_id="d1", text_blocks=[TextBlock(text="content")])
     chunks = [Chunk(id="c1", text="content", partition="p")]
     tsm = _fake_tsm()
-    worker = IndexerWorker(pipeline=_make_pipeline(processed, chunks), task_state_manager=tsm)
+    worker = IndexerWorker(pipeline=_make_pipeline(processed, chunks), task_state=RayTaskState(tsm))
 
     callback_mock = AsyncMock(side_effect=RuntimeError("boom"))
     monkeypatch.setattr("services.workers.indexer_actor.send_indexing_callback", callback_mock)
@@ -1389,7 +1396,7 @@ async def test_completion_retry_exhaustion_never_sends_success_callback(
     processed = ProcessedDocument(document_id="d1", text_blocks=[TextBlock(text="content")])
     chunks = [Chunk(id="c1", text="content", partition="p")]
     tsm = _fake_tsm()
-    worker = IndexerWorker(pipeline=_make_pipeline(processed, chunks), task_state_manager=tsm)
+    worker = IndexerWorker(pipeline=_make_pipeline(processed, chunks), task_state=RayTaskState(tsm))
     callback_mock = AsyncMock()
     monkeypatch.setattr("services.workers.indexer_actor.send_indexing_callback", callback_mock)
 
@@ -1399,7 +1406,7 @@ async def test_completion_retry_exhaustion_never_sends_success_callback(
         return await submit()
 
     monkeypatch.setattr(
-        "services.workers.indexer_actor.retry_idempotent_ray_actor_method",
+        "services.workers.ray_task_state.retry_idempotent_ray_actor_method",
         _completion_unavailable,
     )
 
@@ -1425,7 +1432,7 @@ async def test_rejected_atomic_completion_never_falls_back_to_split_writes(tmp_p
     chunks = [Chunk(id="c1", text="content", partition="p")]
     tsm = _fake_tsm()
     tsm.complete_with_degraded_stages.remote.return_value = "conflict"
-    worker = IndexerWorker(pipeline=_make_pipeline(processed, chunks), task_state_manager=tsm)
+    worker = IndexerWorker(pipeline=_make_pipeline(processed, chunks), task_state=RayTaskState(tsm))
 
     with pytest.raises(RuntimeError, match="rejected completion"):
         await worker.process_file(
@@ -1457,7 +1464,7 @@ async def test_missing_task_state_after_catalog_commit_reports_success_and_repai
     monkeypatch.setattr("services.workers.indexer_actor.send_indexing_callback", callback)
     worker = IndexerWorker(
         pipeline=_make_pipeline(processed, chunks),
-        task_state_manager=tsm,
+        task_state=RayTaskState(tsm),
         document_repo=FakeDocumentRepo(),
         job_repo=job_repo,
     )
@@ -1494,7 +1501,7 @@ async def test_cancelled_task_after_catalog_commit_finishes_without_error_or_cal
     monkeypatch.setattr("services.workers.indexer_actor.send_indexing_callback", callback)
     worker = IndexerWorker(
         pipeline=_make_pipeline(processed, chunks),
-        task_state_manager=tsm,
+        task_state=RayTaskState(tsm),
         document_repo=FakeDocumentRepo(),
     )
 
@@ -1529,7 +1536,7 @@ async def test_process_file_failure_sends_error_callback(tmp_path: Path, monkeyp
         embedder=FakeEmbedder(),
         vector_store=FakeVectorStore(),
     )
-    worker = IndexerWorker(pipeline=pipeline, task_state_manager=_fake_tsm())
+    worker = IndexerWorker(pipeline=pipeline, task_state=RayTaskState(_fake_tsm()))
 
     callback_mock = AsyncMock()
     monkeypatch.setattr("services.workers.indexer_actor.send_indexing_callback", callback_mock)
@@ -1578,7 +1585,7 @@ async def test_process_file_still_reports_the_original_failure_when_the_tsm_is_u
         embedder=FakeEmbedder(),
         vector_store=FakeVectorStore(),
     )
-    worker = IndexerWorker(pipeline=pipeline, task_state_manager=_fake_tsm())
+    worker = IndexerWorker(pipeline=pipeline, task_state=RayTaskState(_fake_tsm()))
 
     callback_mock = AsyncMock()
     monkeypatch.setattr("services.workers.indexer_actor.send_indexing_callback", callback_mock)
@@ -1589,7 +1596,7 @@ async def test_process_file_still_reports_the_original_failure_when_the_tsm_is_u
         raise RuntimeError("tsm unreachable")
 
     monkeypatch.setattr(
-        "services.workers.indexer_actor.retry_idempotent_ray_actor_method",
+        "services.workers.ray_task_state.retry_idempotent_ray_actor_method",
         _serializing_ok_report_fails,
     )
 
@@ -1621,7 +1628,7 @@ async def test_process_file_success_forwards_callback_token(tmp_path: Path, monk
     path.write_bytes(b"content")
     processed = ProcessedDocument(document_id="d1", text_blocks=[TextBlock(text="content")])
     chunks = [Chunk(id="c1", text="content", partition="p")]
-    worker = IndexerWorker(pipeline=_make_pipeline(processed, chunks), task_state_manager=_fake_tsm())
+    worker = IndexerWorker(pipeline=_make_pipeline(processed, chunks), task_state=RayTaskState(_fake_tsm()))
 
     callback_mock = AsyncMock()
     monkeypatch.setattr("services.workers.indexer_actor.send_indexing_callback", callback_mock)
@@ -1661,7 +1668,7 @@ async def test_process_file_failure_forwards_callback_token(tmp_path: Path, monk
         embedder=FakeEmbedder(),
         vector_store=FakeVectorStore(),
     )
-    worker = IndexerWorker(pipeline=pipeline, task_state_manager=_fake_tsm())
+    worker = IndexerWorker(pipeline=pipeline, task_state=RayTaskState(_fake_tsm()))
 
     callback_mock = AsyncMock()
     monkeypatch.setattr("services.workers.indexer_actor.send_indexing_callback", callback_mock)
@@ -1702,7 +1709,7 @@ async def test_process_file_catalog_failure_sets_failed_state(tmp_path: Path) ->
 
     worker = IndexerWorker(
         pipeline=_make_pipeline(processed, chunks),
-        task_state_manager=tsm,
+        task_state=RayTaskState(tsm),
         document_repo=BrokenRepo(),
     )
 
@@ -1737,7 +1744,7 @@ async def test_process_file_cleans_vectors_when_catalog_write_loses_delete_race(
     vector_store = FakeVectorStore()
     worker = IndexerWorker(
         pipeline=StoredPipeline(),
-        task_state_manager=_fake_tsm(),
+        task_state=RayTaskState(_fake_tsm()),
         document_repo=MissingCatalogRepo(),
         vector_store=vector_store,
         collection="vdb",
@@ -1773,7 +1780,7 @@ async def test_process_file_hands_the_catalog_write_the_config_that_built_the_ve
             embedder=embedder,
             vector_store=FakeVectorStore(),
         ),
-        task_state_manager=_fake_tsm(),
+        task_state=RayTaskState(_fake_tsm()),
         document_repo=repo,
     )
 
@@ -1806,7 +1813,7 @@ async def test_process_file_drops_vectors_the_catalog_refuses_as_stale(tmp_path:
     vector_store = FakeVectorStore()
     worker = IndexerWorker(
         pipeline=StoredPipeline(),
-        task_state_manager=tsm,
+        task_state=RayTaskState(tsm),
         document_repo=EditedEmbedderRepo(),
         vector_store=vector_store,
         collection="vdb",
@@ -1832,7 +1839,7 @@ async def test_process_file_cleans_task_marked_vectors_when_store_stage_fails(tm
     vector_store = FakeVectorStore()
     worker = IndexerWorker(
         pipeline=BrokenStorePipeline(),
-        task_state_manager=_fake_tsm(),
+        task_state=RayTaskState(_fake_tsm()),
         vector_store=vector_store,
         collection="vdb",
     )
@@ -1863,7 +1870,7 @@ async def test_process_file_replaces_topic_tags_after_successful_pipeline(tmp_pa
     repo = FakeTopicTagRepo()
     worker = IndexerWorker(
         pipeline=TaggingPipeline(),
-        task_state_manager=_fake_tsm(),
+        task_state=RayTaskState(_fake_tsm()),
         topic_tag_repo=repo,
     )
 
@@ -1897,7 +1904,7 @@ async def test_process_file_deletes_topic_tags_when_tagging_is_disabled(tmp_path
     repo = FakeTopicTagRepo()
     worker = IndexerWorker(
         pipeline=UntaggedPipeline(),
-        task_state_manager=_fake_tsm(),
+        task_state=RayTaskState(_fake_tsm()),
         topic_tag_repo=repo,
     )
 
@@ -1931,7 +1938,7 @@ async def test_process_file_deletes_topic_tags_when_tagging_key_absent(tmp_path:
     repo = FakeTopicTagRepo()
     worker = IndexerWorker(
         pipeline=UntaggedPipeline(),
-        task_state_manager=_fake_tsm(),
+        task_state=RayTaskState(_fake_tsm()),
         topic_tag_repo=repo,
     )
 
@@ -1965,7 +1972,7 @@ async def test_process_file_rejects_malformed_topic_tags_before_delete(tmp_path:
     vector_store = FakeVectorStore()
     worker = IndexerWorker(
         pipeline=BrokenTaggingPipeline(),
-        task_state_manager=tsm,
+        task_state=RayTaskState(tsm),
         document_repo=document_repo,
         topic_tag_repo=repo,
         vector_store=vector_store,
@@ -1999,7 +2006,7 @@ async def test_serializing_state_failure_still_sends_the_error_callback(
     tsm = _fake_tsm()
     # Not retryable, so the helper gives up at once instead of burning its budget.
     tsm.set_state.remote = AsyncMock(side_effect=RuntimeError("task state manager is gone"))
-    worker = IndexerWorker(pipeline=pipeline, task_state_manager=tsm)
+    worker = IndexerWorker(pipeline=pipeline, task_state=RayTaskState(tsm))
 
     callback_mock = AsyncMock()
     monkeypatch.setattr("services.workers.indexer_actor.send_indexing_callback", callback_mock)
@@ -2058,7 +2065,7 @@ async def test_process_file_stamps_started_at_when_the_task_leaves_the_queue(tmp
 
     worker = IndexerWorker(
         pipeline=_make_pipeline(processed, chunks),
-        task_state_manager=_fake_tsm(),
+        task_state=RayTaskState(_fake_tsm()),
         job_repo=repo,
     )
     await worker.process_file(
@@ -2106,7 +2113,7 @@ async def test_process_file_persists_its_actual_pipeline_stage_events(
     tsm = _fake_tsm()
     worker = IndexerWorker(
         pipeline=_make_pipeline(processed, [Chunk(id="c1", text="content", partition="p")]),
-        task_state_manager=tsm,
+        task_state=RayTaskState(tsm),
         job_repo=repo,
     )
     assert worker._stage_writer is not None
@@ -2151,7 +2158,7 @@ async def test_cancelled_pipeline_still_finalizes_stage_tracker_once(
     pipeline.run = AsyncMock(side_effect=asyncio.CancelledError)
     worker = IndexerWorker(
         pipeline=pipeline,
-        task_state_manager=_fake_tsm(),
+        task_state=RayTaskState(_fake_tsm()),
         job_repo=StageHistoryRepo(),
     )
     assert worker._stage_writer is not None
@@ -2181,7 +2188,7 @@ async def test_stage_history_database_failure_does_not_change_indexing_result(tm
     processed = ProcessedDocument(document_id="d1", text_blocks=[TextBlock(text="content")])
     worker = IndexerWorker(
         pipeline=_make_pipeline(processed, [Chunk(id="c1", text="content", partition="p")]),
-        task_state_manager=_fake_tsm(),
+        task_state=RayTaskState(_fake_tsm()),
         job_repo=UnavailableHistoryRepo(),
     )
 
@@ -2208,7 +2215,7 @@ async def test_process_file_does_not_stamp_a_task_cancelled_before_start(tmp_pat
     tsm.set_state.remote.return_value = False
     repo = _RecordingJobRepo()
 
-    worker = IndexerWorker(pipeline=AsyncMock(), task_state_manager=tsm, job_repo=repo)
+    worker = IndexerWorker(pipeline=AsyncMock(), task_state=RayTaskState(tsm), job_repo=repo)
 
     with pytest.raises(RuntimeError, match="cancelled before indexing started"):
         await worker.process_file(task_id="t1", path=str(path), metadata={"file_id": "f1"}, partition="p")
@@ -2226,7 +2233,7 @@ async def test_a_failed_job_write_does_not_fail_indexing(tmp_path: Path) -> None
 
     worker = IndexerWorker(
         pipeline=_make_pipeline(processed, chunks),
-        task_state_manager=_fake_tsm(),
+        task_state=RayTaskState(_fake_tsm()),
         job_repo=_RecordingJobRepo(raises=True),
     )
     result = await worker.process_file(
@@ -2249,7 +2256,7 @@ async def test_process_file_hands_the_catalog_write_its_fence_holder(tmp_path: P
     repo = FakeDocumentRepo()
     worker = IndexerWorker(
         pipeline=_make_pipeline(processed, chunks),
-        task_state_manager=_fake_tsm(),
+        task_state=RayTaskState(_fake_tsm()),
         document_repo=repo,
     )
 
@@ -2275,7 +2282,7 @@ async def test_process_file_without_a_fence_holder_writes_unchecked(tmp_path: Pa
     repo = FakeDocumentRepo()
     worker = IndexerWorker(
         pipeline=_make_pipeline(processed, chunks),
-        task_state_manager=_fake_tsm(),
+        task_state=RayTaskState(_fake_tsm()),
         document_repo=repo,
     )
 
@@ -2304,7 +2311,7 @@ async def test_process_file_whose_fence_was_taken_removes_its_vectors(tmp_path: 
     vector_store = FakeVectorStore()
     worker = IndexerWorker(
         pipeline=StoredPipeline(),
-        task_state_manager=_fake_tsm(),
+        task_state=RayTaskState(_fake_tsm()),
         document_repo=FenceTakenRepo(),
         vector_store=vector_store,
         collection="vdb",
@@ -2342,7 +2349,7 @@ async def test_process_file_frees_the_file_before_reporting_the_outcome(tmp_path
         repo.add_file_to_partition = AsyncMock(side_effect=RuntimeError("pg down"))
     worker = IndexerWorker(
         pipeline=_make_pipeline(processed, chunks),
-        task_state_manager=tsm,
+        task_state=RayTaskState(tsm),
         document_repo=repo,
         file_fence_repo=fences,
     )
@@ -2375,7 +2382,7 @@ def _ordered_worker(tmp_path: Path, events: list[str], monkeypatch: pytest.Monke
     monkeypatch.setattr("services.workers.indexer_actor.send_indexing_callback", callback)
     worker = IndexerWorker(
         pipeline=_make_pipeline(processed, chunks),
-        task_state_manager=tsm,
+        task_state=RayTaskState(tsm),
         document_repo=FakeDocumentRepo(),
         file_fence_repo=fences,
     )
@@ -2436,7 +2443,7 @@ async def test_keep_file_fence_alive_renews_until_the_fence_is_lost(monkeypatch:
 
     monkeypatch.setattr(module, "FILE_FENCE_RENEW_INTERVAL_SECONDS", 0)
     fences = SimpleNamespace(renew=AsyncMock(side_effect=[True, RuntimeError("pg down"), True, False]))
-    worker = IndexerWorker(pipeline=MagicMock(), task_state_manager=_fake_tsm(), file_fence_repo=fences)
+    worker = IndexerWorker(pipeline=MagicMock(), task_state=RayTaskState(_fake_tsm()), file_fence_repo=fences)
 
     await asyncio.wait_for(worker.keep_file_fence_alive(partition="p", file_id="f1", holder_id="t"), timeout=5)
 
@@ -2449,7 +2456,7 @@ async def test_keep_file_fence_alive_renews_until_the_fence_is_lost(monkeypatch:
 @pytest.mark.asyncio
 async def test_keep_file_fence_alive_is_a_no_op_without_a_fence() -> None:
     fences = SimpleNamespace(renew=AsyncMock())
-    worker = IndexerWorker(pipeline=MagicMock(), task_state_manager=_fake_tsm(), file_fence_repo=fences)
+    worker = IndexerWorker(pipeline=MagicMock(), task_state=RayTaskState(_fake_tsm()), file_fence_repo=fences)
 
     await asyncio.wait_for(worker.keep_file_fence_alive(partition="p", file_id="f1", holder_id=None), timeout=1)
 
@@ -2461,14 +2468,14 @@ async def test_keep_file_fence_alive_is_a_no_op_without_a_fence() -> None:
 async def test_holds_file_fence_compares_the_current_holder(holder, expected) -> None:
     current = None if holder is None else SimpleNamespace(holder_id=holder)
     fences = SimpleNamespace(get=AsyncMock(return_value=current))
-    worker = IndexerWorker(pipeline=MagicMock(), task_state_manager=_fake_tsm(), file_fence_repo=fences)
+    worker = IndexerWorker(pipeline=MagicMock(), task_state=RayTaskState(_fake_tsm()), file_fence_repo=fences)
 
     assert await worker.holds_file_fence(partition="p", file_id="f1", holder_id="t") is expected
 
 
 @pytest.mark.asyncio
 async def test_holds_file_fence_without_fences_is_always_true() -> None:
-    worker = IndexerWorker(pipeline=MagicMock(), task_state_manager=_fake_tsm())
+    worker = IndexerWorker(pipeline=MagicMock(), task_state=RayTaskState(_fake_tsm()))
 
     assert await worker.holds_file_fence(partition="p", file_id="f1", holder_id=None) is True
 
@@ -2519,7 +2526,7 @@ def _replacing_worker(events: list[str], cleaner: Any, *, commits: bool = True) 
 
     worker = IndexerWorker(
         pipeline=ReplacePipeline(),
-        task_state_manager=_fake_tsm(),
+        task_state=RayTaskState(_fake_tsm()),
         document_repo=CatalogRepo(),
         vector_store=VectorStore(),
         originals_cleaner=cleaner,
@@ -2582,3 +2589,169 @@ async def test_nothing_is_deleted_without_a_previous_original(tmp_path: Path, re
 
     assert cleaner.deleted == []
     assert ("read source" in events) is replace
+
+
+# --- The worker reports through TaskStatePort only ------------------------------
+#
+# The worker runs here with an in-memory port, no TaskStateManager and no Ray:
+# what it reports, and what it does with each answer, depends on the port alone.
+
+
+class InMemoryTaskState(TaskStatePort):
+    def __init__(self, *, started: bool = True, completion: TaskCompletion = "completed", failed: bool = True):
+        self.calls: list[tuple[Any, ...]] = []
+        self._started, self._completion, self._failed = started, completion, failed
+
+    async def start(self, task_id: str) -> bool:
+        self.calls.append(("start", task_id))
+        return self._started
+
+    async def complete(self, task_id: str, degraded_stages: list[str]) -> TaskCompletion:
+        self.calls.append(("complete", task_id, list(degraded_stages)))
+        return self._completion
+
+    async def fail(self, task_id: str, traceback_text: str, error_reason: str) -> bool:
+        self.calls.append(("fail", task_id, error_reason))
+        return self._failed
+
+
+class _ExplodingParser:
+    async def parse(self, document: Document) -> ProcessedDocument:
+        raise RuntimeError("parser exploded")
+
+    def supported_types(self) -> list[str]:
+        return [DocumentType.TEXT.value]
+
+
+@pytest.fixture
+def upload_file(tmp_path: Path) -> str:
+    path = tmp_path / "doc.txt"
+    path.write_bytes(b"content")
+    return str(path)
+
+
+@pytest.fixture
+def sent_callbacks(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    sent = AsyncMock()
+    monkeypatch.setattr("services.workers.indexer_actor.send_indexing_callback", sent)
+    return sent
+
+
+def _indexing_pipeline():
+    processed = ProcessedDocument(document_id="d1", text_blocks=[TextBlock(text="content")])
+    return _make_pipeline(processed, [Chunk(id="c1", text="content", partition="p")])
+
+
+def _failing_pipeline():
+    return build_indexing_pipeline(
+        parser=_ExplodingParser(), chunker=FakeChunker([]), embedder=FakeEmbedder(), vector_store=FakeVectorStore()
+    )
+
+
+async def _run(worker: IndexerWorker, upload: str) -> dict[str, Any]:
+    return await worker.process_file(
+        task_id="t1",
+        path=upload,
+        metadata={"file_id": "f1"},
+        partition="p",
+        user={"id": 7},
+        callback_url="https://client.example/callback",
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_success_starts_then_completes_and_sends_the_success_callback(upload_file, sent_callbacks) -> None:
+    state = InMemoryTaskState()
+    worker = IndexerWorker(pipeline=_indexing_pipeline(), task_state=state, document_repo=FakeDocumentRepo())
+
+    assert (await _run(worker, upload_file))["stored_count"] == 1
+
+    assert state.calls == [("start", "t1"), ("complete", "t1", [])]
+    assert [call.args[3] for call in sent_callbacks.await_args_list] == ["success"]
+
+
+@pytest.mark.asyncio
+async def test_a_failure_starts_then_fails_and_sends_the_error_callback(upload_file, sent_callbacks) -> None:
+    state = InMemoryTaskState()
+    worker = IndexerWorker(pipeline=_failing_pipeline(), task_state=state)
+
+    with pytest.raises(RuntimeError, match="parser exploded"):
+        await _run(worker, upload_file)
+
+    assert [call[0] for call in state.calls] == ["start", "fail"]
+    assert "parser exploded" in state.calls[1][2]
+    assert [call.args[3] for call in sent_callbacks.await_args_list] == ["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_failure_of_a_cancelled_task_sends_no_callback(upload_file, sent_callbacks) -> None:
+    state = InMemoryTaskState(failed=False)
+    worker = IndexerWorker(pipeline=_failing_pipeline(), task_state=state)
+
+    with pytest.raises(RuntimeError, match="parser exploded"):
+        await _run(worker, upload_file)
+
+    sent_callbacks.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_task_cancelled_before_it_started_runs_nothing_and_reports_nothing(upload_file, sent_callbacks) -> None:
+    state = InMemoryTaskState(started=False)
+    worker = IndexerWorker(pipeline=_indexing_pipeline(), task_state=state, document_repo=FakeDocumentRepo())
+
+    with pytest.raises(RuntimeError, match="cancelled before indexing started"):
+        await _run(worker, upload_file)
+
+    assert state.calls == [("start", "t1")]
+    sent_callbacks.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_after_the_commit_completes_without_a_callback(upload_file, sent_callbacks) -> None:
+    state = InMemoryTaskState(completion="cancelled")
+    worker = IndexerWorker(pipeline=_indexing_pipeline(), task_state=state, document_repo=FakeDocumentRepo())
+
+    assert (await _run(worker, upload_file))["stored_count"] == 1
+
+    assert [call[0] for call in state.calls] == ["start", "complete"]
+    sent_callbacks.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_missing_task_repairs_its_durable_row_and_reports_success(upload_file, sent_callbacks) -> None:
+    state = InMemoryTaskState(completion="missing")
+    job_repo = _RecordingJobRepo()
+    worker = IndexerWorker(
+        pipeline=_indexing_pipeline(), task_state=state, document_repo=FakeDocumentRepo(), job_repo=job_repo
+    )
+
+    await _run(worker, upload_file)
+
+    assert [job.status for job in job_repo.saved] == [DocumentStatus.SERIALIZING, DocumentStatus.COMPLETED]
+    assert [call.args[3] for call in sent_callbacks.await_args_list] == ["success"]
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_completion_fails_the_run(upload_file, sent_callbacks) -> None:
+    state = InMemoryTaskState(completion="rejected")
+    worker = IndexerWorker(pipeline=_indexing_pipeline(), task_state=state, document_repo=FakeDocumentRepo())
+
+    with pytest.raises(RuntimeError, match="rejected completion"):
+        await _run(worker, upload_file)
+
+    assert [call[0] for call in state.calls] == ["start", "complete", "fail"]
+    assert [call.args[3] for call in sent_callbacks.await_args_list] == ["error"]
+
+
+@pytest.mark.asyncio
+async def test_an_unreachable_task_state_still_sends_the_error_callback(upload_file, sent_callbacks) -> None:
+    class Unreachable(InMemoryTaskState):
+        async def fail(self, task_id: str, traceback_text: str, error_reason: str) -> bool:
+            raise RuntimeError("task state unreachable")
+
+    worker = IndexerWorker(pipeline=_failing_pipeline(), task_state=Unreachable())
+
+    with pytest.raises(RuntimeError, match="parser exploded"):
+        await _run(worker, upload_file)
+
+    assert [call.args[3] for call in sent_callbacks.await_args_list] == ["error"]

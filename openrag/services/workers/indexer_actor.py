@@ -20,18 +20,18 @@ from core.models.document import Document, DocumentType
 from core.models.stage_progress import StageProgressWorkerSnapshot, StageTaskPhase
 from core.observability.file_fence_metrics import record_file_fence_renewal_failure
 from core.observability.ray_metrics import initialize_stage_writer_counters
+from core.ports.task_state import TaskStatePort
 from core.utils.error_summary import failure_reason_from_exception
 from core.utils.exceptions import NoIndexableContentError
 from core.utils.failure_kind import classify_failure
 from core.utils.logging import get_logger
-from services.workers.failure_reporting import log_interrupted_failure, log_task_failure, submit_task_failure
+from services.workers.failure_reporting import log_interrupted_failure, log_task_failure
 from services.workers.indexing_callback import send_indexing_callback
 from services.workers.pipeline_builder import (
     REPLACE_OLD_CHUNK_COLLECTION_ROW_KEY,
     REPLACE_OLD_CHUNK_IDS_ROW_KEY,
     IndexingPipeline,
 )
-from services.workers.ray_utils import retry_idempotent_ray_actor_method
 from services.workers.stage_event_writer import StageEventWriter
 from services.workers.stage_tracker import StageTracker
 from services.workers.stages._common import run_with_optional_timeout
@@ -45,10 +45,10 @@ logger = get_logger()
 
 
 class _TaskCancelledBeforeStart(Exception):
-    """Internal signal: ``set_state(SERIALIZING)`` reported the task as already
-    fenced (cancelled) — not a failure, so it must skip failure-marking and the
-    error callback entirely (distinct from the TSM *raising*, which is a real
-    outage and does need both)."""
+    """Internal signal: the task state reported the task as already cancelled
+    when the worker started it — not a failure, so it must skip failure-marking
+    and the error callback entirely (distinct from the task state *raising*,
+    which is a real outage and does need both)."""
 
 
 class IndexerWorker:
@@ -58,21 +58,24 @@ class IndexerWorker:
     instantiable in tests.  The production Ray actor wraps this class
     (or applies ``@ray.remote`` at startup).
 
-    State transitions reported to *task_state_manager* are compatible
-    with the existing queue-monitoring states:
+    It reports the task's progress through *task_state* only
+    (:class:`~core.ports.task_state.TaskStatePort`), never to what keeps the
+    state. The transitions are compatible with the existing queue-monitoring
+    states:
 
     ``SERIALIZING`` — processing has started (parse + chunk + embed + store)
     ``COMPLETED``   — pipeline finished successfully
-    ``FAILED``      — pipeline raised; set via ``set_failed_if_not_cancelled``
+    ``FAILED``      — pipeline raised, unless the task was cancelled
 
     Callers are responsible for setting ``QUEUED`` *before* dispatching
-    the task, and for storing the object ref via ``set_object_ref``.
+    the task. On the Ray path the caller also stores the object ref
+    (``set_object_ref``), and passes a ``RayTaskState``.
     """
 
     def __init__(
         self,
         pipeline: IndexingPipeline,
-        task_state_manager: Any,
+        task_state: TaskStatePort,
         document_repo: Any = None,
         topic_tag_repo: Any = None,
         vector_store: Any = None,
@@ -85,7 +88,7 @@ class IndexerWorker:
         upload_store: ObjectStore | None = None,
     ) -> None:
         self._pipeline = pipeline
-        self._tsm = task_state_manager
+        self._task_state = task_state
         self._document_repo = document_repo
         self._topic_tag_repo = topic_tag_repo
         self._vector_store = vector_store
@@ -312,13 +315,9 @@ class IndexerWorker:
         try:
             if self._stage_writer is not None:
                 await self._stage_writer.wait_for_summary_capacity()
-            # Inside the try so a TaskStateManager outage here still reaches
-            # the except block below and sends the error callback.
-            accepted = await retry_idempotent_ray_actor_method(
-                lambda: self._tsm.set_state.remote(task_id, "SERIALIZING"),
-                task_description=f"set_state({task_id}, SERIALIZING)",
-            )
-            if accepted is False:
+            # Inside the try so a task-state outage here still reaches the
+            # except block below and sends the error callback.
+            if not await self._task_state.start(task_id):
                 raise _TaskCancelledBeforeStart
             stage_tracker = StageTracker(
                 task_id,
@@ -408,10 +407,7 @@ class IndexerWorker:
                 await before_success()
             await self.release_file_fence(partition=partition, file_id=file_id, holder_id=fence_holder_id)
             finish_stage_tracker_once()
-            completion_outcome = await retry_idempotent_ray_actor_method(
-                lambda: self._tsm.complete_with_degraded_stages.remote(task_id, degraded_stages),
-                task_description=f"complete_with_degraded_stages({task_id})",
-            )
+            completion_outcome = await self._task_state.complete(task_id, degraded_stages)
             if completion_outcome == "missing":
                 await self._record_completed(
                     task_id,
@@ -431,7 +427,7 @@ class IndexerWorker:
             elif completion_outcome != "completed":
                 raise RuntimeError(f"Task state manager rejected completion for task {task_id}")
         except _TaskCancelledBeforeStart:
-            # The TSM already told us this task is fenced/cancelled — no need to
+            # The task state already told us this task is cancelled — no need to
             # ask it again, and a cancellation must not fire an error callback.
             raise RuntimeError(f"Task {task_id} was cancelled before indexing started") from None
         except Exception as exc:
@@ -454,17 +450,9 @@ class IndexerWorker:
                 if on_failure_report is not None:
                     on_failure_report()
                 try:
-                    was_failed = await retry_idempotent_ray_actor_method(
-                        lambda: submit_task_failure(
-                            self._tsm,
-                            task_id,
-                            tb,
-                            error_reason,
-                        ),
-                        task_description=f"set_failed_if_not_cancelled({task_id})",
-                    )
+                    was_failed = await self._task_state.fail(task_id, tb, error_reason)
                 except Exception:
-                    # TSM still unreachable: treat as failed so the callback still fires.
+                    # Task state still unreachable: treat as failed so the callback still fires.
                     was_failed = True
             except asyncio.CancelledError:
                 log_interrupted_failure(log, exc, error_reason)

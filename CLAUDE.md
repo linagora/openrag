@@ -86,6 +86,7 @@ The main application entry point is `openrag/api/main.py` which creates a FastAP
 **Ray Actors** (distributed components):
 - `Indexer` (`openrag/services/workers/indexer_pool.py`) - Handles document ingestion, chunking, and insertion into vector DB
 - `TaskStateManager` (`openrag/services/workers/task_state.py`) - Tracks async task states: QUEUED → SERIALIZING → COMPLETED (or FAILED or CANCELLED)
+  - `IndexerWorker` (`openrag/services/workers/indexer_actor.py`) reports a task's start, completion and failure through `TaskStatePort` (`openrag/core/ports/task_state.py`) only; on the Ray path the adapter is `RayTaskState` (`openrag/services/workers/ray_task_state.py`), which makes those calls on `TaskStateManager`
 - `Vectordb` / `MilvusDB` (`openrag/services/storage/milvus_store.py`) - Vector database operations with hybrid search (dense + BM25 sparse)
 - `DocSerializer` (`openrag/services/workers/parsers/doc_serializer.py`) - Serializes files to Document objects using appropriate loaders
 - `MarkerPool` / `MarkerWorker` (`openrag/services/workers/parsers/marker_workers.py`) - Pool of workers for PDF processing with Marker
