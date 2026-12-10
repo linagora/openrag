@@ -105,19 +105,25 @@ async def cancel_queue_jobs_on(
     return len(running) + len(ids)
 
 
-async def cancel_file_queue_jobs_on(connection: asyncpg.Connection, *, partition: str, file_id: str) -> int:
-    """``cancel_queue_jobs_on`` for one file being deleted, after the locks an enqueue takes.
+async def lock_file_for_delete_on(connection: asyncpg.Connection, *, partition: str, file_id: str) -> None:
+    """The locks an enqueue of the file takes, in its order, before a delete decides.
 
     The partition's row (``FOR KEY SHARE``), the fence's creation lock, then
-    the fence: an enqueue of the file in flight commits first and is cancelled
-    with the rest, and a later one waits for the delete.
+    the fence: an enqueue of the file in flight commits first, and a later one
+    waits for the delete. Every writer of the file's jobs and catalog row takes
+    the fence first, so the delete can read the catalog row before it cancels.
     """
     await connection.execute("SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE", partition)
     await PgFileFenceRepository.lock_creation(connection, partition, file_id)
     await connection.execute(
         "SELECT 1 FROM file_fences WHERE partition_name = $1 AND file_id = $2 FOR UPDATE", partition, file_id
     )
+
+
+async def cancel_file_queue_jobs_on(connection: asyncpg.Connection, *, partition: str, file_id: str) -> int:
+    """``cancel_queue_jobs_on`` for one file being deleted, after ``lock_file_for_delete_on``."""
+    await lock_file_for_delete_on(connection, partition=partition, file_id=file_id)
     return await cancel_queue_jobs_on(connection, partition=partition, file_id=file_id)
 
 
-__all__ = ["cancel_file_queue_jobs_on", "cancel_queue_jobs_on"]
+__all__ = ["cancel_file_queue_jobs_on", "cancel_queue_jobs_on", "lock_file_for_delete_on"]

@@ -853,3 +853,28 @@ async def test_a_file_delete_cancels_a_replace_enqueued_while_it_starts(postgres
     assert await asyncio.wait_for(delete, timeout=5)
     row = await _row(postgres_store, "mid-enqueue")
     assert (row["status"], row["error_code"]) == ("CANCELLED", "deleted")
+
+
+async def test_a_workspace_cleanup_that_declines_to_delete_leaves_the_files_jobs(postgres_store, submission):
+    """Not claimed for its final delete: the file stays, so its queued replace stays, with what it holds."""
+    first = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    assert await _commit(postgres_store, running)
+    assert (
+        await postgres_store.job_repo.settle_job(
+            job_id=first.id, attempt=running.attempt, owner="worker-a", status=DocumentStatus.COMPLETED
+        )
+        == "settled"
+    )
+    replace = submission.model_copy(update={"id": "replace", "file_id": first.file_id, "object_key": "uploads/r"})
+    await postgres_store.job_repo.enqueue(replace, default_quota=50, replace=True)
+    reserved = await _reservations(postgres_store, replace.user_id)
+
+    async with postgres_store.workspace_repo.cleanup_session(first.file_id, PARTITION) as owned:
+        assert not await owned.finalize_claimed_file_cleanup(first.file_id, PARTITION)
+
+    assert await postgres_store.document_repo.file_exists_in_partition(first.file_id, PARTITION)
+    row = await _row(postgres_store, "replace")
+    assert (row["status"], row["error_code"]) == ("QUEUED", None)
+    assert await _reservations(postgres_store, replace.user_id) == reserved
+    assert await _upload_cleanups(postgres_store) == {}
