@@ -22,7 +22,7 @@ from services.workers.indexer_actor import _load_document
 from services.workers.parsers.parser_dispatcher import ParserDispatcher
 from services.workers.pipeline_builder import IndexingPipeline, PipelineTimeouts
 from services.workers.stage_tracker import StageTracker
-from services.workers.stages.store import INDEXING_TASK_ID_METADATA_KEY
+from services.workers.stages.store import INDEXING_ATTEMPT_METADATA_KEY, INDEXING_TASK_ID_METADATA_KEY
 
 
 @pytest.fixture(autouse=True)
@@ -520,6 +520,32 @@ async def test_later_failure_cleans_only_current_attempt(setup_pipeline, failure
     assert "_replace_old_chunk_ids" not in row
     assert "chunks" not in row and "processed_document" not in row
     assert pipeline.parser.closed
+
+
+@pytest.mark.parametrize("file_format", ["csv", "xlsx"])
+async def test_a_queue_attempt_tags_its_chunks_and_cleans_only_its_own(setup_pipeline, file_format):
+    """Section 4 on the tabular path: each chunk carries the attempt, and a failure removes that attempt's only."""
+    pipeline, row, _ = setup_pipeline
+    if file_format == "xlsx":
+        pipeline = _use_workbook(pipeline, row)
+    row["attempt"] = 3
+    pipeline.vector_store.fail_at = 2
+
+    with pytest.raises(RuntimeError, match="store unavailable"):
+        await pipeline.run(row)
+
+    store = pipeline.vector_store
+    stored = [chunk for group, _ in store.calls for chunk in group]
+    assert stored
+    assert all(chunk.metadata[INDEXING_ATTEMPT_METADATA_KEY] == 3 for chunk in stored)
+    assert store.deleted_filters == [
+        {
+            "partition": "customers",
+            "file_id": "csv-file",
+            INDEXING_TASK_ID_METADATA_KEY: "current-attempt",
+            INDEXING_ATTEMPT_METADATA_KEY: 3,
+        }
+    ]
 
 
 async def test_empty_csv_does_not_delete_existing_index(setup_pipeline):
