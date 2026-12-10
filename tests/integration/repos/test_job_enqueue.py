@@ -445,7 +445,7 @@ async def test_superseded_upload_cleanup_survives_failed_delete_and_job_retentio
     repository = postgres_store.job_repo
     await repository.enqueue(old, default_quota=-1)
     await repository.enqueue(new, default_quota=-1, replace=True)
-    await sweep_superseded_uploads(repository, store, data_dir=tmp_path)
+    await sweep_superseded_uploads(repository, store)
     assert await store.exists(old.object_key)
     assert await store.exists(new.object_key)
     assert await repository.claim_superseded_uploads(limit=10, source_prefix=_SOURCE_PREFIX) == []
@@ -458,7 +458,7 @@ async def test_superseded_upload_cleanup_survives_failed_delete_and_job_retentio
     assert await repository.purge_terminal_jobs(older_than=datetime.now(UTC)) == 1
     await postgres_store.pool.execute("UPDATE queue_superseded_uploads SET retry_at = clock_timestamp()")
     store.should_fail = False
-    await sweep_superseded_uploads(repository, store, data_dir=tmp_path)
+    await sweep_superseded_uploads(repository, store)
 
     assert not await store.exists(old.object_key)
     assert await store.exists(new.object_key)
@@ -558,7 +558,7 @@ async def test_superseded_legacy_key_does_not_remove_a_catalog_original(postgres
         submission.partition,
         {"source": str(original.resolve())},
     )
-    await sweep_superseded_uploads(repository, FsObjectStore(tmp_path), data_dir=tmp_path)
+    await sweep_superseded_uploads(repository, FsObjectStore(tmp_path))
 
     assert original.read_bytes() == b"catalog original"
     assert await postgres_store.pool.fetchval("SELECT count(*) FROM queue_superseded_uploads") == 0
@@ -593,7 +593,7 @@ async def test_sweep_deletes_a_superseded_upload_but_never_a_markdown_sidecar(
     repository = postgres_store.job_repo
     await repository.enqueue(old, default_quota=-1)
     await repository.enqueue(new, default_quota=-1, replace=True)
-    await sweep_superseded_uploads(repository, store, data_dir=tmp_path)
+    await sweep_superseded_uploads(repository, store)
 
     # A markdown sidecar is never a staged upload (D15): its record goes, its object stays.
     assert await store.exists(old.object_key) is (kind == "markdown_sidecar")
