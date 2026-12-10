@@ -3453,6 +3453,9 @@ class TestNewFieldIsMadeSearchable:
         [
             (MilvusException(code=8, message="rate limit exceeded[rate=0]"), True),
             (MilvusException(code=1100, message="collection not loaded"), False),
+            # The flush carries the timeout; pymilvus re-raises its deadline raw.
+            (_RpcError(grpc.StatusCode.DEADLINE_EXCEEDED), True),
+            (_RpcError(grpc.StatusCode.INVALID_ARGUMENT), False),
         ],
     )
     async def test_a_refused_flush_is_classified_like_a_write(
@@ -3473,7 +3476,7 @@ class TestNewFieldIsMadeSearchable:
         _section_ids(store, [])
         await store.write_vectors("vector_bge_m3", {"12": [0.2]})
 
-        store._client.flush.assert_called_once_with(store._collection_name)
+        store._client.flush.assert_called_once_with(store._collection_name, timeout=store._timeout)
 
     @pytest.mark.parametrize(
         "write",
@@ -3500,7 +3503,7 @@ class TestNewFieldIsMadeSearchable:
 
         await write(store)
 
-        store._client.flush.assert_called_once_with(store._collection_name)
+        store._client.flush.assert_called_once_with(store._collection_name, timeout=store._timeout)
 
     async def test_it_waits_until_the_field_answers(self, store: MilvusVectorStore, monkeypatch) -> None:
         # The flushed data takes a moment to be indexed and loaded.
@@ -3512,6 +3515,16 @@ class TestNewFieldIsMadeSearchable:
 
         assert store._async_client.search.await_count == 2
         assert store._async_client.search.call_args.kwargs["anns_field"] == "vector_bge_m3"
+        assert store._async_client.search.call_args.kwargs["timeout"] == store._timeout
+
+    async def test_a_probe_out_of_time_is_tried_again(self, store: MilvusVectorStore, monkeypatch) -> None:
+        monkeypatch.setattr(milvus_store_module, "_SEARCHABLE_POLL", 0)
+        await self._new_field(store)
+        store._async_client.search = AsyncMock(side_effect=[_RpcError(grpc.StatusCode.DEADLINE_EXCEEDED), [[]]])
+
+        await store.make_searchable("vector_bge_m3")
+
+        assert store._async_client.search.await_count == 2
 
     async def test_a_field_that_never_answers_is_an_error(self, store: MilvusVectorStore, monkeypatch) -> None:
         monkeypatch.setattr(milvus_store_module, "_SEARCHABLE_TIMEOUT", 0)
@@ -3913,3 +3926,53 @@ class TestVectorFieldRouting:
         store._client.describe_collection.side_effect = RuntimeError("collection does not exist")
 
         assert await store.vector_dimension(FIELD) is None
+
+
+class _SizedRpcError(_RpcError):
+    def __init__(self, code: grpc.StatusCode, details: str) -> None:
+        super().__init__(code)
+        self._details = details
+
+    def details(self) -> str:
+        return self._details
+
+
+@pytest.mark.parametrize(
+    ("error", "transient"),
+    [
+        (_SizedRpcError(grpc.StatusCode.RESOURCE_EXHAUSTED, "Received message larger than max (5 vs. 4)"), False),
+        (_SizedRpcError(grpc.StatusCode.RESOURCE_EXHAUSTED, "Sent message larger than max (5 vs. 4)"), False),
+        (_SizedRpcError(grpc.StatusCode.RESOURCE_EXHAUSTED, "server is out of memory"), True),
+        (_RpcError(grpc.StatusCode.RESOURCE_EXHAUSTED), True),
+    ],
+)
+def test_a_message_over_grpcs_size_limit_is_not_transient(error, transient):
+    """Waiting can't make the same message fit (review of #1574)."""
+    assert milvus_store_module._is_transient_rpc(error) is transient
+
+
+@pytest.mark.parametrize("reader", ["ids", "chunks"])
+@pytest.mark.parametrize(
+    ("error", "unavailable"),
+    [
+        (_RpcError(grpc.StatusCode.DEADLINE_EXCEEDED), True),
+        (_RpcError(grpc.StatusCode.UNAVAILABLE), True),
+        (MilvusException(code=8, message="rate limit exceeded[rate=0]"), True),
+        (_RpcError(grpc.StatusCode.INVALID_ARGUMENT), False),
+    ],
+)
+async def test_a_filter_read_milvus_cannot_answer_now_is_a_dependency(store, reader, error, unavailable):
+    """A replace's old-chunk lookup, a copy's read: an outage is waited out, not a failure of the file."""
+    store._client.query_iterator.side_effect = error
+    read = (
+        store.query_ids_by_filter("test_collection", {"partition": "p"})
+        if reader == "ids"
+        else store.query_chunks_by_filter("test_collection", {"partition": "p"}, output_fields=["_id"])
+    )
+
+    with pytest.raises(Exception) as raised:
+        await read
+
+    assert isinstance(raised.value, VDBConnectionError) is unavailable
+    if not unavailable:
+        assert raised.value is error

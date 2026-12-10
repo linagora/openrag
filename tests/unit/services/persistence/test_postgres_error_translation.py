@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import socket
+from contextlib import asynccontextmanager
 
 import asyncpg
 import pytest
 from core.utils.exceptions import PostgresError, PostgresUnavailableError
 from core.utils.failure_kind import classify_failure
 from services.persistence.document_repo import PgDocumentRepository
-from services.persistence.errors import translate_postgres_error, translates_postgres_errors
+from services.persistence.errors import (
+    _is_async_context_manager,
+    translate_postgres_error,
+    translates_postgres_errors,
+)
 from services.persistence.file_fence_repo import PgFileFenceRepository
 from services.persistence.job_repo import PgJobRepository
 from services.persistence.topic_tag_repo import PgTopicTagRepository
@@ -111,6 +116,38 @@ async def test_the_decorator_wraps_public_coroutines_only():
         await Repository()._helper()
 
 
+async def test_the_decorator_translates_a_context_managers_entry_and_exit():
+    """``cleanup_session``, ``task_list_snapshot``: a driver error taking or letting go of their locks (review of #1574)."""
+
+    @translates_postgres_errors
+    class Repository:
+        @asynccontextmanager
+        async def enter_fails(self):
+            raise ConnectionResetError("dropped while taking the lock")
+            yield
+
+        @asynccontextmanager
+        async def exit_fails(self):
+            yield "session"
+            raise asyncpg.exceptions.ConnectionDoesNotExistError("dropped while letting go")
+
+        @asynccontextmanager
+        async def fine(self):
+            yield "session"
+
+    with pytest.raises(PostgresUnavailableError) as raised:
+        async with Repository().enter_fails():
+            pass
+    assert isinstance(raised.value.__cause__, ConnectionResetError)
+    with pytest.raises(PostgresUnavailableError):
+        async with Repository().exit_fails() as session:
+            assert session == "session"
+    # The caller's own error in the body goes through as it is.
+    with pytest.raises(asyncpg.exceptions.ConnectionDoesNotExistError):
+        async with Repository().fine():
+            raise asyncpg.exceptions.ConnectionDoesNotExistError("the caller's")
+
+
 @pytest.mark.parametrize(
     "repository",
     [
@@ -129,3 +166,16 @@ def test_every_repository_on_the_indexing_path_translates(repository):
         if not name.startswith("_") and callable(attribute) and hasattr(attribute, "__wrapped__")
     )
     assert method.__wrapped__ is not None
+
+
+@pytest.mark.parametrize(
+    ("repository", "method"),
+    [(PgWorkspaceRepository, "cleanup_session"), (PgJobRepository, "task_list_snapshot")],
+)
+def test_the_repositories_context_managers_translate(repository, method):
+    attribute = vars(repository).get(method)
+    if attribute is None:
+        pytest.skip(f"{repository.__name__} has no {method}")
+    # Wrapped around the context manager itself, not just the generator it wraps.
+    assert _is_async_context_manager(attribute.__wrapped__)
+    assert attribute.__name__ == method

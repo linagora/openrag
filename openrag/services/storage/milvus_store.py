@@ -728,7 +728,31 @@ def _is_transient_rpc(exc: grpc.RpcError) -> bool:
     as it translates a ``MilvusException``, by their code.
     """
     code = getattr(exc, "code", None)
-    return callable(code) and code() in _TRANSIENT_RPC_CODES
+    if not callable(code) or code() not in _TRANSIENT_RPC_CODES:
+        return False
+    # gRPC also answers RESOURCE_EXHAUSTED for a message over its size limit,
+    # which waiting can't fix: its fixed text says so (grpc core's
+    # message_size_filter), as no code does.
+    details = getattr(exc, "details", None)
+    text = details() if callable(details) else None
+    return not (
+        code() == grpc.StatusCode.RESOURCE_EXHAUSTED
+        and isinstance(text, str)
+        and text.startswith(_MESSAGE_SIZE_DETAILS)
+    )
+
+
+#: gRPC's own text for a message over its size limit (``RESOURCE_EXHAUSTED``).
+_MESSAGE_SIZE_DETAILS = ("Received message larger than max", "Sent message larger than max")
+
+
+def _read_unavailable(exc: BaseException) -> bool:
+    """A filter read Milvus couldn't answer for now: the transient errors a write is retried on."""
+    if isinstance(exc, MilvusException):
+        return _is_transient(exc)
+    if isinstance(exc, grpc.RpcError):
+        return _is_transient_rpc(exc)
+    return False
 
 
 def _is_transient(exc: MilvusException) -> bool:
@@ -2825,9 +2849,13 @@ class MilvusVectorStore(VectorStore):
         that, later writes into the field are searchable at once.
         """
         try:
-            await asyncio.to_thread(self._client.flush, self._collection_name)
+            await asyncio.to_thread(self._client.flush, self._collection_name, timeout=self._timeout)
         except MilvusException as e:
             raise (VDBUnavailableError if _is_transient(e) else VDBInsertError)(
+                f"Milvus flush failed: {e!s}", collection_name=self._collection_name
+            ) from e
+        except grpc.RpcError as e:
+            raise (VDBUnavailableError if _is_transient_rpc(e) else VDBInsertError)(
                 f"Milvus flush failed: {e!s}", collection_name=self._collection_name
             ) from e
         dimension = await self.vector_dimension(field)
@@ -2839,10 +2867,14 @@ class MilvusVectorStore(VectorStore):
         while True:
             try:
                 await self._async_client.search(
-                    collection_name=self._collection_name, data=[probe], anns_field=field, limit=1
+                    collection_name=self._collection_name,
+                    data=[probe],
+                    anns_field=field,
+                    limit=1,
+                    timeout=self._timeout,
                 )
                 return
-            except MilvusException as e:
+            except (MilvusException, grpc.RpcError) as e:
                 if time.monotonic() >= deadline:
                     raise VDBSearchError(
                         f"`{field}` still refuses searches {_SEARCHABLE_TIMEOUT:.0f}s after a flush: {e!s}",
@@ -3132,8 +3164,24 @@ class MilvusVectorStore(VectorStore):
         """
         self._resolve_collection(collection)
         expr = self._build_filter_expr(filters)
-        rows = await asyncio.to_thread(self._iter_query, expr, ["_id"])
+        try:
+            rows = await asyncio.to_thread(self._iter_query, expr, ["_id"])
+        except (MilvusException, grpc.RpcError) as e:
+            self._raise_if_read_unavailable(e)
+            raise
         return [self._milvus_id_to_str(r["_id"]) for r in rows if "_id" in r]
+
+    def _raise_if_read_unavailable(self, exc: BaseException) -> None:
+        """A filter read on the indexing path (a replace's old chunks, a copy's) that Milvus can't answer now.
+
+        ``VDBConnectionError`` (503) is a dependency failure to the queue, as a
+        refused write is: waited out, not charged. Any other error is left as
+        it is.
+        """
+        if _read_unavailable(exc):
+            raise VDBConnectionError(
+                f"Milvus filter query failed: {exc!s}", collection_name=self._collection_name
+            ) from exc
 
     async def iter_chunk_metadata(
         self, collection: str, *, partition: str, file_ids: list[str] | None = None, batch_size: int = 500
@@ -3216,4 +3264,8 @@ class MilvusVectorStore(VectorStore):
                 description = await asyncio.to_thread(self._client.describe_collection, self._collection_name)
                 self._scalar_output_fields = _scalar_output_fields(description)
             output_fields = list(self._scalar_output_fields)
-        return await asyncio.to_thread(self._iter_query, expr, output_fields, limit=limit)
+        try:
+            return await asyncio.to_thread(self._iter_query, expr, output_fields, limit=limit)
+        except (MilvusException, grpc.RpcError) as e:
+            self._raise_if_read_unavailable(e)
+            raise

@@ -99,7 +99,7 @@ class InfinityReranker(Reranker):
             raise InferenceConnectionError(f"Cannot reach reranker at {self._endpoint}") from exc
         except httpx.TimeoutException as exc:
             raise InferenceTimeoutError(f"Reranker request timed out at {self._endpoint}") from exc
-        except httpx.TransportError as exc:
+        except (httpx.NetworkError, httpx.RemoteProtocolError) as exc:
             # A connection dropped mid-response (a restart): an outage, as a refused one is.
             raise InferenceConnectionError(f"Lost the connection to reranker at {self._endpoint}") from exc
         except httpx.HTTPStatusError as exc:
@@ -179,7 +179,7 @@ class TEIReranker(Reranker):
             raise InferenceConnectionError(f"Cannot reach reranker at {self._endpoint}") from exc
         except httpx.TimeoutException as exc:
             raise InferenceTimeoutError(f"Reranker request timed out at {self._endpoint}") from exc
-        except httpx.TransportError as exc:
+        except (httpx.NetworkError, httpx.RemoteProtocolError) as exc:
             # A connection dropped mid-response (a restart): an outage, as a refused one is.
             raise InferenceConnectionError(f"Lost the connection to reranker at {self._endpoint}") from exc
         except httpx.HTTPStatusError as exc:
@@ -233,7 +233,7 @@ class OpenAIReranker(Reranker):
             raise InferenceConnectionError(f"Cannot reach reranker at {self._endpoint}") from exc
         except httpx.TimeoutException as exc:
             raise InferenceTimeoutError(f"Reranker request timed out at {self._endpoint}") from exc
-        except httpx.TransportError as exc:
+        except (httpx.NetworkError, httpx.RemoteProtocolError) as exc:
             # A connection dropped mid-response (a restart): an outage, as a refused one is.
             raise InferenceConnectionError(f"Lost the connection to reranker at {self._endpoint}") from exc
         except httpx.HTTPStatusError as exc:

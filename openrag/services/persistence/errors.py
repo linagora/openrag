@@ -73,17 +73,64 @@ def _translating[F: Callable[..., Any]](function: F) -> F:
     return wrapper  # type: ignore[return-value]
 
 
+class _TranslatingContext:
+    """An ``@asynccontextmanager``'s context, its entry and exit translated.
+
+    Only what the context manager itself raises (taking a lock, opening a
+    transaction, letting go of them): an error the caller's ``async with``
+    body raised goes through as it is, the caller's own.
+    """
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    async def __aenter__(self) -> Any:
+        try:
+            return await self._inner.__aenter__()
+        except Exception as exc:
+            translated = translate_postgres_error(exc)
+            if translated is None:
+                raise
+            raise translated from exc
+
+    async def __aexit__(self, exc_type: Any, exc: BaseException | None, tb: Any) -> Any:
+        try:
+            return await self._inner.__aexit__(exc_type, exc, tb)
+        except Exception as raised:
+            translated = None if raised is exc else translate_postgres_error(raised)
+            if translated is None:
+                raise
+            raise translated from raised
+
+
+def _translating_context[F: Callable[..., Any]](function: F) -> F:
+    @functools.wraps(function)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        return _TranslatingContext(function(*args, **kwargs))
+
+    return wrapper  # type: ignore[return-value]
+
+
+def _is_async_context_manager(attribute: Any) -> bool:
+    """A function ``@asynccontextmanager`` made: it wraps an async generator function."""
+    return inspect.isfunction(attribute) and inspect.isasyncgenfunction(getattr(attribute, "__wrapped__", None))
+
+
 def translates_postgres_errors[C: type](cls: C) -> C:
     """Wrap a repository's public coroutine methods with :func:`translate_postgres_error`.
 
-    Only the class's own public ``async def`` methods: a private helper's error
-    is translated by the public method that called it, and context managers and
-    generators are left as they are.
+    The class's own public ``async def`` methods, and its public
+    ``@asynccontextmanager`` ones at their entry and exit. A private helper's
+    error is translated by the public method that called it; generators are
+    left as they are.
     """
     for name, attribute in list(vars(cls).items()):
-        if name.startswith("_") or not inspect.iscoroutinefunction(attribute):
+        if name.startswith("_"):
             continue
-        setattr(cls, name, _translating(attribute))
+        if inspect.iscoroutinefunction(attribute):
+            setattr(cls, name, _translating(attribute))
+        elif _is_async_context_manager(attribute):
+            setattr(cls, name, _translating_context(attribute))
     return cls
 
 
