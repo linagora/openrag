@@ -211,14 +211,14 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Rejected:** the filename as object metadata.
 - **Impact:** a bucket listing alone shows no names: the key holds the partition and file id (base64), the catalog the rest.
 
-## D18. Partition fairness and the claim-latency gate
+## D18. Partition fairness, and the claim-latency gate measured at the final 3b head
 
-**#1431**, `claim_jobs` (#1540, 3b-2). Status: confirmed by Hedi, 2026-12-04.
+**#1431**, `claim_jobs` (#1539, then #1540, 3b-2). Status: the gate taken in the review of #1539 (2026-12-03), replacing that PR's first gate (confirmed by Hedi on 2026-12-02); the partition fairness confirmed by Hedi, 2026-12-04.
 
-- **Decision:** claim order is fair per `(lane, partition)`, not per uploader. Running jobs and the least-recently-served turn are counted within that key; a batch spreads its jobs across partitions before taking a second job from one partition. Require one-claimer p95 below 20 ms at 10k and 100k queued jobs, and 50 claimers with no duplicate claims or deadlocks and p95 below 250 ms, for limits 1 and 4.
-- **Why:** a single account can submit many partitions, so user fairness does not protect the actual workload boundary. The `claimed_at` turn and partition indexes are supplied by the additive 3b-2 migration. Measurements are only meaningful at the final 3b head and must record corpus size, claim limit, concurrency, think time, PostgreSQL version, and window sizes.
-- **Rejected:** restoring per-user claim order, making the 50-claimer result an unconditional 20 ms gate, or retaining stale measurements from the pre-partition algorithm.
-- **Impact:** the benchmark remains a required follow-up at the final 3b head; this PR records the conditions and does not claim unobserved results.
+- **Decision:** claim order is fair per `(lane, partition)`, not per uploader. Running jobs and the least-recently-served turn are counted within that key; a batch spreads its jobs across partitions before taking a second job from one partition. The gate: one claimer, p95 under 20 ms with 10k and with 100k queued jobs. 50 claimers starting together: no job claimed twice, no deadlock, and p95 under 250 ms as a regression bound. Both measured with claims of 1 and of 4, at the final head of 3b (after #1540), whose claim is fair per partition instead of #1539's per user.
+- **Why:** a single account can submit many partitions, so user fairness does not protect the actual workload boundary. The `claimed_at` turn and partition indexes are supplied by the additive 3b-2 migration. Measurements are only meaningful at the final 3b head and must record corpus size, claim limit, concurrency, think time, PostgreSQL version, and window sizes. 50 claimers spend their time skipping jobs another claimer has just locked, the same at 10k as at 100k queued, and each claim hands out a file whose parse takes seconds or minutes, so that time costs no throughput. A measurement of #1539's per-user claim says nothing about the claim 3b ships.
+- **Rejected:** restoring per-user claim order and retaining stale measurements from the pre-partition algorithm; p95 under 20 ms for 50 claimers, #1539's first gate. With 100k queued jobs, 200 users and 300 running, the best back-to-back run of the per-user claim measured 177.7 ms at p95, and an instrumented run 16.5 ms with 0–2 s of think time, with no duplicate claims. Also rejected: keeping the per-user claim's measurements.
+- **Impact:** #1539 isn't gated on latency; #1540 runs the benchmark at the final 3b head and records it below.
 
 **Measured 2026-12-07, at the final integrated 3b head** (`4528bc727`, the adapter audit on #1560 on #1540; the claim's code is #1540's), with `tests/load/claim_benchmark.py`: PostgreSQL 15.19, 200 partitions, 300 running jobs, 2000 settled claims (so partitions have turns), 300 timed claims for one claimer after 20 warm-up claims, 20 claims per claimer process for 50 processes starting together. Every claimed job is put back in the queue after its claim, outside the timed call.
 
@@ -268,7 +268,16 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **The cost grows with the partitions that have queued jobs**, not with the queued jobs: the candidate read visits each such partition (its next jobs, running count and turn). One claimer, claims of 4, 100k queued: the read takes about 7 ms at 50 or 200 partitions, 33 ms at 1000, 94 ms at 3000. Past a few thousand partitions with queued jobs at once, the claim needs a per-partition queue state it can read in order instead; not in 3b.
 - **A refill works from one read.** Its running counts are those of that read; jobs other claimers take meanwhile count from the next read, the next claim at the latest. This can't claim a job twice (the claim statement locks the row and checks it is still queued), but in a burst it can add a job to a partition that just got busier, for the rest of one claim. It was the same with 16 rows; 64 lets a claim go a few more candidates on the same read.
 
-## D19. A delete of a committed job's file ends the job `CANCELLED`
+## D19. `file_url` only for an original `/static` serves
+
+**#1429**, `original_is_served` (`api/routers/user/source_links.py`), `_source_preparer` (`api/routers/user/chat.py`). Status: taken.
+
+- **Decision:** a chat source gets a `file_url` only when `/static` would serve its file's original, read as it reads it (D16): the key the file's catalog row names (`ObjectStore.key_of` with the row's partition and file id, D14), never the chunk's, and an object the store holds under it. No link for a key under `uploads/` (a `SAVE_UPLOADED_FILES=false` upload, deleted once indexed, even before it is) or `tmp/` (a file read once), for a row naming no key, or for a key the store no longer holds. Checked once per file and per request, at most 8 at once, for the answer's sources and `all_retrieved_sources` alike. A check that fails, one still running after 1 s (the answer then goes on without it), and every one while the container is unavailable, keeps the link, and isn't run again in that request.
+- **Why:** a chunk can name another key than its row (an `object_key` a client set before this release, which the migration corrected in the catalog only): read from the chunk, chat hid a download that works, or offered one that answers 404. A copy made once its source's original was gone names that original in its row, which `/static` refuses for another file. Without the existence check, an upload stored before this release and deleted once indexed (a path directly under `DATA_DIR`) kept a link that answers 404.
+- **Rejected:** the key the chunk names, without I/O (both cases above); a link only for an `originals/` or `legacy/` key (older spreadsheets would lose theirs, and a kept key can still be gone).
+- **Impact:** one catalog read and one existence check per distinct file of an answer, which can hold its first token back by at most 1 s per source list. `PrepareSources` is async. Chainlit shows the passage of a source without a link, through `chunk_url`, instead of leaving it out.
+
+## D20. A delete of a committed job's file ends the job `CANCELLED`
 
 **#1431**, `fail_job`, `give_back_job`, `settle_job` and the sweeper's reclaim (#1540, 3b-2, review of #1540). Status: taken.
 

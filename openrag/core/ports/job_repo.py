@@ -147,7 +147,7 @@ class JobRepository(ABC):
         A cancel of a committed job returns ``committed`` and changes nothing
         (I6, I8), unless a delete holds the file's fence: the delete removes
         what the job wrote, so the job ends ``CANCELLED`` with ``deleted``
-        (D19).
+        (D20).
         """
 
     @abstractmethod
@@ -171,7 +171,7 @@ class JobRepository(ABC):
         committed job is never failed (I8): any failure after its commit is
         requeued, uncharged, with the dependency delay and no budget, unless
         a delete holds the file's fence: then it ends ``CANCELLED`` with
-        ``deleted`` (``cancelled``, D19).
+        ``deleted`` (``cancelled``, D20).
         """
 
     @abstractmethod
@@ -180,7 +180,7 @@ class JobRepository(ABC):
 
         A job with a cancel requested ends ``CANCELLED`` instead, since nothing
         else would settle it; so does a committed job whose file a delete holds
-        (D19). ``False``: the attempt is stale.
+        (D20). ``False``: the attempt is stale.
         """
 
     @abstractmethod

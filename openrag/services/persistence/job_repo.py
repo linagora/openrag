@@ -556,6 +556,9 @@ class PgJobRepository(JobRepository):
                                     LIMIT 1
                                ) AS last_claim
                           FROM queued_partitions
+                         -- A partition this claim found locked (a delete) stays
+                         -- locked until it ends: not read again by its refills.
+                         WHERE NOT (queued_partitions.partition = ANY($7::varchar[]))
                     )
                     , candidates AS (
                     SELECT state.lane, candidate.id, candidate.partition, candidate.file_id,
@@ -586,6 +589,35 @@ class PgJobRepository(JobRepository):
                                    WHERE p.partition = j.partition AND p.created_at <= j.created_at
                               )
                               AND NOT (j.id = ANY($4::text[]))
+                              -- Claimable only (I7): not a job whose fence
+                              -- another holder keeps, as the claim statement
+                              -- would refuse it. Left in, such jobs would fill
+                              -- the window and push the claimable ones behind
+                              -- them out of every read. Only a replace can be
+                              -- queued without its fence (T1: a first upload
+                              -- takes it or is refused), so only a replace is
+                              -- looked up, one probe less per candidate. Only a
+                              -- certain refusal: an expired fence, or one
+                              -- whose holder ended, stays for the claim.
+                              AND (
+                                  NOT COALESCE((j.payload ->> 'replace')::boolean, false)
+                                  OR NOT EXISTS (
+                                  SELECT 1 FROM file_fences f
+                                    LEFT JOIN jobs h ON h.id = f.holder_id
+                                   WHERE f.partition_name = j.partition AND f.file_id = j.file_id
+                                     AND f.holder_id <> j.id
+                                     AND (
+                                         (h.lane IS NOT NULL AND NOT (h.status = ANY($6::text[])))
+                                         OR (
+                                             f.expires_at > clock_timestamp()
+                                             AND NOT (
+                                                 f.holder_kind = 'index'
+                                                 AND COALESCE(h.status = ANY($6::text[]), false)
+                                             )
+                                         )
+                                     )
+                                  )
+                              )
                             ORDER BY j.priority DESC, j.created_at, j.id
                             LIMIT $2
                        ) candidate
@@ -689,6 +721,8 @@ class PgJobRepository(JobRepository):
                     list(selected_ids),
                     list(tried_ids),
                     fetch_cap,
+                    _TERMINAL_STATUSES,
+                    [name for name, locked in partition_lock_results.items() if not locked],
                 )
 
             async def claim_candidate(candidate: asyncpg.Record) -> IndexationJob | None:
@@ -940,6 +974,38 @@ class PgJobRepository(JobRepository):
             )
         return row
 
+    @staticmethod
+    async def _try_lock_queue_file(connection: asyncpg.Connection, partition: str, file_id: str | None) -> bool:
+        """``_lock_queue_file``'s locks, in its order, skipping instead of waiting.
+
+        For the sweeper's repairs, which run after a slot release may have
+        locked a user's row: ``False`` when a partition or fence that exists
+        is held by someone else.
+        """
+        if not await connection.fetchval(
+            """
+            SELECT NOT EXISTS (SELECT 1 FROM partitions WHERE partition = $1)
+                OR EXISTS (SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE SKIP LOCKED)
+            """,
+            partition,
+        ):
+            return False
+        if file_id is None:
+            return True
+        return bool(
+            await connection.fetchval(
+                """
+                SELECT NOT EXISTS (SELECT 1 FROM file_fences WHERE partition_name = $1 AND file_id = $2)
+                    OR EXISTS (
+                        SELECT 1 FROM file_fences WHERE partition_name = $1 AND file_id = $2
+                           FOR UPDATE SKIP LOCKED
+                    )
+                """,
+                partition,
+                file_id,
+            )
+        )
+
     async def _release_holds(
         self, connection: asyncpg.Connection, job_id: str, partition: str, file_id: str | None
     ) -> tuple[bool, bool, int]:
@@ -994,7 +1060,7 @@ class PgJobRepository(JobRepository):
     async def _deleting(connection: asyncpg.Connection, partition: str, file_id: str | None) -> bool:
         """Whether a delete holds the file's fence: it took the file over from its jobs (I4, T12).
 
-        The one exception to I8 (D19): a committed job whose file is being
+        The one exception to I8 (D20): a committed job whose file is being
         deleted ends ``CANCELLED`` with ``deleted``. Put back in the queue, it
         would lose the delete's cancel and, once the delete removed the
         catalog row, index the deleted file again from scratch.
@@ -1151,7 +1217,7 @@ class PgJobRepository(JobRepository):
             now: datetime = row["now"]
             if await self._committed_by(connection, located["partition"], located["file_id"], job_id):
                 if await self._deleting(connection, located["partition"], located["file_id"]):
-                    # The file is being deleted (D19): the delete removes what
+                    # The file is being deleted (D20): the delete removes what
                     # the job wrote, and the job must not come back to redo it.
                     await end(DocumentStatus.CANCELLED, DELETED_CODE, charge=False)
                     return "cancelled"
@@ -1299,7 +1365,7 @@ class PgJobRepository(JobRepository):
             deleted = committed and await self._deleting(connection, located["partition"], located["file_id"])
             if (row["cancel_requested"] and not committed) or deleted:
                 # A cancel before the commit, or a delete of the committed file
-                # (D19): nothing else would settle the job.
+                # (D20): nothing else would settle the job.
                 await self._end_job(
                     connection,
                     job_id=job_id,
@@ -1389,7 +1455,11 @@ class PgJobRepository(JobRepository):
                 batch_size,
             )
             for job in leftover:
-                if await self._lock_queue_file(connection, job["id"]) is None:
+                # Without waiting: a poison or cancel above may already hold
+                # the user's row (through the slot release), and an enqueue
+                # takes the file's fence before the user. Waiting here could
+                # deadlock with it; a busy file waits for the next round.
+                if not await self._try_lock_queue_file(connection, job["partition"], job["file_id"]):
                     continue
                 fence, slot, claims = await self._release_holds(connection, job["id"], job["partition"], job["file_id"])
                 released_fences += int(fence)
@@ -1515,7 +1585,7 @@ class PgJobRepository(JobRepository):
             connection, candidate["partition"], candidate["file_id"], row["id"]
         ):
             if await self._deleting(connection, candidate["partition"], candidate["file_id"]):
-                # Its file is being deleted (D19): ended, not put back to
+                # Its file is being deleted (D20): ended, not put back to
                 # index the deleted file again once the catalog row is gone.
                 await end(DocumentStatus.CANCELLED, DELETED_CODE, charge=False)
                 return "cancelled"

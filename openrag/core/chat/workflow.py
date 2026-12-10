@@ -9,7 +9,7 @@ of how the workflow finds the sources. The ``classic`` graph
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
@@ -19,8 +19,9 @@ if TYPE_CHECKING:
     from core.models.preset import PartitionConfig
 
 #: Builds the client's source entries from the documents and the web results
-#: the answer is given (``api.routers.user.chat``: request-bound links).
-PrepareSources = Callable[[list, list], list]
+#: the answer is given (``api.routers.user.chat``: request-bound links, a
+#: download link only for an original the catalog and the store still have).
+PrepareSources = Callable[[list, list], Awaitable[list]]
 
 
 @dataclass(frozen=True)
