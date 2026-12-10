@@ -114,9 +114,9 @@ Supporting metrics:
 The three `openrag_file_fence_*` metrics exist only with `FILE_FENCES=postgres`;
 with the default `ray`, none of them is created.
 
-The four `openrag_object_store_*` metrics are not reported yet: no store of
-uploaded files is built with them until `UPLOAD_STORE` can choose S3, and from
-then on both stores report them.
+The four `openrag_object_store_*` metrics come from the store of uploaded
+files, whichever `UPLOAD_STORE` picks (`store` is `fs` or `s3`), in every process
+that reads or writes uploads: the API, the indexing workers and the parser pools.
 
 `both` means each process exports its own calls, under the same name once the
 Ray series are renamed. Neither side is limited to one kind of call: the API

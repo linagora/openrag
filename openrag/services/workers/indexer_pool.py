@@ -106,7 +106,11 @@ _MISSING_WORKER_REF_ERROR = "Indexer worker did not receive a registered task re
 # worker reused by name deletes an upload not kept after indexing by its path,
 # leaving the store's hidden .meta file beside it, which the orphan scan never
 # lists.
-_INDEXER_ACTOR_PROTOCOL_VERSION = "v25"
+# v26: workers build the upload store from UPLOAD_STORE, S3 included, and hand
+# the parser pools the upload's key. A v25 worker reused by name builds the
+# filesystem store whatever the setting, and can't read an upload kept in a
+# bucket.
+_INDEXER_ACTOR_PROTOCOL_VERSION = "v26"
 _INDEXER_POOL_DISPATCHER_ACTOR_NAME = f"IndexerPoolDispatcher-{_INDEXER_ACTOR_PROTOCOL_VERSION}"
 
 # Detached actors default to max_restarts=0, so one that dies — an OOM on a

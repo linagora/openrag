@@ -24,7 +24,7 @@ as before. A chunk of pages whose largest page would render above
 the default of 16, a chunk whose pages are all A2 or smaller is untouched. See
 `env_vars.md`.
 
-This release moves the indexer actors to a new generation, `v25`: the pipeline
+This release moves the indexer actors to a new generation, `v26`: the pipeline
 now tells the parser whether to extract images, which an older worker never does.
 With Ray inside the OpenRAG pod or container, the default, the upgrade restarts
 Ray and both the indexer workers and the detached `MarkerPool` actor are
@@ -34,7 +34,7 @@ running: stop traffic and wait until no indexing task is active before the
 first replica of this release starts, as in
 [Upgrades that change the indexer generation](/openrag/documentation/kubernetes/#upgrades-that-change-the-indexer-generation).
 On an external cluster, retire the previous generation there (`v22` from 2.3.7,
-`v23` or `v24` on a build of `develop`), as described in
+`v23` to `v25` on a build of `develop`), as described in
 [Retire an old indexer actor generation](/openrag/documentation/deploy_ray_cluster/#retire-an-old-indexer-actor-generation).
 
 The `MarkerPool` actor is detached too, and is replaced by `MarkerPool-v2` in
@@ -142,7 +142,7 @@ embedded Ray (its `Recreate` strategy).
 
 On a shared Ray cluster (`ray.enabled: true`, or an external cluster set through
 `RAY_ADDRESS`) this is required, and not enough: this release moves the indexer
-to generation `v25`, so follow
+to generation `v26`, so follow
 [Upgrades that change the indexer generation](/openrag/documentation/kubernetes/#upgrades-that-change-the-indexer-generation).
 The chart replaces OpenRAG pods one at a time, and with
 `postgresProvisioning.migrationJob.enabled` the migration Job runs while the
