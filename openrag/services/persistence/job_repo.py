@@ -1092,7 +1092,9 @@ class PgJobRepository(JobRepository):
         ``token_guard`` is ``(attempt, owner)`` for a worker's settle; the
         sweeper passes ``None`` and has checked the expired lease under its
         own row lock. A ``CANCELLED`` job sends no callback, so its token goes
-        now; a ``FAILED`` or ``COMPLETED`` one keeps it for its sender.
+        now, with ``callback_done``: a retry of its enqueue still gets its
+        record, as for a superseded job. A ``FAILED`` or ``COMPLETED`` one
+        keeps the token for its sender.
 
         A job that ends ``FAILED`` or ``CANCELLED`` after running has no later
         run to remove its chunks (section 4). Milvus is outside this
@@ -1108,7 +1110,11 @@ class PgJobRepository(JobRepository):
                    failures = failures + $6::integer, run_alone = false,
                    lease_expires_at = NULL, heartbeat_at = NULL,
                    vector_removal_pending = $2::text <> 'COMPLETED' AND attempt > 0,
-                   payload = CASE WHEN $2::text = 'CANCELLED' THEN payload - 'callback_token_encrypted' ELSE payload END,
+                   payload = CASE
+                       WHEN $2::text = 'CANCELLED'
+                       THEN (payload - 'callback_token_encrypted') || '{"callback_done": true}'
+                       ELSE payload
+                   END,
                    completed_at = clock_timestamp(), updated_at = clock_timestamp()
              WHERE id = $1 AND status = 'SERIALIZING' AND lane IS NOT NULL
                AND ($7::integer IS NULL OR (attempt = $7 AND lease_owner = $8))
