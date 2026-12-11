@@ -72,10 +72,15 @@ def use_ray_backend() -> bool:
     Cached: a process does not migrate between the two. A failure resolving
     Ray's context means we are not in an actor, so ``prometheus_client`` is the
     correct answer rather than an error.
+
+    A process Ray isn't connected in is not an actor. It is asked first:
+    ``get_runtime_context()`` would otherwise start a local Ray instance there.
     """
     try:
         import ray
 
+        if not ray.is_initialized():
+            return False
         return ray.get_runtime_context().get_actor_id() is not None
     except Exception:  # noqa: BLE001 - absence of Ray is an answer, not a failure
         return False
