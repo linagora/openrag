@@ -2966,3 +2966,159 @@ async def test_without_an_attempt_the_cleanup_and_commit_are_the_ray_paths(tmp_p
     assert "queue_attempt" not in commit and "queue_owner" not in commit
     [(chunks, _, _)] = pipeline.vector_store.calls
     assert INDEXING_ATTEMPT_METADATA_KEY not in chunks[0].metadata
+
+
+class _Fences:
+    """A file fence repository: records the releases a run makes."""
+
+    def __init__(self) -> None:
+        self.released: list[tuple[str, str, str]] = []
+
+    async def release(self, *, partition: str, file_id: str, holder_id: str) -> bool:
+        self.released.append((partition, file_id, holder_id))
+        return True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pipeline", "jobs"),
+    [
+        (_indexing_pipeline, _QueueJobs()),
+        (_indexing_pipeline, _QueueJobs(settled="stale")),
+        (_StoreFailedPipeline, _QueueJobs(failed="failed")),
+        (_StoreFailedPipeline, _QueueJobs(failed="requeued")),
+        (_StoreFailedPipeline, _QueueJobs(failed="stale")),
+    ],
+    ids=["completed", "stale-completion", "failed", "requeued", "stale-failure"],
+)
+async def test_a_queue_attempt_leaves_the_fence_to_its_settle(tmp_path, callbacks, pipeline, jobs) -> None:
+    """Every attempt holds the fence under the job's id: releasing it by that id would free a successor's."""
+    fences = _Fences()
+    worker = IndexerWorker(
+        pipeline=pipeline(),
+        task_state=JobsTaskState(jobs, lease_seconds=90),
+        document_repo=FakeDocumentRepo(),
+        file_fence_repo=fences,
+    )
+
+    try:
+        await _run_queue_attempt(worker, tmp_path, fence_holder_id="job-1")
+    except RuntimeError:
+        pass
+
+    assert fences.released == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pipeline", [_indexing_pipeline, _StoreFailedPipeline], ids=["completed", "failed"])
+async def test_a_ray_task_still_releases_its_fence_before_reporting(tmp_path, callbacks, pipeline) -> None:
+    fences = _Fences()
+    worker = IndexerWorker(
+        pipeline=pipeline(),
+        task_state=RayTaskState(_fake_tsm()),
+        document_repo=FakeDocumentRepo(),
+        file_fence_repo=fences,
+    )
+
+    try:
+        await worker.process_file(
+            task_id="t1",
+            path=_queue_file(tmp_path),
+            metadata={"file_id": "f1"},
+            partition="p",
+            fence_holder_id="t1",
+        )
+    except RuntimeError:
+        pass
+
+    assert fences.released == [("p", "f1", "t1")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("attempt", "recorded"), [(3, 3), (None, 1)], ids=["queue-attempt", "ray-task"])
+async def test_the_stage_events_carry_the_attempt(tmp_path, callbacks, monkeypatch, attempt, recorded) -> None:
+    import services.workers.indexer_actor as indexer_actor
+
+    attempts: list[int] = []
+
+    class _RecordingTracker(indexer_actor.StageTracker):
+        def __init__(self, task_id: str, **kwargs: Any) -> None:
+            super().__init__(task_id, **kwargs)
+            attempts.append(self.attempt)
+
+    monkeypatch.setattr(indexer_actor, "StageTracker", _RecordingTracker)
+    task_state = JobsTaskState(_QueueJobs(), lease_seconds=90) if attempt is not None else RayTaskState(_fake_tsm())
+    worker = IndexerWorker(pipeline=_indexing_pipeline(), task_state=task_state)
+
+    await worker.process_file(
+        task_id="job-1",
+        path=_queue_file(tmp_path),
+        metadata={"file_id": "f1"},
+        partition="p",
+        attempt=attempt,
+        lease_owner=QUEUE_OWNER if attempt is not None else None,
+    )
+
+    assert attempts == [recorded]
+
+
+# The plan's worker test: the port's two adapters behave the same for the pipeline.
+
+
+def _ray_adapter(outcome: str) -> tuple[TaskStatePort, dict[str, Any]]:
+    tsm = _fake_tsm()
+    if outcome == "cancelled-before-start":
+        tsm.set_state.remote.return_value = False
+    return RayTaskState(tsm), {}
+
+
+def _jobs_adapter(outcome: str) -> tuple[TaskStatePort, dict[str, Any]]:
+    jobs = _QueueJobs(cancel_requested=outcome == "cancelled-before-start")
+    return JobsTaskState(jobs, lease_seconds=90), {"attempt": 1, "lease_owner": QUEUE_OWNER}
+
+
+class _CountingPipeline:
+    def __init__(self, inner: Any) -> None:
+        self.inner = inner
+        self.runs = 0
+
+    async def run(self, row: dict[str, Any]) -> dict[str, Any]:
+        self.runs += 1
+        return await self.inner.run(row)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adapter", [_ray_adapter, _jobs_adapter], ids=["ray", "jobs"])
+@pytest.mark.parametrize(
+    ("outcome", "pipeline", "raises", "statuses", "runs"),
+    [
+        ("completed", _indexing_pipeline, None, ["success"], 1),
+        ("failed", _StoreFailedPipeline, "boom", ["error"], 1),
+        ("cancelled-before-start", _indexing_pipeline, "cancelled before indexing started", [], 0),
+    ],
+)
+async def test_both_adapters_run_the_pipeline_the_same_way(
+    tmp_path, callbacks, adapter, outcome, pipeline, raises, statuses, runs
+) -> None:
+    task_state, token = adapter(outcome)
+    counted = _CountingPipeline(pipeline())
+    docs = FakeDocumentRepo()
+    worker = IndexerWorker(pipeline=counted, task_state=task_state, document_repo=docs)
+    run = worker.process_file(
+        task_id="job-1",
+        path=_queue_file(tmp_path),
+        metadata={"file_id": "f1"},
+        partition="p",
+        callback_url="https://client.example/cb",
+        **token,
+    )
+
+    if raises is None:
+        assert (await run)["stored_count"] == 1
+    else:
+        with pytest.raises(RuntimeError, match=raises):
+            await run
+
+    assert counted.runs == runs
+    assert len(docs.add_calls) == (1 if outcome == "completed" else 0)
+    assert callbacks.statuses == statuses

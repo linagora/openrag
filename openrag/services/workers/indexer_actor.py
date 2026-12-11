@@ -233,9 +233,14 @@ class IndexerWorker:
         run fails like any other.
 
         *attempt* and *lease_owner* are a queue attempt's fencing token, from
-        its claim. The task state receives them, the chunks are tagged with the
-        attempt, the catalog commit is refused unless the attempt still holds
-        its job, and a failed run removes only this attempt's chunks.
+        its claim. The task state receives them, the chunks and the stage
+        events carry the attempt, the catalog commit is refused unless the
+        attempt still holds its job, and a failed run removes only this
+        attempt's chunks. The worker doesn't release the file's fence itself
+        then: every attempt of a job holds it under the job's id, so a stale
+        attempt would release its successor's, and a retried job keeps it.
+        Settling or failing the attempt releases it, under the token, in the
+        same transaction, still before the callback.
         """
         file_id = metadata.get("file_id", "")
         task = TaskRef(
@@ -274,6 +279,8 @@ class IndexerWorker:
                 raise _TaskCancelledBeforeStart
             stage_tracker = StageTracker(
                 task_id,
+                # Each run of a queue job writes its own stage history.
+                attempt=attempt if attempt is not None else 1,
                 deliver=self._stage_writer.publish if self._stage_writer is not None else None,
             )
             if self._stage_writer is not None:
@@ -361,7 +368,8 @@ class IndexerWorker:
                 )
             if before_success is not None:
                 await before_success()
-            await self.release_file_fence(partition=partition, file_id=file_id, holder_id=fence_holder_id)
+            if attempt is None:
+                await self.release_file_fence(partition=partition, file_id=file_id, holder_id=fence_holder_id)
             finish_stage_tracker_once()
             completion_outcome = await self._task_state.complete(task, degraded_stages)
             if completion_outcome == "cancelled":
@@ -395,7 +403,8 @@ class IndexerWorker:
                         task_id=task_id,
                         attempt=attempt,
                     )
-                await self.release_file_fence(partition=partition, file_id=file_id, holder_id=fence_holder_id)
+                if attempt is None:
+                    await self.release_file_fence(partition=partition, file_id=file_id, holder_id=fence_holder_id)
                 tb = traceback.format_exc()
                 if on_failure_report is not None:
                     on_failure_report()
