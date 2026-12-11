@@ -1086,6 +1086,7 @@ class PgJobRepository(JobRepository):
         error_code: str | None,
         charge: bool,
         token_guard: tuple[int, str] | None,
+        degraded_stages: list[str] | None = None,
     ) -> asyncpg.Record | None:
         """Write a terminal state and release the job's holds, in the caller's transaction.
 
@@ -1115,6 +1116,7 @@ class PgJobRepository(JobRepository):
                        THEN (payload - 'callback_token_encrypted') || '{"callback_done": true}'
                        ELSE payload
                    END,
+                   degraded_stages = COALESCE($9::text[], degraded_stages),
                    completed_at = clock_timestamp(), updated_at = clock_timestamp()
              WHERE id = $1 AND status = 'SERIALIZING' AND lane IS NOT NULL
                AND ($7::integer IS NULL OR (attempt = $7 AND lease_owner = $8))
@@ -1128,6 +1130,7 @@ class PgJobRepository(JobRepository):
             int(charge),
             attempt,
             owner,
+            degraded_stages,
         )
         if row is not None:
             await self._release_holds(connection, row["id"], row["partition"], row["file_id"])
@@ -1140,6 +1143,7 @@ class PgJobRepository(JobRepository):
         attempt: int,
         owner: str,
         status: Literal[DocumentStatus.COMPLETED, DocumentStatus.CANCELLED],
+        degraded_stages: Sequence[str] = (),
     ) -> QueueSettleOutcome:
         if status not in (DocumentStatus.COMPLETED, DocumentStatus.CANCELLED):
             raise ValueError("settle_job ends an attempt COMPLETED or CANCELLED; failures go through fail_job.")
@@ -1175,6 +1179,7 @@ class PgJobRepository(JobRepository):
                 error_code=code,
                 charge=False,
                 token_guard=(attempt, owner),
+                degraded_stages=list(degraded_stages) if completed else None,
             )
             return "settled" if row is not None else "stale"
 

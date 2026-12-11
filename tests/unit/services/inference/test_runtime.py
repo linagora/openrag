@@ -212,3 +212,56 @@ async def test_detect_language_off_loop_runs_on_the_dedicated_thread(monkeypatch
     lang = await runtime.detect_language_off_loop("hello")
 
     assert lang.startswith("lang-detect")
+
+
+# --- Process-local semaphores (a process without Ray) ---------------------------
+
+
+def test_the_semaphores_are_the_ray_actors_by_default(monkeypatch):
+    from services.inference.distributed_semaphore import DistributedSemaphore
+
+    monkeypatch.setattr(runtime, "_process_local_semaphores", None)
+
+    assert isinstance(runtime.inference_semaphore("llmSemaphore", 3), DistributedSemaphore)
+    assert isinstance(runtime.get_vlm_semaphore(), DistributedSemaphore)
+
+
+def test_a_process_without_ray_bounds_its_calls_itself(monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(runtime, "_process_local_semaphores", None)
+    runtime.use_process_local_semaphores()
+    runtime.use_process_local_semaphores()
+
+    llm = runtime.inference_semaphore("llmSemaphore", 2)
+    assert isinstance(llm, asyncio.Semaphore)
+    # One per name, with its first limit, as the Ray actor.
+    assert runtime.inference_semaphore("llmSemaphore", 50) is llm
+    assert runtime.get_llm_semaphore() is llm
+    assert runtime.get_vlm_semaphore() is not llm
+    assert isinstance(runtime.get_audio_semaphore(), asyncio.Semaphore)
+
+
+def test_a_process_local_semaphore_admits_its_limit(monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(runtime, "_process_local_semaphores", None)
+    runtime.use_process_local_semaphores()
+
+    async def peak() -> int:
+        semaphore = runtime.inference_semaphore("llmSemaphore", 2)
+        running = 0
+        highest = 0
+
+        async def call() -> None:
+            nonlocal running, highest
+            async with semaphore:
+                running += 1
+                highest = max(highest, running)
+                await asyncio.sleep(0)
+                running -= 1
+
+        await asyncio.gather(*(call() for _ in range(6)))
+        return highest
+
+    assert asyncio.run(peak()) == 2

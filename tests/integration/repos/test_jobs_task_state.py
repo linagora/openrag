@@ -1,0 +1,143 @@
+"""``JobsTaskState`` against Postgres: a claimed attempt's start, completion and failure on its ``jobs`` row."""
+
+from __future__ import annotations
+
+import pytest
+import pytest_asyncio
+from core.models.catalog import DocumentStatus, IndexationJob
+from core.ports.task_state import TaskRef
+from core.utils.failure_kind import Failure
+from services.workers.jobs_task_state import JobsTaskState
+
+from .test_file_quota_reservations import _create_user, _reservations
+
+pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")]
+
+PARTITION = "jobs-task-state"
+_FATAL = Failure("fatal", "unexpected", retryable=False)
+_RETRYABLE = Failure("retryable", "transient", retryable=True)
+
+
+@pytest_asyncio.fixture(loop_scope="session")
+async def running(postgres_store) -> IndexationJob:
+    """A job claimed by ``worker-a``."""
+    await postgres_store.partition_repo.create_partition(PARTITION)
+    user_id = await _create_user(postgres_store, file_quota=50)
+    await postgres_store.job_repo.enqueue(
+        IndexationJob(
+            id="job-1", partition=PARTITION, file_id="file-1", user_id=user_id, lane="cpu", object_key="uploads/file-1"
+        ),
+        default_quota=50,
+    )
+    [job] = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker-a", lease_seconds=90)
+    return job
+
+
+def _task(job: IndexationJob, **token) -> TaskRef:
+    fields = {"attempt": job.attempt, "lease_owner": job.lease_owner, **token}
+    return TaskRef(task_id=job.id, partition=job.partition, file_id=job.file_id, user_id=job.user_id, **fields)
+
+
+def _state(store) -> JobsTaskState:
+    return JobsTaskState(store.job_repo, lease_seconds=90)
+
+
+async def _row(store, job_id: str):
+    return await store.pool.fetchrow(
+        "SELECT status, attempt, lease_owner, degraded_stages, error_code, error_reason FROM jobs WHERE id = $1",
+        job_id,
+    )
+
+
+async def _fence_holder(store, file_id: str) -> str | None:
+    return await store.pool.fetchval(
+        "SELECT holder_id FROM file_fences WHERE partition_name = $1 AND file_id = $2", PARTITION, file_id
+    )
+
+
+async def test_a_claimed_attempt_starts_and_completes_with_its_degraded_stages(postgres_store, running):
+    state = _state(postgres_store)
+
+    assert await state.start(_task(running)) is True
+    assert (await _row(postgres_store, running.id))["status"] == "SERIALIZING"
+    assert await state.complete(_task(running), ["captioning", "topic_tagging"]) == "completed"
+
+    row = await _row(postgres_store, running.id)
+    assert row["status"] == "COMPLETED"
+    assert list(row["degraded_stages"]) == ["captioning", "topic_tagging"]
+    assert await _fence_holder(postgres_store, running.file_id) is None
+    assert await _reservations(postgres_store, running.user_id) == 0
+
+
+async def test_a_cancel_requested_before_the_start_ends_the_job(postgres_store, running):
+    await postgres_store.pool.execute("UPDATE jobs SET cancel_requested = true WHERE id = $1", running.id)
+
+    assert await _state(postgres_store).start(_task(running)) is False
+
+    row = await _row(postgres_store, running.id)
+    assert row["status"] == "CANCELLED" and row["error_code"] == "cancelled"
+    assert await _fence_holder(postgres_store, running.file_id) is None
+    assert await _reservations(postgres_store, running.user_id) == 0
+
+
+async def test_only_a_completion_records_degraded_stages(postgres_store, running):
+    """A cancel given degraded stages leaves the row's as they were."""
+    assert (
+        await postgres_store.job_repo.settle_job(
+            job_id=running.id,
+            attempt=running.attempt,
+            owner=running.lease_owner,
+            status=DocumentStatus.CANCELLED,
+            degraded_stages=["captioning"],
+        )
+        == "settled"
+    )
+
+    assert list((await _row(postgres_store, running.id))["degraded_stages"] or []) == []
+
+
+async def test_a_fatal_failure_ends_the_job_and_has_the_callback_sent(postgres_store, running):
+    assert await _state(postgres_store).fail(_task(running), _FATAL, "Traceback ...", "RuntimeError: boom") is True
+
+    row = await _row(postgres_store, running.id)
+    assert row["status"] == "FAILED" and row["error_reason"] == "RuntimeError: boom"
+
+
+async def test_a_retryable_failure_requeues_without_a_callback(postgres_store, running):
+    assert await _state(postgres_store).fail(_task(running), _RETRYABLE, "Traceback ...", "PostgresError: x") is False
+
+    row = await _row(postgres_store, running.id)
+    assert row["status"] == "QUEUED" and row["lease_owner"] is None
+    assert await _fence_holder(postgres_store, running.file_id) == running.id
+
+
+async def test_a_stale_attempt_changes_nothing_and_has_nothing_sent(postgres_store, running):
+    """Another worker reclaimed the job: the first attempt's every report is dropped."""
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1", running.id
+    )
+    await postgres_store.job_repo.sweep_queue()
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET available_at = clock_timestamp() - interval '1 second' WHERE id = $1", running.id
+    )
+    [current] = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker-b", lease_seconds=90)
+    assert current.attempt == running.attempt + 1
+    state = _state(postgres_store)
+
+    assert await state.start(_task(running)) is False
+    assert await state.complete(_task(running), ["captioning"]) == "cancelled"
+    assert await state.fail(_task(running), _FATAL, "tb", "RuntimeError: late") is False
+
+    row = await _row(postgres_store, running.id)
+    assert (row["status"], row["attempt"], row["lease_owner"]) == ("SERIALIZING", current.attempt, "worker-b")
+    assert list(row["degraded_stages"] or []) == []
+    assert await state.start(_task(current)) is True
+
+
+async def test_another_owner_with_the_same_attempt_is_stale(postgres_store, running):
+    state = _state(postgres_store)
+
+    assert await state.start(_task(running, lease_owner="worker-b")) is False
+    assert await state.complete(_task(running, lease_owner="worker-b"), []) == "cancelled"
+
+    assert (await _row(postgres_store, running.id))["status"] == "SERIALIZING"
