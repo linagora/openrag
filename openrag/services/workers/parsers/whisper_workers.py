@@ -116,8 +116,11 @@ class WhisperActor:
             async with local_path(file) as local:
                 return await self._detect_local_language(Path(local), fallback_language, sample_ms)
         except Exception:
+            # The upload couldn't be read here (the store is down, the object
+            # gone): no hint, so the transcription, which reads its own copy,
+            # detects the language itself instead of taking the fallback's.
             self.logger.exception("Error reading the audio file", file_path=Path(file).name)
-            return fallback_language
+            return None
 
     async def _detect_local_language(self, file_path: Path, fallback_language: str, sample_ms: int) -> str:
         import tempfile
@@ -132,8 +135,9 @@ class WhisperActor:
                 import os
 
                 os.close(fd)
-                # Only the sample is decoded: the file may be a long video,
-                # whose whole audio track would be decoded into memory.
+                # ffmpeg decodes only the sample: the file may be a long video,
+                # whose whole audio track would be decoded into memory. pydub
+                # reads a .wav whole, then slices it.
                 sound = AudioSegment.from_file(file_path, duration=sample_ms / 1000)
                 sample = sound[:sample_ms]
                 sample.export(tmp_path, format="wav")
