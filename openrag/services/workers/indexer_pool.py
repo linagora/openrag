@@ -1568,10 +1568,16 @@ def _build_embedder_factory(cfg: Settings) -> Any:
             # and pooling models hang/400 on boundary inputs (vllm#29496). Explicit
             # `extra` wins. Mirrors the API container's _embedder_extra_kwargs.
             embed_defaults = getattr(cfg, "embedder", None)
-            for default_key in ("max_model_len", "embed_concurrency"):
-                default = getattr(embed_defaults, default_key, None)
-                if default is not None:
-                    impl_kwargs.setdefault(default_key, default)
+            # A saved null max_model_len is kept on purpose (it turns truncation off),
+            # so it is only filled in when the key is missing.
+            default_max_model_len = getattr(embed_defaults, "max_model_len", None)
+            if default_max_model_len is not None:
+                impl_kwargs.setdefault("max_model_len", default_max_model_len)
+            # A saved null embed_concurrency means "use the default", as in
+            # normalize_embedder_extra, so it is filled in when missing or null.
+            default_concurrency = getattr(embed_defaults, "embed_concurrency", None)
+            if default_concurrency is not None and impl_kwargs.get("embed_concurrency") is None:
+                impl_kwargs["embed_concurrency"] = default_concurrency
             instance = set_provider_name(
                 embedder_registry.create(
                     impl,

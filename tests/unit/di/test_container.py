@@ -869,7 +869,7 @@ class TestPhase14NamedComponentFactories:
         embedder = c.embedder_factory("embed-a")
 
         assert embedder.kwargs["max_model_len"] is None
-        assert embedder.kwargs["embed_concurrency"] is None
+        assert embedder.kwargs["embed_concurrency"] == 4
 
     def test_embedder_extra_batch_size_wins_over_top_level(self):
         """An explicit extra['batch_size'] must override the top-level value.
