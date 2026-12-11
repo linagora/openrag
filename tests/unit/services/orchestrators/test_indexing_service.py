@@ -9,8 +9,18 @@ import pytest
 from core.config.indexation_pipeline import IndexationPipelineConfig
 from core.config.retrieval_pipeline import RetrievalPipelineConfig
 from core.models.preset import PartitionConfig
-from core.utils.exceptions import AuthError, ConfigError, ConflictError, PartitionNotFoundError, ValidationError
+from core.utils import object_keys
+from core.utils.exceptions import (
+    AuthError,
+    ConfigError,
+    ConflictError,
+    InvalidDocumentError,
+    InvalidObjectKeyError,
+    PartitionNotFoundError,
+    ValidationError,
+)
 from services.orchestrators.indexing_service import IndexingService
+from services.storage.fs_object_store import FsObjectStore
 
 
 class FakeDocumentRepo:
@@ -45,6 +55,8 @@ class FakeDispatcher:
         self.copied: list[tuple] = []
         self.cancelled: list[str] = []
         self.cancel_result = True
+        self.task_ids: list[str | None] = []
+        self.copy_reservations: list[str | None] = []
 
     async def dispatch_indexing(
         self,
@@ -61,7 +73,9 @@ class FakeDispatcher:
         callback_token=None,
         require_existing_partition=False,
         allow_legacy_require_existing_partition_retry=False,
+        task_id=None,
     ):
+        self.task_ids.append(task_id)
         self.dispatched.append(
             {
                 "path": path,
@@ -86,8 +100,12 @@ class FakeDispatcher:
     async def update_file_metadata(self, file_id, metadata, partition, user):
         self.updated.append((file_id, metadata, partition, user))
 
-    async def copy_file(self, file_id, metadata, partition, user, **destination):
+    async def copy_file(
+        self, file_id, metadata, partition, user, *, deduplicate=False, quota_reservation_id=None, **destination
+    ):
         self.copied.append((file_id, metadata, partition, user))
+        self.copy_deduplicate = deduplicate
+        self.copy_reservations.append(quota_reservation_id)
         self.copy_destination = destination
 
     async def get_task_state(self, task_id):
@@ -233,8 +251,11 @@ class RaceLostPartitionService(FakePartitionService):
         )
 
 
-def _service(*, doc=None, ws=None, disp=None, config=None, partition_service=None, preset_service=None):
+def _service(
+    *, upload_store=None, doc=None, ws=None, disp=None, config=None, partition_service=None, preset_service=None
+):
     kwargs = {
+        "upload_store": upload_store,
         "document_repo": doc or FakeDocumentRepo(),
         "workspace_repo": ws or FakeWorkspaceRepo(),
         "dispatcher": disp or FakeDispatcher(),
@@ -276,6 +297,7 @@ async def test_add_file_builds_metadata_and_dispatches(tmp_path):
 
     task_id = await svc.add_file(
         file_path=str(f),
+        file_size=11,
         file_id="f1",
         partition="p1",
         metadata={"author": "alice"},
@@ -303,6 +325,29 @@ async def test_add_file_builds_metadata_and_dispatches(tmp_path):
     assert md["content_sha256"] is None
 
 
+@pytest.mark.parametrize("task_id", [None, "reservation-1"], ids=["dispatcher-mints", "reserved-upload"])
+@pytest.mark.asyncio
+async def test_add_file_runs_the_task_under_the_callers_reservation(tmp_path, task_id):
+    """A capped upload's task id is its file-slot reservation, which the worker consumes (#664)."""
+    f = tmp_path / "doc.txt"
+    f.write_text("hello world")
+    disp = FakeDispatcher()
+
+    await _service(disp=disp).add_file(
+        file_path=str(f),
+        file_size=11,
+        file_id="f1",
+        partition="p1",
+        metadata={},
+        sanitized_filename="doc.txt",
+        original_filename="doc.txt",
+        user={"id": 7},
+        task_id=task_id,
+    )
+
+    assert disp.task_ids == [task_id]
+
+
 @pytest.mark.asyncio
 async def test_add_file_drops_caller_supplied_degraded_stages(tmp_path):
     file_path = tmp_path / "doc.txt"
@@ -312,6 +357,7 @@ async def test_add_file_drops_caller_supplied_degraded_stages(tmp_path):
 
     await service.add_file(
         file_path=str(file_path),
+        file_size=11,
         file_id="f1",
         partition="p1",
         metadata={"author": "alice", "degraded_stages": ["caption"]},
@@ -333,6 +379,7 @@ async def test_add_file_uses_precomputed_content_hash_when_deduplication_is_enab
 
     await svc.add_file(
         file_path=str(f),
+        file_size=11,
         file_id="f1",
         partition="p1",
         metadata={},
@@ -346,15 +393,39 @@ async def test_add_file_uses_precomputed_content_hash_when_deduplication_is_enab
 
 
 @pytest.mark.asyncio
-async def test_add_file_hashes_non_http_input_when_digest_is_not_precomputed(tmp_path):
-    f = tmp_path / "doc.txt"
-    f.write_text("hello world")
+async def test_add_file_takes_the_size_and_hash_the_store_measured_without_reading_the_file(tmp_path):
+    # The upload routes pass both: the source is not read, and need not be a local file.
     disp = FakeDispatcher()
     config = SimpleNamespace(loader=SimpleNamespace(content_deduplication_enabled=True), partitions={})
-    svc = _service(disp=disp, config=config)
+    source = str(tmp_path / "originals" / "missing.pdf")
 
-    await svc.add_file(
-        file_path=str(f),
+    await _service(disp=disp, config=config).add_file(
+        file_path=source,
+        file_size=2048,
+        file_id="f1",
+        partition="p1",
+        metadata={},
+        sanitized_filename="doc.pdf",
+        original_filename="doc.pdf",
+        user={"id": 7},
+        content_sha256="abc123",
+    )
+
+    md = disp.dispatched[0]["metadata"]
+    assert (md["source"], md["file_size"], md["content_sha256"]) == (source, "2.00 KB", "abc123")
+    assert disp.dispatched[0]["path"] == source
+
+
+@pytest.mark.asyncio
+async def test_add_file_never_reads_the_file_for_its_hash(tmp_path):
+    # The SHA-256 is the store's, measured while it wrote the upload: a caller
+    # that passes none has its file indexed without deduplication.
+    disp = FakeDispatcher()
+    config = SimpleNamespace(loader=SimpleNamespace(content_deduplication_enabled=True), partitions={})
+
+    await _service(disp=disp, config=config).add_file(
+        file_path=str(tmp_path / "not-a-local-file.txt"),
+        file_size=11,
         file_id="f1",
         partition="p1",
         metadata={},
@@ -363,10 +434,58 @@ async def test_add_file_hashes_non_http_input_when_digest_is_not_precomputed(tmp
         user={"id": 7},
     )
 
-    assert (
-        disp.dispatched[0]["metadata"]["content_sha256"]
-        == "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
+    assert disp.dispatched[0]["metadata"]["content_sha256"] is None
+
+
+@pytest.mark.parametrize(("sample", "code"), [("truncated", "INVALID_PDF"), ("encrypted", "ENCRYPTED_PDF")])
+@pytest.mark.asyncio
+async def test_add_file_refuses_a_pdf_no_loader_can_open_before_queueing_it(tmp_path, pdf_samples, sample, code):
+    """A client gets the 422 now; before, the task was queued and failed once a
+    worker reached it, as an untyped error naming the server path (#1490)."""
+    store = FsObjectStore(tmp_path)
+    key = object_keys.upload_key(object_keys.new_upload_id(), ".pdf")
+    await store.put_bytes(key, getattr(pdf_samples, sample))
+    disp = FakeDispatcher()
+    svc = _service(disp=disp, upload_store=store)
+
+    with pytest.raises(InvalidDocumentError) as raised:
+        await svc.add_file(
+            file_path=store.source_for(key),
+            file_size=1,
+            file_id="f1",
+            partition="p1",
+            metadata={},
+            sanitized_filename="report.pdf",
+            original_filename="report.pdf",
+            user={"id": 7},
+        )
+
+    assert raised.value.code == code
+    assert disp.dispatched == []
+
+
+@pytest.mark.parametrize("sample", ["sound", "tail_cut"])
+@pytest.mark.asyncio
+async def test_add_file_queues_a_pdf_a_loader_can_open(tmp_path, pdf_samples, sample):
+    """``tail_cut`` is refused by pdfium but read by PyMuPDF, the default loader."""
+    store = FsObjectStore(tmp_path)
+    key = object_keys.upload_key(object_keys.new_upload_id(), ".pdf")
+    await store.put_bytes(key, getattr(pdf_samples, sample))
+    disp = FakeDispatcher()
+    svc = _service(disp=disp, upload_store=store)
+
+    await svc.add_file(
+        file_path=store.source_for(key),
+        file_size=1,
+        file_id="f1",
+        partition="p1",
+        metadata={},
+        sanitized_filename="report.pdf",
+        original_filename="report.pdf",
+        user={"id": 7},
     )
+
+    assert len(disp.dispatched) == 1
 
 
 @pytest.mark.asyncio
@@ -386,6 +505,7 @@ async def test_add_file_holds_partition_admission_fence_until_dispatch(tmp_path)
 
     await svc.add_file(
         file_path=str(f),
+        file_size=11,
         file_id="f1",
         partition="tenant-a",
         metadata={},
@@ -396,6 +516,133 @@ async def test_add_file_holds_partition_admission_fence_until_dispatch(tmp_path)
 
     assert psvc.admissions == ["tenant-a"]
     assert psvc.admission_depth == 0
+
+
+class _UnlockFailsPartitionService(FakePartitionService):
+    """Admission whose exit raises, like a failed advisory unlock."""
+
+    @asynccontextmanager
+    async def indexing_admission(self, partition: str):
+        async with super().indexing_admission(partition) as existed:
+            yield existed
+        raise ConnectionError("advisory unlock failed")
+
+
+class _UnlockAlwaysFailsPartitionService(FakePartitionService):
+    """Admission whose exit raises even while the body's error propagates."""
+
+    @asynccontextmanager
+    async def indexing_admission(self, partition: str):
+        try:
+            async with super().indexing_admission(partition) as existed:
+                yield existed
+        finally:
+            raise ConnectionError("advisory unlock failed")
+
+
+@pytest.mark.asyncio
+async def test_add_file_marks_an_admission_exit_failure_after_dispatch(tmp_path):
+    """The task is queued, so its worker may still insert the file (#664).
+
+    The route keeps the upload and its quota slot only for a marked error.
+    """
+    from core.utils.exceptions import indexing_worker_may_be_running
+
+    f = tmp_path / "doc.txt"
+    f.write_text("x")
+    config = type("Config", (), {"partitions": {}})()
+    disp = FakeDispatcher()
+    svc = _service(
+        disp=disp,
+        config=config,
+        partition_service=_UnlockFailsPartitionService(config, db_partitions={"tenant-a"}),
+    )
+
+    with pytest.raises(ConnectionError) as excinfo:
+        await svc.add_file(
+            file_path=str(f),
+            file_size=11,
+            file_id="f1",
+            partition="tenant-a",
+            metadata={},
+            sanitized_filename="doc.txt",
+            original_filename="doc.txt",
+            user={"id": 7},
+        )
+
+    assert disp.dispatched
+    assert indexing_worker_may_be_running(excinfo.value) is True
+
+
+@pytest.mark.asyncio
+async def test_add_file_marks_an_admission_exit_failure_after_a_marked_dispatch_error(tmp_path):
+    """The unlock error replaces the dispatcher's marked one, whose worker may
+    still run (#664): the error reaching the route must stay marked."""
+    from core.utils.exceptions import indexing_worker_may_be_running, mark_indexing_worker_may_be_running
+
+    f = tmp_path / "doc.txt"
+    f.write_text("x")
+    config = type("Config", (), {"partitions": {}})()
+
+    class UnknownSubmissionDispatcher(FakeDispatcher):
+        async def dispatch_indexing(self, **kwargs):
+            exc = RuntimeError("submission outcome unknown")
+            mark_indexing_worker_may_be_running(exc)
+            raise exc
+
+    svc = _service(
+        disp=UnknownSubmissionDispatcher(),
+        config=config,
+        partition_service=_UnlockAlwaysFailsPartitionService(config, db_partitions={"tenant-a"}),
+    )
+
+    with pytest.raises(ConnectionError) as excinfo:
+        await svc.add_file(
+            file_path=str(f),
+            file_size=11,
+            file_id="f1",
+            partition="tenant-a",
+            metadata={},
+            sanitized_filename="doc.txt",
+            original_filename="doc.txt",
+            user={"id": 7},
+        )
+
+    assert indexing_worker_may_be_running(excinfo.value) is True
+
+
+@pytest.mark.asyncio
+async def test_add_file_leaves_a_failed_dispatch_unmarked(tmp_path):
+    """No task was queued, so the route may delete the upload and free the slot."""
+    from core.utils.exceptions import indexing_worker_may_be_running
+
+    f = tmp_path / "doc.txt"
+    f.write_text("x")
+    config = type("Config", (), {"partitions": {}})()
+
+    class FailingDispatcher(FakeDispatcher):
+        async def dispatch_indexing(self, **kwargs):
+            raise RuntimeError("rejected before worker submission")
+
+    svc = _service(
+        disp=FailingDispatcher(),
+        config=config,
+        partition_service=FakePartitionService(config, db_partitions={"tenant-a"}),
+    )
+
+    with pytest.raises(RuntimeError) as excinfo:
+        await svc.add_file(
+            file_path=str(f),
+            file_size=11,
+            file_id="f1",
+            partition="tenant-a",
+            metadata={},
+            sanitized_filename="doc.txt",
+            original_filename="doc.txt",
+            user={"id": 7},
+        )
+
+    assert indexing_worker_may_be_running(excinfo.value) is False
 
 
 @pytest.mark.asyncio
@@ -409,6 +656,7 @@ async def test_add_file_requires_existing_partition_when_configless_partition_ex
 
     await svc.add_file(
         file_path=str(f),
+        file_size=11,
         file_id="f1",
         partition="tenant-a",
         metadata={},
@@ -433,6 +681,7 @@ async def test_add_file_keeps_legacy_auto_create_for_new_configless_partition(tm
 
     await svc.add_file(
         file_path=str(f),
+        file_size=11,
         file_id="f1",
         partition="tenant-new",
         metadata={},
@@ -454,6 +703,7 @@ async def test_replace_sets_replace_flag(tmp_path):
     svc = _service(disp=disp)
     await svc.add_file(
         file_path=str(f),
+        file_size=11,
         file_id="f1",
         partition="p1",
         metadata={},
@@ -474,6 +724,7 @@ async def test_add_file_dispatches_partition_indexation_config_and_embedder(tmp_
 
     await svc.add_file(
         file_path=str(f),
+        file_size=11,
         file_id="f1",
         partition="tenant-a",
         metadata={},
@@ -507,6 +758,7 @@ async def test_add_file_pins_the_partition_and_dispatches_the_pinned_embedder(tm
 
     await svc.add_file(
         file_path=str(f),
+        file_size=11,
         file_id="f1",
         partition="tenant-a",
         metadata={},
@@ -558,6 +810,7 @@ async def test_add_file_refreshes_stale_preset_configuration_before_dispatch(tmp
 
     await service.add_file(
         file_path=str(file_path),
+        file_size=11,
         file_id="f1",
         partition="tenant-a",
         metadata={},
@@ -580,6 +833,7 @@ async def test_add_file_rejects_unknown_partition_when_partition_configs_exist(t
     with pytest.raises(PartitionNotFoundError, match="tenant-b"):
         await svc.add_file(
             file_path=str(f),
+            file_size=11,
             file_id="f1",
             partition="tenant-b",
             metadata={},
@@ -600,6 +854,7 @@ async def test_add_file_auto_creates_unknown_partition_when_service_wired(tmp_pa
 
     await svc.add_file(
         file_path=str(f),
+        file_size=11,
         file_id="f1",
         partition="tenant-new",
         metadata={},
@@ -624,6 +879,7 @@ async def test_add_file_auto_create_defaults_to_admin_when_user_missing(tmp_path
 
     await svc.add_file(
         file_path=str(f),
+        file_size=11,
         file_id="f1",
         partition="tenant-new",
         metadata={},
@@ -646,6 +902,7 @@ async def test_add_file_auto_create_preserves_admin_cap_bypass(tmp_path):
 
     await svc.add_file(
         file_path=str(f),
+        file_size=11,
         file_id="f1",
         partition="tenant-new",
         metadata={},
@@ -670,6 +927,7 @@ async def test_add_file_refreshes_cache_when_partition_row_exists(tmp_path):
 
     await svc.add_file(
         file_path=str(f),
+        file_size=11,
         file_id="f1",
         partition="tenant-new",
         metadata={},
@@ -695,6 +953,7 @@ async def test_add_file_treats_partition_exists_race_as_success(tmp_path):
 
     await svc.add_file(
         file_path=str(f),
+        file_size=11,
         file_id="f1",
         partition="tenant-new",
         metadata={},
@@ -721,6 +980,7 @@ async def test_add_file_rejects_partition_exists_race_without_membership(tmp_pat
     with pytest.raises(AuthError, match="Editor role required") as exc_info:
         await svc.add_file(
             file_path=str(f),
+            file_size=11,
             file_id="f1",
             partition="tenant-new",
             metadata={},
@@ -821,6 +1081,24 @@ async def test_copy_file_sets_target_fields():
     assert partition == "p-src"
     assert md == {"k": "v", "file_id": "dst", "partition": "p-dst", "content_sha256": None}
     assert user == {"id": 2}
+    assert disp.copy_reservations == [None]
+
+
+@pytest.mark.asyncio
+async def test_copy_file_forwards_the_reserved_file_slot():
+    disp = FakeDispatcher()
+
+    await _service(doc=FakeDocumentRepo(exists=True), disp=disp).copy_file(
+        source_file_id="src",
+        source_partition="p-src",
+        target_file_id="dst",
+        target_partition="p-dst",
+        metadata={},
+        user={"id": 2},
+        quota_reservation_id="reservation-1",
+    )
+
+    assert disp.copy_reservations == ["reservation-1"]
 
 
 @pytest.mark.asyncio
@@ -859,6 +1137,8 @@ async def test_copy_file_preserves_content_hash_when_deduplication_is_enabled():
     )
 
     assert disp.copied[0][1]["content_sha256"] == "abc123"
+    # The dispatcher reads the hash again with its snapshot, even one this read found empty.
+    assert disp.copy_deduplicate is True
 
 
 @pytest.mark.asyncio
@@ -968,8 +1248,11 @@ def test_build_metadata_only_adds_keys_in_upload_metadata_server_keys(tmp_path):
         sanitized_filename="doc.pdf",
         original_filename="Original.pdf",
         content_sha256="9f86d081",
+        file_size=7,
+        object_key="originals/ZA/Zg/0123456789abcdef0123456789abcdef.pdf",
     )
 
+    assert full["object_key"] == "originals/ZA/Zg/0123456789abcdef0123456789abcdef.pdf"
     injected_keys = set(full) - set(caller_metadata)
     assert injected_keys <= UPLOAD_METADATA_SERVER_KEYS, (
         f"_build_metadata injected {injected_keys - UPLOAD_METADATA_SERVER_KEYS}, "
@@ -1022,6 +1305,7 @@ async def test_add_file_survives_a_failing_preset_staleness_probe(tmp_path):
 
     await service.add_file(
         file_path=str(file_path),
+        file_size=11,
         file_id="f1",
         partition="tenant-a",
         metadata={},
@@ -1136,6 +1420,31 @@ async def test_a_copy_into_a_missing_partition_creates_it_like_an_upload():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("target_partition", "target_file_id"), [("p-new", "f" * 200), ("p" * 200, "dst")], ids=["file-id", "partition"]
+)
+async def test_a_copy_no_key_can_hold_is_refused_before_its_partition_is_made(target_partition, target_file_id):
+    # As at upload and index_url: a 400 must not leave an empty partition behind.
+    config = _copy_config({"jina": "vector_jina"})
+    partition_service = _PinningPartitionService(config, db_partitions={"p-dst"})
+    disp = FakeDispatcher()
+
+    with pytest.raises(InvalidObjectKeyError) as exc:
+        await _copy_service(config, disp, partition_service).copy_file(
+            source_file_id="src",
+            source_partition="p-src",
+            target_file_id=target_file_id,
+            target_partition=target_partition,
+            metadata={},
+            user={"id": 2},
+        )
+
+    assert exc.value.status_code == 400
+    assert partition_service.created == []
+    assert disp.copied == []
+
+
+@pytest.mark.asyncio
 async def test_a_copy_is_admitted_under_the_fence_but_does_not_hold_it():
     # Uploads to the partition wait on the fence, and a copy can re-embed for
     # minutes. An embedder change sees the copy lock instead, taken under the fence.
@@ -1197,6 +1506,7 @@ async def test_an_upload_is_refused_while_the_partition_swaps_embedder(tmp_path)
     with pytest.raises(ConflictError):
         await svc.add_file(
             file_path=str(f),
+            file_size=11,
             file_id="f1",
             partition="p-dst",
             metadata={},
@@ -1252,3 +1562,17 @@ async def test_a_copy_into_a_swapping_partition_is_refused_at_admission():
     # Refused before taking the copy lock, which would hold a later swap off.
     assert partitions.copy_locks == []
     assert disp.copied == []
+
+
+def test_a_caller_cannot_set_the_object_key(tmp_path):
+    # It names the file /static serves and the cleaner deletes (#713).
+    full = _service()._build_metadata(
+        metadata={"object_key": "originals/b3RoZXI/eA/0123456789abcdef0123456789abcdef.pdf"},
+        file_path=str(tmp_path / "doc.pdf"),
+        file_id="file-1",
+        sanitized_filename="doc.pdf",
+        original_filename="doc.pdf",
+        content_sha256=None,
+        file_size=7,
+    )
+    assert "object_key" not in full

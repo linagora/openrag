@@ -70,10 +70,9 @@ def resolve_partition_chat_llm(
     ``None`` means "no single owning endpoint — the caller should fall back to
     the default LLM": a direct-LLM request (no partitions), the ``"all"``
     cross-partition sentinel, or a multi-partition request whose partitions
-    disagree (or none set one). Shared by the answering-LLM resolution
-    (``QueryService._resolve_llm``) and the chat-completions token preflight
-    (``api.routers.user.chat``), so the LLM that actually answers a request
-    and the budget it was checked against never fall out of sync.
+    disagree (or none set one). ``ChatService.resolve_chat_request`` uses this
+    rule to pick the endpoint that answers, and the router checks the request's
+    token budget against that same endpoint.
     """
     if not partitions or "all" in partitions:
         return None

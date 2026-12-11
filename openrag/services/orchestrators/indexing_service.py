@@ -5,7 +5,7 @@ existence/workspace checks, and task dispatch. Indexing jobs are routed
 through :class:`~core.indexing.dispatcher.IndexingDispatcher` so this
 service stays Ray-free.
 
-The thin router keeps HTTP transport only: file save to disk (IO),
+The thin router keeps HTTP transport only: the upload's write to the store,
 ``request.url_for`` link building, the shared ``Depends`` auth wrappers,
 and the guards whose exact ``{"detail": ...}`` body the legacy endpoints
 returned via ``HTTPException``.
@@ -14,26 +14,35 @@ returned via ``HTTPException``.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, nullcontext
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from core.config.model_endpoints import embedder_fingerprint
+from core.indexing.pdf_integrity import check_pdf_opens
+from core.models.preset import PartitionConfig
+from core.utils import object_keys
 from core.utils.consts import is_reserved_partition_name, strip_protected_metadata
-from core.utils.exceptions import AuthError, ConfigError, DocumentNotFoundError, PartitionNotFoundError, ValidationError
+from core.utils.exceptions import (
+    AuthError,
+    ConfigError,
+    DocumentNotFoundError,
+    ValidationError,
+    indexing_worker_may_be_running,
+    mark_indexing_worker_may_be_running,
+)
 from core.utils.filename import extract_temporal_fields
 from core.utils.logging import get_logger
 from core.utils.partition_limits import max_partitions_for_user
+from services.orchestrators.partition_service import PartitionService
 
 if TYPE_CHECKING:
     from core.config.root import Settings
     from core.embeddings.embedder import Embedder
     from core.indexing.dispatcher import IndexingDispatcher
     from core.ports.document_repo import DocumentRepository
+    from core.ports.object_store import ObjectStore
     from core.ports.workspace_repo import WorkspaceRepository
-    from services.orchestrators.partition_service import PartitionService
     from services.orchestrators.preset_service import PresetService
 
 logger = get_logger()
@@ -71,14 +80,6 @@ def _refuse_reserved_partition(partition: str) -> None:
         )
 
 
-def _sha256_file(path: str) -> str:
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 class IndexingService:
     """File upload/delete/copy/metadata orchestration over the worker layer."""
 
@@ -92,6 +93,7 @@ class IndexingService:
         partition_service: PartitionService | None = None,
         preset_service: PresetService | None = None,
         embedder_factory: Callable[[str], Embedder] | None = None,
+        upload_store: ObjectStore | None = None,
     ) -> None:
         self._document_repo = document_repo
         self._workspace_repo = workspace_repo
@@ -100,6 +102,16 @@ class IndexingService:
         self._partition_service = partition_service
         self._preset_service = preset_service
         self._embedder_factory = embedder_factory
+        self._upload_store = upload_store
+
+    async def _ensure_pdf_opens(self, object_key: str | None, source: str) -> None:
+        """Check a PDF upload opens, through a local copy when the store keeps it elsewhere."""
+        store = self._upload_store
+        key = store.key_of({"object_key": object_key, "source": source}) if store is not None else None
+        if key is None:
+            return
+        async with self._upload_store.local_copy(key) as local:
+            await asyncio.to_thread(check_pdf_opens, local)
 
     # ------------------------------------------------------------------
     # Lookups (used by the thin router for its byte-identical guards)
@@ -131,10 +143,15 @@ class IndexingService:
         sanitized_filename: str,
         original_filename: str | None,
         content_sha256: str | None,
+        file_size: int,
+        object_key: str | None = None,
     ) -> dict:
         """Assemble the indexing metadata exactly as the legacy router did.
 
         The keys added below must match ``UPLOAD_METADATA_SERVER_KEYS`` exactly.
+        *file_size* is the size the store measured while writing the upload:
+        nothing here reads the file. *object_key* is the key the store wrote
+        it under, which the row and its chunks then name it by.
         """
         metadata, dropped = strip_protected_metadata(metadata)
         if dropped:
@@ -146,14 +163,15 @@ class IndexingService:
                 "original_filename": original_filename,
             }
         )
-        file_stat = Path(file_path).stat()
-        metadata["file_size"] = _human_readable_size(file_stat.st_size)
+        if object_key is not None:
+            metadata["object_key"] = object_key
+        metadata["file_size"] = _human_readable_size(file_size)
         metadata["file_id"] = file_id
         metadata["content_sha256"] = content_sha256
         metadata.update(extract_temporal_fields(metadata, temporal_fields=TEMPORAL_FIELDS))
         return metadata
 
-    def _partition_configs(self) -> dict[str, Any]:
+    def _partition_configs(self) -> dict[str, PartitionConfig]:
         if self._config is None:
             return {}
         return getattr(self._config, "partitions", {}) or {}
@@ -222,8 +240,9 @@ class IndexingService:
         if pin is not None:
             await pin(partition)
 
-    def _resolve_indexation_dispatch_config(self, partition: str) -> tuple[dict | None, str | None]:
-        partitions = self._partition_configs()
+    def _resolve_indexation_dispatch_config(
+        self, partitions: dict[str, PartitionConfig], partition: str
+    ) -> tuple[dict | None, str | None]:
         if not partitions:
             # Legacy passthrough: the worker indexes with its static config and
             # the default embedder. A running service never has an empty cache
@@ -231,9 +250,7 @@ class IndexingService:
             # it); only unit tests that build the service without partitions,
             # or a partition table emptied by hand in the database, land here.
             return None, None
-        if partition not in partitions:
-            raise PartitionNotFoundError(f"Partition '{partition}' does not exist.")
-        partition_cfg = partitions[partition]
+        partition_cfg = PartitionService.require_cached_config(partitions, partition)
         return partition_cfg.indexation.model_dump(mode="json"), partition_cfg.embedder
 
     async def _ensure_partition_exists(self, partition: str, user: dict | None) -> None:
@@ -246,9 +263,10 @@ class IndexingService:
         there is no preset registry to resolve against (legacy passthrough) or
         no partition service wired.
         """
-        if self._partition_service is None or not self._partition_configs():
+        configs = self._partition_configs()
+        if self._partition_service is None or not configs:
             return
-        if partition in self._partition_configs():
+        if PartitionService.lookup_cached_config(configs, partition) is not None:
             return
         if await self._partition_service.partition_exists(partition):
             # Row exists but the in-memory cache is stale — refresh it.
@@ -301,20 +319,38 @@ class IndexingService:
         sanitized_filename: str,
         original_filename: str | None,
         user: dict | None,
+        file_size: int,
         workspace_ids: list[str] | None = None,
         replace: bool = False,
         content_sha256: str | None = None,
         callback_url: str | None = None,
         callback_token: str | None = None,
+        task_id: str | None = None,
+        object_key: str | None = None,
     ) -> str:
         """Assemble metadata and queue an (re)indexing job; return its task id.
+
+        *object_key* is the key the store wrote the upload under, and
+        *file_path* its ``source``; *file_size* and *content_sha256* are what
+        the store measured while writing it. The file itself is never read
+        here: it may not be a local path.
 
         Workspace association happens inside the worker's ``add_file``
         after a successful index — the router only pre-validates the ids.
         *callback_url*/*callback_token* are forwarded to the worker as-is.
+
+        *task_id* is the id of the file-slot reservation the caller took at
+        admission, when it took one (#664); the task runs under it so the
+        worker consumes that slot. Otherwise the dispatcher picks an id.
+
+        Raises ``InvalidDocumentError`` (422) for a PDF that no PDF loader can
+        open, before anything is queued.
         """
-        if self._deduplication_enabled() and content_sha256 is None:
-            content_sha256 = await asyncio.to_thread(_sha256_file, file_path)
+        if file_path.lower().endswith(".pdf"):
+            # A PDF no loader can open is refused now, with a 422, rather than
+            # queued to fail once a worker reaches it; the caller discards the
+            # upload.
+            await self._ensure_pdf_opens(object_key, file_path)
         if not self._deduplication_enabled():
             content_sha256 = None
 
@@ -325,29 +361,50 @@ class IndexingService:
             sanitized_filename=sanitized_filename,
             original_filename=original_filename,
             content_sha256=content_sha256,
+            file_size=file_size,
+            object_key=object_key,
         )
-        async with self._partition_admission(partition) as partition_existed_at_admission:
-            await self._ensure_no_embedder_swap(partition)
-            await self._ensure_partition_exists(partition, user)
-            await self._refresh_preset_config_if_stale()
-            await self._pin_partition_embedder(partition)
-            require_existing_partition = bool(self._partition_configs()) or partition_existed_at_admission
-            indexation_config, embedder_name = self._resolve_indexation_dispatch_config(partition)
-            legacy_actor_preserves_partition_guard = require_existing_partition and indexation_config is not None
-            return await self._dispatcher.dispatch_indexing(
-                path=file_path,
-                metadata=full_metadata,
-                partition=partition,
-                user=user,
-                workspace_ids=workspace_ids,
-                replace=replace,
-                indexation_config=indexation_config,
-                embedder_name=embedder_name,
-                callback_url=callback_url,
-                callback_token=callback_token,
-                require_existing_partition=require_existing_partition,
-                allow_legacy_require_existing_partition_retry=legacy_actor_preserves_partition_guard,
-            )
+        dispatched_task_id: str | None = None
+        worker_may_run = False
+        try:
+            async with self._partition_admission(partition) as partition_existed_at_admission:
+                await self._ensure_no_embedder_swap(partition)
+                await self._ensure_partition_exists(partition, user)
+                await self._refresh_preset_config_if_stale()
+                await self._pin_partition_embedder(partition)
+                configs = self._partition_configs()
+                require_existing_partition = bool(configs) or partition_existed_at_admission
+                indexation_config, embedder_name = self._resolve_indexation_dispatch_config(configs, partition)
+                legacy_actor_preserves_partition_guard = require_existing_partition and indexation_config is not None
+                try:
+                    dispatched_task_id = await self._dispatcher.dispatch_indexing(
+                        path=file_path,
+                        metadata=full_metadata,
+                        partition=partition,
+                        user=user,
+                        workspace_ids=workspace_ids,
+                        replace=replace,
+                        indexation_config=indexation_config,
+                        embedder_name=embedder_name,
+                        callback_url=callback_url,
+                        callback_token=callback_token,
+                        require_existing_partition=require_existing_partition,
+                        allow_legacy_require_existing_partition_retry=legacy_actor_preserves_partition_guard,
+                        task_id=task_id,
+                    )
+                except BaseException as exc:
+                    worker_may_run = indexing_worker_may_be_running(exc)
+                    raise
+                worker_may_run = True
+        except BaseException as exc:
+            # Leaving admission (e.g. the advisory unlock) can fail after the
+            # task was queued, or replace a dispatch error that said its worker
+            # may still run: either way the caller must keep the upload and its
+            # quota slot (#664).
+            if worker_may_run:
+                mark_indexing_worker_may_be_running(exc)
+            raise
+        return dispatched_task_id
 
     async def delete_file(self, file_id: str, partition: str) -> None:
         _refuse_reserved_partition(partition)
@@ -396,9 +453,18 @@ class IndexingService:
         target_partition: str,
         metadata: dict,
         user: dict | None,
+        quota_reservation_id: str | None = None,
     ) -> None:
+        """Copy a file into another partition.
+
+        *quota_reservation_id* names the file slot the caller reserved for the
+        copy (#664); the catalog insert consumes it.
+        """
         _refuse_reserved_partition(source_partition)
         _refuse_reserved_partition(target_partition)
+        # An id too long for a key is refused before the target partition is
+        # made, as index_url does; the dispatcher builds the key itself.
+        object_keys.original_key(target_partition, target_file_id, object_keys.new_upload_id())
         # Refuse a missing source before creating or pinning the destination.
         if not await self._document_repo.file_exists_in_partition(file_id=source_file_id, partition=source_partition):
             raise DocumentNotFoundError(f"File '{source_file_id}' not found in partition '{source_partition}'.")
@@ -428,7 +494,15 @@ class IndexingService:
                 await self._pin_partition_embedder(target_partition)
                 destination = self._copy_destination(target_partition)
                 await copying.enter_async_context(self._copy_in_flight(target_partition))
-            await self._dispatcher.copy_file(source_file_id, metadata, source_partition, user, **destination)
+            await self._dispatcher.copy_file(
+                source_file_id,
+                metadata,
+                source_partition,
+                user,
+                deduplicate=self._deduplication_enabled(),
+                quota_reservation_id=quota_reservation_id,
+                **destination,
+            )
 
     def _copy_in_flight(self, partition: str) -> AbstractAsyncContextManager[None]:
         copy_in_flight = getattr(self._partition_service, "copy_in_flight", None)
@@ -442,7 +516,7 @@ class IndexingService:
         """
         if self._config is None or self._embedder_factory is None:
             return {}
-        partition_cfg = self._partition_configs().get(partition)
+        partition_cfg = PartitionService.lookup_cached_config(self._partition_configs(), partition)
         endpoint = self._config.models.embedder.get(partition_cfg.embedder) if partition_cfg else None
         if endpoint is None or not endpoint.vector_field:
             raise ConfigError(

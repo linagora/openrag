@@ -1,13 +1,6 @@
 from api.dependencies.auth import SUPER_ADMIN_MODE
 from core.utils import consts
 from fastapi import HTTPException, status
-from openai import AsyncOpenAI
-
-
-async def get_openai_models(base_url: str, api_key: str, timeout: float = 30):
-    async with AsyncOpenAI(base_url=base_url, api_key=api_key, timeout=timeout) as client:
-        models_response = await client.models.list()
-        return models_response.data
 
 
 async def get_partition_name(
@@ -26,7 +19,7 @@ async def get_partition_name(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Model not found. Model should respect this format: {consts.PARTITION_PREFIX}partition_name",
         )
-    partition = model_name.split(partition_prefix)[1]
+    partition = model_name.removeprefix(partition_prefix)
     if partition != "all" and not await partition_service.partition_exists(partition):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

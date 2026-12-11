@@ -86,14 +86,15 @@ The main application entry point is `openrag/api/main.py` which creates a FastAP
 **Ray Actors** (distributed components):
 - `Indexer` (`openrag/services/workers/indexer_pool.py`) - Handles document ingestion, chunking, and insertion into vector DB
 - `TaskStateManager` (`openrag/services/workers/task_state.py`) - Tracks async task states: QUEUED → SERIALIZING → COMPLETED (or FAILED or CANCELLED)
+  - `IndexerWorker` (`openrag/services/workers/indexer_actor.py`) reports a task's start, completion and classified failure through `TaskStatePort` (`openrag/core/ports/task_state.py`) only, and writes no task state itself (the `jobs` row included); the adapter also decides whether the error callback is due. On the Ray path the adapter is `RayTaskState` (`openrag/services/workers/ray_task_state.py`): the `TaskStateManager` calls and the `jobs` history writes
 - `Vectordb` / `MilvusDB` (`openrag/services/storage/milvus_store.py`) - Vector database operations with hybrid search (dense + BM25 sparse)
 - `DocSerializer` (`openrag/services/workers/parsers/doc_serializer.py`) - Serializes files to Document objects using appropriate loaders
 - `MarkerPool` / `MarkerWorker` (`openrag/services/workers/parsers/marker_workers.py`) - Pool of workers for PDF processing with Marker
 
 **Pipeline Classes**:
-- `RagPipeline` (`openrag/services/orchestrators/query_service.py`) - Orchestrates retrieval and LLM generation
+- `ChatService` (`openrag/services/orchestrators/chat_service.py`) - Orchestrates retrieval and LLM generation. Every chat request runs a workflow (`ChatWorkflow.prepare(ChatRequest) -> PreparedAnswer`, `openrag/core/chat/workflow.py`): the `classic` LangGraph graph (`ClassicWorkflow`; wiring in `openrag/services/chat/graphs/classic.py`, the only module importing `langgraph`; node bodies in `openrag/services/chat/classic.py`), whose steps settle the history window and the scope, then call the capabilities in `openrag/services/capabilities/` (contextualize, retrieve, web search, summarize). The steps, the capabilities and `ChatService` reach retrieval, the prompt library, workspaces and web search through the ports in `openrag/core/chat/ports.py`, not the services behind them; `scripts/check_layer_imports.py` keeps `services/chat/` and `services/capabilities/` from importing any other `services` package. A request with no partition and no web search runs it too: its `direct` step leaves the payload as the client sent it. `AnswerService` then answers, outside the graph. `create_chat_service` (`openrag/di/chat.py`) builds the capabilities, compiles the graph once and builds the service. The graph and its steps, as a diagram: `docs/content/docs/documentation/chat_architecture.md`
 - `RetrieverPipeline` (`openrag/core/retrieval/pipeline.py`) - Handles document retrieval and reranking
-- `RAGMapReduce` (`openrag/services/orchestrators/query_service.py`) - Map-reduce for processing large document sets
+- `Summarizer` (`openrag/services/capabilities/summarize.py`) - Map-reduce for processing large document sets
 
 ### Document Processing Flow
 
@@ -134,7 +135,7 @@ The RAG pipeline filters out false-positive sources by having the LLM self-repor
 2. Prompt templates (`openrag/prompts/templates/*.txt`) instruct the LLM to append `[Sources: 1, 3, 5]` at the end of its response
 3. `extract_and_strip_sources_block()` (`openrag/core/utils/source_filtering.py`) strips this tag from the response before sending to the client
 4. `filter_sources_by_citations()` (`openrag/core/utils/source_filtering.py`) filters the source metadata to only include cited sources; if no `[Sources: ...]` tag is found at all, every presented source is kept instead (a missing tag means the model didn't report citations, not that it used none)
-5. For streaming, `stream_with_source_filtering()` (same module, driven by `query_service.chat_stream`) holds back a lookahead of at least 80 chars, more with many sources, and emits only text no later chunk can change, so a tag never reaches the client. At each chunk it strips only the part of the answer it has not yet cut off and emitted; when there is nowhere to cut, it strips that part again only once it has grown by an eighth. That keeps a long stream linear
+5. For streaming, `stream_with_source_filtering()` (same module, driven by `AnswerService.chat_stream` in `services/orchestrators/answer_service.py`) holds back a lookahead of at least 80 chars, more with many sources, and emits only text no later chunk can change, so a tag never reaches the client. At each chunk it strips only the part of the answer it has not yet cut off and emitted; when there is nowhere to cut, it strips that part again only once it has grown by an eighth. That keeps a long stream linear
 
 The `extra` field in API responses is a JSON object with these keys. It was a
 JSON-encoded *string* up to and including v2.2.2 — a breaking change for readers
@@ -162,7 +163,14 @@ Each document source entry (`build_document_source_link`) is shaped:
 it. Two consequences worth knowing: `source_type`, `chunk_url` and `file_url` are
 authoritative and are scrubbed from `chunk` as well as overridden at the top level, so
 metadata can't spoof them in either place (the guard is structural now, not a manual
-overwrite); and `file_url` is still omitted entirely when the chunk has no `source`.
+overwrite); and `file_url` is still omitted entirely when the chunk has no `source`, or when
+`/static` would not serve its file's original: read as `/static` reads it, from the file's catalog
+row and never the chunk (`original_is_served` in `source_links.py`), no link for an upload deleted
+once indexed (`uploads/`, with `SAVE_UPLOADED_FILES=false`), a file read once (`tmp/`), or a key
+the store no longer holds. Checked once per file and per request (`_source_preparer` in
+`user/chat.py`, which makes `PrepareSources` async); a failed check, or one past its 1 s deadline
+(the answer doesn't wait longer), keeps the link and isn't run again in the request. Chainlit then
+shows the chunk's passage through `chunk_url`.
 
 Web entries (`source_type: "web"`) are unchanged and flat — `url`, `title`, `snippet`,
 no `chunk`. Clients switch on `source_type`, as before.
@@ -198,7 +206,8 @@ Four caveats:
 - Its scale is provider-dependent: Infinity/vLLM return a `relevance_score`, TEI a
   `score` with `raw_scores: false` (0–1). Compare within one response, never across
   deployments, and don't threshold on an absolute value.
-- On the multi-query path it does **not** explain the ordering. `get_relevant_docs`
+- When the contextualizer splits the question into several sub-queries it does **not**
+  explain the ordering. `get_relevant_docs`
   reranks each sub-query's list separately and then fuses them with RRF, so the final
   order is the RRF rank; a chunk retrieved by several sub-queries keeps the score from
   whichever list RRF saw first.
@@ -216,9 +225,9 @@ answer stays usable). `Query.to_milvus_filter()` (`core/models/query.py`) render
 `order_chunks_by_date` (`core/retrieval/date_order.py`) orders the sources the answering LLM
 reads, stable within a document and with undated (or future-dated) chunks last. The date never
 decides *which* sources the model gets: retrieval, the `top_k` cut, the context-budget fit
-(`_fit_sources`) and the drop-until-it-fits loop all stay relevance-ranked, exactly as without a
-date order, and only the chunks that made it in are re-sorted, in `_prepare_chat` and
-`_prepare_completions` right before rendering. Selecting by date instead let recent, loosely
+(`fit_sources`) and the drop-until-it-fits loop (`fit_prompt`, both in `core/chat/budget.py`) all
+stay relevance-ranked, exactly as without a date order, and only the chunks that made it in are
+re-sorted, in the classic graph's `prompt` step and in `_prepare_completions`, right before rendering. Selecting by date instead let recent, loosely
 matching documents (invitations, agendas) crowd the asked-for report out of the context (review
 on PR #1317); with the dates shown, the model picks the newest relevant source itself. The
 returned `docs` (hence `extra.sources` and the citation numbers) follow the rendered order.
@@ -233,9 +242,9 @@ ahead of the real one under the trusted marker.
 
 `created_at` is the only temporal field and is client-supplied at upload (`TEMPORAL_FIELDS` in
 `indexing_service.py`, a TIMESTAMPTZ column in Milvus); cozy-stack sends the Cozy file creation
-date. A chunk without it is neither filtered in nor sorted first. `_QUERY_JSON_HINT`
-(`query_service.py`) must keep `temporal_filters` / `date_order` open ("per the rules above"): a
-literal `null` there is copied verbatim by the model.
+date. A chunk without it is neither filtered in nor sorted first. `QUERY_JSON_HINT`
+(`core/prompts/query_contextualizer.py`) must keep `temporal_filters` / `date_order` open ("per the
+rules above"): a literal `null` there is copied verbatim by the model.
 
 Known limits: `retriever.allow_filterless_fallback` (default `true`) retries without the filter
 when a period matches nothing, and the model is not told — it then summarizes out-of-period
@@ -349,9 +358,10 @@ Optional web search augmentation via the Staan API, allowing the LLM to combine 
 - Source entries include `source_type: "document"` or `source_type: "web"` in the `extra.sources` response
 
 **Key files:**
-- `openrag/services/websearch/` — `WebSearchService` (`service.py`), `BaseWebSearchProvider` (`base.py`), `StaanProvider` (`providers/staan.py`)
+- `openrag/core/websearch/` — the provider port `WebSearcher` and `WebResult` (`searcher.py`)
+- `openrag/services/websearch/` — `WebSearchService` (`service.py`), `StaanProvider` (`providers/staan.py`)
 - `openrag/core/prompts/chat_prompt_builder.py` — `format_web_context()` formats web results as numbered source blocks
-- `openrag/services/orchestrators/query_service.py` — `_prepare_for_web_only()`, web search logic in `_prepare_for_chat_completion()`
+- `openrag/services/capabilities/retrieve.py` — documents and web results searched in parallel; `web_search.py` searches every sub-query and dedupes by URL
 - `openrag/api/routers/user/chat.py` — `__prepare_sources()` merges document and web sources
 
 ### Indexing Status Callbacks
@@ -363,7 +373,15 @@ hand OpenRag a URL to notify once the task settles.
 - `callback_url` — POSTed once the task reaches a terminal state
 - `callback_token` — sent as `Authorization: Bearer <token>` on that POST
 
-**Body:** `{"partition", "file_id", "status": "success"|"error", "metadata"}`. `metadata` is
+**Body:** `{"partition", "file_id", "status": "success"|"error", "metadata"}`, plus on `"error"`
+`error_code` and `retryable` (#1536), both from `classify_failure` (`core/utils/failure_kind.py`,
+`Failure(kind, error_code, retryable)`), whose specification is IDX_03B_SPEC section 6: the codes
+are public API (`API.mdx`), lowercase, and only grow; the internal `error_reason` text never leaves
+the server. Named failures are tested before the 429/502/503/504 status rule (`QuotaExceededError`
+is a 429 and stays `quota_exceeded`; a dead Ray worker, `WorkerUnavailableError` from `_actor_unavailable`, is a 503 that stays `unexpected`, since the file may have killed it). A Milvus write refused by its rate limit, or one pymilvus ran
+out of time retrying in place, is raised as `VDBUnavailableError` (`_is_transient`,
+`milvus_store.py`), a `VDBInsertError` subclass; the parse stage's own deadline as
+`ParseTimeoutError`, a `TimeoutError` subclass. `metadata` is
 the upload metadata echoed back **minus** `UPLOAD_METADATA_SERVER_KEYS` (`core/utils/consts.py`:
 `source`, `filename`, `original_filename`, `file_size`, `file_id`, `content_sha256`) — an exclusion,
 not a fixed field list, so any caller-supplied field (cozy-stack's revision marker is `doc_rev`)
@@ -410,7 +428,9 @@ makes workers emit stage history, and v15 to v17 (develop) add stage snapshots a
 workbook parser; v18 on this branch preserves unsettled terminal outcomes, while independent v18
 on `develop` added worker-ref ownership through `has_object_ref` and replaces older task-state
 actors (#1296). v19 combines both contracts because the two v18 actor generations cannot be safely
-reused under the same detached actor names. Without the bump, new
+reused under the same detached actor names. v20 (#1430) makes `submit` and `process_file` take
+`fence_holder_id`; v21 combines it with #664: workers consume the upload's file-quota reservation at
+the catalog insert. Without the bump, new
 replicas attach to the previous release's actors and every submit raises `TypeError`. Old generations
 are retired with `services/workers/retire_indexer_generation.py`.
 
@@ -436,7 +456,18 @@ Per-user file quota enforcement tracked via the `file_count` and `file_quota` co
 - `users.file_count` is incremented/decremented in application code (in `PartitionFileManager`) — no SQL triggers
 - Decrements use `func.greatest(file_count - N, 0)` to prevent negative values from race conditions
 - `delete_partition` queries per-uploader counts before cascade delete, then bulk decrements
-- Quota check (`check_user_file_quota` in `openrag/api/dependencies/auth.py`) runs on upload, considering both indexed files and pending tasks
+
+**Reservations (#664):** `users.file_count` is the user's files **plus** the slots held by their uploads still in flight, one row each in `file_quota_reservations`. Every operation keeps that sum exact in one transaction, so the order they run in never matters:
+- **Reserve**: `check_user_file_quota` (`api/dependencies/auth.py`, on `add_file` and `copy_file`) calls `PgUserRepository.try_reserve_file_slot`: one conditional `UPDATE users ... WHERE file_count < quota` plus the row. A burst of uploads admits exactly the free slots. Admins and unlimited users reserve nothing. The in-memory pending-task count is not an input.
+- **Consume**: `add_file_to_partition(quota_reservation_id=...)` deletes the row instead of bumping the count. With no row (none taken, or already released) it bumps the count as it always did, so MCP tools and unlimited users are counted the same way.
+- **Release**: deletes the row and decrements in one statement, so a second release, or one racing the insert, is a no-op.
+
+Who releases:
+- **Before dispatch, the request.** The dependency yields a `FileSlotReservation`; its teardown releases unless the route called `hand_off_file_slot`. Covers the 409s, a rejected upload, an unknown workspace, a dispatch error, a cancelled request. The copy route never hands off: its insert consumes the slot and the teardown release is then a no-op.
+- **After dispatch, the completion tracker.** `add_file` runs the task under the reservation's id (`dispatch_indexing(task_id=...)`), the worker passes its task id to the insert, and `TaskCompletionTracker.track` releases by task id once the worker ref settles. That covers a failure, the duplicate-at-catalog race, a cancel seen by the worker, a `ray.cancel` that retires the task before `process_file` runs (no `finally` in the worker can see that one), and a dead worker. Do not add a release inside the worker: the tracker already covers it, and the insert decides consumption atomically.
+- **The sweep.** `TaskCompletionTracker.reconcile_file_slots` (on recovery and every reconcile pass) releases reservations whose task the task-state actor has settled, and ones it does not know once older than the orphan grace window. That covers a failed release, a tracker restart, and a restart that lost the actor and its workers.
+
+A slot released early (a long copy outliving the grace window, a task-state actor replaced mid-task) keeps the count exact: the insert then counts the file itself. The quota is what gives: the freed slot can admit another upload meanwhile, so each early-released slot can leave the user one file over quota, and that excess persists until they delete files. `GET /users/info` subtracts held slots from `file_count`, so `file_count` stays the indexed files and `total_files` stays indexed plus pending; the admin user list shows the raw column.
 
 **Quota logic (`file_quota` column):**
 - `None` → use global default (`DEFAULT_FILE_QUOTA` env var, default `-1`)
@@ -449,7 +480,7 @@ Per-user file quota enforcement tracked via the `file_count` and `file_quota` co
 - `created_by` uses `ondelete="SET NULL"` so deleting a user doesn't cascade-delete their files
 - `Indexer.delete_file` and `MilvusDB.delete_file/delete_partition` don't need a `user_id` parameter — the uploader is looked up from `files.created_by`
 
-**Migration:** `openrag/services/persistence/migrations/alembic/versions/c224d4befe71_add_file_count_and_file_quota.py`
+**Migrations:** `openrag/services/persistence/migrations/alembic/versions/c224d4befe71_add_file_count_and_file_quota.py`, `a2b3c4d5e6f7_add_file_quota_reservations.py`
 
 ### Alembic Migration Idempotency
 

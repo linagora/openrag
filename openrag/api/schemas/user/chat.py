@@ -9,6 +9,46 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 # at a model name the router no longer resolves.
 _EXAMPLE_MODEL = f"{consts.PARTITION_PREFIX}<partition>"
 
+# Each multiplies what one request generates.
+_MAX_COMPLETIONS = 8
+_COMPLETION_COUNT_FIELDS = ("n", "best_of")
+# Each sets how long the answer may be.
+OUTPUT_LENGTH_FIELDS = ("max_tokens", "max_completion_tokens")
+
+
+def _is_count(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+def _check_extra_body(extra_body: Any) -> None:
+    """Apply the request's own bounds to the same fields inside ``extra_body``.
+
+    Extra fields are forwarded to the LLM, and a LiteLLM proxy spreads
+    ``extra_body`` into the provider call, so a field nested there counts as
+    much as a top-level one.
+    """
+    if extra_body is None:
+        return
+    if not isinstance(extra_body, dict):
+        raise ValueError("extra_body must be an object")
+    for field in _COMPLETION_COUNT_FIELDS:
+        value = extra_body.get(field)
+        if value is not None and not (_is_count(value) and value <= _MAX_COMPLETIONS):
+            raise ValueError(f"extra_body.{field} must be an integer from 1 to {_MAX_COMPLETIONS}")
+    for field in OUTPUT_LENGTH_FIELDS:
+        value = extra_body.get(field)
+        if value is not None and not _is_count(value):
+            raise ValueError(f"extra_body.{field} must be a positive integer")
+
+
+def requested_output_tokens(request: BaseModel) -> int | None:
+    """The longest answer *request* asks for, wherever it sets that, or ``None``."""
+    extra_body = (request.model_extra or {}).get("extra_body") or {}
+    values = [getattr(request, field, None) for field in OUTPUT_LENGTH_FIELDS]
+    values += [extra_body.get(field) for field in OUTPUT_LENGTH_FIELDS]
+    counts = [value for value in values if _is_count(value)]
+    return max(counts) if counts else None
+
 
 class OpenAIMessage(BaseModel):
     # Allow to have extra openAI attributes, like  `tool_calls`,
@@ -36,7 +76,7 @@ class OpenAIChatCompletionRequest(BaseModel):
     # Accept and forward vendor-specific OpenAI params. See `OpenAIMessage` for
     # why an example is pinned; here it also keeps Swagger UI from filling the
     # unset optionals with placeholders that are *valid* JSON but invalid
-    # requests -- `max_tokens: 0` (rejected downstream, minimum is 1) and
+    # requests -- `max_tokens: 0` (rejected here, minimum is 1) and
     # `logprobs: true` / `top_logprobs: 0` (opt-in only). The example
     # omits every field that should stay omitted, so it is copy-pasteable.
     model_config = ConfigDict(
@@ -74,10 +114,17 @@ class OpenAIChatCompletionRequest(BaseModel):
     # is known, so a default_factory could only ever read the *default*
     # endpoint's budget — capping a partition whose own chat_llm endpoint allows
     # more. The router fills it from the resolved endpoint via
-    # ``_apply_default_max_tokens`` once the partition is known.
-    max_tokens: int | None = Field(None)
+    # ``api.dependencies.token_budget.apply_default_max_tokens`` once the partition is known.
+    max_tokens: int | None = Field(None, ge=1)
     logprobs: bool | None = Field(False)
     top_logprobs: int | None = Field(None)
+    # Bounded like the completions request: extra fields are passed through to
+    # the LLM, so an unbounded n or best_of would multiply one request's
+    # generation cost. Unset, they are not sent at all.
+    n: int | None = Field(None, ge=1, le=_MAX_COMPLETIONS)
+    best_of: int | None = Field(None, ge=1, le=_MAX_COMPLETIONS)
+    # Counted in the output budget like max_tokens: vLLM prefers it when both are set.
+    max_completion_tokens: int | None = Field(None, ge=1)
     response_format: dict[str, Any] | None = Field(
         None,
         examples=[{"type": "json_object"}],
@@ -134,6 +181,11 @@ class OpenAIChatCompletionRequest(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _bound_extra_body(self) -> "OpenAIChatCompletionRequest":
+        _check_extra_body((self.model_extra or {}).get("extra_body"))
+        return self
+
+    @model_validator(mode="after")
     def _validate_contextualization_bypass(self) -> "OpenAIChatCompletionRequest":
         metadata = self.metadata or {}
         if metadata.get("compare_original_query") is True and metadata.get("include_retrieval_trace") is not True:
@@ -165,7 +217,11 @@ class OpenAIChatCompletionRequest(BaseModel):
         if threshold is not None:
             if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
                 raise ValueError("retrieval_similarity_threshold must be a number")
-            if not math.isfinite(float(threshold)) or not 0 <= float(threshold) <= 1:
+            try:
+                value = float(threshold)
+            except OverflowError:  # an integer too large for a float
+                value = math.inf
+            if not math.isfinite(value) or not 0 <= value <= 1:
                 raise ValueError("retrieval_similarity_threshold must be between 0 and 1")
 
         top_k = metadata.get("retrieval_top_k")
@@ -216,7 +272,7 @@ class OpenAICompletionRequest(BaseModel):
     prompt: str
     # Bound n/best_of: each multiplies generation cost, so leaving them unbounded
     # lets one request fan out into a resource-exhaustion amplifier.
-    best_of: int | None = Field(1, ge=1, le=8)
+    best_of: int | None = Field(1, ge=1, le=_MAX_COMPLETIONS)
     echo: bool | None = Field(False)
     frequency_penalty: float | None = Field(0.0)
     logit_bias: dict | None = Field(None)
@@ -226,9 +282,11 @@ class OpenAICompletionRequest(BaseModel):
     # is known, so a default_factory could only ever read the *default*
     # endpoint's budget — capping a partition whose own chat_llm endpoint allows
     # more. The router fills it from the resolved endpoint via
-    # ``_apply_default_max_tokens`` once the partition is known.
-    max_tokens: int | None = Field(None)
-    n: int | None = Field(1, ge=1, le=8)
+    # ``api.dependencies.token_budget.apply_default_max_tokens`` once the partition is known.
+    max_tokens: int | None = Field(None, ge=1)
+    # Counted in the output budget like max_tokens: vLLM prefers it when both are set.
+    max_completion_tokens: int | None = Field(None, ge=1)
+    n: int | None = Field(1, ge=1, le=_MAX_COMPLETIONS)
     presence_penalty: float | None = Field(0.0)
     seed: int | None = Field(None)
     stop: list[str] | None = Field(None)
@@ -256,3 +314,8 @@ class OpenAICompletionRequest(BaseModel):
             "large; opt in only for debugging/evaluation."
         ),
     )
+
+    @model_validator(mode="after")
+    def _bound_extra_body(self) -> "OpenAICompletionRequest":
+        _check_extra_body((self.model_extra or {}).get("extra_body"))
+        return self

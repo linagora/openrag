@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 
 import pytest
+from core.models.catalog import FileFence, FileFenceKind
 from core.models.workspace import Workspace
-from core.utils.exceptions import AmbiguousWorkspaceError
+from core.ports.file_fence_repo import FileFenceRepository
+from core.utils.exceptions import AmbiguousWorkspaceError, ConflictError
 from services.orchestrators.workspace_service import WorkspaceService
 
 
@@ -16,15 +19,18 @@ class FakeWorkspaceRepo:
     async def cleanup_session(self, file_id, partition):
         yield self
 
-    def __init__(self, *, workspaces=None, orphaned=None, files=None):
+    def __init__(self, *, workspaces=None, orphaned=None, files=None, version_mismatch=False):
         # ``workspaces``: every workspace the fake knows about, across partitions.
         self._workspaces: list[Workspace] = list(workspaces or [])
         self._orphaned = orphaned if orphaned is not None else []
-        self._files = files if files is not None else ["f1", "f2"]
+        self._version_mismatch = version_mismatch
+        self._files = ["f1", "f2"] if files is None else files
         self.created: list[tuple] = []
-        self.added: list[tuple[str, str, list[str]]] = []
+        self.added: list[tuple[str, str, list[str], datetime | None, bool]] = []
         self.removed: list[tuple[str, str, str]] = []
+        self.remove_generation: tuple[datetime | None, bool] | None = None
         self.listed: list[tuple[str, str]] = []
+        self.list_generation: tuple[datetime | None, bool] | None = None
         self.find_calls: list[tuple[str, list[str] | None]] = []
         self.removed_from_all: list[tuple[str, str]] = []
         self.finalized: list[tuple[str, str]] = []
@@ -57,23 +63,64 @@ class FakeWorkspaceRepo:
     async def get_existing_file_ids(self, partition: str, file_ids):
         return [f for f in file_ids if f != "ghost"]
 
-    async def add_files_to_workspace(self, partition: str, workspace_id: str, file_ids):
-        self.added.append((partition, workspace_id, file_ids))
+    async def add_files_to_workspace(
+        self,
+        partition: str,
+        workspace_id: str,
+        file_ids,
+        *,
+        expected_created_at=None,
+        expected_created_at_is_null=False,
+    ):
+        self.added.append((partition, workspace_id, file_ids, expected_created_at, expected_created_at_is_null))
+        if (expected_created_at is not None or expected_created_at_is_null) and self._version_mismatch:
+            return None
         return []
 
-    async def remove_file_from_workspace(self, partition: str, workspace_id: str, file_id: str) -> bool:
+    async def remove_file_from_workspace(
+        self,
+        partition: str,
+        workspace_id: str,
+        file_id: str,
+        *,
+        expected_created_at=None,
+        expected_created_at_is_null=False,
+    ) -> bool | None:
         self.removed.append((partition, workspace_id, file_id))
+        self.remove_generation = (expected_created_at, expected_created_at_is_null)
+        if (expected_created_at is not None or expected_created_at_is_null) and self._version_mismatch:
+            return None
         return True
 
-    async def list_workspace_files(self, partition: str, workspace_id: str) -> list[str]:
+    async def list_workspace_files(
+        self,
+        partition: str,
+        workspace_id: str,
+        *,
+        expected_created_at=None,
+        expected_created_at_is_null=False,
+    ) -> list[str] | None:
         self.listed.append((partition, workspace_id))
-        return list(self._files)
+        self.list_generation = (expected_created_at, expected_created_at_is_null)
+        if (expected_created_at is not None or expected_created_at_is_null) and self._version_mismatch:
+            return None
+        return list(self._files) if self._files is not None else None
 
     async def get_file_workspaces(self, file_id: str, partition: str) -> list[str]:
         return ["w1", "w2"]
 
-    async def delete_workspace(self, partition: str, workspace_id: str, *, keep_files: bool = False) -> list[str]:
+    async def delete_workspace(
+        self,
+        partition: str,
+        workspace_id: str,
+        *,
+        keep_files: bool = False,
+        expected_created_at=None,
+        expected_created_at_is_null=False,
+    ) -> list[str] | None:
         self.deleted.append((partition, workspace_id, keep_files))
+        if (expected_created_at is not None or expected_created_at_is_null) and self._version_mismatch:
+            return None
         return list(self._orphaned)
 
     async def remove_file_from_all_workspaces(self, file_id: str, partition: str) -> None:
@@ -171,14 +218,24 @@ async def test_remove_file_and_list_and_workspaces():
     assert await svc.list_files("p", "w1") == ["f1", "f2"]
     assert await svc.get_file_workspaces("f1", "p") == ["w1", "w2"]
     assert wrepo.removed == [("p", "w1", "f1")]
+    assert wrepo.remove_generation == (None, False)
     assert wrepo.listed == [("p", "w1")]
+
+
+async def test_list_files_forwards_the_expected_workspace_generation():
+    expected_created_at = datetime(2025, 1, 10, 9, 0, tzinfo=UTC)
+    wrepo = FakeWorkspaceRepo()
+
+    assert await _svc(wrepo=wrepo).list_files("p", "w1", expected_created_at=expected_created_at) == ["f1", "f2"]
+    assert wrepo.listed == [("p", "w1")]
+    assert wrepo.list_generation == (expected_created_at, False)
 
 
 @pytest.mark.asyncio
 async def test_add_files_forwards_partition():
     wrepo = FakeWorkspaceRepo()
     assert await _svc(wrepo=wrepo).add_files("p", "w1", ["f1"]) == []
-    assert wrepo.added == [("p", "w1", ["f1"])]
+    assert wrepo.added == [("p", "w1", ["f1"], None, False)]
 
 
 # --------------------------------------------------------------------------- #
@@ -196,6 +253,23 @@ async def test_delete_workspace_no_orphans():
     assert wrepo.deleted == [("p", "w1", False)]
     assert vstore.deleted == []
     assert drepo.removed == []
+
+
+@pytest.mark.asyncio
+async def test_delete_workspace_stops_when_confirmation_is_stale():
+    wrepo = FakeWorkspaceRepo(orphaned=["fA"], version_mismatch=True)
+    vstore = FakeVectorStore(ids_by_file={"fA": ["c1"]})
+    expected_created_at = datetime(2025, 1, 10, 9, 0, tzinfo=UTC)
+
+    result = await _svc(wrepo=wrepo, vstore=vstore).delete_workspace(
+        "p",
+        "w1",
+        expected_created_at=expected_created_at,
+    )
+
+    assert result is None
+    assert wrepo.deleted == [("p", "w1", False)]
+    assert vstore.deleted == []
 
 
 @pytest.mark.asyncio
@@ -392,6 +466,15 @@ async def test_resolve_scope_none_when_workspace_missing():
 
 
 @pytest.mark.asyncio
+async def test_resolve_scope_fails_if_workspace_disappears_before_membership_read():
+    wrepo = FakeWorkspaceRepo(workspaces=[Workspace(workspace_id="w1", partition="p1")])
+    wrepo._files = None
+
+    assert await _svc(wrepo=wrepo).resolve_scope("w1", ["p1"]) is None
+    assert wrepo.listed == [("p1", "w1")]
+
+
+@pytest.mark.asyncio
 async def test_resolve_scope_none_when_partition_not_allowed():
     # Workspace exists but belongs to a partition the caller has no access
     # to — must look identical to "not found", never reveal the partition.
@@ -449,3 +532,521 @@ async def test_resolve_scope_raises_when_id_matches_several_searchable_partition
     assert "p1, p2" in str(excinfo.value)
     # Never silently picks one.
     assert wrepo.listed == []
+
+
+# --------------------------------------------------------------------------- #
+# file fences (#1430)
+# --------------------------------------------------------------------------- #
+
+
+class _InMemoryFileFences(FileFenceRepository):
+    def __init__(self) -> None:
+        self.fences: dict[tuple[str, str], FileFence] = {}
+
+    def hold(self, partition: str, file_id: str, kind: FileFenceKind, holder_id: str) -> None:
+        now = datetime.now(UTC)
+        self.fences[(partition, file_id)] = FileFence(
+            partition=partition,
+            file_id=file_id,
+            kind=kind,
+            holder_id=holder_id,
+            acquired_at=now,
+            expires_at=now + timedelta(minutes=2),
+        )
+
+    async def acquire(
+        self, *, partition, file_id, kind, holder_id, ttl_seconds, take_over_finished_task=True
+    ) -> FileFence:
+        if (partition, file_id) not in self.fences:
+            self.hold(partition, file_id, kind, holder_id)
+        return self.fences[(partition, file_id)]
+
+    async def take_over(self, *, partition, file_id, kind, holder_id, expected_holder_id, ttl_seconds) -> bool:
+        current = self.fences.get((partition, file_id))
+        if current is None or current.holder_id != expected_holder_id:
+            return False
+        self.hold(partition, file_id, kind, holder_id)
+        return True
+
+    async def renew(self, *, partition, file_id, holder_id, ttl_seconds) -> bool:
+        current = self.fences.get((partition, file_id))
+        return current is not None and current.holder_id == holder_id
+
+    async def renew_all(self, fences, *, ttl_seconds) -> int:
+        raise NotImplementedError
+
+    async def release(self, *, partition, file_id, holder_id) -> bool:
+        current = self.fences.get((partition, file_id))
+        if current is None or current.holder_id != holder_id:
+            return False
+        del self.fences[(partition, file_id)]
+        return True
+
+    async def get(self, *, partition, file_id) -> FileFence | None:
+        return self.fences.get((partition, file_id))
+
+    async def get_live(self, *, partition, file_id) -> FileFence | None:
+        return self.fences.get((partition, file_id))
+
+
+class _FenceObservingVectorStore(FakeVectorStore):
+    """Records who holds each file's fence when its chunks are deleted."""
+
+    def __init__(self, fences: _InMemoryFileFences, ids_by_file) -> None:
+        super().__init__(ids_by_file)
+        self._fences = fences
+        self.holders: list[FileFence | None] = []
+
+    async def query_ids_by_filter(self, collection, filters):
+        self.holders.append(self._fences.fences.get((filters["partition"], filters["file_id"])))
+        return await super().query_ids_by_filter(collection, filters)
+
+
+def _fenced_svc(fences: _InMemoryFileFences, *, wrepo, vstore, wait_timeout: float = 5.0) -> WorkspaceService:
+    return WorkspaceService(
+        workspace_repo=wrepo,
+        document_repo=FakeDocumentRepo(),
+        vector_store=vstore,
+        collection="vdb",
+        file_fence_repo=fences,
+        fence_wait_timeout=wait_timeout,
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_orphan_is_deleted_under_its_delete_fence_and_the_fence_released():
+    fences = _InMemoryFileFences()
+    vstore = _FenceObservingVectorStore(fences, {"fA": ["c1"]})
+
+    out = await _fenced_svc(fences, wrepo=FakeWorkspaceRepo(orphaned=["fA"]), vstore=vstore).delete_workspace("p", "w1")
+
+    assert out["orphaned_files_deleted"] == 1
+    assert vstore.holders[0].kind is FileFenceKind.DELETE
+    assert fences.fences == {}
+
+
+@pytest.mark.asyncio
+async def test_an_orphan_being_indexed_is_taken_over_so_the_task_cannot_commit():
+    fences = _InMemoryFileFences()
+    fences.hold("p", "fA", FileFenceKind.INDEX, "task-running")
+    vstore = _FenceObservingVectorStore(fences, {"fA": ["c1"]})
+
+    await _fenced_svc(fences, wrepo=FakeWorkspaceRepo(orphaned=["fA"]), vstore=vstore).delete_workspace("p", "w1")
+
+    assert vstore.holders[0].kind is FileFenceKind.DELETE
+    assert vstore.holders[0].holder_id != "task-running"
+    assert fences.fences == {}
+
+
+@pytest.mark.asyncio
+async def test_an_orphan_another_delete_holds_is_reported_failed_after_the_wait(monkeypatch):
+    import core.indexing.file_fences as fences_module
+
+    monkeypatch.setattr(fences_module, "_WAIT_INTERVAL_SECONDS", 0)
+    fences = _InMemoryFileFences()
+    fences.hold("p", "fA", FileFenceKind.DELETE, "other-delete")
+    vstore = _FenceObservingVectorStore(fences, {"fA": ["c1"]})
+    wrepo = FakeWorkspaceRepo(orphaned=["fA"])
+    svc = _fenced_svc(fences, wrepo=wrepo, vstore=vstore, wait_timeout=0)
+
+    out = await svc.delete_workspace("p", "w1")
+
+    assert out["orphaned_files_failed"] == ["fA"]
+    assert vstore.holders == []
+    assert fences.fences[("p", "fA")].holder_id == "other-delete"
+    # The claim delete_workspace took is given back: the file can be attached again.
+    assert wrepo.released == [("fA", "p")]
+    assert wrepo.failed == []
+
+
+@pytest.mark.asyncio
+async def test_a_retried_cleanup_runs_under_the_delete_fence():
+    fences = _InMemoryFileFences()
+    vstore = _FenceObservingVectorStore(fences, {"fA": ["c1"]})
+    svc = _fenced_svc(fences, wrepo=FakeWorkspaceRepo(), vstore=vstore)
+
+    assert await svc.retry_failed_file_cleanup("fA", "p") is True
+
+    assert vstore.holders[0].kind is FileFenceKind.DELETE
+    assert fences.fences == {}
+
+
+@pytest.mark.asyncio
+async def test_a_retry_of_a_file_being_indexed_is_refused_and_leaves_its_fence_alone():
+    fences = _InMemoryFileFences()
+    fences.hold("p", "fA", FileFenceKind.INDEX, "task-running")
+    vstore = _FenceObservingVectorStore(fences, {"fA": ["c1"]})
+    wrepo = FakeWorkspaceRepo()
+    svc = _fenced_svc(fences, wrepo=wrepo, vstore=vstore)
+
+    with pytest.raises(ConflictError) as caught:
+        await svc.retry_failed_file_cleanup("fA", "p")
+
+    assert caught.value.code == "DOCUMENT_INDEXING_IN_PROGRESS"
+    assert wrepo.retry_claimed == []
+    assert vstore.holders == []
+    assert fences.fences[("p", "fA")].holder_id == "task-running"
+    assert fences.fences[("p", "fA")].kind is FileFenceKind.INDEX
+
+
+@pytest.mark.asyncio
+async def test_a_retry_of_a_file_not_eligible_gives_its_fence_back():
+    class NotEligible(FakeWorkspaceRepo):
+        async def claim_failed_file_cleanup(self, file_id: str, partition: str) -> bool:
+            return False
+
+    fences = _InMemoryFileFences()
+    vstore = _FenceObservingVectorStore(fences, {"fA": ["c1"]})
+    svc = _fenced_svc(fences, wrepo=NotEligible(), vstore=vstore)
+
+    assert await svc.retry_failed_file_cleanup("fA", "p") is False
+
+    assert vstore.holders == []
+    assert fences.fences == {}
+
+
+@pytest.mark.asyncio
+async def test_a_retry_waits_for_the_fence_before_it_holds_a_cleanup_session(monkeypatch):
+    # The session holds a pooled connection for the whole deletion; waiting for
+    # the fence while holding it could exhaust the pool.
+    import core.indexing.file_fences as fences_module
+
+    monkeypatch.setattr(fences_module, "_WAIT_INTERVAL_SECONDS", 0)
+    fences = _InMemoryFileFences()
+    fences.hold("p", "fA", FileFenceKind.DELETE, "other-delete")
+    vstore = _FenceObservingVectorStore(fences, {"fA": ["c1"]})
+    sessions: list[str] = []
+
+    class RecordingSessions(FakeWorkspaceRepo):
+        @asynccontextmanager
+        async def cleanup_session(self, file_id, partition):
+            sessions.append(file_id)
+            yield self
+
+    wrepo = RecordingSessions()
+    svc = _fenced_svc(fences, wrepo=wrepo, vstore=vstore, wait_timeout=0)
+
+    with pytest.raises(ConflictError):
+        await svc.retry_failed_file_cleanup("fA", "p")
+
+    assert sessions == []
+    assert wrepo.retry_claimed == []
+    assert wrepo.failed == []
+    assert fences.fences[("p", "fA")].holder_id == "other-delete"
+
+
+class _SessionFailingFirst(FakeWorkspaceRepo):
+    """The cleanup's own session fails to open; the one that gives the claim back opens."""
+
+    def __init__(self, failure, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._failure = failure
+        self.sessions = 0
+
+    @asynccontextmanager
+    async def cleanup_session(self, file_id, partition):
+        self.sessions += 1
+        if self.sessions == 1:
+            await self._failure()
+        yield self
+
+
+@pytest.mark.asyncio
+async def test_an_orphan_whose_cleanup_session_fails_to_open_gives_its_claim_back():
+    # Otherwise it stays CLAIMED, which no retry accepts, with its workspace gone.
+    async def unreachable():
+        raise ConnectionError("pool exhausted")
+
+    fences = _InMemoryFileFences()
+    wrepo = _SessionFailingFirst(unreachable, orphaned=["fA"])
+    vstore = _FenceObservingVectorStore(fences, {"fA": ["c1"]})
+
+    out = await _fenced_svc(fences, wrepo=wrepo, vstore=vstore).delete_workspace("p", "w1")
+
+    assert out["orphaned_files_failed"] == ["fA"]
+    assert wrepo.released == [("fA", "p")]
+    assert vstore.holders == []
+    assert fences.fences == {}
+
+
+@pytest.mark.asyncio
+async def test_an_orphan_whose_cleanup_stops_while_its_session_opens_gives_its_claim_back(monkeypatch):
+    import core.indexing.file_fences as fences_module
+
+    monkeypatch.setattr(fences_module, "FILE_FENCE_TTL_SECONDS", 0.4)
+    monkeypatch.setattr(fences_module, "FILE_FENCE_RENEW_INTERVAL_SECONDS", 0.1)
+
+    async def hangs():
+        await asyncio.sleep(5)
+
+    fences = _InMemoryFileFences()
+    fences.renew = _always_fails
+    wrepo = _SessionFailingFirst(hangs, orphaned=["fA"])
+    vstore = _FenceObservingVectorStore(fences, {"fA": ["c1"]})
+
+    out = await asyncio.wait_for(_fenced_svc(fences, wrepo=wrepo, vstore=vstore).delete_workspace("p", "w1"), timeout=5)
+
+    assert out["orphaned_files_failed"] == ["fA"]
+    assert wrepo.released == [("fA", "p")]
+    # Stopped from outside: the fence is left to expire rather than released.
+    assert fences.fences[("p", "fA")].kind is FileFenceKind.DELETE
+
+
+async def _always_fails(**_kwargs) -> bool:
+    raise ConnectionError("postgres unreachable")
+
+
+@pytest.mark.asyncio
+async def test_an_orphan_another_cleanup_owns_keeps_that_cleanups_claim():
+    class OwnedElsewhere(FakeWorkspaceRepo):
+        @asynccontextmanager
+        async def cleanup_session(self, file_id, partition):
+            yield None
+
+    fences = _InMemoryFileFences()
+    wrepo = OwnedElsewhere(orphaned=["fA"])
+    vstore = _FenceObservingVectorStore(fences, {"fA": ["c1"]})
+
+    out = await _fenced_svc(fences, wrepo=wrepo, vstore=vstore).delete_workspace("p", "w1")
+
+    assert out["orphaned_files_failed"] == ["fA"]
+    assert wrepo.released == []
+
+
+@pytest.mark.asyncio
+async def test_a_workspace_delete_cleans_up_a_bounded_number_of_orphans_at_a_time():
+    # Each cleanup holds a pooled connection; its fence renewals need another.
+    # Unbounded, many orphans starved the renewals and failed after the lease deadline.
+    import services.orchestrators.workspace_service as module
+
+    running = 0
+    peak = 0
+
+    class CountingSessions(FakeWorkspaceRepo):
+        @asynccontextmanager
+        async def cleanup_session(self, file_id, partition):
+            nonlocal running, peak
+            running += 1
+            peak = max(peak, running)
+            try:
+                await asyncio.sleep(0.01)
+                yield self
+            finally:
+                running -= 1
+
+    orphans = [f"f{i}" for i in range(module._ORPHAN_CLEANUP_CONCURRENCY * 3)]
+    fences = _InMemoryFileFences()
+    vstore = _FenceObservingVectorStore(fences, {file_id: ["c"] for file_id in orphans})
+
+    out = await _fenced_svc(fences, wrepo=CountingSessions(orphaned=orphans), vstore=vstore).delete_workspace("p", "w1")
+
+    assert out["orphaned_files_deleted"] == len(orphans)
+    assert peak == module._ORPHAN_CLEANUP_CONCURRENCY
+    assert fences.fences == {}
+
+
+@pytest.mark.asyncio
+async def test_concurrent_workspace_deletes_share_the_bound_on_orphan_cleanups():
+    # Bounded per delete, five concurrent deletes held twenty pool connections.
+    import services.orchestrators.workspace_service as module
+
+    running = 0
+    peak = 0
+
+    class CountingSessions(FakeWorkspaceRepo):
+        async def delete_workspace(self, partition, workspace_id, **_kwargs):
+            return [f"{workspace_id}-f{i}" for i in range(module._ORPHAN_CLEANUP_CONCURRENCY * 2)]
+
+        @asynccontextmanager
+        async def cleanup_session(self, file_id, partition):
+            nonlocal running, peak
+            running += 1
+            peak = max(peak, running)
+            try:
+                await asyncio.sleep(0.01)
+                yield self
+            finally:
+                running -= 1
+
+    fences = _InMemoryFileFences()
+    vstore = _FenceObservingVectorStore(fences, {})
+    svc = _fenced_svc(fences, wrepo=CountingSessions(), vstore=vstore)
+
+    outs = await asyncio.gather(*(svc.delete_workspace("p", f"w{i}") for i in range(5)))
+
+    assert [out["orphaned_files_deleted"] for out in outs] == [module._ORPHAN_CLEANUP_CONCURRENCY * 2] * 5
+    assert peak == module._ORPHAN_CLEANUP_CONCURRENCY
+
+
+@pytest.mark.asyncio
+async def test_a_workspace_delete_cancelled_while_its_orphans_wait_gives_their_claims_back():
+    import services.orchestrators.workspace_service as module
+
+    orphans = ["fA", "fB"]
+    fences = _InMemoryFileFences()
+    wrepo = FakeWorkspaceRepo(orphaned=orphans)
+    svc = _fenced_svc(fences, wrepo=wrepo, vstore=_FenceObservingVectorStore(fences, {}))
+    for _ in range(module._ORPHAN_CLEANUP_CONCURRENCY):
+        await svc._orphan_cleanup_slots.acquire()
+
+    delete = asyncio.create_task(svc.delete_workspace("p", "w1"))
+    await asyncio.sleep(0.05)
+    delete.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await delete
+
+    assert sorted(wrepo.released) == [("fA", "p"), ("fB", "p")]
+    assert wrepo.cleanup_started == []
+
+
+# --------------------------------------------------------------------------- #
+# uploaded originals of orphaned files
+# --------------------------------------------------------------------------- #
+
+
+class RecordingCleaner:
+    """Stands for OriginalsCleaner: each file's source is ``/data/<file_id>``."""
+
+    def __init__(self, wrepo: FakeWorkspaceRepo | None = None):
+        self.wrepo = wrepo
+        self.deleted: list[list[str]] = []
+        self.finalized_before: list[list[tuple[str, str]]] = []
+
+    async def original_of(self, file_id: str, partition: str) -> str | None:
+        return f"/data/{file_id}"
+
+    async def delete_unreferenced(self, sources) -> int:
+        self.deleted.append(list(sources))
+        if self.wrepo is not None:
+            self.finalized_before.append(list(self.wrepo.finalized))
+        return len(self.deleted[-1])
+
+
+def _svc_with_cleaner(cleaner, **kwargs) -> WorkspaceService:
+    svc = _svc(**kwargs)
+    svc._originals_cleaner = cleaner
+    return svc
+
+
+@pytest.mark.asyncio
+async def test_an_orphaned_files_original_goes_once_its_row_is_finalized():
+    wrepo = FakeWorkspaceRepo(orphaned=["fA"])
+    cleaner = RecordingCleaner(wrepo)
+    out = await _svc_with_cleaner(cleaner, wrepo=wrepo).delete_workspace("p", "w1")
+    assert out["orphaned_files_deleted"] == 1
+    assert cleaner.deleted == [["/data/fA"]]
+    assert cleaner.finalized_before == [[("fA", "p")]]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_finalization_keeps_the_original():
+    class FinalizeFailureRepo(FakeWorkspaceRepo):
+        async def finalize_claimed_file_cleanup(self, file_id: str, partition: str) -> bool:
+            raise RuntimeError("database unavailable")
+
+    cleaner = RecordingCleaner()
+    out = await _svc_with_cleaner(cleaner, wrepo=FinalizeFailureRepo(orphaned=["bad"])).delete_workspace("p", "w1")
+    assert out["orphaned_files_failed"] == ["bad"]
+    assert cleaner.deleted == []
+
+
+@pytest.mark.asyncio
+async def test_keep_files_keeps_the_originals():
+    cleaner = RecordingCleaner()
+    await _svc_with_cleaner(cleaner, wrepo=FakeWorkspaceRepo(orphaned=["fA"])).delete_workspace(
+        "p", "w1", keep_files=True
+    )
+    assert cleaner.deleted == []
+
+
+@pytest.mark.asyncio
+async def test_a_retried_cleanup_deletes_the_original():
+    wrepo = FakeWorkspaceRepo(orphaned=["bad"])
+    cleaner = RecordingCleaner(wrepo)
+    svc = _svc_with_cleaner(cleaner, wrepo=wrepo)
+    assert await svc.retry_failed_file_cleanup("bad", "p")
+    assert cleaner.deleted == [["/data/bad"]]
+
+
+class SessionTrackingRepo(FakeWorkspaceRepo):
+    """Counts the cleanup sessions open: each holds a pool connection."""
+
+    open_sessions = 0
+
+    @asynccontextmanager
+    async def cleanup_session(self, file_id, partition):
+        self.open_sessions += 1
+        try:
+            yield self
+        finally:
+            self.open_sessions -= 1
+
+
+class SessionCheckingCleaner(RecordingCleaner):
+    """Records how many cleanup sessions were open at each catalog read."""
+
+    def __init__(self, wrepo):
+        super().__init__(wrepo)
+        self.sessions_open_at: list[int] = []
+
+    async def original_of(self, file_id, partition):
+        self.sessions_open_at.append(self.wrepo.open_sessions)
+        return await super().original_of(file_id, partition)
+
+    async def delete_unreferenced(self, sources):
+        self.sessions_open_at.append(self.wrepo.open_sessions)
+        return await super().delete_unreferenced(sources)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry", [False, True])
+async def test_the_originals_catalog_reads_run_outside_the_cleanup_session(retry):
+    # Inside it, a read would wait for a second pool connection: with as
+    # many orphans as the pool holds, every session waits on another.
+    wrepo = SessionTrackingRepo(orphaned=["fA", "fB"])
+    cleaner = SessionCheckingCleaner(wrepo)
+    svc = _svc_with_cleaner(cleaner, wrepo=wrepo)
+    if retry:
+        assert await svc.retry_failed_file_cleanup("fA", "p")
+    else:
+        await svc.delete_workspace("p", "w1")
+    assert cleaner.sessions_open_at and set(cleaner.sessions_open_at) == {0}
+    assert sorted(sum(cleaner.deleted, [])) == (["/data/fA"] if retry else ["/data/fA", "/data/fB"])
+
+
+class FenceCheckingCleaner(RecordingCleaner):
+    """Records, at each catalog read of an original, whether its own file's fence is held."""
+
+    def __init__(self, fences: _InMemoryFileFences):
+        super().__init__()
+        self._fences = fences
+        self.own_fence_held: list[bool] = []
+
+    async def original_of(self, file_id, partition):
+        self.own_fence_held.append(("p", file_id) in self._fences.fences)
+        return await super().original_of(file_id, partition)
+
+    async def delete_unreferenced(self, sources):
+        sources = list(sources)
+        self.own_fence_held.extend(("p", source.removeprefix("/data/")) in self._fences.fences for source in sources)
+        return await super().delete_unreferenced(sources)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry", [False, True])
+async def test_the_originals_catalog_reads_run_outside_the_delete_fence(retry):
+    # A file's fence holds a pool connection while the file is deleted, as
+    # its cleanup session does: a read inside it could wait on the pool forever.
+    fences = _InMemoryFileFences()
+    vstore = _FenceObservingVectorStore(fences, {"fA": ["c1"], "fB": ["c2"]})
+    svc = _fenced_svc(fences, wrepo=FakeWorkspaceRepo(orphaned=["fA", "fB"]), vstore=vstore)
+    cleaner = FenceCheckingCleaner(fences)
+    svc._originals_cleaner = cleaner
+    if retry:
+        assert await svc.retry_failed_file_cleanup("fA", "p")
+    else:
+        await svc.delete_workspace("p", "w1")
+    assert all(holder.kind is FileFenceKind.DELETE for holder in vstore.holders)
+    assert cleaner.own_fence_held and not any(cleaner.own_fence_held)
+    assert sorted(sum(cleaner.deleted, [])) == (["/data/fA"] if retry else ["/data/fA", "/data/fB"])
+    assert fences.fences == {}

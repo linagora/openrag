@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -31,6 +33,7 @@ from core.ports.workspace_repo import WorkspaceRepository
 from core.rerankers import reranker_registry
 from core.vlm import vlm_registry
 from di.container import ServiceContainer
+from di.object_stores import create_upload_store
 from di.repositories import create_catalog_store
 from di.vector_stores import create_vector_store
 from fastapi import HTTPException
@@ -141,6 +144,12 @@ class TestLegacyContainerStillWorks:
         c = ServiceContainer()
         with pytest.raises(RuntimeError, match="without a Settings instance"):
             _ = c.vector_store
+
+    def test_upload_store_raises_when_unconfigured(self):
+        """Reject upload store access when settings were not provided."""
+        c = ServiceContainer()
+        with pytest.raises(RuntimeError, match="without a Settings instance"):
+            _ = c.upload_store
 
     @pytest.mark.parametrize(
         "name",
@@ -272,7 +281,9 @@ class TestCatalogStoreWiring:
         ]
 
     @staticmethod
-    def _seeding_container(calls: list, seed_users: list, seed_error: Exception | None = None) -> ServiceContainer:
+    def _seeding_container(
+        calls: list, seed_users: list, seed_error: Exception | None = None, *, file_fences: str = "ray"
+    ) -> ServiceContainer:
         """A container whose startup steps only record their order."""
 
         async def ensure_admin_user(token):
@@ -283,13 +294,24 @@ class TestCatalogStoreWiring:
             if seed_error is not None:
                 raise seed_error
 
+        async def claim_superseded_uploads(*, limit, source_prefix):
+            calls.append(("claim_superseded_uploads", source_prefix))
+            return []
+
         class FakeCatalogStore:
+            job_repo = SimpleNamespace(claim_superseded_uploads=claim_superseded_uploads)
             user_repo = SimpleNamespace(ensure_admin_user=ensure_admin_user, ensure_seed_users=ensure_seed_users)
 
             async def initialize(self):
                 calls.append("initialize")
 
-        settings = _settings().model_copy(update={"auth": AuthConfig(seed_users=seed_users)})
+        settings = _settings()
+        settings = settings.model_copy(
+            update={
+                "auth": AuthConfig(seed_users=seed_users),
+                "loader": settings.loader.model_copy(update={"file_fences": file_fences}),
+            }
+        )
         c = ServiceContainer(settings)
         c._catalog_store = FakeCatalogStore()
         c._model_endpoint_service = SimpleNamespace(
@@ -307,6 +329,79 @@ class TestCatalogStoreWiring:
         )
         c._embedder_swap_service = SimpleNamespace(watch=lambda: _async_call(calls, "swaps.watch"))
         return c
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("file_fences", ["ray", "postgres"])
+    async def test_superseded_upload_sweep_runs_only_with_postgres_fences(self, file_fences):
+        """The sweep deletes originals, so it follows D11: on only with FILE_FENCES=postgres."""
+        calls: list = []
+        c = self._seeding_container(calls, [], file_fences=file_fences)
+
+        await c.initialize(seed_users=True)
+        task = c._superseded_upload_cleanup
+        try:
+            if file_fences == "ray":
+                assert task is None
+            else:
+                assert task is not None
+                for _ in range(100):
+                    if any(isinstance(call, tuple) and call[0] == "claim_superseded_uploads" for call in calls):
+                        break
+                    await asyncio.sleep(0)
+                data_dir = Path(c._settings.paths.data_dir).resolve()
+                assert ("claim_superseded_uploads", f"{data_dir}/") in calls
+        finally:
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("file_fences", ["ray", "postgres"])
+    async def test_superseded_upload_sweep_runs_only_in_the_api_process(self, file_fences):
+        """Ray workers build a container too (seed_users=False): only the API process sweeps."""
+        calls: list = []
+        c = self._seeding_container(calls, [], file_fences=file_fences)
+
+        await c.initialize(seed_users=False)
+
+        assert c._superseded_upload_cleanup is None
+
+    @pytest.mark.asyncio
+    async def test_a_second_initialize_keeps_the_running_sweep(self):
+        calls: list = []
+        c = self._seeding_container(calls, [], file_fences="postgres")
+        await c.initialize(seed_users=True)
+        first = c._superseded_upload_cleanup
+        assert first is not None
+        try:
+            await c.initialize(seed_users=True)
+
+            assert c._superseded_upload_cleanup is first
+            assert [task for task in asyncio.all_tasks() if task.get_name() == "superseded-upload-cleanup"] == [first]
+        finally:
+            for task in [first, c._superseded_upload_cleanup]:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    async def test_shutdown_cancels_the_superseded_upload_sweep(self):
+        """The sweep loops for good: shutdown cancels it before closing the pool under it."""
+        calls: list = []
+        c = self._seeding_container(calls, [], file_fences="postgres")
+
+        await c.initialize(seed_users=True)
+        task = c._superseded_upload_cleanup
+        assert task is not None
+        # Nothing else to close: the sweep is what this test watches.
+        c._embedder_swap_service = None
+        c._catalog_store = None
+        try:
+            await asyncio.wait_for(c.shutdown(), timeout=5)
+            assert task.cancelled()
+            assert c._superseded_upload_cleanup is None
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     @pytest.mark.asyncio
     async def test_seed_users_run_after_the_partitions_when_asked(self):
@@ -392,6 +487,61 @@ class TestVectorStoreWiring:
         assert c.vector_store is c.vector_store
 
 
+class TestUploadStoreWiring:
+    """The store of uploaded files: the filesystem one under ``paths.data_dir``, or a bucket, measured either way."""
+
+    @staticmethod
+    def _settings_with_data_dir(data_dir) -> Settings:
+        settings = _settings()
+        return settings.model_copy(update={"paths": settings.paths.model_copy(update={"data_dir": data_dir})})
+
+    def test_factory_returns_a_filesystem_store_under_data_dir(self, tmp_path):
+        """Root the store at the resolved ``paths.data_dir``."""
+        from core.ports.object_store import ObjectStore
+        from services.storage.fs_object_store import FsObjectStore
+        from services.storage.instrumented_object_store import InstrumentedObjectStore
+
+        store = create_upload_store(self._settings_with_data_dir(tmp_path / "data"))
+        assert isinstance(store, ObjectStore)
+        assert isinstance(store, InstrumentedObjectStore)
+        assert isinstance(store.inner, FsObjectStore)
+        assert store.inner.root == (tmp_path / "data").resolve()
+
+    def test_upload_store_s3_builds_a_bucket_store_that_still_reads_data_dir_paths(self, tmp_path, monkeypatch):
+        """No request at construction; a path recorded under ``data_dir`` names the key its file was copied to."""
+        # Credentials resolved here, never from the host's AWS files or its instance metadata.
+        monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
+        from services.storage.instrumented_object_store import InstrumentedObjectStore
+        from services.storage.s3_object_store import S3ObjectStore
+
+        settings = self._settings_with_data_dir(tmp_path / "data")
+        upload_store = settings.upload_store.model_validate(
+            {
+                "type": "s3",
+                "s3": {"bucket": "uploads", "endpoint_url": "http://127.0.0.1:1", "temp_dir": str(tmp_path / "tmp")},
+            }
+        )
+        store = create_upload_store(settings.model_copy(update={"upload_store": upload_store}))
+
+        assert isinstance(store, InstrumentedObjectStore)
+        assert isinstance(store.inner, S3ObjectStore) and store.inner.bucket == "uploads"
+        legacy = (tmp_path / "data").resolve() / "1713700000000_a1b2_report.pdf"
+        assert store.key_for_source(str(legacy)) == "legacy/1713700000000_a1b2_report.pdf"
+
+    def test_building_the_container_creates_nothing_on_disk(self, tmp_path):
+        """Leave ``data_dir`` alone until something is written."""
+        c = ServiceContainer(self._settings_with_data_dir(tmp_path / "data"))
+        assert c.upload_store.inner.root == (tmp_path / "data").resolve()
+        assert not (tmp_path / "data").exists()
+
+    def test_container_caches_the_upload_store(self, tmp_path):
+        """Keep one store, and so one set of per-key locks, per container."""
+        c = ServiceContainer(self._settings_with_data_dir(tmp_path / "data"))
+        assert c.upload_store is c.upload_store
+
+
 class TestRepositoriesFactory:
     """Verify repository factory behavior independent of the container."""
 
@@ -446,7 +596,7 @@ _ORCHESTRATORS = [
     ("workspace_service", "get_workspace_service"),
     ("retrieval_service", "get_retrieval_service"),
     ("retrieval_snapshot_service", "get_retrieval_snapshot_service"),
-    ("query_service", "get_query_service"),
+    ("chat_service", "get_chat_service"),
     ("indexing_service", "get_indexing_service"),
     ("job_service", "get_job_service"),
     ("conversion_service", "get_conversion_service"),
@@ -476,7 +626,7 @@ class TestPhase8OrchestratorWiring:
         monkeypatch.setattr(container.document_repo, "get_indexed_documents", AsyncMock(return_value={}))
 
         service = container.retrieval_service
-        for searcher in (service._searcher, service._searcher_factory("named")):
+        for searcher in (service._pipelines._searcher, service._pipelines._searcher_factory("named")):
             assert await searcher.search("q", ["a"], 5, with_surrounding_chunks=False) == []
 
     def test_clients_built_from_static_settings_are_labelled_default(self, monkeypatch):
@@ -500,10 +650,10 @@ class TestPhase8OrchestratorWiring:
         monkeypatch.setattr("services.websearch.WebSearchFactory.create_service", lambda settings: None)
 
         container.retrieval_service
-        container.query_service
+        container.chat_service
 
-        assert len(built) == 4
-        assert [getattr(client, PROVIDER_NAME_ATTR, None) for client in built] == ["default"] * 4
+        assert len(built) == 3
+        assert [getattr(client, PROVIDER_NAME_ATTR, None) for client in built] == ["default"] * 3
 
     @pytest.mark.parametrize("prop,_provider", _ORCHESTRATORS)
     def test_property_is_lazy_and_cache_slot_starts_none(self, prop, _provider):
@@ -735,6 +885,17 @@ class TestPhase14NamedComponentFactories:
         assert embedder.kwargs["max_model_len"] == 4096
         assert embedder.kwargs["embed_concurrency"] == 9
 
+    def test_saved_null_embedder_extras_are_preserved(self):
+        settings = _settings_with_named_models()
+        settings.models.embedder["embed-a"].extra["max_model_len"] = None
+        settings.models.embedder["embed-a"].extra["embed_concurrency"] = None
+        c = ServiceContainer(settings)
+
+        embedder = c.embedder_factory("embed-a")
+
+        assert embedder.kwargs["max_model_len"] is None
+        assert embedder.kwargs["embed_concurrency"] is None
+
     def test_embedder_extra_batch_size_wins_over_top_level(self):
         """An explicit extra['batch_size'] must override the top-level value.
 
@@ -896,6 +1057,16 @@ class TestPhase14ServiceWiring:
         assert service._partition_service is c.partition_service
         assert c.partition_service._config is settings
 
+    def test_mcp_service_downloads_into_the_upload_store(self):
+        """index_url stores its download where the upload routes store a file, by the same rule."""
+        settings = _settings()
+        c = ServiceContainer(settings)
+        for name in ("retrieval", "indexing", "job", "conversion"):
+            setattr(c, f"_{name}_service", object())
+
+        assert c.mcp_service._upload_store is c.upload_store
+        assert c.mcp_service._save_uploaded_files == settings.loader.save_uploaded_files
+
     def test_prompt_service_is_lazy_cached_on_shared_prompt_repo(self):
         """Expose PromptService wired to the shared prompt_repo."""
         from services.orchestrators.prompt_service import PromptService
@@ -1029,3 +1200,65 @@ class TestPhase14ServiceWiring:
             "swaps.watch",
         ]
         assert c.is_initialized is True
+
+
+class TestOriginalsCleanerWiring:
+    """One cleaner, on the upload store, shared by the services that delete files.
+
+    Built only with ``FILE_FENCES=postgres``, the v2.4.0 default.
+    """
+
+    @staticmethod
+    def _settings(data_dir, file_fences: str = "postgres") -> Settings:
+        settings = _settings()
+        return settings.model_copy(
+            update={
+                "paths": settings.paths.model_copy(update={"data_dir": data_dir}),
+                "loader": settings.loader.model_copy(update={"file_fences": file_fences}),
+            }
+        )
+
+    @staticmethod
+    def _dispatcher_kwargs(container, monkeypatch) -> dict:
+        import services.workers.dispatcher as dispatcher_module
+
+        seen: dict = {}
+
+        def fake_from_ray_namespace(**kwargs):
+            seen.update(kwargs)
+            return object()
+
+        monkeypatch.setattr(dispatcher_module, "from_ray_namespace", fake_from_ray_namespace)
+        _ = container.indexing_service
+        return seen
+
+    def test_the_cleaner_deletes_from_the_upload_store_and_is_built_once(self, tmp_path):
+        c = ServiceContainer(self._settings(tmp_path / "data"))
+        cleaner = c.originals_cleaner
+        assert cleaner is c.originals_cleaner
+        assert cleaner._store is c.upload_store
+        assert cleaner._document_repo is c.document_repo
+
+    def test_the_workspace_service_gets_it(self, tmp_path):
+        c = ServiceContainer(self._settings(tmp_path / "data"))
+        assert c.workspace_service._originals_cleaner is c.originals_cleaner
+
+    def test_the_partition_service_gets_it(self, tmp_path):
+        c = ServiceContainer(self._settings(tmp_path / "data"))
+        assert c.partition_service._originals_cleaner is c.originals_cleaner
+
+    def test_the_dispatcher_gets_it(self, tmp_path, monkeypatch):
+        c = ServiceContainer(self._settings(tmp_path / "data"))
+        assert self._dispatcher_kwargs(c, monkeypatch)["originals_cleaner"] is c.originals_cleaner
+
+    def test_the_cleaner_needs_settings(self):
+        with pytest.raises(RuntimeError, match="without a Settings instance"):
+            _ = ServiceContainer().originals_cleaner
+
+    def test_ray_fences_the_default_keep_every_original(self, tmp_path, monkeypatch):
+        assert _settings().loader.file_fences == "ray"
+        c = ServiceContainer(self._settings(tmp_path / "data", file_fences="ray"))
+        assert c.originals_cleaner is None
+        assert c.workspace_service._originals_cleaner is None
+        assert c.partition_service._originals_cleaner is None
+        assert self._dispatcher_kwargs(c, monkeypatch)["originals_cleaner"] is None

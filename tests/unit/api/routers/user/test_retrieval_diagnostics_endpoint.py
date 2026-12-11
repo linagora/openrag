@@ -1,13 +1,14 @@
+import threading
 from types import SimpleNamespace
 
-import api.routers.user.chat as chat_router
+import api.dependencies.token_budget as token_budget
 import api.routers.user.search as search_module
 import pytest
 from api.dependencies.auth import require_partition_viewer
 from api.dependencies.retrieval_diagnostics import get_retrieval_diagnostics_guard
 from api.error_handlers import register_error_handlers
 from api.routers.user.search import router as search_router
-from di.providers import get_config, get_query_service
+from di.providers import get_chat_service, get_config
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -19,31 +20,37 @@ class _AllowDiagnostics:
 
 @pytest.fixture(autouse=True)
 def _deterministic_token_counter(monkeypatch):
-    monkeypatch.setattr(chat_router, "get_num_tokens", lambda: lambda text: len(text.split()))
+    monkeypatch.setattr(token_budget, "get_num_tokens", lambda: lambda text: len(text.split()))
 
 
 def _config(max_context_tokens=4096):
     models = SimpleNamespace(
         llm={},
-        llm_context_size=lambda _name: max_context_tokens,
+        llm_context_size=lambda name: max_context_tokens if name == "legal-model" else None,
         llm_output_tokens=lambda _name: 1,
     )
     return SimpleNamespace(
         models=models,
         partitions={},
-        llm_context=SimpleNamespace(max_llm_context_size=max_context_tokens, max_output_tokens=1),
+        llm_context=SimpleNamespace(max_llm_context_size=8192, max_output_tokens=1),
         rag=SimpleNamespace(max_contextualized_query_len=2),
     )
 
 
 def _client(*, max_context_tokens=4096, user=None):
-    class _QueryService:
+    class _ChatService:
         def __init__(self):
             self.calls = []
             self.events = []
+            self.resolved = SimpleNamespace(endpoint_name="legal-model")
 
         async def refresh_partition_configs(self):
             self.events.append("refresh")
+
+        def resolve_chat_request(self, partitions):
+            assert partitions == ["legal"]
+            self.events.append("resolve")
+            return self.resolved
 
         async def diagnose_retrieval(self, **kwargs):
             self.events.append("diagnose")
@@ -58,7 +65,7 @@ def _client(*, max_context_tokens=4096, user=None):
                 "errors": [],
             }
 
-    service = _QueryService()
+    service = _ChatService()
     app = FastAPI()
     register_error_handlers(app)
     app.include_router(search_router, prefix="/search")
@@ -66,7 +73,7 @@ def _client(*, max_context_tokens=4096, user=None):
     app.dependency_overrides[require_partition_viewer] = lambda: viewer
     if viewer["is_admin"]:
         app.dependency_overrides[get_retrieval_diagnostics_guard] = lambda: _AllowDiagnostics()
-    app.dependency_overrides[get_query_service] = lambda: service
+    app.dependency_overrides[get_chat_service] = lambda: service
     app.dependency_overrides[get_config] = lambda: _config(max_context_tokens)
     return TestClient(app), service
 
@@ -87,7 +94,34 @@ def test_endpoint_refreshes_partition_configs_before_token_validation(monkeypatc
     )
 
     assert response.status_code == 200
-    assert service.events == ["refresh", "token_check", "diagnose"]
+    assert service.events == ["refresh", "resolve", "token_check", "diagnose"]
+
+
+def test_endpoint_counts_tokens_off_the_event_loop(monkeypatch):
+    client, service = _client()
+    loop_threads: set[int] = set()
+    counting_threads: set[int] = set()
+    refresh = service.refresh_partition_configs
+
+    async def recording_refresh():
+        loop_threads.add(threading.get_ident())
+        await refresh()
+
+    def counter(text: str) -> int:
+        counting_threads.add(threading.get_ident())
+        return len(text.split())
+
+    service.refresh_partition_configs = recording_refresh
+    monkeypatch.setattr(token_budget, "get_num_tokens", lambda: counter)
+
+    response = client.post(
+        "/search/partition/legal/diagnostics",
+        json={"messages": [{"role": "user", "content": "What changed?"}]},
+    )
+
+    assert response.status_code == 200
+    assert loop_threads and counting_threads
+    assert not loop_threads & counting_threads
 
 
 def test_endpoint_runs_typed_retrieval_without_answer_generation():
@@ -119,6 +153,7 @@ def test_endpoint_runs_typed_retrieval_without_answer_generation():
             "disable_reranker": True,
             "disable_expansion": True,
             "request_id": "request-from-header",
+            "resolved_request": service.resolved,
         }
     ]
 
@@ -157,7 +192,7 @@ def test_endpoint_rejects_unavailable_token_counting(monkeypatch, failure_stage)
         raise RuntimeError("secret tokenizer details")
 
     monkeypatch.setattr(
-        chat_router, "get_num_tokens", fail_counting if failure_stage == "initialization" else lambda: fail_counting
+        token_budget, "get_num_tokens", fail_counting if failure_stage == "initialization" else lambda: fail_counting
     )
     client, service = _client()
 

@@ -5,14 +5,13 @@ dispatch moved to
 ``services.orchestrators.indexing_service.IndexingService`` (the Ray
 ``Indexer`` / ``TaskStateManager`` actors now sit behind the
 ``IndexingDispatcher`` port). This module keeps HTTP transport only:
-the saved-file IO, ``request.url_for`` link building, the shared
+the upload's write to the object store, ``request.url_for`` link building, the shared
 ``Depends`` auth wrappers, and the conflict / not-found / bad-input
 guards whose exact non-bracketed ``{"detail": ...}`` body the legacy
 endpoints returned via ``HTTPException``.
 """
 
 import json
-from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
@@ -21,12 +20,14 @@ from api.dependencies.auth import (
     current_user,
     current_user_partitions,
     ensure_partition_role,
+    file_slot_reservation_id,
+    hand_off_file_slot,
     require_partition_editor,
     require_task_owner,
 )
 from api.dependencies.files import (
-    save_file_to_disk,
-    save_file_to_disk_with_sha256,
+    StoredUpload,
+    store_upload,
     validate_file_format,
     validate_file_id,
     validate_metadata,
@@ -34,11 +35,24 @@ from api.dependencies.files import (
 from core.models.catalog import TERMINAL_TASK_STATES
 from core.models.stage_progress import StageProgressEventCursor
 from core.utils.error_summary import summarize_task_error
-from core.utils.exceptions import ConflictError, OpenRAGError, indexing_worker_may_be_running
+from core.utils.exceptions import (
+    ConflictError,
+    ObjectStoreError,
+    ObjectStoreUnavailableError,
+    OpenRAGError,
+    indexing_worker_may_be_running,
+)
 from core.utils.filename import sanitize_filename
 from core.utils.logging import get_logger
 from core.utils.url_safety import is_safe_url
-from di.providers import get_auth_service, get_config, get_indexing_service, get_job_service, get_partition_service
+from di.providers import (
+    get_auth_service,
+    get_config,
+    get_indexing_service,
+    get_job_service,
+    get_partition_service,
+    get_upload_store,
+)
 from fastapi import (
     APIRouter,
     Depends,
@@ -53,6 +67,42 @@ from fastapi import (
 from fastapi.responses import JSONResponse
 
 logger = get_logger()
+
+
+async def _store_upload(
+    file: UploadFile, store, config, *, partition: str, file_id: str, mimetype: str | None
+) -> StoredUpload:
+    """Write the upload to the store, under ``originals/`` unless ``SAVE_UPLOADED_FILES`` is off.
+
+    The caller's own errors keep their status (413 too large, 400 bad filename
+    or id). A store outage is a 503 the client may retry. Anything else is
+    logged and answered with a generic 500, so no server path or internal
+    detail reaches the client.
+    """
+    keep_original = bool(getattr(getattr(config, "loader", None), "save_uploaded_files", True))
+    try:
+        return await store_upload(
+            file, store, partition=partition, file_id=file_id, keep_original=keep_original, mimetype=mimetype
+        )
+    except ObjectStoreUnavailableError as exc:
+        logger.bind(partition=partition, file_id=file_id, error=str(exc)).warning(
+            "The store of uploaded files is unavailable."
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="The file store is unavailable. Try again later."
+        ) from exc
+    except OpenRAGError as exc:
+        if not isinstance(exc, ObjectStoreError):
+            raise
+        logger.bind(partition=partition, file_id=file_id, error=str(exc)).error("Failed to store the uploaded file.")
+    except Exception as exc:
+        logger.bind(partition=partition, file_id=file_id, error=str(exc)).exception(
+            "Failed to store the uploaded file."
+        )
+    raise HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail="Failed to save uploaded file.",
+    )
 
 
 def _validate_callback_url(callback_url: str | None, config) -> None:
@@ -198,6 +248,10 @@ JSON string containing file metadata. Example:
 **Response:**
 Returns 201 Created with a task status URL for tracking indexing progress.
 
+**Unreadable PDF (422):** no task is queued.
+- `INVALID_PDF` — no PDF loader can open the file: it is corrupt or truncated.
+- `ENCRYPTED_PDF` — the PDF needs a password.
+
 **Conflicts (409):**
 - The file is already in the partition's catalog.
 - `DOCUMENT_INDEXING_IN_PROGRESS` — another task is still indexing this
@@ -222,9 +276,10 @@ async def add_file(
         description="Optional bearer token sent as `Authorization` on the callback_url request",
     ),
     user=Depends(require_partition_editor),
-    _quota_check=Depends(check_user_file_quota),
+    file_slot=Depends(check_user_file_quota),
     config=Depends(get_config),
     service=Depends(get_indexing_service),
+    upload_store=Depends(get_upload_store),
     job_service=Depends(get_job_service),
     auth_service=Depends(get_auth_service),
 ):
@@ -258,41 +313,15 @@ async def add_file(
 
     original_filename = file.filename
     file.filename = sanitize_filename(file.filename)
-    try:
-        if getattr(getattr(config, "loader", None), "content_deduplication_enabled", True):
-            saved_upload = await save_file_to_disk_with_sha256(
-                file,
-                Path(config.paths.data_dir),
-                with_random_prefix=True,
-                mimetype=metadata.get("mimetype"),
-            )
-            file_path = saved_upload.path
-            content_sha256 = saved_upload.sha256
-        else:
-            file_path = await save_file_to_disk(
-                file,
-                Path(config.paths.data_dir),
-                with_random_prefix=True,
-                mimetype=metadata.get("mimetype"),
-            )
-            content_sha256 = None
-    except OpenRAGError:
-        # Domain errors (e.g. 413 too-large, 400 bad filename) carry their own
-        # HTTP status; let the OpenRAGError handler map them instead of masking
-        # the upload rejection as a 500.
-        raise
-    except Exception as e:
-        # Log the full error server-side; return a generic message so we don't
-        # leak filesystem paths or internals to the client.
-        logger.exception("Failed to save file to disk.", error=str(e))
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to save uploaded file.",
-        )
+    stored = await _store_upload(
+        file, upload_store, config, partition=partition, file_id=file_id, mimetype=metadata.get("mimetype")
+    )
 
     try:
         task_id = await service.add_file(
-            file_path=str(file_path),
+            file_path=stored.source,
+            object_key=stored.key,
+            file_size=stored.size_bytes,
             file_id=file_id,
             partition=partition,
             metadata=metadata,
@@ -300,16 +329,24 @@ async def add_file(
             original_filename=original_filename,
             user=user,
             workspace_ids=parsed_workspace_ids,
-            content_sha256=content_sha256,
+            content_sha256=stored.sha256,
             callback_url=callback_url,
             callback_token=callback_token,
+            # The task runs under the reservation's id, which is how the worker
+            # consumes the slot and the completion tracker releases it (#664).
+            task_id=file_slot_reservation_id(file_slot),
         )
     except BaseException as exc:
         # A submission whose outcome is unknown may have left a worker running
         # that has not read the file yet; deleting it would fail an indexing
         # run that could still succeed. The worker cleans up its own input.
-        if not indexing_worker_may_be_running(exc):
-            file_path.unlink(missing_ok=True)
+        if indexing_worker_may_be_running(exc):
+            # That worker would consume the slot, so it stays with the task:
+            # the completion tracker or the reconcile sweep releases it once
+            # the task settles, or once past the grace window if it never ran.
+            hand_off_file_slot(file_slot)
+        else:
+            await upload_store.discard(stored.key)
         await _point_conflict_at_running_task(
             exc,
             request,
@@ -319,6 +356,9 @@ async def add_file(
             auth_service=auth_service,
         )
         raise
+    # Queued: the task owns the slot now. Any earlier exit left it with the
+    # request, whose teardown released it.
+    hand_off_file_slot(file_slot)
 
     return JSONResponse(
         status_code=status.HTTP_201_CREATED,
@@ -392,6 +432,9 @@ JSON string containing file metadata. Example:
 
 **Response:**
 Returns 202 Accepted with a task status URL for tracking indexing progress.
+
+**Unreadable PDF (422):** `INVALID_PDF` or `ENCRYPTED_PDF`, as for an upload;
+nothing is queued.
 """,
 )
 async def put_file(
@@ -408,6 +451,7 @@ async def put_file(
     user=Depends(require_partition_editor),
     config=Depends(get_config),
     service=Depends(get_indexing_service),
+    upload_store=Depends(get_upload_store),
 ):
     _validate_callback_url(callback_url, config)
 
@@ -425,36 +469,15 @@ async def put_file(
     # duplicates behind (recoverable; #658/#660 reconciliation covers that).
     original_filename = file.filename
     file.filename = sanitize_filename(file.filename)
-    try:
-        if getattr(getattr(config, "loader", None), "content_deduplication_enabled", True):
-            saved_upload = await save_file_to_disk_with_sha256(
-                file,
-                Path(config.paths.data_dir),
-                with_random_prefix=True,
-                mimetype=metadata.get("mimetype"),
-            )
-            file_path = saved_upload.path
-            content_sha256 = saved_upload.sha256
-        else:
-            file_path = await save_file_to_disk(
-                file,
-                Path(config.paths.data_dir),
-                with_random_prefix=True,
-                mimetype=metadata.get("mimetype"),
-            )
-            content_sha256 = None
-    except OpenRAGError:
-        raise
-    except Exception as e:
-        logger.exception("Failed to save file to disk.", error=str(e))
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to save uploaded file.",
-        )
+    stored = await _store_upload(
+        file, upload_store, config, partition=partition, file_id=file_id, mimetype=metadata.get("mimetype")
+    )
 
     try:
         task_id = await service.add_file(
-            file_path=str(file_path),
+            file_path=stored.source,
+            object_key=stored.key,
+            file_size=stored.size_bytes,
             file_id=file_id,
             partition=partition,
             metadata=metadata,
@@ -462,7 +485,7 @@ async def put_file(
             original_filename=original_filename,
             user=user,
             replace=True,
-            content_sha256=content_sha256,
+            content_sha256=stored.sha256,
             callback_url=callback_url,
             callback_token=callback_token,
         )
@@ -471,7 +494,7 @@ async def put_file(
         # that has not read the file yet; deleting it would fail an indexing
         # run that could still succeed. The worker cleans up its own input.
         if not indexing_worker_may_be_running(exc):
-            file_path.unlink(missing_ok=True)
+            await upload_store.discard(stored.key)
         raise
 
     return JSONResponse(
@@ -536,7 +559,11 @@ async def patch_file(
 - Requires editor access to destination partition
 
 **Response:**
-Returns 201 Created on successful copy.
+Returns 201 Created on successful copy, 409 (`DOCUMENT_ALREADY_EXISTS`) when
+`file_id` already exists in the destination partition, 404 when the source
+file or the destination partition doesn't exist, and 400 (`INVALID_OBJECT_KEY`)
+when the destination partition name or `file_id` is longer than 191 bytes: the
+copy's original couldn't be stored under its own directory.
 """,
 )
 async def copy_file_between_partitions(
@@ -547,7 +574,7 @@ async def copy_file_between_partitions(
     source_file_id: str = Form(...),
     user=Depends(require_partition_editor),
     user_partitions=Depends(current_user_partitions),
-    _quota_check=Depends(check_user_file_quota),
+    file_slot=Depends(check_user_file_quota),
     service=Depends(get_indexing_service),
     auth_service=Depends(get_auth_service),
     partition_service=Depends(get_partition_service),
@@ -566,6 +593,10 @@ async def copy_file_between_partitions(
         partition_service=partition_service,
     )
 
+    # The copy is synchronous, so the slot is never handed off: the catalog
+    # insert consumes it, and the teardown release that follows is then a
+    # no-op. A copy that writes no row (empty source, refused write) gets it
+    # back from that same release (#664).
     await service.copy_file(
         source_file_id=source_file_id,
         source_partition=source_partition,
@@ -573,6 +604,7 @@ async def copy_file_between_partitions(
         target_partition=partition,
         metadata=metadata,
         user=user,
+        quota_reservation_id=file_slot_reservation_id(file_slot),
     )
     return JSONResponse(
         status_code=status.HTTP_201_CREATED,

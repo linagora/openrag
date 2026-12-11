@@ -18,6 +18,7 @@ from typing import Any
 
 from core.indexing.image_preprocessor import pil_to_png_bytes
 from core.indexing.parsers.document_parser import BaseClientParser
+from core.indexing.pdf_page_cap import pdf_page_cap
 from core.models.document import DocumentType
 from core.vlm import VLM
 
@@ -45,12 +46,23 @@ class BaseOpenAIPdfClient(BaseClientParser, ABC):
 
     @staticmethod
     def _render_pdf_pages(raw_bytes: bytes, scale: float) -> list[Any]:
-        """Render every PDF page into a PIL Image. Pure-CPU; runs in a thread."""
-        import pypdfium2 as pdfium
+        """Render the PDF's pages into PIL Images. Pure-CPU; runs in a thread.
 
-        pdf = pdfium.PdfDocument(raw_bytes)
+        Only the first ``pdf_page_cap()`` pages, as the other PDF parsers
+        convert: every image is held in memory until the last page's OCR ends.
+
+        ``InvalidDocumentError`` for a PDF pdfium cannot open.
+        """
+        from core.indexing.pdf_integrity import open_pdfium_document
+
+        pdf = open_pdfium_document(raw_bytes)
         try:
-            return [page.render(scale=scale).to_pil() for page in pdf]
+            page_count = len(pdf)
+            cap = pdf_page_cap()
+            if cap is not None and page_count > cap:
+                logger.warning("PDF has %d pages; processing only the first %d (max page cap)", page_count, cap)
+                page_count = cap
+            return [pdf[index].render(scale=scale).to_pil() for index in range(page_count)]
         finally:
             pdf.close()
 
