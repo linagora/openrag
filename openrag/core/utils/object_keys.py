@@ -197,6 +197,18 @@ def absolute_source(source: str) -> str:
     return os.path.normpath(os.path.join(os.getcwd(), source))
 
 
+def path_for_key(key: str, root: str | PurePath) -> PurePosixPath:
+    """The path under ``root`` the object under ``key`` has on a filesystem store.
+
+    The inverse of :func:`key_for_path`: a ``legacy/`` key names the file at
+    its relative path, any other key the file at the key itself. Lexical.
+    Raises ``InvalidObjectKeyError`` for an invalid key.
+    """
+    parsed = parse_key(key)
+    relative = parsed.relative_path if parsed.prefix == LEGACY else key
+    return PurePosixPath(root).joinpath(*relative.split("/"))
+
+
 def markdown_sidecar_key(key: str) -> str:
     """The key of the markdown copy of an upload's parse: ``{key}.md``.
 
@@ -358,6 +370,7 @@ __all__ = [
     "new_upload_id",
     "original_key",
     "parse_key",
+    "path_for_key",
     "storable_suffix",
     "suffix_of",
     "tmp_key",

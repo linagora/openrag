@@ -114,9 +114,9 @@ Supporting metrics:
 The three `openrag_file_fence_*` metrics exist only with `FILE_FENCES=postgres`;
 with the default `ray`, none of them is created.
 
-The four `openrag_object_store_*` metrics are not reported yet: no store of
-uploaded files is built with them until `UPLOAD_STORE` can choose S3, and from
-then on both stores report them.
+The four `openrag_object_store_*` metrics come from the store of uploaded
+files, whichever `UPLOAD_STORE` picks (`store` is `fs` or `s3`), in every process
+that reads or writes uploads: the API, the indexing workers and the parser pools.
 
 `both` means each process exports its own calls, under the same name once the
 Ray series are renamed. Neither side is limited to one kind of call: the API
@@ -147,7 +147,7 @@ Label values:
 - `file_operation` — `index` (an upload or a replace), `delete`, `metadata`, `copy` (into the file, or of it)
 - `holder_kind` — `index` (an upload or a replace), `delete`, `metadata`, `copy` (a copy into the file)
 - `store` — `fs`, `s3`
-- `method` — `put_stream`, `open_stream`, `local_copy`, `stat`, `exists`, `delete`, `delete_many`, `copy`, `presign_get`
+- `method` — `put_stream`, `open_stream`, `local_copy`, `stat`, `exists`, `delete`, `delete_many`, `copy`, `presign_get`, `list_objects`
 - `outcome` on `openrag_object_store_requests_total` and `openrag_object_store_request_duration_seconds` — `success`, `not_found`, `invalid` (a
   key, range or argument the store refuses), `aborted` (the caller's stream failed: a client
   that went away, the upload size cap; not the store), `unavailable` (the store can't be

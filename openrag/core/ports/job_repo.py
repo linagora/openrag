@@ -388,9 +388,10 @@ class JobRepository(ABC):
     async def claim_superseded_uploads(self, *, limit: int, source_prefix: str) -> list[tuple[str, str, datetime]]:
         """Lease staged uploads that are due for cleanup and that nothing still uses.
 
-        ``source_prefix`` is the resolved upload directory with a trailing
-        ``/``: a catalog row whose ``source`` is the path an ``originals/``
-        or ``uploads/`` key names under it still references that key's object.
+        ``source_prefix`` is what a row's ``source`` puts before a key: the
+        resolved upload directory with a trailing ``/`` on the filesystem,
+        nothing on S3. A catalog row whose ``source`` is an ``originals/`` or
+        ``uploads/`` key under it still references that key's object.
         """
 
     @abstractmethod

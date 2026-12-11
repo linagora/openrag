@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -105,12 +105,12 @@ class DocumentRepository(ABC):
         ...
 
     @abstractmethod
-    async def referenced_object_keys(self, sources_by_key: Mapping[str, str]) -> set[str]:
+    async def referenced_object_keys(self, sources_by_key: Mapping[str, Sequence[str]]) -> set[str]:
         """The keys of ``sources_by_key`` that a catalog row still names.
 
         A row names a key by its ``object_key``; a row written before the key
-        was recorded, by its ``source``, the value ``sources_by_key`` maps the
-        key to. A copy made before copies got their own object names its
+        was recorded, by its ``source``, any of the values ``sources_by_key``
+        maps the key to (``ObjectStore.sources_for``). A copy made before copies got their own object names its
         source's, so an uploaded original is only deleted once no row names it.
         """
         ...

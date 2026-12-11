@@ -25,7 +25,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from core.config.model_endpoints import DEFAULT_ENDPOINT_ALIAS, embedder_fingerprint
@@ -546,11 +546,11 @@ class PgDocumentRepository(DocumentRepository):
             "indexed_at": indexed_at.isoformat() if indexed_at else None,
         }
 
-    async def referenced_object_keys(self, sources_by_key: Mapping[str, str]) -> set[str]:
+    async def referenced_object_keys(self, sources_by_key: Mapping[str, Sequence[str]]) -> set[str]:
         keys = sorted(key for key in sources_by_key if key)
         if not keys:
             return set()
-        key_by_source = {source: key for key, source in sources_by_key.items() if key and source}
+        key_by_source = {source: key for key, sources in sources_by_key.items() if key for source in sources if source}
         # Each side matches an expression index (``ix_files_object_key``,
         # ``ix_files_source``), so the lookup is a bitmap OR of index scans.
         rows = await self.pool.fetch(

@@ -20,6 +20,7 @@ async def scan(args):
     from services.persistence.job_repo import PgJobRepository
     from services.storage.orphan_originals import scan_orphan_originals
     from services.storage.postgres_store import catalog_rdb_config
+    from services.storage.upload_store import upload_store_for
 
     settings = load_config()
     # A maintenance scan must not create a database or run migrations.
@@ -29,7 +30,7 @@ async def scan(args):
     try:
         events = scan_orphan_originals(
             PgDocumentRepository(lambda: connection.pool),
-            settings.paths.data_dir,
+            upload_store_for(settings),
             min_age_seconds=args.min_age_hours * 3600,
             delete=args.delete,
             job_repo=PgJobRepository(lambda: connection.pool),
