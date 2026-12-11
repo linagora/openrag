@@ -97,6 +97,13 @@ class ObjectStoreConformance:
     LARGE_OBJECT_BYTES: int = 6 * 1024 * 1024 + 123
     # Over S3's 1,000 keys per DeleteObjects call.
     DELETE_MANY_COUNT: int = 1001
+    # True when stat and copy give the SHA-256 put_stream returned. False when
+    # the store doesn't keep it (S3): they give None, as the port allows.
+    KEEPS_SHA256: bool = True
+
+    def stored_sha256(self, data: bytes) -> str | None:
+        """The SHA-256 ``stat`` gives for ``data``."""
+        return sha256(data) if self.KEEPS_SHA256 else None
 
     @pytest.fixture
     def store(self) -> ObjectStore:
@@ -142,7 +149,10 @@ class ObjectStoreConformance:
     async def test_stat_matches_the_put(self, store):
         key = original()
         put = await store.put_bytes(key, b"abc", {"filename": "a.pdf"})
-        assert await store.stat(key) == put
+        assert put.sha256 == sha256(b"abc")
+        assert await store.stat(key) == ObjectInfo(
+            key=key, size=3, sha256=self.stored_sha256(b"abc"), metadata=put.metadata
+        )
 
     async def test_put_replaces_content_and_metadata(self, store):
         key = original()
@@ -151,7 +161,7 @@ class ObjectStoreConformance:
         assert await read_all(store, key) == b"second"
         info = await store.stat(key)
         assert dict(info.metadata) == {"filename": "v2.pdf"}
-        assert info.sha256 == sha256(b"second")
+        assert info.sha256 == self.stored_sha256(b"second")
 
     # --- metadata -----------------------------------------------------------------
 
@@ -394,7 +404,7 @@ class ObjectStoreConformance:
         await store.put_bytes(src, data, {"filename": "rapport été.pdf"})
         info = await store.copy(src, dst)
         assert info == ObjectInfo(
-            key=dst, size=len(data), sha256=sha256(data), metadata={"filename": "rapport été.pdf"}
+            key=dst, size=len(data), sha256=self.stored_sha256(data), metadata={"filename": "rapport été.pdf"}
         )
         assert await read_all(store, dst) == data
         assert await store.stat(dst) == info
@@ -603,4 +613,4 @@ class ObjectStoreConformance:
         await asyncio.gather(*(store.put_stream(key, chunks(v, 4096)) for v in versions))
         final = await read_all(store, key)
         assert final in versions
-        assert (await store.stat(key)).sha256 == sha256(final)
+        assert (await store.stat(key)).sha256 == self.stored_sha256(final)
