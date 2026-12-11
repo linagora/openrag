@@ -261,7 +261,12 @@ class LoaderConfig(ConfigMixin):
     docling_num_gpus: float = Field(default=0.01, ge=0)
     docling_pool_size: int = Field(default=1, ge=1)
     docling_max_tasks_per_worker: int = Field(default=2, ge=1)
-    docling_timeout: int = 3600
+    # Must be > 0: it bounds the Ray actor calls and sets the ceiling for
+    # docling_document_timeout, so 0/negative would fail every conversion.
+    docling_timeout: int = Field(default=3600, gt=0)
+    # Headroom keeping Docling's own document bound under the bounds that wrap
+    # it, so a conversion stops itself before they cancel its await.
+    docling_document_timeout_ratio: float = Field(default=0.9, gt=0, lt=1)
     docling_max_task_retry: int = 3
     docling_retry_base_delay: float = 2.0
 
@@ -294,6 +299,16 @@ class LoaderConfig(ConfigMixin):
         ``parse_timeout`` (parse stage), so the shortest one sets the ceiling.
         """
         return min(self.marker_timeout, self.parse_timeout) * self.marker_child_timeout_ratio
+
+    @property
+    def docling_document_timeout(self) -> float:
+        """Bound for one Docling conversion, strictly inside every bound wrapping it.
+
+        The wrapping bounds are ``docling_timeout`` (pool and loader) and
+        ``parse_timeout`` (parse stage). A cancelled await leaves the conversion
+        thread running, so Docling must stop itself first.
+        """
+        return min(self.docling_timeout, self.parse_timeout) * self.docling_document_timeout_ratio
 
 
 class IndexingCallbackConfig(ConfigMixin):

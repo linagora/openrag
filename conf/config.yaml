@@ -295,11 +295,16 @@ loader:
   marker_max_task_retry: 3
   marker_retry_base_delay: 2.0
 
-  # Env: DOCLING_NUM_GPUS, DOCLING_POOL_SIZE, DOCLING_MAX_TASKS_PER_WORKER
+  # Env: DOCLING_NUM_GPUS, DOCLING_POOL_SIZE, DOCLING_MAX_TASKS_PER_WORKER,
+  #      DOCLING_DOCUMENT_TIMEOUT_RATIO
   docling_num_gpus: 0.01
   docling_pool_size: 1
   docling_max_tasks_per_worker: 2
   docling_timeout: 3600
+  # Share of the shortest wrapping bound (docling_timeout or parse_timeout) given
+  # to Docling's own document timeout, so a conversion stops itself before the
+  # bounds that wrap it cancel the await. Keep below 1.0.
+  docling_document_timeout_ratio: 0.9
   docling_max_task_retry: 3
   docling_retry_base_delay: 2.0
 

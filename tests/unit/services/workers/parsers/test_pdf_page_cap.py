@@ -107,6 +107,7 @@ class _PagesOnlyPipeline(PaginatedPipeline):
 def _docling_worker():
     worker_class = docling_workers.DoclingWorker.__ray_metadata__.modified_class
     worker = worker_class.__new__(worker_class)
+    worker.document_timeout = None
     worker.converter = DocumentConverter(
         format_options={
             InputFormat.PDF: PdfFormatOption(pipeline_cls=_PagesOnlyPipeline, backend=PyPdfiumDocumentBackend)
@@ -309,3 +310,22 @@ async def test_the_ocr_client_renders_every_page_when_the_cap_is_disabled(monkey
 
     assert result.page_count == CAP + 2
     assert vlm.calls == CAP + 2
+
+
+async def test_the_pool_does_not_retry_a_conversion_stopped_at_its_document_bound(monkeypatch, tmp_path):
+    """The same file stops at the same bound, and a late retry would outlive the bounds around it."""
+    monkeypatch.setattr(docling_workers, "call_ray_actor_with_timeout", _passthrough)
+    calls = []
+
+    async def stopped(path, page_range=None):
+        calls.append(path)
+        raise docling_workers.DoclingDocumentTimeout("stopped at the bound")
+
+    pool = _docling_pool(_docling_worker())
+    pool.config.loader.docling_max_task_retry = 3
+    pool._queue = asyncio.Queue()
+    pool._queue.put_nowait(SimpleNamespace(convert=SimpleNamespace(remote=stopped)))
+
+    with pytest.raises(docling_workers.DoclingDocumentTimeout):
+        await pool.process_pdf(_pdf(tmp_path, 2))
+    assert len(calls) == 1
