@@ -1681,3 +1681,147 @@ async def test_a_small_pdf_is_not_parsed_after_every_chunk_of_a_large_one(monkey
     assert finished.count("large.pdf") == 50
     assert finished.index("small.pdf") <= 2, f"the small PDF waited behind {finished.index('small.pdf')} chunks"
     assert pool._queue.qsize() == 2, "every worker is back once both are done"
+
+
+# ---------------------------------------------------------------------------
+# The child's VmData per chunk: what MARKER_PARSE_MEMORY_LIMIT_MB is chosen from (#1533)
+# ---------------------------------------------------------------------------
+
+
+class _KwargsLogger:
+    """Records every call as (level, message, kwargs)."""
+
+    def __init__(self) -> None:
+        self.records: list[tuple[str, str, dict]] = []
+
+    def __getattr__(self, level):
+        def record(message, *args, **kwargs):
+            self.records.append((level, str(message), kwargs))
+
+        return record
+
+    def named(self, message):
+        return [(level, kwargs) for level, msg, kwargs in self.records if msg == message]
+
+
+class _VmData:
+    """A stand-in for /proc/self/status: the VmData a test sets."""
+
+    def __init__(self, mb: int) -> None:
+        self.mb = mb
+
+    def __call__(self) -> int:
+        return self.mb
+
+
+def _fake_converter(vmdata: _VmData, *, peak_mb: int, after_mb: int, error: BaseException | None = None):
+    class Converter:
+        def __init__(self, artifact_dict, config):
+            pass
+
+        def __call__(self, file_path):
+            vmdata.mb = peak_mb
+            time.sleep(0.05)  # several sampling intervals
+            vmdata.mb = after_mb
+            if error is not None:
+                raise error
+            return SimpleNamespace(markdown="text", images={})
+
+    return Converter
+
+
+@pytest.fixture
+def chunk_memory(monkeypatch):
+    log = _KwargsLogger()
+    vmdata = _VmData(400)
+    monkeypatch.setattr(marker_runtime, "logger", log)
+    monkeypatch.setattr(marker_runtime, "child_vmdata_mb", vmdata)
+    monkeypatch.setattr(marker_runtime, "_VMDATA_SAMPLE_SECONDS", 0.005)
+    monkeypatch.setattr(marker_runtime, "worker_model_dict", {}, raising=False)
+    monkeypatch.setattr(marker_runtime, "_child_memory_limit_mb", 6144)
+    return log, vmdata
+
+
+def test_a_chunk_logs_the_childs_vmdata_before_at_its_peak_and_after(monkeypatch, chunk_memory):
+    log, vmdata = chunk_memory
+    monkeypatch.setattr(marker_runtime, "PdfConverter", _fake_converter(vmdata, peak_mb=900, after_mb=500))
+
+    assert marker_runtime.convert_in_child("a.pdf", {"page_range": [0, 9]}) == ("text", {})
+
+    [(level, fields)] = log.named("Marker chunk memory")
+    assert level == "info"
+    assert fields == {
+        "path": "a.pdf",
+        "label": "[p0-9]",
+        "vmdata_before_mb": 400,
+        "vmdata_peak_mb": 900,
+        "vmdata_after_mb": 500,
+        "memory_limit_mb": 6144,
+    }
+
+
+def test_a_failed_chunk_logs_its_memory_and_still_raises_its_error(monkeypatch, chunk_memory):
+    log, vmdata = chunk_memory
+    error = ValueError("broken page")
+    monkeypatch.setattr(marker_runtime, "PdfConverter", _fake_converter(vmdata, peak_mb=800, after_mb=450, error=error))
+
+    with pytest.raises(ValueError) as raised:
+        marker_runtime.convert_in_child("a.pdf", {})
+
+    assert raised.value is error
+    [(_level, fields)] = log.named("Marker chunk memory")
+    assert (fields["label"], fields["vmdata_peak_mb"], fields["vmdata_after_mb"]) == ("(all pages)", 800, 450)
+
+
+def test_a_sampler_that_cannot_start_leaves_the_before_and_after_readings(monkeypatch, chunk_memory):
+    log, vmdata = chunk_memory
+
+    class NoThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(marker_runtime.threading, "Thread", NoThread)
+    monkeypatch.setattr(marker_runtime, "PdfConverter", _fake_converter(vmdata, peak_mb=900, after_mb=500))
+
+    marker_runtime.convert_in_child("a.pdf", {})
+
+    [(_level, fields)] = log.named("Marker chunk memory")
+    # Not sampled during the chunk: the peak is the highest of what was read.
+    assert (fields["vmdata_before_mb"], fields["vmdata_peak_mb"], fields["vmdata_after_mb"]) == (400, 500, 500)
+
+
+def test_the_memory_line_never_replaces_the_chunks_outcome(monkeypatch):
+    def out_of_memory(*args, **kwargs):
+        raise MemoryError
+
+    monkeypatch.setattr(marker_runtime, "logger", SimpleNamespace(info=out_of_memory))
+
+    marker_runtime._finish_chunk_memory(marker_runtime._VmDataPeak(), path="a.pdf", label="(all pages)")
+
+
+def test_a_child_without_a_limit_logs_its_baseline(monkeypatch):
+    log = _KwargsLogger()
+    monkeypatch.setattr(marker_runtime, "logger", log)
+    monkeypatch.setattr(marker_runtime, "child_vmdata_mb", _VmData(3100))
+    monkeypatch.setattr(marker_runtime, "_child_memory_limit_mb", 99)
+
+    marker_runtime.init_child({}, 0)
+
+    assert log.named("Marker child started without a memory limit") == [("info", {"baseline_vmdata_mb": 3100})]
+    assert marker_runtime._child_memory_limit_mb == 0
+
+
+def test_a_child_with_a_limit_keeps_the_ceiling_it_applied(monkeypatch):
+    log = _KwargsLogger()
+    monkeypatch.setattr(marker_runtime, "logger", log)
+    monkeypatch.setattr(marker_runtime, "_apply_parse_memory_limit", lambda _mb: 4096)
+    monkeypatch.setattr(marker_runtime, "_child_memory_limit_mb", 0)
+
+    marker_runtime.init_child({}, 8192)
+
+    # The ceiling's own lines name the baseline; no second one.
+    assert log.named("Marker child started without a memory limit") == []
+    assert marker_runtime._child_memory_limit_mb == 4096
