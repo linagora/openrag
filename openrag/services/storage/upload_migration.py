@@ -114,10 +114,11 @@ async def copy_uploads(
             found, event = await _copy(source, target, key, dry_run=dry_run, counts=counts)
             if not found:
                 if parse_key(key).prefix in (UPLOADS, TMP):
+                    # Deleted once indexed; its markdown copy (SAVE_MARKDOWN) may stay.
                     counts["not_kept"] += 1
-                    continue
-                counts["missing"] += 1
-                event = {"type": "missing", "key": key, "partition": partition, "file_id": file_id}
+                else:
+                    counts["missing"] += 1
+                    event = {"type": "missing", "key": key, "partition": partition, "file_id": file_id}
             if event is not None:
                 yield event
             for sidecar in _sidecars(key):

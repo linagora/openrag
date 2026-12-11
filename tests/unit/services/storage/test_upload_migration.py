@@ -155,6 +155,21 @@ async def test_each_row_reads_its_file_from_the_bucket_afterwards(corpus, target
     assert catalog.pages == 5
 
 
+async def test_the_markdown_copy_of_an_upload_not_kept_is_copied(data_dir, target):
+    # SAVE_UPLOADED_FILES=false with SAVE_MARKDOWN=true: the upload is deleted once indexed, its markdown copy stays.
+    fs = FsObjectStore(data_dir)
+    upload = keys.upload_key(keys.new_upload_id(), ".pdf")
+    await fs.put_bytes(keys.markdown_sidecar_key(upload), b"# kept for debugging")
+    catalog = Catalog([row("transient", source=None, object_key=upload)])
+
+    events = await run(catalog, fs, target)
+
+    assert await read(target, keys.markdown_sidecar_key(upload)) == b"# kept for debugging"
+    assert [e["key"] for e in events if e["type"] == "copied"] == [keys.markdown_sidecar_key(upload)]
+    assert events[-1]["not_kept"] == 1
+    assert events[-1]["missing"] == 0
+
+
 async def test_a_dry_run_writes_nothing(corpus, target):
     fs, original, catalog = corpus
 

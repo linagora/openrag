@@ -67,7 +67,12 @@ services:
           echo "Bucket $$S3_BUCKET doesn't answer and can't be created: create it, or check S3_ENDPOINT_URL and the credentials." >&2
           exit 1
         fi
-        mc ilm rule add --prefix "tmp/" --expire-days 3 "target/$$S3_BUCKET"
+        if ! mc ilm rule add --prefix "tmp/" --expire-days 3 "target/$$S3_BUCKET"; then
+          # Removed while still empty, so that the next start creates it again with its rule.
+          mc rb "target/$$S3_BUCKET" >&2 || true
+          echo "The tmp/ expiry rule couldn't be set on $$S3_BUCKET, which was removed: start again to create both." >&2
+          exit 1
+        fi
     depends_on:
       minio:
         condition: service_healthy

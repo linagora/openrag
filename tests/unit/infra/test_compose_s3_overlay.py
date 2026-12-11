@@ -18,6 +18,8 @@ import yaml
 ROOT = Path(__file__).resolve().parents[3]
 COMPOSE_DIR = ROOT / "infra" / "compose"
 OVERLAY = COMPOSE_DIR / "s3.docker-compose.yaml"
+# Found once and called by its path: the subprocess runs with a fixed PATH.
+DOCKER = shutil.which("docker")
 API_SERVICES = ("openrag", "openrag-cpu")
 STORE_KEYS = ("UPLOAD_STORE", "S3_BUCKET", "S3_ENDPOINT_URL", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")
 
@@ -60,6 +62,49 @@ def test_the_bucket_service_never_expires_uploads():
     assert "uploads/" not in command
 
 
+def _run_bucket_setup(tmp_path: Path, failing: str) -> tuple[int, list[str]]:
+    """Run the setup script with a stub mc that has no bucket and fails on ``failing``: its exit code, mc's calls."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "mc.log"
+    stub = bin_dir / "mc"
+    stub.write_text(
+        f'#!/bin/sh\necho "$*" >> {log}\ncase "$1" in ls|{failing}) exit 1;; esac\nexit 0\n', encoding="utf-8"
+    )
+    stub.chmod(0o755)
+    script = _load(OVERLAY)["services"]["s3-bucket"]["command"][0].replace("$$", "$")
+    result = subprocess.run(
+        ["/bin/sh", "-ec", script],
+        env={
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "S3_ENDPOINT_URL": "http://minio:9000",
+            "AWS_ACCESS_KEY_ID": "key",
+            "AWS_SECRET_ACCESS_KEY": "secret",
+            "S3_BUCKET": "openrag-uploads",
+            "S3_REGION": "us-east-1",
+        },
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    return result.returncode, log.read_text(encoding="utf-8").splitlines()
+
+
+def test_a_bucket_created_without_its_rule_is_removed_so_a_retry_sets_both(tmp_path):
+    # A retry finds an existing bucket and changes nothing on it, so it must not find this one.
+    code, calls = _run_bucket_setup(tmp_path, failing="ilm")
+
+    assert code == 1
+    assert calls[-1] == "rb target/openrag-uploads"
+
+
+def test_a_bucket_created_with_its_rule_is_kept(tmp_path):
+    code, calls = _run_bucket_setup(tmp_path, failing="none")
+
+    assert code == 0
+    assert [call.split()[0] for call in calls] == ["alias", "ls", "mb", "ilm"]
+
+
 def _config(tmp_path: Path, extra_env: str = "") -> dict:
     env_file = tmp_path / "test.env"
     env_file.write_text(
@@ -68,7 +113,7 @@ def _config(tmp_path: Path, extra_env: str = "") -> dict:
         encoding="utf-8",
     )
     command = [
-        "docker",
+        DOCKER,
         "compose",
         "--project-name",
         "uploads-overlay-test",
@@ -96,7 +141,7 @@ def _config(tmp_path: Path, extra_env: str = "") -> dict:
     return json.loads(result.stdout)["services"]["openrag"]
 
 
-@pytest.mark.skipif(shutil.which("docker") is None, reason="Docker is not installed")
+@pytest.mark.skipif(DOCKER is None, reason="Docker is not installed")
 def test_compose_merges_the_overlay(tmp_path):
     api = _config(tmp_path)
 
@@ -113,7 +158,7 @@ def test_compose_merges_the_overlay(tmp_path):
     assert any(volume["target"] == "/app/data" for volume in api["volumes"])
 
 
-@pytest.mark.skipif(shutil.which("docker") is None, reason="Docker is not installed")
+@pytest.mark.skipif(DOCKER is None, reason="Docker is not installed")
 def test_with_upload_store_fs_in_env_the_api_gets_the_bucket_and_keeps_the_filesystem(tmp_path):
     environment = _config(tmp_path, "UPLOAD_STORE=fs\n")["environment"]
     assert (environment["UPLOAD_STORE"], environment["S3_BUCKET"]) == ("fs", "openrag-uploads")

@@ -69,6 +69,10 @@ def settings_env(monkeypatch, tmp_path):
         "S3_ENDPOINT_URL": "http://127.0.0.1:1",
         "S3_TEMP_DIR": str(tmp_path / "s3tmp"),
         "DATA_DIR": str(data_dir),
+        # The S3 store is built for real: no credential lookup on the host or its metadata service.
+        "AWS_ACCESS_KEY_ID": "test",
+        "AWS_SECRET_ACCESS_KEY": "test",
+        "AWS_EC2_METADATA_DISABLED": "true",
     }.items():
         monkeypatch.setenv(name, value)
     return data_dir
