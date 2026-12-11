@@ -78,3 +78,25 @@ def test_a_broken_metric_never_fails_the_call(monkeypatch, record):
     monkeypatch.setattr(object_store_metrics, "_instruments", broken)
 
     record()
+
+
+def test_choosing_the_backend_never_starts_ray(monkeypatch):
+    """Building the upload store records its first series: a script or a test must not get a Ray instance for it."""
+    import ray
+    from core.observability import _dual_backend
+
+    asked: list[bool] = []
+
+    def context():
+        # What starts a local instance when Ray isn't running.
+        asked.append(True)
+        raise RuntimeError("no context")
+
+    monkeypatch.setattr(ray, "is_initialized", lambda: False)
+    monkeypatch.setattr(ray, "get_runtime_context", context)
+    _dual_backend.use_ray_backend.cache_clear()
+    try:
+        assert _dual_backend.use_ray_backend() is False
+    finally:
+        _dual_backend.use_ray_backend.cache_clear()
+    assert asked == []

@@ -32,7 +32,11 @@ class FakeDocumentRepo:
         self.calls.append(list(sources_by_key))
         if self.fail:
             raise ConnectionError("catalog down")
-        return {key for key, source in sources_by_key.items() if key in self.referenced or source in self.referenced}
+        return {
+            key
+            for key, sources in sources_by_key.items()
+            if key in self.referenced or any(source in self.referenced for source in sources)
+        }
 
 
 class FakeJobRepo:
@@ -81,7 +85,7 @@ async def test_lists_the_uploads_no_row_references_and_their_md_copies(data_dir)
     assert kept_md not in orphans
     assert summary == {
         "type": "summary",
-        "data_dir": str(data_dir.resolve()),
+        "store": str(data_dir.resolve()),
         "uploads": 5,
         "young": 0,
         "referenced": 2,
@@ -368,3 +372,55 @@ async def test_a_file_deleted_while_the_scan_runs_is_skipped(data_dir, monkeypat
 
     assert orphans == [orphan]
     assert summary["uploads"] == 2
+
+
+async def test_in_a_bucket_an_object_named_by_its_old_path_is_referenced(memory_object_store, monkeypatch):
+    # On S3, a file copied from data_dir is named by its old path in the rows
+    # written before, by its key in the rows written since.
+    store = memory_object_store
+    by_key = store.key_for_source
+    monkeypatch.setattr(store, "sources_for", lambda key: [key, str(object_keys.path_for_key(key, "/data"))])
+    monkeypatch.setattr(
+        store,
+        "key_for_source",
+        lambda source: object_keys.key_for_path(source, "/data") if source.startswith("/data") else by_key(source),
+    )
+    by_path = object_keys.legacy_key("1713700000000_a1b2_old.pdf")
+    by_its_key = object_keys.original_key("p", "f", object_keys.new_upload_id(), ".pdf")
+    orphan = object_keys.original_key("p", "g", object_keys.new_upload_id(), ".pdf")
+    not_an_upload = object_keys.legacy_key("notes/readme.txt")
+    for key in (by_path, by_its_key, orphan, not_an_upload):
+        await store.put_bytes(key, b"content")
+        store.modified[key] = datetime.fromtimestamp(NOW - 2 * DAY, UTC)
+    repo = FakeDocumentRepo(referenced={"/data/1713700000000_a1b2_old.pdf", by_its_key})
+
+    events = [
+        event
+        async for event in scan_orphan_originals(
+            repo, store, min_age_seconds=DAY, now=NOW, delete=True, job_repo=FakeJobRepo()
+        )
+    ]
+
+    assert [(e["key"], e["path"]) for e in events if e["type"] == "orphan"] == [(orphan, orphan)]
+    assert events[-1] | {"store": None} == {
+        "type": "summary",
+        "store": None,
+        "uploads": 3,
+        "young": 0,
+        "referenced": 2,
+        "orphans": 1,
+        "orphan_bytes": 7,
+        "deleted": 1,
+    }
+    assert [await store.exists(key) for key in (by_path, by_its_key, orphan, not_an_upload)] == [
+        True,
+        True,
+        False,
+        True,
+    ]
+
+
+async def test_a_data_dir_that_doesnt_exist_fails_the_scan(tmp_path):
+    # Another DATA_DIR than the API's: an error, not "no orphans".
+    with pytest.raises(FileNotFoundError, match="DATA_DIR"):
+        _ = [e async for e in scan_orphan_originals(FakeDocumentRepo(), tmp_path / "missing", min_age_seconds=DAY)]

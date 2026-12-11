@@ -21,6 +21,10 @@ class FileSerializer(ABC):
     """The single serialize operation the conversion orchestrator needs."""
 
     @abstractmethod
-    async def serialize(self, path: str, metadata: dict) -> str:
-        """Serialize the file at ``path`` and return its raw text content."""
+    async def serialize(self, path: str, metadata: dict, *, object_key: str | None = None) -> str:
+        """Serialize the file at ``path`` and return its raw text content.
+
+        ``object_key`` is the key of the object ``path`` is a local copy of:
+        a parser pool on another node reads that object instead.
+        """
         ...
