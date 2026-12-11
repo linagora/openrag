@@ -18,14 +18,19 @@ from docling.datamodel.pipeline_options import (
 from docling.document_converter import DocumentConverter, PdfFormatOption
 
 
-def build_converter() -> DocumentConverter:
-    """A converter with OCR, accurate tables and picture images, on the best device available."""
+def build_converter(document_timeout: float | None = None) -> DocumentConverter:
+    """A converter with OCR, accurate tables and picture images, on the best device available.
+
+    ``document_timeout`` (seconds) makes a conversion stop itself after the page
+    batch that goes over it, returning the pages done so far as a partial result.
+    """
     img_scale = 2
     pipeline_options = PdfPipelineOptions(
         do_ocr=True,
         do_table_structure=True,
         generate_picture_images=True,
         images_scale=img_scale,
+        document_timeout=document_timeout,
     )
     pipeline_options.table_structure_options = TableStructureOptions(
         do_cell_matching=True, mode=TableFormerMode.ACCURATE

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from collections.abc import Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from pathlib import Path
@@ -28,6 +29,7 @@ from core.indexing.pdf_page_cap import pdf_page_cap
 from core.models.document import Document, DocumentType, ImageBlock, ProcessedDocument, TextBlock
 from core.utils.exceptions import InvalidDocumentError
 from core.utils.logging import get_logger
+from docling.datamodel.base_models import ConversionStatus
 from docling.datamodel.document import ConversionResult
 from docling.datamodel.settings import DEFAULT_PAGE_RANGE
 from docling_core.transforms.serializer.base import BaseDocSerializer, SerializationResult
@@ -311,10 +313,44 @@ def _page_markdown(
     return (index or _PageIndex(document)).markdown(page_no, refs)
 
 
+class DoclingDocumentTimeout(TimeoutError):
+    """Docling stopped a conversion at its own document bound.
+
+    Not retried: the same file stops at the same bound again, and a retry
+    started that late would be cut off by the bounds wrapping it, leaving its
+    thread converting.
+    """
+
+
+def _convert_within_bound(
+    converter, file_path: str, page_range: tuple[int, int], document_timeout: float | None
+) -> ConversionResult:
+    """Convert the file, failing when Docling stopped at ``document_timeout``.
+
+    Docling ends a conversion that goes over its bound with a partial result
+    (``PARTIAL_SUCCESS``, the pages done so far) and no error, so a partial result
+    after at least ``document_timeout`` seconds is that stop: indexing it would
+    store a truncated document as the whole one.
+    """
+    start = time.monotonic()
+    result = converter.convert(file_path, page_range=page_range)
+    if (
+        document_timeout is not None
+        and result.status == ConversionStatus.PARTIAL_SUCCESS
+        and time.monotonic() - start >= document_timeout
+    ):
+        raise DoclingDocumentTimeout(
+            f"Docling stopped converting {Path(file_path).name} after its {document_timeout:.0f}s document bound "
+            f"({len(result.pages)} pages done); raise docling_timeout and parse_timeout to allow a longer conversion"
+        )
+    return result
+
+
 @ray.remote
 class DoclingWorker:
     def __init__(self):
-        self.converter = build_converter()
+        self.document_timeout = load_config().loader.docling_document_timeout
+        self.converter = build_converter(self.document_timeout)
 
     async def convert(self, file_path: str, page_range: tuple[int, int] | None = None) -> ConversionResult:
         """Convert the PDF, only pages ``page_range`` (1-based, inclusive) when given.
@@ -324,7 +360,11 @@ class DoclingWorker:
         """
         with torch.no_grad():
             return await asyncio.to_thread(
-                self.converter.convert, str(file_path), page_range=page_range or DEFAULT_PAGE_RANGE
+                _convert_within_bound,
+                self.converter,
+                str(file_path),
+                page_range or DEFAULT_PAGE_RANGE,
+                self.document_timeout,
             )
 
 
@@ -396,6 +436,7 @@ class DoclingPool:
             max_retries=self.config.loader.docling_max_task_retry,
             base_delay=self.config.loader.docling_retry_base_delay,
             task_description=description,
+            no_retry=(DoclingDocumentTimeout,),
         )
 
 

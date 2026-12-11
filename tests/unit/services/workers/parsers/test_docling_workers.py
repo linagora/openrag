@@ -64,6 +64,56 @@ def test_docling_num_gpus_zero_when_not_requested(monkeypatch):
     assert docling_workers._docling_num_gpus(_config(docling_num_gpus=0)) == 0
 
 
+# --- a conversion stops itself inside the bounds wrapping it -------------------
+
+
+def test_the_converter_is_built_with_the_document_bound():
+    from docling.datamodel.base_models import InputFormat
+    from services.workers.parsers.docling_runtime import build_converter
+
+    converter = build_converter(120.0)
+
+    options = converter.format_to_options[InputFormat.PDF].pipeline_options
+    assert options.document_timeout == 120.0
+
+
+def _converter_returning(status, pages=3, takes=0.0):
+    def convert(path, page_range):
+        time.sleep(takes)
+        return SimpleNamespace(status=status, pages=[None] * pages)
+
+    return SimpleNamespace(convert=convert)
+
+
+def test_a_partial_result_after_the_bound_fails_the_conversion():
+    from docling.datamodel.base_models import ConversionStatus
+
+    converter = _converter_returning(ConversionStatus.PARTIAL_SUCCESS, takes=0.05)
+
+    with pytest.raises(docling_workers.DoclingDocumentTimeout, match=r"big\.pdf.*document bound"):
+        docling_workers._convert_within_bound(converter, "/tmp/x/big.pdf", (1, 10), 0.01)
+
+
+def test_a_partial_result_inside_the_bound_is_returned():
+    from docling.datamodel.base_models import ConversionStatus
+
+    converter = _converter_returning(ConversionStatus.PARTIAL_SUCCESS)
+
+    result = docling_workers._convert_within_bound(converter, "/tmp/x/a.pdf", (1, 10), 60.0)
+
+    assert result.status == ConversionStatus.PARTIAL_SUCCESS
+
+
+def test_a_complete_result_is_returned_even_when_slow():
+    from docling.datamodel.base_models import ConversionStatus
+
+    converter = _converter_returning(ConversionStatus.SUCCESS, takes=0.05)
+
+    result = docling_workers._convert_within_bound(converter, "/tmp/x/a.pdf", (1, 10), 0.01)
+
+    assert result.status == ConversionStatus.SUCCESS
+
+
 # --- #722: the detached pool supervisor must survive its own crashes ----------
 
 
