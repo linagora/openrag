@@ -90,7 +90,9 @@ async def test_scoped_delete_accounts_only_for_the_returned_row():
     assert any("UPDATE jobs" in query for query in queries[:delete])
     # The count comes from the returned row, not from reading the files again. The users lock reads
     # their uploaders only to lock them, before any file or job row.
-    users_lock = next(index for index, query in enumerate(queries) if "FROM users" in query and "FOR UPDATE" in query)
+    users_lock = next(
+        index for index, query in enumerate(queries) if "FROM users" in query and "FOR NO KEY UPDATE" in query
+    )
     assert "SELECT created_by FROM files" in queries[users_lock]
     assert users_lock < next(index for index, query in enumerate(queries) if "UPDATE jobs" in query)
     assert not any(

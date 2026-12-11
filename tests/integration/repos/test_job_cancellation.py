@@ -987,26 +987,15 @@ async def test_a_file_delete_waits_for_an_account_delete_on_the_users_row_before
     queued = await _enqueue(postgres_store, submission)
     assert await _reservations(postgres_store, queued.user_id) == 1
 
-    async with postgres_store.pool.acquire() as account_delete:
-        transaction = account_delete.transaction()
-        await transaction.start()
-        delete = None
-        try:
-            await account_delete.execute("SELECT 1 FROM users WHERE id = $1 FOR UPDATE", queued.user_id)
-            delete = asyncio.create_task(
-                postgres_store.document_repo.remove_file_from_partition(queued.file_id, PARTITION)
-            )
-            await _wait_until_blocked_by(postgres_store, account_delete)
-            await asyncio.wait_for(
-                account_delete.execute("UPDATE jobs SET user_id = NULL WHERE user_id = $1", queued.user_id), timeout=5
-            )
-            await transaction.commit()
-        except BaseException:
-            await transaction.rollback()
-            await _abandon(delete)
-            raise
+    async def null_the_users_jobs(account_delete) -> None:
+        await account_delete.execute("UPDATE jobs SET user_id = NULL WHERE user_id = $1", queued.user_id)
 
-    await asyncio.wait_for(delete, timeout=5)
+    await _holding_user(
+        postgres_store,
+        queued.user_id,
+        lambda: postgres_store.document_repo.remove_file_from_partition(queued.file_id, PARTITION),
+        null_the_users_jobs,
+    )
     row = await _row(postgres_store, queued.id)
     assert (row["status"], row["error_code"]) == ("CANCELLED", "deleted")
 
@@ -1042,22 +1031,20 @@ async def _holding_user(store, user_id: int, operation, then) -> None:
 
 
 async def _holding(store, lock: tuple, operation, then):
-    """``_holding_user`` for any first lock: ``lock`` is a statement and its arguments."""
-    async with store.pool.acquire() as holder:
-        transaction = holder.transaction()
-        await transaction.start()
-        task = None
-        try:
+    """``_holding_user`` for any first lock: ``lock`` is a statement and its arguments.
+
+    The operation is joined on every path, a failed commit included: no session outlives the test.
+    """
+    task = None
+    try:
+        async with store.pool.acquire() as holder, holder.transaction():
             await holder.execute(*lock)
             task = asyncio.create_task(operation())
             await _wait_until_blocked_by(store, holder)
             await asyncio.wait_for(then(holder), timeout=5)
-            await transaction.commit()
-        except BaseException:
-            await transaction.rollback()
-            await _abandon(task)
-            raise
-    return await asyncio.wait_for(task, timeout=5)
+        return await asyncio.wait_for(task, timeout=5)
+    finally:
+        await _abandon(task)
 
 
 async def _delete_account(holder, user_id: int) -> None:
@@ -1352,3 +1339,227 @@ async def test_the_sweeper_leaves_a_poison_whose_user_is_busy_for_the_next_round
     assert (await _sweep(postgres_store)).poisoned == (job.id,)
     assert (await _row(postgres_store, job.id))["status"] == "FAILED"
     assert await _reservations(postgres_store, job.user_id) == 0
+
+
+async def test_a_cancel_takes_the_upload_key_before_its_users(postgres_store, submission):
+    """As an enqueue does: an enqueue of another file with the same key holds the key, then reads the user's
+    row (a foreign-key check) to insert its job. Even with no slot to release, the cancel waits on the key first."""
+    unlimited = await _create_user(postgres_store, file_quota=-1)
+    job = await _enqueue(postgres_store, submission, "keyed", user_id=unlimited)
+    assert await _reservations(postgres_store, unlimited) == 0
+    key_lock = ("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"indexing-upload-key:{job.object_key}")
+
+    async def insert_a_job_of_that_user(enqueue) -> None:
+        await enqueue.execute("SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE", unlimited)
+
+    outcome = await _holding(
+        postgres_store, key_lock, lambda: postgres_store.job_repo.cancel_job(job.id), insert_a_job_of_that_user
+    )
+
+    assert outcome == "cancelled"
+    assert await _upload_cleanups(postgres_store) == {job.id: job.object_key}
+
+
+async def test_cancel_of_a_job_whose_id_was_reused_by_a_ray_job_leaves_it(postgres_store, submission, monkeypatch):
+    """Purged after the cancel's first read and its id reused by a Ray job's row (no lane) for the same file and
+    key: not a queue job, so not the one cancelled (cancelling it would answer "cancelled" and change nothing)."""
+    job = await _enqueue(postgres_store, submission)
+    execute = asyncpg.connection.Connection.execute
+
+    async def reuse_as_a_ray_job_once_the_key_is_locked(self, query, *args, **kwargs):
+        if "SELECT user_id FROM file_quota_reservations WHERE id = $1" in query:
+            await postgres_store.pool.execute("UPDATE jobs SET lane = NULL WHERE id = $1", job.id)
+        return await execute(self, query, *args, **kwargs)
+
+    monkeypatch.setattr(asyncpg.connection.Connection, "execute", reuse_as_a_ray_job_once_the_key_is_locked)
+    assert await postgres_store.job_repo.cancel_job(job.id) == "unknown"
+    monkeypatch.undo()
+    assert (await _row(postgres_store, job.id))["status"] == "QUEUED"
+
+
+async def test_cancel_of_a_job_whose_id_was_reused_for_another_upload_of_the_file_leaves_it(
+    postgres_store, submission, monkeypatch
+):
+    """Same file, another upload key, after the cancel locked the first one: another task, whose key it doesn't
+    hold, so it isn't the one cancelled."""
+    job = await _enqueue(postgres_store, submission)
+    execute = asyncpg.connection.Connection.execute
+
+    async def reuse_once_the_key_is_locked(self, query, *args, **kwargs):
+        if "SELECT user_id FROM file_quota_reservations WHERE id = $1" in query:
+            await postgres_store.pool.execute("UPDATE jobs SET object_key = 'uploads/another' WHERE id = $1", job.id)
+        return await execute(self, query, *args, **kwargs)
+
+    monkeypatch.setattr(asyncpg.connection.Connection, "execute", reuse_once_the_key_is_locked)
+    assert await postgres_store.job_repo.cancel_job(job.id) == "unknown"
+    monkeypatch.undo()
+    assert (await _row(postgres_store, job.id))["status"] == "QUEUED"
+
+
+async def test_a_partition_delete_lets_a_file_take_one_of_its_users_as_uploader(postgres_store, submission):
+    """The delete's users lock waits for an account delete and the counters, not for a foreign-key check on a
+    user it locked: a file row that takes that user as its uploader while the delete waits on that row."""
+    other = await _create_user(postgres_store, file_quota=50)
+    for file_id, uploader in (("file-f", submission.user_id), ("file-g", other)):
+        assert await postgres_store.document_repo.add_file_to_partition(
+            file_id, PARTITION, file_metadata={"source": "x"}, user_id=uploader
+        )
+    file_row = ("SELECT 1 FROM files WHERE partition_name = $1 AND file_id = 'file-f' FOR UPDATE", PARTITION)
+
+    async def take_the_other_uploader(update) -> None:
+        await update.execute(
+            "UPDATE files SET created_by = $2 WHERE partition_name = $1 AND file_id = 'file-f'", PARTITION, other
+        )
+
+    deleted = await _holding(
+        postgres_store,
+        file_row,
+        lambda: postgres_store.partition_repo.delete_partition(PARTITION),
+        take_the_other_uploader,
+    )
+
+    assert deleted is True
+    assert await postgres_store.pool.fetchval("SELECT count(*) FROM files WHERE partition_name = $1", PARTITION) == 0
+
+
+async def test_the_orphan_sweep_never_waits_for_a_user_an_account_delete_holds(postgres_store, submission):
+    """The account delete holds the user, then clears the job's user_id: the repair that locked the job's row
+    must not then wait for that user. It is rolled back, and the next round cancels the job."""
+    await postgres_store.partition_repo.create_partition("orphans-c")
+    job = await _enqueue(postgres_store, submission, "orphan-c", partition="orphans-c")
+    await postgres_store.pool.execute("DELETE FROM partitions WHERE partition = 'orphans-c'")
+
+    async with postgres_store.pool.acquire() as account_delete, account_delete.transaction():
+        await account_delete.execute("SELECT 1 FROM users WHERE id = $1 FOR UPDATE", job.user_id)
+        busy = await asyncio.wait_for(_sweep(postgres_store), timeout=5)
+        await asyncio.wait_for(
+            account_delete.execute("UPDATE jobs SET user_id = NULL WHERE user_id = $1", job.user_id), timeout=5
+        )
+
+    assert busy.cancelled == 0
+    assert (await _sweep(postgres_store)).cancelled == 1
+    row = await _row(postgres_store, job.id)
+    assert (row["status"], row["error_code"]) == ("CANCELLED", "deleted")
+
+
+# --- From the lock-order review: the sweep and the upload cleanup ---------------------
+
+
+def _key_lock(object_key: str) -> tuple:
+    return ("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"indexing-upload-key:{object_key}")
+
+
+async def test_the_orphan_sweep_skips_a_job_whose_upload_key_an_enqueue_holds(postgres_store, submission):
+    """The repair holds the user's row by the time it records the upload: an enqueue of another file with the same
+    key holds the key, then waits on that user. The repair tries the key, and skips until the next round."""
+    await postgres_store.partition_repo.create_partition("orphans-d")
+    job = await _enqueue(postgres_store, submission, "orphan-d", partition="orphans-d")
+    await postgres_store.pool.execute("DELETE FROM partitions WHERE partition = 'orphans-d'")
+
+    async with postgres_store.pool.acquire() as enqueue, enqueue.transaction():
+        await enqueue.execute(*_key_lock(job.object_key))
+        busy = await asyncio.wait_for(_sweep(postgres_store), timeout=5)
+
+    assert busy.cancelled == 0
+    assert (await _row(postgres_store, job.id))["status"] == "QUEUED"
+    assert await _reservations(postgres_store, job.user_id) == 1
+    assert (await _sweep(postgres_store)).cancelled == 1
+    assert await _upload_cleanups(postgres_store) == {job.id: job.object_key}
+
+
+async def test_a_cancel_of_a_running_job_takes_its_upload_key_before_its_users(postgres_store, submission):
+    """Whatever the status it reads first: a job requeued before its row is locked is cancelled as a queued one."""
+    job = await _enqueue(postgres_store, submission)
+    await _claim(postgres_store)
+
+    async def insert_a_job_of_that_user(enqueue) -> None:
+        await enqueue.execute("SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE", job.user_id)
+
+    outcome = await _holding(
+        postgres_store,
+        _key_lock(job.object_key),
+        lambda: postgres_store.job_repo.cancel_job(job.id),
+        insert_a_job_of_that_user,
+    )
+
+    assert outcome == "requested"
+
+
+async def _sweep_while_holding_the_job(store, job_id: str):
+    async with store.pool.acquire() as account_delete, account_delete.transaction():
+        await account_delete.execute("SELECT 1 FROM jobs WHERE id = $1 FOR UPDATE", job_id)
+        return await asyncio.wait_for(_sweep(store), timeout=5)
+
+
+async def test_the_sweep_clears_no_token_from_a_row_another_transaction_holds(postgres_store, submission, callback_key):
+    """An account delete holds its user's jobs while it sets their user_id to NULL, and may wait on a row a repair
+    of this round locked: the token clearing skips its rows instead of waiting on them."""
+    job = await _enqueue(postgres_store, submission, callback=True)
+    [running] = await _claim(postgres_store)
+    assert await _fail(postgres_store, running, ValueError("corrupt")) == "failed"
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET completed_at = clock_timestamp() - interval '2 hours' WHERE id = $1", job.id
+    )
+
+    busy = await _sweep_while_holding_the_job(postgres_store, job.id)
+
+    assert busy.tokens_cleared == 0
+    assert (await _row(postgres_store, job.id))["has_token"]
+    assert (await _sweep(postgres_store)).tokens_cleared == 1
+
+
+async def test_the_sweep_purges_no_row_another_transaction_holds(postgres_store, submission):
+    job = await _enqueue(postgres_store, submission)
+    assert await postgres_store.job_repo.cancel_job(job.id) == "cancelled"
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET completed_at = clock_timestamp() - interval '40 days' WHERE id = $1", job.id
+    )
+
+    busy = await _sweep_while_holding_the_job(postgres_store, job.id)
+
+    assert busy.purged == 0
+    assert await _row(postgres_store, job.id) is not None
+    assert (await _sweep(postgres_store)).purged == 1
+
+
+async def test_the_upload_cleanup_locks_only_the_keys_of_the_records_it_picks(postgres_store, submission, monkeypatch):
+    """Due records it passes over hold no key lock: ones whose key a queued job still reads, and ones another
+    transaction holds. A lock function in the WHERE of the LIMIT query ran on them too, and kept each lock until
+    commit: the backlog, not the limit, set how many it held."""
+    in_use = []
+    for index in range(3):
+        in_use.append(
+            await _enqueue(postgres_store, submission, f"in-use-{index}", object_key=f"uploads/in-use-{index}")
+        )
+    records = [(job.id, job.object_key, 10) for job in in_use]
+    records += [(f"held-{index}", f"uploads/held-{index}", 8) for index in range(3)]
+    records += [(f"free-{index}", f"uploads/free-{index}", 1) for index in range(2)]
+    for job_id, object_key, minutes_ago in records:
+        await postgres_store.pool.execute(
+            "INSERT INTO queue_superseded_uploads (job_id, object_key, retry_at)"
+            " VALUES ($1, $2, now() - make_interval(mins => $3))",
+            job_id,
+            object_key,
+            minutes_ago,
+        )
+    held: list[int] = []
+    lock_due = PgJobRepository._lock_due_uploads
+
+    async def count_key_locks(connection, limit, source_prefix):
+        locked = await lock_due(connection, limit, source_prefix)
+        held.append(
+            await connection.fetchval(
+                "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()"
+            )
+        )
+        return locked
+
+    monkeypatch.setattr(PgJobRepository, "_lock_due_uploads", staticmethod(count_key_locks))
+    async with postgres_store.pool.acquire() as other, other.transaction():
+        await other.execute("SELECT 1 FROM queue_superseded_uploads WHERE job_id LIKE 'held-%' FOR UPDATE")
+        claimed = await asyncio.wait_for(
+            postgres_store.job_repo.claim_superseded_uploads(limit=2, source_prefix="/nowhere/"), timeout=5
+        )
+
+    assert sorted(job_id for job_id, _, _ in claimed) == ["free-0", "free-1"]
+    assert held == [2]
