@@ -445,9 +445,11 @@ class RayDoclingConversion:
 def _out_of_memory_message() -> str:
     limit_mb = load_config().loader.docling_parse_memory_limit_mb
     if limit_mb > 0:
+        # The setting, not a ceiling known to apply: a child refuses one at or
+        # below its baseline and lowers one above a limit it inherited.
         return (
-            "Docling ran out of memory parsing this PDF: the parse exceeded "
-            f"DOCLING_PARSE_MEMORY_LIMIT_MB={limit_mb} MiB. Raise that limit to index this file."
+            f"Docling ran out of memory parsing this PDF. DOCLING_PARSE_MEMORY_LIMIT_MB is {limit_mb} MiB; "
+            "if the child ran under it, raising it may let this file index."
         )
     return "Docling ran out of memory parsing this PDF."
 

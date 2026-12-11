@@ -283,7 +283,7 @@ async def test_a_conversion_out_of_memory_names_the_docling_ceiling(monkeypatch,
         await loader.parse(_pdf())
 
     assert str(raised.value).startswith("Docling ran out of memory parsing this PDF")
-    assert ("DOCLING_PARSE_MEMORY_LIMIT_MB=2048 MiB" in str(raised.value)) is named
+    assert ("DOCLING_PARSE_MEMORY_LIMIT_MB is 2048 MiB" in str(raised.value)) is named
     assert isinstance(raised.value.__cause__, MemoryError)
 
 
