@@ -326,7 +326,7 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 
 **#1429**, `docs/content/docs/documentation/env_vars.md`. Status: taken.
 
-- **Decision:** the documented lifecycle rules abort incomplete multipart uploads after a day and expire `tmp/` after a few days. `uploads/` is not expired: the orphan script finds the uploads no job needs any more.
+- **Decision:** the documented lifecycle rules abort incomplete multipart uploads after a day and expire `tmp/` after a few days. `uploads/` is not expired: the orphan script lists the uploads no file references.
 - **Why:** with `SAVE_UPLOADED_FILES=false` a queued job reads its upload under `uploads/` until it settles, however long the workers are down. An expiry would delete the upload of a job still waiting, which then fails. A `tmp/` object is read once, by the request that wrote it.
 - **Rejected:** expiring `uploads/` after a few days as a safety net (it races the queue); no rule for `tmp/` (an `extractText` stopped midway leaves its object).
-- **Impact:** an upload whose job settled without deleting it (a process stopped before the delete) stays until the orphan script deletes it.
+- **Impact:** an upload whose job settled without deleting it (a process stopped before the delete) stays. If the job indexed the file, the file's row names the upload, which the orphan script counts as referenced until the file is deleted. If the job failed, the script lists it, but `--delete` refuses when no upload in the store is referenced, the usual state of a store with `SAVE_UPLOADED_FILES=false`: it can't tell that store from another than the API's. Once the listing comes from the API's store and database and no job is queued or running, the keys it lists are deleted by hand.
