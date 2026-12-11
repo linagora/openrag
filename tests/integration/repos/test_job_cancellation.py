@@ -1264,3 +1264,91 @@ async def test_a_supersede_of_a_job_that_ran_before_clears_its_error_and_its_sol
         None,
         False,
     )
+
+
+async def test_the_orphan_sweep_skips_a_repair_whose_partition_came_back_and_is_being_deleted(
+    postgres_store, submission, monkeypatch
+):
+    """An earlier repair kept the user's row; a later one must not then wait for a partition behind it.
+
+    The sweep repairs the first orphan (which locks its user to give the slot back), finds the second's
+    partition gone, and before it gives that slot back the partition is recreated and a delete of it holds
+    its row while it waits for the same user. Waiting for the partition would deadlock; the repair is
+    skipped and rolled back, and the delete cancels the job itself.
+    """
+    from services.persistence.file_fence_repo import PgFileFenceRepository
+
+    for name in ("orphans-a", "orphans-b"):
+        await postgres_store.partition_repo.create_partition(name)
+    first = await _enqueue(postgres_store, submission, "orphan-a", partition="orphans-a")
+    second = await _enqueue(postgres_store, submission, "orphan-b", partition="orphans-b")
+    await postgres_store.pool.execute("DELETE FROM partitions WHERE partition IN ('orphans-a', 'orphans-b')")
+    reached, resume = asyncio.Event(), asyncio.Event()
+    sweep_connection: list = []
+    try_lock_creation = PgFileFenceRepository.try_lock_creation
+
+    async def pause_before_the_second_repair(connection, partition, file_id):
+        if partition == "orphans-b":
+            sweep_connection.append(connection)
+            reached.set()
+            await resume.wait()
+        return await try_lock_creation(connection, partition, file_id)
+
+    monkeypatch.setattr(PgFileFenceRepository, "try_lock_creation", staticmethod(pause_before_the_second_repair))
+    sweep = asyncio.create_task(_sweep(postgres_store))
+    delete = None
+    try:
+        await asyncio.wait_for(reached.wait(), timeout=5)
+        await postgres_store.partition_repo.create_partition("orphans-b")
+        delete = asyncio.create_task(postgres_store.partition_repo.delete_partition("orphans-b"))
+        await _wait_until_blocked_by(postgres_store, sweep_connection[0])
+        resume.set()
+        result = await asyncio.wait_for(sweep, timeout=10)
+        deleted = await asyncio.wait_for(delete, timeout=10)
+    finally:
+        resume.set()
+        await _abandon(sweep, delete)
+
+    assert result.cancelled == 1
+    assert deleted is True
+    for job in (first, second):
+        row = await _row(postgres_store, job.id)
+        assert (row["status"], row["error_code"]) == ("CANCELLED", "deleted")
+    assert await _reservations(postgres_store, submission.user_id) == 0
+
+
+async def _sweep_while_holding_the_user(store, user_id: int):
+    async with store.pool.acquire() as holder, holder.transaction():
+        await holder.execute("SELECT 1 FROM users WHERE id = $1 FOR UPDATE", user_id)
+        return await asyncio.wait_for(_sweep(store), timeout=5)
+
+
+async def test_the_sweeper_leaves_a_leftover_whose_user_is_busy_for_the_next_round(postgres_store, submission):
+    """The leftover repair waits on no user either: the whole repair is rolled back, its fence release included."""
+    job = await _enqueue(postgres_store, submission)
+    await _claim(postgres_store)
+    await postgres_store.pool.execute("UPDATE jobs SET status = 'FAILED' WHERE id = $1", job.id)
+
+    busy = await _sweep_while_holding_the_user(postgres_store, job.user_id)
+
+    assert (busy.released_slots, busy.released_fences) == (0, 0)
+    assert await _fence_holder(postgres_store, job.file_id) == job.id
+    result = await _sweep(postgres_store)
+    assert (result.released_slots, result.released_fences) == (1, 1)
+
+
+async def test_the_sweeper_leaves_a_poison_whose_user_is_busy_for_the_next_round(postgres_store, submission):
+    """A reclaim that ends the job waits on no user: the job stays expired, and the next round poisons it."""
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    await postgres_store.pool.execute("UPDATE jobs SET run_alone = true, failures = 2 WHERE id = $1", job.id)
+    await _expire(postgres_store, job.id)
+
+    busy = await _sweep_while_holding_the_user(postgres_store, job.user_id)
+
+    assert busy.poisoned == ()
+    row = await _row(postgres_store, job.id)
+    assert (row["status"], row["failures"], row["lease_owner"]) == ("SERIALIZING", 2, running.lease_owner)
+    assert (await _sweep(postgres_store)).poisoned == (job.id,)
+    assert (await _row(postgres_store, job.id))["status"] == "FAILED"
+    assert await _reservations(postgres_store, job.user_id) == 0

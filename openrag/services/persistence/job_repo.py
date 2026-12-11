@@ -17,7 +17,7 @@ import random
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
-from typing import Literal
+from typing import Any, Literal
 
 import asyncpg
 from core.models.catalog import (
@@ -57,7 +57,7 @@ from cryptography.fernet import InvalidToken
 from services.persistence.file_fence_repo import PgFileFenceRepository
 from services.persistence.queue_callback import queue_callback_cipher
 from services.persistence.queue_cancel import cancel_queue_jobs_on
-from services.persistence.user_repo import PgUserRepository
+from services.persistence.user_repo import PgUserRepository, SlotReleaseBusyError
 
 _COLUMNS = (
     "id, partition, file_id, filename, user_id, status, error, error_reason, degraded_stages, stage_tracking_version, "
@@ -1052,7 +1052,13 @@ class PgJobRepository(JobRepository):
         )
 
     async def _release_holds(
-        self, connection: asyncpg.Connection, job_id: str, partition: str, file_id: str | None
+        self,
+        connection: asyncpg.Connection,
+        job_id: str,
+        partition: str,
+        file_id: str | None,
+        *,
+        skip_locked: bool = False,
     ) -> tuple[bool, bool, int]:
         """Release a terminal job's fence, quota slot and content claim (I5).
 
@@ -1075,7 +1081,7 @@ class PgJobRepository(JobRepository):
                 )
                 is not None
             )
-        slot = await self._user_repo.release_file_slot_on(connection, job_id)
+        slot = await self._user_repo.release_file_slot_on(connection, job_id, skip_locked=skip_locked)
         claims = await connection.fetchval(
             """
             WITH released AS (
@@ -1131,6 +1137,7 @@ class PgJobRepository(JobRepository):
         error_code: str | None,
         charge: bool,
         token_guard: tuple[int, str] | None,
+        skip_locked: bool = False,
     ) -> asyncpg.Record | None:
         """Write a terminal state and release the job's holds, in the caller's transaction.
 
@@ -1175,7 +1182,7 @@ class PgJobRepository(JobRepository):
             owner,
         )
         if row is not None:
-            await self._release_holds(connection, row["id"], row["partition"], row["file_id"])
+            await self._release_holds(connection, row["id"], row["partition"], row["file_id"], skip_locked=skip_locked)
         return row
 
     async def settle_job(
@@ -1446,7 +1453,9 @@ class PgJobRepository(JobRepository):
             )
             return True
 
-    async def _cancel_queued(self, connection: asyncpg.Connection, job_id: str, code: str) -> bool:
+    async def _cancel_queued(
+        self, connection: asyncpg.Connection, job_id: str, code: str, *, skip_locked: bool = False
+    ) -> bool:
         """T9's end for a job whose file locks and row lock the caller holds.
 
         Releases its holds (I5) and hands its staged upload to the cleanup the
@@ -1471,7 +1480,7 @@ class PgJobRepository(JobRepository):
         )
         if row is None:
             return False
-        await self._release_holds(connection, row["id"], row["partition"], row["file_id"])
+        await self._release_holds(connection, row["id"], row["partition"], row["file_id"], skip_locked=skip_locked)
         if row["object_key"] is not None:
             # Under the key's lock, as an enqueue and a supersede record it: an
             # enqueue of the same key still in flight commits first, or sees
@@ -1635,7 +1644,9 @@ class PgJobRepository(JobRepository):
                 batch_size,
             )
             for candidate in expired:
-                outcome = await self._reclaim_expired(connection, candidate)
+                outcome = await self._sweep_repair(
+                    connection, lambda candidate=candidate: self._reclaim_expired(connection, candidate)
+                )
                 if outcome == "reclaimed":
                     reclaimed += 1
                 elif outcome == "solo":
@@ -1667,20 +1678,9 @@ class PgJobRepository(JobRepository):
                 batch_size,
             )
             for job in orphaned:
-                if not await self._try_lock_queue_file(connection, job["partition"], job["file_id"]):
-                    continue
-                # And the creation lock, skipped if held: an enqueue into the
-                # recreated partition holds it from before its fence insert,
-                # which a fence lock can't see until it commits, to after it
-                # locks the key and user this cancel takes, then this row.
-                if job["file_id"] is not None and not await self._file_fence_repo.try_lock_creation(
-                    connection, job["partition"], job["file_id"]
-                ):
-                    continue
-                if await connection.fetchval(
-                    "SELECT 1 FROM jobs WHERE id = $1 AND status = 'QUEUED' FOR UPDATE SKIP LOCKED", job["id"]
-                ):
-                    cancelled += await self._cancel_queued(connection, job["id"], DELETED_CODE)
+                cancelled += bool(
+                    await self._sweep_repair(connection, lambda job=job: self._cancel_orphan(connection, job))
+                )
 
             released_slots = released_fences = released_claims = 0
             # I5's repair: a settle that died between its writes, a crash in an
@@ -1716,7 +1716,15 @@ class PgJobRepository(JobRepository):
                 # deadlock with it; a busy file waits for the next round.
                 if not await self._try_lock_queue_file(connection, job["partition"], job["file_id"]):
                     continue
-                fence, slot, claims = await self._release_holds(connection, job["id"], job["partition"], job["file_id"])
+                released = await self._sweep_repair(
+                    connection,
+                    lambda job=job: self._release_holds(
+                        connection, job["id"], job["partition"], job["file_id"], skip_locked=True
+                    ),
+                )
+                if released is None:
+                    continue
+                fence, slot, claims = released
                 released_fences += int(fence)
                 released_slots += int(slot)
                 released_claims += claims
@@ -1779,6 +1787,40 @@ class PgJobRepository(JobRepository):
             purged=purged,
         )
 
+    @staticmethod
+    async def _sweep_repair(connection: asyncpg.Connection, repair: Callable[[], Awaitable[Any]]) -> Any:
+        """Run one of the sweeper's repairs in a savepoint; ``None`` when it had to skip.
+
+        An earlier repair of the round may already hold a user's row (through a
+        slot release), so a later one waits on no lock (``skip_locked``): one
+        that finds a lock held raises :class:`SlotReleaseBusyError`, and the
+        savepoint drops what it changed, its row locks included, until the
+        next round.
+        """
+        try:
+            async with connection.transaction():
+                return await repair()
+        except SlotReleaseBusyError:
+            return None
+
+    async def _cancel_orphan(self, connection: asyncpg.Connection, job: asyncpg.Record) -> bool:
+        """T13's repair for one queued job of a deleted partition; ``False`` when its locks are busy."""
+        if not await self._try_lock_queue_file(connection, job["partition"], job["file_id"]):
+            return False
+        # And the creation lock, skipped if held: an enqueue into the
+        # recreated partition holds it from before its fence insert, which a
+        # fence lock can't see until it commits, to after it locks the key and
+        # user this cancel takes, then this row.
+        if job["file_id"] is not None and not await self._file_fence_repo.try_lock_creation(
+            connection, job["partition"], job["file_id"]
+        ):
+            return False
+        if not await connection.fetchval(
+            "SELECT 1 FROM jobs WHERE id = $1 AND status = 'QUEUED' FOR UPDATE SKIP LOCKED", job["id"]
+        ):
+            return False
+        return await self._cancel_queued(connection, job["id"], DELETED_CODE, skip_locked=True)
+
     async def _reclaim_expired(self, connection: asyncpg.Connection, candidate: asyncpg.Record) -> str | None:
         """T8 for one expired lease, under the sweeper's advisory lock.
 
@@ -1834,6 +1876,7 @@ class PgJobRepository(JobRepository):
                 error_code=code,
                 charge=charge,
                 token_guard=None,
+                skip_locked=True,
             )
 
         if not partition_gone and await self._committed_by(
