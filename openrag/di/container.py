@@ -277,6 +277,22 @@ class ServiceContainer:
                 self._start_queue_sweeper()
         self._initialized = True
 
+    async def initialize_indexing_worker(self) -> None:
+        """Open what a queue worker process needs, and start the queue's sweeper in it.
+
+        Not :meth:`initialize`: the API seeds the accounts, endpoints, presets,
+        prompts and the default partition, and resumes embedder swaps; a
+        worker only reads them. It opens the catalog store, loads the model
+        endpoints into the settings the indexing factories read, and runs the
+        sweeper (IDX_03B_SPEC section 5: in every worker and API process, one
+        round at a time across the cluster).
+        """
+        await self._initialize_step("initializing catalog store", self.catalog_store.initialize)
+        await self._initialize_step("loading model endpoints", self.model_endpoint_service.load_all)
+        if self._queue_sweeper_task is None:
+            self._start_queue_sweeper()
+        self._initialized = True
+
     def _start_queue_sweeper(self) -> None:
         """Run the queue's sweeper in this API process (IDX_03B_SPEC section 5).
 
