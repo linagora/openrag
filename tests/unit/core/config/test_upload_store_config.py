@@ -17,6 +17,10 @@ def test_s3_needs_a_bucket():
         UploadStoreConfig.model_validate({"type": "s3"})
 
 
+def test_the_bucket_is_used_stripped():
+    assert UploadStoreConfig.model_validate({"type": "s3", "s3": {"bucket": " uploads\n"}}).s3.bucket == "uploads"
+
+
 @pytest.mark.parametrize("field", ["endpoint_url", "region", "presign_endpoint_url"])
 def test_a_blank_endpoint_or_region_is_unset(field):
     assert getattr(UploadStoreConfig.model_validate({"s3": {field: "  "}}).s3, field) is None

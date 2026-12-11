@@ -227,6 +227,20 @@ so every node that runs them keeps it mounted. On Docker Compose, and wherever R
 the old pools stop with it. On a shared Ray cluster that outlives the release,
 kill the old `MarkerPool`, `DoclingPool`, `WhisperPool` and `WhisperActor`
 actors once no previous replica indexes, or they keep their GPU memory.
+From a node of the cluster:
+
+```python
+import ray
+
+ray.init(address="auto", namespace="openrag")
+for name in ("MarkerPool", "DoclingPool", "WhisperPool", "WhisperActor"):
+    try:
+        ray.kill(ray.get_actor(name))
+    except ValueError:  # not running on this cluster
+        pass
+```
+
+`POST /actors/{name}/restart` takes only the new names.
 
 A chat source no longer carries a `file_url` when `/static` would answer `404`
 for it: a file uploaded with `SAVE_UPLOADED_FILES=false`, before this release

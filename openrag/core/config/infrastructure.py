@@ -148,6 +148,12 @@ class S3StoreConfig(ConfigMixin):
     def _blank_is_unset(cls, value: object) -> object:
         return None if isinstance(value, str) and not value.strip() else value
 
+    @field_validator("bucket", mode="before")
+    @classmethod
+    def _bucket_is_stripped(cls, value: object) -> object:
+        # ``S3_BUCKET= uploads`` names the bucket ``uploads``: a space can't be in one.
+        return value.strip() if isinstance(value, str) else value
+
 
 class UploadStoreConfig(ConfigMixin):
     """Where uploaded files are kept: ``fs`` (``paths.data_dir``) or ``s3`` (a bucket)."""
