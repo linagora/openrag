@@ -1,0 +1,438 @@
+"""PDF conversions in this process, without Ray, for every PDF parser.
+
+``LocalPdfEngine`` converts in a fixed number of slots, each a single-process
+``spawn`` executor. A PDF is cut into page chunks, each converted in a slot's
+child process, and the chunks are joined back in page order. What differs
+between parsers is their ``PdfBackend``: what is prepared once in this process,
+what each child loads, how a chunk is converted, and how chunks are joined.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import threading
+import time
+from collections.abc import Callable, Hashable
+from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol
+
+import torch.multiprocessing as mp
+from core.utils.exceptions import ChunkTimeoutError, ParseTimeoutError
+from core.utils.logging import get_logger
+from core.utils.retry import caused_by, retry_with_backoff
+
+from . import pdf_runtime
+from .fair_slots import FairSlotQueue
+
+logger = get_logger()
+
+
+class PdfEngineClosed(RuntimeError):
+    """The engine was closed and converts nothing more."""
+
+
+@dataclass(frozen=True)
+class EngineSettings:
+    """How an engine converts, read from its parser's settings."""
+
+    slots: int
+    #: Pages per chunk; 0 or below converts a PDF in one piece.
+    chunk_size: int
+    #: Seconds a chunk may run in its child before the child is killed.
+    child_timeout: float
+    #: Seconds a whole PDF may take.
+    file_timeout: float
+    max_retries: int
+    retry_base_delay: float
+    #: Each child's memory ceiling; 0 means none.
+    memory_limit_mb: int
+    #: Chunks a child converts before it is replaced; ``None`` means never.
+    max_tasks_per_child: int | None
+
+
+class PdfBackend(Protocol):
+    """What a parser gives ``LocalPdfEngine``.
+
+    ``child_init`` and ``child_convert`` run in the children: they must be
+    module-level functions, importable without Ray. ``child_init`` is called as
+    ``child_init(prepared, memory_limit_mb, parent_pid)`` and must call
+    ``tie_to_parent(parent_pid)`` first. ``child_convert`` is called as
+    ``child_convert(file_path, *chunk_args(page_range, **options))`` and
+    returns a picklable chunk result; it raises ``MemoryError`` for the memory
+    ceiling. ``options`` are the keywords the engine's ``convert`` was given,
+    the same for every chunk of the file.
+    """
+
+    name: str
+    settings: EngineSettings
+    child_init: Callable[..., None]
+    child_convert: Callable[..., Any]
+
+    def prepare(self) -> Any:
+        """Loaded once in this process, on a thread, and handed to every child's ``child_init``."""
+        ...
+
+    def chunk_args(self, page_range: list[int] | None, **options: Any) -> tuple[Any, ...]:
+        """The arguments after the file path of ``child_convert`` for *page_range* (``None``: every page)."""
+        ...
+
+    def join(self, chunks: list[Any]) -> Any:
+        """The conversion of the PDF, from its chunks' results in page order."""
+        ...
+
+    def log_start(self) -> None:
+        """Log, once, what this parser converts with here and which settings it ignores."""
+        ...
+
+
+class LocalPdfEngine:
+    """A PDF conversion in this process, with a backend's children as its slots.
+
+    A chunk whose child may still be running when its call ends (a timeout, a
+    cancel, the memory ceiling) gets its slot's child killed, with everything
+    it started, and a new executor before the slot is used again. A child that
+    died on its own leaves a broken executor, rebuilt before the next chunk. A
+    rebuild that fails leaves the slot without an executor: the next chunk that
+    takes it tries again, and ``healthy`` is False until one succeeds.
+
+    The slots are shared between files as the Ray pool shares them
+    (``FairSlotQueue``, #1534): a small file waits about one chunk behind
+    large ones instead of behind every chunk queued before it.
+
+    Blocking work (preparing, starting a child, killing one, counting pages)
+    runs on the engine's own threads, never on the event loop. Those threads
+    live as long as the engine: a child dies with the thread that started it
+    (``tie_to_parent``).
+    """
+
+    def __init__(self, backend: PdfBackend, *, page_count: Callable[[str], int] = pdf_runtime.page_count) -> None:
+        self._backend = backend
+        self._settings = backend.settings
+        self._page_count = page_count
+        slots = self._settings.slots
+
+        # Enough threads for every slot to start or recycle a child at once,
+        # plus one for preparing and the page counts.
+        self._threads = ThreadPoolExecutor(max_workers=2 * slots + 1, thread_name_prefix=backend.name.lower())
+        self._executors: list[ProcessPoolExecutor | None] = [None] * slots
+        # Serializes a slot's submit with its rebuild and with close.
+        self._slot_locks = [threading.Lock() for _ in range(slots)]
+        self._failed_rebuilds: set[int] = set()
+        # Chunks submitted to each slot's current child, for max_tasks_per_child.
+        self._submitted = [0] * slots
+        # Per slot, a call that ends once its current child is initialized.
+        self._started_children: list[Future | None] = [None] * slots
+        self._prepared: Any = None
+        self._started = False
+        self._closed = False
+        # The one preparation every caller awaits, created on first use in the
+        # loop that converts.
+        self._preparing: asyncio.Task | None = None
+        self._free_slots: FairSlotQueue[int] | None = None
+        # One future per chunk admitted to a slot, done when its call ends: what
+        # close gives its grace to, including a chunk still being submitted.
+        self._admitted: set[asyncio.Future] = set()
+        self._recycles: set[asyncio.Task] = set()
+
+    @property
+    def healthy(self) -> bool:
+        """False once closed, or while a slot's last rebuild failed."""
+        return not self._closed and not self._failed_rebuilds
+
+    async def start(self) -> None:
+        """Prepare the backend (Marker loads its models here). Idempotent; the first conversion calls it otherwise.
+
+        Every caller awaits the same preparation, and a caller that is cancelled
+        or runs past its deadline leaves it running: its thread can't be
+        stopped, so the next caller waits for it rather than starting a second
+        load. A preparation that fails is tried again by the next caller.
+        """
+        if self._closed:
+            raise PdfEngineClosed(f"The {self._backend.name} engine is closed")
+        if self._started:
+            return
+        if self._preparing is None:
+            self._preparing = asyncio.create_task(self._prepare())
+        await asyncio.shield(self._preparing)
+        # Closed while preparing: its threads are shut down.
+        if self._closed:
+            raise PdfEngineClosed(f"The {self._backend.name} engine is closed")
+
+    async def _prepare(self) -> None:
+        try:
+            self._backend.log_start()
+            prepared = await asyncio.get_running_loop().run_in_executor(self._threads, self._backend.prepare)
+        except BaseException:
+            self._preparing = None
+            raise
+        self._prepared = prepared
+        self._free_slots = FairSlotQueue()
+        for slot in range(self._settings.slots):
+            self._free_slots.put_nowait(slot)
+        self._started = True
+
+    async def convert(self, file_path: str | os.PathLike[str], **options: Any) -> Any:
+        """The backend's conversion of the PDF at *file_path*; *options* go to its ``chunk_args``.
+
+        A ``PooledFile`` is read at its path: this engine runs in the process
+        that wrote it, and the parsers want a ``str`` (pypdfium2 and Marker
+        refuse anything else).
+
+        Raises ``ParseTimeoutError`` when the whole file runs past
+        ``file_timeout``, which counts the time its chunks waited for slots and
+        for the engine's first start, and
+        ``ChunkTimeoutError``, not retried, when a chunk runs past
+        ``child_timeout`` on its slot: that time is the file's own.
+
+        Errors name the file, never its path: they end up in the task's error.
+        """
+        file_path = os.fspath(file_path)
+        deadline = asyncio.timeout(self._settings.file_timeout)
+        try:
+            async with deadline:
+                await self.start()
+                return await self._convert(file_path, options)
+        except TimeoutError as exc:
+            if not deadline.expired():
+                raise
+            raise ParseTimeoutError(
+                f"{self._backend.name} conversion of {Path(file_path).name} ran past {self._settings.file_timeout}s"
+            ) from exc
+
+    async def close(self, grace: float) -> None:
+        """Convert nothing more: wait up to *grace* seconds for running chunks, then kill every child."""
+        self._closed = True
+        running = set(self._admitted)
+        if running:
+            await asyncio.wait(running, timeout=grace)
+        await asyncio.get_running_loop().run_in_executor(self._threads, self._kill_every_child)
+        self._threads.shutdown(wait=False, cancel_futures=True)
+
+    # ----- a file -----
+
+    async def _convert(self, file_path: str, options: dict[str, Any]) -> Any:
+        loop = asyncio.get_running_loop()
+        total_pages = await loop.run_in_executor(self._threads, self._page_count, file_path)
+        pages = pdf_runtime.capped_page_count(total_pages)
+        if pages < total_pages:
+            logger.warning(f"PDF has {total_pages} pages; processing only the first {pages} (max page cap)")
+        chunks = pdf_runtime.plan_chunks(total_pages, self._settings.chunk_size)
+        # One owner per conversion, not per path: the same file converted twice
+        # at once is two files to share slots between.
+        owner = object()
+
+        if len(chunks) == 1:
+            page_range, label = chunks[0]
+            return self._backend.join([await self._process_chunk(file_path, page_range, label, pages, options, owner)])
+
+        logger.info(f"Splitting {pages}-page PDF into {len(chunks)} chunks of ~{self._settings.chunk_size} pages")
+        tasks = [
+            asyncio.create_task(self._process_chunk(file_path, page_range, label, len(page_range), options, owner))
+            for page_range, label in chunks
+        ]
+        try:
+            results = await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        return self._backend.join(results)
+
+    async def _process_chunk(
+        self,
+        file_path: str,
+        page_range: list[int] | None,
+        label: str,
+        pages: int,
+        options: dict[str, Any],
+        owner: Hashable,
+    ) -> Any:
+        name = self._backend.name
+        try:
+            return await retry_with_backoff(
+                lambda _attempt: self._convert_chunk(file_path, page_range, label, pages, options, owner),
+                max_retries=self._settings.max_retries,
+                base_delay=self._settings.retry_base_delay,
+                task_description=f"{name} PDF {label} ({Path(file_path).name})",
+                # A chunk over the memory ceiling is over it again every time,
+                # and one past its child's limit took that time on its own slot.
+                no_retry=(MemoryError, ChunkTimeoutError, PdfEngineClosed),
+            )
+        except Exception as exc:
+            if isinstance(exc, PdfEngineClosed) or not caused_by(exc, MemoryError):
+                raise
+            raise MemoryError(f"{name} parse of {label} ran out of memory") from exc
+
+    # ----- a chunk on a slot -----
+
+    async def _convert_chunk(
+        self,
+        file_path: str,
+        page_range: list[int] | None,
+        label: str,
+        pages: int,
+        options: dict[str, Any],
+        owner: Hashable,
+    ) -> Any:
+        name = self._backend.name
+        slot = await self._free_slots.get(owner)
+        recycle = False
+        # Registered before the closed check, with no await between them: a
+        # close either refuses this chunk or waits for it.
+        ended = asyncio.get_running_loop().create_future()
+        self._admitted.add(ended)
+        try:
+            if self._closed:
+                raise PdfEngineClosed(f"The {name} engine is closed")
+            args = self._backend.chunk_args(page_range, **options)
+            ready, submitted = await asyncio.get_running_loop().run_in_executor(
+                self._threads, self._submit, slot, file_path, args
+            )
+            child = asyncio.wrap_future(submitted)
+            started_child = asyncio.wrap_future(ready)
+            started_child.add_done_callback(_retrieve_outcome)
+            # asyncio.wait never cancels the child's future: a timeout or a
+            # cancelled caller leaves it to the recycle below.
+            try:
+                # A new child runs its initializer first, and Docling loads its
+                # models there, one child at a time: that isn't the chunk's time.
+                # The file's deadline still bounds it.
+                await asyncio.wait({started_child})
+                started = time.monotonic()
+                done, _ = await asyncio.wait({child}, timeout=self._settings.child_timeout)
+            except asyncio.CancelledError:
+                child.add_done_callback(_retrieve_outcome)
+                raise
+            if child not in done:
+                child.add_done_callback(_retrieve_outcome)
+                raise ChunkTimeoutError(
+                    f"{name} chunk {label} of {Path(file_path).name} ran past {self._settings.child_timeout}s"
+                )
+            result = child.result()
+            logger.info(
+                "PDF chunk converted",
+                parser=name,
+                path=file_path,
+                chunk=label,
+                pages=pages,
+                seconds=round(time.monotonic() - started, 2),
+            )
+            return result
+        except (TimeoutError, asyncio.CancelledError):
+            recycle = True
+            raise
+        except Exception as exc:
+            # The memory ceiling raises in the child and leaves it alive, with a
+            # heap that need not shrink back below the limit: the next chunk on
+            # it would fail for a reason that is not its own.
+            if caused_by(exc, MemoryError):
+                recycle = True
+            if self._closed and not isinstance(exc, PdfEngineClosed):
+                raise PdfEngineClosed(f"The {name} engine was closed during the conversion") from exc
+            raise
+        finally:
+            self._admitted.discard(ended)
+            ended.set_result(None)
+            if recycle:
+                self._recycle_later(slot)
+            else:
+                self._free_slots.put_nowait(slot)
+
+    def _submit(self, slot: int, file_path: str, args: tuple[Any, ...]) -> tuple[Future, Future]:
+        """Submit a chunk to the slot's child: ``(started, chunk)``, where *started* ends once the child is initialized."""
+        with self._slot_locks[slot]:
+            if self._closed:
+                raise PdfEngineClosed(f"The {self._backend.name} engine is closed")
+            executor = self._executors[slot]
+            limit = self._settings.max_tasks_per_child
+            # The child is replaced here once it has run its chunks, not by
+            # ProcessPoolExecutor(max_tasks_per_child=...): that spawns the next
+            # child on the executor's own thread, which dies without marking the
+            # executor broken when the spawn fails. Here the failure raises.
+            spent = limit is not None and limit > 0 and self._submitted[slot] >= limit
+            if executor is None or getattr(executor, "_broken", False) or spent:
+                executor = self._replace_executor(slot)
+            try:
+                submitted = executor.submit(self._backend.child_convert, file_path, *args)
+            except Exception:
+                # submit() queues the chunk before it starts the child: a child
+                # that can't start leaves it queued for whichever child starts
+                # next. A fresh executor drops it.
+                self._kill_slot(slot)
+                raise
+            self._submitted[slot] += 1
+            return self._started_children[slot], submitted
+
+    def _recycle_later(self, slot: int) -> None:
+        task = asyncio.get_running_loop().create_task(self._recycle(slot))
+        self._recycles.add(task)
+        task.add_done_callback(self._recycles.discard)
+
+    async def _recycle(self, slot: int) -> None:
+        """Kill the slot's child and build its executor, then free the slot."""
+        name = self._backend.name
+        logger.warning(f"{name} slot {slot} did not end cleanly; killing its child before reuse")
+        try:
+            await asyncio.get_running_loop().run_in_executor(self._threads, self._rebuild, slot)
+        except Exception:
+            # Once closed, the threads are shut down and close killed every child.
+            if not self._closed:
+                logger.exception(f"Could not rebuild {name} slot {slot}; its next chunk tries again")
+        finally:
+            self._free_slots.put_nowait(slot)
+
+    def _rebuild(self, slot: int) -> None:
+        with self._slot_locks[slot]:
+            if self._closed:
+                self._kill_slot(slot)
+                return
+            self._replace_executor(slot)
+
+    def _replace_executor(self, slot: int) -> ProcessPoolExecutor:
+        """Kill the slot's child, if any, and give the slot a new executor. Hold the slot's lock."""
+        self._kill_slot(slot)
+        try:
+            executor = self._new_executor()
+            self._executors[slot] = executor
+            # Starts the child now: its initializer runs before this call, so the
+            # call ends when the child is ready for chunks.
+            self._started_children[slot] = executor.submit(os.getpid)
+        except Exception:
+            self._kill_slot(slot)
+            self._failed_rebuilds.add(slot)
+            raise
+        self._submitted[slot] = 0
+        self._failed_rebuilds.discard(slot)
+        return executor
+
+    def _new_executor(self) -> ProcessPoolExecutor:
+        return ProcessPoolExecutor(
+            max_workers=1,
+            initializer=self._backend.child_init,
+            initargs=(self._prepared, self._settings.memory_limit_mb, os.getpid()),
+            mp_context=mp.get_context("spawn"),
+        )
+
+    def _kill_slot(self, slot: int) -> None:
+        """Kill the slot's child and everything it started. Hold the slot's lock."""
+        executor = self._executors[slot]
+        self._executors[slot] = None
+        pdf_runtime.force_kill_executor(executor, logger)
+
+    def _kill_every_child(self) -> None:
+        for slot in range(self._settings.slots):
+            with self._slot_locks[slot]:
+                self._kill_slot(slot)
+
+
+def _retrieve_outcome(child: asyncio.Future) -> None:
+    """Read the outcome of a child nobody waits for, so its error isn't reported as never retrieved."""
+    if not child.cancelled():
+        child.exception()
+
+
+__all__ = ["EngineSettings", "LocalPdfEngine", "PdfBackend", "PdfEngineClosed"]
