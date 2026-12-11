@@ -236,6 +236,17 @@ async def test_load_document_carries_the_uploads_own_path(tmp_path: Path) -> Non
     # The extension has to survive, or as_temporary_file rejects the path as a
     # suffix mismatch and silently falls back to writing the bytes out again.
     assert Path(doc.source_path).suffix == ".pdf"
+    assert doc.object_key is None
+
+
+@pytest.mark.asyncio
+async def test_load_document_carries_the_key_a_parser_pool_reads(tmp_path: Path) -> None:
+    p = tmp_path / "copy.pdf"
+    p.write_bytes(b"%PDF-1.4")
+
+    doc = await _load_document(str(p), {"file_id": "fid-1"}, "tenant-a", object_key="originals/x.pdf")
+
+    assert doc.pooled_file(doc.source_path).key == "originals/x.pdf"
 
 
 @pytest.mark.asyncio
@@ -393,6 +404,7 @@ class _ReadingPipeline:
         self.source_path = document.source_path
         self.content = Path(document.source_path).read_bytes()
         self.raw_bytes = document.raw_bytes
+        self.pooled = document.pooled_file(document.source_path)
         if self.error is not None:
             raise self.error
         row["stored_count"] = 1
@@ -418,6 +430,8 @@ async def test_process_file_reads_the_upload_through_its_store_for_the_whole_run
     assert pipeline.content == pipeline.raw_bytes == b"%PDF-1.4 body"
     assert pipeline.source_path != source and pipeline.source_path.endswith(".pdf")
     assert not Path(pipeline.source_path).exists()
+    # A parser pool on another node is handed the key, and reads the object there.
+    assert pipeline.pooled.key == memory_object_store.key_for_source(source)
 
 
 @pytest.mark.asyncio

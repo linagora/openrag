@@ -269,3 +269,65 @@ def test_sources_go_to_the_wrapped_store(store):
     key = original()
     assert store.source_for(key) == store.inner.source_for(key)
     assert store.key_for_source(store.source_for(key)) == key
+
+
+class _CopiedStore(FsObjectStore):
+    """A store that names an object by a second source, as S3 names one copied from ``data_dir``."""
+
+    def __init__(self, root) -> None:
+        super().__init__(root)
+        self.signed: list[dict] = []
+
+    def sources_for(self, key: str) -> list[str]:
+        return [*super().sources_for(key), f"/old/data/{key}"]
+
+    async def presign_get(self, key, ttl_seconds, *, content_type=None, content_disposition=None):
+        self.signed.append({"key": key, "ttl": ttl_seconds, "type": content_type, "disposition": content_disposition})
+        return "https://signed.example/object"
+
+
+def test_every_source_of_the_wrapped_store_is_named(tmp_path, recorded):
+    """The cleaner spares an object a keyless row names by its old path only if the wrapper names it too."""
+    inner = _CopiedStore(tmp_path / "data")
+    key = original()
+
+    assert InstrumentedObjectStore(inner, "fs").sources_for(key) == [inner.source_for(key), f"/old/data/{key}"]
+
+
+async def test_a_signed_url_keeps_the_type_and_disposition(tmp_path, recorded):
+    inner = _CopiedStore(tmp_path / "data")
+    key = original()
+
+    url = await InstrumentedObjectStore(inner, "fs").presign_get(
+        key, 900, content_type="application/pdf", content_disposition='attachment; filename="report.pdf"'
+    )
+
+    assert url == "https://signed.example/object"
+    assert inner.signed == [
+        {"key": key, "ttl": 900, "type": "application/pdf", "disposition": 'attachment; filename="report.pdf"'}
+    ]
+    assert recorded.outcomes("presign_get") == ["success"]
+
+
+async def test_a_listing_is_one_call(store, recorded):
+    key = original()
+    await store.put_bytes(key, b"x")
+
+    assert [item.key async for item in store.list_objects("originals")] == [key]
+    with pytest.raises(ValueError):
+        async for _ in store.list_objects("other"):
+            pass
+
+    assert recorded.outcomes("list_objects") == ["success", "invalid"]
+
+
+async def test_a_listing_left_early_is_a_success(store, recorded):
+    for _ in range(2):
+        await store.put_bytes(original(), b"x")
+
+    # Closed, as a caller that stops early closes it.
+    async with contextlib.aclosing(store.list_objects("originals")) as listing:
+        async for _ in listing:
+            break
+
+    assert recorded.outcomes("list_objects") == ["success"]

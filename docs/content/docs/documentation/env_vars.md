@@ -358,6 +358,27 @@ Milvus stores its data in an S3-compatible object store, [SILO](/openrag/documen
 The separate getting-started stack under `infra/quick_start/` names these credentials `MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD` instead (also required, no default).
 :::
 
+### Upload Store
+
+Where uploaded files are kept: on the filesystem under `DATA_DIR` (the default), or in a bucket of any S3-compatible store (AWS S3, SILO/MinIO, Ceph, Garage, …). The API, the indexing workers and the MCP server must use the same store. The S3 credentials come from the environment only, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (or the node's role): never from these variables or a request.
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| `UPLOAD_STORE` | `str` | `fs` | `fs`: files under `DATA_DIR`. `s3`: files in the bucket `S3_BUCKET`, under the same keys (`originals/…`, `uploads/…`, `tmp/…`), and a new upload's catalog `source` is its key. A row recorded under `DATA_DIR` before still names its file, under `legacy/<its path under DATA_DIR>` or, for a file in the 2.4.0 layout, the same key: an install that already holds files copies them to the bucket under those keys before it switches. |
+| `S3_BUCKET` | `str` | — | The bucket. Required with `UPLOAD_STORE=s3`; OpenRAG doesn't create it. |
+| `S3_ENDPOINT_URL` | `str` | AWS | The store's endpoint, e.g. `http://silo:9000`. Unset for AWS S3. |
+| `S3_REGION` | `str` | — | The bucket's region, when the store needs one. |
+| `S3_ADDRESSING_STYLE` | `str` | `auto` | `path` for a store that serves no bucket subdomains, `virtual`, or `auto` to let the client choose. |
+| `S3_MAX_POOL_CONNECTIONS` | `int` | `10` | Connections per process, and the threads its calls run in. |
+| `S3_CONNECT_TIMEOUT` / `S3_READ_TIMEOUT` | `float` | `5` / `60` | Seconds, per request. Failed requests are retried with the client's adaptive mode, `S3_MAX_ATTEMPTS` attempts in all (default `5`). |
+| `S3_PART_SIZE_MB` | `int` | `8` | Multipart part size, at least 5. An upload up to this size is sent in one request; a larger one is sent in parts as it arrives, one part held in memory at a time (parts grow past the first 1,000, to fit S3's 10,000). |
+| `S3_TEMP_DIR` | `str` | system | Where local copies of files being parsed wait. Size it for the largest accepted upload times the files parsed at once in a process, for the indexing workers and the parser pools, and for the API, which takes a copy to check that an uploaded PDF opens, for `extractText` and for MCP's `index_url`. The API also spools request bodies, before they reach the store, to the system's temporary directory (`TMPDIR`), not to this one. A directory a crashed process left behind is removed by the next process that starts. |
+| `S3_PRESIGN_DOWNLOADS` | `bool` | `false` | `true`: a source download (`/static/…`, the chat sources' `file_url`) answers with a redirect to a signed URL of the object, so the bytes don't go through the API and the store answers the range requests. The browser must reach the store's endpoint, and the bucket's CORS must allow the app's origin (`GET` with a `Range` header, exposing `Content-Range`, `Content-Length` and `Accept-Ranges`): Chainlit's PDF viewer fetches the file from script. `false`: the API streams the file, as with `UPLOAD_STORE=fs`. |
+| `S3_PRESIGN_TTL_SECONDS` | `int` | `900` | How long a signed URL reads the file, at most 7 days. A media player seeking after that gets a 403 from the store until the source is reopened. |
+| `S3_PRESIGN_ENDPOINT_URL` | `str` | `S3_ENDPOINT_URL` | The endpoint signed URLs name, when browsers reach the store at another address than the API (`https://files.example.com` for `http://silo:9000`). |
+
+The credentials need `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:ListBucket` (the orphan script lists the bucket, and a missing object is told apart from a forbidden one), `s3:AbortMultipartUpload` (a failed upload removes its parts) and, for a copy, `s3:GetObject` on the source. Set two lifecycle rules on the bucket: abort incomplete multipart uploads after a day (an upload whose process died before it could abort leaves parts that are billed and never listed), and expire `tmp/` after a few days as a safety net. Don't expire `uploads/`: with `SAVE_UPLOADED_FILES=false` a queued job reads its upload there until it settles, however long the workers are down; `scripts/find_orphan_originals.py` lists the ones no file references.
+
 ### Compose Storage Volumes
 
 The main Docker Compose stack keeps the historical host-path defaults. Set these variables when you want to move state elsewhere, including Docker named volumes.
