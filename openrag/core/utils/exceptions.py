@@ -316,6 +316,19 @@ class FileFenceLostError(ConflictError):
         )
 
 
+class IndexingCancelledError(ConflictError):
+    """The run of an indexing task stopped before a stage because its task was cancelled.
+
+    A queue worker asks the pipeline to stop when its job's cancel is
+    requested; the pipeline raises this before its next stage, and the run's
+    failure path removes what it stored. The task state ends the job
+    ``CANCELLED``, without a callback.
+    """
+
+    def __init__(self, stage: str, **kwargs):
+        super().__init__(f"Indexing was cancelled before its {stage} stage.", code="INDEXING_CANCELLED", **kwargs)
+
+
 # ---------------------------------------------------------------------------
 # Quota
 # ---------------------------------------------------------------------------

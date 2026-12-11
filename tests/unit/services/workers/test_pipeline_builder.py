@@ -2363,3 +2363,64 @@ async def test_a_window_that_shrinks_during_the_embed_measures_chunks_with_no_st
             await pipeline.run(row)
         assert exc_info.value.code == "EMBEDDER_WINDOW_SHRANK"
         assert pipeline.vector_store.calls == []
+
+
+# --- Stopping at a stage boundary (a queue job's cancel) ------------------------
+
+
+class _StopAfter:
+    """Answers True once ``calls`` stages have been allowed to start."""
+
+    def __init__(self, calls: int) -> None:
+        self.allowed = calls
+        self.asked = 0
+
+    def __call__(self) -> bool:
+        self.asked += 1
+        return self.asked > self.allowed
+
+
+def _stoppable_pipeline():
+    document = Document(filename="note.txt", text="hello", partition="tenant-a")
+    processed = ProcessedDocument(document_id=document.id, text_blocks=[TextBlock(text="hello")])
+    parser = FakeParser(processed)
+    chunker = FakeChunker([Chunk(id="c1", text="hello", partition="tenant-a")])
+    embedder = FakeEmbedder([[1.0, 0.0]])
+    vector_store = FakeVectorStore()
+    pipeline = build_indexing_pipeline(parser=parser, chunker=chunker, embedder=embedder, vector_store=vector_store)
+    return pipeline, {"document": document, "partition": "tenant-a"}, parser, embedder, vector_store
+
+
+@pytest.mark.asyncio
+async def test_a_stop_requested_before_the_first_stage_runs_nothing():
+    from core.utils.exceptions import IndexingCancelledError
+
+    pipeline, row, parser, embedder, vector_store = _stoppable_pipeline()
+
+    with pytest.raises(IndexingCancelledError, match="before its parse stage"):
+        await pipeline.run(row, stop_requested=lambda: True)
+
+    assert parser.calls == [] and embedder.calls == [] and vector_store.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_stop_requested_mid_run_lets_the_started_stage_finish_and_starts_no_other():
+    from core.utils.exceptions import IndexingCancelledError
+
+    pipeline, row, parser, embedder, vector_store = _stoppable_pipeline()
+    stop = _StopAfter(calls=2)  # parse and chunk start; embed doesn't
+
+    with pytest.raises(IndexingCancelledError, match="before its embed stage"):
+        await pipeline.run(row, stop_requested=stop)
+
+    assert len(parser.calls) == 1
+    assert embedder.calls == [] and vector_store.calls == []
+
+
+@pytest.mark.asyncio
+async def test_without_a_stop_request_the_run_is_unchanged():
+    pipeline, row, _, embedder, vector_store = _stoppable_pipeline()
+
+    await pipeline.run(row, stop_requested=lambda: False)
+
+    assert row["stage"] == "stored" and len(vector_store.calls) == 1 and len(embedder.calls) == 1

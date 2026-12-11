@@ -13,7 +13,7 @@ from core.models.document import ProcessedDocument
 from core.observability.metric_specs import STAGE_VALUES
 from core.observability.ray_metrics import observe_stage_duration, record_parse_completion, seed_parse_watchdog
 from core.utils.logging import get_logger
-from services.workers.stages._common import run_with_optional_timeout, scrub_credentials
+from services.workers.stages._common import raise_if_stop_requested, run_with_optional_timeout, scrub_credentials
 from services.workers.stages.store import INDEXING_TASK_ID_METADATA_KEY, attempt_vector_filter
 from services.workers.stages.topic_tag import topic_tag_stage
 
@@ -135,6 +135,7 @@ async def run_tabular_batches(
     stage_tracker=None,
     topic_tagger=None,
     max_topic_tags=7,
+    stop_requested=None,
 ):
     document = row["document"]
     tabular_format = parser.tabular_format
@@ -166,6 +167,7 @@ async def run_tabular_batches(
         try:
             while True:
                 child = None
+                raise_if_stop_requested(stop_requested, "parse")
                 row["stage"] = "parsing"
                 _safe_tracking_call(stage_tracker, "start_stage", "parse", STAGE_VALUES.index("parse"))
                 try:
@@ -220,6 +222,7 @@ async def run_tabular_batches(
                     chunk_offset=chunk_offset,
                     indexed_at=indexed_at,
                     context=batch_context,
+                    stop_requested=stop_requested,
                 )
                 if topic_sample is not None:
                     topic_sample.add(child.get("chunks") or [])
@@ -246,6 +249,7 @@ async def run_tabular_batches(
         if topic_sample is not None:
             # The stage expects chunks, but only bounded text copies survive
             # here. Never retain the batches or their embedding vectors.
+            raise_if_stop_requested(stop_requested, "topic_tag")
             row["chunks"] = topic_sample.chunks
             row["stage"] = "topic_tagging"
             _safe_tracking_call(stage_tracker, "start_stage", "topic_tag", STAGE_VALUES.index("topic_tag"))

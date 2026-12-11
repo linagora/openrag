@@ -26,7 +26,7 @@ from core.utils.object_keys import markdown_sidecar_key
 from core.vector_stores.vector_store import VectorStore
 from core.vlm.vlm import VLM
 from services.workers.embedder_provenance import embedder_provenance
-from services.workers.stages._common import run_with_optional_timeout
+from services.workers.stages._common import raise_if_stop_requested, run_with_optional_timeout
 from services.workers.stages.caption import caption_stage, drop_uncaptioned_image_refs
 from services.workers.stages.chunk import chunk_stage
 from services.workers.stages.contextualize import contextualize_stage
@@ -169,8 +169,13 @@ class IndexingPipeline:
         _skip_topic_tagging: bool = False,
         _skip_contextualization: bool = False,
         _batch_context: BatchIndexingContext | None = None,
+        stop_requested: Callable[[], bool] | None = None,
     ) -> MutableMapping[str, Any]:
         """Run a single row through parse, optional enrichments, embed, and store.
+
+        ``stop_requested`` is asked before each stage; once it answers True the
+        run raises :class:`~core.utils.exceptions.IndexingCancelledError`
+        instead of starting the stage. A stage that has started runs to its end.
 
         Each stage is timed and a single structured line is logged per file
         (``ms_parse``, ``ms_chunk``, ``ms_embed``, …), so a slow backend or
@@ -258,6 +263,7 @@ class IndexingPipeline:
                 concrete_parser,
                 batch_context=batch_context,
                 stage_tracker=stage_tracker,
+                stop_requested=stop_requested,
                 topic_tagger=topic_tagger,
                 max_topic_tags=config.max_topic_tags if config is not None else 7,
             )
@@ -265,6 +271,11 @@ class IndexingPipeline:
         timings: dict[str, float] = {}
 
         async def _timed(name: str, coro: Any, *, degradable: bool = False) -> None:
+            try:
+                raise_if_stop_requested(stop_requested, name)
+            except BaseException:
+                coro.close()  # the stage never starts
+                raise
             start = time.perf_counter()
             stage_rank = STAGE_VALUES.index(name)
             _safe_tracking_call(stage_tracker, "start_stage", name, stage_rank)
@@ -526,6 +537,7 @@ class IndexingPipeline:
         chunk_offset: int,
         indexed_at: datetime,
         context: BatchIndexingContext,
+        stop_requested: Callable[[], bool] | None = None,
     ) -> MutableMapping[str, Any]:
         """Index one already-parsed CSV batch through the normal stages.
 
@@ -541,6 +553,7 @@ class IndexingPipeline:
             _skip_topic_tagging=True,
             _skip_contextualization=True,
             _batch_context=context,
+            stop_requested=stop_requested,
         )
 
     async def existing_chunk_ids(self, row: MutableMapping[str, Any]) -> list[str]:
@@ -750,6 +763,14 @@ class IndexingPipeline:
         ):
             return self.chunker_factory(self.default_chunking, window)
         return self.chunker
+
+    async def check_embedder(self, embedder_name: str | None) -> None:
+        """Embed one short text through the embedder a file of ``embedder_name`` would use.
+
+        Raises what the embedder raises: a connection error or a timeout when
+        its service is down.
+        """
+        await self._select_embedder({"embedder_name": embedder_name}).embed(["health check"])
 
     def _select_embedder(self, row: MutableMapping[str, Any]) -> Embedder:
         embedder_name = row.get("embedder_name")

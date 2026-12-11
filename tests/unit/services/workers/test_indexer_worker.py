@@ -3122,3 +3122,23 @@ async def test_both_adapters_run_the_pipeline_the_same_way(
     assert counted.runs == runs
     assert len(docs.add_calls) == (1 if outcome == "completed" else 0)
     assert callbacks.statuses == statuses
+
+
+@pytest.mark.asyncio
+async def test_a_stop_requested_ends_the_run_through_the_task_state_without_a_callback(tmp_path, callbacks) -> None:
+    """The cancel of a running queue job: the pipeline stops, fail_job ends it CANCELLED, nothing is sent."""
+    jobs = _QueueJobs(failed="cancelled")
+    docs = FakeDocumentRepo()
+    worker = IndexerWorker(
+        pipeline=_indexing_pipeline(), task_state=JobsTaskState(jobs, lease_seconds=90), document_repo=docs
+    )
+
+    from core.utils.exceptions import IndexingCancelledError
+
+    with pytest.raises(IndexingCancelledError):
+        await _run_queue_attempt(worker, tmp_path, stop_requested=lambda: True)
+
+    [(_, failed)] = [call for call in jobs.calls if call[0] == "fail_job"]
+    assert failed["error_reason"].startswith("IndexingCancelledError")
+    assert docs.add_calls == []
+    assert callbacks.statuses == []
