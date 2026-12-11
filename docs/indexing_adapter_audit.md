@@ -37,6 +37,10 @@ driver's error as `__cause__`.
   (`transient`), since it is the server's `statement_timeout` seen from the client; and the
   `OSError("Multiple exceptions: ...")` asyncio raises, with no `errno`, when every address
   of a host refuses asyncpg's connection, as `PostgresUnavailableError`.
+- **A session dropped while idle** between two commands raises asyncpg's
+  `InterfaceError("... connection is closed")` with nothing behind it. It is
+  `PostgresUnavailableError`, told apart from the `InterfaceError`s that are bugs (`pool is
+  closed`) by asyncpg's fixed text, the class being the same.
 - **Milvus writes fail fast on request.** `MilvusVectorStore(retry_on_rate_limit=False)`
   sends every batch write with pymilvus's rate-limit retry off, so a refused write raises
   `VDBUnavailableError` at once instead of after `VDB_TIMEOUT`. The Ray path keeps the

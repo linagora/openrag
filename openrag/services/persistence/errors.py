@@ -92,6 +92,15 @@ def translate_postgres_error(exc: BaseException) -> BaseException | None:
         inner = exc.__cause__ or exc.__context__
         if isinstance(inner, (*_UNAVAILABLE, PostgresUnavailableError)):
             return PostgresUnavailableError(f"Postgres is unavailable ({type(inner).__name__})")
+        # A session the server dropped while it sat idle between two commands:
+        # asyncpg raises this with nothing behind it, from its closed-state
+        # checks ("connection is closed", "cannot perform operation:
+        # connection is closed", "cannot call ...: the underlying connection
+        # is closed"). Its class is the generic one; its text is fixed, and
+        # sets it apart from the other InterfaceErrors ("pool is closed", "a
+        # connection is already acquired"), which are bugs, left as they are.
+        if inner is None and str(exc).endswith("connection is closed"):
+            return PostgresUnavailableError("Postgres is unavailable (the session's connection is closed)")
         return None
     if _command_timeout(exc):
         return PostgresError("Postgres did not answer within the command timeout")

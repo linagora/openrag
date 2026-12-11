@@ -129,3 +129,25 @@ async def test_a_database_that_refuses_on_every_address_requeues_the_job_uncharg
     assert outcome == "requeued"
     row = await postgres_store.pool.fetchrow("SELECT status, failures, error_code FROM jobs WHERE id = $1", job.id)
     assert (row["status"], row["failures"], row["error_code"]) == ("QUEUED", 0, "dependency_unavailable")
+
+
+async def test_a_session_dropped_while_idle_between_two_commands_is_an_outage(postgres_store):
+    """Review of #1574: a held session (a cleanup's, say) the server dropped between two commands."""
+    dsn = urllib.parse.urlparse(_admin_dsn())._replace(path=f"/{_TEST_DB_NAME}").geturl()
+    held = await asyncpg.connect(dsn)
+    try:
+        await held.fetchval("SELECT 1")
+        await postgres_store.pool.execute("SELECT pg_terminate_backend($1)", held.get_server_pid())
+        await asyncio.sleep(0.3)
+
+        @_translating
+        async def next_command():
+            async with held.transaction():
+                return await held.fetchval("SELECT 1")
+
+        with pytest.raises(PostgresUnavailableError) as raised:
+            await next_command()
+        assert isinstance(raised.value.__cause__, asyncpg.exceptions.InterfaceError)
+        assert classify_failure(raised.value).error_code == "dependency_unavailable"
+    finally:
+        await held.close()

@@ -254,3 +254,24 @@ def test_a_connection_every_address_refused_is_unavailable():
     assert (
         translate_postgres_error(_raised_in("/venv/asyncpg/connect_utils.py", FileNotFoundError(2, "passfile"))) is None
     )
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "connection is closed",
+        "cannot perform operation: connection is closed",
+        "cannot call Connection.fetch(): the underlying connection is closed",
+    ],
+)
+def test_a_session_found_closed_between_two_commands_is_unavailable(message):
+    """Review of #1574: asyncpg's closed-state check raises InterfaceError with nothing behind it."""
+    translated = translate_postgres_error(asyncpg.exceptions.InterfaceError(message))
+
+    assert type(translated) is PostgresUnavailableError
+    assert classify_failure(translated).error_code == "dependency_unavailable"
+
+
+@pytest.mark.parametrize("message", ["pool is closed", "cannot perform operation: another operation is in progress"])
+def test_an_interface_error_that_is_a_bug_goes_through(message):
+    assert translate_postgres_error(asyncpg.exceptions.InterfaceError(message)) is None
