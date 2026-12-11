@@ -20,7 +20,6 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import torch.multiprocessing as mp
-from core.indexing.pdf_page_cap import pdf_page_cap
 from core.utils.exceptions import ChunkTimeoutError, ParseTimeoutError
 from core.utils.logging import get_logger
 from core.utils.retry import caused_by, retry_with_backoff
@@ -210,11 +209,9 @@ class LocalPdfEngine:
     async def _convert(self, file_path: str, options: dict[str, Any]) -> Any:
         loop = asyncio.get_running_loop()
         total_pages = await loop.run_in_executor(self._threads, self._page_count, file_path)
-        cap = pdf_page_cap()
-        capped = cap is not None and total_pages > cap
-        if capped:
-            logger.warning(f"PDF has {total_pages} pages; processing only the first {cap} (max page cap)")
-        pages = cap if capped else total_pages
+        pages = pdf_runtime.capped_page_count(total_pages)
+        if pages < total_pages:
+            logger.warning(f"PDF has {total_pages} pages; processing only the first {pages} (max page cap)")
         chunks = pdf_runtime.plan_chunks(total_pages, self._settings.chunk_size)
         # One owner per conversion, not per path: the same file converted twice
         # at once is two files to share slots between.
