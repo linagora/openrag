@@ -1237,3 +1237,60 @@ class TestOriginalsCleanerWiring:
         assert c.workspace_service._originals_cleaner is None
         assert c.partition_service._originals_cleaner is None
         assert self._dispatcher_kwargs(c, monkeypatch)["originals_cleaner"] is None
+
+
+class TestIndexingRuntimeFromTheContainer:
+    """A queue worker indexes through the API's container, without Ray (IDX_03, "The worker")."""
+
+    @pytest.fixture(autouse=True)
+    def _restore_ray_semaphores(self, monkeypatch):
+        import services.inference.runtime as inference_runtime
+
+        monkeypatch.setattr(inference_runtime, "_process_local_semaphores", None)
+
+    def test_it_uses_the_containers_settings_stores_and_services(self):
+        from di.indexing_runtime import create_indexing_runtime
+
+        c = ServiceContainer(_settings())
+
+        runtime = create_indexing_runtime(c)
+
+        assert runtime._cfg is c.config
+        assert runtime._catalog_store is c.catalog_store
+        assert runtime._vector_store is c.vector_store
+        assert runtime._upload_store is c.upload_store
+        assert runtime._model_endpoint_service is c.model_endpoint_service
+        assert runtime._get_prompt_service() is c.prompt_service
+
+    def test_its_worker_writes_through_the_containers_repositories(self):
+        from core.ports.task_state import TaskStatePort
+        from di.indexing_runtime import create_indexing_runtime
+
+        c = ServiceContainer(_settings())
+
+        from unittest.mock import MagicMock
+
+        worker = create_indexing_runtime(c).build_worker(MagicMock(spec=TaskStatePort), max_active_tasks=2)
+
+        assert worker._document_repo is c.document_repo
+        assert worker._job_repo is c.job_repo
+        assert worker._file_fence_repo is c.catalog_store.file_fence_repo
+        assert worker._vector_store is c.vector_store
+        assert worker._upload_store is c.upload_store
+
+    def test_it_calls_no_ray_and_bounds_inference_per_process(self, monkeypatch):
+        import asyncio
+
+        import ray
+        import services.inference.runtime as inference_runtime
+        from di.indexing_runtime import create_indexing_runtime
+
+        def no_ray(*_args, **_kwargs):
+            raise AssertionError("the runtime of a process without Ray called Ray")
+
+        for name in ("init", "get_actor", "get", "put"):
+            monkeypatch.setattr(ray, name, no_ray)
+
+        create_indexing_runtime(ServiceContainer(_settings()))
+
+        assert isinstance(inference_runtime.get_llm_semaphore(), asyncio.Semaphore)

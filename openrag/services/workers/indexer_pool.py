@@ -19,6 +19,7 @@ from core.models.catalog import (
 )
 from core.observability.file_fence_metrics import record_file_fence_renewal_failure, start_file_fence_series
 from core.observability.inference_metrics import DEFAULT_PROVIDER, set_provider_name
+from core.ports.object_store import ObjectStore
 from core.ports.task_state import TaskStatePort
 from core.utils.error_summary import failure_reason_from_exception
 from core.utils.exceptions import ConfigError, NotFoundError
@@ -152,7 +153,7 @@ def _catalog_rdb_config(settings: Settings) -> Any:
 
 
 class IndexingRuntime:
-    """What indexing a file needs besides its task state, built from the settings, without Ray.
+    """What indexing a file needs besides its task state, without Ray.
 
     The Ray path's worker actor (:class:`IndexerWorkerActor`) and the queue
     worker both run files through it: the pipeline and the repositories, the
@@ -160,9 +161,26 @@ class IndexingRuntime:
     prompts, the workspace attachment and the upload's settlement. The task's
     state is the caller's: it builds the :class:`IndexerWorker` with its own
     :class:`~core.ports.task_state.TaskStatePort` (:meth:`build_worker`).
+
+    With no argument it builds everything from ``load_config()``, as the Ray
+    actor does in its own process. A process that has the API's service
+    container passes the container's settings, stores and services instead
+    (``di.indexing_runtime.create_indexing_runtime``), so the registry, the
+    prompts and the database pool are the container's. An injected catalog
+    store is opened again by :meth:`_ensure_catalog`, which is a no-op once
+    it is open.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        settings: Settings | None = None,
+        catalog_store: Any = None,
+        vector_store: Any = None,
+        upload_store: ObjectStore | None = None,
+        model_endpoint_service: Any = None,
+        prompt_service: Any = None,
+    ) -> None:
         import services.inference.ollama_client  # noqa: F401
         import services.inference.vllm_client  # noqa: F401
         from core.config import load_config
@@ -179,9 +197,9 @@ class IndexingRuntime:
         )
         from services.workers.pipeline_builder import build_indexing_pipeline
 
-        cfg = load_config()
+        cfg = settings if settings is not None else load_config()
         # The same store the API wrote the upload to, built from the same settings.
-        self._upload_store = upload_store_for(cfg)
+        self._upload_store = upload_store if upload_store is not None else upload_store_for(cfg)
         # Indexing is where PDFs are parsed in bulk, so the PyMuPDF pool lives
         # here; the API replicas keep the dedicated thread (#997).
         configure_pymupdf_pool(cfg)
@@ -220,7 +238,7 @@ class IndexingRuntime:
             ),
             DEFAULT_PROVIDER,
         )
-        self._vector_store = MilvusVectorStore(cfg.vectordb)
+        self._vector_store = vector_store if vector_store is not None else MilvusVectorStore(cfg.vectordb)
         pipeline = build_indexing_pipeline(
             parser=parser,
             chunker=chunker,
@@ -245,7 +263,11 @@ class IndexingRuntime:
             save_markdown=cfg.loader.save_markdown,
             upload_store=self._upload_store,
         )
-        self._catalog_store = PostgresStore(_catalog_rdb_config(cfg), run_migrations=False)
+        self._catalog_store = (
+            catalog_store
+            if catalog_store is not None
+            else PostgresStore(_catalog_rdb_config(cfg), run_migrations=False)
+        )
         self._originals_cleaner = originals_cleaner_for(cfg, self._catalog_store.document_repo, self._upload_store)
         self._catalog_initialized = False
         self._catalog_init_lock = asyncio.Lock()
@@ -274,8 +296,9 @@ class IndexingRuntime:
         # type but the legacy config block can still serve the default endpoint.
         self._has_default_fallbacks = _default_fallbacks(cfg)
         self._has_default_fallback = self._has_default_fallbacks["llm"]
-        self._model_endpoint_service: Any = None
-        self._prompt_service: Any = None
+        # Built on first use from the catalog store unless the caller passed its own.
+        self._model_endpoint_service: Any = model_endpoint_service
+        self._prompt_service: Any = prompt_service
         self._registry_loaded_at: float | None = None
         self._last_miss_reload_at: float | None = None
         self._last_miss_reload_key: tuple[tuple[str, tuple[str, ...]], ...] | None = None
@@ -1717,7 +1740,7 @@ def _build_contextualizer_factory(cfg: Settings) -> Any:
     from core.indexing.contextualize import ChunkContextualizer
     from core.llm import llm_registry
     from core.prompts import load_template_by_key
-    from services.inference.distributed_semaphore import DistributedSemaphore
+    from services.inference.runtime import inference_semaphore
 
     models = getattr(cfg, "models", None)
     named_llms = models.llm if models is not None else {}
@@ -1754,9 +1777,7 @@ def _build_contextualizer_factory(cfg: Settings) -> Any:
                 system_prompt = load_template_by_key(cfg.paths.prompts_dir, cfg.prompts, "chunk_contextualizer")
                 # Built from ``cfg``: runtime.get_llm_semaphore() would read the
                 # global config instead of the one this factory was given.
-                llm_semaphore = DistributedSemaphore(
-                    name="llmSemaphore", max_concurrent_ops=cfg.semaphore.llm_semaphore
-                )
+                llm_semaphore = inference_semaphore("llmSemaphore", cfg.semaphore.llm_semaphore)
                 shared["system_prompt"] = system_prompt
                 shared["llm_semaphore"] = llm_semaphore
             impl_kwargs = {key: value for key, value in model_cfg.extra.items() if key not in CONTROL_EXTRA_KEYS}
@@ -1799,7 +1820,7 @@ def _build_topic_tagger_factory(cfg: Settings) -> Any:
     from core.indexing.topic_tags import TopicTagger
     from core.llm import llm_registry
     from core.prompts import load_template_by_key
-    from services.inference.distributed_semaphore import DistributedSemaphore
+    from services.inference.runtime import inference_semaphore
 
     models = getattr(cfg, "models", None)
     named_llms = models.llm if models is not None else {}
@@ -1828,9 +1849,7 @@ def _build_topic_tagger_factory(cfg: Settings) -> Any:
                 # Both built before publishing to `shared`, as in
                 # _build_contextualizer_factory.
                 system_prompt = load_template_by_key(cfg.paths.prompts_dir, cfg.prompts, "topic_tagger")
-                llm_semaphore = DistributedSemaphore(
-                    name="llmSemaphore", max_concurrent_ops=cfg.semaphore.llm_semaphore
-                )
+                llm_semaphore = inference_semaphore("llmSemaphore", cfg.semaphore.llm_semaphore)
                 shared["system_prompt"] = system_prompt
                 shared["llm_semaphore"] = llm_semaphore
             impl_kwargs = {key: value for key, value in model_cfg.extra.items() if key not in CONTROL_EXTRA_KEYS}
