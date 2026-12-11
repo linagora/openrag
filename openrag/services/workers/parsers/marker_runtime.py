@@ -12,13 +12,14 @@ from __future__ import annotations
 import gc
 import math
 import os
+import threading
 from typing import Any
 
 import pypdfium2
 import torch
 from core.utils.child_process import tie_to_parent
 from core.utils.logging import get_logger
-from core.utils.process_limits import apply_parse_memory_limit
+from core.utils.process_limits import apply_parse_memory_limit, child_vmdata_mb
 from marker.converters.pdf import PdfConverter
 
 from .pdf_runtime import as_parse_memory_error
@@ -34,6 +35,14 @@ PAGE_SEP = "[PAGE_SEP]"
 #: misconfiguration than a tight budget, so it is reported rather than left to
 #: surface as a 100% Marker failure rate.
 _MIN_PARSE_HEADROOM_MB = 256
+
+#: How often the child reads its ``VmData`` while a chunk converts. Reading
+#: ``/proc/self/status`` takes microseconds; a spike shorter than this can be
+#: missed, which a ceiling chosen from these numbers covers with its headroom.
+_VMDATA_SAMPLE_SECONDS = 0.2
+
+#: The ceiling this child runs under, in MiB (0: none), for its log lines.
+_child_memory_limit_mb = 0
 
 
 def converter_config(config: Any) -> dict[str, Any]:
@@ -64,7 +73,7 @@ def join_chunks(results: list[tuple[str, dict]]) -> tuple[str, dict]:
     return "\n\n".join(all_markdown), all_images
 
 
-def _apply_parse_memory_limit(memory_limit_mb: int) -> None:
+def _apply_parse_memory_limit(memory_limit_mb: int) -> int:
     """Cap what this child process may allocate, so one parse cannot take the pod.
 
     Runs in the slot's child process, which ``MarkerPool`` hands at most one chunk
@@ -91,8 +100,10 @@ def _apply_parse_memory_limit(memory_limit_mb: int) -> None:
 
     Best-effort — a platform without ``RLIMIT_DATA``, or an existing limit
     below the request, must not stop the worker from starting.
+
+    Returns the ceiling applied, in MiB, 0 when none.
     """
-    apply_parse_memory_limit(
+    return apply_parse_memory_limit(
         memory_limit_mb,
         process="Marker child",
         setting="MARKER_PARSE_MEMORY_LIMIT_MB",
@@ -121,7 +132,7 @@ def init_child(model_dict, memory_limit_mb: int = 0, parent_pid: int | None = No
     Lives in the same module as ``convert_in_child``, which reads the models it
     stores: a child imports only the module of the function it runs.
     """
-    global worker_model_dict
+    global worker_model_dict, _child_memory_limit_mb
     # First, so a child whose actor is already gone exits before loading
     # anything, and one whose actor dies later dies with it (#1167).
     if parent_pid is not None:
@@ -131,7 +142,11 @@ def init_child(model_dict, memory_limit_mb: int = 0, parent_pid: int | None = No
     # under a tight limit the log call's allocation could raise MemoryError,
     # and nothing catches it in the pool initializer.
     logger.debug("Worker initialized with model dictionary")
-    _apply_parse_memory_limit(memory_limit_mb)
+    if memory_limit_mb <= 0:
+        # With a ceiling, `_apply_parse_memory_limit` logs the baseline beside
+        # it. Without one, this is the number a ceiling has to clear (#1533).
+        logger.info("Marker child started without a memory limit", baseline_vmdata_mb=child_vmdata_mb())
+    _child_memory_limit_mb = _apply_parse_memory_limit(memory_limit_mb) or 0
 
 
 # The lowest high-res dpi _render_dpi_override lowers a page to: one pixel per
@@ -240,11 +255,73 @@ def _encode_images(images: dict) -> dict:
         executor.shutdown(wait=True, cancel_futures=True)
 
 
+class _VmDataPeak:
+    """The child's ``VmData`` before, during (sampled) and after one chunk (#1533).
+
+    ``VmData`` is what ``MARKER_PARSE_MEMORY_LIMIT_MB`` bounds, and nothing else
+    reports it: these numbers are what a ceiling is chosen from. The peak is
+    sampled every ``_VMDATA_SAMPLE_SECONDS`` on a thread. Best-effort: a thread
+    that can't start (a tight ceiling) leaves only the before and after
+    readings, and an unreadable ``/proc`` gives ``None``.
+    """
+
+    def __init__(self) -> None:
+        self.before_mb: int | None = None
+        self.peak_mb: int | None = None
+        self.after_mb: int | None = None
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def _sample(self) -> None:
+        reading = child_vmdata_mb()
+        if reading is not None and (self.peak_mb is None or reading > self.peak_mb):
+            self.peak_mb = reading
+
+    def _run(self) -> None:
+        while not self._stop.wait(_VMDATA_SAMPLE_SECONDS):
+            self._sample()
+
+    def start(self) -> None:
+        self.before_mb = self.peak_mb = child_vmdata_mb()
+        try:
+            self._thread = threading.Thread(target=self._run, name="marker-vmdata", daemon=True)
+            self._thread.start()
+        except (MemoryError, RuntimeError):
+            self._thread = None
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join()
+        self._sample()
+        self.after_mb = child_vmdata_mb()
+
+
+def _finish_chunk_memory(memory: _VmDataPeak, *, path: str, label: str) -> None:
+    try:
+        memory.stop()
+        logger.info(
+            "Marker chunk memory",
+            path=path,
+            label=label,
+            vmdata_before_mb=memory.before_mb,
+            vmdata_peak_mb=memory.peak_mb,
+            vmdata_after_mb=memory.after_mb,
+            memory_limit_mb=_child_memory_limit_mb,
+        )
+    except MemoryError:
+        # A chunk that hit the ceiling leaves little room: reading /proc or the
+        # log call can fail too, and must not replace the chunk's own outcome.
+        pass
+
+
 def convert_in_child(file_path, config, max_page_megapixels: float = 0):
     """Convert one chunk in a slot's child process, with the models ``init_child`` stored.
 
     Returns ``(markdown, {key: PNG bytes})``. Pages larger than
     ``max_page_megapixels`` render at a lower dpi (``_render_dpi_override``).
+    Logs the child's ``VmData`` before, at its peak during and after the chunk
+    (``_VmDataPeak``).
     """
     global worker_model_dict
 
@@ -254,6 +331,8 @@ def convert_in_child(file_path, config, max_page_megapixels: float = 0):
     else:
         label = "(all pages)"
 
+    memory = _VmDataPeak()
+    memory.start()
     try:
         logger.debug("Processing PDF", path=file_path, label=label)
         dpi_override = _render_dpi_override(file_path, page_range, max_page_megapixels)
@@ -283,6 +362,7 @@ def convert_in_child(file_path, config, max_page_megapixels: float = 0):
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
             torch.cuda.ipc_collect()
+        _finish_chunk_memory(memory, path=file_path, label=label)
 
 
 __all__ = [
