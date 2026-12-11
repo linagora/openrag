@@ -1118,3 +1118,41 @@ def test_supported_types(mock_openai_client):
     types_ = _client(mock_openai_client).supported_types()
     assert DocumentType.AUDIO.value in types_
     assert DocumentType.VIDEO.value in types_
+
+
+@pytest.mark.asyncio
+async def test_language_detection_reads_the_upload_by_its_key_even_when_it_is_converted(
+    mock_openai_client, tmp_path, monkeypatch
+):
+    """A format sent converted (``.wma`` → WAV) is detected from the upload itself.
+
+    Only the upload's own copy carries its key: the converted WAV exists on this
+    node alone, and a Whisper actor on another one would fall back to its default
+    language.
+    """
+    from core.models.document import PooledFile
+
+    mock_openai_client.audio.transcriptions.create.return_value = MagicMock(text="bonjour")
+    upload = tmp_path / "talk.wma"
+    upload.write_bytes(b"wma-bytes")
+    document = Document(
+        filename="talk.wma",
+        content_type=DocumentType.AUDIO,
+        raw_bytes=b"wma-bytes",
+        source_path=str(upload),
+        object_key="originals/p/f/u.wma",
+    )
+    detector = AsyncMock(return_value="fr")
+    client = _client(mock_openai_client, language_detector=detector)
+
+    async def converted(input_path):
+        wav = tmp_path / "talk.wav"
+        wav.write_bytes(b"wav")
+        return wav, True
+
+    monkeypatch.setattr(client, "_prepare_upload", converted)
+
+    await client.parse(document)
+
+    detector.assert_awaited_once_with(PooledFile(str(upload), "originals/p/f/u.wma"))
+    assert mock_openai_client.audio.transcriptions.create.await_args.kwargs["language"] == "fr"

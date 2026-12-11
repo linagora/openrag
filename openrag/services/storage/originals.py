@@ -14,7 +14,9 @@ Two rules make that safe:
   partition, so a key is deleted only when
   :meth:`DocumentRepository.referenced_object_keys` no longer finds a row
   naming it, by ``object_key``, or by ``source`` for a row without one,
-  checked just before the delete. That holds for each object deleted: an
+  checked just before the delete. Every ``source`` a row may name the object
+  by counts (:meth:`ObjectStore.sources_for`): on S3, its key and the
+  ``data_dir`` path it was copied from. That holds for each object deleted: an
   original, its ``.md`` copy, and a ``.md`` copy whose upload a row still
   references.
 * **Only what the store keeps.** A row naming no key (a ``source`` from an
@@ -132,7 +134,7 @@ class OriginalsCleaner:
             checked = dict.fromkeys([*batch, *sidecars.values(), *parsed_from.values()])
             try:
                 referenced = await self._document_repo.referenced_object_keys(
-                    {key: self._store.source_for(key) for key in checked}
+                    {key: self._store.sources_for(key) for key in checked}
                 )
             except Exception as exc:  # noqa: BLE001 - best effort, after the user's operation committed
                 if strict:

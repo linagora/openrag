@@ -25,7 +25,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from core.config.model_endpoints import DEFAULT_ENDPOINT_ALIAS, embedder_fingerprint
@@ -464,6 +464,18 @@ class PgDocumentRepository(DocumentRepository):
         """
         async with self.pool.acquire() as conn:
             async with conn.transaction():
+                # The uploader before the file's row, as every catalog delete
+                # takes them (``lock_delete_users_on``): one that took the row
+                # first, then waited on the user for the decrement, would
+                # deadlock with one holding the user and waiting on the row.
+                await conn.execute(
+                    """
+                    SELECT 1 FROM users
+                     WHERE id IN (SELECT created_by FROM files WHERE file_id = $1 ORDER BY id LIMIT 1)
+                       FOR NO KEY UPDATE
+                    """,
+                    document_id,
+                )
                 row = await conn.fetchrow(
                     """
                     WITH target AS (
@@ -493,6 +505,17 @@ class PgDocumentRepository(DocumentRepository):
         """Bulk-delete every file in a partition and decrement uploader counts."""
         async with self.pool.acquire() as conn:
             async with conn.transaction():
+                # The uploaders before the file rows, in id order, as every
+                # catalog delete takes them (``lock_delete_users_on``).
+                await conn.execute(
+                    """
+                    SELECT 1 FROM users
+                     WHERE id IN (SELECT created_by FROM files WHERE partition_name = $1)
+                     ORDER BY id
+                       FOR NO KEY UPDATE
+                    """,
+                    partition,
+                )
                 deleted_rows = await conn.fetch(
                     "DELETE FROM files WHERE partition_name = $1 RETURNING created_by",
                     partition,
@@ -548,11 +571,11 @@ class PgDocumentRepository(DocumentRepository):
             "indexed_at": indexed_at.isoformat() if indexed_at else None,
         }
 
-    async def referenced_object_keys(self, sources_by_key: Mapping[str, str]) -> set[str]:
+    async def referenced_object_keys(self, sources_by_key: Mapping[str, Sequence[str]]) -> set[str]:
         keys = sorted(key for key in sources_by_key if key)
         if not keys:
             return set()
-        key_by_source = {source: key for key, source in sources_by_key.items() if key and source}
+        key_by_source = {source: key for key, sources in sources_by_key.items() if key for source in sources if source}
         # Each side matches an expression index (``ix_files_object_key``,
         # ``ix_files_source``), so the lookup is a bitmap OR of index scans.
         rows = await self.pool.fetch(

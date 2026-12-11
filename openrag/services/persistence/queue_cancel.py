@@ -133,6 +133,13 @@ async def lock_delete_users_on(connection: asyncpg.Connection, *, partition: str
     Two passes, each in id order, could still cross with another
     transaction's; one pass over the union can't. An enqueue and a cancel
     take their users the same way, after the file's locks.
+
+    ``FOR NO KEY UPDATE``, not ``FOR UPDATE``: it still waits for an account
+    delete and for the counter and slot updates, but not for a foreign-key
+    check on the user, such as a file row that takes this user as its
+    uploader while the delete waits on that file's row. Every later write to
+    these users in a delete is a plain ``UPDATE users``, which this lock
+    already covers.
     """
     file_scope = " AND file_id = $2" if file_id is not None else ""
     job_scope = "jobs.partition = $1 AND jobs.lane IS NOT NULL" + (
@@ -152,7 +159,7 @@ async def lock_delete_users_on(connection: asyncpg.Connection, *, partition: str
                 WHERE {job_scope} AND jobs.status = 'QUEUED'
          )
          ORDER BY id
-           FOR UPDATE
+           FOR NO KEY UPDATE
         """,
         *args,
     )
