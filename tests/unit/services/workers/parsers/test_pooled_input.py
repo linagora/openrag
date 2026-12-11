@@ -323,9 +323,12 @@ async def test_a_whisper_actor_transcribes_and_detects_on_its_own_copy(store, mo
     assert await actor.transcribe(file) == "hello"
     assert await actor.detect_language(file) == "fr"
     assert heard == [b"ID3 audio", b"ID3 audio"]
-    # A copy that can't be read gives no hint: the transcription, which reads
-    # its own, detects the language instead of being told the fallback's.
-    assert await actor.detect_language(PooledFile("/node-a/gone.mp3", _key(".mp3")), "en") is None
+    # A copy that can't be read is an error, not the fallback language: the
+    # transcription, which reads its own, then detects the language itself.
+    from core.utils.exceptions import ObjectNotFoundError
+
+    with pytest.raises(ObjectNotFoundError):
+        await actor.detect_language(PooledFile("/node-a/gone.mp3", _key(".mp3")), "en")
 
 
 # --- overlapping reads share one copy -------------------------------------------------------

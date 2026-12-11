@@ -117,10 +117,12 @@ class WhisperActor:
                 return await self._detect_local_language(Path(local), fallback_language, sample_ms)
         except Exception:
             # The upload couldn't be read here (the store is down, the object
-            # gone): no hint, so the transcription, which reads its own copy,
-            # detects the language itself instead of taking the fallback's.
+            # gone). Raised, not the fallback language: the transcription, which
+            # reads its own copy, then detects the language itself
+            # (``detect_language_via_actor`` answers None). Not None either,
+            # which ``_WhisperWorker.call`` takes for a GPU actor without one.
             self.logger.exception("Error reading the audio file", file_path=Path(file).name)
-            return None
+            raise
 
     async def _detect_local_language(self, file_path: Path, fallback_language: str, sample_ms: int) -> str:
         import tempfile

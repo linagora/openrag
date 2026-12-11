@@ -290,3 +290,55 @@ async def test_language_detection_decodes_only_its_sample(monkeypatch, tmp_path)
 
     assert await actor._detect_local_language(video, "en", 30_000) == "fr"
     assert decoded == [{"duration": 30.0}]
+
+
+@pytest.mark.asyncio
+async def test_an_upload_the_gpu_detector_cannot_read_leaves_it_on_the_gpu(monkeypatch):
+    """A store outage is the read's error: not the fallback language, and not taken for a missing GPU."""
+    from contextlib import asynccontextmanager
+
+    from core.models.document import PooledFile
+    from core.utils.exceptions import ObjectStoreUnavailableError
+
+    config = _config()
+    config.loader.local_whisper.whisper_timeout = 3
+    config.loader.local_whisper.whisper_concurrency_per_worker = 1
+    monkeypatch.setattr("core.config.load_config", lambda: config)
+    monkeypatch.setattr(whisper_workers.ray, "available_resources", lambda: {"GPU": 0.25})
+    monkeypatch.setattr(whisper_workers.ray, "get", lambda result, *, timeout: result)
+
+    @asynccontextmanager
+    async def unreadable(_file):
+        raise ObjectStoreUnavailableError("store down")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(whisper_workers, "local_path", unreadable)
+    actor_class = whisper_workers.WhisperActor.__ray_metadata__.modified_class
+    actor = object.__new__(actor_class)
+    actor.using_gpu = True
+    actor.logger = whisper_workers.logger
+    primary = SimpleNamespace(
+        uses_gpu=SimpleNamespace(remote=actor.uses_gpu),
+        detect_language=SimpleNamespace(remote=actor.detect_language),
+    )
+    reservations: list[float] = []
+    killed: list = []
+
+    def options(**options):
+        def start(*, force_cpu=False):
+            reservations.append(options["num_gpus"])
+            return primary
+
+        return SimpleNamespace(remote=start)
+
+    async def await_result(submit, **kwargs):
+        return await submit()
+
+    monkeypatch.setattr(whisper_workers.WhisperActor, "options", options)
+    monkeypatch.setattr(whisper_workers.ray, "kill", lambda worker, **kwargs: killed.append(worker))
+    monkeypatch.setattr(whisper_workers, "call_ray_actor_method_with_timeout", await_result)
+    detector = whisper_workers.WhisperLanguageDetector.__ray_metadata__.modified_class()
+
+    with pytest.raises(ObjectStoreUnavailableError):
+        await detector.detect_language(PooledFile("/node-a/talk.mp3", "uploads/talk.mp3"), "en")
+    assert killed == [] and reservations == [0.25]
