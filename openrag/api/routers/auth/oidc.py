@@ -29,6 +29,7 @@ from urllib.parse import urlparse
 from api.dependencies.auth import current_user
 from core.auth.chainlit import (
     CHAINLIT_AUTH_COOKIE_NAME,
+    CHAINLIT_IDP_LOGOUT_COOKIE_NAME,
     CHAINLIT_LOGOUT_COOKIE_NAME,
     CHAINLIT_LOGOUT_SIGNAL_HEADER,
     CHAINLIT_TOKEN_COOKIE_MAX_AGE_SECONDS,
@@ -176,6 +177,8 @@ async def callback(
 
     redirect = RedirectResponse(url=result.next_url, status_code=302)
     _delete_state_cookie(redirect)
+    # A Chat logout still pending in this browser must not end the new session.
+    redirect.delete_cookie(key=CHAINLIT_IDP_LOGOUT_COOKIE_NAME, path="/")
     redirect.set_cookie(
         key=result.session_cookie_name,
         value=result.session_cookie_value,
@@ -233,14 +236,15 @@ def _is_csrf_safe_navigation(request: Request) -> bool:
     Logout must remain reachable via top-level GET navigation (the OIDC
     RP-initiated logout redirects the browser to the IdP), so we can't simply
     require POST. Instead we use the Fetch Metadata headers: a forged request
-    from ``<img>``/``<script>``/cross-site ``fetch`` is a cross-site
-    *non-navigation* request and is blocked; genuine top-level navigations
-    (Sec-Fetch-Mode: navigate) and same-origin requests pass. Browsers that
-    don't send these headers (older) fall through as allowed.
+    from ``<img>``/``<script>``/``fetch`` on another site is a *non-navigation*
+    request and is blocked. That includes ``same-site``: a page on a sibling
+    subdomain gets the Lax session cookie sent with it. Genuine top-level
+    navigations (Sec-Fetch-Mode: navigate) and same-origin requests pass.
+    Browsers that don't send these headers (older) fall through as allowed.
     """
     site = request.headers.get("sec-fetch-site")
     mode = request.headers.get("sec-fetch-mode")
-    if site == "cross-site" and mode not in (None, "navigate"):
+    if site in ("cross-site", "same-site") and mode not in (None, "navigate"):
         return False
     return True
 
@@ -252,13 +256,18 @@ async def logout(
     service=Depends(get_auth_service),
 ):
     if not _is_csrf_safe_navigation(request):
-        logger.warning("Blocked cross-site non-navigation request to /auth/logout (CSRF)")
+        logger.warning("Blocked non-navigation request from another site to /auth/logout (CSRF)")
         return JSONResponse(
             status_code=status.HTTP_403_FORBIDDEN,
             content={"detail": "Cross-site logout requests are not allowed"},
         )
 
-    redirect_target = await service.logout(request.cookies.get(SESSION_COOKIE_NAME))
+    # After Chat logout, the session cookie is gone and the session's value is
+    # carried by the Chat logout cookie instead (see app_front.on_logout).
+    session_cookie_value = request.cookies.get(SESSION_COOKIE_NAME) or request.cookies.get(
+        CHAINLIT_IDP_LOGOUT_COOKIE_NAME
+    )
+    redirect_target = await service.logout(session_cookie_value)
 
     if redirect_target:
         response: Response = RedirectResponse(url=redirect_target, status_code=302)
@@ -267,6 +276,7 @@ async def logout(
         # logout in-place. The cookie deletion below still takes effect.
         response = JSONResponse(status_code=200, content={"detail": "Logged out"})
     response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    response.delete_cookie(key=CHAINLIT_IDP_LOGOUT_COOKIE_NAME, path="/")
     response.delete_cookie(key=CHAINLIT_TOKEN_COOKIE_NAME, path=CHAINLIT_TOKEN_COOKIE_PATH)
     return response
 
