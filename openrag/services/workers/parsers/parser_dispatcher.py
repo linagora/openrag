@@ -241,7 +241,8 @@ class ParserDispatcher(DocumentParser):
             conversion = local_docling_engine(self._config)
         else:
             conversion = RayDoclingConversion()
-        return _create("core.indexing.parsers.pdf.docling", "docling", pool=DoclingLoader(conversion))
+        loader = DoclingLoader(conversion, memory_limit_mb=self._config.loader.docling_parse_memory_limit_mb)
+        return _create("core.indexing.parsers.pdf.docling", "docling", pool=loader)
 
     def _build_local_whisper(self) -> DocumentParser:
         from services.workers.parsers.whisper_workers import LocalWhisperLoader

@@ -248,7 +248,7 @@ def _pdf() -> Document:
 
 
 async def test_the_loader_reads_every_chunk_in_page_order_with_unique_picture_refs():
-    loader = DoclingLoader(_Conversion(chunks=[_chunk(1, 2), _chunk(3, 4)]))
+    loader = DoclingLoader(_Conversion(chunks=[_chunk(1, 2), _chunk(3, 4)]), memory_limit_mb=0)
 
     processed = await loader.parse(_pdf())
 
@@ -264,9 +264,9 @@ async def test_the_loader_reads_every_chunk_in_page_order_with_unique_picture_re
 
 async def test_one_chunk_reads_as_the_ray_pool_result_did():
     whole = SimpleNamespace(document=_document(1, 2), pages=[None, None])
-    one_chunk = await DoclingLoader(_Conversion(chunks=[_chunk(1, 2)])).parse(_pdf())
+    one_chunk = await DoclingLoader(_Conversion(chunks=[_chunk(1, 2)]), memory_limit_mb=0).parse(_pdf())
 
-    from_ray = await DoclingLoader(_Conversion(chunks=[whole])).parse(_pdf())
+    from_ray = await DoclingLoader(_Conversion(chunks=[whole]), memory_limit_mb=0).parse(_pdf())
 
     assert one_chunk.text_blocks == from_ray.text_blocks
     assert [image.metadata for image in one_chunk.images] == [image.metadata for image in from_ray.images]
@@ -275,9 +275,12 @@ async def test_one_chunk_reads_as_the_ray_pool_result_did():
 
 @pytest.mark.parametrize(("limit_mb", "named"), [(0, False), (2048, True)])
 async def test_a_conversion_out_of_memory_names_the_docling_ceiling(monkeypatch, limit_mb, named):
-    config = SimpleNamespace(loader=SimpleNamespace(docling_parse_memory_limit_mb=limit_mb))
-    monkeypatch.setattr(docling_workers, "load_config", lambda: config)
-    loader = DoclingLoader(_Conversion(error=MemoryError("Docling parse of (2p) ran out of memory")))
+    # The dispatcher's configuration, the one its conversion runs under, not the process-wide one.
+    elsewhere = SimpleNamespace(loader=SimpleNamespace(docling_parse_memory_limit_mb=4096))
+    monkeypatch.setattr(docling_workers, "load_config", lambda: elsewhere)
+    dispatcher = ParserDispatcher(_config(docling_parse_memory_limit_mb=limit_mb), pdf_engines="local")
+    loader = dispatcher._build_docling()._pool
+    loader._conversion = _Conversion(error=MemoryError("Docling parse of (2p) ran out of memory"))
 
     with pytest.raises(MemoryError) as raised:
         await loader.parse(_pdf())

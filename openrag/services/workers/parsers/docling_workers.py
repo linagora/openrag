@@ -442,8 +442,7 @@ class RayDoclingConversion:
         return [result]
 
 
-def _out_of_memory_message() -> str:
-    limit_mb = load_config().loader.docling_parse_memory_limit_mb
+def _out_of_memory_message(limit_mb: int) -> str:
     if limit_mb > 0:
         # The setting, not a ceiling known to apply: a child refuses one at or
         # below its baseline and lowers one above a limit it inherited.
@@ -468,8 +467,10 @@ class DoclingLoader(BasePooledParser):
     was.
     """
 
-    def __init__(self, conversion: DoclingConversion) -> None:
+    def __init__(self, conversion: DoclingConversion, *, memory_limit_mb: int) -> None:
         self._conversion = conversion
+        # DOCLING_PARSE_MEMORY_LIMIT_MB of the configuration the conversion was built with.
+        self._memory_limit_mb = memory_limit_mb
 
     def supported_types(self) -> list[str]:
         return [DocumentType.PDF.value]
@@ -582,7 +583,7 @@ class DoclingLoader(BasePooledParser):
         except MemoryError as exc:
             # Name the memory failure up front, and the setting that decides it,
             # so an admin can act from the jobs view.
-            raise MemoryError(_out_of_memory_message()) from exc
+            raise MemoryError(_out_of_memory_message(self._memory_limit_mb)) from exc
 
     @staticmethod
     def _build_text_blocks(
