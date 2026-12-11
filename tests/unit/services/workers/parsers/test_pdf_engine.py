@@ -221,6 +221,46 @@ async def test_the_backend_is_prepared_once_off_the_loop(engines, tmp_path):
     assert prepared_in[0] is not threading.main_thread()
 
 
+async def test_a_cold_start_counts_against_the_files_deadline_and_keeps_loading(engines, tmp_path):
+    from core.utils.exceptions import ParseTimeoutError
+
+    loads: list[str] = []
+
+    def slow_prepare():
+        loads.append(threading.current_thread().name)
+        time.sleep(2)
+        return {}
+
+    engine = engines(prepare=slow_prepare, file_timeout=0.5)
+
+    with pytest.raises(ParseTimeoutError):
+        await engine.convert(_Pdf(tmp_path, "first").path)
+    # The load went on past the file's deadline; the next start waits for it.
+    await engine.start()
+    assert len(loads) == 1
+
+
+async def test_a_caller_cancelled_while_the_backend_loads_leaves_one_load(engines, tmp_path):
+    loading = threading.Event()
+    loads: list[str] = []
+
+    def prepare():
+        loads.append(threading.current_thread().name)
+        loading.set()
+        time.sleep(1)
+        return {}
+
+    engine = engines(prepare=prepare)
+    first = asyncio.create_task(engine.convert(_Pdf(tmp_path, "a").path))
+    await _until(loading.is_set)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+
+    await engine.convert(_Pdf(tmp_path, "b").path)
+    assert len(loads) == 1
+
+
 # ── Retries ──────────────────────────────────────────────────────────
 
 
@@ -345,6 +385,27 @@ async def test_close_lets_a_chunk_finish_within_the_grace(tmp_path):
     task = asyncio.create_task(engine.convert(quick.path))
     await _until(lambda: quick.calls())
     await engine.close(grace=10)
+
+    assert (await task)[0] == "p0-4"
+
+
+async def test_close_gives_its_grace_to_a_chunk_still_being_submitted(tmp_path):
+    engine = _engine(slots=1)
+    quick = _Pdf(tmp_path, "quick", delay=1)
+    loop = asyncio.get_running_loop()
+    closing: list[asyncio.Task] = []
+    submit = engine._submit
+
+    def submit_then_close(*args):
+        # The child is running; close starts before the chunk is back on the loop.
+        submitted = submit(*args)
+        loop.call_soon_threadsafe(lambda: closing.append(loop.create_task(engine.close(grace=10))))
+        return submitted
+
+    engine._submit = submit_then_close
+    task = asyncio.create_task(engine.convert(quick.path))
+    await _until(lambda: closing)
+    await closing[0]
 
     assert (await task)[0] == "p0-4"
 

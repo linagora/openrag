@@ -15,15 +15,15 @@ Chainlit's audio and video players seek with ``Range`` requests.
 
 import mimetypes
 import re
-from collections.abc import AsyncGenerator, Mapping
-from contextlib import aclosing
+from collections.abc import AsyncGenerator, Iterator, Mapping
+from contextlib import aclosing, contextmanager
 from pathlib import PurePosixPath
 from urllib.parse import quote
 
 from api.dependencies.auth import current_user_or_admin_partitions_list
 from core.indexing.validators import validate_file_id
 from core.ports.object_store import ByteRange, ObjectInfo, ObjectStore
-from core.utils.exceptions import ObjectNotFoundError, ObjectStoreError, ValidationError
+from core.utils.exceptions import ObjectNotFoundError, ObjectStoreError, ObjectStoreUnavailableError, ValidationError
 from core.utils.logging import get_logger
 from core.utils.object_keys import suffix_of
 from di.providers import get_conversion_service, get_upload_store
@@ -67,16 +67,29 @@ async def download_source(
     key = store.key_of(record, partition=chunk_partition, file_id=file_id)
     if key is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found.")
-    try:
+    with _store_errors(log):
         info = await store.stat(key)
+
+    filename = _save_as_name(_catalog_name(record) or PurePosixPath(key).name, info.key)
+    return await _object_response(store, info, filename, request, log)
+
+
+@contextmanager
+def _store_errors(log) -> Iterator[None]:
+    """A store's error as the status the client gets, before any of the response is sent."""
+    try:
+        yield
+    except ObjectStoreUnavailableError as exc:
+        # An outage, not a missing file: the client may try again.
+        log.bind(error=str(exc)).warning("The store of uploaded files is unavailable.")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="The file store is unavailable. Try again later."
+        ) from exc
     except (ObjectNotFoundError, ObjectStoreError) as exc:
         # A missing original, or a path the filesystem store refuses (one
         # that leaves data_dir through a symlink): never served.
         log.bind(error=str(exc)).warning("The file's original is missing or can't be read.")
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found.") from exc
-
-    filename = _save_as_name(_catalog_name(record) or PurePosixPath(key).name, info.key)
-    return _object_response(store, info, filename, request)
 
 
 def _catalog_name(record: Mapping[str, object]) -> str | None:
@@ -108,7 +121,9 @@ def _save_as_name(filename: str, key: str) -> str:
 _MAX_SAVE_AS_CHARS = 255
 
 
-def _object_response(store: ObjectStore, info: ObjectInfo, filename: str, request: Request) -> "_ObjectResponse":
+async def _object_response(
+    store: ObjectStore, info: ObjectInfo, filename: str, request: Request, log
+) -> "_ObjectResponse":
     """The object, or the one range of it the request asks for, with the download headers.
 
     Served inline (not as an attachment) so browser viewers can render the
@@ -120,7 +135,9 @@ def _object_response(store: ObjectStore, info: ObjectInfo, filename: str, reques
     stored under, the one it was parsed as (``memo`` sent as ``audio/mpeg`` is
     an .mp3), else from its name. ``X-Content-Type-Options: nosniff`` stops the
     browser from reading the body as another type than the one declared.
-    ``filename`` is the "Save as" name (:func:`_save_as_name`).
+    ``filename`` is the "Save as" name (:func:`_save_as_name`). The stream
+    is opened before the response starts: an object that can't be read is a
+    503 or a 404, not an empty ``200``.
     """
     media_type = mimetypes.guess_type(f"x{suffix_of(info.key)}")[0] or mimetypes.guess_type(filename)[0]
     inline_ok = bool(media_type) and (
@@ -143,8 +160,11 @@ def _object_response(store: ObjectStore, info: ObjectInfo, filename: str, reques
         status_code = status.HTTP_206_PARTIAL_CONTENT
         headers["Content-Range"] = f"bytes {offset}-{offset + length - 1}/{info.size}"
     headers["Content-Length"] = str(length)
+    with _store_errors(log):
+        first, body = await _opened(store, info.key, byte_range)
     return _ObjectResponse(
-        _read(store, info.key, byte_range),
+        body,
+        first=first,
         status_code=status_code,
         media_type=media_type or "application/octet-stream",
         headers=headers,
@@ -156,10 +176,13 @@ class _ObjectResponse(StreamingResponse):
 
     Starlette doesn't close the body when the client goes away mid-download,
     and leaves the open file to whenever the garbage collector finalizes it.
+    ``body`` is closed itself, not the iterator around it: a client gone
+    while the headers are sent never starts that iterator, and the stream
+    ``first`` was read from is open already.
     """
 
-    def __init__(self, body: AsyncGenerator[bytes, None], **kwargs) -> None:
-        super().__init__(body, **kwargs)
+    def __init__(self, body: AsyncGenerator[bytes, None], *, first: bytes | None = None, **kwargs) -> None:
+        super().__init__(_from_first(first, body), **kwargs)
         self._body = body
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -171,6 +194,27 @@ async def _read(store: ObjectStore, key: str, byte_range: ByteRange | None) -> A
     async with store.open_stream(key, byte_range) as chunks:
         async for chunk in chunks:
             yield chunk
+
+
+async def _opened(
+    store: ObjectStore, key: str, byte_range: ByteRange | None
+) -> tuple[bytes | None, AsyncGenerator[bytes, None]]:
+    """The object's first chunk, and its stream, open: a failure here comes before the status is sent."""
+    body = _read(store, key, byte_range)
+    try:
+        first = await anext(body, None)
+    except BaseException:
+        await body.aclose()
+        raise
+    return first, body
+
+
+async def _from_first(first: bytes | None, body: AsyncGenerator[bytes, None]) -> AsyncGenerator[bytes, None]:
+    # Closing ``body`` is the response's (:class:`_ObjectResponse`).
+    if first is not None:
+        yield first
+    async for chunk in body:
+        yield chunk
 
 
 # One range: digits only, no sign and no ``_`` as ``int()`` would take.

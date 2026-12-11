@@ -125,10 +125,13 @@ class LocalPdfEngine:
         self._prepared: Any = None
         self._started = False
         self._closed = False
-        # Created on first use, in the loop that converts.
-        self._starting: asyncio.Lock | None = None
+        # The one preparation every caller awaits, created on first use in the
+        # loop that converts.
+        self._preparing: asyncio.Task | None = None
         self._free_slots: FairSlotQueue[int] | None = None
-        self._children: set[asyncio.Future] = set()
+        # One future per chunk admitted to a slot, done when its call ends: what
+        # close gives its grace to, including a chunk still being submitted.
+        self._admitted: set[asyncio.Future] = set()
         self._recycles: set[asyncio.Task] = set()
 
     @property
@@ -137,35 +140,49 @@ class LocalPdfEngine:
         return not self._closed and not self._failed_rebuilds
 
     async def start(self) -> None:
-        """Prepare the backend (Marker loads its models here). Idempotent; the first conversion calls it otherwise."""
-        if self._starting is None:
-            self._starting = asyncio.Lock()
-        async with self._starting:
-            if self._closed:
-                raise PdfEngineClosed(f"The {self._backend.name} engine is closed")
-            if self._started:
-                return
+        """Prepare the backend (Marker loads its models here). Idempotent; the first conversion calls it otherwise.
+
+        Every caller awaits the same preparation, and a caller that is cancelled
+        or runs past its deadline leaves it running: its thread can't be
+        stopped, so the next caller waits for it rather than starting a second
+        load. A preparation that fails is tried again by the next caller.
+        """
+        if self._closed:
+            raise PdfEngineClosed(f"The {self._backend.name} engine is closed")
+        if self._started:
+            return
+        if self._preparing is None:
+            self._preparing = asyncio.create_task(self._prepare())
+        await asyncio.shield(self._preparing)
+
+    async def _prepare(self) -> None:
+        try:
             self._backend.log_start()
-            self._prepared = await asyncio.get_running_loop().run_in_executor(self._threads, self._backend.prepare)
-            self._free_slots = FairSlotQueue()
-            for slot in range(self._settings.slots):
-                self._free_slots.put_nowait(slot)
-            self._started = True
+            prepared = await asyncio.get_running_loop().run_in_executor(self._threads, self._backend.prepare)
+        except BaseException:
+            self._preparing = None
+            raise
+        self._prepared = prepared
+        self._free_slots = FairSlotQueue()
+        for slot in range(self._settings.slots):
+            self._free_slots.put_nowait(slot)
+        self._started = True
 
     async def convert(self, file_path: str, **options: Any) -> Any:
         """The backend's conversion of the PDF at *file_path*; *options* go to its ``chunk_args``.
 
         Raises ``ParseTimeoutError`` when the whole file runs past
-        ``file_timeout``, which counts the time its chunks waited for slots, and
+        ``file_timeout``, which counts the time its chunks waited for slots and
+        for the engine's first start, and
         ``ChunkTimeoutError``, not retried, when a chunk runs past
         ``child_timeout`` on its slot: that time is the file's own.
 
         Errors name the file, never its path: they end up in the task's error.
         """
-        await self.start()
         deadline = asyncio.timeout(self._settings.file_timeout)
         try:
             async with deadline:
+                await self.start()
                 return await self._convert(file_path, options)
         except TimeoutError as exc:
             if not deadline.expired():
@@ -177,7 +194,7 @@ class LocalPdfEngine:
     async def close(self, grace: float) -> None:
         """Convert nothing more: wait up to *grace* seconds for running chunks, then kill every child."""
         self._closed = True
-        running = set(self._children)
+        running = set(self._admitted)
         if running:
             await asyncio.wait(running, timeout=grace)
         await asyncio.get_running_loop().run_in_executor(self._threads, self._kill_every_child)
@@ -255,6 +272,10 @@ class LocalPdfEngine:
         name = self._backend.name
         slot = await self._free_slots.get(owner)
         recycle = False
+        # Registered before the closed check, with no await between them: a
+        # close either refuses this chunk or waits for it.
+        ended = asyncio.get_running_loop().create_future()
+        self._admitted.add(ended)
         try:
             if self._closed:
                 raise PdfEngineClosed(f"The {name} engine is closed")
@@ -264,8 +285,6 @@ class LocalPdfEngine:
                 self._threads, self._submit, slot, file_path, args
             )
             child = asyncio.wrap_future(submitted)
-            self._children.add(child)
-            child.add_done_callback(self._children.discard)
             # asyncio.wait never cancels the child's future: a timeout or a
             # cancelled caller leaves it to the recycle below.
             try:
@@ -301,6 +320,8 @@ class LocalPdfEngine:
                 raise PdfEngineClosed(f"The {name} engine was closed during the conversion") from exc
             raise
         finally:
+            self._admitted.discard(ended)
+            ended.set_result(None)
             if recycle:
                 self._recycle_later(slot)
             else:

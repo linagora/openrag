@@ -16,6 +16,7 @@ from services.storage.fs_object_store import FsObjectStore
 from services.storage.originals import OriginalsCleaner
 from services.storage.orphan_originals import scan_orphan_originals
 from services.workers.indexer_actor import IndexerWorker, _write_catalog_record
+from services.workers.ray_task_state import RayTaskState
 
 
 def markdown_sidecar_path(source_path) -> Path:
@@ -151,7 +152,7 @@ def replacing_worker(store, cleaner: OriginalsCleaner) -> IndexerWorker:
     tsm.complete_with_degraded_stages.remote = AsyncMock(return_value="completed")
     return IndexerWorker(
         pipeline=StoredPipeline(),
-        task_state_manager=tsm,
+        task_state=RayTaskState(tsm),
         document_repo=store.document_repo,
         originals_cleaner=cleaner,
     )
