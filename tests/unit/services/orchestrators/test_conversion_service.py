@@ -10,9 +10,11 @@ class FakeSerializer:
     def __init__(self, *, content="  raw\x00 text  "):
         self._content = content
         self.calls: list[tuple[str, dict]] = []
+        self.keys: list[str | None] = []
 
-    async def serialize(self, path: str, metadata: dict) -> str:
+    async def serialize(self, path: str, metadata: dict, *, object_key: str | None = None) -> str:
         self.calls.append((path, metadata))
+        self.keys.append(object_key)
         return self._content
 
 
@@ -51,6 +53,18 @@ async def test_serialize_file_merges_metadata_and_sanitizes():
     path, md = ser.calls[0]
     assert path == "/tmp/x.pdf"
     assert md == {"author": "a", "source": "/tmp/x.pdf", "filename": "x.pdf"}
+    assert ser.keys == [None]
+
+
+@pytest.mark.asyncio
+async def test_serialize_file_hands_on_the_key_of_the_object_it_reads():
+    ser = FakeSerializer()
+
+    await _service(serializer=ser).serialize_file(
+        file_path="/tmp/x.pdf", filename="x.pdf", metadata={}, object_key="tmp/abc.pdf"
+    )
+
+    assert ser.keys == ["tmp/abc.pdf"]
 
 
 @pytest.mark.asyncio
@@ -91,3 +105,30 @@ async def test_get_chunk_invalid_id_returns_none_without_query():
 async def test_get_chunk_missing_returns_none():
     svc = _service(store=FakeVectorStore(rows=[]))
     assert await svc.get_chunk("7") is None
+
+
+class _Records:
+    def __init__(self, records):
+        self.records = records
+
+    async def get_file_metadata(self, file_id, partition):
+        return self.records.get((partition, file_id))
+
+
+@pytest.mark.asyncio
+async def test_get_file_metadata_reads_the_catalog_row():
+    row = {"source": "/data/originals/x.pdf", "filename": "x.pdf"}
+    svc = ConversionService(
+        serializer=FakeSerializer(),
+        vector_store=FakeVectorStore(),
+        collection="chunks",
+        document_repo=_Records({("p", "f"): row}),
+    )
+
+    assert await svc.get_file_metadata("f", "p") == row
+    assert await svc.get_file_metadata("missing", "p") is None
+
+
+@pytest.mark.asyncio
+async def test_get_file_metadata_without_a_catalog_is_none():
+    assert await _service().get_file_metadata("f", "p") is None

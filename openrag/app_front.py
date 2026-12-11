@@ -1180,27 +1180,25 @@ async def _format_sources(metadata_sources, only_txt=False, api_key=None):
         filename_value = _chunk_field(s, "filename")
         file_url = s.get("file_url")
         page = _chunk_field(s, "page")
-        if (
-            not isinstance(filename_value, str)
-            or not filename_value.strip()
-            or not isinstance(file_url, str)
-            or not file_url.strip()
-        ):
+        if not isinstance(filename_value, str) or not filename_value.strip():
             continue
+        # No file_url when the original is not kept (SAVE_UPLOADED_FILES=false):
+        # the source then shows its passage, read through chunk_url.
+        file_url = file_url.strip() if isinstance(file_url, str) else ""
 
         filename = Path(filename_value.strip())
         suffix = filename.suffix.lower()
-        file_url = file_url.strip()
-        file_url = file_url.replace(INTERNAL_BASE_URL, external_url)  # put the correct base url
-        # Avoid leaking the credential in the URL (browser history, proxy logs,
-        # Referer headers). In OIDC mode the browser already sends the
-        # openrag_session cookie on same-origin file fetches, which the auth
-        # middleware accepts — so the token query param is unnecessary. In token
-        # mode, or for a token handoff inside an OIDC deployment, there is no
-        # cookie on /static, so it remains the only way for the browser to
-        # authenticate the fetch.
-        if api_key and (AUTH_MODE != "oidc" or _current_openrag_auth_provider() == "credentials"):
-            file_url = f"{file_url}?token={api_key}"
+        if file_url:
+            file_url = file_url.replace(INTERNAL_BASE_URL, external_url)  # put the correct base url
+            # Avoid leaking the credential in the URL (browser history, proxy logs,
+            # Referer headers). In OIDC mode the browser already sends the
+            # openrag_session cookie on same-origin file fetches, which the auth
+            # middleware accepts — so the token query param is unnecessary. In token
+            # mode, or for a token handoff inside an OIDC deployment, there is no
+            # cookie on /static, so it remains the only way for the browser to
+            # authenticate the fetch.
+            if api_key and (AUTH_MODE != "oidc" or _current_openrag_auth_provider() == "credentials"):
+                file_url = f"{file_url}?token={api_key}"
         page_label = str(page).strip() if page is not None else ""
         source_label = f"{filename}" + (
             f" (page: {page_label})"
@@ -1210,7 +1208,7 @@ async def _format_sources(metadata_sources, only_txt=False, api_key=None):
         source_name = _safe_source_name(source_label, d)
 
         try:
-            if only_txt:
+            if only_txt or not file_url:
                 chunk_url = s.get("chunk_url")
                 if not isinstance(chunk_url, str) or not chunk_url.strip():
                     continue

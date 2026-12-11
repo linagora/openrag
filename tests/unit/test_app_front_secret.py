@@ -765,6 +765,34 @@ async def test_chainlit_keeps_page_less_non_pdf_sources(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_chainlit_shows_the_passage_of_a_source_without_file_url(monkeypatch):
+    """With SAVE_UPLOADED_FILES=false a source has no file_url: its passage is shown instead."""
+    module = _load_app_front(monkeypatch, auth_mode="token", module_name="app_front_no_file_url_test")
+    monkeypatch.setattr(module, "get_external_url", lambda: "https://openrag.example")
+    _stub_chainlit_elements(module)
+    fetched = []
+
+    async def available_chunk(chunk_url, **_kwargs):
+        fetched.append(chunk_url)
+        return f"passage of {chunk_url.rsplit('/', 1)[-1]}"
+
+    monkeypatch.setattr(module, "__fetch_page_content", available_chunk)
+
+    elements, source_names = await module._format_sources(
+        [
+            {"filename": "report.pdf", "page": 2, "chunk_url": "https://openrag.example/extract/pdf-id"},
+            {"filename": "notes.txt", "chunk_url": "https://openrag.example/extract/text-id"},
+            {"filename": "no-link-at-all.pdf"},
+        ],
+        api_key="or-secret",
+    )
+
+    assert source_names == ["report.pdf (page: 2)", "notes.txt"]
+    assert [element.content for element in elements] == ["passage of pdf-id", "passage of text-id"]
+    assert fetched == ["https://openrag.example/extract/pdf-id", "https://openrag.example/extract/text-id"]
+
+
+@pytest.mark.asyncio
 async def test_chainlit_keeps_page_less_pdf_sources(monkeypatch):
     module = _load_app_front(monkeypatch, auth_mode="token", module_name="app_front_page_less_pdf_test")
     monkeypatch.setattr(module, "get_external_url", lambda: "https://openrag.example")

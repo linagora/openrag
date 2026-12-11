@@ -11,6 +11,7 @@ import pytest
 import pytest_asyncio
 from alembic import command
 from core.models.catalog import DocumentStatus, IndexationJob
+from services.persistence.schema import KEYLESS_RELATIVE_SOURCE
 from services.storage.postgres_store import PostgresStore
 
 from .conftest import _admin_dsn, _connect_admin
@@ -22,48 +23,69 @@ REVISION = "9ed228e7ea17"
 PREVIOUS = "f4a5b6c7d8e9"
 
 
-async def _add(store: PostgresStore, file_id: str, partition: str, source: str | None) -> None:
+async def _add(
+    store: PostgresStore, file_id: str, partition: str, source: str | None, object_key: str | None = None
+) -> None:
     metadata = {"filename": f"{file_id}.pdf"}
     if source is not None:
         metadata["source"] = source
+    if object_key is not None:
+        metadata["object_key"] = object_key
     assert await store.document_repo.add_file_to_partition(file_id=file_id, partition=partition, file_metadata=metadata)
 
 
-async def test_referenced_sources_names_only_paths_a_row_holds(postgres_store):
+async def test_referenced_object_keys_names_the_keys_a_row_names(postgres_store):
     for partition in ("a", "b"):
         await postgres_store.partition_repo.create_partition(partition)
-    await _add(postgres_store, "f1", "a", "/data/1_report.pdf")
-    # A copy keeps its source's ``source``, here in another partition.
-    await _add(postgres_store, "f1-copy", "b", "/data/1_report.pdf")
+    await _add(postgres_store, "f1", "a", "/data/originals/k1.pdf", "originals/k1.pdf")
+    # A copy made before copies got their own object names its source's key.
+    await _add(postgres_store, "f1-copy", "b", "/data/originals/k1.pdf", "originals/k1.pdf")
+    # A row written before keys were recorded names its file by its source.
     await _add(postgres_store, "f2", "a", "/data/2_notes.md")
-    await _add(postgres_store, "f3", "a", None)
+    # A row's key wins over its source: this row names k3, not k4.
+    await _add(postgres_store, "f3", "a", "/data/originals/k4.pdf", "originals/k3.pdf")
+    await _add(postgres_store, "f4", "a", None)
 
     repo = postgres_store.document_repo
-    found = await repo.referenced_sources(["/data/1_report.pdf", "/data/2_notes.md", "/data/gone.pdf", ""])
-    assert found == {"/data/1_report.pdf", "/data/2_notes.md"}
-    assert await repo.referenced_sources([]) == set()
+    sources = {
+        "originals/k1.pdf": ["/data/originals/k1.pdf"],
+        # On S3, the key and the data_dir path the object was copied from.
+        "legacy/2_notes.md": ["legacy/2_notes.md", "/data/2_notes.md"],
+        "originals/k3.pdf": ["/data/originals/k3.pdf"],
+        "originals/k4.pdf": ["/data/originals/k4.pdf"],
+        "originals/gone.pdf": ["/data/originals/gone.pdf"],
+    }
+    found = await repo.referenced_object_keys(sources)
+    assert found == {"originals/k1.pdf", "legacy/2_notes.md", "originals/k3.pdf"}
+    assert await repo.referenced_object_keys({}) == set()
 
     await repo.remove_file_from_partition("f1", "a")
-    assert await repo.referenced_sources(["/data/1_report.pdf"]) == {"/data/1_report.pdf"}
+    assert await repo.referenced_object_keys({"originals/k1.pdf": ["/x"]}) == {"originals/k1.pdf"}
     await repo.remove_file_from_partition("f1-copy", "b")
-    assert await repo.referenced_sources(["/data/1_report.pdf"]) == set()
+    assert await repo.referenced_object_keys({"originals/k1.pdf": ["/x"]}) == set()
 
 
-async def test_list_partition_sources(postgres_store):
+async def test_list_partition_originals(postgres_store):
     for partition in ("a", "b"):
         await postgres_store.partition_repo.create_partition(partition)
-    await _add(postgres_store, "f1", "a", "/data/1_report.pdf")
-    await _add(postgres_store, "f1-copy", "a", "/data/1_report.pdf")
+    await _add(postgres_store, "f1", "a", "/data/originals/k1.pdf", "originals/k1.pdf")
+    await _add(postgres_store, "f1-copy", "a", "/data/originals/k1.pdf", "originals/k1.pdf")
     await _add(postgres_store, "f2", "a", "/data/2_notes.md")
     await _add(postgres_store, "f3", "a", None)
     await _add(postgres_store, "g1", "b", "/data/3_other.pdf")
 
-    sources = await postgres_store.document_repo.list_partition_sources("a")
-    assert sorted(sources) == ["/data/1_report.pdf", "/data/2_notes.md"]
-    assert await postgres_store.document_repo.list_partition_sources("missing") == []
+    def ordered(rows):
+        return sorted(rows, key=lambda row: str(row["source"]))
+
+    originals = await postgres_store.document_repo.list_partition_originals("a")
+    assert ordered(originals) == [
+        {"object_key": None, "source": "/data/2_notes.md"},
+        {"object_key": "originals/k1.pdf", "source": "/data/originals/k1.pdf"},
+    ]
+    assert await postgres_store.document_repo.list_partition_originals("missing") == []
     # The same read on the connection a partition delete's lock holds.
     async with postgres_store.partition_repo.partition_operation_lock("a") as operation:
-        assert sorted(await operation.list_partition_sources("a")) == sorted(sources)
+        assert ordered(await operation.list_partition_originals("a")) == ordered(originals)
 
 
 async def test_count_unsettled_jobs(postgres_store):
@@ -84,20 +106,42 @@ async def test_count_unsettled_jobs(postgres_store):
     assert await jobs.count_unsettled_jobs(created_before=now - timedelta(days=5)) == 0
 
 
-async def test_the_lookup_uses_the_source_index(postgres_store):
+async def test_the_lookup_is_an_index_scan(postgres_store):
     await postgres_store.partition_repo.create_partition("a")
-    await _add(postgres_store, "f1", "a", "/data/1_report.pdf")
+    await _add(postgres_store, "f1", "a", "/data/originals/k1.pdf", "originals/k1.pdf")
     async with postgres_store.document_repo.pool.acquire() as conn:
         async with conn.transaction():
             # The table is tiny, so tell the planner to avoid a sequential scan:
-            # the plan then shows whether the query matches the index expression.
+            # the plan then shows whether the query matches the index expressions.
+            await conn.execute("SET LOCAL enable_seqscan = off")
+            plan = await conn.fetch(
+                "EXPLAIN SELECT DISTINCT file_metadata ->> 'object_key' AS object_key, "
+                "file_metadata ->> 'source' AS source FROM files "
+                "WHERE file_metadata ->> 'object_key' = ANY($1::text[]) "
+                "OR (file_metadata ->> 'source' = ANY($2::text[]) AND file_metadata ->> 'object_key' IS NULL)",
+                ["originals/k1.pdf"],
+                ["/data/originals/k1.pdf"],
+            )
+    text = "\n".join(row[0] for row in plan)
+    # Both sides by index: a row's key, and a row without one (which the
+    # planner may find through either index).
+    assert "ix_files_object_key" in text and "Seq Scan" not in text
+
+
+async def test_the_lookup_of_keyless_relative_sources_is_an_index_scan(postgres_store):
+    await postgres_store.partition_repo.create_partition("a")
+    await _add(postgres_store, "f1", "a", "../data/1713700000000_a1b2_old.pdf")
+    async with postgres_store.document_repo.pool.acquire() as conn:
+        async with conn.transaction():
             await conn.execute("SET LOCAL enable_seqscan = off")
             plan = await conn.fetch(
                 "EXPLAIN SELECT DISTINCT file_metadata ->> 'source' AS source FROM files "
-                "WHERE file_metadata ->> 'source' = ANY($1::text[])",
-                ["/data/1_report.pdf"],
+                f"WHERE {KEYLESS_RELATIVE_SOURCE} "
+                "AND regexp_replace(file_metadata ->> 'source', '^.*/', '') = ANY($1::text[])",
+                ["1713700000000_a1b2_old.pdf"],
             )
-    assert "ix_files_source" in "\n".join(row[0] for row in plan)
+    text = "\n".join(row[0] for row in plan)
+    assert "ix_files_keyless_relative_source" in text and "Seq Scan" not in text
 
 
 # --- the migration ------------------------------------------------------------------

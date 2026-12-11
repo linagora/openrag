@@ -13,6 +13,66 @@ The commands are written for bash. In zsh, run `setopt interactive_comments sh_w
 first. Without it, zsh does not treat `#` as the start of a comment and does not
 split `$DC` into `docker compose`, so the commands below fail.
 
+## OpenRAG UNRELEASED: Marker memory on large PDFs
+
+Marker no longer extracts the images of a PDF whose partition does not caption
+them: they were rendered, copied between processes and held until the file's
+last chunk, then dropped unread. The images it does extract leave the Marker
+child PNG-encoded instead of decoded; one that cannot be encoded leaves decoded,
+as before. A chunk of pages whose largest page would render above
+`MARKER_MAX_PAGE_MEGAPIXELS` is rendered at a lower dpi, all its pages alike. At
+the default of 16, a chunk whose pages are all A2 or smaller is untouched. See
+`env_vars.md`.
+
+This release moves the indexer actors to a new generation, `v26`: the pipeline
+now tells the parser whether to extract images, which an older worker never does,
+and workers read uploads from the store `UPLOAD_STORE` picks.
+With Ray inside the OpenRAG pod or container, the default, the upgrade restarts
+Ray and the indexer workers and the parser pools are replaced, so nothing more
+is needed. On a shared Ray cluster (`ray.enabled:
+true`, or an external cluster), the previous release's indexer workers keep
+running: stop traffic and wait until no indexing task is active before the
+first replica of this release starts, as in
+[Upgrades that change the indexer generation](/openrag/documentation/kubernetes/#upgrades-that-change-the-indexer-generation).
+On an external cluster, retire the previous generation there (`v22` from 2.3.7,
+`v23` to `v25` on a build of `develop`), as described in
+[Retire an old indexer actor generation](/openrag/documentation/deploy_ray_cluster/#retire-an-old-indexer-actor-generation).
+
+The `MarkerPool` actor is detached too, and is replaced by `MarkerPool-v2` in
+this release (see [where uploaded files are stored](#openrag-unreleased-where-uploaded-files-are-stored)):
+the new pool extracts images only when needed. On an external Ray cluster, kill
+the previous `MarkerPool` once no previous replica indexes.
+
+## OpenRAG UNRELEASED: query expansion removed
+
+Retrieval no longer expands a query. The `multiQuery` retriever had the LLM write
+variants of each query and searched with all of them; the `hyde` retriever had it
+write an answer to the query and searched with that. Both are removed: retrieval
+searches each query once, as the `single` retriever of the seeded `default`
+preset did, and a retrieval preset has no `type` any more. The query
+contextualizer still rewrites the last message as a standalone query, and splits
+a question into sub-queries when it covers independent parts (two periods, two
+products), but it does not add rephrasings of the same question.
+
+The upgrade deletes the retrieval presets named `multiquery` and `hyde`, edited
+or not, unless a partition uses one; to keep an edited one, rename it before
+upgrading. A partition on one keeps it: the preset no longer expands the query,
+and keeps its other settings (candidate and result limits, similarity threshold,
+reranker), which can differ from `default`'s. Moving the partition to `default`
+gives it `default`'s settings as well, so its results can change by more than the
+expansion: compare the two presets first, or rename this one to keep its settings
+under a name that no longer suggests an expansion. The upgrade removes `type`,
+`llm`, `hyde_prompt_name` and `multi_query_prompt_name` from the stored retrieval
+presets. A downgrade restores neither these fields nor the deleted presets; a
+request that still sends the fields has no effect. `GET /presets/options` no
+longer returns `retrieval_types`. `RETRIEVER_TYPE` is no longer read: remove it.
+The retrieval configuration fingerprint, in a retrieval trace and in a partition
+snapshot, changes once, even for an unchanged preset: the removed fields no longer
+go into it.
+The `hyde` and `multi_query` prompts are no longer used; they can still be listed,
+edited and deleted, but not created. See
+[Pipeline Presets](/openrag/documentation/api/#-pipeline-presets).
+
 ## OpenRAG UNRELEASED: the bundled PostgreSQL image
 
 The Helm chart now pins the bundled PostgreSQL image to PostgreSQL 18.7.0 by
@@ -54,6 +114,139 @@ As for `POSTGRES_RUN_MIGRATIONS`, the chart can check `env.secrets` only when it
 renders the Secret itself: a `POSTGRES_AUTO_CREATE_DB` in an `env.existingSecret` or
 in a secret from an external secrets operator replaces `autoCreateDatabase`
 unchecked.
+
+## OpenRAG UNRELEASED: where uploaded files are stored
+
+Uploads, `index_url` downloads and `extractText` files are stored under new
+directories of `DATA_DIR`: `originals/<partition>/<file id>/<upload id>.<ext>`
+for a file kept after indexing, `uploads/` with `SAVE_UPLOADED_FILES=false`, and
+`tmp/` for a file read once. The partition and file id are base64-encoded and the
+file name is an upload id: the name a user gave is in the catalog, and a download
+from `/static` still offers it for "Save as". Files uploaded before stay where they
+are and are served, copied and deleted as before.
+
+Each file's catalog row now names its stored file by an `object_key`, the key it
+is stored under. A database migration sets it for every row, from the path the row
+records, resolving `DATA_DIR` from the configuration of the process that runs it:
+run it with the API's `DATA_DIR`. A row whose path is outside `DATA_DIR` (an
+earlier `DATA_DIR`, an `index_url` download in `/tmp`) gets none: as before,
+`/static` answers `404` for it and its file is not deleted. An `object_key` a
+client sent in a file's metadata before the upgrade is replaced or removed.
+
+Stop every API and MCP server of the previous release, and let its indexing
+finish, before the migration runs: they still let a client set `object_key`, and
+its workers write it to the row of a file they are still indexing, which the new
+release would then act on. Stop traffic and wait until no indexing task is active
+(`GET /queue/tasks?task_status=active` returns no task). Docker Compose's `up`
+stops the old container before the new one starts, and so does the chart with the
+embedded Ray (its `Recreate` strategy).
+
+On a shared Ray cluster (`ray.enabled: true`, or an external cluster set through
+`RAY_ADDRESS`) this is required, and not enough: this release moves the indexer
+to generation `v26`, so follow
+[Upgrades that change the indexer generation](/openrag/documentation/kubernetes/#upgrades-that-change-the-indexer-generation).
+The chart replaces OpenRAG pods one at a time, and with
+`postgresProvisioning.migrationJob.enabled` the migration Job runs while the
+previous release still serves: scale the OpenRAG Deployment to zero before
+`helm upgrade`. That does not stop what the previous release runs on the Ray
+cluster: its workers, and under Ray Serve its API, which keeps serving after the
+OpenRAG pods are gone. Delete every Ray pod too, as in
+[recreate the Ray pods](#openrag-235-on-kubernetes-recreate-the-ray-pods), and on
+an external cluster retire the previous generation there, as described in
+[Retire an old indexer actor generation](/openrag/documentation/deploy_ray_cluster/#retire-an-old-indexer-actor-generation).
+
+The migration updates `files` in batches of 1,000 rows, each committed on its own,
+so a row is locked only while its batch is written; then it builds an index on
+`files` concurrently, so writes go on meanwhile.
+
+Rolling back keeps working once the migration is downgraded: the downgrade
+removes `object_key` from every row. A previous release that applies migrations at
+startup refuses to start until then. One that doesn't
+(`postgresProvisioning.runMigrationsInApp: false`) starts on the upgraded database
+and lets clients set `object_key` again, and neither `helm rollback` nor its
+migration Job (a `pre-upgrade` hook) runs the downgrade. Run it before rolling
+back, from a pod of this release. `28e0fe341729-1` is the revision before this
+migration, whichever it is; to roll back further, downgrade to the last revision
+of the release you go back to:
+
+```bash
+kubectl exec -n <release namespace> deploy/<fullname>-openrag -- \
+  uv run --no-dev alembic -c /app/openrag/services/persistence/migrations/alembic/alembic.ini downgrade 28e0fe341729-1
+```
+
+Each new
+file's row still names its path, and the previous release offers it for "Save as"
+under its upload id.
+Only spreadsheets lose their download again: their chunks name only the file
+name, so the previous release's `/static` answers `404` for them, as it did before.
+A new file the previous release deletes leaves its hidden `.<name>.meta` behind,
+which `scripts/find_orphan_originals.py` doesn't list: its documentation says when
+to delete those.
+
+Do not create `originals`, `uploads`, `tmp` or `legacy` at the top of `DATA_DIR`.
+`DATA_DIR` must be on a case-sensitive filesystem: partition names and file ids are
+stored base64-encoded, and `aaa` and `aaG` encode to `YWFh` and `YWFH`.
+
+A partition name or file id longer than 191 bytes is now refused with `400` at
+upload, copy and `index_url`: it cannot be stored under its own directory. Such a
+partition can still be created, but takes no upload, and a file already indexed
+under such an id can be deleted but no longer replaced. To find them:
+
+```sql
+SELECT partition FROM partitions WHERE octet_length(partition) > 191;
+SELECT partition_name, file_id FROM files WHERE octet_length(file_id) > 191;
+```
+
+A copy of a file gets its own original, so deleting either no longer takes the
+other's. It takes as much space as its source's, and with the default
+`FILE_FENCES=ray` neither is deleted with its file:
+`scripts/find_orphan_originals.py --delete` removes those no file uses. It is made
+from the source's original when the copy starts. A copy of a file uploaded with
+`SAVE_UPLOADED_FILES=false`, whose upload is deleted once indexed, gets none, and
+neither does one that starts while its source is being deleted: the copy names its
+source's, as copies did before, and `/static` answers `404` for it once that is
+gone.
+
+`/static` serves the original the file's catalog row names, never the chunk's, so
+it now serves spreadsheets too: their chunks name only the file name, and
+`/static` answered `404` for them. A request for several byte ranges gets the
+whole file instead of a multipart answer, which was sent cut short; a single
+range, as media players send, is served as before. A download paused before the
+upgrade and resumed with a date in `If-Range` (the `Last-Modified` the previous
+release sent) starts over from the beginning once: the route sends no
+`Last-Modified`, and resumes only on its ETag.
+
+`scripts/find_orphan_originals.py` lists the files under the new directories too.
+Its summary names the store it read (`store`) instead of `data_dir`.
+
+The parser pools are named `MarkerPool-v2`, `DoclingPool-v2`, `WhisperPool-v2`
+and `WhisperActor-v2`: they read an upload from the store by its key, on the
+node they run on, and the previous release's pools can't. With `UPLOAD_STORE=s3`
+they no longer need the uploads' volume; with `fs` they still read `DATA_DIR`,
+so every node that runs them keeps it mounted. On Docker Compose, and wherever Ray starts with the API,
+the old pools stop with it. On a shared Ray cluster that outlives the release,
+kill the old `MarkerPool`, `DoclingPool`, `WhisperPool` and `WhisperActor`
+actors once no previous replica indexes, or they keep their GPU memory.
+From a node of the cluster:
+
+```python
+import ray
+
+ray.init(address="auto", namespace="openrag")
+for name in ("MarkerPool", "DoclingPool", "WhisperPool", "WhisperActor"):
+    try:
+        ray.kill(ray.get_actor(name))
+    except ValueError:  # not running on this cluster
+        pass
+```
+
+`POST /actors/{name}/restart` takes only the new names.
+
+A chat source no longer carries a `file_url` when `/static` would answer `404`
+for it: a file uploaded with `SAVE_UPLOADED_FILES=false`, before this release
+too, whose upload is deleted once indexed, and a copy that names an original
+which is gone. `chunk_url` is unchanged, and Chainlit shows the passage of such
+a source, a PDF's included, instead of leaving it out.
 
 ## OpenRAG 2.3.7: the reranker model revision
 
@@ -221,62 +414,92 @@ of chat threads, on that identifier. The name a user sees is unchanged.
 Every chat user logs in again once after the upgrade: Chainlit sessions from the
 previous release still name the old identifier, so they are refused.
 
-The rest only matters if Chainlit chat history is persisted (`CHAINLIT_DATALAYER_COMPOSE`
-set, see [Chainlit data persistency](/openrag/documentation/chainlit_data_persistency/)).
-After the upgrade, each user gets a new Chainlit user on first login, and threads
-created before the upgrade no longer appear in their history. They are not
-deleted. To keep them, rename the existing Chainlit users once, in the Chainlit
-data-layer database, after stopping the previous release and before starting
-this one: a login creates the user's new Chainlit user, and the rename would then
-fail.
+The rest only matters if Chainlit chat history is persisted: `CHAINLIT_DATALAYER_COMPOSE`
+or `DATABASE_URL` is set for OpenRAG, as
+[Chainlit data persistency](/openrag/documentation/chainlit_data_persistency/) sets it up.
+Under the previous release, accounts that shared a Chainlit user could open each
+other's threads, and the source links in those threads carry the API token, or in
+OIDC mode the session, they were signed in with. The database does not record
+reliably which accounts shared one, so the two steps below hold every thread from
+before the upgrade and replace every credential:
 
-First, move aside any Chainlit user already named like the new identifiers. The
-previous release named users after their display name, so such a row was made by
-an account whose display name read `openrag-user:<id>`. Left in place, it would
-go to account `<id>`, threads included:
+- Each user starts with an empty chat history. The threads from before the upgrade
+  stay in the database, but no account can open them.
+- Every account needs a new API token, API clients included.
 
-```sql
-UPDATE "User" SET identifier = 'pre-2.3.6:' || identifier WHERE identifier LIKE 'openrag-user:%';
-```
+Run both steps once no instance of the previous release is running, ideally after
+stopping it and before starting 2.3.6. Step 2 ends by starting OpenRAG.
 
-Then rename each account's Chainlit user. This query, run on the OpenRAG
-database, writes one statement per account, from what Chainlit used before (the
-display name, else the email, else `User #<id>`). It quotes the values and leaves
-out a value several accounts share: before this release those accounts were the
-same Chainlit user, so their threads cannot be told apart and should not be handed
-to either one.
+#### 1. Hold the threads
 
-```sql
-SELECT format('UPDATE "User" SET identifier = %L WHERE identifier = %L;', 'openrag-user:' || id, old)
-FROM (SELECT id, old, count(*) OVER (PARTITION BY old) AS n
-      FROM (SELECT id, COALESCE(NULLIF(display_name, ''), NULLIF(email, ''), 'User #' || id) AS old
-            FROM users) u) s
-WHERE n = 1 ORDER BY id;
-```
-
-Before running the statements in the Chainlit data-layer database, remove the one
-of an account whose display name or email changed since its threads were created,
-for example through `OIDC_CLAIM_MAPPING`, which rewrites the display name at each
-login, or an administrator renaming it. The query reads today's values, and a value
-another account used before belongs to that account's threads.
-
-In every authentication mode, also regenerate the API token of every account whose
-value was shared (`POST /users/{id}/regenerate_token`): a PDF, image or media
-source in a chat thread links to a URL carrying its owner's API token whenever the
-chat was signed in with that token, which is always the case in token mode and, in
-OIDC mode, a sign-in with an API token instead of the identity provider. These
-accounts could open each other's threads. They are the ones the query above leaves
-out:
+A Chainlit user named `openrag-user:<id>` goes to account `<id>` at its next login,
+threads included. One may predate 2.3.6: the previous release named Chainlit users
+after the display name, so an account could make one by taking that name, and the
+rename statements this page first gave for 2.3.6 could give an account another's
+threads. And any signed-in user can read a shared thread. Run this in the Chainlit
+data-layer database: it moves those users aside, under a name no login produces,
+and stops sharing every thread:
 
 ```sql
-SELECT id, old
-FROM (SELECT id, old, count(*) OVER (PARTITION BY old) AS n
-      FROM (SELECT id, COALESCE(NULLIF(display_name, ''), NULLIF(email, ''), 'User #' || id) AS old
-            FROM users) u) s
-WHERE n > 1 ORDER BY old, id;
+BEGIN;
+UPDATE "User" SET identifier = 'pre-2.3.6:' || identifier || ':' || id WHERE identifier LIKE 'openrag-user:%';
+UPDATE "Thread" SET metadata = metadata::jsonb - 'is_shared' - 'shared_at' WHERE metadata::jsonb -> 'is_shared' IS NOT NULL;
+COMMIT;
 ```
 
-Skipped accounts start a new history; their old threads stay in the database.
+If 2.3.6 already ran, this also moves aside the users it created, with the threads
+written since the upgrade. Each user gets a new Chainlit user at the next login.
+
+#### 2. Replace every API token and sign everyone out
+
+Run this on the OpenRAG database. It removes the token of every account but
+account 1, and ends every OIDC session:
+
+```sql
+BEGIN;
+UPDATE users SET token = NULL WHERE id <> 1;
+UPDATE oidc_sessions SET revoked_at = now() WHERE revoked_at IS NULL;
+COMMIT;
+```
+
+Then, before starting OpenRAG, or recreating it if 2.3.6 is running:
+
+- Set a new `AUTH_TOKEN`. OpenRAG writes it to account 1 at each start. If you did
+  not set it before, you can remove it again afterwards: account 1 keeps the
+  token.
+- For an account in `auth.seed_users`, change its configured token, which OpenRAG
+  also writes back at each start.
+- Set a new `CHAINLIT_AUTH_SECRET`. Chainlit signs its logins with it, and a login
+  lasts 15 days, restarts included.
+
+Generate each new value with `printf 'or-%s\n' "$(openssl rand -hex 16)"`: an
+`AUTH_TOKEN` in that format keeps working during a failed-auth lockout (see
+[OpenRAG 2.3.6](#openrag-236)), and each value must be at least 12 characters.
+With Compose, put these values in the environment file 2.3.6 reads, the one
+`OPENRAG_ENV_FILE` names (`infra/compose/.env` by default): 2.3.6 ignores
+`SHARED_ENV`. If your settings are still in a `SHARED_ENV` file, move them first, as
+[OpenRAG 2.3.6: credential checks and embedder sync](#openrag-236-credential-checks-and-embedder-sync)
+describes.
+
+Start or recreate OpenRAG, so that it reads the new values: with Compose,
+`docker compose up -d`, since `docker compose restart` keeps the old ones. With
+`ray.enabled: true` on Kubernetes, also delete the Ray pods, which run the API
+under Ray Serve and keep the old values until recreated
+(`kubectl delete pod -n <release namespace> -l ray.io/cluster=<fullname>-raycluster`).
+With `env.existingSecret` or an external secrets provider, changing the Secret does
+not restart the API pod (the chart's `checksum/secret` only covers chart values):
+also run `kubectl rollout restart -n <release namespace> deployment/<fullname>-openrag`.
+Then check that account 1's old token is refused. If it still works, a process that
+started with the old value put it back, as an old pod can during a rolling update: once
+no old pod is left, restart the API once more (see
+[Rotating a secret](/openrag/documentation/kubernetes/#rotating-a-secret)).
+
+Every chat user signs in again. In token mode, the chat login takes the account's API
+token as its password. An account in `auth.seed_users` signs in with the new token
+configured above; do not regenerate it, since the next start writes the configured
+one back. Every other account but account 1 needs a regenerated token
+(`POST /users/{id}/regenerate_token`, as an administrator) before its user can sign in
+to the chat, as does any API client.
 
 ## OpenRAG 2.3.6: credential checks and embedder sync
 
@@ -304,7 +527,16 @@ For a custom file, pass its absolute path with `--output`, for example
 preserves the token in the selected file, fills in missing template settings,
 and migrates supported legacy `SHARED_ENV` paths. If it cannot resolve the old
 path, configure the custom file as described below and remove `SHARED_ENV`.
-Restore your previous `SHARED_ENV` setting if you roll back to 2.3.5 Compose.
+The script reads a relative `SHARED_ENV` from the directory of the file it
+updates, where Compose read it from `infra/compose/`: in a custom file stored
+elsewhere, replace a relative `SHARED_ENV` with its absolute path first. If
+`SHARED_ENV` names a second file, merge that file into this one and remove
+`SHARED_ENV` before running the script, so that the steps below apply to one file.
+The API read its settings from that file: where both files set the same setting,
+such as `AUTH_TOKEN`, keep that file's value.
+If you roll back to 2.3.5 Compose, point `SHARED_ENV` at the merged file, not the
+file it named before: that one still holds the old values, such as the `AUTH_TOKEN`
+replaced in the Chainlit section above.
 
 Keep the environment file private. For any custom file, set `OPENRAG_ENV_FILE`
 in that file to its own absolute path and pass the same path to Compose with

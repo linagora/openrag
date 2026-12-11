@@ -24,7 +24,7 @@ How a key is made safe:
   job reads.
 * The suffix is the one the file is parsed as (``.pdf``), so a path-based
   parser can open the stored file as it is. It is the only part of the
-  filename in the key; the filename itself travels as object metadata.
+  filename in the key; the filename itself stays in the catalog row.
 * A legacy path has no empty, ``.``, ``..`` or hidden (``.name``) part: the
   filesystem store keeps its own files under hidden names.
 * No component is longer than 255 bytes (a filesystem name limit) and no
@@ -33,12 +33,17 @@ How a key is made safe:
 
 A key can also name the markdown copy of a parse: ``{key}.md``
 (:func:`markdown_sidecar_key`).
+
+Under a filesystem root, the object of ``originals/…`` is the file at
+``{root}/originals/…`` and the object of ``legacy/{path}`` the file at
+``{root}/{path}``. :func:`key_for_path` reads a key back from such a path.
 """
 
 from __future__ import annotations
 
 import base64
 import binascii
+import os
 import re
 import uuid
 from dataclasses import dataclass
@@ -74,8 +79,9 @@ class ParsedKey:
     # The upload_id of an originals/ or uploads/ key, the uuid of a tmp/ key.
     upload_id: str | None = None
     suffix: str = ""
-    # True for ``{key}.md`` of an originals/ or uploads/ key. A legacy/ path
-    # ending in ``.md`` is a markdown upload as much as a sidecar, so it is
+    # True for ``{key}.md`` of an originals/ or uploads/ key with a suffix.
+    # The sidecar of one without (``{upload_id}.md``) and a legacy/ path ending
+    # in ``.md`` read as a markdown upload as much as a sidecar, so they are
     # never flagged.
     markdown_sidecar: bool = False
     # The path under data_dir of a legacy/ key.
@@ -152,16 +158,92 @@ def legacy_key_for_source(source: str | PurePath, data_dir: str | PurePath) -> s
         return None
 
 
+def key_for_path(path: str | PurePath, root: str | PurePath) -> str | None:
+    """The key of the object a filesystem store under ``root`` keeps at ``path``, or ``None``.
+
+    A path under ``originals/``, ``uploads/`` or ``tmp/`` is that key, if this
+    module could have built it. Any other path under ``root`` is a file stored
+    before the object store: its ``legacy/`` key. ``None`` for a path outside
+    ``root``, one under ``legacy/`` (which holds no file: ``legacy/x`` is the
+    file at ``x``), or one no key names. Lexical, like
+    :func:`legacy_key_for_source`.
+    """
+    try:
+        relative = PurePosixPath(path).relative_to(PurePosixPath(root))
+    except ValueError:
+        return None
+    if not relative.parts:
+        return None
+    if relative.parts[0] in PREFIXES - {LEGACY}:
+        try:
+            return validate_key(relative.as_posix())
+        except InvalidObjectKeyError:
+            return None
+    # legacy_key refuses a path under any prefix, legacy/ included.
+    return legacy_key_for_source(path, root)
+
+
+def absolute_source(source: str) -> str:
+    """A catalog row's ``source`` as an absolute path, to read a key back from.
+
+    Releases up to 1.1.7 recorded ``DATA_DIR`` joined to the name without
+    resolving it: ``../data/<name>`` with the default ``DATA_DIR``, read from
+    the API's working directory, where the process reading it runs too. Such a
+    path is joined to the working directory and normalized; an absolute one is
+    returned as it is, and so is an empty one, which names nothing.
+    """
+    if not source or os.path.isabs(source):
+        return source
+    return os.path.normpath(os.path.join(os.getcwd(), source))
+
+
+def path_for_key(key: str, root: str | PurePath) -> PurePosixPath:
+    """The path under ``root`` the object under ``key`` has on a filesystem store.
+
+    The inverse of :func:`key_for_path`: a ``legacy/`` key names the file at
+    its relative path, any other key the file at the key itself. Lexical.
+    Raises ``InvalidObjectKeyError`` for an invalid key.
+    """
+    parsed = parse_key(key)
+    relative = parsed.relative_path if parsed.prefix == LEGACY else key
+    return PurePosixPath(root).joinpath(*relative.split("/"))
+
+
 def markdown_sidecar_key(key: str) -> str:
-    """The key of the markdown copy of an upload's parse."""
+    """The key of the markdown copy of an upload's parse: ``{key}.md``.
+
+    That of a key without a suffix, ``{upload_id}.md``, parses as a markdown
+    upload's key. No upload has it, since an upload id names one object, and
+    the orphan scan keeps a ``.md`` while the key it may be the parse of is
+    referenced.
+    """
     parsed = parse_key(key)
     if parsed.prefix == TMP or parsed.markdown_sidecar:
         raise InvalidObjectKeyError("Only an originals/, uploads/ or legacy/ object has a markdown sidecar.")
-    if parsed.prefix != LEGACY and not parsed.suffix:
-        # ``{upload_id}`` + ``.md`` would read back as a markdown upload.
-        raise InvalidObjectKeyError("Only an object stored under a suffix has a markdown sidecar.")
     # Checked whole: a legacy name near 255 bytes has no room for ``.md``.
     return validate_key(key + MARKDOWN_SIDECAR_SUFFIX)
+
+
+def suffix_of(key: str) -> str:
+    """The suffix the object under ``key`` is parsed as.
+
+    The key's own suffix; for a ``legacy/`` key, its file name's, if it could
+    end a key (``""`` otherwise). What a copy of the object is stored under.
+    """
+    parsed = parse_key(key)
+    if parsed.prefix != LEGACY:
+        return parsed.suffix
+    suffix = PurePosixPath(parsed.relative_path).suffix
+    return suffix if _SUFFIX_RE.fullmatch(suffix) else ""
+
+
+def storable_suffix(suffix: str) -> str:
+    """The suffix to store a file under: ``suffix`` if a key can end with it, else none.
+
+    A name's suffix can be anything (``minutes.cozy-note``); one no key can
+    hold is left out, and a parser that needs it gets a copy under it.
+    """
+    return suffix if isinstance(suffix, str) and (not suffix or _SUFFIX_RE.fullmatch(suffix)) else ""
 
 
 def validate_suffix(suffix: str) -> str:
@@ -278,14 +360,19 @@ __all__ = [
     "TMP",
     "UPLOADS",
     "ParsedKey",
+    "absolute_source",
     "decode_component",
     "encode_component",
+    "key_for_path",
     "legacy_key",
     "legacy_key_for_source",
     "markdown_sidecar_key",
     "new_upload_id",
     "original_key",
     "parse_key",
+    "path_for_key",
+    "storable_suffix",
+    "suffix_of",
     "tmp_key",
     "upload_key",
     "validate_key",

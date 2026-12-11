@@ -68,11 +68,11 @@ Openrag loads all files into a pivot markdown file format before proceeding to c
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| `IMAGE_CAPTIONING` | `bool` | `true` | If `true`, an LLM is used to describe images and convert them into text using a [specific prompt](https://github.com/linagora/openrag/blob/main/openrag/prompts/templates/image_captioning_tmpl.txt). The image in files are replaced by their descriptions |
-| `SAVE_MARKDOWN` | `bool` | `false` | If `true`, the pivot-format markdown produced during parsing (after image captioning) is saved next to the uploaded file as `<file>.md`. Useful for debugging and verifying the correctness of the generated markdown. Page changes are marked with `<!-- page N -->`, and images left without a description show their alt text (or `[Image]`). Only files stored under `DATA_DIR` get a copy. The copy is kept whatever `SAVE_UPLOADED_FILES` says, and nothing deletes it afterwards (deleting the file or its partition doesn't either), so turn the flag off once you're done. With `FILE_FENCES=postgres`, it is deleted with its file: when the file is deleted or replaced, when its partition is deleted, and when its job fails while `SAVE_UPLOADED_FILES` is `true`. |
-|`SAVE_UPLOADED_FILES`|`bool`|`true`| When `true`, uploaded files are stored on disk. You must enable this option if you want Chainlit to show sources while chatting. With `FILE_FENCES=postgres`, a stored upload is deleted once no file uses it: when its file is deleted or replaced, when its partition is deleted, and when its job fails. A copy of the file in another partition keeps it.|
+| `IMAGE_CAPTIONING` | `bool` | `true` | If `true`, an LLM is used to describe images and convert them into text using a [specific prompt](https://github.com/linagora/openrag/blob/main/openrag/prompts/templates/image_captioning_tmpl.txt). Images in files are replaced by their descriptions. Remote images referenced by Markdown URLs are not fetched or captioned; their original links are retained. |
+| `SAVE_MARKDOWN` | `bool` | `false` | If `true`, the pivot-format markdown produced during parsing (after image captioning) is saved next to the uploaded file as `<file>.md`. Remote Markdown image links are retained without captioning. Useful for debugging and verifying the correctness of the generated markdown. Page changes are marked with `<!-- page N -->`, and uncaptioned, non-remote images with an in-text placeholder are represented by their alt text (or `[Image]`). Only uploads OpenRAG stored itself (under `DATA_DIR`) get a copy, next to the file; a copy of a file made with `/copy` gets none, since it isn't parsed again. The copy is kept whatever `SAVE_UPLOADED_FILES` says. With the default `FILE_FENCES=ray`, nothing deletes it afterwards (deleting the file or its partition doesn't either), so turn the flag off once you're done. With `FILE_FENCES=postgres`, it is deleted with its file: when the file is deleted or replaced, when its partition is deleted, and when its job fails while `SAVE_UPLOADED_FILES` is `true`. |
+|`SAVE_UPLOADED_FILES`|`bool`|`true`| When `true`, uploaded files are kept after indexing, under `DATA_DIR/originals/`. When `false`, an upload is stored under `DATA_DIR/uploads/` and deleted once its indexing job ends, failed or not. Chat answers still cite their sources then, but the original can no longer be downloaded: `/static` answers `404`, and since UNRELEASED a chat source carries no `file_url` for it. Chainlit then shows the source's passage, a PDF, image, audio or video source's included. With `FILE_FENCES=postgres`, a kept upload is deleted once no file uses it: when its file is deleted or replaced, when its partition is deleted, and when its job fails. A copy of the file gets its own original, so deleting either keeps the other's, unless the source is deleted just as the copy starts: the copy then names the source's original, which is gone. A copy of a file uploaded while this was `false` gets none and names that file's upload. A copy made before UNRELEASED shares its source's, which stays while either file does.|
 | `CONTENT_DEDUPLICATION_ENABLED` | `bool` | `true` | Rejects a file when identical content already exists in the same partition. Set it to `false` when a test intentionally indexes duplicates. |
-| `FILE_FENCES` | `str` | `ray` | Where the per-file fences live: `ray` or `postgres`. With `postgres`, an upload or replace of a file that is being indexed or deleted is refused with `409`; a delete of a file being indexed stops the indexing and wins, and a delete of a file already being deleted waits for it (up to 60 s, then `409`); an indexing task whose file was deleted meanwhile cannot write it back. With `postgres`, uploaded files are also deleted with their file (see `SAVE_UPLOADED_FILES`). Set the same value on every API replica: a replica on `ray` doesn't take the fences, so a file it deletes can be written back by a task the others started. Not yet meant for production. |
+| `FILE_FENCES` | `str` | `ray` | Where the per-file fences live: `ray` or `postgres`. With `postgres`, one operation changes a file at a time (upload, replace, delete, metadata update, copy into it): an upload, replace, metadata update or copy of a busy file is refused with `409`; a delete of a file being indexed stops the indexing and wins, and a delete of a file being deleted or updated waits for it (up to 60 s, then `409`); an indexing task whose file was deleted meanwhile cannot write it back. See [Concurrent operations on one file](/openrag/documentation/api/#concurrent-operations-on-one-file). With `postgres`, uploaded files are also deleted with their file (see `SAVE_UPLOADED_FILES`). Set the same value on every API replica: a replica on `ray` doesn't take the fences, so a file it deletes can be written back by a task the others started. Not yet meant for production. |
 | `PDFLOADER` | `str` | `PyMuPDFLoader` | PDF parsing engine. `PyMuPDFLoader` (default) is a lightweight, fast, CPU-friendly backend for searchable PDFs. Switch to `MarkerLoader` for OCR / scanned documents, complex layouts and embedded images (heavier; GPU-friendly). Other options: `DoclingLoader`, `DotsOCRLoader`.|
 | `PARSE_TIMEOUT` | `int` | `3600` | Outer wall-clock bound (in seconds) for a single file's parse stage, whichever loader runs it. Marker and Docling self-limit via their own timeouts, but `PyMuPDFLoader` has none — this bound stops a wedged parse from stalling indexing: the file fails and is reported instead. |
 | `INDEXING_CALLBACK_ALLOW_PRIVATE_URLS` | `bool` | `false` | Development-only escape hatch for the upload `callback_url`. By default, literal localhost, private, link-local, and reserved addresses are refused. DNS hostnames are not resolved by this check. Set it to `true` only in a dev stack whose callback target is a local instance (e.g. `http://cozy.localhost:8080`). Non-`http(s)` schemes stay rejected either way. |
@@ -113,6 +113,7 @@ These settings apply when `MarkerLoader` is selected (`PDFLOADER=MarkerLoader`; 
 | `MARKER_TIMEOUT` | int | 3600 | Timeout in seconds for marker processes |
 | `MARKER_PDFTEXT_WORKERS` | int | 1 | Deprecated and ignored since OpenRAG 2.3.2: Marker runs pdftext with one worker, inside the Marker child, and logs a warning when this is set above 1. Remove it. |
 | `MARKER_PARSE_MEMORY_LIMIT_MB` | int | 0 | Ceiling on what one Marker child may allocate (`RLIMIT_DATA`), so a single oversized parse raises `MemoryError` in that child instead of OOM-killing the pod. The file then fails at once, without retries, with a `MemoryError` that names this setting. `0` disables it. Bounds the child's **whole** memory — torch and Marker's startup included — so it must sit well above the child's baseline; the worker logs that baseline at startup, and warns when the headroom is too small. With page chunking on, each chunk runs under the same per-child bound; the limit is set once per child and persists across chunks until that child is restarted (`MARKER_MAX_TASKS_PER_CHILD`). The ceiling is per process: Marker runs pdftext inside the child, so it bounds a chunk's whole parse. Measure per deployment before enabling. |
+| `MARKER_MAX_PAGE_MEGAPIXELS` | float | 16 | Largest page, in megapixels, a Marker child renders at its usual 192 dpi. Marker renders every page of a chunk twice before parsing it, at 96 and 192 dpi, at the size the PDF's page box declares, so a scan whose box says one point per pixel renders at about 180 MB a page. A chunk whose largest page would go over this is rendered at a lower dpi, both renders keeping their ratio, so that page renders at this size; the other pages of the chunk get the same dpi. The dpi never goes below 72 (one pixel per point): a page larger than this many megapixels even at 72 dpi renders above it, with a warning in the logs. At 16, a chunk whose pages are all A2 or smaller is untouched. `0` disables it. |
 | `MARKER_CHUNK_SIZE` | int | 10 | Split large PDFs into chunks of this many pages for parallel processing across workers. Use <= 0 to deactivate chunking. |
 
 :::note[Page chunking with `MARKER_CHUNK_SIZE`]
@@ -357,6 +358,27 @@ Milvus stores its data in an S3-compatible object store, [SILO](/openrag/documen
 The separate getting-started stack under `infra/quick_start/` names these credentials `MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD` instead (also required, no default).
 :::
 
+### Upload Store
+
+Where uploaded files are kept: on the filesystem under `DATA_DIR` (the default), or in a bucket of any S3-compatible store (AWS S3, SILO/MinIO, Ceph, Garage, …). The API, the indexing workers and the MCP server must use the same store. The S3 credentials come from the environment only, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (or the node's role): never from these variables or a request.
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| `UPLOAD_STORE` | `str` | `fs` | `fs`: files under `DATA_DIR`. `s3`: files in the bucket `S3_BUCKET`, under the same keys (`originals/…`, `uploads/…`, `tmp/…`), and a new upload's catalog `source` is its key. A row recorded under `DATA_DIR` before still names its file, under `legacy/<its path under DATA_DIR>` or, for a file in the 2.4.0 layout, the same key: an install that already holds files copies them to the bucket under those keys before it switches. |
+| `S3_BUCKET` | `str` | — | The bucket. Required with `UPLOAD_STORE=s3`; OpenRAG doesn't create it. |
+| `S3_ENDPOINT_URL` | `str` | AWS | The store's endpoint, e.g. `http://silo:9000`. Unset for AWS S3. |
+| `S3_REGION` | `str` | — | The bucket's region, when the store needs one. |
+| `S3_ADDRESSING_STYLE` | `str` | `auto` | `path` for a store that serves no bucket subdomains, `virtual`, or `auto` to let the client choose. |
+| `S3_MAX_POOL_CONNECTIONS` | `int` | `10` | Connections per process, and the threads its calls run in. |
+| `S3_CONNECT_TIMEOUT` / `S3_READ_TIMEOUT` | `float` | `5` / `60` | Seconds, per request. Failed requests are retried with the client's adaptive mode, `S3_MAX_ATTEMPTS` attempts in all (default `5`). |
+| `S3_PART_SIZE_MB` | `int` | `8` | Multipart part size, at least 5. An upload up to this size is sent in one request; a larger one is sent in parts as it arrives, one part held in memory at a time (parts grow past the first 1,000, to fit S3's 10,000). |
+| `S3_TEMP_DIR` | `str` | system | Where local copies of files being parsed wait. Size it for the largest accepted upload times the files parsed at once in a process, for the indexing workers and the parser pools, and for the API, which takes a copy to check that an uploaded PDF opens, for `extractText` and for MCP's `index_url`. The API also spools request bodies, before they reach the store, to the system's temporary directory (`TMPDIR`), not to this one. A directory a crashed process left behind is removed by the next process that starts. |
+| `S3_PRESIGN_DOWNLOADS` | `bool` | `false` | `true`: a source download (`/static/…`, the chat sources' `file_url`) answers with a redirect to a signed URL of the object, so the bytes don't go through the API and the store answers the range requests. The browser must reach the store's endpoint, and the bucket's CORS must allow the app's origin (`GET` with a `Range` header, exposing `Content-Range`, `Content-Length` and `Accept-Ranges`): Chainlit's PDF viewer fetches the file from script. `false`: the API streams the file, as with `UPLOAD_STORE=fs`. |
+| `S3_PRESIGN_TTL_SECONDS` | `int` | `900` | How long a signed URL reads the file, at most 7 days. A media player seeking after that gets a 403 from the store until the source is reopened. |
+| `S3_PRESIGN_ENDPOINT_URL` | `str` | `S3_ENDPOINT_URL` | The endpoint signed URLs name, when browsers reach the store at another address than the API (`https://files.example.com` for `http://silo:9000`). |
+
+The credentials need `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:ListBucket` (the orphan script lists the bucket, and a missing object is told apart from a forbidden one), `s3:AbortMultipartUpload` (a failed upload removes its parts) and, for a copy, `s3:GetObject` on the source. Set two lifecycle rules on the bucket: abort incomplete multipart uploads after a day (an upload whose process died before it could abort leaves parts that are billed and never listed), and expire `tmp/` after a few days as a safety net. Don't expire `uploads/`: with `SAVE_UPLOADED_FILES=false` a queued job reads its upload there until it settles, however long the workers are down; `scripts/find_orphan_originals.py` lists the ones no file references.
+
 ### Compose Storage Volumes
 
 The main Docker Compose stack keeps the historical host-path defaults. Set these variables when you want to move state elsewhere, including Docker named volumes.
@@ -472,7 +494,6 @@ The retriever fetches relevant documents from the vector database based on query
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| `RETRIEVER_TYPE` | str | single | Retrieval strategy to use. Options: `single`, `multiQuery`, `hyde` |
 | `RETRIEVER_TOP_K` | int | 50 | Number of documents to retrieve before reranking.|
 | `SIMILARITY_THRESHOLD` | float | 0.2 | Minimum similarity score (0.0-1.0) applied to the dense (semantic) search only, before it is merged with the keyword (BM25) results. Its scale depends on the embedding model; with the default embedder relevant passages score about 0.2-0.7. Read only when no partition is loaded. Chat uses the `similarity_threshold` of the partition's retrieval preset, `GET /search` its own `similarity_threshold` parameter (default 0.2), and the MCP search tool `OPENRAG_MCP_SIMILARITY_THRESHOLD` |
 | `WITH_SURROUNDING_CHUNKS` | `bool` | false | When enabled, retrieves adjacent chunks (preceding and following) for each matched document to provide additional context.|
@@ -481,15 +502,7 @@ The retriever fetches relevant documents from the vector database based on query
 | `RELATED_LIMIT` | `int` | 10 | Maximum number of related/ancestor chunks fetched per matched result when expansion is enabled. |
 | `MAX_DEPTH` | `int` | 10 | Maximum ancestor depth traversed when `INCLUDE_ANCESTORS` is enabled. |
 | `RETRIEVER_ALLOW_FILTERLESS_FALLBACK` | `bool` | true | When a temporally-filtered retrieval returns no documents, re-run the query without the filter. Set to `false` for strict temporal retrieval. |
-| `RETRIEVER_MAX_PARTITION_CONCURRENCY` | `int` | 16 | Upper bound on how many partition-group retrievals run concurrently **per retrieval call**. Partitions sharing an embedder (and, for chat, a retrieval preset) are retrieved together, so a multi-partition / `openrag-all` search fans out one retrieval per group; small fan-outs stay fully parallel. Note: a multi-query request (multiQuery/hyde) issues one such call per sub-query, so peak concurrency can reach `N × this value`, not a flat per-request cap. |
-
-#### Retrieval Strategies
-
-| Strategy | Description |
-|----------|-------------|
-| **single** | Standard semantic search using the original query. Fast and efficient for most queries |
-| **multiQuery** | Generates multiple query variations to improve recall. Better coverage for ambiguous or complex questions |
-| **hyde** | [Hypothetical Document Embeddings](https://arxiv.org/pdf/2212.10496) - generates a hypothetical answer then searches for similar documents|
+| `RETRIEVER_MAX_PARTITION_CONCURRENCY` | `int` | 16 | Upper bound on how many partition-group retrievals run concurrently **per retrieval call**. Partitions sharing an embedder (and, for chat, a retrieval preset) are retrieved together, so a multi-partition / `openrag-all` search fans out one retrieval per group; small fan-outs stay fully parallel. Note: a chat request whose question the contextualizer splits into N sub-queries issues one such call per sub-query, so peak concurrency can reach `N × this value`, not a flat per-request cap. |
 
 ### Reranker Configuration
 
@@ -530,8 +543,6 @@ The RAG pipeline ships with preconfigured prompts bundled inside the package at 
 | `chunk_contextualizer_tmpl.txt` | Template for contextualizing document chunks during indexing |
 | `image_captioning_tmpl.txt` | Template for generating image descriptions using the VLM |
 | `asr_transcription_tmpl.txt` | Empty by default so external transcription keeps the provider's native behavior. Configure it in Prompt Library and select it on an indexation preset when `AUDIOLOADER=OpenAIAudioLoader`. |
-| `hyde.txt` | Hypothetical Document Embeddings (HyDE) query expansion template |
-| `multi_query_pmpt_tmpl.txt` | Template for generating multiple query variations |
 
 To customize prompt:
 1. **Copy the bundled templates**: Copy `openrag/prompts/templates` to a folder of your choice
@@ -726,6 +737,7 @@ The following environment variables configure the FastAPI server and control acc
 | `SUPER_ADMIN_MODE` | `boolean` | `false` | Enables super admin privileges when set to `true`, [granting unrestricted access](/openrag/documentation/data_model/#access-control) to all operations and bypassing standard access controls. This is for debugging |
 | `DEFAULT_FILE_QUOTA` | `int` | `-1` | Default per-user file quota. `<0` disables quotas globally; `>=0` sets the default limit when a user has no explicit quota. |
 | `INDEXING_MAX_UNFINISHED_JOBS_PER_USER` | `int` | _(unset)_ | UNRELEASED: Optional per-user limit for Postgres queue admission, including admins. Concurrent submissions for the same user are admitted in sequence when the limit is enabled. |
+| `INDEXING_DEPENDENCY_RETRY_BUDGET` | `int` | `86400` | UNRELEASED: Seconds a Postgres queue job keeps waiting, uncharged, on a service that is down (Milvus refusing writes, the embedder restarting) before it fails with `dependency_unavailable`. Read when the queue adapter is built. |
 | `INDEXING_SECRETS_KEY` | `string` | _(unset)_ | UNRELEASED: Required for queued callbacks. Supply comma-separated Fernet keys with the current key first. The queue encrypts with the first key and can decrypt with older dedicated keys. |
 | `PREFERRED_URL_SCHEME` | `string` | `null` | URL scheme (`http` or `https`) used when generating URLs in API responses (e.g., `task_status_url`). When running behind a reverse proxy that terminates SSL, set this to `https` to ensure generated URLs use the correct scheme. If unset, the scheme from the incoming request is used. |
 | `METRICS_TOKEN` | `string` | unset | Bearer a Prometheus scraper must send on `GET /metrics`. The route bypasses the auth middleware and admin tokens are not accepted there. It fails closed: with the token unset and `METRICS_ALLOW_UNAUTHENTICATED` off, every scrape gets `403`. The compose monitoring overlay forwards this value to its Prometheus. See [Prometheus metrics](/openrag/documentation/prometheus_metrics/). |
@@ -827,7 +839,7 @@ flowchart TD
 
 OpenRAG ships a standalone [Model Context Protocol](https://modelcontextprotocol.io/) server (`openrag/api/mcp/server.py`) that exposes retrieval to MCP clients. It runs as its own process (not part of the default compose stack). These variables configure the FastMCP transport binding and the search-tool defaults/bounds applied before a request reaches the retrieval service.
 
-The `index_url` tool stores what it downloads in `DATA_DIR`, as an upload is stored, and it is kept or deleted by the same `SAVE_UPLOADED_FILES` rule. Run the MCP server with the same `DATA_DIR` and data volume as the API.
+The `index_url` tool stores what it downloads in `DATA_DIR`, as an upload of the file is stored, and it is kept or deleted by the same `SAVE_UPLOADED_FILES` rule. Run the MCP server with the same `DATA_DIR` and data volume as the API.
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
@@ -865,7 +877,7 @@ Deployment-level knobs; most deployments never need to touch these — the compo
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
 | `OPENRAG_CONF_DIR` | `str` | bundled `conf/` | Directory containing `config.yaml`. Override to run against a custom configuration tree. |
-| `DATA_DIR` | `str` | `/app/data` (container) | Where uploaded files and app data are stored. In compose, relocate it via `DATA_VOLUME` rather than this variable. |
+| `DATA_DIR` | `str` | `/app/data` (container) | Where uploaded files and app data are stored. In compose, relocate it via `DATA_VOLUME` rather than this variable. Since UNRELEASED, uploads go under `originals/<partition>/<file id>/<upload id>.<ext>` (partition and file id base64-encoded), `uploads/` with `SAVE_UPLOADED_FILES=false`, and `tmp/` for `extractText`; files uploaded before stay where they are. OpenRAG reserves `originals`, `uploads`, `tmp` and `legacy` at the top of this directory. |
 | `DB_DIR` | `str` | `/app/db` | Local database directory. |
 | `OPENRAG_CONTAINER_STARTUP_TIMEOUT` | `float` | `max(60, 4 × POSTGRES_COMMAND_TIMEOUT)` (= 120 with defaults) | Seconds the API's service container (DB pools, Ray actors, …) is allowed to initialize at startup before the app fails fast. |
 | `OPENRAG_BANNER` | `bool` | `true` | Set to `false` to suppress the ASCII startup banner. Its colors also auto-disable under the standard `NO_COLOR` / `TERM=dumb` conventions. |

@@ -10,12 +10,14 @@ import tempfile
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field
+from core.utils.object_keys import storable_suffix
+from pydantic import BaseModel, Field, PrivateAttr
 
 
 class DocumentType(str, Enum):
@@ -156,6 +158,31 @@ class ImageBlock(BaseModel):
         return self.source_url or ""
 
 
+@dataclass(frozen=True, slots=True)
+class PooledFile:
+    """A file handed to a parser pool (Marker, Docling, Whisper), which may run on another node.
+
+    ``key`` is the upload's key in the store when ``path`` holds the upload's
+    bytes: the pool reads the object on its own node
+    (``services.workers.parsers.pooled_input.local_path``), into a file that
+    ends with ``suffix`` when the parser needs another than the key's own (a
+    ``legacy/…_scan.PDF`` parsed as ``.pdf``). Without a key, ``path`` is read
+    where it is: a document derived from the upload (a converted ``.doc``, an
+    attachment) has no object. ``os.fspath`` gives the path, for callers that
+    only name the file.
+    """
+
+    path: str
+    key: str | None = None
+    suffix: str | None = None
+
+    def __fspath__(self) -> str:
+        return self.path
+
+    def __str__(self) -> str:
+        return self.key or self.path
+
+
 class Document(BaseModel):
     """A document before or during indexing."""
 
@@ -165,10 +192,21 @@ class Document(BaseModel):
     text: str | None = None
     raw_bytes: bytes | None = Field(None, exclude=True)
     source_path: str | None = Field(None, exclude=True)
+    # The upload's key in the store, when ``source_path`` is its local copy.
+    object_key: str | None = Field(None, exclude=True)
+    # The files ``as_temporary_file`` wrote the upload's bytes to, under the
+    # suffix a parser needs, while they exist: still the object, for a pool.
+    _upload_copies: set[str] = PrivateAttr(default_factory=set)
     partition: str = "default"
     tags: list[str] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    # A hint for parsers: whether anything will read this document's images.
+    # The pipeline sets it to False when they won't be captioned, so a parser
+    # that pays to extract images (Marker, #1533) can skip them; their refs then
+    # never reach the text, where an uncaptioned ref is dropped anyway. A parser
+    # may ignore it. True, today's behavior, unless a caller knows better.
+    extract_images: bool = Field(True, exclude=True)
 
     @staticmethod
     def type_extension(filename: str, mimetype: str | None = None) -> str:
@@ -232,6 +270,25 @@ class Document(BaseModel):
         }
         return LCDocument(page_content=self.text or "", metadata=metadata)
 
+    def pooled_file(self, path: str | os.PathLike[str]) -> PooledFile:
+        """``path``, as a parser pool on another node reads it.
+
+        Carries :attr:`object_key` when ``path`` holds the upload's bytes: it
+        is :attr:`source_path`, the upload's local copy, or the file
+        :meth:`as_temporary_file` wrote them to under the suffix the parser
+        needs, which goes along so the pool's own copy takes it too. Any other
+        file, one converted from the upload among them, is not the object.
+        """
+        path = os.fspath(path)
+        if self.object_key is None or self.source_path is None:
+            return PooledFile(path)
+        if path == self.source_path:
+            return PooledFile(path, self.object_key)
+        suffix = Path(path).suffix
+        if path in self._upload_copies and storable_suffix(suffix) == suffix:
+            return PooledFile(path, self.object_key, suffix)
+        return PooledFile(path)
+
     @asynccontextmanager
     async def as_temporary_file(self, *, suffix: str | None = None) -> AsyncIterator[Path]:
         """Yield a filesystem path for this document's content.
@@ -241,17 +298,11 @@ class Document(BaseModel):
         helper instead of rolling their own ``NamedTemporaryFile`` dance.
 
         When :attr:`source_path` is set, that path is yielded **as-is** and
-        nothing is written or deleted: the document already has a file, and a
-        ``NamedTemporaryFile`` written here would be visible only to the node
-        that wrote it — which is what stops ``MarkerPool``/``DoclingPool``/
-        ``WhisperPool`` handing a path to a worker actor on another node
-        (#911).
-
-        Whether the yielded path is reachable from another node is the
-        *caller's* property, not this method's: the upload routes and MCP's
-        ``index_url`` save under ``config.paths.data_dir`` (Helm
-        ``persistence.accessMode: ReadWriteMany``, Compose's
-        ``${DATA_VOLUME}:/app/data`` bind mount), so their files are placeable.
+        nothing is written or deleted: the document already has a file. A pool
+        on another node (``MarkerPool``/``DoclingPool``/``WhisperPool``) can't
+        read that path, nor a ``NamedTemporaryFile`` written here: hand it
+        :meth:`pooled_file`, which carries the upload's key when the path is
+        its local copy.
 
         Otherwise ``raw_bytes`` is materialized to a temporary file, which *is*
         removed on context exit even if the body raises. That is the path for
@@ -298,9 +349,13 @@ class Document(BaseModel):
             return tf.name
 
         path = await asyncio.to_thread(_write_temp)
+        if self.object_key is not None and self.source_path is not None:
+            # The upload's own bytes, under another suffix: ``pooled_file``.
+            self._upload_copies.add(path)
         try:
             yield Path(path)
         finally:
+            self._upload_copies.discard(path)
             await asyncio.to_thread(_safe_unlink, path)
 
 

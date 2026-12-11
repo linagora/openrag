@@ -1376,7 +1376,9 @@ class MilvusVectorStore(VectorStore):
         :meth:`initialize` value, then to :data:`_UNKNOWN_VECTOR_DIM`.
         """
         try:
-            width = sum(_dense_fields(self._client.describe_collection(self._collection_name)).values())
+            width = sum(
+                _dense_fields(self._client.describe_collection(self._collection_name, timeout=self._timeout)).values()
+            )
         except Exception:
             width = 0
         return width or self._embedding_dimension or _UNKNOWN_VECTOR_DIM
@@ -1398,6 +1400,20 @@ class MilvusVectorStore(VectorStore):
         budget = 32 * 1024 * 1024  # ~half of Milvus's ~64MB cap
         per_row = dim * 4 + 6_144  # float32 vector + text/metadata headroom
         return max(1, min(16_000, budget // per_row))
+
+    def _bounded_query_iterator(self, **kwargs: Any) -> Any:
+        """``query_iterator`` with the configured VDB timeout on what pymilvus lets it reach.
+
+        The timeout bounds each page's query, which pymilvus passes it to. It
+        does not reach the ``describe_collection`` the iterator's constructor
+        sends (pymilvus 3.0.2 to 3.0.4 call it without a deadline), so a
+        bounded one is sent first: a Milvus that has stopped answering fails
+        here within the timeout instead of holding the thread in the
+        constructor. Only one that stops in the moment between the two calls
+        is still not bounded. Synchronous, like the iterator.
+        """
+        self._client.describe_collection(collection_name=kwargs["collection_name"], timeout=self._timeout)
+        return self._client.query_iterator(**kwargs, timeout=self._timeout)
 
     def _iter_query(
         self,
@@ -1421,7 +1437,7 @@ class MilvusVectorStore(VectorStore):
             if limit <= 0:
                 return []
             batch_size = min(batch_size, limit)
-        iterator = self._client.query_iterator(
+        iterator = self._bounded_query_iterator(
             collection_name=self._collection_name,
             filter=expr,
             batch_size=batch_size,
@@ -3106,13 +3122,12 @@ class MilvusVectorStore(VectorStore):
             filters["file_id"] = file_ids
         creation = asyncio.create_task(
             asyncio.to_thread(
-                self._client.query_iterator,
+                self._bounded_query_iterator,
                 collection_name=self._collection_name,
                 filter=self._build_filter_expr(filters),
                 output_fields=["_id", "partition", "file_id", "indexed_at"],
                 batch_size=batch_size,
                 consistency_level="Strong",
-                timeout=self._timeout,
             )
         )
         pending = None
@@ -3171,7 +3186,9 @@ class MilvusVectorStore(VectorStore):
         expr = self._build_filter_expr(filters)
         if not output_fields:
             if self._scalar_output_fields is None:
-                description = await asyncio.to_thread(self._client.describe_collection, self._collection_name)
+                description = await asyncio.to_thread(
+                    self._client.describe_collection, self._collection_name, timeout=self._timeout
+                )
                 self._scalar_output_fields = _scalar_output_fields(description)
             output_fields = list(self._scalar_output_fields)
         return await asyncio.to_thread(self._iter_query, expr, output_fields, limit=limit)

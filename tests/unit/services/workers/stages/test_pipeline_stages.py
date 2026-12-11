@@ -2,6 +2,7 @@ import asyncio
 import base64
 import re
 from contextlib import asynccontextmanager
+from unittest import mock
 
 import pytest
 from core.chunking.chunking_strategy import ChunkingStrategy
@@ -21,7 +22,7 @@ from services.workers.stages.caption import caption_stage
 from services.workers.stages.chunk import chunk_stage
 from services.workers.stages.contextualize import contextualize_stage
 from services.workers.stages.embed import embed_stage
-from services.workers.stages.store import store_stage
+from services.workers.stages.store import remove_attempt_vectors, remove_earlier_attempt_vectors, store_stage
 
 
 @pytest.fixture(autouse=True)
@@ -575,8 +576,10 @@ async def test_caption_stage_leaves_a_figure_it_cannot_encode_uncaptioned(monkey
     row = {"processed_document": processed}
     vlm = FakeVLM(["caption:ok"])
 
-    await caption_stage(row, vlm)
+    with mock.patch.object(caption_module, "logger") as mock_logger:
+        await caption_stage(row, vlm)
 
+    assert mock_logger.warning.call_count == 1
     out = row["processed_document"]
     assert vlm.calls == [(b"ok", None)]
     assert [image.caption for image in out.images] == ["caption:ok", None]
@@ -783,6 +786,70 @@ async def test_store_stage_stamps_task_id_on_chunks_for_precise_cleanup():
     await store_stage(row, store)
 
     assert chunks[0].metadata["_openrag_indexing_task_id"] == "task-1"
+    # A Ray task carries no attempt: its chunks keep the task id alone.
+    assert "_openrag_indexing_attempt" not in chunks[0].metadata
+
+
+@pytest.mark.asyncio
+async def test_store_stage_stamps_a_queue_attempt_next_to_the_task_id():
+    chunks = [Chunk(id="c1", text="alpha", embedding=[1.0])]
+    row = {"task_id": "job-1", "attempt": 3, "chunks": chunks}
+
+    await store_stage(row, FakeVectorStore(count=1))
+
+    assert chunks[0].metadata["_openrag_indexing_task_id"] == "job-1"
+    assert chunks[0].metadata["_openrag_indexing_attempt"] == 3
+
+
+@pytest.mark.asyncio
+async def test_attempt_cleanup_removes_only_its_own_or_earlier_attempts():
+    store = FakeVectorStore(count=2)
+    filters: list[dict] = []
+
+    async def record(found: dict) -> int:
+        filters.append(found)
+        return 2
+
+    store.delete_by_filter = record
+    common = {"partition": "p", "file_id": "f", "job_id": "job-1", "attempt": 3}
+
+    assert await remove_attempt_vectors(store, **common) == 2
+    assert await remove_earlier_attempt_vectors(store, **common, indexed_by_job=None) == 2
+
+    owner = {"partition": "p", "file_id": "f", "_openrag_indexing_task_id": "job-1"}
+    assert filters == [
+        {**owner, "_openrag_indexing_attempt": 3},
+        {**owner, "expr": "_openrag_indexing_attempt < 3"},
+    ]
+    with pytest.raises(ValueError):
+        await remove_attempt_vectors(store, **{**common, "attempt": 0})
+
+
+@pytest.mark.asyncio
+async def test_a_retry_of_a_committed_job_keeps_the_committed_vectors():
+    """R8, P10: an earlier attempt committed, so its chunks are the file's vectors."""
+    store = FakeVectorStore(count=2)
+    filters: list[dict] = []
+
+    async def record(found: dict) -> int:
+        filters.append(found)
+        return 2
+
+    store.delete_by_filter = record
+    common = {"partition": "p", "file_id": "f", "job_id": "job-1", "attempt": 2}
+
+    assert await remove_earlier_attempt_vectors(store, **common, indexed_by_job="job-1") == 0
+    assert filters == []
+    # Another job's commit (a replace) leaves this job's earlier chunks to remove.
+    assert await remove_earlier_attempt_vectors(store, **common, indexed_by_job="job-0") == 2
+    assert filters == [
+        {
+            "partition": "p",
+            "file_id": "f",
+            "_openrag_indexing_task_id": "job-1",
+            "expr": "_openrag_indexing_attempt < 2",
+        }
+    ]
 
 
 @pytest.mark.asyncio
@@ -1238,6 +1305,79 @@ async def test_caption_stage_skips_remote_markdown_image_without_bytes():
     assert remote_ref in text
     remote = next(image for image in row["processed_document"].images if image.source_url)
     assert remote.caption is None
+
+
+@pytest.mark.asyncio
+async def test_caption_stage_captions_remote_image_when_bytes_are_available():
+    image = ImageBlock(
+        source_url="https://example.com/chart.png",
+        image_bytes=b"already-downloaded-image",
+    )
+    processed = ProcessedDocument(
+        document_id="doc-1",
+        images=[image],
+    )
+    row = {"processed_document": processed}
+    vlm = FakeVLM(["caption:ok"])
+
+    await caption_stage(row, vlm)
+
+    assert vlm.calls == [(b"already-downloaded-image", None)]
+
+    captioned = row["processed_document"].images[0]
+    assert captioned.caption == "caption:ok"
+
+    text = "\n".join(block.text for block in row["processed_document"].text_blocks)
+    assert wrap_caption("caption:ok") in text
+
+
+@pytest.mark.asyncio
+async def test_caption_stage_counts_byte_backed_remote_image_as_captionable():
+    processed = ProcessedDocument(
+        document_id="doc-1",
+        images=[
+            ImageBlock(image_bytes=b"local-image"),
+            ImageBlock(
+                source_url="https://example.com/chart.png",
+                image_bytes=b"downloaded-image",
+            ),
+        ],
+    )
+    row = {"processed_document": processed}
+
+    with pytest.raises(RuntimeError, match="caption failed"):
+        await caption_stage(
+            row,
+            FakeVLM([], error=RuntimeError("caption failed")),
+        )
+
+    assert row["stage"] == "caption_failed"
+    assert "degraded_stages" not in row
+    assert row["processed_document"] is processed
+
+
+@pytest.mark.asyncio
+async def test_caption_stage_warns_when_non_remote_image_has_no_bytes():
+    processed = ProcessedDocument(
+        document_id="doc-1",
+        metadata={"filename": "important-report.pdf"},
+        images=[ImageBlock()],
+    )
+    row = {"processed_document": processed}
+    vlm = FakeVLM([])
+
+    with mock.patch.object(caption_module, "logger") as mock_logger:
+        await caption_stage(row, vlm)
+
+    mock_logger.warning.assert_called_once()
+
+    warning_message = mock_logger.warning.call_args.args[0]
+    assert "without a ref" in warning_message
+    assert "important-report.pdf" in warning_message
+    assert "bytes" in warning_message.lower()
+
+    assert vlm.calls == []
+    assert row["stage"] == "captioned"
 
 
 @pytest.mark.asyncio
