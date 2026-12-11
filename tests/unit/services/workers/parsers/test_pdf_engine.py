@@ -438,6 +438,12 @@ async def test_a_child_is_replaced_by_the_engine_after_its_chunks(engines, tmp_p
     assert _dead(first)
 
 
+async def test_a_childs_initializer_is_not_counted_in_its_first_chunks_timeout(engines, tmp_path):
+    engine = engines(slots=1, child_timeout=1, prepare=lambda: {"init_delay": 2})
+
+    assert (await engine.convert(_Pdf(tmp_path, "a").path))[0] == "p0-4"
+
+
 async def test_a_submit_that_raises_retires_its_executor(engines, tmp_path):
     engine = engines(slots=1)
     made = []

@@ -123,6 +123,8 @@ class LocalPdfEngine:
         self._failed_rebuilds: set[int] = set()
         # Chunks submitted to each slot's current child, for max_tasks_per_child.
         self._submitted = [0] * slots
+        # Per slot, a call that ends once its current child is initialized.
+        self._started_children: list[Future | None] = [None] * slots
         self._prepared: Any = None
         self._started = False
         self._closed = False
@@ -282,14 +284,20 @@ class LocalPdfEngine:
             if self._closed:
                 raise PdfEngineClosed(f"The {name} engine is closed")
             args = self._backend.chunk_args(page_range, **options)
-            started = time.monotonic()
-            submitted = await asyncio.get_running_loop().run_in_executor(
+            ready, submitted = await asyncio.get_running_loop().run_in_executor(
                 self._threads, self._submit, slot, file_path, args
             )
             child = asyncio.wrap_future(submitted)
+            started_child = asyncio.wrap_future(ready)
+            started_child.add_done_callback(_retrieve_outcome)
             # asyncio.wait never cancels the child's future: a timeout or a
             # cancelled caller leaves it to the recycle below.
             try:
+                # A new child runs its initializer first, and Docling loads its
+                # models there, one child at a time: that isn't the chunk's time.
+                # The file's deadline still bounds it.
+                await asyncio.wait({started_child})
+                started = time.monotonic()
                 done, _ = await asyncio.wait({child}, timeout=self._settings.child_timeout)
             except asyncio.CancelledError:
                 child.add_done_callback(_retrieve_outcome)
@@ -329,7 +337,8 @@ class LocalPdfEngine:
             else:
                 self._free_slots.put_nowait(slot)
 
-    def _submit(self, slot: int, file_path: str, args: tuple[Any, ...]) -> Future:
+    def _submit(self, slot: int, file_path: str, args: tuple[Any, ...]) -> tuple[Future, Future]:
+        """Submit a chunk to the slot's child: ``(started, chunk)``, where *started* ends once the child is initialized."""
         with self._slot_locks[slot]:
             if self._closed:
                 raise PdfEngineClosed(f"The {self._backend.name} engine is closed")
@@ -351,7 +360,7 @@ class LocalPdfEngine:
                 self._kill_slot(slot)
                 raise
             self._submitted[slot] += 1
-            return submitted
+            return self._started_children[slot], submitted
 
     def _recycle_later(self, slot: int) -> None:
         task = asyncio.get_running_loop().create_task(self._recycle(slot))
@@ -383,10 +392,14 @@ class LocalPdfEngine:
         self._kill_slot(slot)
         try:
             executor = self._new_executor()
+            self._executors[slot] = executor
+            # Starts the child now: its initializer runs before this call, so the
+            # call ends when the child is ready for chunks.
+            self._started_children[slot] = executor.submit(os.getpid)
         except Exception:
+            self._kill_slot(slot)
             self._failed_rebuilds.add(slot)
             raise
-        self._executors[slot] = executor
         self._submitted[slot] = 0
         self._failed_rebuilds.discard(slot)
         return executor

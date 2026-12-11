@@ -18,6 +18,8 @@ from core.utils.child_process import tie_to_parent
 def init(models, memory_limit_mb: int = 0, parent_pid: int | None = None) -> None:
     if parent_pid is not None:
         tie_to_parent(parent_pid)
+    # As a child that loads its models here.
+    time.sleep((models or {}).get("init_delay", 0))
 
 
 def _call_number(record_dir: Path) -> int:
