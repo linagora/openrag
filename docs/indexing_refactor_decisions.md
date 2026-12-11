@@ -2,13 +2,15 @@
 
 Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues that follow) that the issues leave open, or that depart from them. One file for the whole refactor.
 
-**Adding one:** append `D<n>` and never renumber. Name the issue or PR it belongs to. Keep it to a few lines: decision, why, what was rejected, impact.
+**Adding one:** append `D<n>` and never renumber. Name the issue or PR it belongs to. Keep it to a few lines: decision, why, what was rejected, impact. If it departs from what its issue asks, say so in the first line and quote the issue.
 
 **Status:**
 
-- `taken`: done, not yet confirmed;
-- `confirmed`: say by whom;
+- `proposed`: written by the PR that needs it, not yet approved;
+- `approved`: by whom, with a link to their comment or review;
 - `reversed`: link the decision that replaces it.
+
+**Approval before merge.** A PR that adds or changes a decision doesn't merge while that decision is `proposed`. The refactor's lead (andyne13) approves it in the PR, and the entry is then updated to `approved`. A decision that departs from its issue needs that approval before its code is reviewed, not after. The existing `taken` entries are read as `proposed` until approved.
 
 ---
 
