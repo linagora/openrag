@@ -12,9 +12,10 @@ from contextlib import asynccontextmanager
 
 import pytest
 from api.dependencies.auth import current_user_or_admin_partitions_list
-from api.routers.user.download import _ObjectResponse, _read
+from api.routers.user.download import _ObjectResponse, _opened, _read
 from api.routers.user.download import router as download_router
 from core.utils import object_keys
+from core.utils.exceptions import ObjectNotFoundError, ObjectStoreUnavailableError
 from di.providers import get_conversion_service, get_upload_store
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -216,6 +217,49 @@ async def test_download_404_when_the_original_is_gone(store):
         _chunk(), ["p1"], records={("p1", "f1"): {"source": store.source_for(key), "filename": "a.pdf"}}, store=store
     )
     assert client.get("/static/123").status_code == 404
+
+
+async def test_a_store_outage_is_503_not_a_missing_file(store, monkeypatch):
+    source = await _stored(store)
+    client, _ = _client(_chunk(), ["p1"], records={("p1", "f1"): {"source": source, "filename": "a.pdf"}}, store=store)
+
+    async def unavailable(key):
+        raise ObjectStoreUnavailableError(f"Object store unavailable for {key!r}: SlowDown.", key=key)
+
+    monkeypatch.setattr(store, "stat", unavailable)
+
+    response = client.get("/static/123")
+    # A 404 would tell the client the file is gone.
+    assert response.status_code == 503
+    assert "originals" not in response.text
+
+
+@pytest.mark.parametrize(
+    ("error", "status_code"),
+    [
+        pytest.param(ObjectStoreUnavailableError("Object store unavailable: SlowDown."), 503, id="outage"),
+        # Deleted between the lookup and the read.
+        pytest.param(ObjectNotFoundError("No object."), 404, id="gone"),
+    ],
+)
+@pytest.mark.parametrize("asked", [{}, {"Range": "bytes=0-3"}], ids=["whole", "range"])
+async def test_an_object_that_can_t_be_opened_is_an_error_not_an_empty_200(
+    store, monkeypatch, error, status_code, asked
+):
+    source = await _stored(store)
+    client, _ = _client(_chunk(), ["p1"], records={("p1", "f1"): {"source": source, "filename": "a.pdf"}}, store=store)
+
+    # The lookup succeeds; the read fails before any byte.
+    @asynccontextmanager
+    async def unreadable(key, byte_range=None):
+        raise error
+        yield
+
+    monkeypatch.setattr(store, "open_stream", unreadable)
+
+    response = client.get("/static/123", headers=asked)
+    assert response.status_code == status_code
+    assert "originals" not in response.text
 
 
 async def test_download_404_when_a_symlink_leads_out_of_the_data_dir(store, tmp_path):
@@ -483,4 +527,24 @@ async def test_the_object_s_stream_is_closed_when_the_client_goes_away():
         await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
 
     # Closed now, not when the garbage collector finalizes the suspended read.
+    assert store.closed
+
+
+@pytest.mark.parametrize("gone_on", ["http.response.start", "http.response.body"], ids=["headers", "body"])
+async def test_an_opened_stream_is_closed_when_the_client_goes_away(gone_on):
+    # As the route serves it: opened, its first chunk read, before the status.
+    store = _TwoChunkStore()
+    first, body = await _opened(store, "k", None)
+    response = _ObjectResponse(body, first=first)
+
+    async def send(message):
+        if message["type"] == gone_on:
+            raise OSError("client gone")
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    with pytest.raises(ClientDisconnect):
+        await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
+
     assert store.closed

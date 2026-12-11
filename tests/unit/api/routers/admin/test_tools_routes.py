@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from api.dependencies.files import validate_file_format, validate_metadata
 from api.routers.admin import tools
-from core.utils.exceptions import ObjectStoreError
+from core.utils.exceptions import ObjectStoreError, ObjectStoreUnavailableError
 from di.providers import get_conversion_service, get_upload_store
 from fastapi import FastAPI, UploadFile
 from services.storage.fs_object_store import FsObjectStore
@@ -119,6 +119,26 @@ async def test_extract_text_deletes_the_file_when_parsing_fails(async_client_fac
 class _FailingStore(FsObjectStore):
     async def put_stream(self, key, stream, metadata=None):
         raise ObjectStoreError(f"Filesystem error on {key!r}: No space left on device.", key=key)
+
+
+class _UnavailableStore(FsObjectStore):
+    async def put_stream(self, key, stream, metadata=None):
+        raise ObjectStoreUnavailableError(f"Object store unavailable for {key!r}: SlowDown.", key=key)
+
+
+@pytest.mark.asyncio
+async def test_extract_text_answers_a_store_outage_with_503(async_client_factory, tmp_path):
+    app = _extract_app(tmp_path, _RecordingConversion())
+    store = _UnavailableStore(tmp_path / "data")
+    app.dependency_overrides[get_upload_store] = lambda: store
+
+    async with async_client_factory(app) as client:
+        response = await client.post(
+            "/v1/tools/execute", files={"file": ("a.pdf", b"%PDF-1 body")}, data={"tool": '{"name": "extractText"}'}
+        )
+
+    assert response.status_code == 503
+    assert "tmp/" not in response.text
 
 
 @pytest.mark.asyncio

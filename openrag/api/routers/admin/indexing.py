@@ -35,7 +35,13 @@ from api.dependencies.files import (
 from core.models.catalog import TERMINAL_TASK_STATES
 from core.models.stage_progress import StageProgressEventCursor
 from core.utils.error_summary import summarize_task_error
-from core.utils.exceptions import ConflictError, ObjectStoreError, OpenRAGError, indexing_worker_may_be_running
+from core.utils.exceptions import (
+    ConflictError,
+    ObjectStoreError,
+    ObjectStoreUnavailableError,
+    OpenRAGError,
+    indexing_worker_may_be_running,
+)
 from core.utils.filename import sanitize_filename
 from core.utils.logging import get_logger
 from core.utils.url_safety import is_safe_url
@@ -69,14 +75,22 @@ async def _store_upload(
     """Write the upload to the store, under ``originals/`` unless ``SAVE_UPLOADED_FILES`` is off.
 
     The caller's own errors keep their status (413 too large, 400 bad filename
-    or id). Anything else is logged and answered with a generic 500, so no
-    server path or internal detail reaches the client.
+    or id). A store outage is a 503 the client may retry. Anything else is
+    logged and answered with a generic 500, so no server path or internal
+    detail reaches the client.
     """
     keep_original = bool(getattr(getattr(config, "loader", None), "save_uploaded_files", True))
     try:
         return await store_upload(
             file, store, partition=partition, file_id=file_id, keep_original=keep_original, mimetype=mimetype
         )
+    except ObjectStoreUnavailableError as exc:
+        logger.bind(partition=partition, file_id=file_id, error=str(exc)).warning(
+            "The store of uploaded files is unavailable."
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="The file store is unavailable. Try again later."
+        ) from exc
     except OpenRAGError as exc:
         if not isinstance(exc, ObjectStoreError):
             raise

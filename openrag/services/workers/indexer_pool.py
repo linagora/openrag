@@ -27,6 +27,7 @@ from services.storage.originals import originals_cleaner_for
 from services.workers.failure_reporting import log_interrupted_failure, log_task_failure, submit_task_failure
 from services.workers.indexer_actor import IndexerWorker, _display_filename, delete_uploaded_file
 from services.workers.indexing_callback import send_indexing_callback
+from services.workers.ray_task_state import RayTaskState
 from services.workers.ray_utils import retry_idempotent_ray_actor_method
 from services.workers.stage_progress_manager import TASK_STAGE_PROGRESS_MANAGER_NAME
 from services.workers.worker_lease import (
@@ -286,7 +287,7 @@ class IndexerWorkerActor:
         self._tsm = task_state_manager
         self._worker = IndexerWorker(
             pipeline=pipeline,
-            task_state_manager=task_state_manager,
+            task_state=RayTaskState(task_state_manager, job_repo=self._catalog_store.job_repo),
             document_repo=self._catalog_store.document_repo,
             topic_tag_repo=self._catalog_store.topic_tag_repo,
             job_repo=self._catalog_store.job_repo,
