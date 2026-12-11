@@ -221,7 +221,7 @@ class PgPartitionMembershipRepository(PartitionMembershipRepository):
                 await conn.execute(
                     """
                     INSERT INTO partitions (partition, created_at)
-                    VALUES ($1, NOW())
+                    VALUES ($1, clock_timestamp())
                     ON CONFLICT (partition) DO NOTHING
                     """,
                     partition,

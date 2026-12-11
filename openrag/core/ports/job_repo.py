@@ -59,6 +59,14 @@ QueueFailOutcome = Literal["requeued", "failed", "poisoned", "budget_exhausted",
 QueueSettleOutcome = Literal["settled", "stale", "committed"]
 
 
+#: What ``cancel_job`` did (IDX_03B_SPEC T9, T10). ``cancelled``: the job was
+#: queued and is now ``CANCELLED``. ``requested``: it is running, and stops at
+#: its next stage boundary. ``committed``: its catalog commit already happened,
+#: so the cancel is a no-op and the job completes (I6). ``already_terminal``,
+#: ``unknown``: nothing to cancel.
+QueueCancelOutcome = Literal["cancelled", "requested", "committed", "already_terminal", "unknown"]
+
+
 @dataclass(frozen=True)
 class QueueSweepResult:
     """What one sweeper round did (IDX_03B_SPEC T8 and section 5).
@@ -181,6 +189,44 @@ class JobRepository(ABC):
         A job with a cancel requested ends ``CANCELLED`` instead, since nothing
         else would settle it; so does a committed job whose file a delete holds
         (D20). ``False``: the attempt is stale.
+        """
+
+    @abstractmethod
+    async def cancel_job(self, job_id: str) -> QueueCancelOutcome:
+        """Cancel one queue job (T9, or T10 when a worker holds it).
+
+        A queued job ends ``CANCELLED`` at once, releasing its fence, slot and
+        content claim, its upload handed to the staged-upload cleanup. A running
+        one gets ``cancel_requested``. Either way, a job whose commit already
+        happened is left to complete (I6).
+        """
+
+    @abstractmethod
+    async def cancel_file_jobs(
+        self,
+        partition: str,
+        file_id: str,
+        *,
+        reason: str = "deleted",
+        delete_holder_id: str | None = None,
+    ) -> int:
+        """Cancel every unfinished queue job of a file, for its delete (T12).
+
+        Queued ones end ``CANCELLED`` with ``error_code = reason``, running ones
+        get ``cancel_requested``, all in one transaction; with
+        ``delete_holder_id`` the delete takes the file's fence over in that
+        transaction too, so no job of the file can commit after it (I4).
+        Returns how many jobs were cancelled or asked to stop.
+        """
+
+    @abstractmethod
+    async def cancel_partition_jobs(self, partition: str, *, reason: str = "deleted") -> int:
+        """``cancel_file_jobs`` for every file of a partition being deleted (T13).
+
+        One transaction with the partition's row locked, whatever its size: no
+        lock is taken per job. A partition delete does the same in its own
+        transaction (``PgPartitionRepository.delete_partition``), so a deleted
+        partition leaves no queued job behind (#1604).
         """
 
     @abstractmethod

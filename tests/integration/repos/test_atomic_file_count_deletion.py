@@ -220,3 +220,53 @@ async def test_counter_failure_rolls_back_file_delete(postgres_store: PostgresSt
 
     assert await postgres_store.document_repo.file_exists_in_partition("target", "race") is True
     assert await _file_count(postgres_store, user_id) == 2
+
+
+async def _takes_the_user_before_the_files_row(store: PostgresStore, user_id: int, operation) -> Any:
+    """Hold the user, start ``operation``, then take the file row it deletes: it must wait on the user first.
+
+    A delete that took the row first and then waited on the user for the decrement would deadlock with one
+    holding the user and waiting on that row, which is what every catalog delete that cancels queue jobs does.
+    """
+    from .test_file_fences import _wait_until_blocked_by
+
+    task = None
+    try:
+        async with store.pool.acquire() as holder, holder.transaction():
+            await holder.execute("SELECT 1 FROM users WHERE id = $1 FOR UPDATE", user_id)
+            task = asyncio.create_task(operation())
+            await _wait_until_blocked_by(store, holder)
+            await asyncio.wait_for(
+                holder.execute("SELECT 1 FROM files WHERE partition_name = 'race' AND file_id = 'target' FOR UPDATE"),
+                timeout=5,
+            )
+        return await asyncio.wait_for(task, timeout=5)
+    finally:
+        if task is not None and not task.done():
+            task.cancel()
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_a_bulk_delete_takes_the_uploaders_before_the_file_rows(postgres_store: PostgresStore):
+    user_id = await _create_user(postgres_store, "bulk-order")
+    await _add_file(postgres_store, "target", "race", user_id)
+
+    deleted = await _takes_the_user_before_the_files_row(
+        postgres_store, user_id, lambda: postgres_store.document_repo.delete_documents_by_partition("race")
+    )
+
+    assert deleted == 1
+    assert await _file_count(postgres_store, user_id) == 0
+
+
+async def test_an_unscoped_delete_takes_the_uploader_before_the_file_row(postgres_store: PostgresStore):
+    user_id = await _create_user(postgres_store, "unscoped-order")
+    await _add_file(postgres_store, "target", "race", user_id)
+
+    deleted = await _takes_the_user_before_the_files_row(
+        postgres_store, user_id, lambda: postgres_store.document_repo.delete_document("target")
+    )
+
+    assert deleted is True
+    assert await _file_count(postgres_store, user_id) == 0

@@ -27,6 +27,7 @@ from core.utils.exceptions import NotFoundError, ServiceUnavailableError, Valida
 from core.utils.logging import get_logger
 from services.persistence.document_repo import fetch_partition_originals
 from services.persistence.file_count import decrement_file_counts
+from services.persistence.queue_cancel import cancel_queue_jobs_on
 
 if TYPE_CHECKING:
     import asyncpg
@@ -448,10 +449,15 @@ class PgPartitionRepository(PartitionRepository):
                         code="PARTITION_LIMIT_EXCEEDED",
                     )
             try:
+                # The insert's own time, not the transaction's start: a queue
+                # job admitted against a deleted partition of this name, while
+                # this transaction ran its checks, must stay older than this
+                # row, or the claim and the orphan sweep would take it for one
+                # of this partition.
                 row = await conn.fetchrow(
                     """
                     INSERT INTO partitions (partition, created_at)
-                    VALUES ($1, NOW())
+                    VALUES ($1, clock_timestamp())
                     RETURNING *
                     """,
                     name,
@@ -515,6 +521,13 @@ class PgPartitionRepository(PartitionRepository):
                     counters_adjusted=0,
                 ).debug("Catalog partition deletion accounted")
                 return False
+            # In this transaction (#1604): once it commits, no queued job of
+            # the partition is left to be handed a recreated partition's fence.
+            # First thing after the partition's row: the cancel takes every
+            # user this delete updates or waits on, in id order, before any
+            # file or job row (``lock_delete_users_on``), the uploaders of its
+            # files included.
+            await cancel_queue_jobs_on(conn, partition=name)
             deleted_rows = await conn.fetch(
                 "DELETE FROM files WHERE partition_name = $1 RETURNING created_by",
                 name,

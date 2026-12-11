@@ -29,7 +29,12 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from core.config.model_endpoints import DEFAULT_ENDPOINT_ALIAS, embedder_fingerprint
-from core.models.catalog import INDEXING_CONTENT_CLAIM_TOKEN_PREFIX, DocumentRecord, DocumentStatus
+from core.models.catalog import (
+    INDEXING_CONTENT_CLAIM_TOKEN_PREFIX,
+    QUEUE_CONTENT_CLAIM_TOKEN_PREFIX,
+    DocumentRecord,
+    DocumentStatus,
+)
 from core.ports.document_repo import ContentClaimLease, DocumentRepository, IndexedCorpusState
 from core.utils.consts import is_reserved_partition_name
 from core.utils.exceptions import (
@@ -42,6 +47,7 @@ from core.utils.exceptions import (
 from core.utils.logging import get_logger
 from core.utils.object_keys import absolute_source
 from services.persistence.file_count import decrement_file_counts
+from services.persistence.queue_cancel import cancel_file_queue_jobs_on
 from services.persistence.schema import KEYLESS_RELATIVE_SOURCE
 
 if TYPE_CHECKING:
@@ -456,6 +462,18 @@ class PgDocumentRepository(DocumentRepository):
         """
         async with self.pool.acquire() as conn:
             async with conn.transaction():
+                # The uploader before the file's row, as every catalog delete
+                # takes them (``lock_delete_users_on``): one that took the row
+                # first, then waited on the user for the decrement, would
+                # deadlock with one holding the user and waiting on the row.
+                await conn.execute(
+                    """
+                    SELECT 1 FROM users
+                     WHERE id IN (SELECT created_by FROM files WHERE file_id = $1 ORDER BY id LIMIT 1)
+                       FOR NO KEY UPDATE
+                    """,
+                    document_id,
+                )
                 row = await conn.fetchrow(
                     """
                     WITH target AS (
@@ -485,6 +503,17 @@ class PgDocumentRepository(DocumentRepository):
         """Bulk-delete every file in a partition and decrement uploader counts."""
         async with self.pool.acquire() as conn:
             async with conn.transaction():
+                # The uploaders before the file rows, in id order, as every
+                # catalog delete takes them (``lock_delete_users_on``).
+                await conn.execute(
+                    """
+                    SELECT 1 FROM users
+                     WHERE id IN (SELECT created_by FROM files WHERE partition_name = $1)
+                     ORDER BY id
+                       FOR NO KEY UPDATE
+                    """,
+                    partition,
+                )
                 deleted_rows = await conn.fetch(
                     "DELETE FROM files WHERE partition_name = $1 RETURNING created_by",
                     partition,
@@ -620,36 +649,55 @@ class PgDocumentRepository(DocumentRepository):
                 if existing_file_id is not None and not (replace and existing_file_id == file_id):
                     return existing_file_id
 
+                # A queue job's claim lives as long as the job is not terminal,
+                # whatever its 24-hour expiry says (IDX_03B_SPEC section 5): a
+                # job can wait in the queue longer than that.
                 await conn.execute(
                     """
-                    DELETE FROM file_content_claims
-                    WHERE partition_name = $1 AND content_sha256 = $2 AND expires_at <= NOW()
+                    DELETE FROM file_content_claims c
+                    WHERE c.partition_name = $1 AND c.content_sha256 = $2 AND c.expires_at <= NOW()
+                      AND NOT (
+                          c.claim_token LIKE $3 || '%'
+                          AND EXISTS (
+                              SELECT 1 FROM jobs j
+                               WHERE j.id = substr(c.claim_token, length($3) + 1)
+                                 AND j.lane IS NOT NULL AND j.status IN ('QUEUED', 'SERIALIZING')
+                          )
+                      )
                     """,
                     partition,
                     content_sha256,
+                    QUEUE_CONTENT_CLAIM_TOKEN_PREFIX,
                 )
-                claimed = await conn.fetchval(
-                    """
-                    INSERT INTO file_content_claims (partition_name, content_sha256, file_id, claim_token)
-                    VALUES ($1, $2, $3, $4)
-                    ON CONFLICT (partition_name, content_sha256) DO NOTHING
-                    RETURNING file_id
-                    """,
-                    partition,
-                    content_sha256,
-                    file_id,
-                    claim_token,
-                )
-                if claimed is not None:
-                    return None
-                return await conn.fetchval(
-                    """
-                    SELECT file_id FROM file_content_claims
-                    WHERE partition_name = $1 AND content_sha256 = $2
-                    """,
-                    partition,
-                    content_sha256,
-                )
+                # A claim's release (a settle, a cancel, a supersede) doesn't
+                # take the advisory lock: the claim that refused the insert can
+                # be gone by the read after it. Insert again then, rather than
+                # answer "reserved" without a row.
+                while True:
+                    claimed = await conn.fetchval(
+                        """
+                        INSERT INTO file_content_claims (partition_name, content_sha256, file_id, claim_token)
+                        VALUES ($1, $2, $3, $4)
+                        ON CONFLICT (partition_name, content_sha256) DO NOTHING
+                        RETURNING file_id
+                        """,
+                        partition,
+                        content_sha256,
+                        file_id,
+                        claim_token,
+                    )
+                    if claimed is not None:
+                        return None
+                    holder = await conn.fetchval(
+                        """
+                        SELECT file_id FROM file_content_claims
+                        WHERE partition_name = $1 AND content_sha256 = $2
+                        """,
+                        partition,
+                        content_sha256,
+                    )
+                    if holder is not None:
+                        return holder
 
     async def get_recoverable_content_sha256_claim(
         self,
@@ -858,7 +906,7 @@ class PgDocumentRepository(DocumentRepository):
                     created = await conn.fetchval(
                         """
                         INSERT INTO partitions (partition, created_at)
-                        VALUES ($1, NOW())
+                        VALUES ($1, clock_timestamp())
                         ON CONFLICT (partition) DO NOTHING
                         RETURNING 1
                         """,
@@ -1010,9 +1058,13 @@ class PgDocumentRepository(DocumentRepository):
                 return row is not None
 
     async def remove_file_from_partition(self, file_id: str, partition: str) -> bool:
-        """TODO(phase-9): remove. Mirror of legacy ``remove_file_from_partition``."""
+        """TODO(phase-9): remove. Mirror of legacy ``remove_file_from_partition``.
+
+        Cancels the file's queue jobs in the same transaction (#1604).
+        """
         async with self.pool.acquire() as conn:
             async with conn.transaction():
+                await cancel_file_queue_jobs_on(conn, partition=partition, file_id=file_id)
                 row = await conn.fetchrow(
                     """
                     DELETE FROM files
