@@ -95,14 +95,40 @@ async def test_the_upload_s_local_copy_is_handed_over_with_its_key(tmp_path):
     assert str(file) == "originals/x.pdf"
 
 
-async def test_a_file_written_under_another_suffix_has_no_key(tmp_path):
-    # Parsed as .docx, stored as .pdf: the temp file is not the object.
+async def test_the_upload_written_under_another_suffix_keeps_its_key_with_that_suffix(tmp_path, store):
+    # A file stored before its name's type decided its suffix: parsed as .pdf.
+    blob = tmp_path / "renamed.blob"
+    blob.write_bytes(b"%PDF stored as a blob")
+    key = "legacy/renamed.blob"
+    await store.put_bytes(key, blob.read_bytes())
+    document = Document(
+        filename="report.pdf",
+        content_type=DocumentType.PDF,
+        raw_bytes=blob.read_bytes(),
+        source_path=str(blob),
+        object_key=key,
+    )
+
+    async with document.as_temporary_file() as path:
+        file = document.pooled_file(path)
+        assert file == PooledFile(str(path), key, ".pdf") and str(path) != document.source_path
+        # The pool's own copy, on another node, takes the suffix the parser needs.
+        async with local_path(file) as copy:
+            assert copy.endswith(".pdf") and copy != str(path)
+            assert Path(copy).read_bytes() == b"%PDF stored as a blob"
+
+    # Once that file is gone, its path names nothing of the upload.
+    assert document.pooled_file(path).key is None
+
+
+async def test_a_file_converted_from_the_upload_has_no_key(tmp_path):
     document = _upload(tmp_path)
+    converted = tmp_path / "copy.wav"
+    converted.write_bytes(b"RIFF")
 
     async with document.as_temporary_file(suffix=".docx") as path:
-        file = document.pooled_file(path)
-
-    assert file.key is None and file.path == str(path) != document.source_path
+        assert document.pooled_file(path).key is not None
+        assert document.pooled_file(converted) == PooledFile(str(converted))
 
 
 def test_a_document_with_no_object_has_no_key(tmp_path):
@@ -297,8 +323,9 @@ async def test_a_whisper_actor_transcribes_and_detects_on_its_own_copy(store, mo
     assert await actor.transcribe(file) == "hello"
     assert await actor.detect_language(file) == "fr"
     assert heard == [b"ID3 audio", b"ID3 audio"]
-    # A copy that can't be read is the fallback language, as a failed detection is.
-    assert await actor.detect_language(PooledFile("/node-a/gone.mp3", _key(".mp3")), "en") == "en"
+    # A copy that can't be read gives no hint: the transcription, which reads
+    # its own, detects the language instead of being told the fallback's.
+    assert await actor.detect_language(PooledFile("/node-a/gone.mp3", _key(".mp3")), "en") is None
 
 
 # --- overlapping reads share one copy -------------------------------------------------------

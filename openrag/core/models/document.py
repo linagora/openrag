@@ -16,7 +16,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field
+from core.utils.object_keys import storable_suffix
+from pydantic import BaseModel, Field, PrivateAttr
 
 
 class DocumentType(str, Enum):
@@ -161,16 +162,19 @@ class ImageBlock(BaseModel):
 class PooledFile:
     """A file handed to a parser pool (Marker, Docling, Whisper), which may run on another node.
 
-    ``key`` is the upload's key in the store when ``path`` is the upload's
-    local copy: the pool reads the object on its own node
-    (``services.workers.parsers.pooled_input.local_path``). Without one,
-    ``path`` is read where it is: a document derived from the upload (a
-    converted ``.doc``, an attachment) has no object. ``os.fspath`` gives the
-    path, for callers that only name the file.
+    ``key`` is the upload's key in the store when ``path`` holds the upload's
+    bytes: the pool reads the object on its own node
+    (``services.workers.parsers.pooled_input.local_path``), into a file that
+    ends with ``suffix`` when the parser needs another than the key's own (a
+    ``legacy/…_scan.PDF`` parsed as ``.pdf``). Without a key, ``path`` is read
+    where it is: a document derived from the upload (a converted ``.doc``, an
+    attachment) has no object. ``os.fspath`` gives the path, for callers that
+    only name the file.
     """
 
     path: str
     key: str | None = None
+    suffix: str | None = None
 
     def __fspath__(self) -> str:
         return self.path
@@ -190,6 +194,9 @@ class Document(BaseModel):
     source_path: str | None = Field(None, exclude=True)
     # The upload's key in the store, when ``source_path`` is its local copy.
     object_key: str | None = Field(None, exclude=True)
+    # The files ``as_temporary_file`` wrote the upload's bytes to, under the
+    # suffix a parser needs, while they exist: still the object, for a pool.
+    _upload_copies: set[str] = PrivateAttr(default_factory=set)
     partition: str = "default"
     tags: list[str] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
@@ -266,14 +273,21 @@ class Document(BaseModel):
     def pooled_file(self, path: str | os.PathLike[str]) -> PooledFile:
         """``path``, as a parser pool on another node reads it.
 
-        Carries :attr:`object_key` only when ``path`` is :attr:`source_path`,
-        the upload's local copy (what :meth:`as_temporary_file` yields when the
-        suffix matches): a file written out under another suffix is not the
-        object.
+        Carries :attr:`object_key` when ``path`` holds the upload's bytes: it
+        is :attr:`source_path`, the upload's local copy, or the file
+        :meth:`as_temporary_file` wrote them to under the suffix the parser
+        needs, which goes along so the pool's own copy takes it too. Any other
+        file, one converted from the upload among them, is not the object.
         """
         path = os.fspath(path)
-        key = self.object_key if self.source_path is not None and path == self.source_path else None
-        return PooledFile(path, key)
+        if self.object_key is None or self.source_path is None:
+            return PooledFile(path)
+        if path == self.source_path:
+            return PooledFile(path, self.object_key)
+        suffix = Path(path).suffix
+        if path in self._upload_copies and storable_suffix(suffix) == suffix:
+            return PooledFile(path, self.object_key, suffix)
+        return PooledFile(path)
 
     @asynccontextmanager
     async def as_temporary_file(self, *, suffix: str | None = None) -> AsyncIterator[Path]:
@@ -335,9 +349,13 @@ class Document(BaseModel):
             return tf.name
 
         path = await asyncio.to_thread(_write_temp)
+        if self.object_key is not None and self.source_path is not None:
+            # The upload's own bytes, under another suffix: ``pooled_file``.
+            self._upload_copies.add(path)
         try:
             yield Path(path)
         finally:
+            self._upload_copies.discard(path)
             await asyncio.to_thread(_safe_unlink, path)
 
 

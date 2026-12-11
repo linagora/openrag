@@ -40,8 +40,9 @@ def pool_actor_name(name: str) -> str:
 async def local_path(file: PooledFile | str | os.PathLike[str]) -> AsyncIterator[str]:
     """A path on this node holding ``file``, valid until the context exits.
 
-    The local copy of the upload's object when ``file`` has a key (on the
-    filesystem, the stored file itself). The reads of one object that overlap
+    The local copy of the upload's object when ``file`` has a key, ending
+    with its ``suffix`` when it has one (on the filesystem, the stored file
+    itself when its suffix is that one). The reads of one object that overlap
     in a process share one copy: a worker parsing a PDF's page chunks at once
     downloads it once, and the copy goes when the last of them ends.
     """
@@ -49,11 +50,12 @@ async def local_path(file: PooledFile | str | os.PathLike[str]) -> AsyncIterator
     if key is None:
         yield os.fspath(file)
         return
-    copy = await _acquire(key)
+    shared = (key, file.suffix)
+    copy = await _acquire(shared)
     try:
         yield copy.path
     finally:
-        await _release(key, copy)
+        await _release(shared, copy)
 
 
 class _SharedCopy:
@@ -68,16 +70,17 @@ class _SharedCopy:
 
 
 # Per process, on its event loop: the actors that read files are async actors.
-_copies: dict[str, _SharedCopy] = {}
+# By key and the suffix the copy ends with (None: the key's own).
+_copies: dict[tuple[str, str | None], _SharedCopy] = {}
 
 
-async def _acquire(key: str) -> _SharedCopy:
+async def _acquire(key: tuple[str, str | None]) -> _SharedCopy:
     while True:
         copy = _copies.get(key)
         if copy is None:
             copy = _copies[key] = _SharedCopy()
             try:
-                copy.path = str(await copy.stack.enter_async_context(_upload_store().local_copy(key)))
+                copy.path = str(await copy.stack.enter_async_context(_upload_store().local_copy(*key)))
             except BaseException as exc:
                 # Gone at once, so the next read takes a copy of its own.
                 del _copies[key]
@@ -104,7 +107,7 @@ async def _acquire(key: str) -> _SharedCopy:
         return copy
 
 
-async def _release(key: str, copy: _SharedCopy) -> None:
+async def _release(key: tuple[str, str | None], copy: _SharedCopy) -> None:
     copy.users -= 1
     if copy.users:
         return
