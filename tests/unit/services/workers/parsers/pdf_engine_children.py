@@ -36,7 +36,13 @@ def convert(file_path: str, page_range: list[int] | None, options: dict | None =
     spec = json.loads(Path(file_path).read_text())
     record_dir = Path(spec["record_dir"])
     number = _call_number(record_dir)
-    record = {"pid": os.getpid(), "page_range": page_range, "options": options or {}, "start": time.time()}
+    record = {
+        "pid": os.getpid(),
+        "path_type": type(file_path).__name__,
+        "page_range": page_range,
+        "options": options or {},
+        "start": time.time(),
+    }
     (record_dir / f"call-{number}.json").write_text(json.dumps(record))
 
     if number < spec.get("exit_calls", 0):
