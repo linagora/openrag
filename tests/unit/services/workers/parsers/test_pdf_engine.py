@@ -154,12 +154,13 @@ async def test_the_options_of_a_conversion_reach_every_chunk(engines, tmp_path):
 
 
 async def test_a_small_pdf_is_not_converted_after_every_chunk_of_a_large_one(engines, tmp_path):
-    """#1534 on the engine: a 10-chunk PDF holds both slots when a 1-chunk PDF
-    arrives. A first-come queue converted the small one after all 10; it must
-    now finish after about one chunk of the large one."""
+    """#1534 on the engine: a 50-chunk PDF holds both slots when a 1-chunk PDF
+    arrives. A first-come queue converted the small one after all 50; it must
+    now finish after at most the 2 chunks already running."""
     engine = engines(slots=2)
-    large = _Pdf(tmp_path, "large", pages=100, delay=0.4)
-    small = _Pdf(tmp_path, "small", delay=0.4)
+    # Its first 2 chunks run long enough for the small PDF to queue behind them.
+    large = _Pdf(tmp_path, "large", pages=500, delay=0.1, slow_calls=2, slow_delay=1.0)
+    small = _Pdf(tmp_path, "small")
 
     large_task = asyncio.create_task(engine.convert(large.path))
     await _until(lambda: len(large.calls()) == 2)
@@ -167,8 +168,9 @@ async def test_a_small_pdf_is_not_converted_after_every_chunk_of_a_large_one(eng
     small_end = small.calls()[0]["end"]
     await large_task
 
+    assert len(large.calls()) == 50
     large_done_before = sum(1 for call in large.calls() if call["end"] <= small_end)
-    assert large_done_before <= 3, f"the small PDF waited behind {large_done_before} chunks"
+    assert large_done_before <= 2, f"the small PDF waited behind {large_done_before} chunks"
 
 
 async def test_a_file_past_its_own_bound_fails_as_a_parse_timeout(engines, tmp_path):
@@ -463,10 +465,13 @@ async def test_a_submit_that_raises_retires_its_executor(engines, tmp_path):
     engine._new_executor = tracked
     with pytest.raises(OSError):
         await engine.convert(_Pdf(tmp_path, "refused").path)
+    # A child that can't start is a failed rebuild, not a healthy slot.
+    assert not engine.healthy
 
     # The chunk it may have queued is gone with it: the next one gets a new executor.
     assert (await engine.convert(_Pdf(tmp_path, "next").path))[0] == "p0-4"
     assert len(made) == 2
+    assert engine.healthy
 
 
 def test_building_the_engine_starts_no_child():
