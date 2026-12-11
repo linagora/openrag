@@ -15,6 +15,7 @@ import pymupdf
 import pytest
 from core.indexing import pdf_page_cap as page_cap_module
 from core.indexing.parsers.pdf import pymupdf as pymupdf_parser
+from core.indexing.pdf_integrity import pdfium_page_count
 from core.indexing.pdf_page_cap import pdf_page_cap
 from core.models.document import Document, DocumentType
 from docling.backend.pdf_backend import PdfDocumentBackend
@@ -25,7 +26,7 @@ from docling.document_converter import DocumentConverter, PdfFormatOption
 from docling.pipeline.base_pipeline import PaginatedPipeline
 from services.inference.parsers import _base_openai_parser
 from services.inference.parsers.dotsocr import DotsOCRPdfClient
-from services.workers.parsers import docling_workers, marker_workers
+from services.workers.parsers import docling_workers, marker_workers, pdf_runtime
 
 CAP = 3
 
@@ -67,7 +68,7 @@ def test_zero_or_a_negative_limit_disables_the_cap(monkeypatch, limit):
 
 def test_every_pdf_parser_reads_the_one_shared_cap():
     """One constant, not a copy each parser could let drift."""
-    assert marker_workers.pdf_page_cap is pdf_page_cap
+    assert pdf_runtime.pdf_page_cap is pdf_page_cap, "Marker reads the cap through pdf_runtime"
     assert docling_workers.pdf_page_cap is pdf_page_cap
     assert pymupdf_parser.pdf_page_cap is pdf_page_cap
     assert _base_openai_parser.pdf_page_cap is pdf_page_cap
@@ -193,9 +194,7 @@ def _marker_pool(chunk_size: int):
     pool.converted: list[int] = []
 
     async def process_chunk(file_path, page_range, label, owner=None, extract_images=True):
-        pool.converted.extend(
-            page_range if page_range is not None else range(marker_workers.pdfium_page_count(file_path))
-        )
+        pool.converted.extend(page_range if page_range is not None else range(pdfium_page_count(file_path)))
         return "", {}
 
     pool._process_chunk = process_chunk

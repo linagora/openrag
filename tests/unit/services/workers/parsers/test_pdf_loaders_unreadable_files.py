@@ -19,7 +19,7 @@ from core.indexing.pdf_integrity import CORRUPT_PDF_MESSAGE
 from core.utils.exceptions import InvalidDocumentError
 from ray.exceptions import RayTaskError
 from services.inference.parsers._base_openai_parser import BaseOpenAIPdfClient
-from services.workers.parsers import docling_workers, marker_workers
+from services.workers.parsers import docling_workers, marker_workers, pdf_runtime
 
 STORED_IN = "/srv/openrag/data/tenant-a"
 STORED_AS = "a1b2c3_report.pdf"
@@ -64,7 +64,7 @@ async def test_the_pool_refuses_an_unreadable_pdf_before_taking_a_worker(tmp_pat
 
 @pytest.mark.parametrize(
     ("make_pool", "module"),
-    [(_marker_pool, marker_workers), (_docling_pool, docling_workers)],
+    [(_marker_pool, pdf_runtime), (_docling_pool, docling_workers)],
     ids=["marker", "docling"],
 )
 async def test_the_pool_opens_the_pdf_off_its_event_loop(monkeypatch, make_pool, module):
@@ -118,20 +118,33 @@ def _pool_failing_with(cause: BaseException):
 
 
 _LOADERS = pytest.mark.parametrize(
-    ("loader_class", "dispatch", "description"),
+    ("loader_class", "conversion_class", "dispatch", "description"),
     [
-        (marker_workers.MarkerLoader, lambda loader, path: loader._convert_pdf(path), "MarkerLoader PDF loading"),
-        (docling_workers.DoclingLoader, lambda loader, path: loader._dispatch(path), "DoclingLoader PDF loading"),
+        (
+            marker_workers.MarkerLoader,
+            marker_workers.RayMarkerConversion,
+            lambda loader, path: loader._convert_pdf(path),
+            "MarkerLoader PDF loading",
+        ),
+        (
+            docling_workers.DoclingLoader,
+            docling_workers.RayDoclingConversion,
+            lambda loader, path: loader._dispatch(path),
+            "DoclingLoader PDF loading",
+        ),
     ],
     ids=["marker", "docling"],
 )
 
 
 @_LOADERS
-async def test_the_loader_raises_the_pool_s_error_not_ray_s_wrapper(monkeypatch, loader_class, dispatch, description):
-    loader = loader_class()
+async def test_the_loader_raises_the_pool_s_error_not_ray_s_wrapper(
+    monkeypatch, loader_class, conversion_class, dispatch, description
+):
+    conversion = conversion_class()
+    loader = loader_class(conversion)
     pool = _pool_failing_with(InvalidDocumentError(CORRUPT_PDF_MESSAGE, code="INVALID_PDF"))
-    monkeypatch.setattr(loader, "_pool", lambda: pool)
+    monkeypatch.setattr(conversion, "_pool", lambda: pool)
 
     with pytest.raises(InvalidDocumentError) as raised:
         await dispatch(loader, f"{STORED_IN}/{STORED_AS}")
@@ -145,11 +158,12 @@ async def test_the_loader_raises_the_pool_s_error_not_ray_s_wrapper(monkeypatch,
 
 @_LOADERS
 async def test_any_other_failure_names_the_file_not_where_it_is_stored(
-    monkeypatch, loader_class, dispatch, description
+    monkeypatch, loader_class, conversion_class, dispatch, description
 ):
-    loader = loader_class()
+    conversion = conversion_class()
+    loader = loader_class(conversion)
     pool = _pool_failing_with(ValueError("bad xref table"))
-    monkeypatch.setattr(loader, "_pool", lambda: pool)
+    monkeypatch.setattr(conversion, "_pool", lambda: pool)
 
     with pytest.raises(RuntimeError) as raised:
         await dispatch(loader, f"{STORED_IN}/{STORED_AS}")
