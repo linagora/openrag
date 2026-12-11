@@ -4,34 +4,32 @@ import asyncio
 import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from core.models.catalog import (
     FILE_FENCE_RENEW_INTERVAL_SECONDS,
     FILE_FENCE_TTL_SECONDS,
-    DocumentStatus,
     FileFenceKind,
-    IndexationJob,
     normalize_degraded_stages,
 )
 from core.models.document import Document, DocumentType
 from core.models.stage_progress import StageProgressWorkerSnapshot, StageTaskPhase
 from core.observability.file_fence_metrics import record_file_fence_renewal_failure
 from core.observability.ray_metrics import initialize_stage_writer_counters
+from core.ports.task_state import TaskRef, TaskStatePort
 from core.utils.error_summary import failure_reason_from_exception
 from core.utils.exceptions import NoIndexableContentError
 from core.utils.failure_kind import classify_failure
 from core.utils.logging import get_logger
-from services.workers.failure_reporting import log_interrupted_failure, log_task_failure, submit_task_failure
+from services.workers.failure_reporting import log_interrupted_failure, log_task_failure
 from services.workers.indexing_callback import send_indexing_callback
 from services.workers.pipeline_builder import (
     REPLACE_OLD_CHUNK_COLLECTION_ROW_KEY,
     REPLACE_OLD_CHUNK_IDS_ROW_KEY,
     IndexingPipeline,
 )
-from services.workers.ray_utils import retry_idempotent_ray_actor_method
 from services.workers.stage_event_writer import StageEventWriter
 from services.workers.stage_tracker import StageTracker
 from services.workers.stages._common import run_with_optional_timeout
@@ -45,10 +43,10 @@ logger = get_logger()
 
 
 class _TaskCancelledBeforeStart(Exception):
-    """Internal signal: ``set_state(SERIALIZING)`` reported the task as already
-    fenced (cancelled) — not a failure, so it must skip failure-marking and the
-    error callback entirely (distinct from the TSM *raising*, which is a real
-    outage and does need both)."""
+    """Internal signal: the task state reported the task as already cancelled
+    when the worker started it — not a failure, so it must skip failure-marking
+    and the error callback entirely (distinct from the task state *raising*,
+    which is a real outage and does need both)."""
 
 
 class IndexerWorker:
@@ -58,21 +56,24 @@ class IndexerWorker:
     instantiable in tests.  The production Ray actor wraps this class
     (or applies ``@ray.remote`` at startup).
 
-    State transitions reported to *task_state_manager* are compatible
-    with the existing queue-monitoring states:
+    It reports the task's progress through *task_state* only
+    (:class:`~core.ports.task_state.TaskStatePort`), never to what keeps the
+    state. The transitions are compatible with the existing queue-monitoring
+    states:
 
     ``SERIALIZING`` — processing has started (parse + chunk + embed + store)
     ``COMPLETED``   — pipeline finished successfully
-    ``FAILED``      — pipeline raised; set via ``set_failed_if_not_cancelled``
+    ``FAILED``      — pipeline raised, unless the task was cancelled
 
     Callers are responsible for setting ``QUEUED`` *before* dispatching
-    the task, and for storing the object ref via ``set_object_ref``.
+    the task. On the Ray path the caller also stores the object ref
+    (``set_object_ref``), and passes a ``RayTaskState``.
     """
 
     def __init__(
         self,
         pipeline: IndexingPipeline,
-        task_state_manager: Any,
+        task_state: TaskStatePort,
         document_repo: Any = None,
         topic_tag_repo: Any = None,
         vector_store: Any = None,
@@ -85,7 +86,7 @@ class IndexerWorker:
         upload_store: ObjectStore | None = None,
     ) -> None:
         self._pipeline = pipeline
-        self._tsm = task_state_manager
+        self._task_state = task_state
         self._document_repo = document_repo
         self._topic_tag_repo = topic_tag_repo
         self._vector_store = vector_store
@@ -164,66 +165,6 @@ class IndexerWorker:
             return None
         return self._stage_writer.snapshot_for_task(task_id)
 
-    async def _record_started(
-        self,
-        task_id: str,
-        *,
-        partition: str,
-        metadata: dict[str, Any],
-        user: dict[str, Any] | None,
-    ) -> None:
-        """Stamp the durable row with the moment the task left the queue.
-
-        Best-effort like every other job write: history must never fail
-        indexing. Written here because this is the only place that observes the
-        queued-to-running transition, and ``started_at`` is what makes queue
-        wait separable from service time.
-        """
-        if self._job_repo is None:
-            return
-        try:
-            await self._job_repo.upsert_job(
-                IndexationJob(
-                    id=task_id,
-                    status=DocumentStatus.SERIALIZING,
-                    partition=partition,
-                    file_id=metadata.get("file_id"),
-                    user_id=(user or {}).get("id"),
-                    stage_tracking_version=1,
-                    started_at=datetime.now(UTC),
-                )
-            )
-        except Exception as exc:
-            logger.warning("Failed to record indexing job start", task_id=task_id, error=str(exc))
-
-    async def _record_completed(
-        self,
-        task_id: str,
-        *,
-        partition: str,
-        metadata: dict[str, Any],
-        user: dict[str, Any] | None,
-        degraded_stages: list[str],
-    ) -> None:
-        """Repair durable history when the in-memory task receipt was evicted."""
-        if self._job_repo is None:
-            return
-        try:
-            await self._job_repo.upsert_job(
-                IndexationJob(
-                    id=task_id,
-                    status=DocumentStatus.COMPLETED,
-                    partition=partition,
-                    file_id=metadata.get("file_id"),
-                    user_id=(user or {}).get("id"),
-                    degraded_stages=degraded_stages,
-                    stage_tracking_version=1,
-                    completed_at=datetime.now(UTC),
-                )
-            )
-        except Exception as exc:
-            logger.warning("Failed to repair completed indexing job", task_id=task_id, error=str(exc))
-
     @asynccontextmanager
     async def _local_upload(self, object_key: str | None, source: str) -> AsyncIterator[tuple[str, str | None]]:
         """A path on this node holding the task's upload, and the key that names it.
@@ -290,6 +231,9 @@ class IndexerWorker:
         run fails like any other.
         """
         file_id = metadata.get("file_id", "")
+        task = TaskRef(
+            task_id=task_id, partition=partition, file_id=metadata.get("file_id"), user_id=(user or {}).get("id")
+        )
         log = logger.bind(file_id=file_id, partition=partition, task_id=task_id)
         row: dict[str, Any] | None = None
         catalog_written = False
@@ -312,13 +256,9 @@ class IndexerWorker:
         try:
             if self._stage_writer is not None:
                 await self._stage_writer.wait_for_summary_capacity()
-            # Inside the try so a TaskStateManager outage here still reaches
-            # the except block below and sends the error callback.
-            accepted = await retry_idempotent_ray_actor_method(
-                lambda: self._tsm.set_state.remote(task_id, "SERIALIZING"),
-                task_description=f"set_state({task_id}, SERIALIZING)",
-            )
-            if accepted is False:
+            # Inside the try so a task-state outage here still reaches the
+            # except block below and sends the error callback.
+            if not await self._task_state.start(task):
                 raise _TaskCancelledBeforeStart
             stage_tracker = StageTracker(
                 task_id,
@@ -326,7 +266,6 @@ class IndexerWorker:
             )
             if self._stage_writer is not None:
                 self._stage_writer.register_tracker(stage_tracker)
-            await self._record_started(task_id, partition=partition, metadata=metadata, user=user)
             local_path, upload_key = await local_upload.enter_async_context(self._local_upload(object_key, path))
             document = await _load_document(local_path, metadata, partition, object_key=upload_key)
             # One indexation timestamp for this file, shared by the Milvus chunks
@@ -408,20 +347,8 @@ class IndexerWorker:
                 await before_success()
             await self.release_file_fence(partition=partition, file_id=file_id, holder_id=fence_holder_id)
             finish_stage_tracker_once()
-            completion_outcome = await retry_idempotent_ray_actor_method(
-                lambda: self._tsm.complete_with_degraded_stages.remote(task_id, degraded_stages),
-                task_description=f"complete_with_degraded_stages({task_id})",
-            )
-            if completion_outcome == "missing":
-                await self._record_completed(
-                    task_id,
-                    partition=partition,
-                    metadata=metadata,
-                    user=user,
-                    degraded_stages=degraded_stages,
-                )
-                log.warning("Task receipt was missing after the catalog commit; durable history was repaired")
-            elif completion_outcome == "cancelled":
+            completion_outcome = await self._task_state.complete(task, degraded_stages)
+            if completion_outcome == "cancelled":
                 log.info("Task was cancelled after the catalog commit; suppressing terminal callback")
                 return {
                     "stored_count": row.get("stored_count", 0),
@@ -431,11 +358,13 @@ class IndexerWorker:
             elif completion_outcome != "completed":
                 raise RuntimeError(f"Task state manager rejected completion for task {task_id}")
         except _TaskCancelledBeforeStart:
-            # The TSM already told us this task is fenced/cancelled — no need to
+            # The task state already told us this task is cancelled — no need to
             # ask it again, and a cancellation must not fire an error callback.
             raise RuntimeError(f"Task {task_id} was cancelled before indexing started") from None
         except Exception as exc:
             error_reason = failure_reason_from_exception(exc)
+            # Once, for the task state and the callback alike: they can't disagree.
+            failure = classify_failure(exc)
             try:
                 finish_stage_tracker_once()
                 should_cleanup_vectors = row is not None and (
@@ -454,18 +383,17 @@ class IndexerWorker:
                 if on_failure_report is not None:
                     on_failure_report()
                 try:
-                    was_failed = await retry_idempotent_ray_actor_method(
-                        lambda: submit_task_failure(
-                            self._tsm,
-                            task_id,
-                            tb,
-                            error_reason,
-                        ),
-                        task_description=f"set_failed_if_not_cancelled({task_id})",
+                    was_failed = await self._task_state.fail(task, failure, tb, error_reason)
+                except Exception as report_error:
+                    # The outcome is unknown: whatever settles the task later
+                    # tells the client. (The Ray adapter answers True itself
+                    # when its actor is unreachable.)
+                    log.opt(exception=exc).error(
+                        "File indexing failed; its outcome could not be recorded.",
+                        error_reason=error_reason,
+                        report_error=str(report_error),
                     )
-                except Exception:
-                    # TSM still unreachable: treat as failed so the callback still fires.
-                    was_failed = True
+                    was_failed = False
             except asyncio.CancelledError:
                 log_interrupted_failure(log, exc, error_reason)
                 raise
@@ -485,7 +413,7 @@ class IndexerWorker:
                     "error",
                     metadata,
                     callback_token=callback_token,
-                    failure=classify_failure(exc),
+                    failure=failure,
                 )
             raise
         else:

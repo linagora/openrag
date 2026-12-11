@@ -2380,6 +2380,7 @@ async def test_actor_keeps_concurrent_preset_transcription_settings_task_local(t
     """A parse timeout must not lose or cross-contaminate task-local preset settings."""
     from core.models.document import Document, ProcessedDocument
     from services.workers.indexer_actor import IndexerWorker
+    from services.workers.ray_task_state import RayTaskState
     from services.workers.stages.parse import parse_stage
 
     seen: dict[str, tuple[str, str]] = {}
@@ -2407,7 +2408,7 @@ async def test_actor_keeps_concurrent_preset_transcription_settings_task_local(t
         complete_with_degraded_stages=SimpleNamespace(remote=AsyncMock(return_value="completed")),
         set_failed_if_not_cancelled=SimpleNamespace(remote=AsyncMock(return_value=True)),
     )
-    worker = IndexerWorker(pipeline=ParsingPipeline(), task_state_manager=worker_task_state)
+    worker = IndexerWorker(pipeline=ParsingPipeline(), task_state=RayTaskState(worker_task_state))
 
     actor = _bare_worker_actor(save_uploaded_files=True, worker=worker)
     actor._cfg = SimpleNamespace(
