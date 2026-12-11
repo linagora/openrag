@@ -188,6 +188,32 @@ services:
         condition: service_healthy
     # No hard dependency on vllm-cpu (see the GPU service above).
 
+  # The indexing queue's CPU worker (IDX_03, 3c): claims the `cpu` lane's jobs
+  # from Postgres and runs them without Ray. Off until the queue is the default
+  # indexing backend. Start it next to the API with
+  # `docker compose --profile "" --profile queue up -d` (GPU) or
+  # `--profile cpu --profile queue` (CPU): `--profile queue` alone leaves the
+  # API out. It refuses to start without FILE_FENCES=postgres and
+  # INDEXING_SECRETS_KEY in the env file.
+  indexing-worker-cpu:
+    <<: *openrag_template
+    command: ["uv", "run", "--no-dev", "-m", "di.indexing_worker", "--lane", "cpu", "--shutdown-grace", "25"]
+    # Not the API: no published ports, and not under the API's `openrag` alias.
+    ports: []
+    networks:
+      default: {}
+    deploy: {}
+    # Above --shutdown-grace, so a job past it is given back before SIGKILL
+    # (#1103): Compose's default of 10 s would kill the worker first.
+    stop_grace_period: 30s
+    profiles:
+      - "queue"
+    depends_on:
+      rdb:
+        condition: service_started
+      milvus:
+        condition: service_healthy
+
   compose-postgres-secret-check:
     image: python:3.12-slim
     user: "${OPENRAG_PREFLIGHT_UID:-1000}:${OPENRAG_PREFLIGHT_GID:-1000}"

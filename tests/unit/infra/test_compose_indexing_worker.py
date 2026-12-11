@@ -1,0 +1,37 @@
+"""The indexing queue's worker in Compose: off by default, never mistaken for the API (IDX_03, 3c)."""
+
+from pathlib import Path
+
+import yaml
+
+COMPOSE = Path(__file__).resolve().parents[3] / "infra/compose/docker-compose.yaml"
+
+
+def _services() -> dict:
+    return yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))["services"]
+
+
+def test_the_worker_runs_only_under_the_queue_profile() -> None:
+    worker = _services()["indexing-worker-cpu"]
+
+    assert worker["profiles"] == ["queue"]
+    assert worker["command"][:5] == ["uv", "run", "--no-dev", "-m", "di.indexing_worker"]
+    assert worker["command"][5:7] == ["--lane", "cpu"]
+
+
+def test_the_worker_publishes_nothing_and_does_not_answer_for_the_api() -> None:
+    """The template's ports and its `openrag` alias are the API's: a worker that kept them would take its traffic."""
+    worker = _services()["indexing-worker-cpu"]
+
+    assert worker["ports"] == []
+    assert worker["networks"] == {"default": {}}
+
+
+def test_compose_waits_longer_than_the_workers_grace_period() -> None:
+    """A job still running past --shutdown-grace is given back before Compose kills the worker (#1103)."""
+    worker = _services()["indexing-worker-cpu"]
+    command = worker["command"]
+    grace = float(command[command.index("--shutdown-grace") + 1])
+
+    assert worker["stop_grace_period"].endswith("s")
+    assert float(worker["stop_grace_period"][:-1]) > grace
