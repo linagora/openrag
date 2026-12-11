@@ -225,3 +225,34 @@ async def test_eml_skips_part_with_unreadable_content_disposition(parameter):
     processed = await EmlParser().parse(doc)
     assert processed.text_blocks[0].text == "body text"
     assert processed.metadata["email_attachment_count"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extract_images", [True, False])
+async def test_an_attachment_is_parsed_with_the_emails_image_hint(extract_images):
+    """#1533: a PDF attached to an email reaches Marker like an uploaded one, so it
+    is told the same thing about its images as the email it came in."""
+    from core.models.document import ProcessedDocument
+
+    seen: list[bool] = []
+
+    class RecordingParser:
+        async def parse(self, document: Document) -> ProcessedDocument:
+            seen.append(document.extract_images)
+            return ProcessedDocument(document_id=document.id, text_blocks=[TextBlock(text="attached")])
+
+    msg = email.message.EmailMessage()
+    msg["Subject"] = "Report"
+    msg.set_content("see attached")
+    msg.add_attachment(b"%PDF-1.4\n%%EOF\n", maintype="application", subtype="pdf", filename="report.pdf")
+
+    await EmlParser(attachment_parsers={"pdf": RecordingParser()}).parse(
+        Document(
+            filename="mail.eml",
+            content_type=DocumentType.EML,
+            raw_bytes=msg.as_bytes(),
+            extract_images=extract_images,
+        )
+    )
+
+    assert seen == [extract_images]

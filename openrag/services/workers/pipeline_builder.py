@@ -6,7 +6,6 @@ import time
 from collections.abc import Callable, MutableMapping
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
 from typing import Any, NoReturn
 
 from core.chunking.chunking_strategy import ChunkingStrategy
@@ -20,11 +19,12 @@ from core.indexing.topic_tags import TopicTagger
 from core.models.document import Document, DocumentType, ProcessedDocument
 from core.observability.metric_specs import STAGE_VALUES
 from core.observability.ray_metrics import observe_stage_duration
-from core.utils.exceptions import ConfigError, NoIndexableContentError, PipelineError
+from core.ports.object_store import ObjectStore
+from core.utils.exceptions import ConfigError, InvalidObjectKeyError, NoIndexableContentError, PipelineError
 from core.utils.logging import get_logger
+from core.utils.object_keys import markdown_sidecar_key
 from core.vector_stores.vector_store import VectorStore
 from core.vlm.vlm import VLM
-from services.storage.originals import markdown_sidecar_path
 from services.workers.embedder_provenance import embedder_provenance
 from services.workers.stages._common import run_with_optional_timeout
 from services.workers.stages.caption import caption_stage, drop_uncaptioned_image_refs
@@ -153,10 +153,10 @@ class IndexingPipeline:
     # ``loader.save_markdown``: keep a copy of the parsed markdown next to the
     # upload, for inspecting parser output.
     save_markdown: bool = False
-    # ``paths.data_dir``. The markdown copy is only written for uploads stored
-    # under it; anything else (a file stored under an earlier ``data_dir``) is
-    # skipped.
-    data_dir: Path | None = None
+    # The store that holds the uploads. The markdown copy is only written for
+    # an upload it keeps; anything else (a file stored under an earlier
+    # ``data_dir``) is skipped.
+    upload_store: ObjectStore | None = None
 
     async def run(
         self,
@@ -334,6 +334,13 @@ class IndexingPipeline:
                 ).warning(f"{name} stage failed; indexing the file without it: {exc}")
 
         try:
+            # Decided before the parse: it reads the document's type and the
+            # preset, not the parse's output, and a parser that extracts images
+            # needs it (``Document.extract_images``): a PDF whose images won't be
+            # captioned no longer has them rendered, copied and held (#1533).
+            vlm, vlm_name = self._select_vlm(config) if self._should_caption(row, config) else (None, None)
+            if isinstance(document, Document):
+                document.extract_images = vlm is not None
             if _processed is None:
                 await _timed("parse", parse_stage(row, parser, timeout=self.timeouts.parse))
             else:
@@ -341,9 +348,6 @@ class IndexingPipeline:
                 row["stage"] = "parsed"
                 row.pop("error", None)
             _release_raw_bytes(row)
-            # The caption decision needs the parsed document (standalone images
-            # always caption), so the VLM is resolved after parse.
-            vlm, vlm_name = self._select_vlm(config) if self._should_caption(row, config) else (None, None)
             logger.bind(
                 task_id=row.get("task_id"),
                 filename=row.get("filename", ""),
@@ -383,7 +387,7 @@ class IndexingPipeline:
             # overwrite the same sidecar for every batch and leave only the
             # final rows, so CSV sidecars are intentionally skipped.
             if self.save_markdown and _batch_context is None:
-                await _save_markdown(row, self.data_dir)
+                await _save_markdown(row, self.upload_store)
             # After the sidecar, which marks each such image ``[Image]`` instead.
             if isinstance(row.get("processed_document"), ProcessedDocument):
                 row["processed_document"] = drop_uncaptioned_image_refs(row["processed_document"])
@@ -470,11 +474,11 @@ class IndexingPipeline:
             # than the pre-fix behaviour, which duplicated on every re-index):
             #   * Not atomic under concurrency. Two overlapping re-indexes of the
             #     *same* file snapshot the same old ids and both keep their new
-            #     set, leaving duplicates. Serializing replace per (partition,
-            #     file_id) belongs with the durable job/lifecycle work (#658/#660).
+            #     set, leaving duplicates. With ``FILE_FENCES=postgres`` the file
+            #     fence serializes replaces per (partition, file_id) (#1430); the
+            #     ``ray`` default still allows the overlap.
             #   * A crash after store but before cleanup can orphan the old
-            #     chunks with no reconciler yet — the reconciliation job is
-            #     tracked in #658/#660.
+            #     chunks; no reconciler removes them yet.
             row.pop(REPLACE_OLD_CHUNK_COLLECTION_ROW_KEY, None)
             row.pop(REPLACE_OLD_CHUNK_IDS_ROW_KEY, None)
             replace = bool(row.get("replace"))
@@ -631,7 +635,7 @@ class IndexingPipeline:
         registered chunker stores the count; a chunk without one is measured.
 
         Re-tokenising every chunk cost ~360 ms per 3000-chunk document (more
-        than double that with the production ``ChatOpenAI`` counter). The
+        than double that with the production tiktoken counter). The
         pipeline runs this check in a thread, like the chunker.
         """
         offenders = IndexingPipeline._chunks_over_window(row, window, length_function)
@@ -853,7 +857,7 @@ def build_indexing_pipeline(
     defer_replace_cleanup: bool = False,
     caption_concurrency: int | None = None,
     save_markdown: bool = False,
-    data_dir: Path | None = None,
+    upload_store: ObjectStore | None = None,
 ) -> IndexingPipeline:
     """Build the default sequential indexing pipeline."""
 
@@ -880,36 +884,45 @@ def build_indexing_pipeline(
         defer_replace_cleanup=defer_replace_cleanup,
         caption_concurrency=caption_concurrency,
         save_markdown=save_markdown,
-        data_dir=data_dir,
+        upload_store=upload_store,
     )
 
 
-async def _save_markdown(row: MutableMapping[str, Any], data_dir: Path | None) -> None:
-    """Write the parsed markdown to ``<upload>.md`` next to the stored upload.
+async def _save_markdown(row: MutableMapping[str, Any], upload_store: ObjectStore | None) -> None:
+    """Store the parsed markdown as ``{key}.md``, next to the upload's object.
 
-    Runs after captioning, so image descriptions are already in the text. Rows
-    without a ``source_path`` have nowhere to write, and a copy next to a
-    ``source_path`` outside ``data_dir`` (a file stored under an earlier
-    ``data_dir``, or a URL MCP indexed before it downloaded there) would land
-    where nothing cleans up, so both are skipped.
-    Rendering and writing run together off the event loop. Best effort: a
-    debugging copy must never fail the file, so an error in either is only
-    logged.
+    Runs after captioning, so image descriptions are already in the text. The
+    upload is found by its ``object_key`` (its ``source`` for a task without
+    one), not by the path the parser read, which another store gives as a
+    temporary copy. A ``source`` the store doesn't keep (a file stored under
+    an earlier ``data_dir``, or a URL MCP indexed before it downloaded there)
+    is skipped, since the copy would land where nothing cleans up; so is a
+    legacy name with no room for ``.md``. With the filesystem store, the copy
+    is ``<upload>.md`` next to the file, as before, whether or not the upload
+    has a suffix.
+    Rendering runs off the event loop. Best effort: a debugging copy must
+    never fail the file, so an error in either step is only logged.
     """
     document = row.get("document")
     processed = row.get("processed_document")
-    source_path = getattr(document, "source_path", None)
-    if not source_path or not isinstance(processed, ProcessedDocument):
+    if upload_store is None or document is None or not isinstance(processed, ProcessedDocument):
         return
     log = logger.bind(task_id=row.get("task_id"), filename=row.get("filename", ""))
-    if data_dir is None or not Path(source_path).resolve().is_relative_to(Path(data_dir).resolve()):
-        log.debug(f"SAVE_MARKDOWN: skipping {source_path}, which is not under the data directory")
+    metadata = getattr(document, "metadata", None) or {}
+    key = upload_store.key_of(metadata)
+    if key is None:
+        log.warning(f"SAVE_MARKDOWN: skipping {metadata.get('source')}, which the upload store doesn't keep")
         return
-    target = markdown_sidecar_path(source_path)
     try:
-        await asyncio.to_thread(lambda: target.write_text(_render_markdown(processed), encoding="utf-8"))
+        sidecar = markdown_sidecar_key(key)
+    except InvalidObjectKeyError:
+        log.debug(f"SAVE_MARKDOWN: skipping {key}, which has no room for a markdown sidecar")
+        return
+    try:
+        markdown = await asyncio.to_thread(_render_markdown, processed)
+        await upload_store.put_bytes(sidecar, markdown.encode("utf-8"))
     except Exception as exc:  # noqa: BLE001 - a debugging copy must not fail the file
-        log.warning(f"SAVE_MARKDOWN: could not write {target}: {exc}")
+        log.warning(f"SAVE_MARKDOWN: could not store {sidecar}: {exc}")
 
 
 def _render_markdown(processed: ProcessedDocument) -> str:

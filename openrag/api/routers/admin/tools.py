@@ -3,25 +3,24 @@
 The ``extractText`` serialization lives in
 ``services.orchestrators.conversion_service.ConversionService``, which calls
 the ``FileSerializer`` port (an in-process parser-dispatcher serializer).
-This module keeps HTTP transport only: the saved-file IO + cleanup,
+This module keeps HTTP transport only: the upload's write to the store + cleanup,
 tool validation/dispatch, and the 4xx/5xx error mapping whose exact
 ``{"detail": ...}`` body the legacy endpoint returned via
 ``HTTPException``.
 """
 
 import json
-from pathlib import Path
 
 from api.dependencies.auth import current_user
 from api.dependencies.files import (
-    save_file_to_disk,
+    store_upload_to_read_once,
     validate_file_format,
     validate_metadata,
 )
 from api.schemas.admin.tools import ToolInfo
-from core.utils.exceptions import OpenRAGError
+from core.utils.exceptions import ObjectStoreError, ObjectStoreUnavailableError, OpenRAGError
 from core.utils.logging import get_logger
-from di.providers import get_config, get_conversion_service
+from di.providers import get_conversion_service, get_upload_store
 from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile, status
 from fastapi.responses import JSONResponse
 
@@ -97,25 +96,23 @@ async def execute_tool(
     file: UploadFile = Depends(validate_file_format),
     tool: str = Depends(validate_tool),
     metadata: dict = Depends(validate_metadata),
-    config=Depends(get_config),
     service=Depends(get_conversion_service),
+    upload_store=Depends(get_upload_store),
 ):
-    file_path = None
+    stored = None
     try:
         if tool["name"] == "extractText":
-            file_path = await save_file_to_disk(
-                file,
-                Path(config.paths.data_dir),
-                with_random_prefix=True,
-                mimetype=metadata.get("mimetype"),
-            )
+            # Under tmp/: read once, then deleted below.
+            stored = await store_upload_to_read_once(file, upload_store, mimetype=metadata.get("mimetype"))
 
             logger.debug(f"Execute tool extractText with file {file.filename}")
-            sanitized_content = await service.serialize_file(
-                file_path=str(file_path),
-                filename=file.filename,
-                metadata=metadata,
-            )
+            async with upload_store.local_copy(stored.key) as file_path:
+                sanitized_content = await service.serialize_file(
+                    file_path=str(file_path),
+                    filename=file.filename,
+                    metadata=metadata,
+                    object_key=stored.key,
+                )
             logger.debug("extractText done")
 
             return JSONResponse(
@@ -130,10 +127,24 @@ async def execute_tool(
 
     except HTTPException:
         raise
+    except ObjectStoreUnavailableError as exc:
+        # An outage: the client may try again.
+        logger.bind(error=str(exc)).warning("The store of uploaded files is unavailable.")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="The file store is unavailable. Try again later."
+        ) from exc
+    except ObjectStoreError as exc:
+        # As the upload routes answer it: the store's message names the key and
+        # the reason, for the log only.
+        logger.bind(error=str(exc)).warning("Could not store the file to extract.")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Tool execution failed due to an internal error.",
+        ) from exc
     except OpenRAGError:
         # Domain errors (e.g. 413 too-large, 400 bad filename from
-        # save_file_to_disk) carry their own HTTP status; let the OpenRAGError
-        # handler map them instead of masking the rejection as a 500.
+        # store_upload_to_read_once) carry their own HTTP status; let the
+        # OpenRAGError handler map them instead of masking the rejection as a 500.
         raise
     except TimeoutError:
         logger.warning("Tool execution timed out.", extra={"filename": file.filename})
@@ -148,14 +159,6 @@ async def execute_tool(
             detail="Tool execution failed due to an internal error.",
         )
     finally:
-        # Cleanup of the temporary file
-        if file_path is not None:
-            try:
-                if file_path.exists():
-                    file_path.unlink()
-                    logger.debug(f"Temporary file {file_path} deleted from disk.")
-            except Exception as cleanup_err:
-                logger.warning(
-                    "Failed to delete temporary file.",
-                    extra={"error": str(cleanup_err), "path": str(file_path)},
-                )
+        # Read once: deleted whatever happened, a cancelled request included.
+        if stored is not None:
+            await upload_store.discard(stored.key)

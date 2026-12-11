@@ -56,7 +56,7 @@ class ParserFileSerializer(FileSerializer):
         # the gate will ever admit at once.
         self._caption_concurrency = config.semaphore.vlm_semaphore
 
-    async def serialize(self, path: str, metadata: dict) -> str:
+    async def serialize(self, path: str, metadata: dict, *, object_key: str | None = None) -> str:
         from core.models.document import Document, DocumentType
         from services.workers.stages.caption import _caption_document, drop_uncaptioned_image_refs
 
@@ -65,23 +65,23 @@ class ParserFileSerializer(FileSerializer):
         name_for_type = metadata.get("filename") or p.name
         raw_bytes = await asyncio.to_thread(p.read_bytes)
 
+        content_type = Document.detect_content_type(name_for_type, metadata.get("mimetype"))
+        # The images are read only if they will be captioned, as in the pipeline.
+        captions_images = self._vlm is not None and (content_type is DocumentType.IMAGE or self._image_captioning)
         document = Document(
             filename=name_for_type,
             raw_bytes=raw_bytes,
-            # See ``_load_document``: the extract path's file is on the same
-            # shared volume, so path-based parsers can be dispatched to a
-            # worker on another node (#911).
+            # See ``_load_document``: the store's local copy, and the object a
+            # parser pool on another node reads in its place.
             source_path=str(p),
-            content_type=Document.detect_content_type(name_for_type, metadata.get("mimetype")),
+            content_type=content_type,
+            object_key=object_key,
             metadata=metadata,
+            extract_images=captions_images,
         )
 
         processed = await self._dispatcher.parse(document)
-        should_caption = (
-            self._vlm is not None
-            and processed.images
-            and (document.content_type is DocumentType.IMAGE or self._image_captioning)
-        )
+        should_caption = captions_images and processed.images
         if should_caption:
             processed = await _caption_document(processed, self._vlm, self._caption_prompt, self._caption_concurrency)
         processed = drop_uncaptioned_image_refs(processed)

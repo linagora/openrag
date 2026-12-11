@@ -9,6 +9,10 @@ under the root can't lead a key out of it. The check isn't repeated at each
 write: only OpenRag writes under ``data_dir``, and a process that could swap a
 directory there for a symlink mid-call could already change the files.
 
+The ``source`` a catalog row records for an object is that path, as for every
+upload stored before the object store, and ``key_for_source`` reads the key
+back from it (:func:`core.utils.object_keys.key_for_path`).
+
 Next to each object, a hidden sidecar ``.{name}.meta`` holds its SHA-256 and
 metadata. A file the store didn't write (a legacy one) has none: ``stat``
 then gives no SHA-256 and empty metadata.
@@ -30,8 +34,9 @@ depending on the filesystem.
 
 Filesystem calls run in threads, which can't be stopped: a cancelled call
 waits for its thread, releases what the thread opened or created for it, then
-raises ``CancelledError``. Once a call is over, nothing still runs for it.
-An error's message names the key and the reason; the path, which is the
+raises ``CancelledError``; under an anyio cancel scope, the call ends and the
+scope cancels its caller at the next await. Once a call is over, nothing still
+runs for it. An error's message names the key and the reason; the path, which is the
 server's, goes to the log only.
 
 ``local_copy`` yields the stored file itself when it has the suffix asked for,
@@ -50,17 +55,37 @@ import shutil
 import tempfile
 import threading
 import uuid
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Iterator, Mapping
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
+from stat import S_ISREG
 from types import MappingProxyType
 from typing import IO, Any, TypeVar
 
-from core.ports.object_store import ByteRange, ObjectInfo, ObjectStore, validate_metadata
+from core.ports.object_store import (
+    ByteRange,
+    ListedObject,
+    ObjectInfo,
+    ObjectStore,
+    check_listing_prefix,
+    validate_metadata,
+)
 from core.utils import consts
-from core.utils.exceptions import ObjectNotFoundError, ObjectStoreError
+from core.utils.cancellation import wait_out
+from core.utils.exceptions import InvalidObjectKeyError, ObjectNotFoundError, ObjectStoreError
 from core.utils.logging import get_logger
-from core.utils.object_keys import LEGACY, MAX_COMPONENT_BYTES, ORIGINALS, parse_key, validate_suffix
+from core.utils.object_keys import (
+    LEGACY,
+    MAX_COMPONENT_BYTES,
+    ORIGINALS,
+    PREFIXES,
+    absolute_source,
+    key_for_path,
+    parse_key,
+    path_for_key,
+    validate_suffix,
+)
 
 logger = get_logger()
 
@@ -97,6 +122,10 @@ class FsObjectStore(ObjectStore):
     ) -> ObjectInfo:
         self._lexical_path(key)
         checked = validate_metadata(metadata)
+        with _too_long_is_refused(key):
+            return await self._put_stream(key, stream, checked)
+
+    async def _put_stream(self, key: str, stream: AsyncIterable[bytes], checked: dict[str, str]) -> ObjectInfo:
         path = await self._path(key)
         temp, file = await self._io(key, self._create_temp, path.parent, release=_discard_temp)
         hasher = hashlib.sha256()
@@ -120,8 +149,9 @@ class FsObjectStore(ObjectStore):
     async def copy(self, src: str, dst: str) -> ObjectInfo:
         self._lexical_path(src)
         self._lexical_path(dst)
-        src_path, dst_path = await self._path(src), await self._path(dst)
-        size, digest, metadata = await self._io(src, self._copy, src, src_path, dst_path)
+        with _too_long_is_refused(dst):
+            src_path, dst_path = await self._path(src), await self._path(dst)
+            size, digest, metadata = await self._io(src, self._copy, src, src_path, dst_path)
         return ObjectInfo(key=dst, size=size, sha256=digest, metadata=MappingProxyType(metadata))
 
     async def delete(self, key: str) -> None:
@@ -181,20 +211,90 @@ class FsObjectStore(ObjectStore):
         path = await self._path(key)
         return await self._io(key, path.is_file)
 
-    async def presign_get(self, key: str, ttl_seconds: int) -> str | None:
+    async def presign_get(
+        self,
+        key: str,
+        ttl_seconds: int,
+        *,
+        content_type: str | None = None,
+        content_disposition: str | None = None,
+    ) -> str | None:
         self._lexical_path(key)
         if ttl_seconds <= 0:
             raise ValueError("ttl_seconds must be positive.")
         # Nothing can sign a URL for a file on disk: the caller serves it.
         return None
 
+    async def list_objects(self, prefix: str) -> AsyncIterator[ListedObject]:
+        check_listing_prefix(prefix)
+        for listed in await self._io(prefix, self._listed, prefix):
+            yield listed
+
+    # --- sources ----------------------------------------------------------------
+
+    def source_for(self, key: str) -> str:
+        # The file's path, as uploads have always been recorded: a row written
+        # here still names its file to a release that predates the store
+        # (decision D14 in docs/indexing_refactor_decisions.md).
+        return str(self._lexical_path(key))
+
+    def key_for_source(self, source: str) -> str | None:
+        if not isinstance(source, str):
+            return None
+        # Lexical against the resolved root: the upload routes record
+        # ``source`` resolved (a relative one is from before they did).
+        # Whether the path really stays under the root, symlinks followed, is
+        # checked when the key is used.
+        return key_for_path(absolute_source(source), self._root)
+
     # --- helpers, on the event loop -----------------------------------------------
 
     def _lexical_path(self, key: str) -> Path:
         """The path ``key`` names, before any I/O. Raises ``InvalidObjectKeyError`` for a bad key."""
-        parsed = parse_key(key)
-        relative = parsed.relative_path if parsed.prefix == LEGACY else key
-        return self._root.joinpath(*relative.split("/"))
+        return Path(path_for_key(key, self._root))
+
+    def _listed(self, prefix: str) -> list[ListedObject]:
+        """The objects under ``prefix``: its directory, or for ``legacy`` every file outside the prefixes.
+
+        Hidden names are the store's metadata and temporary files. A symlink,
+        to a file or a directory, is not followed: what it names is not this
+        store's.
+        """
+        if prefix == LEGACY:
+            try:
+                with os.scandir(self._root) as entries:
+                    tops = [Path(entry.path) for entry in entries if entry.name not in PREFIXES]
+            except FileNotFoundError:
+                return []
+        else:
+            tops = [self._root / prefix]
+        listed: list[ListedObject] = []
+        for top in tops:
+            if top.name.startswith(".") or top.is_symlink():
+                continue
+            if top.is_file():
+                walked = [(str(top.parent), [], [top.name])]
+            elif top.is_dir():
+                walked = os.walk(top)
+            else:
+                continue
+            for directory, subdirectories, names in walked:
+                subdirectories[:] = [name for name in subdirectories if not name.startswith(".")]
+                for name in names:
+                    if name.startswith("."):
+                        continue
+                    path = os.path.join(directory, name)
+                    key = key_for_path(path, self._root)
+                    if key is None or key.split("/", 1)[0] != prefix:
+                        continue
+                    try:
+                        stat = os.lstat(path)
+                    except FileNotFoundError:
+                        # Deleted since it was listed.
+                        continue
+                    if S_ISREG(stat.st_mode):
+                        listed.append(ListedObject(key, stat.st_size, datetime.fromtimestamp(stat.st_mtime, UTC)))
+        return listed
 
     async def _path(self, key: str) -> Path:
         """The path of ``key``'s object, checked to stay under the root once symlinks are followed."""
@@ -212,7 +312,7 @@ class FsObjectStore(ObjectStore):
         what the thread opened or created when the cancelled caller won't.
         """
         job = asyncio.ensure_future(asyncio.to_thread(func, *args))
-        cancelled = await _wait_out(job)
+        cancelled = await wait_out(job)
         if cancelled is not None:
             await _settle_cancelled(key, job, release)
             raise cancelled
@@ -240,9 +340,16 @@ class FsObjectStore(ObjectStore):
 
     def _confine(self, key: str, path: Path) -> None:
         try:
+            # Strict first: from Python 3.13 the lenient form returns a
+            # symlink loop's path instead of raising, as it did before.
+            resolved = path.resolve(strict=True)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise
+            # Not there (yet), or under a file: what the lenient form gives.
             resolved = path.resolve()
         except RuntimeError as exc:
-            # A symlink loop, as Python 3.12 reports it.
+            # A symlink loop, as Python 3.12 reports it; 3.13 raises ELOOP.
             raise OSError(errno.ELOOP, os.strerror(errno.ELOOP)) from exc
         if resolved == self._root or not resolved.is_relative_to(self._root):
             logger.bind(key=key).warning("An object path resolves outside the store's root.")
@@ -450,22 +557,25 @@ def _close_opened(opened: tuple[IO[bytes], int]) -> None:
     opened[0].close()
 
 
+@contextlib.contextmanager
+def _too_long_is_refused(key: str) -> Iterator[None]:
+    """A name or path too long for the filesystem, on a write: a 400, not a 500.
+
+    The key is made from the caller's partition and file id, and retrying the
+    same key can't succeed. Keys fit a 255-byte name, so it takes a filesystem
+    with shorter names, or a ``DATA_DIR`` nested deep enough to pass ``PATH_MAX``.
+    """
+    try:
+        yield
+    except ObjectStoreError as exc:
+        cause = exc.__cause__
+        if isinstance(cause, OSError) and cause.errno == errno.ENAMETOOLONG:
+            raise InvalidObjectKeyError(f"{key!r} is too long for the store's filesystem.") from exc
+        raise
+
+
 def _remove(path: Path) -> None:
     path.unlink(missing_ok=True)
-
-
-async def _wait_out(job: asyncio.Future[Any]) -> asyncio.CancelledError | None:
-    """Wait for ``job`` to end, however often the caller is cancelled; return the first cancel."""
-    cancelled: asyncio.CancelledError | None = None
-    while not job.done():
-        try:
-            await asyncio.shield(job)
-        except asyncio.CancelledError as exc:
-            if not job.cancelled():
-                cancelled = cancelled or exc
-        except BaseException:
-            break  # the job failed: its caller reads the error from it
-    return cancelled
 
 
 async def _settle_cancelled(key: str, job: asyncio.Future[_T], release: Callable[[_T], None] | None) -> None:
@@ -479,7 +589,7 @@ async def _settle_cancelled(key: str, job: asyncio.Future[_T], release: Callable
     if release is None:
         return
     cleanup = asyncio.ensure_future(asyncio.to_thread(release, job.result()))
-    await _wait_out(cleanup)
+    await wait_out(cleanup)
     if not cleanup.cancelled() and (error := cleanup.exception()) is not None:
         logger.bind(key=key, error=str(error)).warning("Could not release what a cancelled object store call acquired.")
 

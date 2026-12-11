@@ -103,6 +103,20 @@ Supporting metrics:
 | `openrag_ingest_stage_history_pending` | gauge | — | Ray | Task histories waiting for a durable acknowledgement |
 | `openrag_ingest_stage_history_incomplete` | gauge | — | Ray | Surviving histories known to have lost or conflicting stage observations |
 | `openrag_circuit_breaker_state` | gauge | `name` | both | 0 closed, 1 open, 2 half-open, -1 unknown |
+| `openrag_file_fence_conflicts_total` | counter | `file_operation`, `holder_kind` | both | Operations refused because another operation held the file |
+| `openrag_file_fence_commits_refused_total` | counter | — | both | Catalog writes refused because their operation lost the file's fence, most often an indexing task whose file was deleted meanwhile |
+| `openrag_file_fence_renewal_failures_total` | counter | `holder_kind` | both | Fence renewals that failed. Most are retried; a delete, metadata update or copy whose renewals keep failing stops before its lease ends (`503 FILE_FENCE_UNAVAILABLE`). A sustained rate means the catalog database is not answering |
+| `openrag_object_store_requests_total` | counter | `store`, `method`, `outcome` | both | Is the store of uploaded files healthy |
+| `openrag_object_store_request_duration_seconds` | histogram | `store`, `method`, `outcome` | both | Is it slow: a write or a delete, opening a read, downloading a local copy; a timeout apart from a success |
+| `openrag_object_store_bytes_total` | counter | `store`, `direction` | both | How much is written to and read from it |
+| `openrag_object_store_temp_bytes` | gauge | `store` | both | Local copies on the process's temporary disk (S3 only); a local copy counts once downloaded |
+
+The three `openrag_file_fence_*` metrics exist only with `FILE_FENCES=postgres`;
+with the default `ray`, none of them is created.
+
+The four `openrag_object_store_*` metrics come from the store of uploaded
+files, whichever `UPLOAD_STORE` picks (`store` is `fs` or `s3`), in every process
+that reads or writes uploads: the API, the indexing workers and the parser pools.
 
 `both` means each process exports its own calls, under the same name once the
 Ray series are renamed. Neither side is limited to one kind of call: the API
@@ -130,6 +144,15 @@ Label values:
 - `kind` — `prompt`, `completion`
 - `pool` — `marker`, `docling`, `pymupdf`, `pdf_client`, `local_whisper`, `audio_client` for PDF and audio; any other format is labelled by its document type (`text`, `docx`, `eml`, `image`, ...)
 - `name` — `llm`, `embedder`, `vlm`, `reranker`
+- `file_operation` — `index` (an upload or a replace), `delete`, `metadata`, `copy` (into the file, or of it)
+- `holder_kind` — `index` (an upload or a replace), `delete`, `metadata`, `copy` (a copy into the file)
+- `store` — `fs`, `s3`
+- `method` — `put_stream`, `open_stream`, `local_copy`, `stat`, `exists`, `delete`, `delete_many`, `copy`, `presign_get`, `list_objects`
+- `outcome` on `openrag_object_store_requests_total` and `openrag_object_store_request_duration_seconds` — `success`, `not_found`, `invalid` (a
+  key, range or argument the store refuses), `aborted` (the caller's stream failed: a client
+  that went away, the upload size cap; not the store), `unavailable` (the store can't be
+  reached, timed out, or answered 5xx or throttled: a job is retried on it), `error`, `cancelled`
+- `direction` — `in` (written to the store), `out` (read from it: the bytes a stream handed out, and the size of each local copy, which on the filesystem is the stored file itself, read or not)
 
 ## No metric carries `partition`
 

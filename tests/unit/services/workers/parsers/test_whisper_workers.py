@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -260,3 +261,84 @@ async def test_whisper_rechecks_device_after_worker_restart(monkeypatch, uses_cu
         assert reservations == [(0.25, False), (0, True)]
         assert killed == [(primary, {"no_restart": True})]
         assert cpu_call.await_count == 2
+
+
+async def test_language_detection_decodes_only_its_sample(monkeypatch, tmp_path):
+    """A long video's whole audio track is not decoded to detect its language."""
+    import pydub
+
+    decoded: list[dict] = []
+
+    class _Sound:
+        def __getitem__(self, _slice):
+            return self
+
+        def export(self, path, format):
+            Path(path).write_bytes(b"RIFF")
+
+    def from_file(path, **kwargs):
+        decoded.append(kwargs)
+        return _Sound()
+
+    monkeypatch.setattr(pydub.AudioSegment, "from_file", staticmethod(from_file))
+    actor_class = whisper_workers.WhisperActor.__ray_metadata__.modified_class
+    actor = actor_class.__new__(actor_class)
+    actor.logger = SimpleNamespace(info=lambda *a, **k: None, exception=lambda *a, **k: None)
+    actor.model = SimpleNamespace(transcribe=lambda *a, **k: ([], SimpleNamespace(language="fr")))
+    video = tmp_path / "talk.mp4"
+    video.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+
+    assert await actor._detect_local_language(video, "en", 30_000) == "fr"
+    assert decoded == [{"duration": 30.0}]
+
+
+@pytest.mark.asyncio
+async def test_an_upload_the_gpu_detector_cannot_read_leaves_it_on_the_gpu(monkeypatch):
+    """A store outage is the read's error: not the fallback language, and not taken for a missing GPU."""
+    from contextlib import asynccontextmanager
+
+    from core.models.document import PooledFile
+    from core.utils.exceptions import ObjectStoreUnavailableError
+
+    config = _config()
+    config.loader.local_whisper.whisper_timeout = 3
+    config.loader.local_whisper.whisper_concurrency_per_worker = 1
+    monkeypatch.setattr("core.config.load_config", lambda: config)
+    monkeypatch.setattr(whisper_workers.ray, "available_resources", lambda: {"GPU": 0.25})
+    monkeypatch.setattr(whisper_workers.ray, "get", lambda result, *, timeout: result)
+
+    @asynccontextmanager
+    async def unreadable(_file):
+        raise ObjectStoreUnavailableError("store down")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(whisper_workers, "local_path", unreadable)
+    actor_class = whisper_workers.WhisperActor.__ray_metadata__.modified_class
+    actor = object.__new__(actor_class)
+    actor.using_gpu = True
+    actor.logger = whisper_workers.logger
+    primary = SimpleNamespace(
+        uses_gpu=SimpleNamespace(remote=actor.uses_gpu),
+        detect_language=SimpleNamespace(remote=actor.detect_language),
+    )
+    reservations: list[float] = []
+    killed: list = []
+
+    def options(**options):
+        def start(*, force_cpu=False):
+            reservations.append(options["num_gpus"])
+            return primary
+
+        return SimpleNamespace(remote=start)
+
+    async def await_result(submit, **kwargs):
+        return await submit()
+
+    monkeypatch.setattr(whisper_workers.WhisperActor, "options", options)
+    monkeypatch.setattr(whisper_workers.ray, "kill", lambda worker, **kwargs: killed.append(worker))
+    monkeypatch.setattr(whisper_workers, "call_ray_actor_method_with_timeout", await_result)
+    detector = whisper_workers.WhisperLanguageDetector.__ray_metadata__.modified_class()
+
+    with pytest.raises(ObjectStoreUnavailableError):
+        await detector.detect_language(PooledFile("/node-a/talk.mp3", "uploads/talk.mp3"), "en")
+    assert killed == [] and reservations == [0.25]

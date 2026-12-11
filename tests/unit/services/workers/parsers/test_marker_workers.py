@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 from core.utils import process_limits
-from services.workers.parsers import marker_workers
+from services.workers.parsers import marker_runtime, marker_workers, pdf_runtime
 from services.workers.parsers.fair_slots import FairSlotQueue
 
 
@@ -31,7 +31,7 @@ def test_marker_num_gpus_uses_ray_cluster_resources_when_cuda_is_hidden(monkeypa
 
 
 # ---------------------------------------------------------------------------
-# _force_kill_executor — reclaiming a wedged Marker worker (#659)
+# force_kill_executor — reclaiming a wedged Marker worker (#659)
 # ---------------------------------------------------------------------------
 
 
@@ -82,8 +82,8 @@ class _NullLogger:
 
 @pytest.fixture(autouse=True)
 def _kill_fakes_by_pid(monkeypatch):
-    """_force_kill_executor kills by pid; route that to the fake with the pid."""
-    real_kill = marker_workers.kill_process_group
+    """force_kill_executor kills by pid; route that to the fake with the pid."""
+    real_kill = pdf_runtime.kill_process_group
 
     def kill(pid: int) -> None:
         if pid in _fake_procs:
@@ -91,14 +91,14 @@ def _kill_fakes_by_pid(monkeypatch):
         else:
             real_kill(pid)
 
-    monkeypatch.setattr(marker_workers, "kill_process_group", kill)
+    monkeypatch.setattr(pdf_runtime, "kill_process_group", kill)
 
 
 def test_force_kill_executor_kills_every_worker_then_shuts_down():
     procs = [_FakeProc(), _FakeProc(), _FakeProc()]
     executor = _FakeExecutor(procs)
 
-    marker_workers._force_kill_executor(executor, _NullLogger())
+    pdf_runtime.force_kill_executor(executor, _NullLogger())
 
     # Every worker is SIGKILLed (reclaims the wedged one) and joined...
     assert all(p.killed for p in procs)
@@ -109,7 +109,7 @@ def test_force_kill_executor_kills_every_worker_then_shuts_down():
 
 def test_force_kill_executor_is_noop_for_none():
     # Must not raise when there is no executor yet (e.g. first init).
-    marker_workers._force_kill_executor(None, _NullLogger())
+    pdf_runtime.force_kill_executor(None, _NullLogger())
 
 
 def test_force_kill_executor_survives_a_kill_error():
@@ -118,7 +118,7 @@ def test_force_kill_executor_survives_a_kill_error():
     ok = _FakeProc()
     executor = _FakeExecutor([boom, ok])
 
-    marker_workers._force_kill_executor(executor, _NullLogger())
+    pdf_runtime.force_kill_executor(executor, _NullLogger())
 
     assert ok.killed
     assert executor.shutdown_kwargs == {"wait": False, "cancel_futures": True}
@@ -129,14 +129,14 @@ def test_force_kill_executor_treats_a_crashed_child_as_gone(monkeypatch):
     """A broken pool keeps its crashed child after reaping it, so its pid is
     free: killing it as a live child could hit an unrelated process."""
     killed: list[int] = []
-    monkeypatch.setattr(marker_workers, "kill_process_group", killed.append)
+    monkeypatch.setattr(pdf_runtime, "kill_process_group", killed.append)
     executor = concurrent.futures.ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("fork"))
     with pytest.raises(concurrent.futures.process.BrokenProcessPool):
         executor.submit(os._exit, 9).result(timeout=60)
     crashed = next(iter(executor._processes.values()))
     assert crashed.exitcode == 9
 
-    marker_workers._force_kill_executor(executor, _NullLogger())
+    pdf_runtime.force_kill_executor(executor, _NullLogger())
 
     assert killed == []
 
@@ -201,7 +201,7 @@ def test_recycling_a_slot_kills_what_its_child_started():
     grandchildren = executor.submit(_start_grandchildren, 2).result(timeout=120)
     child = next(iter(executor._processes))
     try:
-        marker_workers._force_kill_executor(executor, _NullLogger())
+        pdf_runtime.force_kill_executor(executor, _NullLogger())
 
         deadline = time.monotonic() + 5
         while any(_running(pid) for pid in [child, *grandchildren]) and time.monotonic() < deadline:
@@ -318,7 +318,12 @@ def _bare_marker_worker(slots: int = 1):
     worker.model_dict = {}
     worker.converter_config = {}
     worker.config = SimpleNamespace(
-        loader=SimpleNamespace(marker_max_tasks_per_child=1, marker_child_timeout=1, marker_parse_memory_limit_mb=0)
+        loader=SimpleNamespace(
+            marker_max_tasks_per_child=1,
+            marker_child_timeout=1,
+            marker_parse_memory_limit_mb=0,
+            marker_max_page_megapixels=0,
+        )
     )
     return worker
 
@@ -517,14 +522,16 @@ async def test_pool_helpers_address_the_slot_not_the_whole_actor(monkeypatch):
     assert calls == [
         ("is_pool_broken", (2,), {}),
         ("setup_mp", (2,), {}),
-        ("process_pdf", ("f.pdf",), {"page_range": [0, 1], "slot": 2}),
+        ("process_pdf", ("f.pdf",), {"page_range": [0, 1], "slot": 2, "extract_images": True}),
     ]
 
 
 async def test_process_chunk_returns_worker_to_queue_on_success(monkeypatch):
     pool = _bare_marker_pool()
     monkeypatch.setattr(pool, "ensure_worker_pool_healthy", lambda worker: _noop())
-    monkeypatch.setattr(pool, "_run_chunk", lambda worker, file_path, page_range, label: _return("ok"))
+    monkeypatch.setattr(
+        pool, "_run_chunk", lambda worker, file_path, page_range, label, *, extract_images=True: _return("ok")
+    )
 
     result = await pool._process_chunk("f.pdf", None, "(all pages)")
 
@@ -542,7 +549,7 @@ async def test_process_chunk_recycles_before_releasing_on_cancellation(monkeypat
     async def fake_reset(worker):
         reset_calls.append(worker)
 
-    async def fake_run_chunk(worker, file_path, page_range, label):
+    async def fake_run_chunk(worker, file_path, page_range, label, *, extract_images=True):
         raise asyncio.CancelledError()
 
     monkeypatch.setattr(pool, "ensure_worker_pool_healthy", lambda worker: _noop())
@@ -571,7 +578,7 @@ async def test_process_chunk_never_returns_worker_when_recycle_keeps_failing(mon
     hand back a worker that might still be running the previous parse."""
     pool = _bare_marker_pool()
 
-    async def fake_run_chunk(worker, file_path, page_range, label):
+    async def fake_run_chunk(worker, file_path, page_range, label, *, extract_images=True):
         raise TimeoutError("parse timed out")
 
     async def failing_reset(worker):
@@ -624,7 +631,7 @@ async def test_process_chunk_returns_worker_without_recycling_on_ordinary_except
     async def fake_reset(worker):
         reset_calls.append(worker)
 
-    async def fake_run_chunk(worker, file_path, page_range, label):
+    async def fake_run_chunk(worker, file_path, page_range, label, *, extract_images=True):
         raise RuntimeError("parse error")
 
     monkeypatch.setattr(pool, "ensure_worker_pool_healthy", lambda worker: _noop())
@@ -723,7 +730,7 @@ def _child_limit_unchanged() -> bool:
     """
     import resource
 
-    from services.workers.parsers.marker_workers import _apply_parse_memory_limit
+    from services.workers.parsers.marker_runtime import _apply_parse_memory_limit
 
     before = resource.getrlimit(resource.RLIMIT_DATA)
     _apply_parse_memory_limit(0)
@@ -731,7 +738,7 @@ def _child_limit_unchanged() -> bool:
 
 
 def _child_probe(headroom_mb: int | None, alloc_mib: int) -> str:
-    from services.workers.parsers.marker_workers import _apply_parse_memory_limit
+    from services.workers.parsers.marker_runtime import _apply_parse_memory_limit
 
     # The ceiling covers the whole child, not just the parse's own growth, so it
     # has to sit above whatever the process already holds — a forked test child
@@ -765,7 +772,7 @@ def _child_mmap_probe(headroom_mb: int) -> str:
     import mmap
     import tempfile
 
-    from services.workers.parsers.marker_workers import _apply_parse_memory_limit
+    from services.workers.parsers.marker_runtime import _apply_parse_memory_limit
 
     _apply_parse_memory_limit(_vmdata_mib() + headroom_mb)
     with tempfile.NamedTemporaryFile() as fh:
@@ -801,7 +808,7 @@ def test_a_refused_setrlimit_does_not_stop_the_worker_starting(monkeypatch):
     monkeypatch.setattr(resource, "setrlimit", _boom)
     monkeypatch.setattr(process_limits, "logger", _NullLogger())
 
-    marker_workers._apply_parse_memory_limit(256)  # must not raise
+    marker_runtime._apply_parse_memory_limit(256)  # must not raise
 
 
 def test_a_missing_resource_module_does_not_stop_the_worker_starting(monkeypatch):
@@ -815,7 +822,7 @@ def test_a_missing_resource_module_does_not_stop_the_worker_starting(monkeypatch
     monkeypatch.setitem(sys.modules, "resource", None)  # import raises ImportError
     monkeypatch.setattr(process_limits, "logger", _NullLogger())
 
-    marker_workers._apply_parse_memory_limit(256)  # must not raise
+    marker_runtime._apply_parse_memory_limit(256)  # must not raise
 
 
 # ---------------------------------------------------------------------------
@@ -834,7 +841,7 @@ async def test_process_chunk_recycles_the_slot_after_a_memory_error(monkeypatch)
     async def fake_reset(worker):
         reset_calls.append(worker)
 
-    async def fake_run_chunk(worker, file_path, page_range, label):
+    async def fake_run_chunk(worker, file_path, page_range, label, *, extract_images=True):
         raise _as_production_raises_it()
 
     monkeypatch.setattr(pool, "ensure_worker_pool_healthy", lambda worker: _noop())
@@ -861,7 +868,7 @@ async def test_process_chunk_does_not_retry_a_memory_error(monkeypatch):
     pool.config.loader.marker_max_task_retry = 3
     attempts = []
 
-    async def fake_run_chunk(worker, file_path, page_range, label):
+    async def fake_run_chunk(worker, file_path, page_range, label, *, extract_images=True):
         attempts.append(1)
         raise _as_production_raises_it()
 
@@ -946,7 +953,7 @@ async def test_an_ordinary_error_still_uses_the_retry_budget(monkeypatch):
     pool.config.loader.marker_max_task_retry = 3
     attempts = []
 
-    async def fake_run_chunk(worker, file_path, page_range, label):
+    async def fake_run_chunk(worker, file_path, page_range, label, *, extract_images=True):
         attempts.append(1)
         raise RuntimeError("parse error")
 
@@ -995,8 +1002,6 @@ def test_the_limit_reports_how_it_compares_to_the_child_baseline(monkeypatch, he
     """An operator who picks a value below the child's baseline gets 100% Marker
     failures. The only thing standing between them and a silent outage is this
     log line, so its level has to follow the headroom."""
-    from services.workers.parsers import marker_workers as mw
-
     recorder = _RecordingLogger()
     monkeypatch.setattr(process_limits, "logger", recorder)
     monkeypatch.setattr(process_limits, "child_vmdata_mb", lambda: 1000)
@@ -1006,7 +1011,7 @@ def test_the_limit_reports_how_it_compares_to_the_child_baseline(monkeypatch, he
     monkeypatch.setattr(real_resource, "setrlimit", lambda *a: None)
     monkeypatch.setattr(real_resource, "getrlimit", lambda _w: (real_resource.RLIM_INFINITY,) * 2)
 
-    mw._apply_parse_memory_limit(1000 + headroom_mb)
+    marker_runtime._apply_parse_memory_limit(1000 + headroom_mb)
 
     assert expected in recorder.levels(), f"headroom {headroom_mb} MiB logged {recorder.levels()}"
 
@@ -1068,7 +1073,7 @@ def test_a_ceiling_failure_reaches_the_parent_as_memory_error(monkeypatch, conve
     recycle nor ``no_retry`` fires. From ``MemoryError`` onwards, the Ray wrapping
     is pinned by ``_as_production_raises_it``.
     """
-    monkeypatch.setattr(marker_workers, "PdfConverter", converter)  # inherited by the fork
+    monkeypatch.setattr(marker_runtime, "PdfConverter", converter)  # inherited by the fork
     # On a GPU host the forked child cannot touch CUDA, so the cleanup in
     # _process_pdf's `finally` would raise and replace the MemoryError.
     # Production starts these children with spawn, where that doesn't happen.
@@ -1087,7 +1092,7 @@ def test_the_real_torch_allocator_error_is_recognised():
         torch.empty(2**62, dtype=torch.uint8)
 
     assert not isinstance(caught.value, MemoryError), "premise changed: torch now raises MemoryError itself"
-    assert isinstance(marker_workers._as_parse_memory_error(caught.value), MemoryError)
+    assert isinstance(pdf_runtime.as_parse_memory_error(caught.value), MemoryError)
 
 
 @pytest.mark.parametrize(
@@ -1099,7 +1104,7 @@ def test_the_real_torch_allocator_error_is_recognised():
 )
 def test_other_failures_are_not_turned_into_memory_errors(exc):
     """Control: converting too much would stop ordinary errors being retried."""
-    assert marker_workers._as_parse_memory_error(exc) is None
+    assert pdf_runtime.as_parse_memory_error(exc) is None
 
 
 def test_a_gpu_out_of_memory_is_not_mistaken_for_the_ceiling():
@@ -1110,7 +1115,7 @@ def test_a_gpu_out_of_memory_is_not_mistaken_for_the_ceiling():
     gpu_oom = torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 2.00 GiB")
 
     assert isinstance(gpu_oom, RuntimeError)
-    assert marker_workers._as_parse_memory_error(gpu_oom) is None
+    assert pdf_runtime.as_parse_memory_error(gpu_oom) is None
 
 
 # ---------------------------------------------------------------------------
@@ -1123,8 +1128,6 @@ def test_a_gpu_out_of_memory_is_not_mistaken_for_the_ceiling():
 def test_a_limit_at_or_below_the_baseline_is_not_applied(monkeypatch, headroom_mb, applied):
     """Applied, it would fail every parse and — with the recycle on MemoryError —
     respawn the child for every chunk. The thin-headroom case stays applied."""
-    from services.workers.parsers import marker_workers as mw
-
     monkeypatch.setattr(process_limits, "logger", _RecordingLogger())
     monkeypatch.setattr(process_limits, "child_vmdata_mb", lambda: 1000)
 
@@ -1134,7 +1137,7 @@ def test_a_limit_at_or_below_the_baseline_is_not_applied(monkeypatch, headroom_m
     monkeypatch.setattr(real_resource, "setrlimit", lambda *a: calls.append(a))
     monkeypatch.setattr(real_resource, "getrlimit", lambda _w: (real_resource.RLIM_INFINITY,) * 2)
 
-    mw._apply_parse_memory_limit(1000 + headroom_mb)
+    marker_runtime._apply_parse_memory_limit(1000 + headroom_mb)
 
     assert bool(calls) is applied, f"headroom {headroom_mb} MiB: setrlimit called={bool(calls)}"
 
@@ -1145,8 +1148,8 @@ def test_worker_init_logs_before_it_applies_the_limit(monkeypatch):
     from services.workers.parsers import marker_workers as mw
 
     order = []
-    monkeypatch.setattr(mw, "logger", SimpleNamespace(debug=lambda *a, **k: order.append("log")))
-    monkeypatch.setattr(mw, "_apply_parse_memory_limit", lambda _mb: order.append("limit"))
+    monkeypatch.setattr(marker_runtime, "logger", SimpleNamespace(debug=lambda *a, **k: order.append("log")))
+    monkeypatch.setattr(marker_runtime, "_apply_parse_memory_limit", lambda _mb: order.append("limit"))
 
     mw.MarkerWorker._worker_init({}, 2048)
 
@@ -1175,7 +1178,7 @@ async def _pool_failure(monkeypatch, child_failure: BaseException) -> BaseExcept
     """Run the real `_process_chunk` over a child failure; return what the pool raises."""
     pool = _bare_marker_pool()
 
-    async def fake_run_chunk(worker, file_path, page_range, label):
+    async def fake_run_chunk(worker, file_path, page_range, label, *, extract_images=True):
         raise child_failure
 
     monkeypatch.setattr(pool, "ensure_worker_pool_healthy", lambda worker: _noop())
@@ -1195,9 +1198,13 @@ def _loader_raising(monkeypatch, exc: BaseException, limit_mb: int):
         raise exc
 
     monkeypatch.setattr(marker_workers, "call_ray_actor_with_timeout", fake_call)
+    config = SimpleNamespace(loader=SimpleNamespace(marker_timeout=60, marker_parse_memory_limit_mb=limit_mb))
+    conversion = marker_workers.RayMarkerConversion.__new__(marker_workers.RayMarkerConversion)
+    conversion.config = config
+    conversion._pool = lambda: SimpleNamespace(convert_pdf=SimpleNamespace(remote=lambda path, **_kwargs: None))
     loader = marker_workers.MarkerLoader.__new__(marker_workers.MarkerLoader)
-    loader.config = SimpleNamespace(loader=SimpleNamespace(marker_timeout=60, marker_parse_memory_limit_mb=limit_mb))
-    loader._pool = lambda: SimpleNamespace(process_pdf=SimpleNamespace(remote=lambda path: None))
+    loader.config = config
+    loader._conversion = conversion
     return loader
 
 
@@ -1274,7 +1281,7 @@ async def test_parse_splits_the_pages_off_the_event_loop(monkeypatch):
     # temporary-file write around the dispatch.
     window: list[int] = []
 
-    async def _fake_dispatch(path):
+    async def _fake_dispatch(path, *, extract_images=True):
         return "<page1>{1}[PAGE_SEP]text", {"_page_1_Picture_0.png": object()}
 
     def _slow_split(markdown):
@@ -1304,16 +1311,16 @@ async def test_parse_splits_the_pages_off_the_event_loop(monkeypatch):
     assert during_split >= 20, f"event loop was blocked while splitting the pages (ticks={during_split})"
 
 
-async def test_parse_hands_the_figures_over_unencoded(monkeypatch):
-    """Only the caption stage reads the bytes, and a partition may not caption:
-    the figures stay decoded for it to encode if it runs."""
+async def test_parse_takes_decoded_figures_from_an_older_pool(monkeypatch):
+    """A pool from before #1533 sends the figures decoded: they stay decoded for
+    the caption stage to encode if it runs."""
     from core.models.document import Document, DocumentType
 
     loader = marker_workers.MarkerLoader.__new__(marker_workers.MarkerLoader)
     # Not images at all: encoding either of them would fail and drop its block.
     figures = {"_page_0_Picture_0.png": object(), "_page_2_Figure_1.jpeg": object()}
 
-    async def _fake_dispatch(path):
+    async def _fake_dispatch(path, *, extract_images=True):
         return "<page1>{1}[PAGE_SEP]text", figures
 
     monkeypatch.setattr(loader, "_dispatch", _fake_dispatch)
@@ -1347,6 +1354,290 @@ def test_a_page_separator_has_at_most_nine_digits():
 
 
 # ---------------------------------------------------------------------------
+# #1533: no image nobody captions, images encoded in the child, bounded renders
+# ---------------------------------------------------------------------------
+
+
+def _pdf_with_pages(path, sizes):
+    """A real PDF whose pages have the given (width, height) boxes, in points."""
+    import pypdfium2
+
+    pdf = pypdfium2.PdfDocument.new()
+    try:
+        for width, height in sizes:
+            pdf.new_page(width, height)
+        pdf.save(str(path))
+    finally:
+        pdf.close()
+    return str(path)
+
+
+A4 = (595, 842)
+# A 300-dpi A4 scan whose page box says one point per pixel: 34 x 48 inches.
+SCAN_AT_ONE_POINT_PER_PIXEL = (2480, 3508)
+
+
+def test_render_dpi_override_leaves_a_chunk_of_ordinary_pages_alone(tmp_path):
+    path = _pdf_with_pages(tmp_path / "a.pdf", [A4, SCAN_AT_ONE_POINT_PER_PIXEL])
+
+    assert marker_runtime._render_dpi_override(path, [0], 16.0) == {}
+
+
+@pytest.mark.parametrize("page_range", [[1], None])
+def test_render_dpi_override_brings_the_largest_page_of_the_chunk_under_the_cap(tmp_path, page_range):
+    path = _pdf_with_pages(tmp_path / "a.pdf", [A4, SCAN_AT_ONE_POINT_PER_PIXEL])
+    width, height = SCAN_AT_ONE_POINT_PER_PIXEL
+
+    override = marker_runtime._render_dpi_override(path, page_range, 16.0)
+
+    def pixels(dpi):
+        return (width * dpi / 72) * (height * dpi / 72)
+
+    high = override["highres_image_dpi"]
+    assert pixels(192) > 16e6, "guard: the page must be over the cap at Marker's own dpi"
+    assert pixels(high) <= 16e6 < pixels(high + 1), "the cap is reached, not undershot"
+    assert override["lowres_image_dpi"] == round(high * 96 / 192), "both renders keep Marker's ratio"
+
+
+def test_render_dpi_override_is_off_at_zero(tmp_path):
+    path = _pdf_with_pages(tmp_path / "a.pdf", [SCAN_AT_ONE_POINT_PER_PIXEL])
+
+    assert marker_runtime._render_dpi_override(path, None, 0) == {}
+
+
+def test_render_dpi_override_never_goes_below_72_dpi(tmp_path):
+    # 5000 x 5000 points is 25 MP even at 72 dpi: the cap cannot be met at a
+    # readable dpi, so the page renders above it rather than at, say, 57 dpi.
+    path = _pdf_with_pages(tmp_path / "a.pdf", [(5000, 5000)])
+
+    override = marker_runtime._render_dpi_override(path, None, 16.0)
+
+    assert override == {"highres_image_dpi": 72, "lowres_image_dpi": 36}
+
+
+def test_render_dpi_override_leaves_an_unreadable_pdf_to_marker(tmp_path):
+    path = tmp_path / "a.pdf"
+    path.write_bytes(b"not a pdf at all")
+
+    assert marker_runtime._render_dpi_override(str(path), None, 16.0) == {}
+
+
+def test_encode_images_sends_png_and_lets_go_of_each_decoded_image():
+    from io import BytesIO
+
+    from PIL import Image
+
+    unreadable = object()
+    images = {"_page_0_Picture_0.jpeg": Image.new("RGB", (4, 3)), "_page_1_Figure_1.jpeg": unreadable}
+
+    encoded = marker_runtime._encode_images(images)
+
+    assert images == {}, "each decoded image is dropped as it is encoded"
+    with Image.open(BytesIO(encoded["_page_0_Picture_0.jpeg"])) as png:
+        assert (png.format, png.size) == ("PNG", (4, 3))
+    assert encoded["_page_1_Figure_1.jpeg"] is unreadable, "a figure that can't be encoded goes on decoded"
+
+
+def test_encode_images_is_lossless_at_the_fast_level_and_keeps_the_order():
+    from io import BytesIO
+
+    from PIL import Image
+
+    noise = Image.frombytes("RGB", (64, 48), os.urandom(64 * 48 * 3))
+    keys = [f"_page_{i}_Picture_0.jpeg" for i in range(6)]
+    images = {key: noise.copy() for key in keys}
+
+    encoded = marker_runtime._encode_images(images)
+
+    assert list(encoded) == keys
+    for png_bytes in encoded.values():
+        with Image.open(BytesIO(png_bytes)) as png:
+            assert png.tobytes() == noise.tobytes()
+
+
+def test_encode_images_encodes_at_the_fast_level_on_several_threads(monkeypatch):
+    from core.indexing import image_preprocessor
+
+    # Two encodings that each wait for the other: one at a time, the barrier times out.
+    both_running = threading.Barrier(2, timeout=5)
+    levels = []
+
+    def encode(image, *, compress_level):
+        levels.append(compress_level)
+        both_running.wait()
+        return b"png"
+
+    monkeypatch.setattr(image_preprocessor, "pil_to_png_bytes", encode)
+
+    encoded = marker_runtime._encode_images({"a": object(), "b": object()})
+
+    assert encoded == {"a": b"png", "b": b"png"}
+    assert levels == [marker_runtime._PNG_COMPRESS_LEVEL] * 2
+    assert marker_runtime._PNG_COMPRESS_LEVEL == 1
+
+
+def test_encode_images_lets_a_memory_error_fail_the_chunk(monkeypatch):
+    from core.indexing import image_preprocessor
+
+    def encode(image, *, compress_level):
+        raise MemoryError
+
+    monkeypatch.setattr(image_preprocessor, "pil_to_png_bytes", encode)
+
+    with pytest.raises(MemoryError):
+        marker_runtime._encode_images({"a": object(), "b": object()})
+
+
+def test_encode_images_of_a_chunk_without_images_starts_no_thread():
+    before = threading.active_count()
+
+    assert marker_runtime._encode_images({}) == {}
+    assert threading.active_count() == before
+
+
+def test_the_child_renders_oversized_pages_lower_and_sends_png(monkeypatch, tmp_path):
+    from PIL import Image
+
+    path = _pdf_with_pages(tmp_path / "a.pdf", [SCAN_AT_ONE_POINT_PER_PIXEL])
+    seen_config = {}
+
+    class FakeConverter:
+        def __init__(self, artifact_dict, config):
+            seen_config.update(config)
+
+        def __call__(self, file_path):
+            return SimpleNamespace(markdown="md", images={"_page_0_Picture_0.jpeg": Image.new("RGB", (2, 2))})
+
+    monkeypatch.setattr(marker_runtime, "PdfConverter", FakeConverter)
+    monkeypatch.setattr(marker_runtime, "worker_model_dict", {}, raising=False)
+
+    markdown, images = marker_workers.MarkerWorker._process_pdf(path, {"page_range": [0], "extract_images": True}, 16.0)
+
+    assert markdown == "md"
+    assert isinstance(images["_page_0_Picture_0.jpeg"], bytes)
+    assert seen_config["highres_image_dpi"] < 192
+    assert seen_config["extract_images"] is True
+
+
+@pytest.mark.parametrize("extract_images", [True, False])
+async def test_the_worker_hands_the_image_hint_to_marker(extract_images):
+    worker = _bare_marker_worker()
+    submitted = []
+
+    class RecordingExecutor:
+        def submit(self, fn, *args):
+            submitted.append(args)
+            future = concurrent.futures.Future()
+            future.set_result(("md", {}))
+            return future
+
+    worker.executors = [RecordingExecutor()]
+
+    assert await worker.process_pdf("f.pdf", [0, 1], slot=0, extract_images=extract_images) == ("md", {})
+    file_path, converter_config, max_page_megapixels = submitted[0]
+    assert converter_config["extract_images"] is extract_images
+    assert converter_config["page_range"] == [0, 1]
+    assert worker.converter_config == {}, "the shared config is copied, never changed"
+
+
+async def test_convert_pdf_hands_the_image_hint_to_every_chunk(monkeypatch):
+    pool = _bare_marker_pool()
+    pool.config.loader.marker_chunk_size = 10
+    monkeypatch.setattr(pool, "_get_page_count", lambda _path: 25)
+    seen = []
+
+    async def fake_process_chunk(file_path, page_range, label, *, extract_images=True, owner=None):
+        seen.append(extract_images)
+        return f"md{page_range[0]}", {}
+
+    monkeypatch.setattr(pool, "_process_chunk", fake_process_chunk)
+
+    assert (await pool.convert_pdf("f.pdf", extract_images=False))[0] == "md0\n\nmd10\n\nmd20"
+    assert seen == [False, False, False]
+
+    seen.clear()
+    await pool.process_pdf("f.pdf")
+    assert seen == [True, True, True], "process_pdf, the older loaders' call, still extracts"
+
+
+class _RecordingHandle:
+    """A Ray actor handle with only the methods its actor class defines."""
+
+    def __init__(self, methods):
+        self.calls = []
+        for name in methods:
+            setattr(self, name, SimpleNamespace(remote=self._recorder(name)))
+
+    def _recorder(self, name):
+        def remote(*args, **kwargs):
+            self.calls.append((name, args, kwargs))
+            return _return(("md", {}))
+
+        return remote
+
+
+def _loader_on(monkeypatch, handle):
+    config = SimpleNamespace(loader=SimpleNamespace(marker_timeout=60, marker_parse_memory_limit_mb=0))
+    conversion = marker_workers.RayMarkerConversion.__new__(marker_workers.RayMarkerConversion)
+    conversion.config = config
+    monkeypatch.setattr(conversion, "_pool", lambda: handle)
+    loader = marker_workers.MarkerLoader.__new__(marker_workers.MarkerLoader)
+    loader.config = config
+    loader._conversion = conversion
+
+    async def await_ref(ref, **_kwargs):
+        return await ref
+
+    monkeypatch.setattr(marker_workers, "call_ray_actor_with_timeout", await_ref)
+    return loader
+
+
+async def test_the_loader_asks_a_current_pool_for_images_only_when_wanted(monkeypatch):
+    handle = _RecordingHandle(["process_pdf", "convert_pdf"])
+    loader = _loader_on(monkeypatch, handle)
+
+    await loader._convert_pdf("f.pdf", extract_images=False)
+
+    assert handle.calls == [("convert_pdf", ("f.pdf",), {"extract_images": False})]
+
+
+async def test_parse_hands_the_documents_image_hint_to_the_pool(monkeypatch):
+    from core.models.document import Document, DocumentType
+
+    loader = marker_workers.MarkerLoader.__new__(marker_workers.MarkerLoader)
+    seen = []
+
+    async def _fake_dispatch(path, *, extract_images=True):
+        seen.append(extract_images)
+        return "<page1>{1}[PAGE_SEP]text", {}
+
+    monkeypatch.setattr(loader, "_dispatch", _fake_dispatch)
+
+    await loader.parse(
+        Document(id="d", filename="f.pdf", content_type=DocumentType.PDF, raw_bytes=b"%PDF", extract_images=False)
+    )
+
+    assert seen == [False]
+
+
+async def test_parse_hands_encoded_figures_over_as_bytes(monkeypatch):
+    from core.models.document import Document, DocumentType
+
+    loader = marker_workers.MarkerLoader.__new__(marker_workers.MarkerLoader)
+    figures = {"_page_0_Picture_0.jpeg": b"\x89PNG-one", "_page_2_Figure_1.jpeg": b"\x89PNG-two"}
+
+    async def _fake_dispatch(path, *, extract_images=True):
+        return "<page1>{1}[PAGE_SEP]text", figures
+
+    monkeypatch.setattr(loader, "_dispatch", _fake_dispatch)
+
+    parsed = await loader.parse(Document(id="d", filename="f.pdf", content_type=DocumentType.PDF, raw_bytes=b"%PDF"))
+
+    assert [image.image_bytes for image in parsed.images] == list(figures.values())
+    assert all(image.pil_image is None for image in parsed.images)
+    assert [image.page_number for image in parsed.images] == [1, 3]
+
+
 # #1534: a large PDF no longer holds every slot until it is done
 # ---------------------------------------------------------------------------
 
@@ -1372,7 +1663,7 @@ async def test_a_small_pdf_is_not_parsed_after_every_chunk_of_a_large_one(monkey
     monkeypatch.setattr(pool, "ensure_worker_pool_healthy", lambda worker: _noop())
     finished: list[str] = []
 
-    async def fake_run_chunk(worker, file_path, page_range, label):
+    async def fake_run_chunk(worker, file_path, page_range, label, *, extract_images=True):
         for _ in range(3):
             await asyncio.sleep(0)
         finished.append(file_path)
