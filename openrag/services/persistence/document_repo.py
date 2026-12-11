@@ -576,6 +576,31 @@ class PgDocumentRepository(DocumentRepository):
     async def list_partition_originals(self, partition: str) -> list[dict[str, str | None]]:
         return await fetch_partition_originals(self.pool, partition)
 
+    async def list_file_locators(
+        self, *, after: tuple[str, str] | None = None, limit: int = 1000
+    ) -> list[dict[str, str | None]]:
+        # Keyset pagination on uix_file_id_partition (file_id, partition_name).
+        columns = (
+            "SELECT file_id, partition_name, file_metadata ->> 'object_key' AS object_key, "
+            "file_metadata ->> 'source' AS source FROM files "
+        )
+        order = "ORDER BY file_id, partition_name LIMIT $"
+        if after is None:
+            rows = await self.pool.fetch(columns + order + "1", limit)
+        else:
+            rows = await self.pool.fetch(
+                columns + "WHERE (file_id, partition_name) > ($1, $2) " + order + "3", after[0], after[1], limit
+            )
+        return [
+            {
+                "file_id": row["file_id"],
+                "partition": row["partition_name"],
+                "object_key": row["object_key"],
+                "source": row["source"],
+            }
+            for row in rows
+        ]
+
     async def get_indexation_config(self, file_id: str, partition: str) -> dict[str, Any] | None:
         config = await self.pool.fetchval(
             "SELECT indexation_config FROM files WHERE file_id = $1 AND partition_name = $2",
