@@ -48,6 +48,8 @@ def convert(file_path: str, page_range: list[int] | None, options: dict | None =
     delay = spec.get("delay", 0)
     if page_range and page_range[0] == 0:
         delay = spec.get("first_chunk_delay", delay)
+    if number < spec.get("slow_calls", 0):
+        delay = spec["slow_delay"]
     time.sleep(delay)
 
     record["end"] = time.time()
