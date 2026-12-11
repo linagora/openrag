@@ -240,11 +240,15 @@ spec:
           {{- fail (printf "openrag.extraEnv sets %s, which the chart reads from env.config to render the Ray mode, probes and migrations. Set it in env.config instead." .name) }}
           {{- end }}
           {{- end }}
-          {{- if or $embeddedRay .Values.openrag.extraEnv }}
+          {{- $uploadStoreCredentials := include "openrag-stack.uploadStoreCredentialsEnv" . | trim }}
+          {{- if or $embeddedRay .Values.openrag.extraEnv $uploadStoreCredentials }}
           env:
             {{- if $embeddedRay }}
             - name: RAY_METRICS_EXPORT_PORT
               value: {{ include "openrag-stack.rayMetricsPort" . | quote }}
+            {{- end }}
+            {{- with $uploadStoreCredentials }}
+            {{- . | nindent 12 }}
             {{- end }}
             {{- with .Values.openrag.extraEnv }}
             {{- toYaml . | nindent 12 }}
@@ -258,8 +262,10 @@ spec:
           volumeMounts:
             - name: model-weights
               mountPath: /app/model_weights
+            {{- if eq (include "openrag-stack.mountsDataVolume" (dict "root" . "pod" "openrag")) "true" }}
             - name: data
               mountPath: /app/data
+            {{- end }}
             - name: venv
               mountPath: /app/.venv
             {{- if .Values.openrag.shmSize }}
@@ -273,9 +279,11 @@ spec:
         - name: model-weights
           persistentVolumeClaim:
             claimName: {{ include "openrag-stack.fullname" . }}-model-weights
+        {{- if eq (include "openrag-stack.mountsDataVolume" (dict "root" . "pod" "openrag")) "true" }}
         - name: data
           persistentVolumeClaim:
             claimName: {{ include "openrag-stack.fullname" . }}-data
+        {{- end }}
         - name: venv
           persistentVolumeClaim:
             claimName: {{ include "openrag-stack.fullname" . }}-venv

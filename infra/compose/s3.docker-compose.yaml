@@ -1,0 +1,81 @@
+# Opt-in: keep uploaded files in a bucket instead of under DATA_VOLUME.
+#
+#   docker compose -f docker-compose.yaml -f s3.docker-compose.yaml up -d                # GPU
+#   docker compose -f docker-compose.yaml -f s3.docker-compose.yaml --profile cpu up -d  # CPU
+#
+# Without it the stack keeps UPLOAD_STORE=fs. By default the bucket is
+# S3_BUCKET (openrag-uploads) on the stack's own SILO, the store Milvus already
+# uses, reached with its MINIO_* credentials. Point S3_ENDPOINT_URL,
+# AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in .env at another S3-compatible
+# store to use that one instead; the other S3_* settings (env_vars.md, "Upload
+# Store") go in .env as usual.
+#
+# A stack that already holds uploaded files copies them into the bucket before
+# it switches: docs/documentation/upgrading.md, "where uploaded files are
+# stored", runs scripts/migrate_uploads_to_s3.py. Adding this file without
+# that copy leaves those files unreachable until it is done. With
+# UPLOAD_STORE=fs in .env, the API gets the bucket's settings and keeps the
+# filesystem: that is how the copy runs in its container before the switch.
+#
+# DATA_VOLUME stays mounted: the copy reads the files from it, and dropping
+# this file goes back to them (the rollback).
+
+x-s3-env: &s3_env
+  UPLOAD_STORE: ${UPLOAD_STORE:-s3}
+  S3_BUCKET: ${S3_BUCKET:-openrag-uploads}
+  S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-http://minio:9000}
+  S3_REGION: ${S3_REGION:-us-east-1}
+  S3_ADDRESSING_STYLE: ${S3_ADDRESSING_STYLE:-path}
+  AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-${MINIO_ACCESS_KEY:?Set MINIO_ACCESS_KEY or AWS_ACCESS_KEY_ID in your .env}}
+  AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-${MINIO_SECRET_KEY:?Set MINIO_SECRET_KEY or AWS_SECRET_ACCESS_KEY in your .env}}
+
+x-s3-api: &s3_api
+  environment:
+    <<: *s3_env
+  depends_on:
+    s3-bucket:
+      condition: service_completed_successfully
+
+services:
+  openrag:
+    <<: *s3_api
+  openrag-cpu:
+    <<: *s3_api
+
+  # One-shot: checks that the bucket answers, and creates it when it doesn't
+  # exist, with a rule that expires tmp/ after three days (files read once,
+  # left by a process that died before deleting them). uploads/ is not
+  # expired: a queued job reads its upload there until it settles, and
+  # scripts/find_orphan_originals.py finds what stays. SILO aborts incomplete
+  # multipart uploads itself after a day; on another store, add that rule
+  # (env_vars.md, "Upload Store"). Nothing is changed on a bucket that exists.
+  s3-bucket:
+    # The image of the stack's SILO (milvus/milvus.yaml): its mc client.
+    image: pgsty/silo:RELEASE.2026-09-16T00-00-00Z@sha256:635197cb9f36d01bee221d34d1c7d7960f6a95c48b0b6c01d99cd13bdae51a46
+    environment:
+      <<: *s3_env
+      MC_CONFIG_DIR: /tmp/mc
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        mc alias set --api s3v4 target "$$S3_ENDPOINT_URL" "$$AWS_ACCESS_KEY_ID" "$$AWS_SECRET_ACCESS_KEY" >/dev/null
+        if mc ls "target/$$S3_BUCKET" >/dev/null 2>&1; then
+          echo "Bucket $$S3_BUCKET answers."
+          exit 0
+        fi
+        if ! mc mb --region "$$S3_REGION" "target/$$S3_BUCKET"; then
+          echo "Bucket $$S3_BUCKET doesn't answer and can't be created: create it, or check S3_ENDPOINT_URL and the credentials." >&2
+          exit 1
+        fi
+        if ! mc ilm rule add --prefix "tmp/" --expire-days 3 "target/$$S3_BUCKET"; then
+          # Removed while still empty, so that the next start creates it again with its rule.
+          mc rb "target/$$S3_BUCKET" >&2 || true
+          echo "The tmp/ expiry rule couldn't be set on $$S3_BUCKET, which was removed: start again to create both." >&2
+          exit 1
+        fi
+    depends_on:
+      minio:
+        condition: service_healthy
+        # Absent when MILVUS_COMPOSE points at a Milvus without the bundled SILO.
+        required: false
+    restart: "no"

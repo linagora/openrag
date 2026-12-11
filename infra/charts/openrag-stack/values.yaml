@@ -324,13 +324,58 @@ persistence:
   storageClass: &storageClass ""  # empty = use cluster default StorageClass
   annotations:
     "helm.sh/resource-policy": keep
+  # The access mode of the volumes below that don't set their own. A volume
+  # that pods on several nodes mount needs ReadWriteMany: model weights and the
+  # venv are mounted by the openrag pods and every Ray pod (ray.enabled), and
+  # so is data with uploadStore.type fs. With uploadStore.type s3 only the
+  # openrag pods mount data, so a single openrag pod can take ReadWriteOnce.
   accessMode: ReadWriteMany
   volumes:
+    # Each takes an accessMode of its own, e.g. { size: 20Gi, accessMode: ReadWriteOnce }.
+    # A bound claim's access mode can't be changed: setting one on a release
+    # that already has the claim fails the upgrade until the claim is recreated.
     modelWeights: { size: 50Gi }
+    # Uploaded files with uploadStore.type fs (DATA_DIR, /app/data).
     data: { size: 20Gi }
     hydraConfig: { size: 10Mi }
     # The dependency set (torch with its CUDA libraries) takes about 7 GB installed.
     venv: { size: 20Gi }
+
+# === Where uploaded files are kept ===
+# fs: on the data volume above (DATA_DIR). s3: in a bucket of any S3-compatible
+# store; the Ray pods then no longer mount the data volume. The chart renders
+# UPLOAD_STORE and the S3_* settings below into the env ConfigMap, and refuses
+# them in env.config or env.secrets. Tuning (S3_MAX_POOL_CONNECTIONS,
+# S3_TEMP_DIR, timeouts, part size, S3_PRESIGN_TTL_SECONDS) goes in env.config.
+# An install that already holds files copies them into the bucket before it
+# switches: docs/documentation/upgrading.md, "where uploaded files are stored".
+# With type fs and a bucket set, the pods get the bucket's settings and
+# credentials but keep using the data volume: that is how the copy runs in an
+# openrag pod before the switch.
+uploadStore:
+  type: fs
+  s3:
+    # Required with type s3. OpenRAG doesn't create the bucket.
+    bucket: ""
+    # Blank for AWS S3; e.g. http://silo.storage:9000 for another store.
+    endpointUrl: ""
+    region: ""
+    # path, virtual or auto; blank keeps the app's default (auto).
+    addressingStyle: ""
+    # true: /static redirects to a signed URL of the object (see env_vars.md).
+    presignDownloads: false
+    presignEndpointUrl: ""
+    # The Secret holding the access key pair, set as AWS_ACCESS_KEY_ID and
+    # AWS_SECRET_ACCESS_KEY on the openrag and Ray pods. Blank: the pods take
+    # the pair from the env Secret (env.secrets), or from their workload identity.
+    existingSecret: ""
+    accessKeyIdKey: AWS_ACCESS_KEY_ID
+    secretAccessKeyKey: AWS_SECRET_ACCESS_KEY
+    # The openrag pods keep the data volume with type s3: the migration script
+    # reads the files from it, and a rollback to fs serves them again. Set
+    # false once both are behind you, and no pod mounts the volume. The claim
+    # itself stays (helm.sh/resource-policy: keep).
+    mountDataVolume: true
 
 # === Shared security defaults ===
 # Pod Security Standards "restricted" baseline, merged into each workload's

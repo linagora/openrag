@@ -248,6 +248,83 @@ too, whose upload is deleted once indexed, and a copy that names an original
 which is gone. `chunk_url` is unchanged, and Chainlit shows the passage of such
 a source, a PDF's included, instead of leaving it out.
 
+### Moving uploaded files to a bucket
+
+Optional: a deployment can stay on the filesystem. Uploaded files can now be kept
+in a bucket of any S3-compatible store (`UPLOAD_STORE=s3`, see
+[Upload Store](/openrag/documentation/env_vars/#upload-store)). A deployment that
+already holds files copies them into the bucket before it switches, with
+`scripts/migrate_uploads_to_s3.py`. It copies each catalog row's file under the key
+the S3 store reads for that row: a file stored by this release keeps its key
+(`originals/…`), a file stored directly under `DATA_DIR` before goes under
+`legacy/<its path under DATA_DIR>`, and a `SAVE_MARKDOWN` copy goes along. Nothing
+in the database changes. Files no row names are not copied.
+
+1. Create the bucket, with the permissions and the lifecycle rules listed in
+   [Upload Store](/openrag/documentation/env_vars/#upload-store). The script needs
+   the same permissions as the API.
+2. Give the deployment the bucket's settings while it still uses the filesystem.
+   On Docker Compose, set `UPLOAD_STORE=fs` in `.env` (and the `S3_*`,
+   `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` of another store, if you don't
+   use the stack's own SILO), then add the overlay:
+   `docker compose -f docker-compose.yaml -f s3.docker-compose.yaml up -d`. On the
+   stack's SILO it creates the bucket. On Kubernetes, set `uploadStore.s3`
+   (`bucket`, `endpointUrl`, `existingSecret`, see
+   [Uploaded files in a bucket](/openrag/documentation/kubernetes/#uploaded-files-in-a-bucket)),
+   keep `uploadStore.type: fs`, and run `helm upgrade`.
+3. Run the script with `--dry-run` in the API container, from its working
+   directory:
+
+   ```bash
+   # Docker Compose (openrag-cpu with the cpu profile)
+   docker compose -f docker-compose.yaml -f s3.docker-compose.yaml exec openrag \
+     uv run --no-dev python /app/scripts/migrate_uploads_to_s3.py --dry-run
+   # Kubernetes
+   kubectl exec -n <release namespace> deploy/<fullname>-openrag -- \
+     uv run --no-dev python /app/scripts/migrate_uploads_to_s3.py --dry-run
+   ```
+
+   It reads the catalog, `DATA_DIR` and the bucket, writes nothing, and prints one
+   JSON line per file it would copy (`would_copy`), one per row the bucket won't
+   have an object for, then a summary. Those rows are `no_object` (`reason`:
+   `outside_data_dir`, a path outside `DATA_DIR` such as an earlier `DATA_DIR` or an
+   `index_url` download once under `/tmp`; `invalid_object_key`; `no_source`) and
+   `missing` (the row's file is no longer under `DATA_DIR`). `/static` already
+   answers `404` for both, and keeps doing so. An upload deleted once indexed
+   (`SAVE_UPLOADED_FILES=false`) is only counted, as `not_kept`.
+4. Run it without `--dry-run` to copy. It can run while the API serves, and as
+   often as needed: what is already in the bucket is skipped, so a run stopped
+   midway is completed by the next. A `differs` line names a key the bucket holds
+   with another size; it is left as it is. Exit codes are 0 when every row's file
+   is in the bucket, 1 when rows were listed, 2 when a file failed or the run
+   stopped.
+5. Stop traffic and wait until no indexing task is active
+   (`GET /queue/tasks?task_status=active` returns no task), then run the script
+   once more: it copies what was uploaded since the previous run.
+6. Switch. On Docker Compose, remove `UPLOAD_STORE=fs` from `.env` and run the same
+   `up -d`. On Kubernetes, set `uploadStore.type: s3` and run `helm upgrade`. With
+   the embedded Ray (the default), the `openrag` pod restarts with the new
+   setting. On a shared Ray cluster, the indexer workers and the parser pools
+   keep the store they were created with, and the Ray pods the environment they
+   started with: delete every Ray pod after the upgrade, as in
+   [recreate the Ray pods](#openrag-235-on-kubernetes-recreate-the-ray-pods), and
+   restart an external cluster with the new settings.
+   The Ray pods no longer mount the data volume; the `openrag` pods keep it until
+   you set `uploadStore.s3.mountDataVolume: false`.
+
+Back up the bucket with the store's own tools (versioning, replication,
+`mc mirror`).
+
+To roll back, stop traffic and indexing as in step 5, set `UPLOAD_STORE=fs` again
+(`UPLOAD_STORE=fs` in `.env`, or `uploadStore.type: fs` with
+`uploadStore.s3.mountDataVolume: true`), and restart as in step 6, Ray pods
+included. The files under `DATA_DIR` are served again. Files uploaded while the
+bucket was used are only there: copy `originals/` back under
+`DATA_DIR/originals/` first, where their keys name them (for example
+`mc mirror <alias>/<bucket>/originals <DATA_DIR>/originals`). Files deleted while
+the bucket was used are still under `DATA_DIR`:
+`scripts/find_orphan_originals.py --delete` removes them.
+
 ## OpenRAG 2.3.7: the reranker model revision
 
 On 2026-11-21, `Alibaba-NLP/gte-multilingual-reranker-base`, the default reranker
