@@ -1125,6 +1125,51 @@ async def test_a_replace_behind_an_expired_fence_of_a_gone_holder_is_claimed(pos
     assert await _fence_holder(postgres_store, replace.file_id) == "behind-expired"
 
 
+async def test_replaces_behind_a_dead_workers_expired_fences_do_not_hide_a_partitions_claimable_job(
+    postgres_store, submission
+):
+    """Between a lease expiring and the sweeper's reclaim (review of #1540).
+
+    The gpu worker running four of partition A's files died: its leases and
+    fences have expired, but its jobs are still SERIALIZING until the sweeper
+    reclaims them. The replaces waiting behind them can't be claimed yet, so
+    the claim's filter leaves them out on the holder job, not on the fence's
+    expiry, and A's free job is still claimed first.
+    """
+    await _partitions(postgres_store, "dead-a", "dead-b")
+    for index in range(3):
+        await _partition_job(postgres_store, submission, "dead-b", index)
+    assert (await _claim(postgres_store, owner="other"))[0].partition == "dead-b"
+
+    for index in range(4):
+        await _partition_job(postgres_store, submission, "dead-a", index, lane="gpu-marker")
+    dead = await _claim(postgres_store, owner="dead-gpu", limit=4, lanes=("gpu-marker",))
+    assert len(dead) == 4
+    for index in range(4):
+        waiting = submission.model_copy(
+            update={
+                "id": f"dead-a-replace-{index}",
+                "partition": "dead-a",
+                "file_id": f"file-dead-a-{index}",
+                "object_key": f"uploads/dead-a-replace-{index}",
+            }
+        )
+        await postgres_store.job_repo.enqueue(waiting, default_quota=50, replace=True)
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 minute' WHERE id = ANY($1::text[])",
+        [job.id for job in dead],
+    )
+    await postgres_store.pool.execute(
+        "UPDATE file_fences SET expires_at = clock_timestamp() - interval '1 minute' WHERE holder_id = ANY($1::text[])",
+        [job.id for job in dead],
+    )
+    free = await _partition_job(postgres_store, submission, "dead-a", "free")
+
+    [claimed] = await _claim(postgres_store)
+
+    assert claimed.id == free.id
+
+
 async def test_a_partition_being_deleted_is_read_once_per_claim(postgres_store, submission, monkeypatch):
     """The claim skips a partition a delete holds, and its refills don't read its jobs again (review of #1540)."""
     import asyncpg
