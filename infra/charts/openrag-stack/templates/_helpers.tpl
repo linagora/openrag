@@ -359,3 +359,154 @@ no env.existingSecret and the "values" provider.
 {{- end -}}
 {{- toJson $values -}}
 {{- end }}
+
+{{/*
+The access mode of one of the shared volumes: persistence.volumes.<volume>.accessMode,
+else persistence.accessMode, which was the one value for all three before each
+volume could set its own.
+
+Usage: {{ include "openrag-stack.volumeAccessMode" (dict "root" . "volume" "data") }}
+*/}}
+{{- define "openrag-stack.volumeAccessMode" -}}
+{{- $persistence := .root.Values.persistence -}}
+{{- $volume := index ($persistence.volumes | default dict) .volume | default dict -}}
+{{- $mode := toString ($volume.accessMode | default $persistence.accessMode) -}}
+{{- if not (has $mode (list "ReadWriteOnce" "ReadWriteOncePod" "ReadWriteMany" "ReadOnlyMany")) -}}
+{{- fail (printf "persistence.volumes.%s.accessMode (or persistence.accessMode) is %q; set ReadWriteOnce, ReadWriteOncePod or ReadWriteMany." .volume $mode) -}}
+{{- end -}}
+{{- $mode -}}
+{{- end }}
+
+{{/*
+Whether uploaded files are kept in a bucket (uploadStore.type s3): "true" or "false".
+*/}}
+{{- define "openrag-stack.uploadStoreS3" -}}
+{{- $type := toString (dig "type" "fs" (.Values.uploadStore | default dict)) -}}
+{{- if not (has $type (list "fs" "s3")) -}}
+{{- fail (printf "uploadStore.type is %q; set it to fs or s3." $type) -}}
+{{- end -}}
+{{- if eq $type "s3" -}}true{{- else -}}false{{- end -}}
+{{- end }}
+
+{{/*
+Whether the pods get the bucket's settings and credentials: "true" with
+uploadStore.type s3, and with fs once uploadStore.s3.bucket is set, so the
+migration script can run in an openrag pod before the switch.
+*/}}
+{{- define "openrag-stack.uploadStoreS3Configured" -}}
+{{- $bucket := trim (toString (dig "s3" "bucket" "" (.Values.uploadStore | default dict))) -}}
+{{- if or (eq (include "openrag-stack.uploadStoreS3" .) "true") $bucket -}}true{{- else -}}false{{- end -}}
+{{- end }}
+
+{{/*
+Whether a pod mounts the data volume (DATA_DIR): "true" or "false". With
+uploadStore.type fs every pod that indexes reads the uploads from it. With s3
+the uploads are in the bucket and nothing else reads DATA_DIR, so the Ray pods
+leave it out; the openrag pods keep it while uploadStore.s3.mountDataVolume is
+true, for the migration script and a rollback to fs.
+
+Usage: {{ include "openrag-stack.mountsDataVolume" (dict "root" . "pod" "openrag") }} (pod: openrag or ray)
+*/}}
+{{- define "openrag-stack.mountsDataVolume" -}}
+{{- $s3 := eq (include "openrag-stack.uploadStoreS3" .root) "true" -}}
+{{- $keep := ne (toString (dig "s3" "mountDataVolume" true (.root.Values.uploadStore | default dict))) "false" -}}
+{{- if or (not $s3) (and (eq .pod "openrag") $keep) -}}true{{- else -}}false{{- end -}}
+{{- end }}
+
+{{/*
+The S3_* settings the env ConfigMap carries (see uploadStoreS3Configured), as
+JSON. A blank value is left out, so the app keeps its default.
+*/}}
+{{- define "openrag-stack.uploadStoreS3Env" -}}
+{{- $s3 := dig "s3" (dict) (.Values.uploadStore | default dict) -}}
+{{- $env := dict "S3_BUCKET" (trim (toString ($s3.bucket | default ""))) -}}
+{{- range $key, $field := dict "S3_ENDPOINT_URL" "endpointUrl" "S3_REGION" "region" "S3_ADDRESSING_STYLE" "addressingStyle" "S3_PRESIGN_ENDPOINT_URL" "presignEndpointUrl" -}}
+{{- with trim (toString (get $s3 $field | default "")) -}}
+{{- $_ := set $env $key . -}}
+{{- end -}}
+{{- end -}}
+{{- $_ := set $env "S3_PRESIGN_DOWNLOADS" (ternary "true" "false" (eq (toString ($s3.presignDownloads | default false)) "true")) -}}
+{{- toJson $env -}}
+{{- end }}
+
+{{/*
+The variables that hand the openrag and Ray pods the bucket's access key pair
+from uploadStore.s3.existingSecret, as container env entries, whenever the
+bucket's settings are rendered (uploadStoreS3Configured). Nothing without that
+Secret: the pods then read the pair from the env Secret, or authenticate with
+their workload identity.
+*/}}
+{{- define "openrag-stack.uploadStoreCredentialsEnv" -}}
+{{- if eq (include "openrag-stack.uploadStoreS3Configured" .) "true" -}}
+{{- $s3 := .Values.uploadStore.s3 | default dict -}}
+{{- $secret := trim (toString ($s3.existingSecret | default "")) -}}
+{{- if $secret }}
+- name: AWS_ACCESS_KEY_ID
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secret | quote }}
+      key: {{ $s3.accessKeyIdKey | default "AWS_ACCESS_KEY_ID" | quote }}
+- name: AWS_SECRET_ACCESS_KEY
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secret | quote }}
+      key: {{ $s3.secretAccessKeyKey | default "AWS_SECRET_ACCESS_KEY" | quote }}
+{{- end }}
+{{- end -}}
+{{- end }}
+
+{{/*
+Refuse uploadStore settings the pods would not run with.
+
+- UPLOAD_STORE and the S3_* keys the ConfigMap renders from uploadStore, set in
+  env.config, env.secrets (when the chart renders that Secret) or
+  openrag.extraEnv: each would replace the chart's value, and extraEnv only on
+  the openrag pods, so the API and the Ray workers could use different stores.
+- type s3 without a bucket, which the app refuses at startup.
+- With uploadStore.s3.existingSecret, the access key pair also set in
+  env.secrets or openrag.extraEnv: the container env entries win over the env
+  Secret, so that copy would be silently ignored, and a second extraEnv entry
+  of the same name is a duplicate.
+- AWS_SECRET_ACCESS_KEY in env.config, a ConfigMap anyone who reads the
+  namespace's ConfigMaps can read.
+*/}}
+{{- define "openrag-stack.validateUploadStore" -}}
+{{- $s3 := eq (include "openrag-stack.uploadStoreS3" .) "true" -}}
+{{- $config := .Values.env.config | default dict -}}
+{{- $chartSecret := and (not .Values.env.existingSecret) (eq (.Values.env.secretsProvider.type | default "values") "values") -}}
+{{- $secrets := ternary (.Values.env.secrets | default dict) (dict) $chartSecret -}}
+{{- $extraEnv := list -}}
+{{- range (.Values.openrag.extraEnv | default list) -}}
+{{- $extraEnv = append $extraEnv (toString .name) -}}
+{{- end -}}
+{{- range $key := list "UPLOAD_STORE" "S3_BUCKET" "S3_ENDPOINT_URL" "S3_REGION" "S3_ADDRESSING_STYLE" "S3_PRESIGN_DOWNLOADS" "S3_PRESIGN_ENDPOINT_URL" -}}
+{{- range $source, $keys := dict "env.config" (keys $config) "env.secrets" (keys $secrets) "openrag.extraEnv" $extraEnv -}}
+{{- if has $key $keys -}}
+{{- fail (printf "%s sets %s, which the chart renders from uploadStore so that the API and the Ray workers use the same store. Remove it from %s and set uploadStore instead." $source $key $source) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if and $s3 (not (trim (toString (dig "s3" "bucket" "" (.Values.uploadStore | default dict))))) -}}
+{{- fail "uploadStore.type is s3 but uploadStore.s3.bucket is empty: name the bucket, which OpenRAG doesn't create." -}}
+{{- end -}}
+{{- if eq (include "openrag-stack.uploadStoreS3Configured" .) "true" -}}
+{{- $values := .Values.uploadStore.s3 | default dict -}}
+{{- with trim (toString ($values.addressingStyle | default "")) -}}
+{{- if not (has . (list "auto" "path" "virtual")) -}}
+{{- fail (printf "uploadStore.s3.addressingStyle is %q; set auto, path or virtual, or leave it blank." .) -}}
+{{- end -}}
+{{- end -}}
+{{- if hasKey $config "AWS_SECRET_ACCESS_KEY" -}}
+{{- fail "env.config sets AWS_SECRET_ACCESS_KEY, which would be stored in a ConfigMap. Put the pair in uploadStore.s3.existingSecret or env.secrets." -}}
+{{- end -}}
+{{- if trim (toString ($values.existingSecret | default "")) -}}
+{{- range $key := list "AWS_ACCESS_KEY_ID" "AWS_SECRET_ACCESS_KEY" -}}
+{{- range $source, $keys := dict "env.config" (keys $config) "env.secrets" (keys $secrets) "openrag.extraEnv" $extraEnv -}}
+{{- if has $key $keys -}}
+{{- fail (printf "%s sets %s, but uploadStore.s3.existingSecret already sets it on the pods, and that value wins. Remove it from %s." $source $key $source) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end }}

@@ -87,10 +87,16 @@ spec:
             volumeMounts:
               - name: model-weights
                 mountPath: /app/model_weights
+              {{- if eq (include "openrag-stack.mountsDataVolume" (dict "root" . "pod" "ray")) "true" }}
               - name: data
                 mountPath: /app/data
+              {{- end }}
               - name: venv
                 mountPath: /app/.venv
+            {{- with include "openrag-stack.uploadStoreCredentialsEnv" . | trim }}
+            env:
+              {{- . | nindent 14 }}
+            {{- end }}
             envFrom:
               - configMapRef:
                   name: {{ include "openrag-stack.fullname" . }}-env
@@ -104,9 +110,11 @@ spec:
           - name: model-weights
             persistentVolumeClaim:
               claimName: {{ include "openrag-stack.fullname" . }}-model-weights
+          {{- if eq (include "openrag-stack.mountsDataVolume" (dict "root" . "pod" "ray")) "true" }}
           - name: data
             persistentVolumeClaim:
               claimName: {{ include "openrag-stack.fullname" . }}-data
+          {{- end }}
           - name: venv
             persistentVolumeClaim:
               claimName: {{ include "openrag-stack.fullname" . }}-venv
@@ -148,10 +156,16 @@ spec:
               volumeMounts:
                 - name: model-weights
                   mountPath: /app/model_weights
+                {{- if eq (include "openrag-stack.mountsDataVolume" (dict "root" $ "pod" "ray")) "true" }}
                 - name: data
                   mountPath: /app/data
+                {{- end }}
                 - name: venv
                   mountPath: /app/.venv
+              {{- with include "openrag-stack.uploadStoreCredentialsEnv" $ | trim }}
+              env:
+                {{- . | nindent 16 }}
+              {{- end }}
               envFrom:
                 - configMapRef:
                     name: {{ include "openrag-stack.fullname" $ }}-env
@@ -165,9 +179,11 @@ spec:
             - name: model-weights
               persistentVolumeClaim:
                 claimName: {{ include "openrag-stack.fullname" $ }}-model-weights
+            {{- if eq (include "openrag-stack.mountsDataVolume" (dict "root" $ "pod" "ray")) "true" }}
             - name: data
               persistentVolumeClaim:
                 claimName: {{ include "openrag-stack.fullname" $ }}-data
+            {{- end }}
             - name: venv
               persistentVolumeClaim:
                 claimName: {{ include "openrag-stack.fullname" $ }}-venv
