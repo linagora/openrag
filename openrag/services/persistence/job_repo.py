@@ -1487,9 +1487,13 @@ class PgJobRepository(JobRepository):
             # the record and is refused. Recorded even while another job reads
             # the key: the cleanup waits for that job and the catalog, and the
             # record is the only target left if that job ends with no worker.
-            await connection.execute(
-                "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"indexing-upload-key:{row['object_key']}"
-            )
+            # A sweep repair holds a user's row by now, and an enqueue holds
+            # the key before its user: it tries the lock, and skips if held.
+            key = f"indexing-upload-key:{row['object_key']}"
+            if not skip_locked:
+                await connection.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", key)
+            elif not await connection.fetchval("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))", key):
+                raise SlotReleaseBusyError("the job's upload key is held by another transaction")
             await connection.execute(
                 """
                 INSERT INTO queue_superseded_uploads (job_id, object_key)
@@ -1513,6 +1517,18 @@ class PgJobRepository(JobRepository):
             located = await self._lock_queue_file(connection, job_id, lock_creation=True)
             if located is None:
                 return "unknown"
+            # The job's upload key next, before any user, in an enqueue's
+            # order: an enqueue of another file with the same key holds the
+            # key, then reads its user's row to insert its job. Whatever the
+            # status read here: a running job requeued before the row lock
+            # below is cancelled as a queued one, which records its key.
+            object_key = await connection.fetchval(
+                "SELECT object_key FROM jobs WHERE id = $1 AND lane IS NOT NULL", job_id
+            )
+            if object_key is not None:
+                await connection.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"indexing-upload-key:{object_key}"
+                )
             # Its users before its row, in id order: the job's own, which an
             # account delete sets to NULL holding that user's row, and its
             # slot's owner, whose row releasing the slot updates. Under the
@@ -1530,18 +1546,21 @@ class PgJobRepository(JobRepository):
                 """,
                 job_id,
             )
-            # The job of the file just locked: purged by retention between the
-            # two reads and its id reused for another file, it is another
-            # upload, and this one is gone.
+            # The queue job of the file and the key just locked: purged by
+            # retention meanwhile and its id reused (for another file, another
+            # upload, or a Ray job's row), it is another task, and this one is
+            # gone.
             row = await connection.fetchrow(
                 """
                 SELECT status, cancel_requested FROM jobs
-                 WHERE id = $1 AND partition = $2 AND file_id IS NOT DISTINCT FROM $3
+                 WHERE id = $1 AND lane IS NOT NULL AND partition = $2 AND file_id IS NOT DISTINCT FROM $3
+                   AND object_key IS NOT DISTINCT FROM $4
                    FOR UPDATE
                 """,
                 job_id,
                 located["partition"],
                 located["file_id"],
+                object_key,
             )
             if row is None:
                 return "unknown"
@@ -1740,6 +1759,10 @@ class PgJobRepository(JobRepository):
                        AND completed_at < clock_timestamp() - interval '1 hour'
                      ORDER BY completed_at
                      LIMIT $2
+                     -- An account delete holding a user's jobs (it sets their
+                     -- user_id to NULL) may wait on a row a repair above locked:
+                     -- waiting here on one of its rows would close the cycle.
+                       FOR UPDATE SKIP LOCKED
                 ),
                 cleared AS (
                     UPDATE jobs SET payload = (payload - 'callback_token_encrypted') || '{"callback_done": true}'
@@ -1761,6 +1784,7 @@ class PgJobRepository(JobRepository):
                        AND COALESCE(completed_at, created_at) < clock_timestamp() - make_interval(days => $2)
                      ORDER BY COALESCE(completed_at, created_at)
                      LIMIT $3
+                       FOR UPDATE SKIP LOCKED
                 ),
                 purged AS (
                     DELETE FROM jobs USING old WHERE jobs.id = old.id
@@ -1794,8 +1818,9 @@ class PgJobRepository(JobRepository):
         An earlier repair of the round may already hold a user's row (through a
         slot release), so a later one waits on no lock (``skip_locked``): one
         that finds a lock held raises :class:`SlotReleaseBusyError`, and the
-        savepoint drops what it changed, its row locks included, until the
-        next round.
+        savepoint drops what it changed, the locks it took included, until the
+        next round. A repair that returns, done or skipped, keeps its locks
+        until the round commits; none of them is one a lock holder waits on.
         """
         try:
             async with connection.transaction():
@@ -2757,18 +2782,25 @@ class PgJobRepository(JobRepository):
     @staticmethod
     async def _lock_due_uploads(connection: asyncpg.Connection, limit: int, source_prefix: str) -> list[asyncpg.Record]:
         """The due records nothing references yet, with their keys' locks, skipping a busy key or record."""
+        # The rows first, then their keys: a lock function in the WHERE of the
+        # same query could run on every due record before the LIMIT applies,
+        # and hold a key lock for each until commit, however long the backlog.
         return await connection.fetch(
             f"""
-            SELECT cleanup.job_id, cleanup.object_key
-              FROM queue_superseded_uploads cleanup
-             WHERE cleanup.retry_at <= clock_timestamp()
-               AND {_UPLOAD_UNREFERENCED.format(key="cleanup.object_key", prefix="$2")}
-               -- Not while an enqueue of the key holds its lock: a later
-               -- enqueue finds the record and is refused. A delete's cancel
-               -- records keys without their locks (cancel_queue_jobs_on).
-               AND pg_try_advisory_xact_lock(hashtextextended('indexing-upload-key:' || cleanup.object_key, 0))
-             ORDER BY cleanup.retry_at, cleanup.job_id
-             LIMIT $1 FOR UPDATE OF cleanup SKIP LOCKED
+            WITH picked AS MATERIALIZED (
+                SELECT cleanup.job_id, cleanup.object_key, cleanup.retry_at
+                  FROM queue_superseded_uploads cleanup
+                 WHERE cleanup.retry_at <= clock_timestamp()
+                   AND {_UPLOAD_UNREFERENCED.format(key="cleanup.object_key", prefix="$2")}
+                 ORDER BY cleanup.retry_at, cleanup.job_id
+                 LIMIT $1 FOR UPDATE OF cleanup SKIP LOCKED
+            )
+            SELECT job_id, object_key FROM picked
+             -- Not while an enqueue of the key holds its lock: a later
+             -- enqueue finds the record and is refused. A delete's cancel
+             -- records keys without their locks (cancel_queue_jobs_on).
+             WHERE pg_try_advisory_xact_lock(hashtextextended('indexing-upload-key:' || object_key, 0))
+             ORDER BY retry_at, job_id
             """,
             limit,
             source_prefix,
