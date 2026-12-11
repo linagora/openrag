@@ -1506,6 +1506,23 @@ class PgJobRepository(JobRepository):
             located = await self._lock_queue_file(connection, job_id, lock_creation=True)
             if located is None:
                 return "unknown"
+            # Its users before its row, in id order: the job's own, which an
+            # account delete sets to NULL holding that user's row, and its
+            # slot's owner, whose row releasing the slot updates. Under the
+            # file's locks the slot can't move to another user meanwhile.
+            await connection.execute(
+                """
+                SELECT 1 FROM users
+                 WHERE id IN (
+                       SELECT user_id FROM jobs WHERE id = $1
+                       UNION
+                       SELECT user_id FROM file_quota_reservations WHERE id = $1
+                 )
+                 ORDER BY id
+                   FOR UPDATE
+                """,
+                job_id,
+            )
             # The job of the file just locked: purged by retention between the
             # two reads and its id reused for another file, it is another
             # upload, and this one is gone.

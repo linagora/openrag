@@ -88,8 +88,15 @@ async def test_scoped_delete_accounts_only_for_the_returned_row():
     assert "RETURNING created_by" in queries[delete]
     # The file's queue jobs are cancelled first, in the same transaction (#1604).
     assert any("UPDATE jobs" in query for query in queries[:delete])
-    # The count comes from the returned row, not from reading the files again.
-    assert not any("FROM files" in query and query.lstrip().startswith("SELECT") for query in queries)
+    # The count comes from the returned row, not from reading the files again. The users lock reads
+    # their uploaders only to lock them, before any file or job row.
+    users_lock = next(index for index, query in enumerate(queries) if "FROM users" in query and "FOR UPDATE" in query)
+    assert "SELECT created_by FROM files" in queries[users_lock]
+    assert users_lock < next(index for index, query in enumerate(queries) if "UPDATE jobs" in query)
+    assert not any(
+        "FROM files" in query and query.lstrip().startswith("SELECT") and index != users_lock
+        for index, query in enumerate(queries)
+    )
     assert _counter_updates(conn) == [(1, 7)]
 
 

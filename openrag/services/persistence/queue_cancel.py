@@ -16,6 +16,12 @@ The caller holds the locks that keep new jobs out first: the partition's row
 ``FOR UPDATE`` for a whole partition; for one file, the partition's row
 ``FOR KEY SHARE``, then the fence's creation lock and the fence row, as an
 enqueue takes them.
+
+Then, before any file or job row, every user the delete will update or wait
+on, in id order, in one pass (``lock_delete_users_on``): an account delete
+holds its user's row, then deletes the memberships and sets ``user_id`` and
+``created_by`` to NULL on that user's jobs and files, so a transaction that
+held one of those rows and then waited on the user would deadlock with it.
 """
 
 from __future__ import annotations
@@ -43,26 +49,9 @@ async def cancel_queue_jobs_on(
     worker or the sweeper.
     """
     scope = "partition = $1 AND lane IS NOT NULL" + (" AND file_id = $2" if file_id is not None else "")
-    in_jobs = "jobs.partition = $1 AND jobs.lane IS NOT NULL" + (
-        " AND jobs.file_id = $2" if file_id is not None else ""
-    )
     args: tuple[str, ...] = (partition, file_id) if file_id is not None else (partition,)
-    # The users whose slots the queued jobs hold, by id, before any job row:
-    # an enqueue locks its users before the jobs it supersedes, and deleting
-    # a user locks its row, then its jobs' (``user_id`` is set to NULL).
-    await connection.execute(
-        f"""
-        SELECT 1 FROM users
-         WHERE id IN (
-               SELECT reservation.user_id FROM file_quota_reservations reservation
-                 JOIN jobs ON jobs.id = reservation.id
-                WHERE {in_jobs} AND jobs.status = 'QUEUED'
-         )
-         ORDER BY id
-           FOR UPDATE
-        """,
-        *args,
-    )
+    # Before any job row; again is a no-op for a caller that took them already.
+    await lock_delete_users_on(connection, partition=partition, file_id=file_id)
     # The running jobs' rows by id, the order a heartbeat locks a worker's in.
     running = await connection.fetch(
         f"SELECT id, cancel_requested FROM jobs WHERE {scope} AND status = 'SERIALIZING' ORDER BY id FOR UPDATE",
@@ -130,6 +119,45 @@ async def cancel_queue_jobs_on(
     return len(running) + len(ids)
 
 
+async def lock_delete_users_on(connection: asyncpg.Connection, *, partition: str, file_id: str | None = None) -> None:
+    """Lock every user a delete of the partition, or of one of its files, updates or waits on.
+
+    In id order, in one pass, before any file or job row:
+
+    - the uploaders of the files it deletes, whose ``file_count`` it lowers;
+    - the users of its queued and running jobs: an account delete sets their
+      ``user_id`` to NULL, and a partition delete's cascade then waits on that
+      user's membership;
+    - the owners of its queued jobs' quota slots, which it gives back.
+
+    Two passes, each in id order, could still cross with another
+    transaction's; one pass over the union can't. An enqueue and a cancel
+    take their users the same way, after the file's locks.
+    """
+    file_scope = " AND file_id = $2" if file_id is not None else ""
+    job_scope = "jobs.partition = $1 AND jobs.lane IS NOT NULL" + (
+        " AND jobs.file_id = $2" if file_id is not None else ""
+    )
+    args: tuple[str, ...] = (partition, file_id) if file_id is not None else (partition,)
+    await connection.execute(
+        f"""
+        SELECT 1 FROM users
+         WHERE id IN (
+               SELECT created_by FROM files WHERE partition_name = $1{file_scope}
+               UNION
+               SELECT user_id FROM jobs WHERE {job_scope} AND status IN ('QUEUED', 'SERIALIZING')
+               UNION
+               SELECT reservation.user_id FROM file_quota_reservations reservation
+                 JOIN jobs ON jobs.id = reservation.id
+                WHERE {job_scope} AND jobs.status = 'QUEUED'
+         )
+         ORDER BY id
+           FOR UPDATE
+        """,
+        *args,
+    )
+
+
 async def lock_file_for_delete_on(connection: asyncpg.Connection, *, partition: str, file_id: str) -> None:
     """The locks an enqueue of the file takes, in its order, before a delete decides.
 
@@ -151,4 +179,4 @@ async def cancel_file_queue_jobs_on(connection: asyncpg.Connection, *, partition
     return await cancel_queue_jobs_on(connection, partition=partition, file_id=file_id)
 
 
-__all__ = ["cancel_file_queue_jobs_on", "cancel_queue_jobs_on", "lock_file_for_delete_on"]
+__all__ = ["cancel_file_queue_jobs_on", "cancel_queue_jobs_on", "lock_delete_users_on", "lock_file_for_delete_on"]
