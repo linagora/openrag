@@ -89,7 +89,13 @@ Browser              OpenRag           IdP (Keycloak)
 - `/auth/login` — Start Authorization Code + PKCE flow
 - `/auth/callback` — Handle IdP redirect, create session
 - `/auth/backchannel-logout` — IdP-driven revocation (OIDC spec)
-- `/auth/logout` — RP-initiated logout (local + IdP)
+- `/auth/logout` — RP-initiated logout (local + IdP). The admin UI's logout goes here, and so does
+  Chat's: logging out of Chat clears the session cookie and tries to revoke the session at once,
+  then the page reload that follows is sent to `/auth/logout`, which tries again if that failed and
+  ends the IdP session. A revocation that fails both times is logged, and the session stays valid
+  until it expires, though the browser no longer holds its cookie. Chat logout does this only for a
+  request from Chat's own page (`Sec-Fetch-Site: same-origin`, or no Fetch Metadata); from any other
+  origin it clears the browser's cookies and nothing else.
 - `/auth/me` — Debug endpoint (returns current user + session expiry)
 
 **Database:**
@@ -894,6 +900,10 @@ To identify the account associated with a log entry:
 - **SameSite=Lax**: CSRF protection; allows top-level navigation but not cross-site subresource requests
 - **Path=/**: Cookies sent for all paths
 - **No Domain**: Host-only (not shared with subdomains)
+- **Logout from another site**: `/auth/logout` accepts a top-level navigation from any site (the IdP
+  redirects there), but answers `403` to a request that isn't one, such as an `<img>` or a `fetch`,
+  when it comes from another site, a sibling subdomain (`same-site`) included. Call it by navigating
+  to it, as the admin UI does.
 
 ### Token Encryption at Rest
 
