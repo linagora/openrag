@@ -507,8 +507,12 @@ class TestUploadStoreWiring:
         assert isinstance(store.inner, FsObjectStore)
         assert store.inner.root == (tmp_path / "data").resolve()
 
-    def test_upload_store_s3_builds_a_bucket_store_that_still_reads_data_dir_paths(self, tmp_path):
+    def test_upload_store_s3_builds_a_bucket_store_that_still_reads_data_dir_paths(self, tmp_path, monkeypatch):
         """No request at construction; a path recorded under ``data_dir`` names the key its file was copied to."""
+        # Credentials resolved here, never from the host's AWS files or its instance metadata.
+        monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
         from services.storage.instrumented_object_store import InstrumentedObjectStore
         from services.storage.s3_object_store import S3ObjectStore
 

@@ -171,7 +171,10 @@ class OpenAIAudioClient(BaseClientParser):
                         language = self._language_hint(endpoint_config)
                         if language is None and self._language_detector is not None:
                             try:
-                                language = await self._language_detector(document.pooled_file(upload_path))
+                                # The original, not a WAV converted here: only the
+                                # upload's own copy carries its key, which a Whisper
+                                # actor on another node reads. It decodes any format.
+                                language = await self._language_detector(document.pooled_file(input_path))
                             except Exception as exc:
                                 logger.bind(error=str(exc)).warning("Language detection failed")
                         prompt = await self._resolve_prompt()

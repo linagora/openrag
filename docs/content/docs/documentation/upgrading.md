@@ -221,8 +221,9 @@ Its summary names the store it read (`store`) instead of `data_dir`.
 
 The parser pools are named `MarkerPool-v2`, `DoclingPool-v2`, `WhisperPool-v2`
 and `WhisperActor-v2`: they read an upload from the store by its key, on the
-node they run on, so they no longer need the uploads' volume, and the previous
-release's pools can't. On Docker Compose, and wherever Ray starts with the API,
+node they run on, and the previous release's pools can't. With `UPLOAD_STORE=s3`
+they no longer need the uploads' volume; with `fs` they still read `DATA_DIR`,
+so every node that runs them keeps it mounted. On Docker Compose, and wherever Ray starts with the API,
 the old pools stop with it. On a shared Ray cluster that outlives the release,
 kill the old `MarkerPool`, `DoclingPool`, `WhisperPool` and `WhisperActor`
 actors once no previous replica indexes, or they keep their GPU memory.

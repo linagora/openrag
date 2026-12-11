@@ -338,15 +338,31 @@ async def test_a_presigned_url_answers_with_the_headers_it_was_signed_with(store
     assert response.headers["content-disposition"] == disposition
 
 
+def _loopback_alias(endpoint: str) -> str | None:
+    """The same server under its other loopback name, or None for any other host."""
+    if "127.0.0.1" in endpoint:
+        return endpoint.replace("127.0.0.1", "localhost")
+    if "localhost" in endpoint:
+        return endpoint.replace("localhost", "127.0.0.1")
+    return None
+
+
 async def test_a_presigned_url_names_the_endpoint_browsers_reach(s3_session, bucket, tmp_path):
+    # Signing sends no request, so any host works, whatever the store's own endpoint.
+    public = "https://files.example.test"
+    store = make_store(s3_session, bucket, tmp_path, presign_endpoint_url=public)
+
+    url = await store.presign_get(original(), 60)
+
+    assert url.startswith(f"{public}/")
+
+
+async def test_a_url_signed_for_the_public_endpoint_is_accepted_there(s3_session, bucket, tmp_path):
     # SigV4 signs the host: the URL is signed for the public endpoint, not
-    # rewritten after signing.
-    public = (
-        ENDPOINT.replace("127.0.0.1", "localhost")
-        if "127.0.0.1" in ENDPOINT
-        else ENDPOINT.replace("localhost", "127.0.0.1")
-    )
-    assert public != ENDPOINT
+    # rewritten after signing, so the store accepts it when reached by that name.
+    public = _loopback_alias(ENDPOINT)
+    if public is None:
+        pytest.skip("OPENRAG_TEST_S3_ENDPOINT has no second name to reach it by")
     store = make_store(s3_session, bucket, tmp_path, presign_endpoint_url=public)
     key = original()
     await store.put_bytes(key, b"%PDF public")
