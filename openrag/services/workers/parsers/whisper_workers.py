@@ -132,7 +132,9 @@ class WhisperActor:
                 import os
 
                 os.close(fd)
-                sound = AudioSegment.from_file(file_path)
+                # Only the sample is decoded: the file may be a long video,
+                # whose whole audio track would be decoded into memory.
+                sound = AudioSegment.from_file(file_path, duration=sample_ms / 1000)
                 sample = sound[:sample_ms]
                 sample.export(tmp_path, format="wav")
                 _, info = self.model.transcribe(tmp_path, beam_size=1, max_new_tokens=1)
