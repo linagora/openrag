@@ -19,6 +19,11 @@ _DEFAULT_DIRECT_UPLOAD_SUFFIXES = frozenset(
     {".wav", ".flac", ".ogg", ".mp3", ".mp4", ".m4a", ".webm", ".mpeg", ".mpga"}
 )
 
+# A Docling child's timeout as a share of the bounds wrapping it, so a wedged
+# child times out, and is killed, before the file's own bound fires. Marker's
+# share is a setting (MARKER_CHILD_TIMEOUT_RATIO) with the same default.
+_DOCLING_CHILD_TIMEOUT_RATIO = 0.9
+
 
 def _normalize_suffix(s: str) -> str:
     s = s.strip().lower()
@@ -264,6 +269,13 @@ class LoaderConfig(ConfigMixin):
     docling_timeout: int = 3600
     docling_max_task_retry: int = 3
     docling_retry_base_delay: float = 2.0
+    # Used where Docling converts in this process, in child processes like
+    # Marker's (the Ray pool converts in threads and ignores them). Chunking is
+    # off by default: a chunk boundary can cut a table or change the reading
+    # order, so it stays opt-in until its output is compared with whole files.
+    docling_chunk_size: int = 0
+    docling_parse_memory_limit_mb: int = Field(default=0, ge=0)
+    docling_max_tasks_per_child: int = Field(default=20, ge=1)
 
     @field_validator("csv_delimiter")
     @classmethod
@@ -294,6 +306,11 @@ class LoaderConfig(ConfigMixin):
         ``parse_timeout`` (parse stage), so the shortest one sets the ceiling.
         """
         return min(self.marker_timeout, self.parse_timeout) * self.marker_child_timeout_ratio
+
+    @property
+    def docling_child_timeout(self) -> float:
+        """Bound for one Docling child, strictly inside ``docling_timeout`` and ``parse_timeout``."""
+        return min(self.docling_timeout, self.parse_timeout) * _DOCLING_CHILD_TIMEOUT_RATIO
 
 
 class IndexingCallbackConfig(ConfigMixin):

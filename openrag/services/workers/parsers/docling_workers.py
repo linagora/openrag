@@ -446,11 +446,23 @@ class RayDoclingConversion:
         return [result]
 
 
+def _out_of_memory_message(limit_mb: int) -> str:
+    if limit_mb > 0:
+        # The setting, not a ceiling known to apply: a child refuses one at or
+        # below its baseline and lowers one above a limit it inherited.
+        return (
+            f"Docling ran out of memory parsing this PDF. DOCLING_PARSE_MEMORY_LIMIT_MB is {limit_mb} MiB; "
+            "if the child ran under it, raising it may let this file index."
+        )
+    return "Docling ran out of memory parsing this PDF."
+
+
 class DoclingLoader(BasePooledParser):
     """``BasePooledParser`` facade over a Docling conversion.
 
     Materialises ``Document.raw_bytes`` to a temporary file, hands it to its
-    ``DoclingConversion`` (the Ray pool: ``RayDoclingConversion``), and converts
+    ``DoclingConversion`` (the Ray pool, ``RayDoclingConversion``, or the local
+    engine, ``local_docling_engine``), and converts
     the results of its page chunks into a ``ProcessedDocument`` with one
     ``TextBlock`` per page and one ``ImageBlock`` per picture.  Image captioning
     is left to the downstream caption stage: each picture is printed in its
@@ -459,8 +471,10 @@ class DoclingLoader(BasePooledParser):
     was.
     """
 
-    def __init__(self, conversion: DoclingConversion) -> None:
+    def __init__(self, conversion: DoclingConversion, *, memory_limit_mb: int) -> None:
         self._conversion = conversion
+        # DOCLING_PARSE_MEMORY_LIMIT_MB of the configuration the conversion was built with.
+        self._memory_limit_mb = memory_limit_mb
 
     def supported_types(self) -> list[str]:
         return [DocumentType.PDF.value]
@@ -568,7 +582,12 @@ class DoclingLoader(BasePooledParser):
         )
 
     async def _dispatch(self, file_path: PooledFile | str) -> list[DoclingResult]:
-        return await self._conversion.convert(file_path)
+        try:
+            return await self._conversion.convert(file_path)
+        except MemoryError as exc:
+            # Name the memory failure up front, and the setting that decides it,
+            # so an admin can act from the jobs view.
+            raise MemoryError(_out_of_memory_message(self._memory_limit_mb)) from exc
 
     @staticmethod
     def _build_text_blocks(

@@ -113,11 +113,6 @@ def test_marker_stays_on_the_ray_pool_by_default():
     assert isinstance(loader._conversion, RayMarkerConversion)
 
 
-def test_docling_refuses_the_local_engine_until_it_has_one():
-    with pytest.raises(ValueError, match="Docling has no local engine yet"):
-        ParserDispatcher(_config(), pdf_engines="local")._build_docling()
-
-
 def test_an_unknown_engine_is_refused():
     with pytest.raises(ValueError, match="Unknown pdf_engines"):
         ParserDispatcher(_config(), pdf_engines="threads")

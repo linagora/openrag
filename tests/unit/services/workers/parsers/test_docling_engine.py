@@ -1,0 +1,319 @@
+"""DoclingBackend: Docling on the local PDF engine, in child processes like Marker.
+
+The engine itself (slots, recycling, close) is covered by ``test_pdf_engine``;
+here, what Docling gives it, what its child does, and how the loader reads the
+chunks it sends back.
+"""
+
+from __future__ import annotations
+
+import itertools
+import multiprocessing
+import pickle
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+from core.config.indexation import LoaderConfig
+from core.models.document import Document, DocumentType
+from docling_core.types.doc.base import BoundingBox, Size
+from docling_core.types.doc.document import DoclingDocument, ImageRef, ProvenanceItem
+from docling_core.types.doc.labels import DocItemLabel
+from PIL import Image
+from services.workers.parsers import docling_runtime, docling_workers
+from services.workers.parsers.docling_engine import DoclingBackend, local_docling_engine
+from services.workers.parsers.docling_runtime import DoclingPages
+from services.workers.parsers.docling_workers import DoclingLoader, RayDoclingConversion
+from services.workers.parsers.parser_dispatcher import ParserDispatcher
+from services.workers.parsers.pdf_engine import LocalPdfEngine
+
+
+def _config(**loader) -> SimpleNamespace:
+    settings = {
+        "docling_max_tasks_per_worker": 2,
+        "docling_chunk_size": 0,
+        "docling_child_timeout": 54.0,
+        "docling_timeout": 60,
+        "docling_max_task_retry": 3,
+        "docling_retry_base_delay": 2.0,
+        "docling_parse_memory_limit_mb": 0,
+        "docling_max_tasks_per_child": 20,
+        "file_loaders": SimpleNamespace(pdf="DoclingLoader"),
+    }
+    settings.update(loader)
+    return SimpleNamespace(loader=SimpleNamespace(**settings))
+
+
+def _document(first_page: int, last_page: int) -> DoclingDocument:
+    """Pages *first_page*..*last_page*, each with one line of text and one picture."""
+    document = DoclingDocument(name="report")
+    for page_no in range(first_page, last_page + 1):
+        document.add_page(page_no=page_no, size=Size(width=100, height=100))
+        prov = ProvenanceItem(page_no=page_no, bbox=BoundingBox(l=0, t=0, r=10, b=10), charspan=(0, 0))
+        document.add_text(label=DocItemLabel.TEXT, text=f"text of page {page_no}", prov=prov)
+        image = ImageRef.from_pil(Image.new("RGB", (2, 2)), dpi=72)
+        document.add_picture(image=image, prov=prov)
+    return document
+
+
+def _chunk(first_page: int, last_page: int) -> DoclingPages:
+    return DoclingPages(document=_document(first_page, last_page), pages=list(range(first_page - 1, last_page)))
+
+
+# ── The backend ──────────────────────────────────────────────────────
+
+
+def test_the_engine_runs_on_the_docling_settings():
+    settings = DoclingBackend(_config(docling_parse_memory_limit_mb=4096)).settings
+
+    assert (settings.slots, settings.chunk_size, settings.child_timeout, settings.file_timeout) == (2, 0, 54.0, 60)
+    assert (settings.max_retries, settings.retry_base_delay) == (3, 2.0)
+    assert (settings.memory_limit_mb, settings.max_tasks_per_child) == (4096, 20)
+
+
+def test_by_default_docling_converts_a_whole_pdf_in_one_child_with_no_ceiling():
+    """Chunking can cut a table at a chunk boundary: it stays opt-in."""
+    loader = LoaderConfig()
+
+    assert (loader.docling_chunk_size, loader.docling_parse_memory_limit_mb) == (0, 0)
+    # Strictly inside the bounds wrapping it, so the child times out, and is killed, first.
+    assert loader.docling_child_timeout == min(loader.docling_timeout, loader.parse_timeout) * 0.9
+
+
+def test_each_child_loads_its_own_converter_and_converts_its_chunk():
+    backend = DoclingBackend(_config())
+
+    assert backend.prepare() is None
+    assert DoclingBackend.child_init is docling_runtime.init_child
+    assert DoclingBackend.child_convert is docling_runtime.convert_in_child
+    assert backend.chunk_args([3, 4]) == ([3, 4],)
+    assert backend.chunk_args(None) == (None,)
+
+
+def test_the_chunks_go_to_the_loader_in_page_order():
+    chunks = [_chunk(1, 2), _chunk(3, 4)]
+
+    assert DoclingBackend(_config()).join(chunks) is chunks
+
+
+def test_the_local_docling_engine_runs_the_docling_backend():
+    engine = local_docling_engine(_config())
+
+    assert isinstance(engine, LocalPdfEngine)
+    assert isinstance(engine._backend, DoclingBackend)
+
+
+# ── The child ────────────────────────────────────────────────────────
+
+
+class _Converter:
+    def __init__(self, error: Exception | None = None) -> None:
+        self.calls: list[tuple[str, dict]] = []
+        self.grad_enabled: list[bool] = []
+        self._error = error
+
+    def convert(self, path: str, **kwargs):
+        self.calls.append((path, kwargs))
+        self.grad_enabled.append(torch.is_grad_enabled())
+        if self._error is not None:
+            raise self._error
+        first, last = kwargs.get("page_range", (1, 2))
+        return SimpleNamespace(
+            document=_document(first, last),
+            pages=[SimpleNamespace(page_no=index) for index in range(first - 1, last)],
+        )
+
+
+@pytest.mark.parametrize(
+    ("page_range", "kwargs", "pages"),
+    [(None, {}, [0, 1]), ([10, 11, 12], {"page_range": (11, 13)}, [10, 11, 12])],
+)
+def test_a_child_converts_its_pages_and_sends_back_their_document(monkeypatch, page_range, kwargs, pages):
+    """The engine's page ranges count from 0; Docling's, from 1."""
+    converter = _Converter()
+    monkeypatch.setattr(docling_runtime, "_converter", converter)
+
+    chunk = docling_runtime.convert_in_child("/tmp/doc.pdf", page_range)
+
+    assert converter.calls == [("/tmp/doc.pdf", kwargs)]
+    assert chunk.pages == pages
+    assert isinstance(chunk.document, DoclingDocument)
+    assert converter.grad_enabled == [False]
+    assert torch.is_grad_enabled()
+
+
+def test_a_child_over_its_memory_ceiling_raises_memory_error(monkeypatch):
+    allocator_failure = RuntimeError("[enforce fail] DefaultCPUAllocator: can't allocate memory: 1 bytes")
+    monkeypatch.setattr(docling_runtime, "_converter", _Converter(error=allocator_failure))
+
+    with pytest.raises(MemoryError):
+        docling_runtime.convert_in_child("/tmp/doc.pdf", None)
+
+
+def test_a_child_failure_that_is_not_memory_keeps_its_type(monkeypatch):
+    monkeypatch.setattr(docling_runtime, "_converter", _Converter(error=ValueError("not a PDF")))
+
+    with pytest.raises(ValueError, match="not a PDF"):
+        docling_runtime.convert_in_child("/tmp/doc.pdf", None)
+
+
+class _Pipelines:
+    """A converter whose PDF pipeline build is recorded, in *order* and, with times, in *record*."""
+
+    def __init__(self, order: list[str] | None = None, record: Path | None = None, seconds: float = 0) -> None:
+        self._order = order
+        self._record = record
+        self._seconds = seconds
+
+    def initialize_pipeline(self, input_format) -> None:
+        if self._order is not None:
+            self._order.append(f"models {input_format.value}")
+        started = time.monotonic()
+        time.sleep(self._seconds)
+        if self._record is not None:
+            with self._record.open("a") as out:
+                out.write(f"{started} {time.monotonic()}\n")
+
+
+def test_a_child_ties_itself_to_its_parent_then_loads_the_models_then_takes_its_ceiling(monkeypatch, tmp_path):
+    order: list[str] = []
+    converter = _Pipelines(order)
+    monkeypatch.setattr(docling_runtime, "_MODELS_LOCK", tmp_path / "models.lock")
+    monkeypatch.setattr(docling_runtime, "tie_to_parent", lambda pid: order.append(f"tie {pid}"))
+    monkeypatch.setattr(docling_runtime, "build_converter", lambda: order.append("converter") or converter)
+
+    def ceiling(limit_mb, *, process, setting, min_headroom_mb):
+        order.append(f"ceiling {limit_mb} {setting}")
+
+    monkeypatch.setattr(docling_runtime, "apply_parse_memory_limit", ceiling)
+
+    docling_runtime.init_child(None, 2048, 42)
+
+    # The models load before the ceiling, so they are part of its baseline.
+    assert order == ["tie 42", "converter", "models pdf", "ceiling 2048 DOCLING_PARSE_MEMORY_LIMIT_MB"]
+    assert docling_runtime._converter is converter
+
+
+def _load_in_a_child(record: Path) -> None:
+    docling_runtime._load_models(_Pipelines(record=record, seconds=0.5))
+
+
+def test_children_starting_together_load_their_models_one_at_a_time(monkeypatch, tmp_path):
+    """Two children downloading EasyOCR's models at once write the same file:
+    one read it half-written on the L4 (BadZipFile)."""
+    monkeypatch.setattr(docling_runtime, "_MODELS_LOCK", tmp_path / "models.lock")
+    record = tmp_path / "loads"
+    context = multiprocessing.get_context("fork")
+    children = [context.Process(target=_load_in_a_child, args=(record,)) for _ in range(3)]
+    for child in children:
+        child.start()
+    for child in children:
+        child.join(timeout=30)
+    assert [child.exitcode for child in children] == [0, 0, 0]
+
+    loads = sorted(tuple(map(float, line.split())) for line in record.read_text().splitlines())
+    assert len(loads) == 3
+    for (_, first_end), (second_start, _) in itertools.pairwise(loads):
+        assert second_start >= first_end
+
+
+def test_a_chunk_crosses_the_process_boundary_with_its_pictures():
+    chunk = _chunk(1, 2)
+
+    received = pickle.loads(pickle.dumps(chunk))
+
+    assert received.pages == [0, 1]
+    assert received.document.export_to_dict() == chunk.document.export_to_dict()
+    assert received.document.pictures[0].image.pil_image.size == (2, 2)
+
+
+# ── The loader ───────────────────────────────────────────────────────
+
+
+class _Conversion:
+    def __init__(self, chunks=None, error: Exception | None = None) -> None:
+        self._chunks = chunks
+        self._error = error
+
+    async def convert(self, file_path: str):
+        if self._error is not None:
+            raise self._error
+        return self._chunks
+
+
+def _pdf() -> Document:
+    return Document(id="d", filename="f.pdf", content_type=DocumentType.PDF, raw_bytes=b"%PDF")
+
+
+async def test_the_loader_reads_every_chunk_in_page_order_with_unique_picture_refs():
+    loader = DoclingLoader(_Conversion(chunks=[_chunk(1, 2), _chunk(3, 4)]), memory_limit_mb=0)
+
+    processed = await loader.parse(_pdf())
+
+    assert [block.page_number for block in processed.text_blocks] == [1, 2, 3, 4]
+    assert all(f"text of page {n}" in block.text for n, block in enumerate(processed.text_blocks, start=1))
+    refs = [image.metadata["markdown_ref"] for image in processed.images]
+    assert refs == [f"![](docling_img_{n})" for n in range(4)]
+    assert [image.page_number for image in processed.images] == [1, 2, 3, 4]
+    # Each page prints its own picture, by the ref of its block.
+    assert all(ref in block.text for ref, block in zip(refs, processed.text_blocks, strict=True))
+    assert processed.page_count == 4
+
+
+async def test_one_chunk_reads_as_the_ray_pool_result_did():
+    whole = SimpleNamespace(document=_document(1, 2), pages=[None, None])
+    one_chunk = await DoclingLoader(_Conversion(chunks=[_chunk(1, 2)]), memory_limit_mb=0).parse(_pdf())
+
+    from_ray = await DoclingLoader(_Conversion(chunks=[whole]), memory_limit_mb=0).parse(_pdf())
+
+    assert one_chunk.text_blocks == from_ray.text_blocks
+    assert [image.metadata for image in one_chunk.images] == [image.metadata for image in from_ray.images]
+    assert one_chunk.page_count == from_ray.page_count == 2
+
+
+@pytest.mark.parametrize(("limit_mb", "named"), [(0, False), (2048, True)])
+async def test_a_conversion_out_of_memory_names_the_docling_ceiling(monkeypatch, limit_mb, named):
+    # The dispatcher's configuration, the one its conversion runs under, not the process-wide one.
+    elsewhere = SimpleNamespace(loader=SimpleNamespace(docling_parse_memory_limit_mb=4096))
+    monkeypatch.setattr(docling_workers, "load_config", lambda: elsewhere)
+    dispatcher = ParserDispatcher(_config(docling_parse_memory_limit_mb=limit_mb), pdf_engines="local")
+    loader = dispatcher._build_docling()._pool
+    loader._conversion = _Conversion(error=MemoryError("Docling parse of (2p) ran out of memory"))
+
+    with pytest.raises(MemoryError) as raised:
+        await loader.parse(_pdf())
+
+    assert str(raised.value).startswith("Docling ran out of memory parsing this PDF")
+    assert ("DOCLING_PARSE_MEMORY_LIMIT_MB is 2048 MiB" in str(raised.value)) is named
+    assert isinstance(raised.value.__cause__, MemoryError)
+
+
+# ── The switch ───────────────────────────────────────────────────────
+
+
+def _dispatcher(pdf_engines: str) -> ParserDispatcher:
+    return ParserDispatcher(_config(), pdf_engines=pdf_engines)
+
+
+def test_a_process_converting_locally_builds_docling_on_the_local_engine():
+    loader = _dispatcher("local")._build_docling()._pool
+
+    assert isinstance(loader, DoclingLoader)
+    assert isinstance(loader._conversion, LocalPdfEngine)
+    assert isinstance(loader._conversion._backend, DoclingBackend)
+
+
+def test_build_parser_dispatcher_passes_the_engine_choice_on():
+    from services.workers.parsers.parser_dispatcher import build_parser_dispatcher
+
+    loader = build_parser_dispatcher(_config(), pdf_engines="local")._build_docling()._pool
+
+    assert isinstance(loader._conversion._backend, DoclingBackend)
+
+
+def test_the_ray_pools_stay_the_default():
+    loader = ParserDispatcher(_config())._build_docling()._pool
+
+    assert isinstance(loader._conversion, RayDoclingConversion)
