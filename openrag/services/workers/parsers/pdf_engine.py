@@ -122,6 +122,8 @@ class LocalPdfEngine:
         # Serializes a slot's submit with its rebuild and with close.
         self._slot_locks = [threading.Lock() for _ in range(slots)]
         self._failed_rebuilds: set[int] = set()
+        # Chunks submitted to each slot's current child, for max_tasks_per_child.
+        self._submitted = [0] * slots
         self._prepared: Any = None
         self._started = False
         self._closed = False
@@ -154,6 +156,9 @@ class LocalPdfEngine:
         if self._preparing is None:
             self._preparing = asyncio.create_task(self._prepare())
         await asyncio.shield(self._preparing)
+        # Closed while preparing: its threads are shut down.
+        if self._closed:
+            raise PdfEngineClosed(f"The {self._backend.name} engine is closed")
 
     async def _prepare(self) -> None:
         try:
@@ -332,9 +337,24 @@ class LocalPdfEngine:
             if self._closed:
                 raise PdfEngineClosed(f"The {self._backend.name} engine is closed")
             executor = self._executors[slot]
-            if executor is None or getattr(executor, "_broken", False):
+            limit = self._settings.max_tasks_per_child
+            # The child is replaced here once it has run its chunks, not by
+            # ProcessPoolExecutor(max_tasks_per_child=...): that spawns the next
+            # child on the executor's own thread, which dies without marking the
+            # executor broken when the spawn fails. Here the failure raises.
+            spent = limit is not None and limit > 0 and self._submitted[slot] >= limit
+            if executor is None or getattr(executor, "_broken", False) or spent:
                 executor = self._replace_executor(slot)
-            return executor.submit(self._backend.child_convert, file_path, *args)
+            try:
+                submitted = executor.submit(self._backend.child_convert, file_path, *args)
+            except Exception:
+                # submit() queues the chunk before it starts the child: a child
+                # that can't start leaves it queued for whichever child starts
+                # next. A fresh executor drops it.
+                self._kill_slot(slot)
+                raise
+            self._submitted[slot] += 1
+            return submitted
 
     def _recycle_later(self, slot: int) -> None:
         task = asyncio.get_running_loop().create_task(self._recycle(slot))
@@ -370,6 +390,7 @@ class LocalPdfEngine:
             self._failed_rebuilds.add(slot)
             raise
         self._executors[slot] = executor
+        self._submitted[slot] = 0
         self._failed_rebuilds.discard(slot)
         return executor
 
@@ -379,7 +400,6 @@ class LocalPdfEngine:
             initializer=self._backend.child_init,
             initargs=(self._prepared, self._settings.memory_limit_mb, os.getpid()),
             mp_context=mp.get_context("spawn"),
-            max_tasks_per_child=self._settings.max_tasks_per_child,
         )
 
     def _kill_slot(self, slot: int) -> None:

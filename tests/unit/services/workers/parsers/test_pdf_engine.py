@@ -261,6 +261,23 @@ async def test_a_caller_cancelled_while_the_backend_loads_leaves_one_load(engine
     assert len(loads) == 1
 
 
+async def test_a_conversion_waiting_on_the_first_start_stops_when_the_engine_closes(tmp_path):
+    loading = threading.Event()
+
+    def prepare():
+        loading.set()
+        time.sleep(1)
+        return {}
+
+    engine = _engine(prepare=prepare)
+    task = asyncio.create_task(engine.convert(_Pdf(tmp_path, "a").path))
+    await _until(loading.is_set)
+    await engine.close(grace=0)
+
+    with pytest.raises(PdfEngineClosed):
+        await task
+
+
 # ── Retries ──────────────────────────────────────────────────────────
 
 
@@ -408,6 +425,42 @@ async def test_close_gives_its_grace_to_a_chunk_still_being_submitted(tmp_path):
     await closing[0]
 
     assert (await task)[0] == "p0-4"
+
+
+async def test_a_child_is_replaced_by_the_engine_after_its_chunks(engines, tmp_path):
+    engine = engines(slots=1, max_tasks_per_child=2)
+    pdfs = [_Pdf(tmp_path, name) for name in ("a", "b", "c")]
+    for pdf in pdfs:
+        await engine.convert(pdf.path)
+
+    first, second, third = (pdf.calls()[0]["pid"] for pdf in pdfs)
+    assert first == second != third
+    assert _dead(first)
+
+
+async def test_a_submit_that_raises_retires_its_executor(engines, tmp_path):
+    engine = engines(slots=1)
+    made = []
+    new_executor = engine._new_executor
+
+    def tracked():
+        executor = new_executor()
+        if not made:
+
+            def refuse(*args, **kwargs):
+                raise OSError("no process slot left")
+
+            executor.submit = refuse
+        made.append(executor)
+        return executor
+
+    engine._new_executor = tracked
+    with pytest.raises(OSError):
+        await engine.convert(_Pdf(tmp_path, "refused").path)
+
+    # The chunk it may have queued is gone with it: the next one gets a new executor.
+    assert (await engine.convert(_Pdf(tmp_path, "next").path))[0] == "p0-4"
+    assert len(made) == 2
 
 
 def test_building_the_engine_starts_no_child():
