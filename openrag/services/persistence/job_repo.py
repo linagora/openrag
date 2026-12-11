@@ -145,6 +145,26 @@ def _dependency_delay(waited_seconds: float) -> float:
     return min(max(30.0, waited_seconds), 600.0) * random.uniform(0.8, 1.2)
 
 
+# A cleanup record's key nobody uses: no unfinished queue job reads it, no
+# catalog row was indexed by a queue job that had it, names it as its
+# ``object_key``, or has it as its ``source`` under the data directory.
+_UPLOAD_UNREFERENCED = """
+    NOT EXISTS (
+        SELECT 1 FROM jobs j
+         WHERE j.object_key = {key} AND j.lane IS NOT NULL AND j.status IN ('QUEUED', 'SERIALIZING')
+    )
+    AND NOT EXISTS (
+        SELECT 1 FROM jobs indexer
+          JOIN files ON files.partition_name = indexer.partition
+                    AND files.file_id = indexer.file_id
+                    AND files.indexed_by_job = indexer.id
+         WHERE indexer.object_key = {key} AND indexer.lane IS NOT NULL
+    )
+    AND NOT EXISTS (SELECT 1 FROM files WHERE file_metadata ->> 'object_key' = {key})
+    AND NOT EXISTS (SELECT 1 FROM files WHERE file_metadata ->> 'source' = {prefix}::text || {key})
+"""
+
+
 class PgJobRepository(JobRepository):
     """Store one row per indexing task, keyed by task id."""
 
@@ -1484,12 +1504,20 @@ class PgJobRepository(JobRepository):
             located = await self._lock_queue_file(connection, job_id, lock_creation=True)
             if located is None:
                 return "unknown"
+            # The job of the file just locked: purged by retention between the
+            # two reads and its id reused for another file, it is another
+            # upload, and this one is gone.
             row = await connection.fetchrow(
-                "SELECT status, cancel_requested FROM jobs WHERE id = $1 FOR UPDATE",
+                """
+                SELECT status, cancel_requested FROM jobs
+                 WHERE id = $1 AND partition = $2 AND file_id IS NOT DISTINCT FROM $3
+                   FOR UPDATE
+                """,
                 job_id,
+                located["partition"],
+                located["file_id"],
             )
             if row is None:
-                # Purged by retention between the two reads.
                 return "unknown"
             status = row["status"]
             if status in _TERMINAL_STATUSES:
@@ -2634,49 +2662,57 @@ class PgJobRepository(JobRepository):
         sweep never deletes one, only drops its record, and a record kept
         would refuse every later job of that key.
         """
-        rows = await self.pool.fetch(
-            """
-            WITH due AS (
-                SELECT cleanup.job_id
-                  FROM queue_superseded_uploads cleanup
-                 WHERE cleanup.retry_at <= clock_timestamp()
-                   AND NOT EXISTS (
-                       SELECT 1 FROM jobs j
-                        WHERE j.object_key = cleanup.object_key AND j.lane IS NOT NULL
-                          AND j.status IN ('QUEUED', 'SERIALIZING')
-                   )
-                   AND NOT EXISTS (
-                       SELECT 1 FROM jobs indexer
-                         JOIN files ON files.partition_name = indexer.partition
-                                   AND files.file_id = indexer.file_id
-                                   AND files.indexed_by_job = indexer.id
-                        WHERE indexer.object_key = cleanup.object_key AND indexer.lane IS NOT NULL
-                   )
-                   AND NOT EXISTS (
-                       SELECT 1 FROM files
-                        WHERE file_metadata ->> 'object_key' = cleanup.object_key
-                   )
-                   AND NOT EXISTS (
-                       SELECT 1 FROM files
-                        WHERE file_metadata ->> 'source' = $2::text || cleanup.object_key
-                   )
-                   -- Not while an enqueue of the key holds its lock: that job
-                   -- isn't visible yet. A later enqueue of the key finds the
-                   -- record and is refused. A cancel can record a key without
-                   -- taking its lock (cancel_queue_jobs_on).
-                   AND pg_try_advisory_xact_lock(hashtextextended('indexing-upload-key:' || cleanup.object_key, 0))
-                 ORDER BY cleanup.retry_at, cleanup.job_id
-                 LIMIT $1 FOR UPDATE OF cleanup SKIP LOCKED
+        # READ COMMITTED: each statement below reads what was committed when
+        # it started. The keys' locks come first, then the references are read
+        # again: an enqueue of a key that held its lock when the first
+        # statement began has committed by the second, which sees its job. One
+        # statement can't do both, its snapshot predating its own lock.
+        async with self.pool.acquire() as connection, connection.transaction(isolation="read_committed"):
+            locked = await self._lock_due_uploads(connection, limit, source_prefix)
+            if not locked:
+                return []
+            unreferenced = await connection.fetch(
+                f"""
+                SELECT candidate.job_id
+                  FROM unnest($1::text[], $2::text[]) AS candidate(job_id, object_key)
+                 WHERE {_UPLOAD_UNREFERENCED.format(key="candidate.object_key", prefix="$3")}
+                """,
+                [row["job_id"] for row in locked],
+                [row["object_key"] for row in locked],
+                source_prefix,
             )
-            UPDATE queue_superseded_uploads cleanup
-               SET retry_at = clock_timestamp() + interval '2 minutes'
-              FROM due WHERE cleanup.job_id = due.job_id
-            RETURNING cleanup.job_id, cleanup.object_key, cleanup.retry_at
+            if not unreferenced:
+                return []
+            rows = await connection.fetch(
+                """
+                UPDATE queue_superseded_uploads
+                   SET retry_at = clock_timestamp() + interval '2 minutes'
+                 WHERE job_id = ANY($1::text[])
+                RETURNING job_id, object_key, retry_at
+                """,
+                [row["job_id"] for row in unreferenced],
+            )
+        return [(row["job_id"], row["object_key"], row["retry_at"]) for row in rows]
+
+    @staticmethod
+    async def _lock_due_uploads(connection: asyncpg.Connection, limit: int, source_prefix: str) -> list[asyncpg.Record]:
+        """The due records nothing references yet, with their keys' locks, skipping a busy key or record."""
+        return await connection.fetch(
+            f"""
+            SELECT cleanup.job_id, cleanup.object_key
+              FROM queue_superseded_uploads cleanup
+             WHERE cleanup.retry_at <= clock_timestamp()
+               AND {_UPLOAD_UNREFERENCED.format(key="cleanup.object_key", prefix="$2")}
+               -- Not while an enqueue of the key holds its lock: a later
+               -- enqueue finds the record and is refused. A delete's cancel
+               -- records keys without their locks (cancel_queue_jobs_on).
+               AND pg_try_advisory_xact_lock(hashtextextended('indexing-upload-key:' || cleanup.object_key, 0))
+             ORDER BY cleanup.retry_at, cleanup.job_id
+             LIMIT $1 FOR UPDATE OF cleanup SKIP LOCKED
             """,
             limit,
             source_prefix,
         )
-        return [(row["job_id"], row["object_key"], row["retry_at"]) for row in rows]
 
     async def complete_superseded_upload(self, *, job_id: str, lease: datetime) -> None:
         await self.pool.execute(

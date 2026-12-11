@@ -14,7 +14,7 @@ import services.persistence.job_repo as job_repo_module
 from core.models.catalog import DocumentStatus, FileFenceKind, IndexationJob
 from core.utils.exceptions import ConflictError, FileFenceLostError
 from cryptography.fernet import Fernet
-from services.persistence.user_repo import PgUserRepository
+from services.persistence.job_repo import PgJobRepository
 
 from .test_file_fences import _wait_until_blocked_by
 from .test_file_quota_reservations import _create_user, _reservations
@@ -45,6 +45,15 @@ async def submission(postgres_store):
 @pytest.fixture
 def callback_key(monkeypatch):
     monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
+
+
+async def _abandon(*tasks) -> None:
+    """A failed concurrency test's tasks, cancelled and awaited: none keeps a session past the test."""
+    pending = [task for task in tasks if task is not None]
+    for task in pending:
+        if not task.done():
+            task.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
 
 
 async def _upload_cleanups(store) -> dict[str, str]:
@@ -370,6 +379,26 @@ async def test_cancel_of_a_job_purged_between_its_reads_is_unknown(postgres_stor
     assert await repository.cancel_job(job.id) == "unknown"
 
 
+async def test_cancel_of_a_job_whose_id_was_reused_meanwhile_leaves_the_new_upload(
+    postgres_store, submission, monkeypatch
+):
+    """Purged between the two reads and its id reused for another file: that upload isn't the one cancelled."""
+    job = await _enqueue(postgres_store, submission)
+    repository = postgres_store.job_repo
+    lock = repository._lock_queue_file
+
+    async def lock_then_reuse(connection, job_id, **kwargs):
+        located = await lock(connection, job_id, **kwargs)
+        await postgres_store.pool.execute(
+            "UPDATE jobs SET file_id = 'another-file', object_key = 'uploads/another' WHERE id = $1", job_id
+        )
+        return located
+
+    monkeypatch.setattr(repository, "_lock_queue_file", lock_then_reuse)
+    assert await repository.cancel_job(job.id) == "unknown"
+    assert (await _row(postgres_store, job.id))["status"] == "QUEUED"
+
+
 async def test_a_delete_cancels_a_replace_enqueued_while_it_starts(postgres_store, submission, monkeypatch):
     """R5, R18: a replace of an unfenced file, mid-enqueue, is cancelled with the file, not left queued."""
     first = await _enqueue(postgres_store, submission)
@@ -408,6 +437,10 @@ async def test_a_delete_cancels_a_replace_enqueued_while_it_starts(postgres_stor
         )
         # Waits in the database, on the enqueue's creation lock.
         await _wait_until_blocked_by(postgres_store, enqueue_connection)
+    except BaseException:
+        resume.set()
+        await _abandon(enqueue, delete)
+        raise
     finally:
         resume.set()
     await asyncio.wait_for(enqueue, timeout=5)
@@ -442,6 +475,10 @@ async def test_an_enqueue_into_the_partition_waits_for_its_cancel(postgres_store
         enqueue = asyncio.create_task(_enqueue(postgres_store, submission, 2))
         await _wait_until_blocked_by(postgres_store, batch_connection)
         assert not enqueue.done()
+    except BaseException:
+        resume.set()
+        await _abandon(cancel, enqueue)
+        raise
     finally:
         resume.set()
 
@@ -455,16 +492,19 @@ async def test_an_enqueue_into_the_partition_waits_for_its_cancel(postgres_store
 async def test_a_partition_cancel_is_all_or_nothing(postgres_store, submission, monkeypatch):
     first = await _enqueue(postgres_store, submission, 1)
     second = await _enqueue(postgres_store, submission, 2)
+    cancel_jobs = job_repo_module.cancel_queue_jobs_on
 
-    async def slots_down(*args, **kwargs):
-        raise RuntimeError("slot release failed")
+    async def cancel_then_fail(*args, **kwargs):
+        await cancel_jobs(*args, **kwargs)
+        raise RuntimeError("failed after the cancel")
 
-    monkeypatch.setattr(PgUserRepository, "_release_locked", staticmethod(slots_down))
-    with pytest.raises(RuntimeError, match="slot release failed"):
+    monkeypatch.setattr(job_repo_module, "cancel_queue_jobs_on", cancel_then_fail)
+    with pytest.raises(RuntimeError, match="failed after the cancel"):
         await postgres_store.job_repo.cancel_partition_jobs(PARTITION)
 
     for job in (first, second):
         assert (await _row(postgres_store, job.id))["status"] == "QUEUED"
+    assert await _reservations(postgres_store, submission.user_id) == 2
 
 
 async def test_a_partition_cancel_takes_the_same_locks_whatever_its_size(postgres_store, submission):
@@ -544,6 +584,10 @@ async def test_a_cancel_waits_for_a_replace_enqueue_of_its_unfenced_file(postgre
         await asyncio.wait_for(locked.wait(), timeout=5)
         cancel = asyncio.create_task(postgres_store.job_repo.cancel_job("waiting"))
         await _wait_until_blocked_by(postgres_store, enqueue_connection)
+    except BaseException:
+        resume.set()
+        await _abandon(enqueue, cancel)
+        raise
     finally:
         resume.set()
 
@@ -702,6 +746,10 @@ async def test_a_partition_recreated_while_a_job_joined_the_deleted_one_does_not
         await asyncio.wait_for(counted.wait(), timeout=5)
         stale = await _enqueue(postgres_store, submission)
         await postgres_store.pool.execute("DELETE FROM partitions WHERE partition = $1", PARTITION)
+    except BaseException:
+        resume.set()
+        await _abandon(recreate)
+        raise
     finally:
         resume.set()
     await asyncio.wait_for(recreate, timeout=5)
@@ -846,6 +894,10 @@ async def test_a_file_delete_cancels_a_replace_enqueued_while_it_starts(postgres
         await asyncio.wait_for(acquired.wait(), timeout=5)
         delete = asyncio.create_task(postgres_store.document_repo.remove_file_from_partition(first.file_id, PARTITION))
         await _wait_until_blocked_by(postgres_store, enqueue_connection)
+    except BaseException:
+        resume.set()
+        await _abandon(enqueue, delete)
+        raise
     finally:
         resume.set()
     await asyncio.wait_for(enqueue, timeout=5)
@@ -878,3 +930,78 @@ async def test_a_workspace_cleanup_that_declines_to_delete_leaves_the_files_jobs
     assert (row["status"], row["error_code"]) == ("QUEUED", None)
     assert await _reservations(postgres_store, replace.user_id) == reserved
     assert await _upload_cleanups(postgres_store) == {}
+
+
+async def test_the_upload_cleanup_reads_references_again_once_it_holds_the_keys(
+    postgres_store, submission, monkeypatch
+):
+    """A job of the key committed after the claim began, before it took the key's lock: the claim's first
+    snapshot can't see it, so the references are read again, under the lock."""
+    job = await _enqueue(postgres_store, submission)
+    assert await postgres_store.job_repo.cancel_job(job.id) == "cancelled"
+    lock_due = PgJobRepository._lock_due_uploads
+
+    async def lock_then_a_job_of_the_key_commits(connection, limit, source_prefix):
+        locked = await lock_due(connection, limit, source_prefix)
+        await postgres_store.pool.execute(
+            """
+            INSERT INTO jobs (id, status, partition, file_id, lane, object_key)
+            VALUES ('reader', 'QUEUED', $1, 'other-file', 'cpu', $2)
+            """,
+            PARTITION,
+            job.object_key,
+        )
+        return locked
+
+    monkeypatch.setattr(PgJobRepository, "_lock_due_uploads", staticmethod(lock_then_a_job_of_the_key_commits))
+
+    assert await postgres_store.job_repo.claim_superseded_uploads(limit=10, source_prefix="/data/") == []
+
+
+async def test_a_file_delete_waits_for_an_account_delete_on_the_users_row_before_any_job_row(
+    postgres_store, submission
+):
+    """The users of the slots before the job rows, as an enqueue: an account delete holds its user's row, then
+    sets its jobs' user_id to NULL, and the file delete doesn't deadlock with it."""
+    queued = await _enqueue(postgres_store, submission)
+    assert await _reservations(postgres_store, queued.user_id) == 1
+
+    async with postgres_store.pool.acquire() as account_delete:
+        transaction = account_delete.transaction()
+        await transaction.start()
+        delete = None
+        try:
+            await account_delete.execute("SELECT 1 FROM users WHERE id = $1 FOR UPDATE", queued.user_id)
+            delete = asyncio.create_task(
+                postgres_store.document_repo.remove_file_from_partition(queued.file_id, PARTITION)
+            )
+            await _wait_until_blocked_by(postgres_store, account_delete)
+            await asyncio.wait_for(
+                account_delete.execute("UPDATE jobs SET user_id = NULL WHERE user_id = $1", queued.user_id), timeout=5
+            )
+            await transaction.commit()
+        except BaseException:
+            await transaction.rollback()
+            await _abandon(delete)
+            raise
+
+    await asyncio.wait_for(delete, timeout=5)
+    row = await _row(postgres_store, queued.id)
+    assert (row["status"], row["error_code"]) == ("CANCELLED", "deleted")
+
+
+async def test_a_partition_cancel_gives_each_user_back_their_own_slots(postgres_store, submission):
+    other_user = await _create_user(postgres_store, file_quota=50)
+    for index in range(1, 3):
+        await _enqueue(postgres_store, submission, index)
+        await _enqueue(postgres_store, submission, f"other-{index}", user_id=other_user)
+    counts = {
+        user: await postgres_store.pool.fetchval("SELECT file_count FROM users WHERE id = $1", user)
+        for user in (submission.user_id, other_user)
+    }
+
+    assert await postgres_store.job_repo.cancel_partition_jobs(PARTITION) == 4
+
+    for user, before in counts.items():
+        assert await _reservations(postgres_store, user) == 0
+        assert await postgres_store.pool.fetchval("SELECT file_count FROM users WHERE id = $1", user) == before - 2
