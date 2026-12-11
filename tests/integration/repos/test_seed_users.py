@@ -10,6 +10,7 @@ import pytest
 import pytest_asyncio
 from core.config.auth import SeedUserConfig
 from core.models.user import OIDCSession, User
+from core.utils.exceptions import PostgresError
 from loguru import logger
 from services.auth.session_tokens import hash_session_token
 from services.orchestrators.auth_service import AuthService, OIDCFlowError
@@ -526,8 +527,11 @@ class TestRemoval:
             raise asyncpg.exceptions.LockNotAvailableError("lock timeout")
 
         monkeypatch.setattr(repo, "_apply_seed_user", timeout)
-        with pytest.raises(asyncpg.exceptions.LockNotAvailableError):
+        # Translated by the repository (3b's adapter audit): a lock timeout is
+        # a transient PostgresError, the driver's error kept as its cause.
+        with pytest.raises(PostgresError) as raised:
             await repo.ensure_seed_users(seeds[1:], env={"SVC_B_TOKEN": TOKEN_A2})
+        assert isinstance(raised.value.__cause__, asyncpg.exceptions.LockNotAvailableError)
 
         assert await auth.get_user_by_token_for_request(TOKEN_A) is None
         assert (await _row(postgres_store, "svc-a"))["is_admin"] is False

@@ -476,7 +476,23 @@ class PostgresError(StorageError):
     """Postgres-specific failures."""
 
     def __init__(self, message: str, **kwargs):
-        super().__init__(message, code="POSTGRES_ERROR", **kwargs)
+        kwargs.setdefault("code", "POSTGRES_ERROR")
+        super().__init__(message, **kwargs)
+
+
+class PostgresUnavailableError(PostgresError):
+    """Postgres can't be reached, or dropped the session (IDX_03B_SPEC section 6).
+
+    A dependency outage, not the request's fault: a 503, so every handler of a
+    Postgres error still catches it and the status rule classifies it. Raised
+    by the repositories' translation of the driver's connection errors
+    (``services/persistence/errors.py``).
+    """
+
+    def __init__(self, message: str, **kwargs):
+        kwargs.setdefault("status_code", 503)
+        kwargs.setdefault("code", "POSTGRES_UNAVAILABLE")
+        super().__init__(message, **kwargs)
 
 
 class ObjectStoreError(StorageError):
@@ -605,6 +621,20 @@ class VDBFileIDAlreadyExistsError(VDBError):
 class VDBDeleteError(VDBError):
     def __init__(self, message: str, status_code: int = 422, **kwargs):
         super().__init__(message, code="VDB_DELETE_ERROR", status_code=status_code, **kwargs)
+
+
+class VDBDeleteUnavailableError(VDBDeleteError):
+    """A Milvus delete that is itself fine, refused or timed out (IDX_03B_SPEC section 6).
+
+    As :class:`VDBUnavailableError` is for a write: the rate limit, pymilvus
+    running out of time retrying, or the server not answering within the call's
+    deadline. A ``VDBDeleteError``, so every handler of a failed delete still
+    catches it; ``classify_failure`` sees a dependency outage.
+    """
+
+    def __init__(self, message: str, **kwargs):
+        kwargs.pop("status_code", None)
+        VDBError.__init__(self, message, code="VDB_UNAVAILABLE", status_code=503, **kwargs)
 
 
 class VDBSearchError(VDBError):

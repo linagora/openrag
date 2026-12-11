@@ -46,6 +46,7 @@ from core.utils.exceptions import (
 )
 from core.utils.logging import get_logger
 from core.utils.object_keys import absolute_source
+from services.persistence.errors import translates_postgres_errors
 from services.persistence.file_count import decrement_file_counts
 from services.persistence.queue_cancel import cancel_file_queue_jobs_on
 from services.persistence.schema import KEYLESS_RELATIVE_SOURCE
@@ -214,6 +215,7 @@ async def fetch_partition_originals(
     return [{"object_key": row["object_key"], "source": row["source"]} for row in rows]
 
 
+@translates_postgres_errors
 class PgDocumentRepository(DocumentRepository):
     """asyncpg-backed implementation of :class:`DocumentRepository`."""
 

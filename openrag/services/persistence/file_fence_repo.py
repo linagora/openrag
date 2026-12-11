@@ -8,6 +8,7 @@ from typing import Any
 import asyncpg
 from core.models.catalog import TERMINAL_TASK_STATES, FileFence, FileFenceKind
 from core.ports.file_fence_repo import FileFenceRepository
+from services.persistence.errors import translates_postgres_errors
 
 _TERMINAL_JOB_STATUSES = sorted(state.value for state in TERMINAL_TASK_STATES)
 
@@ -103,6 +104,7 @@ _ACQUIRE_ATTEMPTS = 5
 _CREATION_LOCK_KEY = "hashtextextended(json_build_array($1::text, $2::text)::text, 876326915)"
 
 
+@translates_postgres_errors
 class PgFileFenceRepository(FileFenceRepository):
     def __init__(self, pool_getter: Callable[[], asyncpg.Pool]) -> None:
         self._pool_getter = pool_getter

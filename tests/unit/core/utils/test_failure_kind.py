@@ -24,10 +24,13 @@ from core.utils.exceptions import (
     PartitionNotFoundError,
     PipelineError,
     PostgresError,
+    PostgresUnavailableError,
     QuotaExceededError,
     ServiceUnavailableError,
     ValidationError,
     VDBConnectionError,
+    VDBDeleteError,
+    VDBDeleteUnavailableError,
     VDBInsertError,
     VDBUnavailableError,
     WorkerUnavailableError,
@@ -37,6 +40,7 @@ from core.utils.failure_kind import RETRYABLE_STATUS_CODES, Failure, classify_fa
 DEPENDENCY = Failure("dependency", "dependency_unavailable", retryable=True)
 UNEXPECTED = Failure("fatal", "unexpected", retryable=False)
 CONTENDED_TIMEOUT = Failure("contended", "parse_timeout", retryable=False)
+TRANSIENT = Failure("retryable", "transient", retryable=True)
 
 
 def _fatal(code: str) -> Failure:
@@ -76,9 +80,14 @@ def _raised_from(outer: BaseException, cause: BaseException) -> BaseException:
         (OSError(errno.EHOSTUNREACH, "No route to host"), DEPENDENCY),
         (_raised_from(PostgresError("query failed"), ConnectionRefusedError()), DEPENDENCY),
         (_raised_from(PostgresError("query failed"), socket.gaierror(-2, "Name or service not known")), DEPENDENCY),
-        # A Postgres failure that is not a lost connection says nothing of a
-        # retry: "transient" comes with 3b's adapter audit and its docs.
-        (PostgresError("could not serialize access"), _fatal("unexpected")),
+        # 3b's adapter audit: a transaction Postgres rolled back is transient,
+        # a server it can't reach an outage.
+        (PostgresError("could not serialize access"), TRANSIENT),
+        (PostgresUnavailableError("connection was closed"), DEPENDENCY),
+        (_raised_from(RuntimeError("ray wrapper"), PostgresError("deadlock detected")), TRANSIENT),
+        # Milvus refusing or timing out a delete is an outage too.
+        (VDBDeleteUnavailableError("delete deadline"), DEPENDENCY),
+        (VDBDeleteError("bad filter"), UNEXPECTED),
         # Not retryable.
         # A whole-file deadline counts slot waits: contended (P6). The public
         # answer is still parse_timeout, not retryable.

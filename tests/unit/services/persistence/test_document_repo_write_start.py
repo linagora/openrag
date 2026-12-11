@@ -6,7 +6,7 @@ import socket
 
 import asyncpg
 import pytest
-from core.utils.exceptions import CatalogWriteNotStartedError
+from core.utils.exceptions import CatalogWriteNotStartedError, PostgresUnavailableError
 from services.persistence.document_repo import PgDocumentRepository
 
 
@@ -129,10 +129,15 @@ async def test_a_write_that_fails_once_begun_raises_its_own_error(where) -> None
     )
     pool = _Pool(conn, release_error=error if where == "release" else None)
 
-    with pytest.raises(type(error)) as raised:
+    # A dropped session is translated by the repository (the adapter audit),
+    # with the driver's error as its cause; a constraint error goes through.
+    # Either way it is not marked as a write that never began.
+    expected = type(error) if where == "statement" else PostgresUnavailableError
+    with pytest.raises(expected) as raised:
         await _add(pool)
 
-    assert raised.value is error
+    assert (raised.value if where == "statement" else raised.value.__cause__) is error
+    assert not isinstance(raised.value, CatalogWriteNotStartedError)
     assert any(query.startswith("INSERT INTO files") for query in conn.statements)
     # The transaction was left with the statement's error: rolled back.
     assert conn.transaction_context.left_with is (error if where == "statement" else None)

@@ -46,6 +46,7 @@ from core.models.user import ApiKey, FileSlotGrant, PartitionRole, User, UserPar
 from core.ports.user_repo import UserRepository
 from core.utils.exceptions import ConflictError
 from core.utils.logging import get_logger
+from services.persistence.errors import translates_postgres_errors
 
 logger = get_logger()
 
@@ -165,6 +166,7 @@ async def _raise_if_present(conn: asyncpg.Connection, table: str, where: str, *a
         raise SlotReleaseBusyError(f"{table} row held by another transaction")
 
 
+@translates_postgres_errors
 class PgUserRepository(UserRepository):
     """asyncpg-backed implementation of :class:`UserRepository`."""
 

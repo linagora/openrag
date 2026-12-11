@@ -346,7 +346,7 @@ async def check_user_file_quota(
     try:
         grant = await auth_service.reserve_file_slot(user_id, reservation_id, default_quota=default_file_quota)
     except OpenRAGError as exc:
-        logger.bind(user_id=user_id).info("Upload rejected: file quota exceeded")
+        logger.bind(user_id=user_id, error_code=exc.code).info("Upload rejected: no file slot reserved")
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
     if grant is not FileSlotGrant.RESERVED:
         # The quota was lifted after this request authenticated.
