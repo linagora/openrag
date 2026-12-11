@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING
 from core.models.workspace import Workspace
 from core.ports.workspace_repo import WorkspaceRepository
 from services.persistence.file_count import decrement_file_counts
-from services.persistence.queue_cancel import cancel_queue_jobs_on, lock_file_for_delete_on
+from services.persistence.queue_cancel import cancel_queue_jobs_on, lock_delete_users_on, lock_file_for_delete_on
 
 CLEANUP_NONE = "NONE"
 CLEANUP_CLAIMED = "CLAIMED"
@@ -377,6 +377,10 @@ class PgWorkspaceRepository(WorkspaceRepository):
         conn = self._owned_connection(file_id, partition)
         async with conn.transaction():
             await lock_file_for_delete_on(conn, partition=partition, file_id=file_id)
+            # The uploader and the users of the file's jobs before its row:
+            # the decrement below and the cancel need them, and an account
+            # delete takes the user first.
+            await lock_delete_users_on(conn, partition=partition, file_id=file_id)
             row = await conn.fetchrow(
                 """
                     UPDATE files
