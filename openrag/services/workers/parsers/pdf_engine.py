@@ -129,7 +129,9 @@ class LocalPdfEngine:
         # loop that converts.
         self._preparing: asyncio.Task | None = None
         self._free_slots: FairSlotQueue[int] | None = None
-        self._children: set[asyncio.Future] = set()
+        # One future per chunk admitted to a slot, done when its call ends: what
+        # close gives its grace to, including a chunk still being submitted.
+        self._admitted: set[asyncio.Future] = set()
         self._recycles: set[asyncio.Task] = set()
 
     @property
@@ -192,7 +194,7 @@ class LocalPdfEngine:
     async def close(self, grace: float) -> None:
         """Convert nothing more: wait up to *grace* seconds for running chunks, then kill every child."""
         self._closed = True
-        running = set(self._children)
+        running = set(self._admitted)
         if running:
             await asyncio.wait(running, timeout=grace)
         await asyncio.get_running_loop().run_in_executor(self._threads, self._kill_every_child)
@@ -270,6 +272,10 @@ class LocalPdfEngine:
         name = self._backend.name
         slot = await self._free_slots.get(owner)
         recycle = False
+        # Registered before the closed check, with no await between them: a
+        # close either refuses this chunk or waits for it.
+        ended = asyncio.get_running_loop().create_future()
+        self._admitted.add(ended)
         try:
             if self._closed:
                 raise PdfEngineClosed(f"The {name} engine is closed")
@@ -279,8 +285,6 @@ class LocalPdfEngine:
                 self._threads, self._submit, slot, file_path, args
             )
             child = asyncio.wrap_future(submitted)
-            self._children.add(child)
-            child.add_done_callback(self._children.discard)
             # asyncio.wait never cancels the child's future: a timeout or a
             # cancelled caller leaves it to the recycle below.
             try:
@@ -316,6 +320,8 @@ class LocalPdfEngine:
                 raise PdfEngineClosed(f"The {name} engine was closed during the conversion") from exc
             raise
         finally:
+            self._admitted.discard(ended)
+            ended.set_result(None)
             if recycle:
                 self._recycle_later(slot)
             else:

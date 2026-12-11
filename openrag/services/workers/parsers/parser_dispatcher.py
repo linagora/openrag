@@ -426,9 +426,10 @@ def build_parser_dispatcher(
 ) -> ParserDispatcher:
     """Build the content-type dispatcher over the new parser stack.
 
-    ``pdf_engines`` is where Marker and Docling convert: on the Ray pools
-    (``"ray"``), or in this process (``"local"``). The process decides, not a
-    setting: an indexer actor converts on the pools.
+    ``pdf_engines`` is where PDFs convert: on the Ray pools (``"ray"``, Marker
+    and Docling), or in this process (``"local"``, Marker only until Docling has
+    a local engine). The process decides, not a setting: an indexer actor
+    converts on the pools.
     """
     return ParserDispatcher(
         config,

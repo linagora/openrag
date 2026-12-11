@@ -389,6 +389,27 @@ async def test_close_lets_a_chunk_finish_within_the_grace(tmp_path):
     assert (await task)[0] == "p0-4"
 
 
+async def test_close_gives_its_grace_to_a_chunk_still_being_submitted(tmp_path):
+    engine = _engine(slots=1)
+    quick = _Pdf(tmp_path, "quick", delay=1)
+    loop = asyncio.get_running_loop()
+    closing: list[asyncio.Task] = []
+    submit = engine._submit
+
+    def submit_then_close(*args):
+        # The child is running; close starts before the chunk is back on the loop.
+        submitted = submit(*args)
+        loop.call_soon_threadsafe(lambda: closing.append(loop.create_task(engine.close(grace=10))))
+        return submitted
+
+    engine._submit = submit_then_close
+    task = asyncio.create_task(engine.convert(quick.path))
+    await _until(lambda: closing)
+    await closing[0]
+
+    assert (await task)[0] == "p0-4"
+
+
 def test_building_the_engine_starts_no_child():
     engine = _engine()
 
