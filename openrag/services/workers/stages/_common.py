@@ -8,6 +8,7 @@ from typing import Any
 
 from core.chunking.markdown_utils import PAGE_RE
 from core.models.chunk import ChunkType
+from core.utils.exceptions import IndexingCancelledError
 from services.inference.runtime import detect_language_off_loop
 
 _CREDENTIAL_KEYS = frozenset({"credentials", "credential", "api_key", "token", "secret", "password"})
@@ -138,6 +139,12 @@ def _language_text(chunk: Any, *, captions: bool) -> str:
     for pattern in (_HTML_TAG, _IMAGE_PLACEHOLDER, _IMAGE_REF, PAGE_RE):
         text = pattern.sub(" ", text)
     return " ".join(_LANGUAGE_NOISE.sub(" ", text).split())
+
+
+def raise_if_stop_requested(stop_requested: Callable[[], bool] | None, stage: str) -> None:
+    """Raise ``IndexingCancelledError`` before ``stage`` once ``stop_requested`` answers True."""
+    if stop_requested is not None and stop_requested():
+        raise IndexingCancelledError(stage)
 
 
 def scrub_credentials(row: MutableMapping[str, Any]) -> None:

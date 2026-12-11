@@ -799,3 +799,28 @@ async def test_exhausted_parse_budget_stops_before_reading(setup_pipeline):
     assert events == []
     parse_events = [event for event in observed if event is not None and event.stage_id == "parse"]
     assert [event.status for event in parse_events] == [StageEventStatus.STARTED, StageEventStatus.FAILED]
+
+
+@pytest.mark.parametrize("file_format", ["csv", "xlsx"])
+async def test_a_stop_requested_between_batches_removes_the_attempts_chunks(setup_pipeline, file_format):
+    """A queue job's cancel stops a tabular file before its next batch, and its stored batches go."""
+    from core.utils.exceptions import IndexingCancelledError
+
+    pipeline, row, _ = setup_pipeline
+    if file_format == "xlsx":
+        pipeline = _use_workbook(pipeline, row)
+    row["attempt"] = 2
+    store = pipeline.vector_store
+
+    with pytest.raises(IndexingCancelledError):
+        await pipeline.run(row, stop_requested=lambda: bool(store.calls))
+
+    assert len(store.calls) == 1
+    assert store.deleted_filters == [
+        {
+            "partition": "customers",
+            "file_id": "csv-file",
+            INDEXING_TASK_ID_METADATA_KEY: "current-attempt",
+            INDEXING_ATTEMPT_METADATA_KEY: 2,
+        }
+    ]

@@ -210,6 +210,7 @@ class IndexerWorker:
         before_success: Callable[[], Awaitable[None]] | None = None,
         attempt: int | None = None,
         lease_owner: str | None = None,
+        stop_requested: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """Run one file through the indexing pipeline.
 
@@ -241,6 +242,10 @@ class IndexerWorker:
         attempt would release its successor's, and a retried job keeps it.
         Settling or failing the attempt releases it, under the token, in the
         same transaction, still before the callback.
+
+        *stop_requested* is asked before each pipeline stage: once it answers
+        True, the run fails with ``IndexingCancelledError``, the failure path
+        removes what it stored, and the task state records the cancel.
         """
         file_id = metadata.get("file_id", "")
         task = TaskRef(
@@ -310,7 +315,7 @@ class IndexerWorker:
             if resolved_prompts:
                 row.update(resolved_prompts)
             if isinstance(self._pipeline, IndexingPipeline):
-                row = await self._pipeline.run(row, stage_tracker=stage_tracker)
+                row = await self._pipeline.run(row, stage_tracker=stage_tracker, stop_requested=stop_requested)
             else:
                 row = await self._pipeline.run(row)
             await _release_local_upload(local_upload, log)
