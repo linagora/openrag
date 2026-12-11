@@ -18,7 +18,12 @@ from api.dependencies.files import validate_file_format, validate_file_id, valid
 from api.error_handlers import register_error_handlers
 from api.routers.admin.indexing import router as indexer_router
 from core.utils import object_keys
-from core.utils.exceptions import ConflictError, ObjectStoreError, mark_indexing_worker_may_be_running
+from core.utils.exceptions import (
+    ConflictError,
+    ObjectStoreError,
+    ObjectStoreUnavailableError,
+    mark_indexing_worker_may_be_running,
+)
 from di.providers import get_auth_service, get_config, get_indexing_service, get_job_service, get_upload_store
 from fastapi import FastAPI, UploadFile
 from services.orchestrators.auth_service import AuthService
@@ -401,6 +406,25 @@ async def test_put_file_store_failure_returns_safe_error(tmp_path, monkeypatch, 
     assert resp.status_code == 500
     assert resp.json() == {"detail": "Failed to save uploaded file."}
     assert "private path" not in resp.text and "originals" not in resp.text
+    assert service.dispatched is False
+
+
+@pytest.mark.asyncio
+async def test_a_store_outage_on_upload_is_503(tmp_path, monkeypatch):
+    async def unavailable(*_args, **_kwargs):
+        raise ObjectStoreUnavailableError("Object store unavailable for 'originals/x': SlowDown.")
+
+    monkeypatch.setattr("api.routers.admin.indexing.store_upload", unavailable)
+    service = _ExistingFileService()
+    app = _build_app(tmp_path, monkeypatch, content=b"replacement", service=service)
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        resp = await client.put("/indexer/partition/p1/file/f1", data={"_": "1"})
+
+    # An outage, not a failed file: the client may try again.
+    assert resp.status_code == 503
+    assert "originals" not in resp.text
     assert service.dispatched is False
 
 

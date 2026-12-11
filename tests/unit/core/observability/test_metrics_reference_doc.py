@@ -15,7 +15,9 @@ from core.observability import metric_specs as specs
 
 _DOC = Path(__file__).resolve().parents[4] / "docs/content/docs/documentation/metrics_reference.md"
 _ROW = re.compile(r"^\| `(openrag_[a-z_]+)` \| (\w+) \| ([^|]+) \|")
-_BULLET = re.compile(r"^- `(\w+)` — (.*)$")
+# ``- `label` — values``, or ``- `label` on `metric` — values`` for a label
+# name another metric uses with other values.
+_BULLET = re.compile(r"^- `(\w+)`(?: on `(openrag_\w+)`(?: and `openrag_\w+`)*)? — (.*)$")
 
 
 def _doc_lines() -> list[str]:
@@ -39,8 +41,9 @@ def _label_values() -> dict[str, set[str]]:
     for line in _doc_lines():
         match = _BULLET.match(line)
         if match:
-            current = match.group(1)
-            bullets[current] = match.group(2)
+            label, metric, text = match.groups()
+            current = f"{label} on {metric}" if metric else label
+            bullets[current] = text
         elif current is not None and line.startswith("  "):
             bullets[current] += " " + line.strip()
         else:
@@ -73,6 +76,10 @@ def test_documented_kind_and_labels_match_the_spec(spec: specs.MetricSpec) -> No
         ("kind", specs.TOKEN_KIND_VALUES),
         ("file_operation", specs.FILE_OPERATION_VALUES),
         ("holder_kind", specs.FILE_FENCE_HOLDER_KIND_VALUES),
+        ("store", specs.OBJECT_STORE_VALUES),
+        ("method", specs.OBJECT_STORE_METHOD_VALUES),
+        ("outcome on openrag_object_store_requests_total", specs.OBJECT_STORE_OUTCOME_VALUES),
+        ("direction", specs.OBJECT_STORE_DIRECTION_VALUES),
     ],
 )
 def test_documented_label_values_match_the_spec(label: str, values: tuple[str, ...]) -> None:
