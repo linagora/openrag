@@ -24,7 +24,6 @@ from typing import TYPE_CHECKING
 
 from core.models.catalog import QUEUE_CONTENT_CLAIM_TOKEN_PREFIX
 from services.persistence.file_fence_repo import PgFileFenceRepository
-from services.persistence.user_repo import PgUserRepository
 
 if TYPE_CHECKING:
     import asyncpg
@@ -44,7 +43,26 @@ async def cancel_queue_jobs_on(
     worker or the sweeper.
     """
     scope = "partition = $1 AND lane IS NOT NULL" + (" AND file_id = $2" if file_id is not None else "")
+    in_jobs = "jobs.partition = $1 AND jobs.lane IS NOT NULL" + (
+        " AND jobs.file_id = $2" if file_id is not None else ""
+    )
     args: tuple[str, ...] = (partition, file_id) if file_id is not None else (partition,)
+    # The users whose slots the queued jobs hold, by id, before any job row:
+    # an enqueue locks its users before the jobs it supersedes, and deleting
+    # a user locks its row, then its jobs' (``user_id`` is set to NULL).
+    await connection.execute(
+        f"""
+        SELECT 1 FROM users
+         WHERE id IN (
+               SELECT reservation.user_id FROM file_quota_reservations reservation
+                 JOIN jobs ON jobs.id = reservation.id
+                WHERE {in_jobs} AND jobs.status = 'QUEUED'
+         )
+         ORDER BY id
+           FOR UPDATE
+        """,
+        *args,
+    )
     # The running jobs' rows by id, the order a heartbeat locks a worker's in.
     running = await connection.fetch(
         f"SELECT id, cancel_requested FROM jobs WHERE {scope} AND status = 'SERIALIZING' ORDER BY id FOR UPDATE",
@@ -84,13 +102,20 @@ async def cancel_queue_jobs_on(
             "DELETE FROM file_content_claims WHERE claim_token = ANY($1::text[])",
             [f"{QUEUE_CONTENT_CLAIM_TOKEN_PREFIX}{job_id}" for job_id in ids],
         )
-        owners = [
-            row["user_id"]
-            for row in await connection.fetch(
-                "SELECT DISTINCT user_id FROM file_quota_reservations WHERE id = ANY($1::text[])", ids
-            )
-        ]
-        await PgUserRepository._release_locked(connection, owners, "id = ANY($1::text[])", ids)
+        # Their slots, in one statement whatever the number of users: the
+        # users' rows are locked above, and only the reservations this deletes
+        # are given back.
+        await connection.execute(
+            """
+            WITH released AS (
+                DELETE FROM file_quota_reservations WHERE id = ANY($1::text[]) RETURNING user_id
+            ),
+            counted AS (SELECT user_id, count(*)::integer AS slots FROM released GROUP BY user_id)
+            UPDATE users SET file_count = GREATEST(users.file_count - counted.slots, 0)
+              FROM counted WHERE users.id = counted.user_id
+            """,
+            ids,
+        )
         keyed = [(row["id"], row["object_key"]) for row in ended if row["object_key"] is not None]
         if keyed:
             await connection.execute(
