@@ -379,6 +379,8 @@ Where uploaded files are kept: on the filesystem under `DATA_DIR` (the default),
 
 The credentials need `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:ListBucket` (the orphan script lists the bucket, and a missing object is told apart from a forbidden one), `s3:AbortMultipartUpload` (a failed upload removes its parts) and, for a copy, `s3:GetObject` on the source. Set two lifecycle rules on the bucket: abort incomplete multipart uploads after a day (an upload whose process died before it could abort leaves parts that are billed and never listed), and expire `tmp/` after a few days as a safety net. Don't expire `uploads/`: with `SAVE_UPLOADED_FILES=false` a queued job reads its upload there until it settles, however long the workers are down; `scripts/find_orphan_originals.py` lists the ones no file references.
 
+On Docker Compose, `infra/compose/s3.docker-compose.yaml` sets these, with a bucket on the stack's own SILO by default; on Kubernetes, the chart's `uploadStore` values do ([Uploaded files in a bucket](/openrag/documentation/kubernetes/#uploaded-files-in-a-bucket)). An install that already holds files copies them into the bucket with `scripts/migrate_uploads_to_s3.py` before it switches ([upgrade notes](/openrag/documentation/upgrading/#moving-uploaded-files-to-a-bucket)). Back up the bucket with the store's own tools (versioning, replication, `mc mirror`).
+
 ### Compose Storage Volumes
 
 The main Docker Compose stack keeps the historical host-path defaults. Set these variables when you want to move state elsewhere, including Docker named volumes.
