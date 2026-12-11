@@ -19,6 +19,7 @@ import tempfile
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Any
@@ -27,7 +28,14 @@ from unittest.mock import MagicMock
 import pytest
 from core.embeddings.embedder import Embedder
 from core.ports.catalog_store import CatalogStore
-from core.ports.object_store import ByteRange, ObjectInfo, ObjectStore, validate_metadata
+from core.ports.object_store import (
+    ByteRange,
+    ListedObject,
+    ObjectInfo,
+    ObjectStore,
+    check_listing_prefix,
+    validate_metadata,
+)
 from core.utils.exceptions import ObjectNotFoundError, ObjectStoreError
 from core.utils.object_keys import LEGACY, validate_key, validate_suffix
 from core.vector_stores.vector_store import VectorStore
@@ -161,6 +169,8 @@ class InMemoryObjectStore(ObjectStore):
     def __init__(self) -> None:
         # key -> (content, sha256, metadata)
         self.objects: dict[str, tuple[bytes, str, dict[str, str]]] = {}
+        # key -> when it was last written; a test may set it to age an object.
+        self.modified: dict[str, datetime] = {}
 
     def _get(self, key: str) -> tuple[bytes, str, dict[str, str]]:
         validate_key(key)
@@ -176,6 +186,7 @@ class InMemoryObjectStore(ObjectStore):
                 if other.startswith(f"{key}/") or key.startswith(f"{other}/"):
                     raise ObjectStoreError(f"{key!r} and {other!r} can't both hold an object.", key=key)
         self.objects[key] = (data, digest, metadata)
+        self.modified[key] = datetime.now(UTC)
 
     def _info(self, key: str) -> ObjectInfo:
         data, digest, metadata = self.objects[key]
@@ -222,6 +233,12 @@ class InMemoryObjectStore(ObjectStore):
         self._get(key)
         return self._info(key)
 
+    async def list_objects(self, prefix: str) -> AsyncIterator[ListedObject]:
+        check_listing_prefix(prefix)
+        for key, (data, _, _) in list(self.objects.items()):
+            if key.startswith(f"{prefix}/"):
+                yield ListedObject(key, len(data), self.modified[key])
+
     async def exists(self, key: str) -> bool:
         validate_key(key)
         return key in self.objects
@@ -241,7 +258,7 @@ class InMemoryObjectStore(ObjectStore):
         self._store(dst, data, digest, dict(metadata))
         return self._info(dst)
 
-    async def presign_get(self, key: str, ttl_seconds: int) -> str | None:
+    async def presign_get(self, key, ttl_seconds, *, content_type=None, content_disposition=None):
         validate_key(key)
         if ttl_seconds <= 0:
             raise ValueError("ttl_seconds must be positive.")

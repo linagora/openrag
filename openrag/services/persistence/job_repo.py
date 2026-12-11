@@ -2415,9 +2415,9 @@ class PgJobRepository(JobRepository):
         catalog row names the key as its ``object_key`` (on
         ``ix_files_object_key``), or a catalog row's ``source`` is the path
         an ``originals/`` or ``uploads/`` key names under ``source_prefix``
-        (the resolved data directory, with a trailing ``/``; ``source`` holds
-        that absolute path for an upload on ``fs``, and for a row written
-        before ``object_key`` was recorded). A ``legacy/`` key isn't matched by path: the
+        (what a row's ``source`` puts before a key: on ``fs`` the resolved
+        data directory with a trailing ``/``, since ``source`` holds the
+        upload's absolute path; on S3 nothing, since it holds the key). A ``legacy/`` key isn't matched by path: the
         sweep never deletes one, only drops its record, and a record kept
         would refuse every later job of that key.
         """

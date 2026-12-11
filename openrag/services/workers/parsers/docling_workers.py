@@ -25,7 +25,7 @@ from core.indexing.parsers.document_parser import BasePooledParser
 from core.indexing.parsers.progress import report_parser_substage
 from core.indexing.pdf_integrity import pdfium_page_count
 from core.indexing.pdf_page_cap import pdf_page_cap
-from core.models.document import Document, DocumentType, ImageBlock, ProcessedDocument, TextBlock
+from core.models.document import Document, DocumentType, ImageBlock, PooledFile, ProcessedDocument, TextBlock
 from core.utils.exceptions import InvalidDocumentError
 from core.utils.logging import get_logger
 from docling.datamodel.document import ConversionResult
@@ -57,6 +57,7 @@ from pydantic import PrivateAttr
 from ..ray_utils import call_ray_actor_with_timeout, find_cause, retry_with_backoff
 from .docling_runtime import build_converter
 from .pdf_conversion import DoclingConversion, DoclingResult
+from .pooled_input import local_path, pool_actor_name
 
 logger = get_logger()
 
@@ -316,16 +317,17 @@ class DoclingWorker:
     def __init__(self):
         self.converter = build_converter()
 
-    async def convert(self, file_path: str, page_range: tuple[int, int] | None = None) -> ConversionResult:
+    async def convert(self, file: PooledFile | str, page_range: tuple[int, int] | None = None) -> ConversionResult:
         """Convert the PDF, only pages ``page_range`` (1-based, inclusive) when given.
 
-        ``page_range`` is optional so a pool from the previous release, which
-        does not pass it, can still call a worker it created.
+        Read from the store on this actor's node, from the upload's key when
+        ``file`` carries one.
         """
-        with torch.no_grad():
-            return await asyncio.to_thread(
-                self.converter.convert, str(file_path), page_range=page_range or DEFAULT_PAGE_RANGE
-            )
+        async with local_path(file) as file_path:
+            with torch.no_grad():
+                return await asyncio.to_thread(
+                    self.converter.convert, str(file_path), page_range=page_range or DEFAULT_PAGE_RANGE
+                )
 
 
 # max_restarts mirrors MarkerPool: the detached pool supervisor must survive its
@@ -356,14 +358,16 @@ class DoclingPool:
             f"Docling pool: {self.pool_size} actors × {self.max_tasks_per_worker} slots = {total_slots} PDF concurrency"
         )
 
-    async def process_pdf(self, file_path: str) -> ConversionResult:
+    async def process_pdf(self, file_path: PooledFile | str) -> ConversionResult:
         timeout = self.config.loader.docling_timeout
         # Docling reads the PDF with pdfium: a file pdfium cannot open raises
         # ``InvalidDocumentError`` here, before a worker is taken and outside the
         # retries, since the same bytes fail the same way every time. Off the
-        # loop, which every other conversion's bookkeeping runs on.
+        # loop, which every other conversion's bookkeeping runs on. It reads this
+        # actor's own copy: the path it is handed is on the dispatcher's node.
         try:
-            total_pages = await asyncio.to_thread(pdfium_page_count, file_path)
+            async with local_path(file_path) as local:
+                total_pages = await asyncio.to_thread(pdfium_page_count, local)
         except InvalidDocumentError:
             raise
         except Exception as exc:  # noqa: BLE001 - not the file's fault; the conversion retries it
@@ -409,7 +413,7 @@ class RayDoclingConversion:
         """Look up the named ``DoclingPool`` actor; call once per dispatch.
 
         Never cached: this conversion lives as long as its indexer worker, and
-        ``POST /actors/DoclingPool/restart`` replaces the pool with a new actor,
+        ``POST /actors/DoclingPool-v2/restart`` replaces the pool with a new actor,
         so a cached handle would keep dispatching to the killed one. Store the
         result before calling a method on it: Ray's ``ActorMethod`` holds its
         handle weakly, so ``self._pool().process_pdf.remote()`` raises
@@ -420,9 +424,9 @@ class RayDoclingConversion:
         # select docling even when the global default is marker (see #569/#575).
         from services.workers.bootstrap import get_or_create_actor
 
-        return get_or_create_actor("DoclingPool", DoclingPool, lifetime="detached")
+        return get_or_create_actor(pool_actor_name("DoclingPool"), DoclingPool, lifetime="detached")
 
-    async def convert(self, file_path: str) -> list[ConversionResult]:
+    async def convert(self, file_path: PooledFile | str) -> list[ConversionResult]:
         pool = self._pool()
         try:
             # The pool converts the file in one piece: one chunk.
@@ -484,7 +488,7 @@ class DoclingLoader(BasePooledParser):
 
         report_parser_substage("parse.convert", "Converting PDF with Docling")
         async with document.as_temporary_file() as path:
-            chunks = await self._dispatch(str(path))
+            chunks = await self._dispatch(document.pooled_file(path))
 
         # Exporting each page re-walks the whole document: it can take minutes of
         # CPU on a large PDF. On the loop that starves the lease renewals of every
@@ -577,7 +581,7 @@ class DoclingLoader(BasePooledParser):
             metadata={"markdown_ref": f"![](docling_img_{idx})"},
         )
 
-    async def _dispatch(self, file_path: str) -> list[DoclingResult]:
+    async def _dispatch(self, file_path: PooledFile | str) -> list[DoclingResult]:
         try:
             return await self._conversion.convert(file_path)
         except MemoryError as exc:

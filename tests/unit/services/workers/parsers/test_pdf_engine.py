@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pdf_engine_children
 import pytest
+from core.models.document import PooledFile
 from services.workers.parsers.pdf_engine import EngineSettings, LocalPdfEngine, PdfEngineClosed
 
 
@@ -151,6 +152,25 @@ async def test_the_options_of_a_conversion_reach_every_chunk(engines, tmp_path):
     await engines().convert(pdf.path, extract_images=False)
 
     assert [call["options"] for call in pdf.calls()] == [{"extract_images": False}] * 3
+
+
+async def test_a_pooled_file_is_read_at_its_path_as_a_str(tmp_path):
+    """The loaders hand a ``PooledFile``; pypdfium2 and Marker take only a ``str`` or ``Path``."""
+    counted = []
+
+    def page_count(file_path):
+        counted.append(type(file_path))
+        return _page_count(file_path)
+
+    engine = LocalPdfEngine(_Backend(), page_count=page_count)
+    pdf = _Pdf(tmp_path, "a", pages=25)
+    try:
+        await engine.convert(PooledFile(pdf.path, "uploads/a.pdf"))
+    finally:
+        await engine.close(grace=0)
+
+    assert counted == [str]
+    assert {call["path_type"] for call in pdf.calls()} == {"str"}
 
 
 async def test_a_small_pdf_is_not_converted_after_every_chunk_of_a_large_one(engines, tmp_path):

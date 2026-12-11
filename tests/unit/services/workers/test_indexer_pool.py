@@ -201,7 +201,7 @@ def test_build_indexer_pool_uses_current_protocol_dispatcher_name(
     opts = options_calls[0]
     # A protocol-specific name prevents a rolling deployment from attaching to
     # a detached actor that still runs the previous claim implementation.
-    assert opts["name"] == "IndexerPoolDispatcher-v25"
+    assert opts["name"] == "IndexerPoolDispatcher-v26"
     assert opts["namespace"] == "openrag"
     assert opts["get_if_exists"] is True
     assert opts["lifetime"] == "detached"
@@ -242,9 +242,9 @@ def test_indexer_pool_actor_spawns_pool_size_detached_workers(
     # One detached worker actor per pool_size slot, each capped at max_tasks_per_worker.
     assert len(pool._workers) == 3
     assert {c["name"] for c in calls} == {
-        "IndexerWorker-v25-0",
-        "IndexerWorker-v25-1",
-        "IndexerWorker-v25-2",
+        "IndexerWorker-v26-0",
+        "IndexerWorker-v26-1",
+        "IndexerWorker-v26-2",
     }
     for c in calls:
         assert c["lifetime"] == "detached"
@@ -1374,7 +1374,7 @@ async def test_pool_drain_rejects_new_work_and_reports_accepted_work(monkeypatch
     await pool.submit(task_id="accepted-before-drain")
 
     assert await pool.begin_drain() == {
-        "protocol_version": "v25",
+        "protocol_version": "v26",
         "accepting_tasks": False,
         "inflight_jobs": 1,
         "worker_names": ["test-worker-0"],
@@ -1407,7 +1407,7 @@ async def test_pool_drain_rejects_new_work_and_reports_accepted_work(monkeypatch
 
     await _settle_pool_release_tasks(pool, worker.futures[0])
     assert await pool.status() == {
-        "protocol_version": "v25",
+        "protocol_version": "v26",
         "accepting_tasks": False,
         "inflight_jobs": 0,
         "worker_names": ["test-worker-0"],
@@ -1442,7 +1442,7 @@ async def test_pool_abort_drain_restores_acceptance() -> None:
         await pool.submit(task_id="rejected-while-draining")
 
     assert await pool.abort_drain() == {
-        "protocol_version": "v25",
+        "protocol_version": "v26",
         "accepting_tasks": True,
         "inflight_jobs": 0,
         "worker_names": ["test-worker-0"],
@@ -1457,7 +1457,7 @@ async def test_pool_abort_drain_restores_acceptance() -> None:
 async def test_pool_reports_current_protocol_version() -> None:
     pool = _bare_pool([_FakeWorker()])
 
-    assert await pool.protocol_version() == "v25"
+    assert await pool.protocol_version() == "v26"
 
 
 @pytest.mark.asyncio
@@ -1699,6 +1699,7 @@ def test_indexer_pool_wires_contextualizer_factory_and_worker_namespace(monkeypa
             parse_timeout=3600, save_uploaded_files=True, save_markdown=False, file_fences="postgres"
         ),
         paths=SimpleNamespace(data_dir="/tmp/data"),
+        upload_store=SimpleNamespace(type="fs"),
         ray=SimpleNamespace(indexer=SimpleNamespace(max_tasks_per_worker=50)),
         semaphore=SimpleNamespace(vlm_semaphore=7),
         vectordb=SimpleNamespace(collection_name="vdb_test"),
@@ -1760,7 +1761,7 @@ def test_indexer_pool_wires_contextualizer_factory_and_worker_namespace(monkeypa
     assert actor._originals_cleaner._store is actor._upload_store
     # The worker reads its uploads from that same store.
     assert actor._worker.kwargs["upload_store"] is actor._upload_store
-    assert actor._upload_store.root == Path("/tmp/data").resolve()
+    assert actor._upload_store.inner.root == Path("/tmp/data").resolve()
     assert captured["contextualizer_factory"] is contextualizer_factory
     assert captured["topic_tagger_factory"] is topic_tagger_factory
     assert captured["vlm_factory"] is vlm_factory
@@ -1810,6 +1811,7 @@ def test_indexer_pool_loads_caption_prompt_without_global_vlm_default(monkeypatc
         ),
         loader=SimpleNamespace(parse_timeout=3600, save_uploaded_files=True, save_markdown=False, file_fences="ray"),
         paths=SimpleNamespace(data_dir="/tmp/data"),
+        upload_store=SimpleNamespace(type="fs"),
         ray=SimpleNamespace(indexer=SimpleNamespace(max_tasks_per_worker=50)),
         semaphore=SimpleNamespace(vlm_semaphore=10),
         vectordb=SimpleNamespace(collection_name="vdb_test"),

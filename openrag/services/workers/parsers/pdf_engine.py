@@ -174,8 +174,12 @@ class LocalPdfEngine:
             self._free_slots.put_nowait(slot)
         self._started = True
 
-    async def convert(self, file_path: str, **options: Any) -> Any:
+    async def convert(self, file_path: str | os.PathLike[str], **options: Any) -> Any:
         """The backend's conversion of the PDF at *file_path*; *options* go to its ``chunk_args``.
+
+        A ``PooledFile`` is read at its path: this engine runs in the process
+        that wrote it, and the parsers want a ``str`` (pypdfium2 and Marker
+        refuse anything else).
 
         Raises ``ParseTimeoutError`` when the whole file runs past
         ``file_timeout``, which counts the time its chunks waited for slots and
@@ -185,6 +189,7 @@ class LocalPdfEngine:
 
         Errors name the file, never its path: they end up in the task's error.
         """
+        file_path = os.fspath(file_path)
         deadline = asyncio.timeout(self._settings.file_timeout)
         try:
             async with deadline:
