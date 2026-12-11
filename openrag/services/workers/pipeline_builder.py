@@ -764,6 +764,14 @@ class IndexingPipeline:
             return self.chunker_factory(self.default_chunking, window)
         return self.chunker
 
+    async def check_embedder(self, embedder_name: str | None) -> None:
+        """Embed one short text through the embedder a file of ``embedder_name`` would use.
+
+        Raises what the embedder raises: a connection error or a timeout when
+        its service is down.
+        """
+        await self._select_embedder({"embedder_name": embedder_name}).embed(["health check"])
+
     def _select_embedder(self, row: MutableMapping[str, Any]) -> Embedder:
         embedder_name = row.get("embedder_name")
         if embedder_name and self.embedder_factory is not None:

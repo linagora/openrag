@@ -3783,3 +3783,93 @@ async def test_preflight_failure_frees_the_file_before_reporting_it(tmp_path, mo
 
     assert events[:2] == ["released", "reported"]
     assert worker.released == [{"partition": "p", "file_id": "f", "holder_id": "t"}]
+
+
+# --- IDX_03B_SPEC P1: the services a file needs, checked before it is parsed ------
+
+
+def _runtime_with(vector_store: Any, pipeline: Any) -> Any:
+    from services.workers.indexer_pool import IndexingRuntime
+
+    runtime = object.__new__(IndexingRuntime)
+    runtime._vector_store = vector_store
+    runtime._pipeline = pipeline
+    return runtime
+
+
+class _Embedding:
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error = error
+        self.embedded: list[list[str]] = []
+
+    async def embed(self, texts: list[str]) -> list[list[float]]:
+        if self.error is not None:
+            raise self.error
+        self.embedded.append(texts)
+        return [[1.0] for _ in texts]
+
+
+def _pipeline_with(default: _Embedding, named: dict[str, _Embedding] | None = None) -> Any:
+    from services.workers.pipeline_builder import build_indexing_pipeline
+
+    return build_indexing_pipeline(
+        parser=object(),
+        chunker=object(),
+        embedder=default,
+        vector_store=object(),
+        embedder_factory=(lambda name: (named or {})[name]) if named is not None else None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_check_embeds_through_the_files_own_embedder() -> None:
+    default, named = _Embedding(), _Embedding()
+    runtime = _runtime_with(SimpleNamespace(check_health=AsyncMock()), _pipeline_with(default, {"admin-e": named}))
+
+    await runtime.check_dependencies(embedder_name="admin-e")
+
+    runtime._vector_store.check_health.assert_awaited_once()
+    assert named.embedded == [["health check"]] and default.embedded == []
+
+
+@pytest.mark.asyncio
+async def test_a_vector_store_that_does_not_answer_is_a_dependency_failure() -> None:
+    from core.utils.exceptions import VDBConnectionError
+    from core.utils.failure_kind import classify_failure
+
+    embedding = _Embedding()
+    runtime = _runtime_with(
+        SimpleNamespace(check_health=AsyncMock(side_effect=OSError("connection refused"))), _pipeline_with(embedding)
+    )
+
+    with pytest.raises(VDBConnectionError) as raised:
+        await runtime.check_dependencies(embedder_name=None)
+
+    assert classify_failure(raised.value).kind == "dependency"
+    assert embedding.embedded == []
+
+
+@pytest.mark.asyncio
+async def test_an_openrag_vector_store_error_keeps_its_own_class() -> None:
+    from core.utils.exceptions import VDBSchemaMigrationRequiredError
+
+    error = VDBSchemaMigrationRequiredError("old schema", collection_name="c", stored_version=1, expected_version=2)
+    runtime = _runtime_with(SimpleNamespace(check_health=AsyncMock(side_effect=error)), _pipeline_with(_Embedding()))
+
+    with pytest.raises(VDBSchemaMigrationRequiredError):
+        await runtime.check_dependencies(embedder_name=None)
+
+
+@pytest.mark.asyncio
+async def test_an_embedder_that_is_down_raises_its_own_error() -> None:
+    from core.utils.exceptions import EmbeddingConnectionError
+    from core.utils.failure_kind import classify_failure
+
+    runtime = _runtime_with(
+        SimpleNamespace(check_health=AsyncMock()), _pipeline_with(_Embedding(EmbeddingConnectionError("refused")))
+    )
+
+    with pytest.raises(EmbeddingConnectionError) as raised:
+        await runtime.check_dependencies(embedder_name=None)
+
+    assert classify_failure(raised.value).kind == "dependency"

@@ -4,6 +4,8 @@ import asyncio
 import threading
 import time
 import traceback
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from types import SimpleNamespace
 from typing import Any
@@ -306,11 +308,33 @@ class IndexingRuntime:
         self._registry_reload_task: asyncio.Task[None] | None = None
         self._pipeline = pipeline
         # Read only for an upload stored before its key said whether it is
-        # kept (``legacy/``): see ``_settle_upload``.
+        # kept (``legacy/``): see ``settle_upload``.
         self._save_uploaded_files = cfg.loader.save_uploaded_files
         if cfg.loader.file_fences == "postgres":
             # This worker's refused commits and renewals are counted from 0.
             start_file_fence_series()
+
+    async def check_dependencies(self, *, embedder_name: str | None) -> None:
+        """Check that the vector store answers and the file's embedder embeds, before parsing it.
+
+        IDX_03B_SPEC P1: a file that would wait on a service that is down
+        fails as a ``dependency`` failure here, without a parse per retry. A
+        vector store error that isn't already one of OpenRag's is raised as
+        :class:`~core.utils.exceptions.VDBConnectionError`.
+        """
+        from core.utils.exceptions import OpenRAGError, VDBConnectionError
+
+        check_health = getattr(self._vector_store, "check_health", None)
+        if check_health is not None:
+            try:
+                await check_health()
+            except OpenRAGError:
+                raise
+            except Exception as exc:
+                raise VDBConnectionError(f"The vector store did not answer: {exc}") from exc
+        check_embedder = getattr(self._pipeline, "check_embedder", None)
+        if check_embedder is not None:
+            await check_embedder(embedder_name)
 
     def build_worker(self, task_state: TaskStatePort, *, max_active_tasks: int) -> IndexerWorker:
         """The worker that runs this runtime's files, reporting through ``task_state``."""
@@ -651,7 +675,16 @@ class IndexingRuntime:
                 f"Failed to attach indexed file to workspace '{workspace_id}'; file retained independently: {error}"
             )
 
-    async def _settle_upload(self, object_key: str | None, path: str, *, succeeded: bool) -> None:
+    @contextmanager
+    def indexation_config_active(self, indexation_config: dict[str, Any] | None) -> Iterator[None]:
+        """Make ``indexation_config`` the running file's, for the resolvers that read it (STT, ASR prompt)."""
+        token = self._active_indexation_config.set(indexation_config)
+        try:
+            yield
+        finally:
+            self._active_indexation_config.reset(token)
+
+    async def settle_upload(self, object_key: str | None, path: str, *, succeeded: bool) -> None:
         """Delete a settled task's upload if its key says it isn't kept, or if its job failed.
 
         The key, not this worker's ``SAVE_UPLOADED_FILES``: a worker reused by
@@ -898,7 +931,7 @@ class IndexerWorkerActor(IndexingRuntime):
             # failures (catalog/registry init, or the SERIALIZING state update)
             # that never enter the worker's try block.
             try:
-                await self._settle_upload(object_key, path, succeeded=succeeded)
+                await self.settle_upload(object_key, path, succeeded=succeeded)
             finally:
                 worker_lease.cancel()
                 await asyncio.gather(
