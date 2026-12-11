@@ -396,7 +396,7 @@ def _retire_executor(executor: Executor) -> None:
 
     ``shutdown()`` only asks a child to exit once its current parse finishes; a
     cancelled or timed-out parse may never finish, so its child is killed.
-    ``_processes`` is private, as in Marker's ``_force_kill_executor``: no public
+    ``_processes`` is private, as in Marker's ``force_kill_executor``: no public
     API names the process that runs a given task. ``shutdown()`` sets it to
     ``None``, so a parse still awaiting an executor that was already retired
     finds nothing left to kill here, rather than an ``AttributeError``.
