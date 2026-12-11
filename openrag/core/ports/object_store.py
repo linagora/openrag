@@ -33,7 +33,15 @@ The contract, for every adapter:
 * **Nested keys.** Only ``legacy/`` keys can nest (``legacy/a.pdf`` and
   ``legacy/a.pdf/b.pdf``). A store holds at most one of a key and the keys
   under it, as a filesystem path is a file or a directory: writing the other
-  raises ``ObjectStoreError`` and leaves both keys as they were.
+  raises ``ObjectStoreError`` and leaves both keys as they were. On a store
+  without directories (S3) the check runs before the write, so two writers
+  racing on a key and a key under it could both succeed. Two things write
+  ``legacy/`` keys, and never at once: the migration that copies the files
+  stored before the port into a new store, one at a time, from a filesystem
+  that can't hold both; and the worker, the markdown sidecar (``{key}.md``)
+  of a ``legacy/`` original it parses with ``SAVE_MARKDOWN``. The migration
+  runs before the deployment switches to that store (``UPLOAD_STORE``), so
+  before any worker writes to it.
 * **Missing objects.** ``open_stream``, ``local_copy``, ``stat`` and ``copy``
   raise ``ObjectNotFoundError``. ``delete`` and ``delete_many`` treat a
   missing key as already deleted.
@@ -42,7 +50,9 @@ The contract, for every adapter:
   (:func:`validate_metadata` has the rules). ``copy`` carries it over.
 * **Failures.** Anything else the backend reports is an ``ObjectStoreError``.
   Its message can reach the client: it names the key and the reason, never a
-  path or an address of the backend.
+  path or an address of the backend. An outage, one that trying again later
+  may clear (backend unreachable, timeout, 5xx answer, throttling), is its
+  subclass ``ObjectStoreUnavailableError`` (503), which a job is retried on.
 * **Keys and sources.** A catalog row names its upload by ``object_key``,
   and also records the ``source`` :meth:`ObjectStore.source_for` gives for
   that key, which releases before the key was recorded read.
@@ -74,9 +84,9 @@ from core.utils.object_keys import ORIGINALS, parse_key, validate_key
 logger = get_logger()
 
 # S3 keeps 2 KiB of user metadata, and its headers are ASCII: the S3 adapter
-# percent-encodes values, which can triple them, and adds its own entries
-# (the SHA-256, under the reserved prefix). 640 UTF-8 bytes, tripled, still
-# leave room for those.
+# percent-encodes values, which can triple them. 640 UTF-8 bytes, tripled,
+# leave room for the names, and for entries an adapter would add under the
+# reserved prefix.
 MAX_METADATA_BYTES = 640
 RESERVED_METADATA_PREFIX = "openrag-"
 _METADATA_KEY_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
@@ -90,8 +100,10 @@ class ObjectInfo:
     size: int
     # Hex SHA-256 of the content. Always set by ``put_stream``; ``copy`` and
     # ``stat`` give the one known for the object, ``None`` for a file the port
-    # didn't write (stored before the object store existed) or whose write
-    # failed while it stored (see the module docstring).
+    # didn't write (stored before the object store existed), whose write
+    # failed while it stored (see the module docstring), or on a store that
+    # doesn't keep it (S3: an object's metadata is fixed when its upload
+    # starts, before the stream is read).
     sha256: str | None
     metadata: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
 

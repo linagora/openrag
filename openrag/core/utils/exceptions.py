@@ -36,6 +36,7 @@ The hierarchy is organised by concern:
     |   +-- MilvusError
     |   +-- PostgresError
     |   +-- ObjectStoreError
+    |       +-- ObjectStoreUnavailableError (503)
     +-- EmbeddingError                   (500)
     |   +-- EmbeddingAPIError
     |   +-- EmbeddingResponseError       (422)
@@ -497,8 +498,19 @@ class PostgresUnavailableError(PostgresError):
 class ObjectStoreError(StorageError):
     """An object store that failed to read, write or delete an object."""
 
-    def __init__(self, message: str, **kwargs):
-        super().__init__(message, code="OBJECT_STORE_ERROR", **kwargs)
+    def __init__(self, message: str, *, code: str = "OBJECT_STORE_ERROR", **kwargs):
+        super().__init__(message, code=code, **kwargs)
+
+
+class ObjectStoreUnavailableError(ObjectStoreError):
+    """An object store that can't be reached, or answers that it can't serve now. Maps to 503: retryable.
+
+    Unreachable endpoint, timeouts, 5xx answers, throttling. A missing object
+    and a refused credential are not this: retrying won't change them.
+    """
+
+    def __init__(self, message: str, *, code: str = "OBJECT_STORE_UNAVAILABLE", status_code: int = 503, **kwargs):
+        super().__init__(message, code=code, status_code=status_code, **kwargs)
 
 
 # ---------------------------------------------------------------------------
