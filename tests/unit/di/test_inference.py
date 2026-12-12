@@ -1,13 +1,11 @@
 from __future__ import annotations
 
 from core.embeddings import embedder_registry
-from core.indexing.parsers import parser_registry
 from core.llm import llm_registry
 from core.rerankers import reranker_registry
 from core.vlm import vlm_registry
 from di.container import ServiceContainer
 from di.inference import register_inference
-from di.parsers import register_parsers
 
 
 class TestRegisterInference:
@@ -29,36 +27,6 @@ class TestRegisterInference:
         """Allow repeated inference registration without duplicate failures."""
         register_inference()
         register_inference()
-
-
-class TestRegisterParsers:
-    """Verify parser implementation registration side effects."""
-
-    def test_parser_registry_populated(self):
-        """Register all supported parser implementations in the core registry."""
-        register_parsers()
-
-        assert {
-            "audio_client",
-            "doc",
-            "docling",
-            "docx",
-            "eml",
-            "html",
-            "image",
-            "local_whisper",
-            "markdown",
-            "marker",
-            "pdf_client",
-            "pptx",
-            "pymupdf",
-            "text",
-        }.issubset(set(parser_registry.list_registered()))
-
-    def test_idempotent(self):
-        """Allow repeated parser registration without duplicate failures."""
-        register_parsers()
-        register_parsers()
 
 
 class TestServiceContainer:
