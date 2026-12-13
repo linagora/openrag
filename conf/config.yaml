@@ -165,6 +165,13 @@ paths:
   data_dir: ../data
   db_dir: /app/db
 
+# --- Where uploaded files are kept ---
+# Env: UPLOAD_STORE (fs | s3), and for s3 S3_BUCKET, S3_ENDPOINT_URL, S3_REGION,
+#      S3_PRESIGN_DOWNLOADS, and the tuning in env_vars.md. Credentials come from
+#      AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY (or the node's role), never from here.
+upload_store:
+  type: fs
+
 # --- Prompt template filenames ---
 prompts:
   # Refresh saved defaults only when they still match an older bundled version.
@@ -174,8 +181,6 @@ prompts:
   chunk_contextualizer: chunk_contextualizer_tmpl.txt
   image_describer: image_captioning_tmpl.txt
   spoken_style_answer: spoken_style_answer_tmpl.txt
-  hyde: hyde.txt
-  multi_query: multi_query_pmpt_tmpl.txt
   asr_transcription: asr_transcription_tmpl.txt
 
 # --- Document loader ---
@@ -275,8 +280,10 @@ loader:
   #      MARKER_NUM_GPUS, MARKER_TIMEOUT, MARKER_CHILD_TIMEOUT_RATIO,
   #      MARKER_CHUNK_SIZE,
   #      MARKER_PARSE_MEMORY_LIMIT_MB (0 = off; per-child RLIMIT_DATA ceiling,
-  #      must sit well above the child's baseline — see env_vars.md)
+  #      must sit well above the child's baseline — see env_vars.md),
+  #      MARKER_MAX_PAGE_MEGAPIXELS (0 = off; largest page rendered at full dpi)
   marker_max_tasks_per_child: 20
+  marker_max_page_megapixels: 16.0
   marker_pool_size: 1
   marker_max_processes: 2
   marker_num_gpus: 0.01
@@ -287,6 +294,8 @@ loader:
   marker_child_timeout_ratio: 0.9
   # Split large PDFs into chunks of this many pages for parallel processing across workers.
   # 0 = no chunking (process entire PDF in one worker).
+  # Under load a large PDF shares the Marker slots with the other files (#1534),
+  # so it takes longer than alone and uses more of its MARKER_TIMEOUT.
   marker_chunk_size: 10
   # Retry a failed chunk up to marker_max_task_retry times with exponential backoff
   # (delay = marker_retry_base_delay * 2**attempt).
@@ -376,11 +385,10 @@ chunker:
   chunk_overlap_rate: 0.2
 
 # --- Retriever ---
-# Env: RETRIEVER_TYPE, RETRIEVER_TOP_K, SIMILARITY_THRESHOLD,
+# Env: RETRIEVER_TOP_K, SIMILARITY_THRESHOLD,
 #      WITH_SURROUNDING_CHUNKS, INCLUDE_RELATED, INCLUDE_ANCESTORS,
 #      RELATED_LIMIT, MAX_DEPTH, RETRIEVER_ALLOW_FILTERLESS_FALLBACK
 retriever:
-  type: single
   top_k: 50
   similarity_threshold: 0.2
   with_surrounding_chunks: false
@@ -388,8 +396,6 @@ retriever:
   include_ancestors: true
   related_limit: 10
   max_ancestor_depth: 10
-  k_queries: 3
-  combine: false
   # When a temporally-filtered retrieval returns no documents, re-query
   # without the filter. Set to false for strict temporal retrieval.
   allow_filterless_fallback: true

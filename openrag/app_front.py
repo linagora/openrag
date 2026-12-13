@@ -1,4 +1,6 @@
 import asyncio
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -18,14 +20,19 @@ from chainlit.input_widget import Select
 from chainlit.user_session import user_sessions
 from core.auth.chainlit import (
     CHAINLIT_AUTH_COOKIE_NAME,
+    CHAINLIT_IDP_LOGOUT_COOKIE_NAME,
+    CHAINLIT_IDP_LOGOUT_MAX_AGE_SECONDS,
     CHAINLIT_LOGOUT_COOKIE_MAX_AGE_SECONDS,
     CHAINLIT_LOGOUT_COOKIE_NAME,
     CHAINLIT_TOKEN_COOKIE_NAME,
     CHAINLIT_TOKEN_COOKIE_PATH,
 )
+from core.indexing.validators import validate_partition_name
 from core.utils.consts import PARTITION_PREFIX
+from core.utils.exceptions import ValidationError
 from core.utils.logging import get_logger, mask_email
 from core.utils.web_url import normalize_web_url
+from di.providers import get_auth_service
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
 
@@ -38,6 +45,33 @@ AUTH_MODE = os.environ.get("AUTH_MODE", "token").strip().lower()
 
 # Chainlit authentication
 CHAINLIT_AUTH_SECRET = os.environ.get("CHAINLIT_AUTH_SECRET")
+
+# Chainlit builds the user from its signed login token alone, for as long as the
+# token lasts (user_session_timeout, 15 days). A token issued before users were
+# identified by account id still names the old identifier, so tokens are signed
+# with a key derived for this scheme: every older one is refused, and its holder
+# logs in again. Changing the scheme name refuses every token again.
+CHAINLIT_TOKEN_SCHEME = "openrag-user-id"
+_DERIVED_SECRET_ENV = "OPENRAG_CHAINLIT_TOKEN_SECRET"
+
+
+def _sign_chainlit_tokens_for_scheme() -> None:
+    """Make Chainlit sign and check its tokens with a key derived from ``CHAINLIT_AUTH_SECRET``.
+
+    Chainlit reads the variable on every token it signs or checks. The secret
+    policy has already checked the operator's value: it runs on the first
+    configuration load, which ``get_logger`` above makes. Idempotent: a reload
+    of this module keeps the same key.
+    """
+    secret = os.environ.get("CHAINLIT_AUTH_SECRET")
+    if not secret or secret == os.environ.get(_DERIVED_SECRET_ENV):
+        return
+    derived = hmac.new(secret.encode(), CHAINLIT_TOKEN_SCHEME.encode(), hashlib.sha256).hexdigest()
+    os.environ["CHAINLIT_AUTH_SECRET"] = derived
+    os.environ[_DERIVED_SECRET_ENV] = derived
+
+
+_sign_chainlit_tokens_for_scheme()
 
 # Application internal URL (used to call the API from Chainlit)
 port = os.environ.get("APP_iPORT", "8080")
@@ -77,7 +111,9 @@ _WORKSPACE_RUNTIME_READY_ATTRIBUTE = "_openrag_workspace_runtime_ready"
 # (``chainlit.session.clean_metadata``). Matched structurally below, never
 # parsed as a scope.
 _CHAINLIT_REDACTED_METADATA_MESSAGE_PREFIX = "Metadata size exceeds the limit"
-_OPENRAG_TOKEN_STORE: dict[str, tuple[str, float]] = {}
+# handle -> (api_key, expires_at, owning Chainlit identifier)
+_OPENRAG_TOKEN_STORE: dict[str, tuple[str, float, str]] = {}
+CHAINLIT_IDENTIFIER_PREFIX = "openrag-user:"
 _MARKDOWN_ESCAPE_TABLE = str.maketrans({char: f"\\{char}" for char in string.punctuation})
 _MARKDOWN_URL_SAFE_CHARS = ":/?#[]@!$&'+,;=%"
 # Chainlit inserts source names into Markdown link labels. Strip only characters
@@ -297,6 +333,15 @@ def _workspace_runtime_ready() -> bool:
     return state is not None and _workspace_runtime_state_is_current(state)
 
 
+def _partition_can_hold_workspaces(partition: str) -> bool:
+    """Whether the partition-scoped API accepts ``partition`` as a name."""
+    try:
+        validate_partition_name(partition)
+    except ValidationError:
+        return False
+    return True
+
+
 async def _load_workspace_setting_items(
     client: httpx.AsyncClient,
     api_key: str,
@@ -323,6 +368,12 @@ async def _load_workspace_setting_items(
         partitions = [profile_partition]
     else:
         return {}, [], 0
+
+    # A partition created before names were restricted (spaces, accents, ...)
+    # is still searchable through chat, but every ``/partition/{name}/...``
+    # route rejects its name, so it can never hold a workspace. Asking for its
+    # workspaces would only get a 400 reported as a load failure.
+    partitions = [partition for partition in partitions if _partition_can_hold_workspaces(partition)]
 
     items = {t("workspace_scope_none"): WORKSPACE_NONE_VALUE}
     failed_partitions: list[str] = []
@@ -494,17 +545,27 @@ def _token_store_ttl_seconds() -> int:
 
 def _cleanup_token_store(now: float | None = None) -> None:
     now = now if now is not None else time.monotonic()
-    expired = [handle for handle, (_, expires_at) in _OPENRAG_TOKEN_STORE.items() if expires_at <= now]
+    expired = [handle for handle, (_, expires_at, _owner) in _OPENRAG_TOKEN_STORE.items() if expires_at <= now]
     for handle in expired:
         _OPENRAG_TOKEN_STORE.pop(handle, None)
 
 
-def _remember_openrag_api_key(api_key: str | None) -> str | None:
+def _chainlit_identifier(user_id) -> str:
+    """Chainlit's key for an OpenRAG user: unique and stable, unlike the display name.
+
+    Chainlit keys its persisted users and thread ownership on ``identifier``,
+    so it must name exactly one OpenRAG account. Display names and emails can
+    be shared or changed (an IdP claim can rewrite them on every login).
+    """
+    return f"{CHAINLIT_IDENTIFIER_PREFIX}{user_id}"
+
+
+def _remember_openrag_api_key(api_key: str | None, *, owner: str) -> str | None:
     if not api_key:
         return None
     _cleanup_token_store()
     handle = secrets.token_urlsafe(32)
-    _OPENRAG_TOKEN_STORE[handle] = (api_key, time.monotonic() + _token_store_ttl_seconds())
+    _OPENRAG_TOKEN_STORE[handle] = (api_key, time.monotonic() + _token_store_ttl_seconds(), owner)
     return handle
 
 
@@ -516,12 +577,16 @@ def _openrag_api_key_from_user(user) -> str | None:
     item = _OPENRAG_TOKEN_STORE.get(handle)
     if not item:
         return None
-    api_key, expires_at = item
+    api_key, expires_at, owner = item
+    # The handle travels in user metadata, which Chainlit persists and hands
+    # back on later sessions: only the account it was issued to may use it.
+    if owner != getattr(user, "identifier", None):
+        return None
     now = time.monotonic()
     if expires_at <= now:
         _OPENRAG_TOKEN_STORE.pop(handle, None)
         return None
-    _OPENRAG_TOKEN_STORE[handle] = (api_key, now + _token_store_ttl_seconds())
+    _OPENRAG_TOKEN_STORE[handle] = (api_key, now + _token_store_ttl_seconds(), owner)
     return api_key
 
 
@@ -657,7 +722,16 @@ async def _load_openrag_model_ids_for_metadata(client: httpx.AsyncClient, api_ke
         return []
 
 
-def _chainlit_user_from_info(data: dict, *, provider: str, api_key: str, model_ids: list[str] | None = None) -> cl.User:
+def _chainlit_user_from_info(
+    data: dict, *, provider: str, api_key: str, model_ids: list[str] | None = None
+) -> cl.User | None:
+    user_id = data.get("id")
+    if user_id is None:
+        # Without the account id there is no identifier that names exactly one
+        # user; refusing beats keying the session on a shared display name.
+        logger.warning("Chainlit login refused: /users/info returned no user id", provider=provider)
+        return None
+    identifier = _chainlit_identifier(user_id)
     metadata = {
         "role": "admin" if data.pop("is_admin", False) else "user",
         "provider": provider,
@@ -665,12 +739,12 @@ def _chainlit_user_from_info(data: dict, *, provider: str, api_key: str, model_i
     }
     if model_ids:
         metadata[OPENRAG_CHAT_PROFILES_METADATA_KEY] = model_ids
-    auth_handle = _remember_openrag_api_key(api_key)
+    auth_handle = _remember_openrag_api_key(api_key, owner=identifier)
     if auth_handle:
         metadata[OPENRAG_AUTH_HANDLE_METADATA_KEY] = auth_handle
 
-    identifier = data.get("display_name") or data.get("email") or f"User #{data.get('id')}"
-    return cl.User(identifier=identifier, metadata=metadata)
+    display_name = data.get("display_name") or data.get("email") or f"User #{user_id}"
+    return cl.User(identifier=identifier, display_name=display_name, metadata=metadata)
 
 
 async def _load_user_info(client: httpx.AsyncClient, api_key: str) -> dict:
@@ -856,9 +930,65 @@ elif AUTH_MODE == "oidc":
         return await _chainlit_user_from_browser_cookies(headers)
 
 
+async def _end_openrag_session(session_token: str) -> None:
+    """Revoke the OpenRAG session on the server: deleting the cookie alone leaves it valid.
+
+    Revoked in-process, so it doesn't depend on the API being reachable over
+    HTTP. A failure is logged and the logout goes on: the IdP logout that
+    follows (see ``on_logout``) revokes the session again.
+    """
+    try:
+        await get_auth_service().end_oidc_session(session_token)
+    except Exception as e:
+        logger.warning("Could not end the OpenRAG session on Chat logout", error=str(e))
+
+
+def _request_idp_logout(request, response, session_token: str) -> None:
+    """Have the page reload that follows Chat logout end the IdP session too.
+
+    Chainlit's logout is a request followed by a page reload. On that reload
+    the auth middleware sees this cookie and sends the browser to
+    ``/auth/logout``, which ends the IdP session as the admin UI's logout does.
+    The cookie carries the session's value, which ``/auth/logout`` needs for
+    the IdP hint (and to revoke the session if this logout couldn't); it is
+    never accepted as a login.
+    """
+    response.set_cookie(
+        key=CHAINLIT_IDP_LOGOUT_COOKIE_NAME,
+        value=session_token,
+        max_age=CHAINLIT_IDP_LOGOUT_MAX_AGE_SECONDS,
+        path="/",
+        secure=_is_request_secure(request),
+        httponly=True,
+        samesite="lax",
+    )
+
+
+def _is_same_origin_request(request) -> bool:
+    """Whether Chat's own page sent this logout, by its Fetch Metadata.
+
+    Chat logs out with a ``fetch`` from its own page: ``same-origin``. A page
+    on a sibling subdomain is ``same-site``, and the Lax session cookie still
+    reaches us. Stricter than ``/auth/logout``, which must still accept a
+    navigation from another site. A browser that sends no Fetch Metadata is
+    let through, as there.
+    """
+    headers = getattr(request, "headers", {}) or {}
+    return headers.get("sec-fetch-site") in (None, "same-origin")
+
+
 @cl.on_logout
 async def on_logout(request, response):
+    session_token = request.cookies.get(OPENRAG_SESSION_COOKIE_NAME)
+    # Browser cookies first, so a failure below can't skip them.
     _clear_chat_logout_cookies(request, response)
+    if not _is_same_origin_request(request):
+        # Another site can't silently end the server session or the IdP's.
+        logger.warning("Chat logout from another origin: only the browser cookies were cleared")
+        return {"success": True}
+    if AUTH_MODE == "oidc" and session_token:
+        _request_idp_logout(request, response, session_token)
+        await _end_openrag_session(session_token)
     return {"success": True}
 
 
@@ -1050,27 +1180,25 @@ async def _format_sources(metadata_sources, only_txt=False, api_key=None):
         filename_value = _chunk_field(s, "filename")
         file_url = s.get("file_url")
         page = _chunk_field(s, "page")
-        if (
-            not isinstance(filename_value, str)
-            or not filename_value.strip()
-            or not isinstance(file_url, str)
-            or not file_url.strip()
-        ):
+        if not isinstance(filename_value, str) or not filename_value.strip():
             continue
+        # No file_url when the original is not kept (SAVE_UPLOADED_FILES=false):
+        # the source then shows its passage, read through chunk_url.
+        file_url = file_url.strip() if isinstance(file_url, str) else ""
 
         filename = Path(filename_value.strip())
         suffix = filename.suffix.lower()
-        file_url = file_url.strip()
-        file_url = file_url.replace(INTERNAL_BASE_URL, external_url)  # put the correct base url
-        # Avoid leaking the credential in the URL (browser history, proxy logs,
-        # Referer headers). In OIDC mode the browser already sends the
-        # openrag_session cookie on same-origin file fetches, which the auth
-        # middleware accepts — so the token query param is unnecessary. In token
-        # mode, or for a token handoff inside an OIDC deployment, there is no
-        # cookie on /static, so it remains the only way for the browser to
-        # authenticate the fetch.
-        if api_key and (AUTH_MODE != "oidc" or _current_openrag_auth_provider() == "credentials"):
-            file_url = f"{file_url}?token={api_key}"
+        if file_url:
+            file_url = file_url.replace(INTERNAL_BASE_URL, external_url)  # put the correct base url
+            # Avoid leaking the credential in the URL (browser history, proxy logs,
+            # Referer headers). In OIDC mode the browser already sends the
+            # openrag_session cookie on same-origin file fetches, which the auth
+            # middleware accepts — so the token query param is unnecessary. In token
+            # mode, or for a token handoff inside an OIDC deployment, there is no
+            # cookie on /static, so it remains the only way for the browser to
+            # authenticate the fetch.
+            if api_key and (AUTH_MODE != "oidc" or _current_openrag_auth_provider() == "credentials"):
+                file_url = f"{file_url}?token={api_key}"
         page_label = str(page).strip() if page is not None else ""
         source_label = f"{filename}" + (
             f" (page: {page_label})"
@@ -1080,7 +1208,7 @@ async def _format_sources(metadata_sources, only_txt=False, api_key=None):
         source_name = _safe_source_name(source_label, d)
 
         try:
-            if only_txt:
+            if only_txt or not file_url:
                 chunk_url = s.get("chunk_url")
                 if not isinstance(chunk_url, str) or not chunk_url.strip():
                     continue

@@ -30,6 +30,7 @@ import ray
 import uvicorn
 from api.cors_config import sanitize_cors_origins
 from api.dependencies.auth import require_admin
+from api.dependencies.model_limits import prime_max_model_tokens
 from api.error_handlers import register_error_handlers
 from api.middleware import (
     AuthMiddleware,
@@ -54,7 +55,6 @@ from api.routers.admin.tools import router as tools_router
 from api.routers.admin.users import router as users_router
 from api.routers.admin.workspaces import router as workspaces_router
 from api.routers.auth.oidc import router as auth_router
-from api.routers.user.chat import prime_max_model_tokens
 from api.routers.user.chat import router as openai_router
 from api.routers.user.download import router as download_router
 from api.routers.user.extract import router as extract_router
@@ -158,11 +158,18 @@ def _init_ray() -> None:
         # exported but never collected. The Compose monitoring overlay
         # sets it. Like the dashboard it is unauthenticated, so it must
         # not be published on the host.
+        #
+        # The embedded cluster is this one node, so nothing outside the
+        # process needs its other ports either (GCS, raylet, agents): they
+        # listen on loopback. Ray puts the metrics port on the node's address,
+        # loopback included, so a configured metrics port, which a scraper in
+        # another container or pod must reach, keeps the default address.
         metrics_port = os.environ.get("RAY_METRICS_EXPORT_PORT", "").strip()
         ray.init(
             dashboard_host=os.environ.get("RAY_DASHBOARD_HOST", "127.0.0.1"),
             ignore_reinit_error=True,
             _metrics_export_port=int(metrics_port) if metrics_port else None,
+            _node_ip_address=None if metrics_port else "127.0.0.1",
         )
 
 

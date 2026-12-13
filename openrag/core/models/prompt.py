@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -21,6 +24,12 @@ class PromptType(str, Enum):
     ASR_TRANSCRIPTION = "asr_transcription"
 
 
+#: Types of features that were removed: the ``hyde`` and ``multiQuery``
+#: retrievers. Their stored prompts stay valid so an admin can read and delete
+#: them, but they are no longer seeded and no new one can be created.
+RETIRED_PROMPT_TYPES = frozenset({PromptType.HYDE.value, PromptType.MULTI_QUERY.value})
+
+
 class Prompt(BaseModel):
     """A prompt template stored in the library."""
 
@@ -31,3 +40,28 @@ class Prompt(BaseModel):
     is_default: bool = False
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedPrompt:
+    """Prompt text plus stable, content-free provenance for diagnostics."""
+
+    content: str
+    name: str | None
+    source: Literal["named", "default", "disk-seed", "native"]
+    content_hash: str
+
+    @classmethod
+    def create(
+        cls,
+        content: str,
+        *,
+        name: str | None,
+        source: Literal["named", "default", "disk-seed", "native"],
+    ) -> ResolvedPrompt:
+        return cls(
+            content=content,
+            name=name,
+            source=source,
+            content_hash=hashlib.sha256(content.encode()).hexdigest(),
+        )
