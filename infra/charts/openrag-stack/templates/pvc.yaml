@@ -9,7 +9,7 @@ metadata:
   {{- end }}
 spec:
   accessModes:
-    - {{ .Values.persistence.accessMode }}
+    - {{ include "openrag-stack.volumeAccessMode" (dict "root" . "volume" "modelWeights") }}
   resources:
     requests:
       storage: {{ .Values.persistence.volumes.modelWeights.size }}
@@ -27,7 +27,7 @@ metadata:
   {{- end }}
 spec:
   accessModes:
-    - {{ .Values.persistence.accessMode }}
+    - {{ include "openrag-stack.volumeAccessMode" (dict "root" . "volume" "data") }}
   resources:
     requests:
       storage: {{ .Values.persistence.volumes.data.size }}
@@ -45,7 +45,7 @@ metadata:
   {{- end }}
 spec:
   accessModes:
-    - {{ .Values.persistence.accessMode }}
+    - {{ include "openrag-stack.volumeAccessMode" (dict "root" . "volume" "venv") }}
   resources:
     requests:
       storage: {{ .Values.persistence.volumes.venv.size }}
