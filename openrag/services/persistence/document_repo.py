@@ -938,10 +938,16 @@ class PgDocumentRepository(DocumentRepository):
                 # file_metadata is JSON, indexation_config is JSONB; the rest bind directly.
                 casts = {"file_metadata": "::json", "indexation_config": "::jsonb"}
                 placeholders = ", ".join(f"${i}{casts.get(col, '')}" for i, col in enumerate(columns, start=1))
-                await conn.execute(
-                    f"INSERT INTO files ({', '.join(columns)}) VALUES ({placeholders})",
+                # The check above can miss a row another writer commits meanwhile
+                # (a copy holds no fence with FILE_FENCES=ray): that row refuses
+                # this one as the check would have. Any other conflict still raises.
+                inserted = await conn.execute(
+                    f"INSERT INTO files ({', '.join(columns)}) VALUES ({placeholders}) "
+                    "ON CONFLICT ON CONSTRAINT uix_file_id_partition DO NOTHING",
                     *values,
                 )
+                if inserted == "INSERT 0 0":
+                    return False
                 if user_id is not None:
                     consumed = quota_reservation_id is not None and await conn.fetchval(
                         "DELETE FROM file_quota_reservations WHERE id = $1 AND user_id = $2 RETURNING 1",
