@@ -17,7 +17,7 @@ const partitions = [
     indexation_overrides: {},
     retrieval_overrides: {},
     indexation_pipeline: { chunking: { strategy: "recursive", chunk_size: 512, chunk_overlap: 50 }, embedder: "bge-m3", image_captioning: false },
-    retrieval_pipeline: { type: "multiquery", embedder: "bge-m3", reranker: "bge-reranker-v2", llm: "llama-3.1", top_k: 10 },
+    retrieval_pipeline: { embedder: "bge-m3", reranker: "bge-reranker-v2", top_k: 10 },
     created_at: "2024-11-20T09:00:00Z",
   },
   {
@@ -32,7 +32,7 @@ const partitions = [
     indexation_overrides: { contextualization: true },
     retrieval_overrides: {},
     indexation_pipeline: { chunking: { strategy: "sentence", chunk_size: 256, chunk_overlap: 30 }, embedder: "bge-m3", image_captioning: true, vlm: "qwen-vl" },
-    retrieval_pipeline: { type: "hyde", embedder: "bge-m3", reranker: "bge-reranker-v2", llm: "llama-3.1", top_k: 15 },
+    retrieval_pipeline: { embedder: "bge-m3", reranker: "bge-reranker-v2", top_k: 15 },
     created_at: "2024-12-05T14:30:00Z",
   },
   {
@@ -47,7 +47,7 @@ const partitions = [
     indexation_overrides: {},
     retrieval_overrides: {},
     indexation_pipeline: { chunking: { strategy: "fixed", chunk_size: 400, chunk_overlap: 40 }, embedder: "bge-m3" },
-    retrieval_pipeline: { type: "simple", embedder: "bge-m3", reranker: "bge-reranker-v2", top_k: 5 },
+    retrieval_pipeline: { embedder: "bge-m3", reranker: "bge-reranker-v2", top_k: 5 },
     created_at: "2025-01-10T11:15:00Z",
   },
 ];
@@ -60,6 +60,46 @@ const documents = [
   { id: "doc-005", filename: "installation-guide.html", content_type: "text/html", partition: "technical-manuals", chunk_count: 0, file_size_bytes: 150000, status: "QUEUED", error_message: null, job_id: "job-003", created_at: "2025-01-16T08:00:00Z", updated_at: "2025-01-16T08:00:00Z", indexed_at: null },
   { id: "doc-006", filename: "corrupted-file.pdf", content_type: "application/pdf", partition: "legal-docs", chunk_count: 0, file_size_bytes: 45000, status: "FAILED", error_message: "Unable to parse PDF: file appears to be corrupted or password-protected", job_id: "job-001", created_at: "2025-01-15T10:30:00Z", updated_at: "2025-01-15T10:31:00Z", indexed_at: null },
 ];
+
+type MockWorkspace = {
+  workspace_id: string;
+  partition_name: string;
+  display_name: string | null;
+  created_by: number;
+  created_at: string | null;
+};
+
+const mockWorkspaces: MockWorkspace[] = [
+  {
+    workspace_id: "contracts",
+    partition_name: "legal-docs",
+    display_name: "Contracts",
+    created_by: 1,
+    created_at: "2025-01-10T09:00:00Z",
+  },
+  {
+    workspace_id: "api-guides",
+    partition_name: "technical-manuals",
+    display_name: "API guides",
+    created_by: 1,
+    created_at: "2025-01-11T09:00:00Z",
+  },
+];
+
+const mockWorkspaceFiles = new Map<string, string[]>([
+  ["legal-docs/contracts", ["doc-001"]],
+  ["technical-manuals/api-guides", ["doc-003"]],
+]);
+const mockWorkspaceKey = (partition: string, workspaceId: string) => `${partition}/${workspaceId}`;
+
+function workspaceGenerationMismatch(
+  workspace: MockWorkspace,
+  expectedCreatedAt: string | null,
+  expectedCreatedAtIsNull: boolean,
+): boolean {
+  if (expectedCreatedAtIsNull) return workspace.created_at !== null;
+  return expectedCreatedAt !== null && workspace.created_at !== expectedCreatedAt;
+}
 
 const users = [
   { id: 1, external_user_id: null, email: "admin@example.com", display_name: "System Admin", is_admin: true, file_quota: -1, file_count: 0, created_at: "2024-12-01T00:00:00Z" },
@@ -80,28 +120,24 @@ const presets = [
   { name: "default", preset_type: "indexation", config: { chunking_strategy: "recursive", chunk_size: 512, chunk_overlap: 50, embedder: "bge-m3", image_captioning: false, contextualization: false, batch_size: 16 }, created_at: "2024-12-15T00:00:00Z", updated_at: "2025-01-10T00:00:00Z" },
   { name: "high-quality", preset_type: "indexation", config: { chunking_strategy: "sentence", chunk_size: 256, chunk_overlap: 30, embedder: "bge-m3", image_captioning: true, vlm: "qwen-vl", contextualization: true, batch_size: 8 }, created_at: "2025-01-02T00:00:00Z", updated_at: "2025-01-14T00:00:00Z" },
   { name: "default", preset_type: "retrieval", config: { type: "simple", embedder: "bge-m3", reranker: "bge-reranker-v2", top_k: 10, rerank_top_k: 5 }, created_at: "2024-12-15T00:00:00Z", updated_at: "2025-01-10T00:00:00Z" },
-  { name: "precise", preset_type: "retrieval", config: { type: "multiquery", embedder: "bge-m3", reranker: "bge-reranker-v2", llm: "llama-3.1", top_k: 15, rerank_top_k: 5, num_queries: 3 }, created_at: "2025-01-03T00:00:00Z", updated_at: "2025-01-12T00:00:00Z" },
+  { name: "precise", preset_type: "retrieval", config: { embedder: "bge-m3", reranker: "bge-reranker-v2", top_k: 15, rerank_top_k: 5 }, created_at: "2025-01-03T00:00:00Z", updated_at: "2025-01-12T00:00:00Z" },
 ];
 
 const prompts = [
   // _default (global) prompts
   { id: "prm-def-001", partition: "_default", prompt_type: "rag_system", name: "Default RAG System", content: "You are a helpful AI assistant. Use the provided context to answer the user's question accurately. If you cannot find the answer in the context, say so clearly. Always cite the source documents.", is_active: true, created_at: "2024-12-20T00:00:00Z", updated_at: "2025-01-05T00:00:00Z" },
   { id: "prm-def-002", partition: "_default", prompt_type: "contextualization", name: "Default Contextualizer", content: "Given the following chunk from a document, provide additional context that helps understand this excerpt within the broader document. Focus on what section this belongs to and what key concepts are being discussed.", is_active: true, created_at: "2024-12-20T00:00:00Z", updated_at: "2025-01-05T00:00:00Z" },
-  { id: "prm-def-003", partition: "_default", prompt_type: "multiquery", name: "Default MultiQuery", content: "Generate 3 alternative search queries for the following question. Each query should approach the topic from a different angle to improve retrieval coverage.\n\nOriginal query: {query}", is_active: true, created_at: "2024-12-20T00:00:00Z", updated_at: "2025-01-05T00:00:00Z" },
-  { id: "prm-def-004", partition: "_default", prompt_type: "hyde", name: "Default HyDE", content: "Write a hypothetical document passage that would answer the following question. Include specific details that would appear in a real document.\n\nQuestion: {query}", is_active: true, created_at: "2024-12-20T00:00:00Z", updated_at: "2025-01-05T00:00:00Z" },
   { id: "prm-def-005", partition: "_default", prompt_type: "vlm_caption", name: "Default Image Captioner", content: "Describe this image in detail. Identify any text, diagrams, charts, tables, or visual elements. Provide a structured description that would help someone searching for this content.", is_active: true, created_at: "2024-12-20T00:00:00Z", updated_at: "2025-01-05T00:00:00Z" },
 
   // legal-docs prompts
   { id: "prm-001", partition: "legal-docs", prompt_type: "rag_system", name: "Legal Assistant", content: "You are a helpful legal assistant. Answer questions about contracts and legal documents accurately. Always cite the source document and relevant clause numbers.", is_active: true, created_at: "2025-01-10T00:00:00Z", updated_at: "2025-01-10T00:00:00Z" },
   { id: "prm-002", partition: "legal-docs", prompt_type: "rag_system", name: "Legal Assistant v2 (concise)", content: "You are a legal expert. Provide brief, precise answers citing specific contract clauses. Use bullet points for clarity.", is_active: false, created_at: "2025-01-14T00:00:00Z", updated_at: "2025-01-14T00:00:00Z" },
   { id: "prm-003", partition: "legal-docs", prompt_type: "contextualization", name: "Legal Context", content: "Given the following document chunk from a legal document, provide additional context that helps understand this excerpt within the broader legal agreement. Focus on which party is being referenced and what obligations are described.", is_active: true, created_at: "2025-01-11T00:00:00Z", updated_at: "2025-01-11T00:00:00Z" },
-  { id: "prm-004", partition: "legal-docs", prompt_type: "multiquery", name: "Legal MultiQuery", content: "Generate 3 alternative search queries for the following legal question. Each query should approach the topic from a different angle (e.g. by clause type, by party, by obligation).\n\nOriginal query: {query}", is_active: true, created_at: "2025-01-12T00:00:00Z", updated_at: "2025-01-12T00:00:00Z" },
 
   // technical-manuals prompts
   { id: "prm-005", partition: "technical-manuals", prompt_type: "rag_system", name: "Tech Support", content: "You are a technical support assistant. Help users find information in product documentation. Be concise and provide step-by-step instructions when applicable. Include code examples where relevant.", is_active: true, created_at: "2025-01-11T00:00:00Z", updated_at: "2025-01-13T00:00:00Z" },
   { id: "prm-006", partition: "technical-manuals", prompt_type: "contextualization", name: "Tech Contextualizer", content: "Given this chunk from a technical manual, add context about which product feature or API endpoint is being described. Mention any prerequisites or related sections.", is_active: true, created_at: "2025-01-12T00:00:00Z", updated_at: "2025-01-12T00:00:00Z" },
   { id: "prm-007", partition: "technical-manuals", prompt_type: "vlm_caption", name: "Diagram Captioner", content: "Describe this technical diagram or screenshot in detail. Identify UI elements, data flows, architecture components, or code structures shown. Provide a structured description that would help someone searching for this content.", is_active: true, created_at: "2025-01-13T00:00:00Z", updated_at: "2025-01-13T00:00:00Z" },
-  { id: "prm-008", partition: "technical-manuals", prompt_type: "hyde", name: "Tech HyDE", content: "Write a hypothetical technical documentation passage that would answer the following question. Include specific technical details, configuration examples, and step-by-step instructions.\n\nQuestion: {query}", is_active: true, created_at: "2025-01-14T00:00:00Z", updated_at: "2025-01-14T00:00:00Z" },
 
   // hr-policies prompts
   { id: "prm-009", partition: "hr-policies", prompt_type: "rag_system", name: "HR Bot", content: "You are an HR assistant. Answer employee questions about company policies. Always refer to the official policy document and provide the relevant section number.", is_active: false, created_at: "2025-01-12T00:00:00Z", updated_at: "2025-01-12T00:00:00Z" },
@@ -224,6 +260,157 @@ export const handlers = [
       })),
     }),
   ),
+
+  http.get(`${API}/partition/:partition/workspaces`, ({ params }) => {
+    const partition = params.partition as string;
+    if (!partitions.some((item) => item.name === partition)) {
+      return HttpResponse.json({ detail: "Partition not found" }, { status: 404 });
+    }
+    return HttpResponse.json({
+      workspaces: mockWorkspaces.filter((workspace) => workspace.partition_name === partition),
+    });
+  }),
+
+  http.post(`${API}/partition/:partition/workspaces`, async ({ params, request }) => {
+    const partition = params.partition as string;
+    const body = (await request.json()) as { workspace_id: string; display_name?: string };
+    if (!partitions.some((item) => item.name === partition)) {
+      return HttpResponse.json({ detail: "Partition not found" }, { status: 404 });
+    }
+    if (mockWorkspaces.some((workspace) => workspace.partition_name === partition && workspace.workspace_id === body.workspace_id)) {
+      return HttpResponse.json({ detail: "Workspace already exists" }, { status: 409 });
+    }
+    const workspace: MockWorkspace = {
+      workspace_id: body.workspace_id,
+      partition_name: partition,
+      display_name: body.display_name ?? null,
+      created_by: 1,
+      created_at: new Date().toISOString(),
+    };
+    mockWorkspaces.push(workspace);
+    mockWorkspaceFiles.set(mockWorkspaceKey(partition, workspace.workspace_id), []);
+    return HttpResponse.json({ status: "created", workspace_id: workspace.workspace_id }, { status: 201 });
+  }),
+
+  http.get(`${API}/partition/:partition/workspaces/:workspaceId/files`, ({ params, request }) => {
+    const partition = params.partition as string;
+    const workspaceId = params.workspaceId as string;
+    const key = mockWorkspaceKey(partition, workspaceId);
+    const workspace = mockWorkspaces.find(
+      (item) => item.partition_name === partition && item.workspace_id === workspaceId,
+    );
+    if (!workspace) {
+      return HttpResponse.json({ detail: "Workspace not found" }, { status: 404 });
+    }
+    const url = new URL(request.url);
+    if (
+      workspaceGenerationMismatch(
+        workspace,
+        url.searchParams.get("expected_created_at"),
+        url.searchParams.get("expected_created_at_is_null") === "true",
+      )
+    ) {
+      return HttpResponse.json(
+        { detail: "Workspace changed after it was loaded. Refresh and retry." },
+        { status: 409 },
+      );
+    }
+    return HttpResponse.json({ file_ids: mockWorkspaceFiles.get(key) ?? [] });
+  }),
+
+  http.post(`${API}/partition/:partition/workspaces/:workspaceId/files`, async ({ params, request }) => {
+    const partition = params.partition as string;
+    const workspaceId = params.workspaceId as string;
+    const key = mockWorkspaceKey(partition, workspaceId);
+    const body = (await request.json()) as {
+      file_ids: string[];
+      expected_created_at?: string;
+      expected_created_at_is_null?: boolean;
+    };
+    const workspace = mockWorkspaces.find(
+      (item) => item.partition_name === partition && item.workspace_id === workspaceId,
+    );
+    if (!workspace) return HttpResponse.json({ detail: "Workspace not found" }, { status: 404 });
+    if (
+      workspaceGenerationMismatch(
+        workspace,
+        body.expected_created_at ?? null,
+        body.expected_created_at_is_null ?? false,
+      )
+    ) {
+      return HttpResponse.json(
+        { detail: "Workspace changed after it was loaded. Refresh and retry." },
+        { status: 409 },
+      );
+    }
+    const existing = mockWorkspaceFiles.get(key);
+    if (!existing) return HttpResponse.json({ detail: "Workspace not found" }, { status: 404 });
+    const files = body.file_ids.map((fileId) => documents.find((document) => document.id === fileId && document.partition === partition));
+    if (files.some((file) => !file)) {
+      return HttpResponse.json({ detail: "File not found in partition" }, { status: 404 });
+    }
+    const next = new Set([...existing, ...body.file_ids]);
+    mockWorkspaceFiles.set(key, [...next]);
+    return HttpResponse.json({ status: "added", file_ids: body.file_ids });
+  }),
+
+  http.delete(`${API}/partition/:partition/workspaces/:workspaceId/files/:fileId`, ({ params, request }) => {
+    const partition = params.partition as string;
+    const workspaceId = params.workspaceId as string;
+    const fileId = params.fileId as string;
+    const key = mockWorkspaceKey(partition, workspaceId);
+    const workspace = mockWorkspaces.find(
+      (item) => item.partition_name === partition && item.workspace_id === workspaceId,
+    );
+    if (!workspace) return HttpResponse.json({ detail: "Workspace not found" }, { status: 404 });
+    const url = new URL(request.url);
+    if (
+      workspaceGenerationMismatch(
+        workspace,
+        url.searchParams.get("expected_created_at"),
+        url.searchParams.get("expected_created_at_is_null") === "true",
+      )
+    ) {
+      return HttpResponse.json(
+        { detail: "Workspace changed after it was loaded. Refresh and retry." },
+        { status: 409 },
+      );
+    }
+    const existing = mockWorkspaceFiles.get(key);
+    if (!existing || !existing.includes(fileId)) {
+      return HttpResponse.json({ detail: "File not found in workspace" }, { status: 404 });
+    }
+    mockWorkspaceFiles.set(key, existing.filter((id) => id !== fileId));
+    return HttpResponse.json({ status: "removed" });
+  }),
+
+  http.delete(`${API}/partition/:partition/workspaces/:workspaceId`, ({ params, request }) => {
+    const partition = params.partition as string;
+    const workspaceId = params.workspaceId as string;
+    const url = new URL(request.url);
+    const expectedCreatedAt = url.searchParams.get("expected_created_at");
+    const expectedCreatedAtIsNull = url.searchParams.get("expected_created_at_is_null") === "true";
+    const index = mockWorkspaces.findIndex(
+      (workspace) => workspace.partition_name === partition && workspace.workspace_id === workspaceId,
+    );
+    if (index < 0) return HttpResponse.json({ detail: "Workspace not found" }, { status: 404 });
+    if (workspaceGenerationMismatch(mockWorkspaces[index], expectedCreatedAt, expectedCreatedAtIsNull)) {
+      // A stale confirmation: the workspace was recreated under the same ID.
+      // Refuse to mutate either collection so the UI exercises its 409 refresh.
+      return HttpResponse.json(
+        { detail: "Workspace changed after it was loaded. Refresh and confirm deletion again." },
+        { status: 409 },
+      );
+    }
+    mockWorkspaces.splice(index, 1);
+    mockWorkspaceFiles.delete(mockWorkspaceKey(partition, workspaceId));
+    return HttpResponse.json({
+      status: "deleted",
+      orphaned_files_deleted: 0,
+      orphaned_files_failed: [],
+      kept_files: 0,
+    });
+  }),
 
   http.get(`${API}/partition/:name/config`, ({ params }) => {
     const name = params.name as string;
@@ -509,7 +696,6 @@ export const handlers = [
   http.get(`${API}/presets/options`, () =>
     HttpResponse.json({
       chunking_strategies: ["recursive", "sentence", "semantic", "markdown"],
-      retrieval_types: ["simple", "multiquery", "hyde"],
       reranker_providers: ["infinity", "openai", "none"],
       default_top_n: 10,
     }),

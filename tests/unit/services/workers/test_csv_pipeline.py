@@ -17,11 +17,12 @@ from core.indexing.topic_tags import TopicTagger
 from core.models.document import Document, DocumentType, TextBlock
 from core.models.stage_progress import StageEventStatus, StageFailureEffect
 from services.inference import runtime as runtime_module
+from services.storage.fs_object_store import FsObjectStore
 from services.workers.indexer_actor import _load_document
 from services.workers.parsers.parser_dispatcher import ParserDispatcher
 from services.workers.pipeline_builder import IndexingPipeline, PipelineTimeouts
 from services.workers.stage_tracker import StageTracker
-from services.workers.stages.store import INDEXING_TASK_ID_METADATA_KEY
+from services.workers.stages.store import INDEXING_ATTEMPT_METADATA_KEY, INDEXING_TASK_ID_METADATA_KEY
 
 
 @pytest.fixture(autouse=True)
@@ -222,6 +223,41 @@ async def test_batches_are_stored_before_reading_the_next_batch(setup_pipeline):
     assert pipeline.parser.closed
 
 
+@pytest.mark.parametrize("chunker_name", ["structured_section", "recursive_splitter"])
+async def test_xls_streaming_pipeline_preserves_worksheet_context(setup_pipeline, chunker_name):
+    from pathlib import Path
+
+    from core.chunking.recursive import RecursiveSplitter
+    from core.indexing.parsers.tabular.xls_parser import XlsParser
+
+    class StreamingOnlyXlsParser(XlsParser):
+        async def parse(self, document):
+            raise AssertionError("XLS ingestion must use the batch iterator")
+
+    pipeline, row, _ = setup_pipeline
+    chunker = pipeline.chunker
+    if chunker_name == "recursive_splitter":
+        chunker = RecursiveSplitter(chunk_size=200, chunk_overlap_rate=0.0, length_function=lambda t: len(t.split()))
+    pipeline = replace(pipeline, parser=StreamingOnlyXlsParser(batch_size=2), chunker=chunker)
+    fixture = Path(__file__).resolve().parents[3] / "resources" / "legacy_workbook.xls"
+    document = await _load_document(str(fixture), {"file_id": "xls-file", "filename": "workbook.xls"}, "customers")
+    assert document.content_type is DocumentType.XLS
+    assert document.raw_bytes is None
+    row["document"] = document
+
+    result = await pipeline.run(row)
+
+    assert result["stage"] == "stored"
+    chunks = [chunk for batch, _ in pipeline.vector_store.calls for chunk in batch]
+    assert all(chunk.metadata["tabular_format"] == "xls" for chunk in chunks)
+    sales = [chunk for chunk in chunks if chunk.metadata["sheet_name"] == "Quarter's sales"]
+    assert {row for chunk in sales for row in chunk.metadata["table_row_numbers"]} == {4, 6, 8}
+    assert {chunk.metadata["xls_batch_index"] for chunk in sales} == {1, 2}
+    assert all("Worksheet: Quarter" in chunk.text for chunk in sales)
+    assert any(chunk.metadata["sheet_name"] == "Single row" for chunk in chunks)
+    assert all("SECRET" not in chunk.text for chunk in chunks)
+
+
 async def test_xlsx_uses_the_same_streaming_pipeline_with_sheet_metadata(setup_pipeline):
     pipeline, row, _ = setup_pipeline
     pipeline = replace(pipeline, parser=RecordingXlsxParser())
@@ -379,7 +415,8 @@ async def test_csv_batches_do_not_overwrite_a_markdown_sidecar(setup_pipeline, t
     upload = tmp_path / "people.csv"
     upload.write_text(row["document"].text, encoding="utf-8")
     row["document"].source_path = str(upload)
-    pipeline = replace(pipeline, save_markdown=True, data_dir=tmp_path)
+    row["document"].metadata["source"] = str(upload)
+    pipeline = replace(pipeline, save_markdown=True, upload_store=FsObjectStore(tmp_path))
 
     await pipeline.run(row)
 
@@ -483,6 +520,32 @@ async def test_later_failure_cleans_only_current_attempt(setup_pipeline, failure
     assert "_replace_old_chunk_ids" not in row
     assert "chunks" not in row and "processed_document" not in row
     assert pipeline.parser.closed
+
+
+@pytest.mark.parametrize("file_format", ["csv", "xlsx"])
+async def test_a_queue_attempt_tags_its_chunks_and_cleans_only_its_own(setup_pipeline, file_format):
+    """Section 4 on the tabular path: each chunk carries the attempt, and a failure removes that attempt's only."""
+    pipeline, row, _ = setup_pipeline
+    if file_format == "xlsx":
+        pipeline = _use_workbook(pipeline, row)
+    row["attempt"] = 3
+    pipeline.vector_store.fail_at = 2
+
+    with pytest.raises(RuntimeError, match="store unavailable"):
+        await pipeline.run(row)
+
+    store = pipeline.vector_store
+    stored = [chunk for group, _ in store.calls for chunk in group]
+    assert stored
+    assert all(chunk.metadata[INDEXING_ATTEMPT_METADATA_KEY] == 3 for chunk in stored)
+    assert store.deleted_filters == [
+        {
+            "partition": "customers",
+            "file_id": "csv-file",
+            INDEXING_TASK_ID_METADATA_KEY: "current-attempt",
+            INDEXING_ATTEMPT_METADATA_KEY: 3,
+        }
+    ]
 
 
 async def test_empty_csv_does_not_delete_existing_index(setup_pipeline):

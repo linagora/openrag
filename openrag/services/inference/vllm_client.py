@@ -110,11 +110,13 @@ def _record_stream_usage(line: str) -> bool:
     return isinstance(payload, dict) and payload.get("choices") == [] and isinstance(payload.get("usage"), dict)
 
 
-def _parse_response(resp: httpx.Response) -> dict:
+def _parse_response(resp: httpx.Response, *, caller_shaped: bool = False) -> dict:
     try:
         return resp.json()
     except ValueError as e:
-        raise InferenceError(f"Invalid JSON from inference server ({resp.url}): {e}", status_code=502) from e
+        raise InferenceError(
+            f"Invalid JSON from inference server ({resp.url}): {e}", status_code=502, caller_shaped=caller_shaped
+        ) from e
 
 
 # A literal backslash followed by "u" and anything other than 4 hex digits.
@@ -451,16 +453,16 @@ class VLLMClient(LLM):
             resp = await self._client.post(f"{base_url}/completions", json=payload, headers=headers)
             resp.raise_for_status()
         except httpx.ConnectError as exc:
-            raise InferenceConnectionError(f"Cannot reach LLM at {base_url}") from exc
+            raise InferenceConnectionError(f"Cannot reach LLM at {base_url}", caller_shaped=overridden) from exc
         except httpx.TimeoutException as exc:
-            raise InferenceTimeoutError(f"LLM request timed out at {base_url}") from exc
+            raise InferenceTimeoutError(f"LLM request timed out at {base_url}", caller_shaped=overridden) from exc
         except httpx.HTTPStatusError as exc:
             raise InferenceError(
                 f"LLM error ({exc.response.status_code}): {exc.response.text[:500]}",
                 status_code=exc.response.status_code,
                 caller_shaped=overridden,
             ) from exc
-        return _parse_response(resp)
+        return _parse_response(resp, caller_shaped=overridden)
 
     @with_inference_metrics("chat", capture_usage=True)
     @with_circuit_breaker("llm", skip_if=_targets_client_endpoint)
@@ -479,16 +481,20 @@ class VLLMClient(LLM):
             resp = await self._client.post(f"{base_url}/chat/completions", json=payload, headers=headers)
             resp.raise_for_status()
         except httpx.ConnectError as exc:
-            raise InferenceConnectionError(f"Cannot reach LLM at {base_url}") from exc
+            raise InferenceConnectionError(f"Cannot reach LLM at {base_url}", caller_shaped=overridden) from exc
         except httpx.TimeoutException as exc:
-            raise InferenceTimeoutError(f"LLM request timed out at {base_url}") from exc
+            raise InferenceTimeoutError(f"LLM request timed out at {base_url}", caller_shaped=overridden) from exc
         except httpx.HTTPStatusError as exc:
             raise InferenceError(
                 f"LLM error ({exc.response.status_code}): {exc.response.text[:500]}",
                 status_code=exc.response.status_code,
                 caller_shaped=overridden,
             ) from exc
-        return _parse_response(resp)
+        return _parse_response(resp, caller_shaped=overridden)
+
+    def targets_caller_endpoint(self, metadata: object) -> bool:
+        # The condition under which _resolve_overrides honours the endpoint.
+        return bool(self._allow_custom_endpoint and client_llm_override(metadata).get("base_url"))
 
     async def stream_chat(self, messages: list[dict[str, str]], **kwargs) -> AsyncIterator[str]:
         base_url, model, headers, overridden = self._resolve_overrides(kwargs)
@@ -531,10 +537,12 @@ class VLLMClient(LLM):
                         outcome = "success"
                     yield line
         except httpx.ConnectError as exc:
-            raise InferenceConnectionError(f"Cannot reach LLM at {base_url}") from exc
+            raise InferenceConnectionError(f"Cannot reach LLM at {base_url}", caller_shaped=overridden) from exc
         except httpx.TimeoutException as exc:
             outcome = "timeout"
-            raise InferenceTimeoutError(f"LLM streaming request timed out at {base_url}") from exc
+            raise InferenceTimeoutError(
+                f"LLM streaming request timed out at {base_url}", caller_shaped=overridden
+            ) from exc
         except (GeneratorExit, asyncio.CancelledError):
             # Closed or cancelled by the consumer. After `[DONE]` that is the
             # normal end; before it, the client gave up — not a provider error.

@@ -2,39 +2,51 @@ from __future__ import annotations
 
 import asyncio
 import traceback
-from collections.abc import Callable
-from datetime import UTC, datetime
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AsyncExitStack, asynccontextmanager
+from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from core.models.catalog import DocumentStatus, IndexationJob, normalize_degraded_stages
+from core.models.catalog import (
+    FILE_FENCE_RENEW_INTERVAL_SECONDS,
+    FILE_FENCE_TTL_SECONDS,
+    FileFenceKind,
+    normalize_degraded_stages,
+)
 from core.models.document import Document, DocumentType
 from core.models.stage_progress import StageProgressWorkerSnapshot, StageTaskPhase
+from core.observability.file_fence_metrics import record_file_fence_renewal_failure
 from core.observability.ray_metrics import initialize_stage_writer_counters
+from core.ports.task_state import TaskRef, TaskStatePort
 from core.utils.error_summary import failure_reason_from_exception
 from core.utils.exceptions import NoIndexableContentError
+from core.utils.failure_kind import classify_failure
 from core.utils.logging import get_logger
-from services.workers.failure_reporting import log_interrupted_failure, log_task_failure, submit_task_failure
+from services.workers.failure_reporting import log_interrupted_failure, log_task_failure
 from services.workers.indexing_callback import send_indexing_callback
 from services.workers.pipeline_builder import (
     REPLACE_OLD_CHUNK_COLLECTION_ROW_KEY,
     REPLACE_OLD_CHUNK_IDS_ROW_KEY,
     IndexingPipeline,
 )
-from services.workers.ray_utils import retry_idempotent_ray_actor_method
 from services.workers.stage_event_writer import StageEventWriter
 from services.workers.stage_tracker import StageTracker
 from services.workers.stages._common import run_with_optional_timeout
 from services.workers.stages.store import INDEXING_TASK_ID_METADATA_KEY
 
+if TYPE_CHECKING:
+    from core.ports.object_store import ObjectStore
+    from services.storage.originals import OriginalsCleaner
+
 logger = get_logger()
 
 
 class _TaskCancelledBeforeStart(Exception):
-    """Internal signal: ``set_state(SERIALIZING)`` reported the task as already
-    fenced (cancelled) — not a failure, so it must skip failure-marking and the
-    error callback entirely (distinct from the TSM *raising*, which is a real
-    outage and does need both)."""
+    """Internal signal: the task state reported the task as already cancelled
+    when the worker started it — not a failure, so it must skip failure-marking
+    and the error callback entirely (distinct from the task state *raising*,
+    which is a real outage and does need both)."""
 
 
 class IndexerWorker:
@@ -44,21 +56,24 @@ class IndexerWorker:
     instantiable in tests.  The production Ray actor wraps this class
     (or applies ``@ray.remote`` at startup).
 
-    State transitions reported to *task_state_manager* are compatible
-    with the existing queue-monitoring states:
+    It reports the task's progress through *task_state* only
+    (:class:`~core.ports.task_state.TaskStatePort`), never to what keeps the
+    state. The transitions are compatible with the existing queue-monitoring
+    states:
 
     ``SERIALIZING`` — processing has started (parse + chunk + embed + store)
     ``COMPLETED``   — pipeline finished successfully
-    ``FAILED``      — pipeline raised; set via ``set_failed_if_not_cancelled``
+    ``FAILED``      — pipeline raised, unless the task was cancelled
 
     Callers are responsible for setting ``QUEUED`` *before* dispatching
-    the task, and for storing the object ref via ``set_object_ref``.
+    the task. On the Ray path the caller also stores the object ref
+    (``set_object_ref``), and passes a ``RayTaskState``.
     """
 
     def __init__(
         self,
         pipeline: IndexingPipeline,
-        task_state_manager: Any,
+        task_state: TaskStatePort,
         document_repo: Any = None,
         topic_tag_repo: Any = None,
         vector_store: Any = None,
@@ -66,14 +81,22 @@ class IndexerWorker:
         job_repo: Any = None,
         stage_snapshot_sink: Any = None,
         stage_writer_max_active_tasks: int = 1,
+        file_fence_repo: Any = None,
+        originals_cleaner: OriginalsCleaner | None = None,
+        upload_store: ObjectStore | None = None,
     ) -> None:
         self._pipeline = pipeline
-        self._tsm = task_state_manager
+        self._task_state = task_state
         self._document_repo = document_repo
         self._topic_tag_repo = topic_tag_repo
         self._vector_store = vector_store
         self._collection = collection
         self._job_repo = job_repo
+        self._file_fence_repo = file_fence_repo
+        self._originals_cleaner = originals_cleaner
+        # Where the upload is read from. Without one (tests), the task's path
+        # is read where it is.
+        self._upload_store = upload_store
         initialize_stage_writer_counters()
         self._stage_writer = (
             StageEventWriter(
@@ -85,6 +108,54 @@ class IndexerWorker:
             else None
         )
 
+    async def release_file_fence(self, *, partition: str, file_id: str, holder_id: str | None) -> None:
+        """Free the file after its last write (#1430).
+
+        On success that is before the outcome is reported, and after the
+        workspace attachment when one follows, so a client that sees the task
+        settle may replace the file at once. The pool's own release, when the
+        task settles, is a backstop.
+        """
+        if self._file_fence_repo is None or not holder_id or not file_id:
+            return
+        try:
+            await self._file_fence_repo.release(partition=partition, file_id=file_id, holder_id=holder_id)
+        except Exception as exc:  # noqa: BLE001 - the pool releases it again, and the lease expires
+            logger.bind(file_id=file_id, partition=partition).warning(
+                "Failed to release the file fence", error=str(exc)
+            )
+
+    async def keep_file_fence_alive(self, *, partition: str, file_id: str, holder_id: str | None) -> None:
+        """Renew this task's fence while the worker runs it (#1430).
+
+        The pool renews it too, but only while the pool actor lives; this
+        renewal runs where the work runs. It stops once the fence is no longer
+        this task's: the catalog write refuses the task then anyway.
+        """
+        if self._file_fence_repo is None or not holder_id or not file_id:
+            return
+        while True:
+            await asyncio.sleep(FILE_FENCE_RENEW_INTERVAL_SECONDS)
+            try:
+                renewed = await self._file_fence_repo.renew(
+                    partition=partition, file_id=file_id, holder_id=holder_id, ttl_seconds=FILE_FENCE_TTL_SECONDS
+                )
+            except Exception as exc:  # noqa: BLE001 - the next round retries, and the lease outlasts three misses
+                record_file_fence_renewal_failure(holder_kind=FileFenceKind.INDEX.value)
+                logger.bind(file_id=file_id, partition=partition).warning(
+                    "Failed to renew the file fence; retrying.", error=str(exc)
+                )
+                continue
+            if not renewed:
+                return
+
+    async def holds_file_fence(self, *, partition: str, file_id: str, holder_id: str | None) -> bool:
+        """Whether this task still holds the file's fence; always True without fences."""
+        if self._file_fence_repo is None or not holder_id or not file_id:
+            return True
+        fence = await self._file_fence_repo.get(partition=partition, file_id=file_id)
+        return fence is not None and fence.holder_id == holder_id
+
     async def close_stage_writer(self) -> None:
         if self._stage_writer is not None:
             await self._stage_writer.close()
@@ -94,65 +165,28 @@ class IndexerWorker:
             return None
         return self._stage_writer.snapshot_for_task(task_id)
 
-    async def _record_started(
-        self,
-        task_id: str,
-        *,
-        partition: str,
-        metadata: dict[str, Any],
-        user: dict[str, Any] | None,
-    ) -> None:
-        """Stamp the durable row with the moment the task left the queue.
+    @asynccontextmanager
+    async def _local_upload(self, object_key: str | None, source: str) -> AsyncIterator[tuple[str, str | None]]:
+        """A path on this node holding the task's upload, and the key that names it.
 
-        Best-effort like every other job write: history must never fail
-        indexing. Written here because this is the only place that observes the
-        queued-to-running transition, and ``started_at`` is what makes queue
-        wait separable from service time.
+        The store's local copy, valid until the context exits: on the
+        filesystem, the stored file itself. A task without a key (one queued
+        before keys were recorded) names it by its ``source``. One the store
+        doesn't keep (a path outside ``data_dir``) is read where it is, as
+        before the object store, and has no key.
         """
-        if self._job_repo is None:
-            return
-        try:
-            await self._job_repo.upsert_job(
-                IndexationJob(
-                    id=task_id,
-                    status=DocumentStatus.SERIALIZING,
-                    partition=partition,
-                    file_id=metadata.get("file_id"),
-                    user_id=(user or {}).get("id"),
-                    stage_tracking_version=1,
-                    started_at=datetime.now(UTC),
+        store = self._upload_store
+        key = store.key_of({"object_key": object_key, "source": source}) if store is not None else None
+        if key is None:
+            if store is not None:
+                logger.warning(
+                    f"The upload store doesn't keep {source}: reading it where it is. "
+                    "Does this worker's DATA_DIR resolve to the API's?"
                 )
-            )
-        except Exception as exc:
-            logger.warning("Failed to record indexing job start", task_id=task_id, error=str(exc))
-
-    async def _record_completed(
-        self,
-        task_id: str,
-        *,
-        partition: str,
-        metadata: dict[str, Any],
-        user: dict[str, Any] | None,
-        degraded_stages: list[str],
-    ) -> None:
-        """Repair durable history when the in-memory task receipt was evicted."""
-        if self._job_repo is None:
+            yield source, None
             return
-        try:
-            await self._job_repo.upsert_job(
-                IndexationJob(
-                    id=task_id,
-                    status=DocumentStatus.COMPLETED,
-                    partition=partition,
-                    file_id=metadata.get("file_id"),
-                    user_id=(user or {}).get("id"),
-                    degraded_stages=degraded_stages,
-                    stage_tracking_version=1,
-                    completed_at=datetime.now(UTC),
-                )
-            )
-        except Exception as exc:
-            logger.warning("Failed to repair completed indexing job", task_id=task_id, error=str(exc))
+        async with self._upload_store.local_copy(key) as local:
+            yield str(local), key
 
     async def process_file(
         self,
@@ -161,6 +195,7 @@ class IndexerWorker:
         path: str,
         metadata: dict[str, Any],
         partition: str,
+        object_key: str | None = None,
         user: dict[str, Any] | None = None,
         workspace_ids: list[str] | None = None,
         replace: bool = False,
@@ -171,6 +206,8 @@ class IndexerWorker:
         require_existing_partition: bool = False,
         resolved_prompts: dict[str, str] | None = None,
         on_failure_report: Callable[[], None] | None = None,
+        fence_holder_id: str | None = None,
+        before_success: Callable[[], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
         """Run one file through the indexing pipeline.
 
@@ -184,13 +221,27 @@ class IndexerWorker:
 
         *on_failure_report* is called once the failed run is cleaned up, right
         before its failure is reported.
+
+        With *fence_holder_id*, the catalog write is refused unless this task
+        still holds the file's fence (#1430); the failure path then removes the
+        vectors it stored. *before_success* runs the caller's own last writes
+        (the workspace attachment) after the catalog write and while the fence
+        is still held, so the fence is released, the task completed and the
+        callback sent only once the file is fully written. If it raises, the
+        run fails like any other.
         """
         file_id = metadata.get("file_id", "")
+        task = TaskRef(
+            task_id=task_id, partition=partition, file_id=metadata.get("file_id"), user_id=(user or {}).get("id")
+        )
         log = logger.bind(file_id=file_id, partition=partition, task_id=task_id)
         row: dict[str, Any] | None = None
         catalog_written = False
         stage_tracker: StageTracker | None = None
         stage_tracker_finalization_attempted = False
+        # Holds the upload's local copy from the load to the end of the
+        # pipeline run, which is all that reads it.
+        local_upload = AsyncExitStack()
 
         def finish_stage_tracker_once() -> None:
             nonlocal stage_tracker_finalization_attempted
@@ -205,13 +256,9 @@ class IndexerWorker:
         try:
             if self._stage_writer is not None:
                 await self._stage_writer.wait_for_summary_capacity()
-            # Inside the try so a TaskStateManager outage here still reaches
-            # the except block below and sends the error callback.
-            accepted = await retry_idempotent_ray_actor_method(
-                lambda: self._tsm.set_state.remote(task_id, "SERIALIZING"),
-                task_description=f"set_state({task_id}, SERIALIZING)",
-            )
-            if accepted is False:
+            # Inside the try so a task-state outage here still reaches the
+            # except block below and sends the error callback.
+            if not await self._task_state.start(task):
                 raise _TaskCancelledBeforeStart
             stage_tracker = StageTracker(
                 task_id,
@@ -219,8 +266,8 @@ class IndexerWorker:
             )
             if self._stage_writer is not None:
                 self._stage_writer.register_tracker(stage_tracker)
-            await self._record_started(task_id, partition=partition, metadata=metadata, user=user)
-            document = await _load_document(path, metadata, partition)
+            local_path, upload_key = await local_upload.enter_async_context(self._local_upload(object_key, path))
+            document = await _load_document(local_path, metadata, partition, object_key=upload_key)
             # One indexation timestamp for this file, shared by the Milvus chunks
             # (via the store stage) and the Postgres catalog row, so they agree.
             row: dict[str, Any] = {
@@ -245,6 +292,7 @@ class IndexerWorker:
                 row = await self._pipeline.run(row, stage_tracker=stage_tracker)
             else:
                 row = await self._pipeline.run(row)
+            await _release_local_upload(local_upload, log)
             _safe_stage_tracker_call(stage_tracker, "set_phase", StageTaskPhase.FINALIZING)
             stored_count = row.get("stored_count", 0)
             if stored_count == 0:
@@ -254,8 +302,14 @@ class IndexerWorker:
             degraded_stages = normalize_degraded_stages(row.get("degraded_stages"))
 
             if self._document_repo is not None:
+                cleaner = self._originals_cleaner
+                # Read under the fence, before the commit points the row elsewhere.
+                replaced_original = (
+                    await cleaner.original_of(file_id, partition) if replace and cleaner is not None else None
+                )
                 wrote_catalog = await _write_catalog_record(
                     doc_repo=self._document_repo,
+                    task_id=task_id,
                     metadata=metadata,
                     partition=partition,
                     user=user,
@@ -267,6 +321,7 @@ class IndexerWorker:
                     workspace_ids=workspace_ids,
                     embedder_fingerprint=row.get("embedder_fingerprint"),
                     degraded_stages=degraded_stages,
+                    fence_holder_id=fence_holder_id,
                 )
                 if not wrote_catalog:
                     raise RuntimeError("Catalog row was not written after vector indexing")
@@ -276,6 +331,10 @@ class IndexerWorker:
                     row=row,
                     timeout=getattr(getattr(self._pipeline, "timeouts", None), "store", None),
                 )
+                if cleaner is not None and replaced_original is not None:
+                    # Before the fence is released: once it is, another
+                    # replace of this file can start.
+                    await cleaner.delete_unreferenced([replaced_original])
             if self._topic_tag_repo is not None:
                 await _replace_topic_tags_if_needed(
                     topic_tag_repo=self._topic_tag_repo,
@@ -284,21 +343,12 @@ class IndexerWorker:
                     partition=partition,
                     indexation_config=indexation_config,
                 )
+            if before_success is not None:
+                await before_success()
+            await self.release_file_fence(partition=partition, file_id=file_id, holder_id=fence_holder_id)
             finish_stage_tracker_once()
-            completion_outcome = await retry_idempotent_ray_actor_method(
-                lambda: self._tsm.complete_with_degraded_stages.remote(task_id, degraded_stages),
-                task_description=f"complete_with_degraded_stages({task_id})",
-            )
-            if completion_outcome == "missing":
-                await self._record_completed(
-                    task_id,
-                    partition=partition,
-                    metadata=metadata,
-                    user=user,
-                    degraded_stages=degraded_stages,
-                )
-                log.warning("Task receipt was missing after the catalog commit; durable history was repaired")
-            elif completion_outcome == "cancelled":
+            completion_outcome = await self._task_state.complete(task, degraded_stages)
+            if completion_outcome == "cancelled":
                 log.info("Task was cancelled after the catalog commit; suppressing terminal callback")
                 return {
                     "stored_count": row.get("stored_count", 0),
@@ -308,11 +358,13 @@ class IndexerWorker:
             elif completion_outcome != "completed":
                 raise RuntimeError(f"Task state manager rejected completion for task {task_id}")
         except _TaskCancelledBeforeStart:
-            # The TSM already told us this task is fenced/cancelled — no need to
+            # The task state already told us this task is cancelled — no need to
             # ask it again, and a cancellation must not fire an error callback.
             raise RuntimeError(f"Task {task_id} was cancelled before indexing started") from None
         except Exception as exc:
             error_reason = failure_reason_from_exception(exc)
+            # Once, for the task state and the callback alike: they can't disagree.
+            failure = classify_failure(exc)
             try:
                 finish_stage_tracker_once()
                 should_cleanup_vectors = row is not None and (
@@ -326,22 +378,22 @@ class IndexerWorker:
                         partition=partition,
                         task_id=task_id,
                     )
+                await self.release_file_fence(partition=partition, file_id=file_id, holder_id=fence_holder_id)
                 tb = traceback.format_exc()
                 if on_failure_report is not None:
                     on_failure_report()
                 try:
-                    was_failed = await retry_idempotent_ray_actor_method(
-                        lambda: submit_task_failure(
-                            self._tsm,
-                            task_id,
-                            tb,
-                            error_reason,
-                        ),
-                        task_description=f"set_failed_if_not_cancelled({task_id})",
+                    was_failed = await self._task_state.fail(task, failure, tb, error_reason)
+                except Exception as report_error:
+                    # The outcome is unknown: whatever settles the task later
+                    # tells the client. (The Ray adapter answers True itself
+                    # when its actor is unreachable.)
+                    log.opt(exception=exc).error(
+                        "File indexing failed; its outcome could not be recorded.",
+                        error_reason=error_reason,
+                        report_error=str(report_error),
                     )
-                except Exception:
-                    # TSM still unreachable: treat as failed so the callback still fires.
-                    was_failed = True
+                    was_failed = False
             except asyncio.CancelledError:
                 log_interrupted_failure(log, exc, error_reason)
                 raise
@@ -355,7 +407,13 @@ class IndexerWorker:
                 # so an error raised in between belongs to a cancelled task.
                 log_task_failure(log, exc, error_reason)
                 await send_indexing_callback(
-                    callback_url, partition, file_id, "error", metadata, callback_token=callback_token
+                    callback_url,
+                    partition,
+                    file_id,
+                    "error",
+                    metadata,
+                    callback_token=callback_token,
+                    failure=failure,
                 )
             raise
         else:
@@ -376,10 +434,19 @@ class IndexerWorker:
             # failure handler. Close the observed sequence without inventing an
             # end transition for an invocation that was interrupted.
             finish_stage_tracker_once()
+            await _release_local_upload(local_upload, log)
         # The raw upload is purged (when configured) by the enclosing actor, not
         # here: cleanup must also cover failures that happen *before* this method
         # runs (catalog/registry init, the SERIALIZING state update). See
         # ``delete_uploaded_file`` and ``IndexerWorkerActor.process_file``.
+
+
+async def _release_local_upload(local_upload: AsyncExitStack, log: Any) -> None:
+    """Release the upload's local copy; again is a no-op. A failure is only logged."""
+    try:
+        await local_upload.aclose()
+    except Exception as exc:  # noqa: BLE001 - a leftover local copy must not change the task's outcome
+        log.warning(f"Could not release the local copy of the upload: {exc}")
 
 
 def _safe_stage_tracker_call(tracker: StageTracker, method: str, *args: Any, **kwargs: Any) -> None:
@@ -415,6 +482,7 @@ async def _write_catalog_record(
     *,
     doc_repo: Any,
     metadata: dict[str, Any],
+    task_id: str | None = None,
     partition: str,
     user: dict[str, Any] | None,
     replace: bool,
@@ -425,12 +493,17 @@ async def _write_catalog_record(
     workspace_ids: list[str] | None = None,
     embedder_fingerprint: dict[str, str | None] | None = None,
     degraded_stages: list[str] | None = None,
+    fence_holder_id: str | None = None,
 ) -> bool:
     """Record an indexed file in the catalog, which is what makes it visible.
 
     With ``embedder_fingerprint``, the repo first checks that the partition's
     embedder is still the config the vectors were built with, and refuses the
     file otherwise (#958); the caller's failure path then removes its vectors.
+
+    A new file consumes the file slot reserved under ``task_id``: a
+    quota-capped upload runs under its reservation's id (#664). Any other task
+    holds no slot, and the insert counts the file instead.
     """
     file_id = metadata.get("file_id", "")
     file_metadata = {key: value for key, value in metadata.items() if key != "page"}
@@ -438,6 +511,8 @@ async def _write_catalog_record(
     config_kwargs = {"indexation_config": indexation_config} if indexation_config is not None else {}
     if embedder_fingerprint is not None:
         config_kwargs["embedder_fingerprint"] = embedder_fingerprint
+    if fence_holder_id is not None:
+        config_kwargs["fence_holder_id"] = fence_holder_id
     if replace:
         return await doc_repo.update_file_in_partition(
             file_id=file_id,
@@ -464,6 +539,7 @@ async def _write_catalog_record(
         # Stay protected until the outer worker has completed every attachment.
         independently_indexed=True,
         content_sha256=metadata.get("content_sha256"),
+        quota_reservation_id=task_id,
         **config_kwargs,
     )
 
@@ -558,6 +634,8 @@ async def _load_document(
     path: str,
     metadata: dict[str, Any],
     partition: str,
+    *,
+    object_key: str | None = None,
 ) -> Document:
     p = Path(path)
     file_id = metadata.get("file_id")
@@ -578,26 +656,21 @@ async def _load_document(
     # document metadata so it never leaks into chunk metadata.
     filename = _display_filename(path, metadata)
     content_type = Document.detect_content_type(filename, metadata.get("mimetype"))
-    raw_bytes = None if content_type in {DocumentType.CSV, DocumentType.XLSX} else await asyncio.to_thread(p.read_bytes)
+    raw_bytes = (
+        None
+        if content_type in {DocumentType.CSV, DocumentType.XLS, DocumentType.XLSX}
+        else await asyncio.to_thread(p.read_bytes)
+    )
     return Document(
         id=file_id,
         filename=filename,
         raw_bytes=raw_bytes,
-        # The file the caller supplied, so path-based parsers can hand it
-        # across the actor boundary instead of writing a node-local temp
-        # (#911). It outlives the pipeline: ``indexer_pool`` purges the upload
-        # only after indexing settles, and only when ``save_uploaded_files``
-        # is off.
-        #
-        # Placeable only when that file is on shared storage, which is a
-        # property of the caller, not of this function. The upload routes save
-        # under ``config.paths.data_dir`` (Helm RWX volume, Compose bind
-        # mount), so they are. ``MCPService.index_url`` downloads to a
-        # ``NamedTemporaryFile`` in the node's own temp dir, so it is not — on
-        # a multi-node cluster a worker elsewhere cannot open it. That is the
-        # pre-existing #911 behaviour for that route rather than a regression,
-        # and closing it means downloading into ``data_dir``.
+        # The upload's local copy (``IndexerWorker._local_upload``), valid for
+        # the whole pipeline run: path-based parsers read it in place instead
+        # of writing a temp file. A parser pool, which may run on another node,
+        # is handed its key with it and reads the object where it runs.
         source_path=str(p),
+        object_key=object_key,
         content_type=content_type,
         partition=partition,
         metadata=dict(metadata),
@@ -613,20 +686,20 @@ def _display_filename(path: str, metadata: dict[str, Any]) -> str:
     return Path(path).name
 
 
-async def delete_uploaded_file(path: str, logger: Any) -> None:
-    """Remove the raw upload from disk, swallowing any cleanup error.
+async def delete_uploaded_file(store: ObjectStore, key: str, logger: Any) -> None:
+    """Delete a task's upload, swallowing any cleanup error.
 
-    Called from the actor boundary (``IndexerWorkerActor.process_file``) when
-    ``save_uploaded_files`` is off, so a client that manages its own files never
-    has a disk copy left behind — even when indexing fails before the pipeline
-    runs. A failed delete must never turn indexing into a failure, so the error
-    is logged and discarded.
+    Called from the actor boundary (``IndexerWorkerActor.process_file``) for an
+    upload not kept after indexing, so a client that manages its own files
+    never has a stored copy left behind — even when indexing fails before the
+    pipeline runs. A failed delete must never turn indexing into a failure, so
+    the error is logged and discarded.
     """
     try:
-        await asyncio.to_thread(Path(path).unlink, missing_ok=True)
-        logger.debug(f"Deleted input file: {path}")
+        await store.delete(key)
+        logger.debug(f"Deleted input file: {key}")
     except Exception as cleanup_err:  # noqa: BLE001 - cleanup must not fail the task
-        logger.warning(f"Failed to delete input file {path}: {cleanup_err}")
+        logger.warning(f"Failed to delete input file {key}: {cleanup_err}")
 
 
 __all__ = ["IndexerWorker", "delete_uploaded_file"]

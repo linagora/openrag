@@ -64,6 +64,78 @@ def test_docling_num_gpus_zero_when_not_requested(monkeypatch):
     assert docling_workers._docling_num_gpus(_config(docling_num_gpus=0)) == 0
 
 
+# --- a conversion stops itself inside the bounds wrapping it -------------------
+
+
+def test_the_converter_is_built_with_the_document_bound():
+    from docling.datamodel.base_models import InputFormat
+    from services.workers.parsers.docling_runtime import build_converter
+
+    converter = build_converter(120.0)
+
+    options = converter.format_to_options[InputFormat.PDF].pipeline_options
+    assert options.document_timeout == 120.0
+
+
+def test_the_worker_converts_under_the_configured_bound(monkeypatch):
+    """Its own ``__init__``, which the other tests skip: the bound reaches both
+    Docling and the check on what Docling returns."""
+    from core.config.indexation import LoaderConfig
+
+    loader = LoaderConfig(docling_timeout=200, parse_timeout=100, docling_document_timeout_ratio=0.5)
+    monkeypatch.setattr(docling_workers, "load_config", lambda: SimpleNamespace(loader=loader))
+    monkeypatch.setattr(
+        docling_workers, "build_converter", lambda document_timeout=None: SimpleNamespace(bound=document_timeout)
+    )
+
+    worker = docling_workers.DoclingWorker.__ray_metadata__.modified_class()
+
+    assert worker.converter.bound == 50
+    assert worker.document_timeout == 50
+
+
+def _converter_keeping(pages, page_count=10, takes=0.0):
+    """A converter whose result holds the (0-based) ``pages`` of a ``page_count``-page file."""
+
+    def convert(path, page_range):
+        time.sleep(takes)
+        return SimpleNamespace(
+            input=SimpleNamespace(page_count=page_count), pages=[SimpleNamespace(page_no=no) for no in pages]
+        )
+
+    return SimpleNamespace(convert=convert)
+
+
+@pytest.mark.parametrize("pages", [range(4), []])
+def test_a_conversion_stopped_before_its_last_page_fails(pages):
+    converter = _converter_keeping(pages, takes=0.05)
+
+    with pytest.raises(docling_workers.DoclingDocumentTimeout, match=rf"big\.pdf.*\({len(pages)} pages done\)"):
+        docling_workers._convert_within_bound(converter, "/tmp/x/copy", (1, 10), 0.01, "big.pdf")
+
+
+def test_a_missing_last_page_inside_the_bound_is_not_a_timeout():
+    """A page Docling could not read is dropped from its result too."""
+    converter = _converter_keeping(range(9))
+
+    result = docling_workers._convert_within_bound(converter, "/tmp/x/a.pdf", (1, 10), 60.0, "a.pdf")
+
+    assert len(result.pages) == 9
+
+
+@pytest.mark.parametrize(
+    ("pages", "page_range"),
+    [(range(10), (1, 2000)), (range(3), (1, 3)), ([0, 1, 9], (1, 10))],
+    ids=["range past the end", "capped range", "an unreadable page in the middle"],
+)
+def test_a_slow_conversion_that_reached_its_last_page_is_returned(pages, page_range):
+    converter = _converter_keeping(pages, takes=0.05)
+
+    result = docling_workers._convert_within_bound(converter, "/tmp/x/a.pdf", page_range, 0.01, "a.pdf")
+
+    assert [page.page_no for page in result.pages] == list(pages)
+
+
 # --- #722: the detached pool supervisor must survive its own crashes ----------
 
 
@@ -120,7 +192,7 @@ async def test_parse_builds_blocks_off_the_event_loop(monkeypatch):
         return "text"
 
     async def _fake_dispatch(path):
-        return _fake_conversion(n_pages=1, n_pictures=0)
+        return [_fake_conversion(n_pages=1, n_pictures=0)]
 
     monkeypatch.setattr(loader, "_dispatch", _fake_dispatch)
     monkeypatch.setattr(docling_workers, "_page_markdown", _slow_export)
@@ -169,7 +241,7 @@ async def test_cancelling_parse_stops_building_the_blocks(monkeypatch, slow_step
         monkeypatch.setattr(docling_workers, "decode_data_uri", _slow(b"png"))
 
     async def _fake_dispatch(path):
-        return result
+        return [result]
 
     monkeypatch.setattr(loader, "_dispatch", _fake_dispatch)
 
@@ -240,9 +312,9 @@ def test_a_parse_cancelled_while_the_index_is_built_exports_no_page(monkeypatch)
 # ----------------------------------------------------------------------------------
 
 
-def _docling_document(n_pages: int = 3) -> DoclingDocument:
+def _docling_document(n_pages: int = 3, first_page: int = 1) -> DoclingDocument:
     document = DoclingDocument(name="report")
-    for page_no in range(1, n_pages + 1):
+    for page_no in range(first_page, first_page + n_pages):
         document.add_page(page_no=page_no, size=Size(width=100, height=100))
     return document
 
@@ -264,7 +336,7 @@ def _add_picture(document: DoclingDocument, page_no: int | None, *, width: int =
 def _postprocess(document: DoclingDocument):
     loader = docling_workers.DoclingLoader.__new__(docling_workers.DoclingLoader)
     result = SimpleNamespace(pages=[None] * len(document.pages), document=document)
-    return loader._postprocess(result, threading.Event())
+    return loader._postprocess([result], threading.Event())
 
 
 def test_each_picture_is_printed_as_the_ref_of_its_own_block():
@@ -287,6 +359,54 @@ def test_each_picture_is_printed_as_the_ref_of_its_own_block():
     ]
     assert [b.metadata["markdown_ref"] for b in image_blocks] == [f"![](docling_img_{i})" for i in range(3)]
     assert [b.page_number for b in image_blocks] == [1, 1, 3]
+
+
+async def test_the_chunks_of_a_conversion_make_one_document(monkeypatch):
+    """A conversion can come back in page chunks, each numbering its pages as
+    the PDF does. Each page and picture keeps its own page, the picture refs run
+    on across chunks (each chunk's document numbers its pictures from 0), the
+    pages add up, and the progress runs on across chunks."""
+    first, second = _docling_document(3), _docling_document(2, first_page=4)
+    _add_text(first, 1, "Page one")
+    _add_picture(first, 1)
+    _add_picture(first, 3)
+    _add_text(second, 4, "Page four")
+    _add_picture(second, 4)
+    _add_text(second, 5, "Page five")
+    chunks = [
+        SimpleNamespace(pages=[None] * 3, document=first),
+        SimpleNamespace(pages=[None] * 2, document=second),
+    ]
+    loader = docling_workers.DoclingLoader.__new__(docling_workers.DoclingLoader)
+
+    async def _fake_dispatch(path):
+        return chunks
+
+    reported: list[tuple[int, int]] = []
+
+    def _report(substage, _message, progress=None, total=None):
+        if substage == "parse.text":
+            reported.append((progress, total))
+
+    monkeypatch.setattr(loader, "_dispatch", _fake_dispatch)
+    monkeypatch.setattr(docling_workers, "report_parser_substage", _report)
+
+    parsed = await loader.parse(_pdf())
+
+    assert parsed.page_count == 5
+    assert [(b.page_number, b.text) for b in parsed.text_blocks] == [
+        (1, "Page one\n\n![](docling_img_0)"),
+        (2, ""),
+        (3, "![](docling_img_1)"),
+        (4, "Page four\n\n![](docling_img_2)"),
+        (5, "Page five"),
+    ]
+    assert [(b.page_number, b.metadata["markdown_ref"]) for b in parsed.images] == [
+        (1, "![](docling_img_0)"),
+        (3, "![](docling_img_1)"),
+        (4, "![](docling_img_2)"),
+    ]
+    assert reported == [(0, 5), (1, 5), (2, 5), (3, 5), (4, 5), (5, 5)]
 
 
 def test_a_furniture_picture_does_not_stop_the_body_pictures_of_its_page_anchoring():

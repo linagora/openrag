@@ -346,3 +346,37 @@ async def test_get_indexation_config_reads_one_partitions_row(postgres_store):
     assert await repo.get_indexation_config("f1", a) == {"embedder": "e5"}
     assert await repo.get_indexation_config("f1", b) is None
     assert await repo.get_indexation_config("missing", a) is None
+
+
+async def test_a_write_with_no_connection_never_started():
+    import asyncpg
+    from core.utils.exceptions import CatalogWriteNotStartedError
+    from services.persistence.document_repo import PgDocumentRepository
+
+    # Nothing listens on port 1: the pool's first acquire is refused.
+    pool = await asyncpg.create_pool("postgresql://openrag:x@127.0.0.1:1/openrag", min_size=0)
+    try:
+        repo = PgDocumentRepository(pool_getter=lambda: pool)
+        with pytest.raises(CatalogWriteNotStartedError) as raised:
+            await repo.add_file_to_partition(file_id="f1", partition="p", file_metadata={})
+    finally:
+        await pool.close()
+
+    assert isinstance(raised.value.__cause__, OSError)
+
+
+async def test_a_statement_the_catalog_refuses_is_raised_as_it_is_and_writes_nothing(postgres_store):
+    import asyncpg
+
+    partition = await _seed_partition(postgres_store)
+    repo = postgres_store.document_repo
+
+    # jsonb takes no NUL: Postgres refuses the INSERT, a data exception (22).
+    with pytest.raises(asyncpg.PostgresError) as raised:
+        await repo.add_file_to_partition(
+            file_id="f1", partition=partition, file_metadata={}, indexation_config={"name": "a\u0000b"}
+        )
+
+    assert raised.value.sqlstate.startswith("22")
+    assert await repo.get_indexation_config("f1", partition) is None
+    assert await repo.add_file_to_partition(file_id="f1", partition=partition, file_metadata={})

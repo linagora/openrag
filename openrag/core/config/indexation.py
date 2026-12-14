@@ -87,8 +87,11 @@ class FileLoadersConfig(ConfigMixin):
     eml: str = "EmlLoader"
     docx: str = "DocxLoader"
     pptx: str = "PPTXLoader"
+    xls: str = "XlsParser"
     xlsx: str = "XlsxParser"
     xlsm: str = "XlsxParser"
+    odt: str = "OdtLoader"
+    odp: str = "OdpLoader"
     doc: str = "DocLoader"
     png: str = "ImageLoader"
     jpeg: str = "ImageLoader"
@@ -129,6 +132,7 @@ class MimetypesConfig(ConfigMixin):
         default=".pptx",
         alias="application/vnd.openxmlformats-officedocument.presentationml.presentation",
     )
+    application_xls: str = Field(default=".xls", alias="application/vnd.ms-excel")
     application_xlsx: str = Field(
         default=".xlsx",
         alias="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -137,6 +141,8 @@ class MimetypesConfig(ConfigMixin):
         default=".xlsm",
         alias="application/vnd.ms-excel.sheet.macroEnabled.12",
     )
+    application_odt: str = Field(default=".odt", alias="application/vnd.oasis.opendocument.text")
+    application_odp: str = Field(default=".odp", alias="application/vnd.oasis.opendocument.presentation")
     application_msword: str = Field(default=".doc", alias="application/msword")
     image_png: str = Field(default=".png", alias="image/png")
     image_jpeg: str = Field(default=".jpeg", alias="image/jpeg")
@@ -201,6 +207,10 @@ class LoaderConfig(ConfigMixin):
     # embedding, and storage. The upload hash is calculated while streaming the
     # file to disk, so this does not add a second read for HTTP uploads.
     content_deduplication_enabled: bool = True
+    # Where the per-file fences live (#1430). ``ray``: the TaskStateManager
+    # fences only, as before. ``postgres``: a Postgres fence too, which also
+    # covers a replace and refuses a catalog write whose fence was taken.
+    file_fences: Literal["ray", "postgres"] = "ray"
     mimetypes: MimetypesConfig = Field(default_factory=MimetypesConfig)
     local_whisper: LocalWhisperConfig = Field(default_factory=LocalWhisperConfig)
     file_loaders: FileLoadersConfig = Field(default_factory=FileLoadersConfig)
@@ -216,6 +226,16 @@ class LoaderConfig(ConfigMixin):
     # documents and the GPU, so it has to be measured per deployment rather than
     # guessed here.
     marker_parse_memory_limit_mb: int = Field(default=0, ge=0)
+    # Largest page, in megapixels, a Marker child renders at its usual 192 dpi
+    # (#1533). A child renders every page of its chunk twice before parsing, at
+    # 96 and 192 dpi, at the size the page box declares: a scan declared at one
+    # point per pixel renders at ~180 MB a page, and the file sets that. A chunk
+    # whose largest page is over the cap is rendered at a lower dpi, both
+    # renders keeping their ratio, never below 72 dpi (a page larger than the
+    # cap even then renders above it). At 16, a chunk whose pages are all A2 or
+    # smaller is untouched.
+    # 0 disables it.
+    marker_max_page_megapixels: float = Field(default=16.0, ge=0)
     # PyMuPDF (the default PDF backend) is not thread-safe, so one shared thread
     # serializes every PDF in a worker. More than one worker, or a memory
     # ceiling, moves parsing into child processes, which lift that and take the
@@ -241,7 +261,12 @@ class LoaderConfig(ConfigMixin):
     docling_num_gpus: float = Field(default=0.01, ge=0)
     docling_pool_size: int = Field(default=1, ge=1)
     docling_max_tasks_per_worker: int = Field(default=2, ge=1)
-    docling_timeout: int = 3600
+    # Must be > 0: it bounds the Ray actor calls and sets the ceiling for
+    # docling_document_timeout, so 0/negative would fail every conversion.
+    docling_timeout: int = Field(default=3600, gt=0)
+    # Headroom keeping Docling's own document bound under the bounds that wrap
+    # it, so a conversion stops itself before they cancel its await.
+    docling_document_timeout_ratio: float = Field(default=0.9, gt=0, lt=1)
     docling_max_task_retry: int = 3
     docling_retry_base_delay: float = 2.0
 
@@ -274,6 +299,20 @@ class LoaderConfig(ConfigMixin):
         ``parse_timeout`` (parse stage), so the shortest one sets the ceiling.
         """
         return min(self.marker_timeout, self.parse_timeout) * self.marker_child_timeout_ratio
+
+    @property
+    def docling_document_timeout(self) -> float:
+        """Bound for one Docling conversion, shorter than every bound wrapping it.
+
+        The wrapping bounds are ``docling_timeout`` (pool and loader) and
+        ``parse_timeout`` (parse stage). A cancelled await leaves the conversion
+        thread running, so Docling must stop itself first.
+
+        Counted from the conversion's start, while the wrapping bounds also count
+        the wait for a free worker: after a wait longer than the headroom they
+        can still expire first, and the thread runs on until this bound.
+        """
+        return min(self.docling_timeout, self.parse_timeout) * self.docling_document_timeout_ratio
 
 
 class IndexingCallbackConfig(ConfigMixin):

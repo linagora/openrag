@@ -9,6 +9,7 @@ workspace-not-found 404 guard, ``request.url_for`` links, and response
 shaping (domain ``Chunk`` → ``{link, metadata, content}``).
 """
 
+import asyncio
 import uuid
 from typing import Annotated
 
@@ -18,8 +19,9 @@ from api.dependencies.auth import (
     require_partitions_viewer,
 )
 from api.dependencies.files import validate_file_id
+from api.dependencies.model_limits import token_budget
 from api.dependencies.retrieval_diagnostics import get_retrieval_diagnostics_guard
-from api.routers.user.chat import check_tokens_limit
+from api.dependencies.token_budget import check_tokens_limit
 from api.schemas.user.chat import OpenAIChatCompletionRequest, OpenAIMessage
 from api.schemas.user.retrieval_diagnostics import (
     RetrievalDiagnosticRequest,
@@ -31,12 +33,12 @@ from core.retrieval.trace import (
     RetrievalTraceBuilder,
     canonical_fingerprint,
 )
-from core.utils.consts import MAX_RERANK_CANDIDATES, RETRIEVAL_SCORE_KEYS
+from core.utils.consts import MAX_RERANK_CANDIDATES, RETRIEVAL_SCORE_KEYS, without_store_keys
 from core.utils.filter_validation import validate_search_filter
 from core.utils.logging import get_logger
 from di.providers import (
+    get_chat_service,
     get_config,
-    get_query_service,
     get_retrieval_service,
     get_retrieval_snapshot_service,
     get_workspace_service,
@@ -130,7 +132,7 @@ def _documents(request: Request, chunks) -> list[dict]:
         # metadata into typed Chunk fields; to_langchain merges them back so
         # the API contract (metadata.file_id, _id, …) matches the
         # pre-Phase-8 router that returned the raw Document metadata.
-        meta = c.to_langchain().metadata
+        meta = without_store_keys(c.to_langchain().metadata)
         # Scores describe how this query ranked the chunk, not the chunk
         # itself: lift them out of metadata to sit beside it, as chat sources do.
         scores = {key: meta.pop(key) for key in RETRIEVAL_SCORE_KEYS if key in meta}
@@ -252,25 +254,29 @@ async def retrieval_diagnostics(
     partition: str,
     payload: RetrievalDiagnosticRequest,
     partition_viewer=Depends(require_partition_viewer),
-    service=Depends(get_query_service),
+    service=Depends(get_chat_service),
     config=Depends(get_config),
     diagnostics_guard=Depends(get_retrieval_diagnostics_guard),
 ):
     await diagnostics_guard.authorize(partition_viewer)
     await service.refresh_partition_configs()
+    partitions = [partition]
+    resolved = service.resolve_chat_request(partitions)
+    budget = token_budget(config, resolved.endpoint_name)
     token_request = OpenAIChatCompletionRequest(
         messages=[OpenAIMessage(**message.model_dump()) for message in payload.messages],
         max_tokens=config.rag.max_contextualized_query_len,
     )
-    check_tokens_limit(
+    # Off the event loop, as in the chat routes.
+    await asyncio.to_thread(
+        check_tokens_limit,
         token_request,
         logger.bind(endpoint="/search/partition/{partition}/diagnostics"),
-        config,
-        partitions=[partition],
+        budget,
     )
     request_id = getattr(request.state, "request_id", None) or request.headers.get("X-Request-ID")
     trace = await service.diagnose_retrieval(
-        partitions=[partition],
+        partitions=partitions,
         messages=[message.model_dump() for message in payload.messages],
         query_mode=payload.query_mode,
         top_k=payload.top_k,
@@ -278,6 +284,7 @@ async def retrieval_diagnostics(
         disable_reranker=payload.disable_reranker,
         disable_expansion=payload.disable_expansion,
         request_id=request_id,
+        resolved_request=resolved,
     )
     return RetrievalDiagnosticResponse(
         partition=partition,

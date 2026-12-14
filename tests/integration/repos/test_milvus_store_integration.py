@@ -564,6 +564,49 @@ class TestDeleteByFilter:
             await hybrid_store.delete_by_filter({"partition": "all"})
 
 
+class TestQueueAttemptVectors:
+    """IDX_03B_SPEC section 4, against a real Milvus: R12e and I3."""
+
+    @pytest.mark.asyncio
+    async def test_r12e_only_the_new_attempts_chunks_remain(self, dense_only_store: MilvusVectorStore) -> None:
+        from services.workers.stages.store import remove_attempt_vectors, remove_earlier_attempt_vectors
+
+        store = dense_only_store
+        await store.initialize(_EMBEDDING_DIM, _FIELD)
+
+        def attempt_chunk(text: str, seed: float, attempt: int) -> Chunk:
+            return _chunk(
+                text,
+                "p1",
+                seed,
+                document_id="file-1",
+                _openrag_indexing_task_id="job-1",
+                _openrag_indexing_attempt=attempt,
+            )
+
+        # Attempt 1 died after inserting part of its chunks.
+        await store.upsert([attempt_chunk("a1", 0.1, 1), attempt_chunk("b1", 0.2, 1)], vector_field=_FIELD)
+        # Another job's chunks of the same file must survive every cleanup.
+        await store.upsert(
+            [_chunk("other", "p1", 0.3, document_id="file-1", _openrag_indexing_task_id="job-0")],
+            vector_field=_FIELD,
+        )
+        common = {"partition": "p1", "file_id": "file-1", "job_id": "job-1"}
+
+        # Attempt 2 starts by removing what earlier attempts left, then writes.
+        await remove_earlier_attempt_vectors(store, **common, attempt=2, indexed_by_job=None)
+        await store.upsert([attempt_chunk("a2", 0.4, 2), attempt_chunk("b2", 0.5, 2)], vector_field=_FIELD)
+        # Attempt 1, cut off but still alive, cleans up its own late insert:
+        # never attempt 2's chunks (I3).
+        await store.upsert([attempt_chunk("late1", 0.6, 1)], vector_field=_FIELD)
+        await remove_attempt_vectors(store, **common, attempt=1)
+
+        rows = await store.query_chunks_by_filter(
+            store._collection_name, {"partition": "p1", "file_id": "file-1"}, output_fields=["text"]
+        )
+        assert sorted(row["text"] for row in rows) == ["a2", "b2", "other"]
+
+
 class TestQueryByFilter:
     @pytest.mark.asyncio
     async def test_query_ids_returns_string_ids(self, hybrid_store: MilvusVectorStore) -> None:
