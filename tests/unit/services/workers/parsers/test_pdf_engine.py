@@ -1,0 +1,838 @@
+"""LocalPdfEngine: chunks on slots of real spawn children, recycled and killed, without Ray.
+
+The children run ``pdf_engine_children``, never Marker or Docling: these tests
+cover the engine every PDF parser shares, not a conversion. A real PDF runs on
+a GPU host.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import errno
+import functools
+import json
+import os
+import tempfile
+import threading
+import time
+from concurrent.futures import Future
+from concurrent.futures.process import BrokenProcessPool
+from multiprocessing.reduction import DupFd
+from pathlib import Path
+
+import pdf_engine_children
+import pytest
+from core.models.document import PooledFile
+from services.workers.parsers.pdf_engine import EngineSettings, LocalPdfEngine, PdfEngineClosed
+
+
+class _Backend:
+    """A ``PdfBackend`` whose children run ``pdf_engine_children``."""
+
+    name = "Test"
+    child_init = staticmethod(pdf_engine_children.init)
+    child_convert = staticmethod(pdf_engine_children.convert)
+
+    def __init__(self, prepare=dict, **settings) -> None:
+        values = {
+            "slots": 2,
+            "chunk_size": 10,
+            "child_timeout": 30,
+            "file_timeout": 60,
+            "max_retries": 0,
+            "retry_base_delay": 0,
+            "memory_limit_mb": 0,
+            "max_tasks_per_child": 20,
+        }
+        values.update(settings)
+        self.settings = EngineSettings(**values)
+        self.prepare = prepare
+
+    def chunk_args(self, page_range, **options):
+        return (page_range, options)
+
+    def join(self, chunks):
+        markdown = "\n\n".join(text for text, _ in chunks)
+        images = {key: image for _, found in chunks for key, image in found.items()}
+        return markdown, images
+
+    def log_start(self) -> None:
+        pass
+
+
+def _page_count(file_path: str) -> int:
+    return json.loads(Path(file_path).read_text())["pages"]
+
+
+def _engine(prepare=dict, **settings) -> LocalPdfEngine:
+    return LocalPdfEngine(_Backend(prepare, **settings), page_count=_page_count)
+
+
+class _Pdf:
+    """A spec the fake children read in place of a PDF, and the calls they recorded."""
+
+    def __init__(self, tmp_path: Path, name: str, **spec) -> None:
+        self.records = tmp_path / f"{name}-calls"
+        self.records.mkdir()
+        self.path = str(tmp_path / f"{name}.json")
+        Path(self.path).write_text(json.dumps({"pages": 5, "record_dir": str(self.records), **spec}))
+
+    def calls(self) -> list[dict]:
+        found = []
+        for record in sorted(self.records.glob("call-*.json"), key=lambda p: int(p.stem.split("-")[1])):
+            try:
+                found.append(json.loads(record.read_text()))
+            except json.JSONDecodeError:
+                continue  # being written
+        return found
+
+
+@pytest.fixture
+async def engines():
+    """Every engine a test makes is closed, so no child outlives the test."""
+    made: list[LocalPdfEngine] = []
+
+    def make(**kwargs) -> LocalPdfEngine:
+        engine = _engine(**kwargs)
+        made.append(engine)
+        return engine
+
+    yield make
+    for engine in made:
+        await engine.close(grace=0)
+
+
+def _dead(pid: int) -> bool:
+    try:
+        status = Path(f"/proc/{pid}/status").read_text()
+    except FileNotFoundError:
+        return True
+    return "\nState:\tZ" in status
+
+
+async def _until(condition, timeout: float = 20) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "condition never held"
+        await asyncio.sleep(0.05)
+
+
+# ── A file ───────────────────────────────────────────────────────────
+
+
+async def test_chunks_are_joined_in_page_order(engines, tmp_path):
+    pdf = _Pdf(tmp_path, "a", pages=25, first_chunk_delay=1.0)
+
+    markdown, images = await engines().convert(pdf.path)
+
+    assert markdown == "p0-9\n\np10-19\n\np20-24"
+    assert images == {f"_page_{n}_Picture_0.jpeg": f"image {n}" for n in (0, 10, 20)}
+
+
+async def test_never_more_chunks_run_than_slots(engines, tmp_path):
+    pdf = _Pdf(tmp_path, "a", pages=60, delay=0.5)
+
+    await engines(slots=2).convert(pdf.path)
+
+    calls = pdf.calls()
+    assert len(calls) == 6
+    edges = sorted([(call["start"], 1) for call in calls] + [(call["end"], -1) for call in calls])
+    running, most = 0, 0
+    for _, step in edges:
+        running += step
+        most = max(most, running)
+    # The ceiling only: two children running at once depends on how fast the second starts.
+    assert most <= 2
+
+
+async def test_a_pdf_over_the_page_cap_converts_only_the_capped_pages(engines, tmp_path):
+    pdf = _Pdf(tmp_path, "a", pages=2500)
+
+    await engines(chunk_size=1000).convert(pdf.path)
+
+    ranges = sorted((call["page_range"][0], call["page_range"][-1]) for call in pdf.calls())
+    assert ranges == [(0, 999), (1000, 1999)]
+
+
+async def test_the_options_of_a_conversion_reach_every_chunk(engines, tmp_path):
+    pdf = _Pdf(tmp_path, "a", pages=25)
+
+    await engines().convert(pdf.path, extract_images=False)
+
+    assert [call["options"] for call in pdf.calls()] == [{"extract_images": False}] * 3
+
+
+async def test_a_pooled_file_is_read_at_its_path_as_a_str(tmp_path):
+    """The loaders hand a ``PooledFile``; pypdfium2 and Marker take only a ``str`` or ``Path``."""
+    counted = []
+
+    def page_count(file_path):
+        counted.append(type(file_path))
+        return _page_count(file_path)
+
+    engine = LocalPdfEngine(_Backend(), page_count=page_count)
+    pdf = _Pdf(tmp_path, "a", pages=25)
+    try:
+        await engine.convert(PooledFile(pdf.path, "uploads/a.pdf"))
+    finally:
+        await engine.close(grace=0)
+
+    assert counted == [str]
+    assert {call["path_type"] for call in pdf.calls()} == {"str"}
+
+
+async def test_a_small_pdf_is_not_converted_after_every_chunk_of_a_large_one(engines, tmp_path):
+    """#1534 on the engine: a 50-chunk PDF holds both slots when a 1-chunk PDF
+    arrives. A first-come queue converted the small one after all 50; it must
+    now finish after at most the 2 chunks already running."""
+    engine = engines(slots=2)
+    # Its first 2 chunks run long enough for the small PDF to queue behind them.
+    large = _Pdf(tmp_path, "large", pages=500, delay=0.1, slow_calls=2, slow_delay=1.0)
+    small = _Pdf(tmp_path, "small")
+
+    large_task = asyncio.create_task(engine.convert(large.path))
+    await _until(lambda: len(large.calls()) == 2)
+    await engine.convert(small.path)
+    small_end = small.calls()[0]["end"]
+    await large_task
+
+    assert len(large.calls()) == 50
+    large_done_before = sum(1 for call in large.calls() if call["end"] <= small_end)
+    assert large_done_before <= 2, f"the small PDF waited behind {large_done_before} chunks"
+
+
+async def test_a_file_past_its_own_bound_fails_as_a_parse_timeout(engines, tmp_path):
+    from core.utils.exceptions import ParseTimeoutError
+    from core.utils.failure_kind import classify_failure
+
+    # Each chunk is within the child's limit; the file as a whole is not.
+    engine = engines(slots=1, child_timeout=30, file_timeout=2)
+    slow = _Pdf(tmp_path, "slow", pages=30, delay=1)
+
+    with pytest.raises(ParseTimeoutError) as raised:
+        await engine.convert(slow.path)
+    assert classify_failure(raised.value).kind == "contended"
+    # The task's error names the file, never its path.
+    assert "slow.json" in str(raised.value)
+    assert str(tmp_path) not in str(raised.value)
+
+
+async def test_a_chunk_past_the_childs_limit_fails_on_its_own_and_is_not_retried(engines, tmp_path):
+    from core.utils.exceptions import ChunkTimeoutError, ParseTimeoutError
+    from core.utils.failure_kind import classify_failure
+
+    engine = engines(slots=1, child_timeout=1, file_timeout=60, max_retries=2)
+    slow = _Pdf(tmp_path, "slow", delay=60)
+
+    with pytest.raises(ChunkTimeoutError) as raised:
+        await engine.convert(slow.path)
+    assert not isinstance(raised.value, ParseTimeoutError)
+    failure = classify_failure(raised.value)
+    assert (failure.kind, failure.error_code, failure.retryable) == ("fatal", "parse_timeout", False)
+    # The time was the chunk's own, on its slot: another try would take it again.
+    assert len(slow.calls()) == 1
+    assert "slow.json" in str(raised.value)
+    assert str(tmp_path) not in str(raised.value)
+
+
+async def test_the_backend_is_prepared_once_off_the_loop(engines, tmp_path):
+    prepared_in: list[threading.Thread] = []
+
+    def prepare():
+        prepared_in.append(threading.current_thread())
+        return {}
+
+    engine = engines(prepare=prepare)
+    first, second = _Pdf(tmp_path, "a"), _Pdf(tmp_path, "b")
+
+    await asyncio.gather(engine.start(), engine.convert(first.path), engine.convert(second.path))
+
+    assert len(prepared_in) == 1
+    assert prepared_in[0] is not threading.main_thread()
+
+
+async def test_a_cold_start_counts_against_the_files_deadline_and_keeps_loading(engines, tmp_path):
+    from core.utils.exceptions import ParseTimeoutError
+
+    loads: list[str] = []
+
+    def slow_prepare():
+        loads.append(threading.current_thread().name)
+        time.sleep(2)
+        return {}
+
+    engine = engines(prepare=slow_prepare, file_timeout=0.5)
+
+    with pytest.raises(ParseTimeoutError):
+        await engine.convert(_Pdf(tmp_path, "first").path)
+    # The load went on past the file's deadline; the next start waits for it.
+    await engine.start()
+    assert len(loads) == 1
+
+
+async def test_a_caller_cancelled_while_the_backend_loads_leaves_one_load(engines, tmp_path):
+    loading = threading.Event()
+    loads: list[str] = []
+
+    def prepare():
+        loads.append(threading.current_thread().name)
+        loading.set()
+        time.sleep(1)
+        return {}
+
+    engine = engines(prepare=prepare)
+    first = asyncio.create_task(engine.convert(_Pdf(tmp_path, "a").path))
+    await _until(loading.is_set)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+
+    await engine.convert(_Pdf(tmp_path, "b").path)
+    assert len(loads) == 1
+
+
+async def test_a_conversion_waiting_on_the_first_start_stops_when_the_engine_closes(tmp_path):
+    loading = threading.Event()
+
+    def prepare():
+        loading.set()
+        time.sleep(1)
+        return {}
+
+    engine = _engine(prepare=prepare)
+    task = asyncio.create_task(engine.convert(_Pdf(tmp_path, "a").path))
+    await _until(loading.is_set)
+    await engine.close(grace=0)
+
+    with pytest.raises(PdfEngineClosed):
+        await task
+
+
+# ── Retries ──────────────────────────────────────────────────────────
+
+
+async def test_a_failed_chunk_is_retried(engines, tmp_path):
+    pdf = _Pdf(tmp_path, "a", fail_calls=1)
+
+    assert await engines(max_retries=1).convert(pdf.path) == (
+        "p0-4",
+        {"_page_0_Picture_0.jpeg": "image 0"},
+    )
+    assert len(pdf.calls()) == 2
+
+
+async def test_a_child_that_dies_is_replaced_and_its_chunk_retried(engines, tmp_path):
+    pdf = _Pdf(tmp_path, "a", exit_calls=1)
+
+    markdown, _ = await engines(slots=1, max_retries=1).convert(pdf.path)
+
+    assert markdown == "p0-4"
+    first, second = pdf.calls()
+    assert first["pid"] != second["pid"]
+
+
+async def test_a_chunk_over_the_memory_ceiling_is_not_retried_and_its_child_is_replaced(engines, tmp_path):
+    engine = engines(slots=1, max_retries=2)
+    over = _Pdf(tmp_path, "over", memory=True)
+
+    with pytest.raises(MemoryError):
+        await engine.convert(over.path)
+    assert len(over.calls()) == 1
+
+    # The child survived its MemoryError: it is killed before the slot is reused.
+    old_pid = over.calls()[0]["pid"]
+    after = _Pdf(tmp_path, "after")
+    assert (await engine.convert(after.path))[0] == "p0-4"
+    assert after.calls()[0]["pid"] != old_pid
+    assert _dead(old_pid)
+
+
+async def test_a_file_over_the_memory_ceiling_fails_alone(engines, tmp_path):
+    """#1584: each child runs under the engine's memory_limit_mb (RLIMIT_DATA)."""
+    engine = engines(slots=1, max_retries=2, memory_limit_mb=1024)
+    over = _Pdf(tmp_path, "over", allocate_mb=2048)
+
+    with pytest.raises(MemoryError):
+        await engine.convert(over.path)
+    assert len(over.calls()) == 1
+
+    under = _Pdf(tmp_path, "under", allocate_mb=64)
+    assert (await engine.convert(under.path))[0] == "p0-4"
+    assert under.calls()[0]["pid"] != over.calls()[0]["pid"]
+
+
+# ── A child that may still run ───────────────────────────────────────
+
+
+async def test_a_timed_out_chunk_has_its_child_killed(engines, tmp_path):
+    engine = engines(slots=1, child_timeout=2)
+    slow = _Pdf(tmp_path, "slow", delay=60)
+
+    with pytest.raises(TimeoutError):
+        await engine.convert(slow.path)
+
+    await _until(lambda: _dead(slow.calls()[0]["pid"]))
+    following = _Pdf(tmp_path, "next")
+    assert (await engine.convert(following.path))[0] == "p0-4"
+
+
+async def test_a_cancelled_conversion_has_its_child_killed(engines, tmp_path):
+    engine = engines(slots=1)
+    slow = _Pdf(tmp_path, "slow", delay=60)
+
+    task = asyncio.create_task(engine.convert(slow.path))
+    await _until(lambda: slow.calls())
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    await _until(lambda: _dead(slow.calls()[0]["pid"]))
+    following = _Pdf(tmp_path, "next")
+    assert (await engine.convert(following.path))[0] == "p0-4"
+
+
+async def test_a_chunk_cancelled_while_it_is_submitted_is_not_left_on_the_rebuilt_child(engines, tmp_path, monkeypatch):
+    engine = engines(slots=1, child_timeout=3)
+    await engine.start()
+    abandoned = _Pdf(tmp_path, "abandoned", delay=60)
+    submit, rebuild = engine._submit, engine._rebuild
+    entered, gate, rebuilt = threading.Event(), threading.Event(), threading.Event()
+
+    def submit_held_before_the_lock(*args):
+        entered.set()
+        gate.wait(10)
+        return submit(*args)
+
+    def rebuild_and_record(slot):
+        rebuild(slot)
+        rebuilt.set()
+
+    monkeypatch.setattr(engine, "_submit", submit_held_before_the_lock)
+    monkeypatch.setattr(engine, "_rebuild", rebuild_and_record)
+    task = asyncio.create_task(engine.convert(abandoned.path))
+    assert await asyncio.to_thread(entered.wait, 10), "the submission never started"
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    # A recycle that does not wait for the submission rebuilds the slot first.
+    await asyncio.to_thread(rebuilt.wait, 2)
+    gate.set()
+
+    # The next file gets a child with nothing queued ahead of its chunk.
+    following = _Pdf(tmp_path, "next")
+    assert (await engine.convert(following.path))[0] == "p0-4"
+
+
+async def test_page_counts_that_stall_hold_up_neither_a_kill_nor_close(tmp_path):
+    gate = threading.Event()
+    stalling: list[str] = []
+
+    def count(file_path: str) -> int:
+        if "stalled" in file_path:
+            stalling.append(file_path)
+            gate.wait(30)
+        return _page_count(file_path)
+
+    engine = LocalPdfEngine(_Backend(slots=1), page_count=count)
+    running = _Pdf(tmp_path, "running", delay=60)
+    first = asyncio.create_task(engine.convert(running.path))
+    await _until(lambda: running.calls())
+    # As many as the engine has threads for its slots.
+    stalled = [asyncio.create_task(engine.convert(_Pdf(tmp_path, f"stalled{i}").path)) for i in range(3)]
+    # Once one count runs, all three are asked for: the others wait behind it.
+    await _until(lambda: stalling)
+    try:
+        await asyncio.wait_for(engine.close(grace=0), timeout=5)
+        assert _dead(running.calls()[0]["pid"])
+    finally:
+        gate.set()
+    for task in (first, *stalled):
+        with pytest.raises(PdfEngineClosed):
+            await task
+
+
+async def test_a_failed_rebuild_leaves_the_engine_unhealthy_until_one_succeeds(engines, tmp_path, monkeypatch):
+    engine = engines(slots=1, child_timeout=2)
+    slow = _Pdf(tmp_path, "slow", delay=60)
+    await engine.start()
+    build = engine._new_executor
+    failures = []
+
+    def fail_once(*args):
+        if not failures:
+            failures.append(True)
+            raise OSError("no more processes")
+        return build(*args)
+
+    # The first chunk's executor is built before the failure is armed.
+    task = asyncio.create_task(engine.convert(slow.path))
+    await _until(lambda: slow.calls())
+    monkeypatch.setattr(engine, "_new_executor", fail_once)
+    with pytest.raises(TimeoutError):
+        await task
+
+    await _until(lambda: not engine.healthy)
+    assert _dead(slow.calls()[0]["pid"])
+
+    following = _Pdf(tmp_path, "next")
+    assert (await engine.convert(following.path))[0] == "p0-4"
+    assert engine.healthy
+
+
+def _prepared_files_in(tmp_path: Path, monkeypatch) -> Path:
+    """Where the engine writes what each child reads, for this test alone."""
+    prepared_dir = tmp_path / "prepared"
+    prepared_dir.mkdir()
+    # Only mkstemp: multiprocessing puts its own files in the temporary
+    # directory too, some under paths that can't be as long as tmp_path.
+    monkeypatch.setattr(tempfile, "mkstemp", functools.partial(tempfile.mkstemp, dir=prepared_dir))
+    return prepared_dir
+
+
+class _ExitOnceWhenUnpickled:
+    """Part of what ``prepare`` returns: the first child that unpickles it dies there."""
+
+    def __init__(self, flag: Path) -> None:
+        self.flag = str(flag)
+
+    def __reduce__(self):
+        return (pdf_engine_children.exit_once, (self.flag,))
+
+
+async def test_a_child_that_dies_reading_what_was_prepared_fails_its_chunk_without_blocking_the_slot(
+    tmp_path, monkeypatch
+):
+    prepared_dir = _prepared_files_in(tmp_path, monkeypatch)
+    # Followed by more than a pipe holds: through the pipe that starts the
+    # child, the parent's write would block for good once the child died.
+    engine = _engine(
+        slots=1,
+        file_timeout=20,
+        prepare=lambda: [_ExitOnceWhenUnpickled(tmp_path / "died"), b"x" * (1 << 20)],
+    )
+    try:
+        started = time.monotonic()
+        with pytest.raises(BrokenProcessPool):
+            await engine.convert(_Pdf(tmp_path, "first").path)
+        assert time.monotonic() - started < 10
+        await _until(lambda: not engine.healthy)
+
+        assert (await engine.convert(_Pdf(tmp_path, "next").path))[0] == "p0-4"
+        assert engine.healthy
+    finally:
+        await asyncio.wait_for(engine.close(grace=1), timeout=10)
+    assert not list(prepared_dir.iterdir())
+
+
+async def test_a_child_whose_initializer_fails_leaves_the_engine_unhealthy_until_one_starts(engines, tmp_path):
+    records = tmp_path / "inits"
+    records.mkdir()
+    engine = engines(slots=1, prepare=lambda: {"init_failures": 2, "init_record_dir": str(records)})
+
+    for name in ("a", "b"):
+        with pytest.raises(BrokenProcessPool):
+            await engine.convert(_Pdf(tmp_path, name).path)
+        await _until(lambda: not engine.healthy)
+
+    assert (await engine.convert(_Pdf(tmp_path, "c").path))[0] == "p0-4"
+    assert engine.healthy
+
+
+class _SharedFd:
+    """Part of what ``prepare`` returns, pickled as torch pickles a shared CPU tensor:
+    a descriptor, through ``DupFd``."""
+
+    def __init__(self, fd: int) -> None:
+        self.fd = fd
+
+    def __reduce__(self):
+        return (pdf_engine_children.read_shared_fd, (DupFd(self.fd),))
+
+
+async def test_each_new_child_gets_its_own_copy_of_what_was_prepared(engines, tmp_path, monkeypatch):
+    prepared_dir = _prepared_files_in(tmp_path, monkeypatch)
+    shared = os.open(tmp_path, os.O_RDONLY)
+    try:
+        engine = engines(slots=1, max_tasks_per_child=1, prepare=lambda: _SharedFd(shared))
+        pdfs = [_Pdf(tmp_path, name) for name in ("a", "b")]
+        for pdf in pdfs:
+            assert (await engine.convert(pdf.path))[0] == "p0-4"
+        assert pdfs[0].calls()[0]["pid"] != pdfs[1].calls()[0]["pid"]
+        # Each child's copy is gone once it has read it, while the child lives on.
+        assert not list(prepared_dir.iterdir())
+    finally:
+        os.close(shared)
+
+
+def _descriptors_open_on(path: Path) -> int:
+    """How many descriptors this process has open on *path*."""
+    target = os.path.realpath(path)
+    count = 0
+    for fd in os.listdir("/proc/self/fd"):
+        try:
+            count += os.readlink(f"/proc/self/fd/{fd}") == target
+        except OSError:
+            continue  # closed meanwhile
+    return count
+
+
+async def test_a_child_that_dies_before_reading_a_shared_descriptor_leaves_no_copy_open(tmp_path):
+    shared_dir = tmp_path / "shared"
+    shared_dir.mkdir()
+    shared = os.open(shared_dir, os.O_RDONLY)
+    # The first child dies unpickling what comes before the descriptor.
+    engine = _engine(slots=1, prepare=lambda: [_ExitOnceWhenUnpickled(tmp_path / "died"), _SharedFd(shared)])
+    try:
+        with pytest.raises(BrokenProcessPool):
+            await engine.convert(_Pdf(tmp_path, "first").path)
+        assert _descriptors_open_on(shared_dir) == 1
+
+        assert (await engine.convert(_Pdf(tmp_path, "next").path))[0] == "p0-4"
+        assert _descriptors_open_on(shared_dir) == 1
+    finally:
+        await engine.close(grace=0)
+        os.close(shared)
+
+
+def test_a_prepared_file_that_cannot_be_written_is_removed(tmp_path, monkeypatch):
+    prepared_dir = _prepared_files_in(tmp_path, monkeypatch)
+    engine = _engine(slots=1)
+    opened = os.fdopen
+
+    class _Full:
+        def __init__(self, fd: int, mode: str) -> None:
+            self.file = opened(fd, mode)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc) -> None:
+            self.file.close()
+
+        def write(self, data: bytes) -> int:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(os, "fdopen", _Full)
+    with pytest.raises(OSError, match="No space"):
+        engine._write_prepared()
+    assert not list(prepared_dir.iterdir())
+
+
+def test_a_killed_childs_start_does_not_clear_its_replacements_failure(tmp_path, monkeypatch):
+    prepared_dir = _prepared_files_in(tmp_path, monkeypatch)
+    engine = _engine(slots=1)
+    killed = Future()
+    engine._started_children[0] = killed
+    killed.add_done_callback(functools.partial(engine._child_started, 0, str(tmp_path / "gone")))
+
+    def no_process(*args):
+        raise OSError("no more processes")
+
+    engine._new_executor = no_process
+    with pytest.raises(OSError):
+        engine._replace_executor(0)
+    assert not engine.healthy
+
+    # The killed child's start ends late, initialized.
+    killed.set_result(1234)
+    assert not engine.healthy
+    assert not list(prepared_dir.iterdir())
+
+
+def test_the_start_of_a_replaced_child_does_not_change_the_slots_health(tmp_path):
+    engine = _engine(slots=1)
+    current = Future()
+    current.set_result(1)
+    engine._started_children[0] = current
+    replaced = Future()
+    replaced.add_done_callback(functools.partial(engine._child_started, 0, str(tmp_path / "gone")))
+
+    replaced.set_exception(BrokenProcessPool("the replaced child died"))
+
+    assert engine.healthy
+
+
+# ── Close ────────────────────────────────────────────────────────────
+
+
+async def test_close_kills_every_child_and_refuses_new_conversions(tmp_path):
+    engine = _engine(slots=2)
+    slow = _Pdf(tmp_path, "slow", pages=20, delay=60)
+
+    task = asyncio.create_task(engine.convert(slow.path))
+    await _until(lambda: len(slow.calls()) == 2)
+    await engine.close(grace=0.2)
+
+    for call in slow.calls():
+        assert _dead(call["pid"])
+    with pytest.raises(PdfEngineClosed):
+        await task
+    assert not engine.healthy
+    with pytest.raises(PdfEngineClosed):
+        await engine.convert(_Pdf(tmp_path, "after").path)
+
+
+async def test_close_lets_a_chunk_finish_within_the_grace(tmp_path):
+    engine = _engine(slots=1)
+    quick = _Pdf(tmp_path, "quick", delay=1)
+
+    task = asyncio.create_task(engine.convert(quick.path))
+    await _until(lambda: quick.calls())
+    await engine.close(grace=10)
+
+    assert (await task)[0] == "p0-4"
+
+
+async def test_close_gives_its_grace_to_a_chunk_still_being_submitted(tmp_path):
+    engine = _engine(slots=1)
+    quick = _Pdf(tmp_path, "quick", delay=1)
+    loop = asyncio.get_running_loop()
+    closing: list[asyncio.Task] = []
+    submit = engine._submit
+
+    def submit_then_close(*args):
+        # The child is running; close starts before the chunk is back on the loop.
+        submitted = submit(*args)
+        loop.call_soon_threadsafe(lambda: closing.append(loop.create_task(engine.close(grace=10))))
+        return submitted
+
+    engine._submit = submit_then_close
+    task = asyncio.create_task(engine.convert(quick.path))
+    await _until(lambda: closing)
+    await closing[0]
+
+    assert (await task)[0] == "p0-4"
+
+
+async def test_a_close_whose_caller_is_cancelled_still_kills_every_child(tmp_path):
+    engine = _engine(slots=1)
+    slow = _Pdf(tmp_path, "slow", delay=60)
+    task = asyncio.create_task(engine.convert(slow.path))
+    await _until(lambda: slow.calls())
+
+    closing = asyncio.create_task(engine.close(grace=1))
+    await asyncio.sleep(0.2)
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+
+    await _until(lambda: _dead(slow.calls()[0]["pid"]), timeout=10)
+    with pytest.raises(PdfEngineClosed):
+        await task
+    # Every later call awaits the same shutdown, over by now.
+    await asyncio.wait_for(engine.close(grace=0), timeout=5)
+    await asyncio.wait_for(engine.close(grace=0), timeout=5)
+
+
+async def test_a_child_is_replaced_by_the_engine_after_its_chunks(engines, tmp_path):
+    engine = engines(slots=1, max_tasks_per_child=2)
+    pdfs = [_Pdf(tmp_path, name) for name in ("a", "b", "c")]
+    for pdf in pdfs:
+        await engine.convert(pdf.path)
+
+    first, second, third = (pdf.calls()[0]["pid"] for pdf in pdfs)
+    assert first == second != third
+    assert _dead(first)
+
+
+async def test_a_childs_initializer_is_not_counted_in_its_first_chunks_timeout(engines, tmp_path):
+    engine = engines(slots=1, child_timeout=1, prepare=lambda: {"init_delay": 2})
+
+    assert (await engine.convert(_Pdf(tmp_path, "a").path))[0] == "p0-4"
+
+
+async def test_a_submit_that_raises_retires_its_executor(engines, tmp_path):
+    engine = engines(slots=1)
+    made = []
+    new_executor = engine._new_executor
+
+    def tracked(*args):
+        executor = new_executor(*args)
+        if not made:
+            submit = executor.submit
+
+            def refuse_chunks(fn, *args, **kwargs):
+                # The child starts: only its chunk is refused.
+                if fn is os.getpid:
+                    return submit(fn, *args, **kwargs)
+                raise OSError("no process slot left")
+
+            executor.submit = refuse_chunks
+        made.append(executor)
+        return executor
+
+    engine._new_executor = tracked
+    with pytest.raises(OSError):
+        await engine.convert(_Pdf(tmp_path, "refused").path)
+    assert engine._executors[0] is None
+
+    # The chunk it may have queued is gone with it: the next one gets a new executor.
+    assert (await engine.convert(_Pdf(tmp_path, "next").path))[0] == "p0-4"
+    assert len(made) == 2
+    assert engine.healthy
+
+
+@pytest.mark.parametrize("setting", [{"slots": 0}, {"max_retries": -1}])
+def test_settings_no_conversion_could_run_with_are_refused(setting):
+    with pytest.raises(ValueError):
+        _Backend(**setting)
+
+
+async def test_a_missing_file_is_named_without_its_path(engines, tmp_path):
+    hidden = tmp_path / "private-dir"
+
+    with pytest.raises(FileNotFoundError) as raised:
+        await engines(slots=1).convert(str(hidden / "gone.pdf"))
+    assert "gone.pdf" in str(raised.value) and "private-dir" not in str(raised.value)
+    assert raised.value.__cause__ is None and raised.value.__suppress_context__
+
+
+async def test_a_closed_engine_keeps_no_models_even_from_a_load_still_running(tmp_path):
+    loaded = threading.Event()
+
+    def prepare():
+        loaded.wait(10)
+        return {"models": "large"}
+
+    engine = _engine(slots=1, prepare=prepare)
+    starting = asyncio.create_task(engine.start())
+    await asyncio.sleep(0.2)
+    await engine.close(grace=0)
+    loaded.set()
+    with pytest.raises(PdfEngineClosed):
+        await starting
+    assert engine._prepared is None
+
+    used = _engine(slots=1)
+    assert (await used.convert(_Pdf(tmp_path, "a").path))[0] == "p0-4"
+    await used.close(grace=0)
+    assert used._prepared is None
+
+
+async def test_a_prepared_file_that_cannot_be_removed_stops_no_kill(tmp_path, monkeypatch):
+    _prepared_files_in(tmp_path, monkeypatch)
+    engine = _engine(slots=2)
+    slow = _Pdf(tmp_path, "slow", pages=20, delay=60)
+    task = asyncio.create_task(engine.convert(slow.path))
+    await _until(lambda: len(slow.calls()) == 2)
+    unlink = os.unlink
+
+    def refuse_prepared(path, *args, **kwargs):
+        if "prepared" in os.path.basename(path):
+            raise PermissionError(errno.EACCES, "Permission denied", path)
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", refuse_prepared)
+    await asyncio.wait_for(engine.close(grace=0), timeout=10)
+    monkeypatch.undo()
+
+    assert all(_dead(call["pid"]) for call in slow.calls())
+    with pytest.raises(PdfEngineClosed):
+        await task
+
+
+def test_building_the_engine_starts_no_child():
+    engine = _engine()
+
+    assert engine.healthy
+    assert all(executor is None for executor in engine._executors)
