@@ -19,7 +19,7 @@ import pytest_asyncio
 from core.models.catalog import IndexationJob
 from core.models.chunk import Chunk
 from core.models.document import Document, DocumentType, ProcessedDocument, TextBlock
-from core.utils.exceptions import VDBConnectionError
+from core.utils.exceptions import UnexpectedVDBError, VDBConnectionError
 from cryptography.fernet import Fernet
 from services.persistence.connection import ConnectionManager
 from services.persistence.job_repo import PgJobRepository
@@ -87,18 +87,22 @@ class _Vectors:
     def __init__(self) -> None:
         self.stored: list[Chunk] = []
         self.deleted_filters: list[dict[str, Any]] = []
+        # False: a deployment that never stored a chunk, as Milvus has no collection until the first write.
+        self.exists = True
 
     async def ensure_collection(self, name: str, dimension: int, **kwargs: Any) -> None:
-        return None
+        self.exists = True
 
     async def upsert(self, chunks: list[Chunk], collection: str = "default", **kwargs: Any) -> int:
         self.stored.extend(chunks)
         return len(chunks)
 
     async def collection_exists(self, name: str) -> bool:
-        return True
+        return self.exists
 
     async def delete_by_filter(self, filters: dict[str, Any]) -> int:
+        if not self.exists:
+            raise UnexpectedVDBError("collection not found")  # as Milvus answers with no collection
         self.deleted_filters.append(dict(filters))
         return 0
 
@@ -578,9 +582,9 @@ async def test_a_run_whose_lease_expired_is_stopped_before_the_sweeper_reclaims_
 
 
 @pytest.mark.parametrize("replace", [False, True])
-async def test_expired_attempt_cannot_commit_before_reclaim(postgres_store, user_id, tmp_path, replace):
-    from core.utils.exceptions import FileFenceLostError
-
+async def test_an_expired_attempt_not_yet_reclaimed_still_commits(postgres_store, user_id, tmp_path, replace):
+    """The token decides, not the lease's clock (I1): before the sweeper reclaims the job, no other attempt can
+    exist. Refusing the commit would fail the file for good instead of retrying it (Ahmath's review)."""
     await _enqueue(postgres_store, user_id, tmp_path)
     [job] = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="old", lease_seconds=90)
     await postgres_store.pool.execute(
@@ -594,8 +598,30 @@ async def test_expired_attempt_cannot_commit_before_reclaim(postgres_store, user
             PARTITION,
         )
     write = repo.update_file_in_partition if replace else repo.add_file_to_partition
+
+    assert await write(
+        job.file_id,
+        PARTITION,
+        file_metadata={"source": "old"},
+        fence_holder_id=job.id,
+        queue_attempt=job.attempt,
+        queue_owner="old",
+    )
+    assert await repo.get_indexed_by_job(job.file_id, PARTITION) == job.id
+
+
+async def test_a_reclaimed_attempt_cannot_commit(postgres_store, user_id, tmp_path):
+    from core.utils.exceptions import FileFenceLostError
+
+    await _enqueue(postgres_store, user_id, tmp_path)
+    [job] = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="old", lease_seconds=90)
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1", job.id
+    )
+    await postgres_store.job_repo.sweep_queue()
+
     with pytest.raises(FileFenceLostError):
-        await write(
+        await postgres_store.document_repo.add_file_to_partition(
             job.file_id,
             PARTITION,
             file_metadata={"source": "old"},
@@ -603,7 +629,7 @@ async def test_expired_attempt_cannot_commit_before_reclaim(postgres_store, user
             queue_attempt=job.attempt,
             queue_owner="old",
         )
-    assert await repo.get_indexed_by_job(job.file_id, PARTITION) is None
+    assert await postgres_store.document_repo.get_indexed_by_job(job.file_id, PARTITION) is None
 
 
 async def test_claimed_file_identity_overrides_stale_upload_metadata(
@@ -619,3 +645,24 @@ async def test_claimed_file_identity_overrides_stale_upload_metadata(
     assert sender.statuses == ["success"]
     assert await postgres_store.document_repo.get_indexed_by_job("file-1", PARTITION) == "job-1"
     assert not await postgres_store.document_repo.file_exists_in_partition("other-file", PARTITION)
+
+
+async def test_a_retry_before_any_collection_exists_completes(postgres_store, test_rdb_config, user_id, tmp_path):
+    """Ahmath's case: a new deployment, attempt 1 given back before storing anything. The retry's cleanup has
+    nothing to remove and must not fail the job for good."""
+    await _enqueue(postgres_store, user_id, tmp_path)
+    [first] = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="gone", lease_seconds=90)
+    assert await postgres_store.job_repo.give_back_job(job_id="job-1", attempt=first.attempt, owner="gone")
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET available_at = clock_timestamp() - interval '1 second' WHERE id = 'job-1'"
+    )
+    runtime, sender = _Runtime(postgres_store, _Parser()), _Sender()
+    runtime.vectors.exists = False
+
+    async with _running(_worker(postgres_store, test_rdb_config, runtime, sender)):
+        await _until(lambda: sender.statuses)
+
+    row = await _row(postgres_store)
+    assert (row["status"], row["attempt"]) == ("COMPLETED", 2)
+    assert sender.statuses == ["success"]
+    assert runtime.vectors.deleted_filters == []

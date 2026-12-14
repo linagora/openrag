@@ -426,9 +426,13 @@ class _Documents:
 
 
 class _Vectors:
-    def __init__(self, error: Exception | None = None) -> None:
+    def __init__(self, error: Exception | None = None, *, exists: bool = True) -> None:
         self.error = error
+        self.exists = exists
         self.deleted: list[dict[str, Any]] = []
+
+    async def collection_exists(self, name: str) -> bool:
+        return self.exists
 
     async def delete_by_filter(self, filters: dict[str, Any]) -> int:
         if self.error is not None:
@@ -903,3 +907,121 @@ async def test_returning_an_unstarted_cancelled_claim_settles_its_upload():
     worker, runtime = _decider(_Jobs(_row("CANCELLED")))
     await worker._give_back_unstarted([_job()])
     assert runtime.settled == [("k", False)]
+
+
+@pytest.mark.asyncio
+async def test_a_retry_with_no_collection_yet_removes_nothing_and_goes_on() -> None:
+    """Ahmath's case: a new deployment, attempt 1 stored nothing. The cleanup must not fail the job for good."""
+    calls: list[str] = []
+    vectors = _Vectors(error=AssertionError("no delete against a missing collection"), exists=False)
+    worker, runtime = _decider(_Jobs(), vectors=vectors)
+    stop = _ordered(worker, runtime, calls)
+
+    with pytest.raises(stop):  # reached the indexing, past the cleanup
+        await worker._run_attempt(_run_of(attempt=2), {}, {"file_id": "f1"}, "/data/x", MagicMock())
+
+    assert calls == ["start", "prepare", "check"] and vectors.deleted == []
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_run_with_no_collection_yet_still_gives_its_lease_back() -> None:
+    jobs = _Jobs(_row("QUEUED", owner=None))
+    worker, _ = _decider(jobs, vectors=_Vectors(error=AssertionError("no delete"), exists=False))
+    run = _run_of()
+    run.stopped_by = "shutdown"
+
+    await worker._after_stop(run, MagicMock())
+
+    assert worker._vectors.deleted == []
+    assert jobs.given_back == [{"job_id": "job-1", "attempt": 2, "owner": "me"}]
+
+
+def test_a_renewal_whose_cancellation_stalls_does_not_delay_the_fence() -> None:
+    """CodeRabbit: wait_for waits for the cancelled call to unwind (asyncpg's rollback, the pool's release).
+
+    The heartbeat gives up at the deadline without waiting, fences, and sends no other renewal on its one
+    connection while the abandoned one still unwinds.
+    """
+    renewed_once = threading.Event()
+    calls: list[float] = []
+    fenced: list[float] = []
+
+    class _Stuck:
+        async def heartbeat_jobs(self, **_kwargs: Any) -> dict[str, bool]:
+            calls.append(time.monotonic())
+            if not renewed_once.is_set():
+                renewed_once.set()
+                return {"job-1": False}
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                await asyncio.sleep(30)  # its cleanup stalls too
+                raise
+            return {}
+
+    async def open_repository():
+        async def close() -> None:
+            return None
+
+        return _Stuck(), close
+
+    started = time.monotonic()
+    heartbeat = Heartbeat(
+        open_repository,
+        owner="o",
+        claims=lambda: [("job-1", 1)],
+        on_renewed=lambda *_: None,
+        on_self_fence=lambda: fenced.append(time.monotonic() - started),
+        lease_seconds=1,
+        interval_seconds=0.05,
+        self_fence_after_seconds=0.4,
+    )
+
+    heartbeat.start()
+    deadline = time.monotonic() + 5
+    while len(fenced) < 2 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    heartbeat._stop.set()
+
+    assert fenced and fenced[0] < 1.5
+    assert len(calls) == 2  # none sent while the abandoned one unwinds, even past a second fence
+
+
+def test_renewals_resume_once_an_abandoned_one_has_unwound() -> None:
+    """The wait between renewals runs off the heartbeat's loop: an abandoned call unwinds meanwhile, and frees
+    the one connection for the next renewal."""
+    calls: list[int] = []
+    fenced: list[float] = []
+
+    class _OnceHanging:
+        async def heartbeat_jobs(self, **_kwargs: Any) -> dict[str, bool]:
+            calls.append(len(calls))
+            if len(calls) == 2:
+                await asyncio.sleep(30)  # cancelled at the deadline, unwinds at once
+            return {"job-1": False}
+
+    async def open_repository():
+        async def close() -> None:
+            return None
+
+        return _OnceHanging(), close
+
+    heartbeat = Heartbeat(
+        open_repository,
+        owner="o",
+        claims=lambda: [("job-1", 1)],
+        on_renewed=lambda *_: None,
+        on_self_fence=lambda: fenced.append(time.monotonic()),
+        lease_seconds=1,
+        interval_seconds=0.05,
+        self_fence_after_seconds=0.3,
+    )
+
+    heartbeat.start()
+    deadline = time.monotonic() + 5
+    while len(calls) < 5 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    heartbeat.stop(timeout=5)
+
+    assert len(calls) >= 5  # renewing again after the abandoned one
+    assert len(fenced) == 1

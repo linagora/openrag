@@ -128,21 +128,21 @@ async def _require_live_queue_attempt(
 
     After the fence check, in the same transaction: the job row must still
     carry this attempt's fencing token, be running, and have no cancel
-    requested. Check expiry after acquiring the lock, since the wait can outlast the lease.
-    ``FOR SHARE`` holds it so: a sweeper reclaim, a settle and a
+    requested. ``FOR SHARE`` holds it so: a sweeper reclaim, a settle and a
     cancel all write the row, so none of them lands between this check and
-    the commit. The cancel check is what makes "cancel before commit wins"
-    (I6) exact. Locked after the fence, as every queue write does.
+    the commit. The token decides, not the lease's clock (I1): a lease that
+    ran out but that the sweeper hasn't reclaimed yet is still this attempt's,
+    since no other attempt can exist before the reclaim, and the reclaim waits
+    for this lock. Refusing it would fail the file instead of retrying it.
+    The cancel check is what makes "cancel before commit wins" (I6) exact.
+    Locked after the fence, as every queue write does.
     """
     live = await conn.fetchval(
         """
-        WITH locked AS MATERIALIZED (
-            SELECT lease_expires_at FROM jobs
-             WHERE id = $1 AND attempt = $2 AND lease_owner = $3
-               AND status = 'SERIALIZING' AND NOT cancel_requested
-               FOR SHARE
-        )
-        SELECT lease_expires_at > clock_timestamp() FROM locked
+        SELECT 1 FROM jobs
+         WHERE id = $1 AND attempt = $2 AND lease_owner = $3
+           AND status = 'SERIALIZING' AND NOT cancel_requested
+           FOR SHARE
         """,
         job_id,
         attempt,

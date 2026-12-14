@@ -1550,6 +1550,11 @@ class _VectorStore:
         self.fail = fail
         self.removed: list[dict] = []
 
+    async def collection_exists(self, name: str) -> bool:
+        if self.fail:
+            raise ConnectionResetError("milvus went away")
+        return True
+
     async def delete_by_filter(self, filters: dict) -> int:
         if self.fail:
             raise ConnectionResetError("milvus went away")

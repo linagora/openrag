@@ -80,7 +80,7 @@ class Heartbeat:
     requested. ``self_fence_after_seconds`` after the last successful renewal
     was sent, and no later, it calls ``on_self_fence``: a failed renewal is
     tried again before that deadline, and one still pending at it is
-    abandoned. An unexpected error that ends the thread calls ``on_failed``:
+    abandoned without waiting for it to unwind. An unexpected error that ends the thread calls ``on_failed``:
     nothing renews the leases after it. The callbacks run on the heartbeat's
     thread: the worker hands them over to its own loop.
     """
@@ -157,8 +157,12 @@ class Heartbeat:
         # from no earlier than that, so the deadline is never past it.
         last_ok = self._monotonic()
         wait = self._interval
-        # Blocking this thread's own loop is harmless: nothing else runs on it.
-        while not self._stop.wait(wait):
+        # A renewal given up at the deadline, still unwinding (asyncpg rolls
+        # back and releases the connection): the pool has that one connection,
+        # so no other renewal is sent until it is done.
+        abandoned: asyncio.Task[dict[str, bool]] | None = None
+        # The wait runs off this loop, so an abandoned renewal unwinds meanwhile.
+        while not await asyncio.to_thread(self._stop.wait, wait):
             wait = self._interval
             claims = self._claims()
             now = self._monotonic()
@@ -171,11 +175,25 @@ class Heartbeat:
                 self._on_self_fence()
                 last_ok = now
                 continue
+            if abandoned is not None and not abandoned.done():
+                wait = min(self._interval, deadline - now)
+                continue
+            abandoned = None
+            renewal = asyncio.ensure_future(
+                repository.heartbeat_jobs(claims=claims, owner=self._owner, lease_seconds=self._lease_seconds)
+            )
+            # asyncio.wait, not wait_for: it doesn't wait for a cancelled call
+            # to unwind, so the deadline holds however long that takes.
+            done, _ = await asyncio.wait({renewal}, timeout=deadline - now)
+            if not done:
+                renewal.cancel()
+                renewal.add_done_callback(_retrieve_exception)
+                abandoned = renewal
+                logger.warning("Queue heartbeat got no answer before the lease's deadline", jobs=len(claims))
+                wait = 0.0  # fences at once: the deadline has passed
+                continue
             try:
-                renewed = await asyncio.wait_for(
-                    repository.heartbeat_jobs(claims=claims, owner=self._owner, lease_seconds=self._lease_seconds),
-                    timeout=deadline - now,
-                )
+                renewed = renewal.result()
             except Exception as exc:  # noqa: BLE001 - counted toward self-fencing
                 logger.warning("Queue heartbeat failed", error=str(exc) or type(exc).__name__, jobs=len(claims))
                 # Again before the deadline, never after it.
@@ -183,6 +201,12 @@ class Heartbeat:
                 continue
             last_ok = now
             self._on_renewed(claims, renewed)
+
+
+def _retrieve_exception(task: asyncio.Task[Any]) -> None:
+    """Mark an abandoned renewal's error as seen: it was already counted when the renewal was given up."""
+    if not task.cancelled():
+        task.exception()
 
 
 @dataclass
@@ -515,7 +539,7 @@ class QueueWorker:
                 # R8: an earlier attempt committed and died before settling. It
                 # redoes the workspace attachment and settles with the degraded
                 # stages its commit recorded on the job. A replace's leftovers
-                # (the old chunks, original and topic tags) stay: see the R8 decision under D20.
+                # (the old chunks, original and topic tags) stay: decision D29.
                 # A catalog lookup can outlast the lease. Verify ownership before
                 # writing workspace membership. A late cancel cannot undo a commit.
                 renewed = await self._jobs.heartbeat_jobs(

@@ -286,12 +286,6 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Rejected:** keeping the flag on the requeued job (no claim takes a flagged job, so it would stay `QUEUED` for good), and letting it complete (the file is gone, and a `success` callback would announce it).
 - **Impact:** a committed job can now end `CANCELLED`, never `FAILED`. The delete removes the file's chunks; the job's own go through its recorded removal too.
 
-### R8. Recovery after a catalog commit
-
-**#1431, #1614. Status taken.** A retry checks that it still owns the lease before it repeats workspace attachment. It completes the job with the degraded stages saved at commit, without parsing the file again.
-
-A replacement loses the previous chunk IDs, original key and new topic tags if the worker dies after commit. Until the orphan sweep in 3c-4 removes the old chunks, searches may return both versions. The orphan-originals script can remove the unreferenced upload. The previous topic tags remain until reindexing. Replaying all three steps would require durable recovery data.
-
 ## D21. An S3 write streams its parts; the object keeps no SHA-256
 
 **#1429**, `S3ObjectStore.put_stream` (`services/storage/s3_object_store.py`). Status: taken.
@@ -363,3 +357,12 @@ A replacement loses the previous chunk IDs, original key and new topic tags if t
 - **Why:** the key is then the one the store will read for that row by construction, for the new layout (the same key) and for files directly under `DATA_DIR` (`legacy/<path>`), with no second mapping to keep in step. After the switch the workers write to the bucket (a parse's markdown copy, for one), so a rerun must never replace what they wrote.
 - **Rejected:** walking `DATA_DIR` and copying every file (orphans and anything else stored there would be copied too, and a file the catalog names by an `object_key` of another layout would land under the wrong key); overwriting an object of another size; copying in parallel (two `legacy/` keys, one under the other, can't be written at once); sending S3 checksums (`ChecksumSHA256`): each request is already signed with the SHA-256 of its body, which the store checks on receipt.
 - **Impact:** files no row names stay on the volume. `scripts/find_orphan_originals.py`, run with `UPLOAD_STORE=fs`, lists the ones it takes for uploads: every file under `originals/`, `uploads/` and `tmp/`, whoever put it there (`--delete` removes it like the others), and those directly under `DATA_DIR` whose name starts with the upload's timestamp prefix. Nothing is deleted from the bucket either: a file deleted after a run copied it keeps its copy there, which `scripts/find_orphan_originals.py` removes after the switch (`upgrading.md` asks for it). Nothing is read back from the bucket, and a second run checks sizes only. The size check can't tell two files of one size apart; keys are written once per upload, so only a `legacy/` markdown copy rewritten after the switch could match it.
+
+## D29. A queue attempt that finds its job's commit redoes only the workspace attachment
+
+**#1431**, the R8 path of `QueueWorker._run_attempt` (#1614, 3c-2, review of #1614). Status: taken.
+
+- **Decision:** an attempt that finds `files.indexed_by_job` naming its job (an earlier attempt committed, then died before settling) first renews its lease, and stops there if it no longer holds the job. Otherwise it redoes the workspace attachment and settles `COMPLETED` with the degraded stages that commit recorded on the job (#1613), without parsing the file again. For a replace, it doesn't redo the rest of what follows a commit: removing the replaced chunks, deleting the replaced original, replacing the topic tags.
+- **Why:** each needs what the dead run held in memory: the replaced chunks' ids, the old original's key, the new topic tags. Finding the old chunks again takes a filter on the file's chunks not tagged with this job; the original and the tags would have to be recorded at the commit.
+- **Left for later:** the old chunks go with the orphan sweep (3c-4), which removes the chunks a settled replace should have removed; the old original, which no row references any more, with `scripts/find_orphan_originals.py`. The old topic tags stay until the file is indexed again: nothing is planned for them yet.
+- **Impact:** only a replace whose worker dies between its commit and its settle. Until the orphan sweep runs, a search can return the file's old chunks next to its new ones, and the file keeps its old topic tags.
