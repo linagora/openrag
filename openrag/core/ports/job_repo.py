@@ -158,9 +158,12 @@ class JobRepository(ABC):
         (I6, I8), unless a delete holds the file's fence: the delete removes
         what the job wrote, so the job ends ``CANCELLED`` with ``deleted``
         (D20). A completion ends that way too, returning ``deleted``, when a
-        delete holds the fence or asked the job to stop: a commit is refused
-        once a cancel is requested, and a cancel after it sets nothing, so a
-        request seen after the commit is a delete's, which removed the file.
+        delete holds the fence, or when a stop was requested and no catalog
+        row names the job any more: a commit is refused once a cancel is
+        requested, so a request on a completing job came after its commit, and
+        with the row the commit wrote gone, a delete removed the file. A stop
+        request alone doesn't: while the catalog row still names the job, the
+        completion settles ``settled``.
         """
 
     @abstractmethod
@@ -221,7 +224,12 @@ class JobRepository(ABC):
         get ``cancel_requested``, all in one transaction; with
         ``delete_holder_id`` the delete takes the file's fence over in that
         transaction too, so no job of the file can commit after it (I4).
-        Returns how many jobs this call cancelled or asked to stop.
+        Returns how many jobs this call cancelled or asked to stop: ``0``, with
+        nothing changed, when the partition doesn't exist, as
+        ``cancel_partition_jobs``. Raises ``ConflictError`` (409), with nothing
+        changed, when another delete or a metadata update holds the fence while
+        its lease runs: a delete takes over indexing only, and a retry by the
+        same delete holder takes its own fence again.
 
         For a delete only, whose catalog row goes next, under the fence it took
         over: a committed job's requeued attempt ends ``CANCELLED`` here too,

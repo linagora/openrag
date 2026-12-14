@@ -48,7 +48,7 @@ from core.utils.logging import get_logger
 from core.utils.object_keys import absolute_source
 from services.persistence.errors import translates_postgres_errors
 from services.persistence.file_count import decrement_file_counts
-from services.persistence.queue_cancel import cancel_file_queue_jobs_on
+from services.persistence.queue_cancel import cancel_queue_jobs_on, lock_file_for_delete_on, lock_job_users_on
 from services.persistence.schema import KEYLESS_RELATIVE_SOURCE
 
 if TYPE_CHECKING:
@@ -883,6 +883,12 @@ class PgDocumentRepository(DocumentRepository):
                 if fence_holder_id is not None:
                     await _require_file_fence(conn, partition, file_id, fence_holder_id)
                 if queued:
+                    # The job's users before its row, as every queue write
+                    # takes them: the commit counts the file on its uploader
+                    # when no slot was reserved (an admin, no quota), and
+                    # holding the row while waiting on that user could close a
+                    # cycle with a delete through a worker's heartbeat.
+                    await lock_job_users_on(conn, fence_holder_id)
                     await _require_live_queue_attempt(
                         conn, partition, file_id, fence_holder_id, queue_attempt, queue_owner
                     )
@@ -1069,10 +1075,18 @@ class PgDocumentRepository(DocumentRepository):
         """TODO(phase-9): remove. Mirror of legacy ``remove_file_from_partition``.
 
         Cancels the file's queue jobs in the same transaction (#1604).
+
+        ``False``, with nothing changed, when the partition doesn't exist: a
+        file row can't outlive its partition, and with nothing locked, a
+        partition recreated meanwhile could have a new file of that id, which
+        the delete would remove. Once locked, the partition stays until the
+        transaction ends.
         """
         async with self.pool.acquire() as conn:
             async with conn.transaction():
-                await cancel_file_queue_jobs_on(conn, partition=partition, file_id=file_id)
+                if not await lock_file_for_delete_on(conn, partition=partition, file_id=file_id):
+                    return False
+                await cancel_queue_jobs_on(conn, partition=partition, file_id=file_id)
                 row = await conn.fetchrow(
                     """
                     DELETE FROM files

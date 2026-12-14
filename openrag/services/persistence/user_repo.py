@@ -505,6 +505,11 @@ class PgUserRepository(UserRepository):
         """
         lock_partition = "FOR KEY SHARE SKIP LOCKED" if skip_locked else "FOR KEY SHARE"
         lock_row = "FOR UPDATE SKIP LOCKED" if skip_locked else "FOR UPDATE"
+        # The user's row: FOR NO KEY UPDATE still conflicts with every writer
+        # of it and with an account delete, not with a foreign-key check (a
+        # catalog commit's file row naming the user), which a skip-locked
+        # repair would otherwise read as busy for as long as it lasts.
+        lock_user = "FOR NO KEY UPDATE SKIP LOCKED" if skip_locked else "FOR NO KEY UPDATE"
         reservation_user_id = await conn.fetchval(
             "SELECT user_id FROM file_quota_reservations WHERE id = $1", reservation_id
         )
@@ -541,7 +546,7 @@ class PgUserRepository(UserRepository):
         # Lock the quota user after the fence. The reservation is checked
         # again because another cleanup may have moved or released it while
         # we acquired the ordered locks.
-        user_locked = await conn.fetchval(f"SELECT id FROM users WHERE id = $1 {lock_row}", reservation_user_id)
+        user_locked = await conn.fetchval(f"SELECT id FROM users WHERE id = $1 {lock_user}", reservation_user_id)
         if user_locked is None and skip_locked:
             await _raise_if_present(conn, "users", "id = $1", reservation_user_id)
         current_user_id = await conn.fetchval(
@@ -568,7 +573,11 @@ class PgUserRepository(UserRepository):
                       -- A job the claim would take: not one of a partition
                       -- deleted since (an orphan), which no worker will run.
                       AND EXISTS (
-                          SELECT 1 FROM partitions p WHERE p.partition = j.partition AND p.created_at <= j.created_at
+                          SELECT 1 FROM partitions p
+                           WHERE p.partition = j.partition
+                             AND CASE WHEN j.partition_id IS NULL
+                                      THEN p.created_at AT TIME ZONE 'UTC' <= j.created_at
+                                      ELSE p.id = j.partition_id END
                       )
                     ORDER BY j.created_at DESC, j.id DESC LIMIT 1 FOR UPDATE OF j{" NOWAIT" if skip_locked else ""}
                     """,
@@ -649,7 +658,8 @@ class PgUserRepository(UserRepository):
         if not user_ids:
             return 0
         locked = await conn.fetch(
-            "SELECT id FROM users WHERE id = ANY($1::int[]) ORDER BY id FOR UPDATE",
+            # NO KEY: as release_file_slot_on, a foreign-key check on the user isn't a writer.
+            "SELECT id FROM users WHERE id = ANY($1::int[]) ORDER BY id FOR NO KEY UPDATE",
             sorted(set(user_ids)),
         )
         if not locked:

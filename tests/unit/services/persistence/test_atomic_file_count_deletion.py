@@ -46,6 +46,11 @@ class _DeleteConn:
             return self.partition_row
         return self.single_row
 
+    async def fetchval(self, query: str, *params):
+        self.operations.append((query, params))
+        # The file cancel's partition lock: the partition exists.
+        return 1 if "FROM partitions" in query else None
+
     async def fetch(self, query: str, *params):
         self.operations.append((query, params))
         if "jobs" in query or "file_quota_reservations" in query:

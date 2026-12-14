@@ -53,9 +53,8 @@ SELECT partition_name, file_id, holder_kind, holder_id, acquired_at, expires_at
 # partition's delete cancels its queued jobs in its own transaction (T12, T13,
 # #1604), so none is left to take it. ``jobs`` has no foreign key to
 # ``partitions``, though: a job of a partition deleted by a path that doesn't
-# cancel (a crash, a manual delete) outlives it. Older than the partition of
-# its name, it is one of the deleted partition's, which the claim never runs
-# and the sweeper cancels: it isn't handed the fence either.
+# cancel (a crash, a manual delete) outlives it. The partition id survives on the job to prevent
+# handing it the new partition's fence. Only legacy jobs use timestamps.
 _HANDOFF_SQL = """
 UPDATE file_fences AS fence
    SET holder_kind = 'index', holder_id = pending.id
@@ -63,7 +62,11 @@ UPDATE file_fences AS fence
       SELECT id FROM jobs
        WHERE partition = $1 AND file_id = $2 AND lane IS NOT NULL AND status = 'QUEUED'
          AND EXISTS (
-             SELECT 1 FROM partitions p WHERE p.partition = jobs.partition AND p.created_at <= jobs.created_at
+             SELECT 1 FROM partitions p
+              WHERE p.partition = jobs.partition
+                AND CASE WHEN jobs.partition_id IS NULL
+                         THEN p.created_at AT TIME ZONE 'UTC' <= jobs.created_at
+                         ELSE p.id = jobs.partition_id END
          )
        ORDER BY created_at, id
        LIMIT 1

@@ -20,6 +20,7 @@ from datetime import datetime, timedelta
 from typing import Any, Literal
 
 import asyncpg
+from core.indexing.file_fences import delete_in_progress, metadata_update_in_progress
 from core.models.catalog import (
     FILE_FENCE_TTL_SECONDS,
     QUEUE_CONTENT_CLAIM_TOKEN_PREFIX,
@@ -57,7 +58,7 @@ from cryptography.fernet import InvalidToken
 from services.persistence.errors import translates_postgres_errors
 from services.persistence.file_fence_repo import PgFileFenceRepository
 from services.persistence.queue_callback import queue_callback_cipher
-from services.persistence.queue_cancel import cancel_queue_jobs_on
+from services.persistence.queue_cancel import cancel_queue_jobs_on, lock_file_for_delete_on, lock_job_users_on
 from services.persistence.user_repo import PgUserRepository, SlotReleaseBusyError
 
 _COLUMNS = (
@@ -187,9 +188,13 @@ class PgJobRepository(JobRepository):
         self._dependency_retry_budget_seconds = float(dependency_retry_budget_seconds)
         self._user_repo = PgUserRepository(pool_getter)
         self._file_fence_repo = PgFileFenceRepository(pool_getter)
-        # Where this process's next sweep resumes its scan of orphans: past the
-        # ones it last looked at, so a busy one can't hold back the rest.
-        self._orphan_cursor = ""
+        # Where this process's next sweep resumes its scans of expired leases,
+        # orphans and leftover holds: past the jobs it last looked at, so busy
+        # ones can't hold back the rest. ``None`` scans from the start, with no
+        # bound: an id is any text, the empty string included.
+        self._expired_cursor: tuple[datetime, str] | None = None
+        self._orphan_cursor: str | None = None
+        self._leftover_cursor: str | None = None
 
     @property
     def pool(self) -> asyncpg.Pool:
@@ -277,11 +282,11 @@ class PgJobRepository(JobRepository):
             # Held until commit: a partition delete waits for this enqueue, and
             # one that committed while this waited leaves no row, so the
             # enqueue can't carry on into a partition recreated after it.
-            partition_locked = await conn.fetchval(
-                "SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE",
+            partition_id = await conn.fetchval(
+                "SELECT id FROM partitions WHERE partition = $1 FOR KEY SHARE",
                 job.partition,
             )
-            if partition_locked is None:
+            if partition_id is None:
                 raise OpenRAGError(
                     "The requested partition does not exist.",
                     code="PARTITION_NOT_FOUND",
@@ -354,6 +359,11 @@ class PgJobRepository(JobRepository):
                     "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"indexing-upload-key:{object_key}"
                 )
 
+            # Retention can purge a job while its catalog commit still identifies
+            # the file. Reusing its ID would skip indexing the new upload (R8).
+            if await self._committed_by(conn, job.partition, job.file_id, job.id):
+                raise ConflictError("The file still refers to this job ID.", code="INDEXING_JOB_ID_CONFLICT")
+
             # A cleanup record outlives its job's purge while another job still
             # reads its key, and keeps one key per job ID: a new job reusing
             # that ID would have its own key dropped by a later cancel.
@@ -392,13 +402,8 @@ class PgJobRepository(JobRepository):
             row = await conn.fetchrow(
                 f"""
                 INSERT INTO jobs (id, partition, file_id, filename, user_id, status, lane, payload, object_key,
-                                  max_attempts, priority, created_at)
-                VALUES ($1, $2, $3, $4, $5, 'QUEUED', $6, $7, $8, $9, $10,
-                        -- The claim skips a job older than its partition, as one
-                        -- of a partition deleted and recreated. This job's
-                        -- transaction may have started before the partition
-                        -- row it locked was created.
-                        GREATEST(now(), (SELECT created_at FROM partitions WHERE partition = $2::varchar)))
+                                  max_attempts, priority, created_at, partition_id)
+                VALUES ($1, $2, $3, $4, $5, 'QUEUED', $6, $7, $8, $9, $10, clock_timestamp(), $11)
                 RETURNING {_COLUMNS}, payload
                 """,
                 job.id,
@@ -411,6 +416,7 @@ class PgJobRepository(JobRepository):
                 job.object_key,
                 job.max_attempts,
                 job.priority,
+                partition_id,
             )
             if replace:
                 # T11: ``superseded`` in ``error_code``, and in ``error_reason``
@@ -632,7 +638,10 @@ class PgJobRepository(JobRepository):
                               AND NOT j.cancel_requested
                               AND EXISTS (
                                   SELECT 1 FROM partitions p
-                                   WHERE p.partition = j.partition AND p.created_at <= j.created_at
+                                   WHERE p.partition = j.partition
+                                     AND CASE WHEN j.partition_id IS NULL
+                                              THEN p.created_at AT TIME ZONE 'UTC' <= j.created_at
+                                              ELSE p.id = j.partition_id END
                               )
                               AND NOT (j.id = ANY($4::text[]))
                               -- Claimable only (I7): not a job whose fence
@@ -691,7 +700,10 @@ class PgJobRepository(JobRepository):
                        AND j.partition = $3 AND j.file_id = $4
                        AND EXISTS (
                            SELECT 1 FROM partitions p
-                            WHERE p.partition = j.partition AND p.created_at <= j.created_at
+                            WHERE p.partition = j.partition
+                              AND CASE WHEN j.partition_id IS NULL
+                                       THEN p.created_at AT TIME ZONE 'UTC' <= j.created_at
+                                       ELSE p.id = j.partition_id END
                        )
                        AND EXISTS (SELECT 1 FROM fence_lock)
                      FOR UPDATE OF j SKIP LOCKED
@@ -1001,10 +1013,17 @@ class PgJobRepository(JobRepository):
         """Take a queue job's file locks in the order every queue write uses.
 
         Partition (``FOR KEY SHARE``, which only a partition delete waits on),
-        then the file's fence, then the job row (by the caller's ``UPDATE``):
-        the claim and the catalog commit lock in the same order, so a settle
-        racing either never deadlocks with it. Returns the job's partition,
-        file, upload key and creation time, as read before the locks.
+        then the fence's creation lock, then the file's fence, then the job row
+        (by the caller's ``UPDATE``): the claim and the catalog commit lock in
+        the same order, so a settle racing either never deadlocks with it.
+        Returns the job's partition, file, upload key and creation time, as
+        read before the locks.
+
+        The creation lock is the one these locks share with a file's cancel
+        when neither the partition nor the fence row is left to lock (its
+        partition deleted while the job ran): a settle holds the job's row and
+        then waits on its slot's user, which the cancel locks before the job
+        rows, so without it the two would deadlock.
         """
         row = await connection.fetchrow(
             "SELECT partition, file_id, object_key, created_at FROM jobs WHERE id = $1 AND lane IS NOT NULL",
@@ -1014,6 +1033,7 @@ class PgJobRepository(JobRepository):
             return None
         await connection.execute("SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE", row["partition"])
         if row["file_id"] is not None:
+            await self._file_fence_repo.lock_creation(connection, row["partition"], row["file_id"])
             await connection.execute(
                 "SELECT 1 FROM file_fences WHERE partition_name = $1 AND file_id = $2 FOR UPDATE",
                 row["partition"],
@@ -1128,6 +1148,16 @@ class PgJobRepository(JobRepository):
             )
         )
 
+    @staticmethod
+    async def _requested_cancel_code(connection: asyncpg.Connection, job_id: str) -> str:
+        """The code a job asked to stop ends with: its requester's, ``deleted`` for a delete.
+
+        Stored with the request: once a delete removed the catalog row the job
+        committed, nothing else tells its end from a user's cancel. A job asked
+        before the column existed ends ``cancelled``.
+        """
+        return await connection.fetchval("SELECT cancel_reason FROM jobs WHERE id = $1", job_id) or CANCELLED_CODE
+
     async def _deleted_under(
         self, connection: asyncpg.Connection, located: asyncpg.Record, job_id: str, attempt: int, owner: str
     ) -> bool:
@@ -1228,7 +1258,8 @@ class PgJobRepository(JobRepository):
             located = await self._lock_queue_file(connection, job_id)
             if located is None:
                 return "stale"
-            code = None if completed else CANCELLED_CODE
+            await lock_job_users_on(connection, job_id)
+            code = None if completed else await self._requested_cancel_code(connection, job_id)
             if completed and await self._deleted_under(connection, located, job_id, attempt, owner):
                 # D20: the file this job committed is being, or was, deleted.
                 # A success callback would announce a file that is gone.
@@ -1286,9 +1317,10 @@ class PgJobRepository(JobRepository):
             located = await self._lock_queue_file(connection, job_id)
             if located is None:
                 return "stale"
+            await lock_job_users_on(connection, job_id)
             row = await connection.fetchrow(
                 """
-                SELECT failures, max_attempts, first_failed_at, run_alone, cancel_requested,
+                SELECT failures, max_attempts, first_failed_at, run_alone, cancel_requested, cancel_reason,
                        clock_timestamp() AS now
                   FROM jobs
                  WHERE id = $1 AND attempt = $2 AND lease_owner = $3 AND status = 'SERIALIZING'
@@ -1341,8 +1373,9 @@ class PgJobRepository(JobRepository):
                 return "requeued"
             if row["cancel_requested"]:
                 # Cancel before commit wins (I6): a lost fence, or any failure
-                # once a cancel was asked, ends the job CANCELLED, uncharged.
-                await end(DocumentStatus.CANCELLED, CANCELLED_CODE, charge=False)
+                # once a cancel was asked, ends the job CANCELLED, uncharged,
+                # for the reason it was asked.
+                await end(DocumentStatus.CANCELLED, row["cancel_reason"] or CANCELLED_CODE, charge=False)
                 return "cancelled"
 
             failures: int = row["failures"]
@@ -1427,7 +1460,8 @@ class PgJobRepository(JobRepository):
                    failures = failures + $5::integer, first_failed_at = $6, run_alone = $7,
                    available_at = $8, lease_owner = NULL, lease_expires_at = NULL, heartbeat_at = NULL,
                    completed_at = NULL, updated_at = clock_timestamp(),
-                   cancel_requested = cancel_requested AND NOT $9::boolean
+                   cancel_requested = cancel_requested AND NOT $9::boolean,
+                   cancel_reason = CASE WHEN $9::boolean THEN NULL ELSE cancel_reason END
              WHERE id = $1
             """,
             job_id,
@@ -1446,9 +1480,10 @@ class PgJobRepository(JobRepository):
             located = await self._lock_queue_file(connection, job_id)
             if located is None:
                 return False
+            await lock_job_users_on(connection, job_id)
             row = await connection.fetchrow(
                 """
-                SELECT cancel_requested, first_failed_at, run_alone, error, error_reason, error_code,
+                SELECT cancel_requested, cancel_reason, first_failed_at, run_alone, error, error_reason, error_code,
                        clock_timestamp() AS now
                   FROM jobs
                  WHERE id = $1 AND attempt = $2 AND lease_owner = $3 AND status = 'SERIALIZING'
@@ -1472,7 +1507,7 @@ class PgJobRepository(JobRepository):
                     status=DocumentStatus.CANCELLED,
                     error=None,
                     error_reason=None,
-                    error_code=DELETED_CODE if deleted else CANCELLED_CODE,
+                    error_code=DELETED_CODE if deleted else row["cancel_reason"] or CANCELLED_CODE,
                     charge=False,
                     token_guard=(attempt, owner),
                 )
@@ -1573,27 +1608,12 @@ class PgJobRepository(JobRepository):
                 await connection.execute(
                     "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"indexing-upload-key:{object_key}"
                 )
-            # Its users before its row, in id order: the job's own, which an
-            # account delete sets to NULL holding that user's row, and its
-            # slot's owner, whose row releasing the slot updates. Under the
-            # file's locks the slot can't move to another user meanwhile.
-            await connection.execute(
-                """
-                SELECT 1 FROM users
-                 WHERE id IN (
-                       SELECT user_id FROM jobs WHERE id = $1
-                       UNION
-                       SELECT user_id FROM file_quota_reservations WHERE id = $1
-                 )
-                 ORDER BY id
-                   FOR UPDATE
-                """,
-                job_id,
-            )
+            await lock_job_users_on(connection, job_id)
             # The queue job first read, by its file, key and creation time:
             # purged by retention meanwhile and its id reused (for another
             # file, another upload, or a Ray job's row), it is another task,
-            # and this one is gone.
+            # and this one is gone. An enqueue stamps its insert time, after
+            # the purge, so a reuse never has the first job's creation time.
             row = await connection.fetchrow(
                 """
                 SELECT status, cancel_requested FROM jobs
@@ -1619,9 +1639,14 @@ class PgJobRepository(JobRepository):
                 await self._cancel_queued(connection, job_id, CANCELLED_CODE)
                 return "cancelled"
             if not row["cancel_requested"]:
+                # A delete's request asked before keeps its reason: the file is gone.
                 await connection.execute(
-                    "UPDATE jobs SET cancel_requested = true, updated_at = clock_timestamp() WHERE id = $1",
+                    """
+                    UPDATE jobs SET cancel_requested = true, cancel_reason = $2, updated_at = clock_timestamp()
+                     WHERE id = $1
+                    """,
                     job_id,
+                    CANCELLED_CODE,
                 )
             return "requested"
 
@@ -1647,18 +1672,37 @@ class PgJobRepository(JobRepository):
         reason: str,
         delete_holder_id: str | None,
     ) -> int:
-        await connection.execute("SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE", partition)
-        # The lock every fence acquire takes first: an enqueue of this file in
-        # flight (a replace of an unfenced file) commits before the jobs are
-        # read, and is cancelled with them; one that comes later finds the
-        # delete's fence. Without it, its fence would be overwritten below and
-        # its job left queued, to index the deleted file once the delete ends.
-        await self._file_fence_repo.lock_creation(connection, partition, file_id)
-        await connection.execute(
-            "SELECT 1 FROM file_fences WHERE partition_name = $1 AND file_id = $2 FOR UPDATE",
-            partition,
-            file_id,
-        )
+        # The partition, then the lock every fence acquire takes first: an
+        # enqueue of this file in flight (a replace of an unfenced file)
+        # commits before the jobs are read, and is cancelled with them; one
+        # that comes later finds the delete's fence. Without it, its fence
+        # would be overwritten below and its job left queued, to index the
+        # deleted file once the delete ends. Nothing locked when the partition
+        # is gone: a recreated partition's upload isn't this cancel's, and
+        # orphans are the sweeper's (T13), as for ``cancel_partition_jobs``.
+        if not await lock_file_for_delete_on(connection, partition=partition, file_id=file_id):
+            return 0
+        if delete_holder_id is not None:
+            # A delete takes over indexing only (I4): another delete or a
+            # metadata update keeps its fence while its lease runs, as
+            # ``FileFences.acquire_for_delete`` waits for it. Only this same
+            # delete again is let through: a metadata fence is refused
+            # whatever its holder id. Refused before any change, which the
+            # transaction's end would undo anyway.
+            holder = await connection.fetchrow(
+                """
+                SELECT holder_kind FROM file_fences
+                 WHERE partition_name = $1 AND file_id = $2 AND expires_at > clock_timestamp()
+                   AND (holder_kind = 'metadata' OR (holder_kind = 'delete' AND holder_id <> $3))
+                """,
+                partition,
+                file_id,
+                delete_holder_id,
+            )
+            if holder is not None:
+                if holder["holder_kind"] == FileFenceKind.DELETE.value:
+                    raise delete_in_progress(file_id, partition)
+                raise metadata_update_in_progress(file_id, partition)
         # Even a queued job that committed: the delete removes what it wrote.
         stopped = await cancel_queue_jobs_on(connection, partition=partition, file_id=file_id, reason=reason)
         if delete_holder_id is not None:
@@ -1700,15 +1744,26 @@ class PgJobRepository(JobRepository):
             if not await connection.fetchval("SELECT pg_try_advisory_xact_lock($1)", _SWEEPER_LOCK_KEY):
                 return QueueSweepResult(lock_acquired=False)
 
+            # Past the expired leases the last round looked at, then from the
+            # start once the scan reaches the end, as the orphans' below: one
+            # whose repair is busy is retried later, and doesn't hold back the
+            # ones after it.
+            after_expiry, after_id = self._expired_cursor or (None, None)
             expired = await connection.fetch(
                 """
-                SELECT id, partition, file_id
+                SELECT id, partition, file_id, lease_expires_at
                   FROM jobs
                  WHERE status = 'SERIALIZING' AND lane IS NOT NULL AND lease_expires_at < clock_timestamp()
-                 ORDER BY lease_expires_at
+                   AND ($2::timestamptz IS NULL OR (lease_expires_at, id) > ($2::timestamptz, $3::text))
+                 ORDER BY lease_expires_at, id
                  LIMIT $1
                 """,
                 batch_size,
+                after_expiry,
+                after_id,
+            )
+            self._expired_cursor = (
+                (expired[-1]["lease_expires_at"], expired[-1]["id"]) if len(expired) == batch_size else None
             )
             for candidate in expired:
                 outcome = await self._sweep_repair(
@@ -1737,10 +1792,13 @@ class PgJobRepository(JobRepository):
             orphaned = await connection.fetch(
                 """
                 SELECT j.id, j.partition, j.file_id FROM jobs j
-                 WHERE j.status = 'QUEUED' AND j.lane IS NOT NULL AND j.id > $2
+                 WHERE j.status = 'QUEUED' AND j.lane IS NOT NULL AND ($2::text IS NULL OR j.id > $2)
                    AND NOT EXISTS (
                        SELECT 1 FROM partitions p
-                        WHERE p.partition = j.partition AND p.created_at <= j.created_at
+                        WHERE p.partition = j.partition
+                          AND CASE WHEN j.partition_id IS NULL
+                                   THEN p.created_at AT TIME ZONE 'UTC' <= j.created_at
+                                   ELSE p.id = j.partition_id END
                    )
                  ORDER BY j.id
                  LIMIT $1
@@ -1748,7 +1806,7 @@ class PgJobRepository(JobRepository):
                 batch_size,
                 self._orphan_cursor,
             )
-            self._orphan_cursor = orphaned[-1]["id"] if len(orphaned) == batch_size else ""
+            self._orphan_cursor = orphaned[-1]["id"] if len(orphaned) == batch_size else None
             for job in orphaned:
                 cancelled += bool(
                     await self._sweep_repair(connection, lambda job=job: self._cancel_orphan(connection, job))
@@ -1757,7 +1815,9 @@ class PgJobRepository(JobRepository):
             released_slots = released_fences = released_claims = 0
             # I5's repair: a settle that died between its writes, a crash in an
             # older version, a manual edit. One by one, through the ordered
-            # release, so a waiting replace still inherits a slot.
+            # release, so a waiting replace still inherits a slot. Past the
+            # jobs the last round looked at, then from the start once the scan
+            # reaches the end, as the scans above: a busy one is retried later.
             leftover = await connection.fetch(
                 """
                 -- From the hold tables, which stay small, never a scan of
@@ -1774,13 +1834,16 @@ class PgJobRepository(JobRepository):
                             WHERE c.claim_token LIKE $2 || '%'
                        )
                    AND j.lane IS NOT NULL AND j.status = ANY($1::text[])
+                   AND ($4::text IS NULL OR j.id > $4)
                  ORDER BY j.id
                  LIMIT $3
                 """,
                 _TERMINAL_STATUSES,
                 QUEUE_CONTENT_CLAIM_TOKEN_PREFIX,
                 batch_size,
+                self._leftover_cursor,
             )
+            self._leftover_cursor = leftover[-1]["id"] if len(leftover) == batch_size else None
             for job in leftover:
                 # Without waiting: a poison or cancel above may already hold
                 # the user's row (through the slot release), and an enqueue
@@ -1832,16 +1895,32 @@ class PgJobRepository(JobRepository):
                 WITH old AS (
                     -- A job whose chunk removal is still recorded stays: its row
                     -- is the only record of the chunks to remove (R12g).
+                    -- So does one that still holds a slot, a fence or a content
+                    -- claim: the leftover repair finds them through its row,
+                    -- and its scan may be past the job this round. Left out
+                    -- before the limit, so it never takes a purgeable job's
+                    -- place in the batch.
                     SELECT id FROM jobs
                      WHERE lane IS NOT NULL AND status = ANY($1::text[]) AND NOT vector_removal_pending
                        AND COALESCE(completed_at, created_at) < clock_timestamp() - make_interval(days => $2)
+                       AND NOT EXISTS (SELECT 1 FROM file_quota_reservations r WHERE r.id = jobs.id)
+                       AND NOT EXISTS (
+                           SELECT 1 FROM file_fences f WHERE f.holder_kind = 'index' AND f.holder_id = jobs.id
+                       )
+                       AND NOT EXISTS (SELECT 1 FROM file_content_claims c WHERE c.claim_token = $4 || jobs.id)
                      ORDER BY COALESCE(completed_at, created_at)
                      LIMIT $3
                        FOR UPDATE SKIP LOCKED
                 ),
                 purged AS (
+                    -- Checked again at the delete: a hold taken since the
+                    -- read above keeps the job too.
                     DELETE FROM jobs USING old WHERE jobs.id = old.id
                        AND NOT EXISTS (SELECT 1 FROM file_quota_reservations r WHERE r.id = jobs.id)
+                       AND NOT EXISTS (
+                           SELECT 1 FROM file_fences f WHERE f.holder_kind = 'index' AND f.holder_id = jobs.id
+                       )
+                       AND NOT EXISTS (SELECT 1 FROM file_content_claims c WHERE c.claim_token = $4 || jobs.id)
                     RETURNING 1
                 )
                 SELECT count(*)::integer FROM purged
@@ -1849,6 +1928,7 @@ class PgJobRepository(JobRepository):
                 _TERMINAL_STATUSES,
                 retention_days,
                 batch_size,
+                QUEUE_CONTENT_CLAIM_TOKEN_PREFIX,
             )
         return QueueSweepResult(
             lock_acquired=True,
@@ -1901,7 +1981,11 @@ class PgJobRepository(JobRepository):
              WHERE j.id = $1 AND j.status = 'QUEUED' AND j.lane IS NOT NULL
                AND j.partition = $2 AND j.file_id IS NOT DISTINCT FROM $3
                AND NOT EXISTS (
-                   SELECT 1 FROM partitions p WHERE p.partition = j.partition AND p.created_at <= j.created_at
+                   SELECT 1 FROM partitions p
+                    WHERE p.partition = j.partition
+                      AND CASE WHEN j.partition_id IS NULL
+                               THEN p.created_at AT TIME ZONE 'UTC' <= j.created_at
+                               ELSE p.id = j.partition_id END
                )
                FOR UPDATE OF j SKIP LOCKED
             """,
@@ -1946,8 +2030,8 @@ class PgJobRepository(JobRepository):
                 return None
         row = await connection.fetchrow(
             """
-            SELECT id, failures, max_attempts, run_alone, cancel_requested, first_failed_at,
-                   error, error_reason, error_code, clock_timestamp() AS now
+            SELECT id, failures, max_attempts, run_alone, cancel_requested, cancel_reason, first_failed_at,
+                   object_key, error, error_reason, error_code, clock_timestamp() AS now
               FROM jobs
              WHERE id = $1 AND status = 'SERIALIZING' AND lease_expires_at < clock_timestamp()
                FOR UPDATE SKIP LOCKED
@@ -1969,6 +2053,19 @@ class PgJobRepository(JobRepository):
                 token_guard=None,
                 skip_locked=True,
             )
+            if row["object_key"] is not None:
+                # Its worker, which settles the upload once the job ends, is
+                # gone: the cleanup removes it once nothing uses it, as for a
+                # cancelled queued job. Without the key's lock, as a delete's
+                # cancel records them: the cleanup takes it and reads again.
+                await connection.execute(
+                    """
+                    INSERT INTO queue_superseded_uploads (job_id, object_key) VALUES ($1, $2)
+                    ON CONFLICT (job_id) DO NOTHING
+                    """,
+                    row["id"],
+                    row["object_key"],
+                )
 
         if not partition_gone and await self._committed_by(
             connection, candidate["partition"], candidate["file_id"], row["id"]
@@ -2003,7 +2100,7 @@ class PgJobRepository(JobRepository):
             )
             return "committed"
         if row["cancel_requested"]:
-            await end(DocumentStatus.CANCELLED, CANCELLED_CODE, charge=False)
+            await end(DocumentStatus.CANCELLED, row["cancel_reason"] or CANCELLED_CODE, charge=False)
             return "cancelled"
         if partition_gone:
             await end(DocumentStatus.CANCELLED, DELETED_CODE, charge=False)
@@ -2899,14 +2996,30 @@ class PgJobRepository(JobRepository):
                 -- Matches ix_jobs_settled_at. A row whose terminal write
                 -- raced a failure has no completed_at and ages out on created_at.
                 -- A queue job whose chunk removal is still recorded stays (R12g).
+                -- A queue job that still holds a slot, a fence or a content
+                -- claim stays too: the sweeper releases them through its row.
+                -- Not a Ray task's: no repair releases what it left (an
+                -- expired fence stays until the file's next operation), so
+                -- its history goes on age alone, as before.
                 WHERE status = ANY($1::text[]) AND COALESCE(completed_at, created_at) < $2
                   AND NOT vector_removal_pending
+                  AND (
+                      lane IS NULL
+                      OR (
+                          NOT EXISTS (SELECT 1 FROM file_quota_reservations r WHERE r.id = jobs.id)
+                          AND NOT EXISTS (
+                              SELECT 1 FROM file_fences f WHERE f.holder_kind = 'index' AND f.holder_id = jobs.id
+                          )
+                          AND NOT EXISTS (SELECT 1 FROM file_content_claims c WHERE c.claim_token = $3 || jobs.id)
+                      )
+                  )
                 RETURNING 1
             )
             SELECT COUNT(*)::int FROM purged
             """,
             _TERMINAL_STATUSES,
             older_than,
+            QUEUE_CONTENT_CLAIM_TOKEN_PREFIX,
         )
 
 
