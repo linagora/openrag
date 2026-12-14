@@ -54,6 +54,14 @@ class EngineSettings:
     #: Chunks a child converts before it is replaced; ``None`` means never.
     max_tasks_per_child: int | None
 
+    def __post_init__(self) -> None:
+        # Neither is bounded where Marker's settings are read: without a slot
+        # every PDF waits out file_timeout, and below 0 no attempt is made.
+        if self.slots < 1:
+            raise ValueError(f"A PDF engine needs at least one slot, not {self.slots}")
+        if self.max_retries < 0:
+            raise ValueError(f"max_retries can't be negative: {self.max_retries}")
+
 
 class PdfBackend(Protocol):
     """What a parser gives ``LocalPdfEngine``.
@@ -191,6 +199,9 @@ class LocalPdfEngine:
         except BaseException:
             self._preparing = None
             raise
+        if self._closed:
+            # Closed while it loaded: nothing will use it, and start() refuses.
+            return
         self._prepared = prepared
         self._free_slots = FairSlotQueue()
         for slot in range(self._settings.slots):
@@ -241,6 +252,8 @@ class LocalPdfEngine:
         if running:
             await asyncio.wait(running, timeout=grace)
         await asyncio.get_running_loop().run_in_executor(self._threads, self._kill_every_child)
+        # Every child is gone: a closed engine kept by its caller keeps no models.
+        self._prepared = None
         self._threads.shutdown(wait=False, cancel_futures=True)
         # Not cancelled: a count that ends lets its conversion fail as closed,
         # where a cancelled one would raise CancelledError in a caller nobody cancelled.
@@ -250,7 +263,11 @@ class LocalPdfEngine:
 
     async def _convert(self, file_path: str, options: dict[str, Any]) -> Any:
         loop = asyncio.get_running_loop()
-        total_pages = await loop.run_in_executor(self._counting, self._page_count, file_path)
+        try:
+            total_pages = await loop.run_in_executor(self._counting, self._page_count, file_path)
+        except FileNotFoundError:
+            # pdfium names the path, which must not reach the task's error.
+            raise FileNotFoundError(f"{Path(file_path).name} does not exist") from None
         pages = pdf_runtime.capped_page_count(total_pages)
         if pages < total_pages:
             logger.warning(f"PDF has {total_pages} pages; processing only the first {pages} (max page cap)")
@@ -526,10 +543,13 @@ class LocalPdfEngine:
 
 
 def _remove(path: str) -> None:
+    """Remove a prepared file. Never raises: a kill pass, or a start's health, must not stop at it."""
     try:
         os.unlink(path)
     except FileNotFoundError:
         pass
+    except OSError:
+        logger.warning(f"Could not remove the prepared file {path}", exc_info=True)
 
 
 def _retrieve_outcome(child: asyncio.Future) -> None:

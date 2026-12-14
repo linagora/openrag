@@ -141,7 +141,8 @@ async def test_never_more_chunks_run_than_slots(engines, tmp_path):
     for _, step in edges:
         running += step
         most = max(most, running)
-    assert most == 2
+    # The ceiling only: two children running at once depends on how fast the second starts.
+    assert most <= 2
 
 
 async def test_a_pdf_over_the_page_cap_converts_only_the_capped_pages(engines, tmp_path):
@@ -409,7 +410,7 @@ async def test_a_chunk_cancelled_while_it_is_submitted_is_not_left_on_the_rebuil
     monkeypatch.setattr(engine, "_submit", submit_held_before_the_lock)
     monkeypatch.setattr(engine, "_rebuild", rebuild_and_record)
     task = asyncio.create_task(engine.convert(abandoned.path))
-    await asyncio.to_thread(entered.wait, 10)
+    assert await asyncio.to_thread(entered.wait, 10), "the submission never started"
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
@@ -769,6 +770,65 @@ async def test_a_submit_that_raises_retires_its_executor(engines, tmp_path):
     assert (await engine.convert(_Pdf(tmp_path, "next").path))[0] == "p0-4"
     assert len(made) == 2
     assert engine.healthy
+
+
+@pytest.mark.parametrize("setting", [{"slots": 0}, {"max_retries": -1}])
+def test_settings_no_conversion_could_run_with_are_refused(setting):
+    with pytest.raises(ValueError):
+        _Backend(**setting)
+
+
+async def test_a_missing_file_is_named_without_its_path(engines, tmp_path):
+    hidden = tmp_path / "private-dir"
+
+    with pytest.raises(FileNotFoundError) as raised:
+        await engines(slots=1).convert(str(hidden / "gone.pdf"))
+    assert "gone.pdf" in str(raised.value) and "private-dir" not in str(raised.value)
+    assert raised.value.__cause__ is None and raised.value.__suppress_context__
+
+
+async def test_a_closed_engine_keeps_no_models_even_from_a_load_still_running(tmp_path):
+    loaded = threading.Event()
+
+    def prepare():
+        loaded.wait(10)
+        return {"models": "large"}
+
+    engine = _engine(slots=1, prepare=prepare)
+    starting = asyncio.create_task(engine.start())
+    await asyncio.sleep(0.2)
+    await engine.close(grace=0)
+    loaded.set()
+    with pytest.raises(PdfEngineClosed):
+        await starting
+    assert engine._prepared is None
+
+    used = _engine(slots=1)
+    assert (await used.convert(_Pdf(tmp_path, "a").path))[0] == "p0-4"
+    await used.close(grace=0)
+    assert used._prepared is None
+
+
+async def test_a_prepared_file_that_cannot_be_removed_stops_no_kill(tmp_path, monkeypatch):
+    _prepared_files_in(tmp_path, monkeypatch)
+    engine = _engine(slots=2)
+    slow = _Pdf(tmp_path, "slow", pages=20, delay=60)
+    task = asyncio.create_task(engine.convert(slow.path))
+    await _until(lambda: len(slow.calls()) == 2)
+    unlink = os.unlink
+
+    def refuse_prepared(path, *args, **kwargs):
+        if "prepared" in os.path.basename(path):
+            raise PermissionError(errno.EACCES, "Permission denied", path)
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", refuse_prepared)
+    await asyncio.wait_for(engine.close(grace=0), timeout=10)
+    monkeypatch.undo()
+
+    assert all(_dead(call["pid"]) for call in slow.calls())
+    with pytest.raises(PdfEngineClosed):
+        await task
 
 
 def test_building_the_engine_starts_no_child():
