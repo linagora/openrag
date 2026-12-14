@@ -260,16 +260,16 @@ class _VmDataPeak:
 
     ``VmData`` is what ``MARKER_PARSE_MEMORY_LIMIT_MB`` bounds, and nothing else
     reports it: these numbers are what a ceiling is chosen from. The peak is
-    sampled every ``_VMDATA_SAMPLE_SECONDS`` on a thread. Best-effort: a thread
-    that can't start (a tight ceiling) leaves only the before and after
-    readings, and an unreadable ``/proc`` gives ``None``.
+    sampled every ``_VMDATA_SAMPLE_SECONDS`` on a thread. Best-effort: a start
+    that runs out of memory (a tight ceiling) leaves only the readings it got,
+    and an unreadable ``/proc`` gives ``None``.
     """
 
     def __init__(self) -> None:
         self.before_mb: int | None = None
         self.peak_mb: int | None = None
         self.after_mb: int | None = None
-        self._stop = threading.Event()
+        self._stop: threading.Event | None = None
         self._thread: threading.Thread | None = None
 
     def _sample(self) -> None:
@@ -282,16 +282,19 @@ class _VmDataPeak:
             self._sample()
 
     def start(self) -> None:
-        self.before_mb = self.peak_mb = child_vmdata_mb()
+        # The chunk parses whatever fails here: these numbers are telemetry.
         try:
-            self._thread = threading.Thread(target=self._run, name="marker-vmdata", daemon=True)
-            self._thread.start()
+            self.before_mb = self.peak_mb = child_vmdata_mb()
+            self._stop = threading.Event()
+            thread = threading.Thread(target=self._run, name="marker-vmdata", daemon=True)
+            thread.start()
+            self._thread = thread
         except (MemoryError, RuntimeError):
             self._thread = None
 
     def stop(self) -> None:
-        self._stop.set()
         if self._thread is not None:
+            self._stop.set()
             self._thread.join()
         self._sample()
         self.after_mb = child_vmdata_mb()
@@ -358,11 +361,14 @@ def convert_in_child(file_path, config, max_page_megapixels: float = 0):
             raise ceiling from e
         raise
     finally:
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-            torch.cuda.ipc_collect()
-        _finish_chunk_memory(memory, path=file_path, label=label)
+        try:
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+                torch.cuda.ipc_collect()
+        finally:
+            # Even when the cleanup raises: a sampler left running outlives its chunk.
+            _finish_chunk_memory(memory, path=file_path, label=label)
 
 
 __all__ = [

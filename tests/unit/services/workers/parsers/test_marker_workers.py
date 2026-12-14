@@ -1793,6 +1793,45 @@ def test_a_sampler_that_cannot_start_leaves_the_before_and_after_readings(monkey
     assert (fields["vmdata_before_mb"], fields["vmdata_peak_mb"], fields["vmdata_after_mb"]) == (400, 500, 500)
 
 
+def test_a_sampler_whose_first_reading_runs_out_of_memory_still_parses_the_chunk(monkeypatch, chunk_memory):
+    log, vmdata = chunk_memory
+    readings = iter([MemoryError()])
+
+    def first_reading_fails():
+        error = next(readings, None)
+        if error is not None:
+            raise error
+        return vmdata.mb
+
+    monkeypatch.setattr(marker_runtime, "child_vmdata_mb", first_reading_fails)
+    monkeypatch.setattr(marker_runtime, "PdfConverter", _fake_converter(vmdata, peak_mb=900, after_mb=500))
+
+    assert marker_runtime.convert_in_child("a.pdf", {}) == ("text", {})
+
+    [(_level, fields)] = log.named("Marker chunk memory")
+    assert (fields["vmdata_before_mb"], fields["vmdata_after_mb"]) == (None, 500)
+
+
+def test_a_cuda_cleanup_that_raises_still_stops_the_sampler(monkeypatch, chunk_memory):
+    log, vmdata = chunk_memory
+    error = RuntimeError("CUDA error: an illegal memory access was encountered")
+
+    def empty_cache():
+        raise error
+
+    cuda = SimpleNamespace(is_available=lambda: True, empty_cache=empty_cache, ipc_collect=lambda: None)
+    monkeypatch.setattr(marker_runtime, "torch", SimpleNamespace(cuda=cuda))
+    monkeypatch.setattr(marker_runtime, "PdfConverter", _fake_converter(vmdata, peak_mb=900, after_mb=500))
+
+    for _ in range(2):
+        with pytest.raises(RuntimeError) as raised:
+            marker_runtime.convert_in_child("a.pdf", {})
+        assert raised.value is error
+
+    assert [thread for thread in threading.enumerate() if thread.name == "marker-vmdata"] == []
+    assert len(log.named("Marker chunk memory")) == 2
+
+
 def test_the_memory_line_never_replaces_the_chunks_outcome(monkeypatch):
     def out_of_memory(*args, **kwargs):
         raise MemoryError
