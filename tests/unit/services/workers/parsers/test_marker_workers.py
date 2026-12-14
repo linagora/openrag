@@ -1709,19 +1709,33 @@ class _VmData:
 
     def __init__(self, mb: int) -> None:
         self.mb = mb
+        self.awaited_mb: int | None = None
+        self.awaited_read = threading.Event()
 
     def __call__(self) -> int:
-        return self.mb
+        mb = self.mb
+        if mb == self.awaited_mb:
+            self.awaited_read.set()
+        return mb
 
 
-def _fake_converter(vmdata: _VmData, *, peak_mb: int, after_mb: int, error: BaseException | None = None):
+def _fake_converter(
+    vmdata: _VmData,
+    *,
+    peak_mb: int,
+    after_mb: int,
+    error: BaseException | None = None,
+    wait_for_sampler: bool = False,
+):
     class Converter:
         def __init__(self, artifact_dict, config):
             pass
 
         def __call__(self, file_path):
+            vmdata.awaited_mb = peak_mb
             vmdata.mb = peak_mb
-            time.sleep(0.05)  # several sampling intervals
+            if wait_for_sampler:
+                assert vmdata.awaited_read.wait(timeout=5), "the sampler never read the peak"
             vmdata.mb = after_mb
             if error is not None:
                 raise error
@@ -1744,7 +1758,9 @@ def chunk_memory(monkeypatch):
 
 def test_a_chunk_logs_the_childs_vmdata_before_at_its_peak_and_after(monkeypatch, chunk_memory):
     log, vmdata = chunk_memory
-    monkeypatch.setattr(marker_runtime, "PdfConverter", _fake_converter(vmdata, peak_mb=900, after_mb=500))
+    monkeypatch.setattr(
+        marker_runtime, "PdfConverter", _fake_converter(vmdata, peak_mb=900, after_mb=500, wait_for_sampler=True)
+    )
 
     assert marker_runtime.convert_in_child("a.pdf", {"page_range": [0, 9]}) == ("text", {})
 
@@ -1763,7 +1779,11 @@ def test_a_chunk_logs_the_childs_vmdata_before_at_its_peak_and_after(monkeypatch
 def test_a_failed_chunk_logs_its_memory_and_still_raises_its_error(monkeypatch, chunk_memory):
     log, vmdata = chunk_memory
     error = ValueError("broken page")
-    monkeypatch.setattr(marker_runtime, "PdfConverter", _fake_converter(vmdata, peak_mb=800, after_mb=450, error=error))
+    monkeypatch.setattr(
+        marker_runtime,
+        "PdfConverter",
+        _fake_converter(vmdata, peak_mb=800, after_mb=450, error=error, wait_for_sampler=True),
+    )
 
     with pytest.raises(ValueError) as raised:
         marker_runtime.convert_in_child("a.pdf", {})
