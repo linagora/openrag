@@ -178,25 +178,61 @@ async def lock_delete_users_on(connection: asyncpg.Connection, *, partition: str
     )
 
 
-async def lock_file_for_delete_on(connection: asyncpg.Connection, *, partition: str, file_id: str) -> None:
+async def lock_file_for_delete_on(connection: asyncpg.Connection, *, partition: str, file_id: str) -> bool:
     """The locks an enqueue of the file takes, in its order, before a delete decides.
 
     The partition's row (``FOR KEY SHARE``), the fence's creation lock, then
     the fence: an enqueue of the file in flight commits first, and a later one
     waits for the delete. Every writer of the file's jobs and catalog row takes
     the fence first, so the delete can read the catalog row before it cancels.
+
+    ``False``, with no other lock taken, when the partition doesn't exist:
+    nothing locked keeps it from being recreated meanwhile, so the caller
+    must then neither cancel nor delete, or it could take the recreated
+    partition's new upload or file for the deleted one's. A deleted
+    partition's leftover jobs are the sweeper's (T13's repair).
     """
-    await connection.execute("SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE", partition)
+    if not await connection.fetchval("SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE", partition):
+        return False
     await PgFileFenceRepository.lock_creation(connection, partition, file_id)
     await connection.execute(
         "SELECT 1 FROM file_fences WHERE partition_name = $1 AND file_id = $2 FOR UPDATE", partition, file_id
     )
+    return True
 
 
-async def cancel_file_queue_jobs_on(connection: asyncpg.Connection, *, partition: str, file_id: str) -> int:
-    """``cancel_queue_jobs_on`` for one file being deleted, after ``lock_file_for_delete_on``."""
-    await lock_file_for_delete_on(connection, partition=partition, file_id=file_id)
-    return await cancel_queue_jobs_on(connection, partition=partition, file_id=file_id)
+async def lock_job_users_on(connection: asyncpg.Connection, job_id: str) -> None:
+    """Lock a queue job's users before its row, in id order, after the file's locks.
+
+    The job's own user, which an account delete sets to NULL holding that
+    user's row, and its slot's owner, whose row releasing the slot updates
+    (a slot is only handed to a waiting replace of that same user). Under
+    the file's locks the slot can't move to another user meanwhile.
+
+    Every queue write takes users before job rows (``lock_delete_users_on``
+    for a delete, this for a settle, a failure, a give-back, a cancel and a
+    commit): a worker's heartbeat locks its job rows across files, so a
+    settle that held its row and then waited on the user could close a cycle
+    with a delete of another file holding that user and waiting on a row the
+    heartbeat holds.
+
+    ``FOR NO KEY UPDATE``: it waits for an account delete and for the slot
+    updates, not for a foreign-key check on the user, such as a commit's
+    file row that takes it as uploader.
+    """
+    await connection.execute(
+        """
+        SELECT 1 FROM users
+         WHERE id IN (
+               SELECT user_id FROM jobs WHERE id = $1
+               UNION
+               SELECT user_id FROM file_quota_reservations WHERE id = $1
+         )
+         ORDER BY id
+           FOR NO KEY UPDATE
+        """,
+        job_id,
+    )
 
 
-__all__ = ["cancel_file_queue_jobs_on", "cancel_queue_jobs_on", "lock_delete_users_on", "lock_file_for_delete_on"]
+__all__ = ["cancel_queue_jobs_on", "lock_delete_users_on", "lock_file_for_delete_on", "lock_job_users_on"]

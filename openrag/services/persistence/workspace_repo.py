@@ -376,7 +376,11 @@ class PgWorkspaceRepository(WorkspaceRepository):
         """
         conn = self._owned_connection(file_id, partition)
         async with conn.transaction():
-            await lock_file_for_delete_on(conn, partition=partition, file_id=file_id)
+            if not await lock_file_for_delete_on(conn, partition=partition, file_id=file_id):
+                # The partition is gone, and its files with it: nothing locked
+                # keeps a recreated partition's file of that id out of the
+                # writes below.
+                return False
             # The uploader and the users of the file's jobs before its row:
             # the decrement below and the cancel need them, and an account
             # delete takes the user first.
