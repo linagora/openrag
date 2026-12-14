@@ -149,13 +149,6 @@ class IndexerWorker:
             if not renewed:
                 return
 
-    async def holds_file_fence(self, *, partition: str, file_id: str, holder_id: str | None) -> bool:
-        """Whether this task still holds the file's fence; always True without fences."""
-        if self._file_fence_repo is None or not holder_id or not file_id:
-            return True
-        fence = await self._file_fence_repo.get(partition=partition, file_id=file_id)
-        return fence is not None and fence.holder_id == holder_id
-
     async def close_stage_writer(self) -> None:
         if self._stage_writer is not None:
             await self._stage_writer.close()
@@ -242,6 +235,11 @@ class IndexerWorker:
         Settling or failing the attempt releases it, under the token, in the
         same transaction, still before the callback.
         """
+        if attempt is not None or lease_owner is not None:
+            if attempt is None or attempt < 1 or not lease_owner or not fence_holder_id or fence_holder_id != task_id:
+                raise ValueError(
+                    "A queue attempt needs a positive attempt, a lease owner and its job id as fence holder"
+                )
         file_id = metadata.get("file_id", "")
         task = TaskRef(
             task_id=task_id,
@@ -373,7 +371,7 @@ class IndexerWorker:
             finish_stage_tracker_once()
             completion_outcome = await self._task_state.complete(task, degraded_stages)
             if completion_outcome == "cancelled":
-                log.info("Task was cancelled after the catalog commit; suppressing terminal callback")
+                log.info("Task was cancelled or lost its lease after the catalog commit; suppressing terminal callback")
                 return {
                     "stored_count": row.get("stored_count", 0),
                     "stage": row.get("stage", ""),

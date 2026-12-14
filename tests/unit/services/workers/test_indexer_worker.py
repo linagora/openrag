@@ -170,15 +170,22 @@ def _make_pipeline(processed: ProcessedDocument, chunks: list[Chunk]) -> Any:
 
 
 class FakeDocumentRepo:
+    @staticmethod
+    def _check_token(kwargs):
+        if kwargs.get("queue_attempt") is not None or kwargs.get("queue_owner") is not None:
+            assert kwargs["queue_attempt"] > 0 and kwargs["queue_owner"] and kwargs["fence_holder_id"]
+
     def __init__(self) -> None:
         self.add_calls: list[dict[str, Any]] = []
         self.update_calls: list[dict[str, Any]] = []
 
     async def add_file_to_partition(self, **kwargs: Any) -> bool:
+        self._check_token(kwargs)
         self.add_calls.append(kwargs)
         return True
 
     async def update_file_in_partition(self, **kwargs: Any) -> bool:
+        self._check_token(kwargs)
         self.update_calls.append(kwargs)
         return True
 
@@ -2466,23 +2473,6 @@ async def test_keep_file_fence_alive_is_a_no_op_without_a_fence() -> None:
     fences.renew.assert_not_awaited()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("holder", "expected"), [("t", True), ("delete-1", False), (None, False)])
-async def test_holds_file_fence_compares_the_current_holder(holder, expected) -> None:
-    current = None if holder is None else SimpleNamespace(holder_id=holder)
-    fences = SimpleNamespace(get=AsyncMock(return_value=current))
-    worker = IndexerWorker(pipeline=MagicMock(), task_state=RayTaskState(_fake_tsm()), file_fence_repo=fences)
-
-    assert await worker.holds_file_fence(partition="p", file_id="f1", holder_id="t") is expected
-
-
-@pytest.mark.asyncio
-async def test_holds_file_fence_without_fences_is_always_true() -> None:
-    worker = IndexerWorker(pipeline=MagicMock(), task_state=RayTaskState(_fake_tsm()))
-
-    assert await worker.holds_file_fence(partition="p", file_id="f1", holder_id=None) is True
-
-
 # --- the original a replace leaves behind --------------------------------------------
 
 
@@ -2849,6 +2839,7 @@ async def _run_queue_attempt(worker: IndexerWorker, tmp_path: Path, **kwargs: An
         partition="p",
         callback_url="https://client.example/cb",
         attempt=2,
+        fence_holder_id="job-1",
         lease_owner=QUEUE_OWNER,
         **kwargs,
     )
@@ -3002,7 +2993,7 @@ async def test_a_queue_attempt_leaves_the_fence_to_its_settle(tmp_path, callback
     )
 
     try:
-        await _run_queue_attempt(worker, tmp_path, fence_holder_id="job-1")
+        await _run_queue_attempt(worker, tmp_path)
     except RuntimeError:
         pass
 
@@ -3056,6 +3047,7 @@ async def test_the_stage_events_carry_the_attempt(tmp_path, callbacks, monkeypat
         metadata={"file_id": "f1"},
         partition="p",
         attempt=attempt,
+        fence_holder_id="job-1" if attempt is not None else None,
         lease_owner=QUEUE_OWNER if attempt is not None else None,
     )
 
@@ -3074,7 +3066,7 @@ def _ray_adapter(outcome: str) -> tuple[TaskStatePort, dict[str, Any]]:
 
 def _jobs_adapter(outcome: str) -> tuple[TaskStatePort, dict[str, Any]]:
     jobs = _QueueJobs(cancel_requested=outcome == "cancelled-before-start")
-    return JobsTaskState(jobs, lease_seconds=90), {"attempt": 1, "lease_owner": QUEUE_OWNER}
+    return JobsTaskState(jobs, lease_seconds=90), {"attempt": 1, "lease_owner": QUEUE_OWNER, "fence_holder_id": "job-1"}
 
 
 class _CountingPipeline:
@@ -3122,3 +3114,22 @@ async def test_both_adapters_run_the_pipeline_the_same_way(
     assert counted.runs == runs
     assert len(docs.add_calls) == (1 if outcome == "completed" else 0)
     assert callbacks.statuses == statuses
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("holder", [None, "", "other-job"])
+async def test_invalid_queue_holder_is_rejected_before_start(tmp_path, holder):
+    state = AsyncMock()
+    worker = IndexerWorker(pipeline=_indexing_pipeline(), task_state=state)
+    with pytest.raises(ValueError, match="fence holder"):
+        await worker.process_file(
+            task_id="job-1",
+            path=_queue_file(tmp_path),
+            metadata={"file_id": "f1"},
+            partition="p",
+            attempt=1,
+            lease_owner=QUEUE_OWNER,
+            fence_holder_id=holder,
+        )
+    state.start.assert_not_awaited()
+    state.fail.assert_not_awaited()

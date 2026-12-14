@@ -597,6 +597,13 @@ class IndexingRuntime:
         await self._reload_if_embedder_edited(embedder_name)
         return await self._resolve_ingest_prompts(partition, indexation_config or {})
 
+    async def holds_file_fence(self, *, partition: str, file_id: str, holder_id: str | None) -> bool:
+        """Whether this task still holds the file's fence; always True without fences."""
+        if not holder_id or not file_id or self._catalog_store.file_fence_repo is None:
+            return True
+        fence = await self._catalog_store.file_fence_repo.get(partition=partition, file_id=file_id)
+        return fence is not None and fence.holder_id == holder_id
+
     async def attach_to_workspaces(
         self,
         *,
@@ -626,7 +633,7 @@ class IndexingRuntime:
             await self._catalog_store.document_repo.finalize_file_workspace_ownership(file_id, partition, workspace_ids)
             return
         protected = await self._catalog_store.document_repo.mark_file_independently_indexed(file_id, partition)
-        if not protected and not await self._worker.holds_file_fence(
+        if not protected and not await self.holds_file_fence(
             partition=partition, file_id=file_id, holder_id=fence_holder_id
         ):
             # A delete took the file over once it was indexed:

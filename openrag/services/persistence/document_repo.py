@@ -148,6 +148,13 @@ async def _require_live_queue_attempt(
         raise FileFenceLostError(file_id, partition)
 
 
+async def _record_degraded_stages(conn: asyncpg.Connection, job_id: str, file_metadata: dict | None) -> None:
+    """A later claim must see the committed stages even if this worker dies before settlement."""
+    stages = (file_metadata or {}).get("degraded_stages")
+    if stages:
+        await conn.execute("UPDATE jobs SET degraded_stages = $2::text[] WHERE id = $1", job_id, stages)
+
+
 def _queue_attempt_args(fence_holder_id: str | None, queue_attempt: int | None, queue_owner: str | None) -> bool:
     """Whether a commit carries a queue attempt's fencing token, checked for shape."""
     if queue_attempt is None and queue_owner is None:
@@ -948,6 +955,8 @@ class PgDocumentRepository(DocumentRepository):
                             "UPDATE users SET file_count = file_count + 1 WHERE id = $1",
                             user_id,
                         )
+                if queued:
+                    await _record_degraded_stages(conn, fence_holder_id, file_metadata)
                 return True
 
     async def get_indexed_by_job(self, file_id: str, partition: str) -> str | None:
@@ -1151,6 +1160,8 @@ class PgDocumentRepository(DocumentRepository):
                     if embedder_fingerprint is not None:
                         await _refuse_if_embedder_changed(conn, partition, embedder_fingerprint)
                     result = await conn.execute(sql, *params)
+                    if queued and result.endswith(" 1"):
+                        await _record_degraded_stages(conn, fence_holder_id, file_metadata)
         return result.endswith(" 1")
 
     async def list_partition_files(
