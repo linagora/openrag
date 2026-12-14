@@ -61,6 +61,9 @@ class EngineSettings:
             raise ValueError(f"A PDF engine needs at least one slot, not {self.slots}")
         if self.max_retries < 0:
             raise ValueError(f"max_retries can't be negative: {self.max_retries}")
+        # The Ray pool's ProcessPoolExecutor refuses it too; None is the way to say never.
+        if self.max_tasks_per_child is not None and self.max_tasks_per_child < 1:
+            raise ValueError(f"max_tasks_per_child must be at least 1, or None: {self.max_tasks_per_child}")
 
 
 class PdfBackend(Protocol):
@@ -123,7 +126,8 @@ class LocalPdfEngine:
     Blocking work (preparing, starting a child, killing one, counting pages)
     runs on the engine's own threads, never on the event loop. Page counts have
     a thread of their own: a count that stalls in pdfium, or many waiting for
-    its lock, never holds up a child's start or kill. Those threads live as
+    its lock, never holds up a child's start or kill, and a conversion waiting
+    for its count ends as closed when the engine closes. Those threads live as
     long as the engine: a child dies with the thread that started it
     (``tie_to_parent``).
     """
@@ -167,6 +171,9 @@ class LocalPdfEngine:
         self._recycles: set[asyncio.Task] = set()
         # The one shutdown every close awaits.
         self._closing: asyncio.Task | None = None
+        # Done once closed: what a conversion waiting for its page count also
+        # waits for. Created on first use in the loop that converts.
+        self._closed_signal: asyncio.Future | None = None
 
     @property
     def healthy(self) -> bool:
@@ -183,6 +190,8 @@ class LocalPdfEngine:
         """
         if self._closed:
             raise PdfEngineClosed(f"The {self._backend.name} engine is closed")
+        if self._closed_signal is None:
+            self._closed_signal = asyncio.get_running_loop().create_future()
         if self._started:
             return
         if self._preparing is None:
@@ -243,6 +252,8 @@ class LocalPdfEngine:
         *grace*, and a caller that is cancelled leaves it running.
         """
         self._closed = True
+        if self._closed_signal is not None and not self._closed_signal.done():
+            self._closed_signal.set_result(None)
         if self._closing is None:
             self._closing = asyncio.create_task(self._shut_down(grace))
         await asyncio.shield(self._closing)
@@ -255,19 +266,14 @@ class LocalPdfEngine:
         # Every child is gone: a closed engine kept by its caller keeps no models.
         self._prepared = None
         self._threads.shutdown(wait=False, cancel_futures=True)
-        # Not cancelled: a count that ends lets its conversion fail as closed,
-        # where a cancelled one would raise CancelledError in a caller nobody cancelled.
+        # A conversion waiting for a count cancels it when the engine closes, if
+        # it has not started: a count that is running can't be stopped.
         self._counting.shutdown(wait=False)
 
     # ----- a file -----
 
     async def _convert(self, file_path: str, options: dict[str, Any]) -> Any:
-        loop = asyncio.get_running_loop()
-        try:
-            total_pages = await loop.run_in_executor(self._counting, self._page_count, file_path)
-        except FileNotFoundError:
-            # pdfium names the path, which must not reach the task's error.
-            raise FileNotFoundError(f"{Path(file_path).name} does not exist") from None
+        total_pages = await self._count_pages(file_path)
         pages = pdf_runtime.capped_page_count(total_pages)
         if pages < total_pages:
             logger.warning(f"PDF has {total_pages} pages; processing only the first {pages} (max page cap)")
@@ -293,6 +299,31 @@ class LocalPdfEngine:
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
         return self._backend.join(results)
+
+    async def _count_pages(self, file_path: str) -> int:
+        """The PDF's page count, on the counting thread; ``PdfEngineClosed`` as soon as the engine closes.
+
+        A count behind one that stalls in pdfium would otherwise wait for it,
+        then run for a file the engine refuses, or run the file out of its
+        deadline. A count that has not started is cancelled; one that is
+        running ends on its own.
+        """
+        count = asyncio.get_running_loop().run_in_executor(self._counting, self._page_count, file_path)
+        try:
+            await asyncio.wait({count, self._closed_signal}, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            if not count.cancel():
+                # It ended as the caller was cancelled: nobody reads its outcome.
+                _retrieve_outcome(count)
+            raise
+        if not count.done():
+            count.cancel()
+            raise PdfEngineClosed(f"The {self._backend.name} engine was closed during the conversion")
+        try:
+            return count.result()
+        except FileNotFoundError:
+            # pdfium names the path, which must not reach the task's error.
+            raise FileNotFoundError(f"{Path(file_path).name} does not exist") from None
 
     async def _process_chunk(
         self,
@@ -412,12 +443,19 @@ class LocalPdfEngine:
             # ProcessPoolExecutor(max_tasks_per_child=...): that spawns the next
             # child on the executor's own thread, which dies without marking the
             # executor broken when the spawn fails. Here the failure raises.
-            spent = limit is not None and limit > 0 and self._submitted[slot] >= limit
+            spent = limit is not None and self._submitted[slot] >= limit
             if executor is None or getattr(executor, "_broken", False) or spent:
                 executor = self._replace_executor(slot)
             try:
                 submitted = executor.submit(self._backend.child_convert, file_path, *args)
             except Exception:
+                # A child that died starting can break the pool before its start
+                # ends: the kill below would then hide that failure from
+                # _child_started.
+                with self._health_lock:
+                    started = self._started_children[slot]
+                    if started is not None and not _succeeded(started):
+                        self._failed_rebuilds.add(slot)
                 # submit() queues the chunk before it starts the child: a child
                 # that can't start leaves it queued for whichever child starts
                 # next. A fresh executor drops it.
@@ -487,12 +525,20 @@ class LocalPdfEngine:
         reading it all (a full GPU, a memory kill) blocks the write for good,
         with the slot's lock held. Pickled again for each child: torch counts
         each pickle of a CUDA tensor as one handoff, to one reader.
+
+        Written on the descriptor ``mkstemp`` returns and closed here on every
+        path: ``os.fdopen`` can fail before or after it owns the descriptor, so
+        a failure there could neither leave it nor close it again safely.
         """
         data, fds = pdf_runtime.pickle_prepared(self._prepared)
         fd, path = tempfile.mkstemp(prefix=f"openrag-{self._backend.name.lower()}-prepared-")
         try:
-            with os.fdopen(fd, "wb") as file:
-                file.write(data)
+            try:
+                view = memoryview(data)
+                while view:
+                    view = view[os.write(fd, view) :]
+            finally:
+                os.close(fd)
         except BaseException:
             _remove(path)
             raise
@@ -504,10 +550,10 @@ class LocalPdfEngine:
         with self._health_lock:
             if self._started_children[slot] is not started:
                 return
-            if started.cancelled() or started.exception() is not None:
-                self._failed_rebuilds.add(slot)
-            else:
+            if _succeeded(started):
                 self._failed_rebuilds.discard(slot)
+            else:
+                self._failed_rebuilds.add(slot)
 
     def _new_executor(self, prepared_file: str, fds: list[int]) -> ProcessPoolExecutor:
         return ProcessPoolExecutor(
@@ -550,6 +596,11 @@ def _remove(path: str) -> None:
         pass
     except OSError:
         logger.warning(f"Could not remove the prepared file {path}", exc_info=True)
+
+
+def _succeeded(started: Future) -> bool:
+    """Whether a child's start has ended with the child initialized."""
+    return started.done() and not started.cancelled() and started.exception() is None
 
 
 def _retrieve_outcome(child: asyncio.Future) -> None:

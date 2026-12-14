@@ -12,6 +12,7 @@ import errno
 import functools
 import json
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -103,6 +104,13 @@ async def engines():
 
 
 def _dead(pid: int) -> bool:
+    if not Path("/proc/self").exists():
+        # No procfs: a child of this process stays a zombie, found by kill(), until reaped.
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
     try:
         status = Path(f"/proc/{pid}/status").read_text()
     except FileNotFoundError:
@@ -347,6 +355,7 @@ async def test_a_chunk_over_the_memory_ceiling_is_not_retried_and_its_child_is_r
     assert _dead(old_pid)
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="RLIMIT_DATA only covers mmap on Linux")
 async def test_a_file_over_the_memory_ceiling_fails_alone(engines, tmp_path):
     """#1584: each child runs under the engine's memory_limit_mb (RLIMIT_DATA)."""
     engine = engines(slots=1, max_retries=2, memory_limit_mb=1024)
@@ -449,6 +458,36 @@ async def test_page_counts_that_stall_hold_up_neither_a_kill_nor_close(tmp_path)
     for task in (first, *stalled):
         with pytest.raises(PdfEngineClosed):
             await task
+
+
+async def test_a_conversion_waiting_for_its_page_count_ends_as_closed_at_close(tmp_path):
+    gate = threading.Event()
+    counted: list[str] = []
+
+    def count(file_path: str) -> int:
+        counted.append(file_path)
+        if "stalled" in file_path:
+            gate.wait(30)
+        return _page_count(file_path)
+
+    engine = LocalPdfEngine(_Backend(slots=1), page_count=count)
+    stalled = _Pdf(tmp_path, "stalled")
+    queued = _Pdf(tmp_path, "queued")
+    try:
+        first = asyncio.create_task(engine.convert(stalled.path))
+        await _until(lambda: counted)
+        second = asyncio.create_task(engine.convert(queued.path))
+        await asyncio.sleep(0.2)
+        await asyncio.wait_for(engine.close(grace=0), timeout=5)
+        # Well before file_timeout, whether its count is running or waiting.
+        for task in (first, second):
+            with pytest.raises(PdfEngineClosed):
+                await asyncio.wait_for(task, timeout=5)
+    finally:
+        gate.set()
+    # The waiting count was cancelled: it never runs, even once the thread is free.
+    await asyncio.sleep(0.2)
+    assert counted == [stalled.path]
 
 
 async def test_a_failed_rebuild_leaves_the_engine_unhealthy_until_one_succeeds(engines, tmp_path, monkeypatch):
@@ -576,6 +615,7 @@ def _descriptors_open_on(path: Path) -> int:
     return count
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="counts descriptors through /proc/self/fd")
 async def test_a_child_that_dies_before_reading_a_shared_descriptor_leaves_no_copy_open(tmp_path):
     shared_dir = tmp_path / "shared"
     shared_dir.mkdir()
@@ -594,28 +634,29 @@ async def test_a_child_that_dies_before_reading_a_shared_descriptor_leaves_no_co
         os.close(shared)
 
 
-def test_a_prepared_file_that_cannot_be_written_is_removed(tmp_path, monkeypatch):
+def test_a_prepared_file_that_cannot_be_written_is_removed_and_closed(tmp_path, monkeypatch):
     prepared_dir = _prepared_files_in(tmp_path, monkeypatch)
     engine = _engine(slots=1)
-    opened = os.fdopen
+    made = tempfile.mkstemp
+    opened: list[int] = []
 
-    class _Full:
-        def __init__(self, fd: int, mode: str) -> None:
-            self.file = opened(fd, mode)
+    def mkstemp(*args, **kwargs):
+        fd, path = made(*args, **kwargs)
+        opened.append(fd)
+        return fd, path
 
-        def __enter__(self):
-            return self
+    def full(fd: int, data) -> int:
+        raise OSError(errno.ENOSPC, "No space left on device")
 
-        def __exit__(self, *exc) -> None:
-            self.file.close()
-
-        def write(self, data: bytes) -> int:
-            raise OSError(errno.ENOSPC, "No space left on device")
-
-    monkeypatch.setattr(os, "fdopen", _Full)
+    monkeypatch.setattr(tempfile, "mkstemp", mkstemp)
+    monkeypatch.setattr(os, "write", full)
     with pytest.raises(OSError, match="No space"):
         engine._write_prepared()
+    monkeypatch.undo()
     assert not list(prepared_dir.iterdir())
+    with pytest.raises(OSError) as closed:
+        os.fstat(opened[0])
+    assert closed.value.errno == errno.EBADF
 
 
 def test_a_killed_childs_start_does_not_clear_its_replacements_failure(tmp_path, monkeypatch):
@@ -637,6 +678,47 @@ def test_a_killed_childs_start_does_not_clear_its_replacements_failure(tmp_path,
     killed.set_result(1234)
     assert not engine.healthy
     assert not list(prepared_dir.iterdir())
+
+
+class _BrokenOnSubmit:
+    """An executor whose child broke it before its start ended: submit() raises, as CPython's does."""
+
+    _broken = False
+    _processes: dict = {}
+
+    def submit(self, *args):
+        raise BrokenProcessPool("the child died starting")
+
+    def shutdown(self, wait=True, cancel_futures=False) -> None:
+        pass
+
+
+def test_a_child_that_breaks_its_pool_before_its_start_ends_leaves_the_slot_unhealthy(tmp_path):
+    engine = _engine(slots=1)
+    starting = Future()
+    engine._executors[0] = _BrokenOnSubmit()
+    engine._started_children[0] = starting
+    starting.add_done_callback(functools.partial(engine._child_started, 0, str(tmp_path / "gone")))
+
+    with pytest.raises(BrokenProcessPool):
+        engine._submit(0, "file.pdf", ())
+    assert not engine.healthy
+
+    # Its start ends after the slot was cleared: the failure stays recorded.
+    starting.set_exception(BrokenProcessPool("the child died starting"))
+    assert not engine.healthy
+
+
+def test_a_pool_that_breaks_after_its_child_started_leaves_the_slot_healthy(tmp_path):
+    engine = _engine(slots=1)
+    started = Future()
+    started.set_result(1234)
+    engine._executors[0] = _BrokenOnSubmit()
+    engine._started_children[0] = started
+
+    with pytest.raises(BrokenProcessPool):
+        engine._submit(0, "file.pdf", ())
+    assert engine.healthy
 
 
 def test_the_start_of_a_replaced_child_does_not_change_the_slots_health(tmp_path):
@@ -772,10 +854,17 @@ async def test_a_submit_that_raises_retires_its_executor(engines, tmp_path):
     assert engine.healthy
 
 
-@pytest.mark.parametrize("setting", [{"slots": 0}, {"max_retries": -1}])
+@pytest.mark.parametrize(
+    "setting", [{"slots": 0}, {"max_retries": -1}, {"max_tasks_per_child": 0}, {"max_tasks_per_child": -1}]
+)
 def test_settings_no_conversion_could_run_with_are_refused(setting):
     with pytest.raises(ValueError):
         _Backend(**setting)
+
+
+@pytest.mark.parametrize("limit", [None, 1])
+def test_a_child_replaced_never_or_after_one_chunk_is_accepted(limit):
+    assert _Backend(max_tasks_per_child=limit).settings.max_tasks_per_child == limit
 
 
 async def test_a_missing_file_is_named_without_its_path(engines, tmp_path):
