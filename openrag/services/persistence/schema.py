@@ -440,6 +440,8 @@ jobs = Table(
     # ``deleted`` for a delete's): a delete removes the catalog row that would
     # otherwise tell the job's end it was deleted.
     Column("cancel_reason", Text),
+    # No foreign key: orphan recovery must see the original ID after deletion.
+    Column("partition_id", Integer),
     Column("available_at", DateTime(timezone=True), server_default=text("now()"), nullable=False),
     Column("priority", SmallInteger, server_default=text("0"), nullable=False),
     Column("superseded_by", Text),

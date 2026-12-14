@@ -449,11 +449,8 @@ class PgPartitionRepository(PartitionRepository):
                         code="PARTITION_LIMIT_EXCEEDED",
                     )
             try:
-                # The insert's own time, not the transaction's start: a queue
-                # job admitted against a deleted partition of this name, while
-                # this transaction ran its checks, must stay older than this
-                # row, or the claim and the orphan sweep would take it for one
-                # of this partition.
+                # Legacy jobs without a partition ID still use the insert
+                # time to distinguish a recreated partition from the old one.
                 row = await conn.fetchrow(
                     """
                     INSERT INTO partitions (partition, created_at)

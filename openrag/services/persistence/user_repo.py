@@ -571,7 +571,11 @@ class PgUserRepository(UserRepository):
                       -- A job the claim would take: not one of a partition
                       -- deleted since (an orphan), which no worker will run.
                       AND EXISTS (
-                          SELECT 1 FROM partitions p WHERE p.partition = j.partition AND p.created_at <= j.created_at
+                          SELECT 1 FROM partitions p
+                           WHERE p.partition = j.partition
+                             AND CASE WHEN j.partition_id IS NULL
+                                      THEN p.created_at AT TIME ZONE 'UTC' <= j.created_at
+                                      ELSE p.id = j.partition_id END
                       )
                     ORDER BY j.created_at DESC, j.id DESC LIMIT 1 FOR UPDATE OF j{" NOWAIT" if skip_locked else ""}
                     """,

@@ -280,11 +280,11 @@ class PgJobRepository(JobRepository):
             # Held until commit: a partition delete waits for this enqueue, and
             # one that committed while this waited leaves no row, so the
             # enqueue can't carry on into a partition recreated after it.
-            partition_locked = await conn.fetchval(
-                "SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE",
+            partition_id = await conn.fetchval(
+                "SELECT id FROM partitions WHERE partition = $1 FOR KEY SHARE",
                 job.partition,
             )
-            if partition_locked is None:
+            if partition_id is None:
                 raise OpenRAGError(
                     "The requested partition does not exist.",
                     code="PARTITION_NOT_FOUND",
@@ -357,6 +357,11 @@ class PgJobRepository(JobRepository):
                     "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"indexing-upload-key:{object_key}"
                 )
 
+            # Retention can purge a job while its catalog commit still identifies
+            # the file. Reusing its ID would skip indexing the new upload (R8).
+            if await self._committed_by(conn, job.partition, job.file_id, job.id):
+                raise ConflictError("The file still refers to this job ID.", code="INDEXING_JOB_ID_CONFLICT")
+
             # A cleanup record outlives its job's purge while another job still
             # reads its key, and keeps one key per job ID: a new job reusing
             # that ID would have its own key dropped by a later cancel.
@@ -395,14 +400,8 @@ class PgJobRepository(JobRepository):
             row = await conn.fetchrow(
                 f"""
                 INSERT INTO jobs (id, partition, file_id, filename, user_id, status, lane, payload, object_key,
-                                  max_attempts, priority, created_at)
-                VALUES ($1, $2, $3, $4, $5, 'QUEUED', $6, $7, $8, $9, $10,
-                        -- The claim skips a job older than its partition, as one
-                        -- of a partition deleted and recreated. Stamped when
-                        -- inserted, not when the transaction began: a job that
-                        -- reuses a purged job's id is then always newer than
-                        -- it, which is how a cancel tells the two apart.
-                        GREATEST(clock_timestamp(), (SELECT created_at FROM partitions WHERE partition = $2::varchar)))
+                                  max_attempts, priority, created_at, partition_id)
+                VALUES ($1, $2, $3, $4, $5, 'QUEUED', $6, $7, $8, $9, $10, clock_timestamp(), $11)
                 RETURNING {_COLUMNS}, payload
                 """,
                 job.id,
@@ -415,6 +414,7 @@ class PgJobRepository(JobRepository):
                 job.object_key,
                 job.max_attempts,
                 job.priority,
+                partition_id,
             )
             if replace:
                 # T11: ``superseded`` in ``error_code``, and in ``error_reason``
@@ -636,7 +636,10 @@ class PgJobRepository(JobRepository):
                               AND NOT j.cancel_requested
                               AND EXISTS (
                                   SELECT 1 FROM partitions p
-                                   WHERE p.partition = j.partition AND p.created_at <= j.created_at
+                                   WHERE p.partition = j.partition
+                                     AND CASE WHEN j.partition_id IS NULL
+                                              THEN p.created_at AT TIME ZONE 'UTC' <= j.created_at
+                                              ELSE p.id = j.partition_id END
                               )
                               AND NOT (j.id = ANY($4::text[]))
                               -- Claimable only (I7): not a job whose fence
@@ -695,7 +698,10 @@ class PgJobRepository(JobRepository):
                        AND j.partition = $3 AND j.file_id = $4
                        AND EXISTS (
                            SELECT 1 FROM partitions p
-                            WHERE p.partition = j.partition AND p.created_at <= j.created_at
+                            WHERE p.partition = j.partition
+                              AND CASE WHEN j.partition_id IS NULL
+                                       THEN p.created_at AT TIME ZONE 'UTC' <= j.created_at
+                                       ELSE p.id = j.partition_id END
                        )
                        AND EXISTS (SELECT 1 FROM fence_lock)
                      FOR UPDATE OF j SKIP LOCKED
@@ -1787,7 +1793,10 @@ class PgJobRepository(JobRepository):
                  WHERE j.status = 'QUEUED' AND j.lane IS NOT NULL AND ($2::text IS NULL OR j.id > $2)
                    AND NOT EXISTS (
                        SELECT 1 FROM partitions p
-                        WHERE p.partition = j.partition AND p.created_at <= j.created_at
+                        WHERE p.partition = j.partition
+                          AND CASE WHEN j.partition_id IS NULL
+                                   THEN p.created_at AT TIME ZONE 'UTC' <= j.created_at
+                                   ELSE p.id = j.partition_id END
                    )
                  ORDER BY j.id
                  LIMIT $1
@@ -1970,7 +1979,11 @@ class PgJobRepository(JobRepository):
              WHERE j.id = $1 AND j.status = 'QUEUED' AND j.lane IS NOT NULL
                AND j.partition = $2 AND j.file_id IS NOT DISTINCT FROM $3
                AND NOT EXISTS (
-                   SELECT 1 FROM partitions p WHERE p.partition = j.partition AND p.created_at <= j.created_at
+                   SELECT 1 FROM partitions p
+                    WHERE p.partition = j.partition
+                      AND CASE WHEN j.partition_id IS NULL
+                               THEN p.created_at AT TIME ZONE 'UTC' <= j.created_at
+                               ELSE p.id = j.partition_id END
                )
                FOR UPDATE OF j SKIP LOCKED
             """,

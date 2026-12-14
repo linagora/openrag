@@ -800,11 +800,14 @@ async def test_a_recreated_partition_takes_a_new_upload_of_a_file_whose_job_its_
 
 async def test_the_handoff_skips_a_stale_job_a_delete_left_behind(postgres_store, submission):
     """The safety net: a partition deleted without its jobs (a crash, a manual delete). Its stale job,
-    older than the recreated partition, isn't handed the new upload's fence, before any sweep."""
+    even with the new partition's clock behind, must not take the fresh upload's fence."""
     stale = await _enqueue(postgres_store, submission)
     await postgres_store.pool.execute("DELETE FROM partitions WHERE partition = $1", PARTITION)
     await postgres_store.partition_repo.create_partition(PARTITION)
 
+    await postgres_store.pool.execute(
+        "UPDATE partitions SET created_at = clock_timestamp() - interval '1 hour' WHERE partition = $1", PARTITION
+    )
     fresh = await _enqueue(postgres_store, submission, "new", file_id=stale.file_id)
 
     assert await _fence_holder(postgres_store, stale.file_id) == fresh.id
@@ -2124,7 +2127,8 @@ async def test_the_orphan_repair_leaves_a_job_its_id_now_names_in_a_live_partiti
             if reuse == "another_file":
                 await postgres_store.pool.execute(
                     """
-                    UPDATE jobs SET partition = $2, file_id = 'reused-file', created_at = clock_timestamp()
+                    UPDATE jobs SET partition = $2, partition_id = (SELECT id FROM partitions WHERE partition = $2::varchar),
+                           file_id = 'reused-file', created_at = clock_timestamp()
                      WHERE id = $1
                     """,
                     orphan.id,
@@ -2133,7 +2137,10 @@ async def test_the_orphan_repair_leaves_a_job_its_id_now_names_in_a_live_partiti
             else:
                 await postgres_store.partition_repo.create_partition(orphan.partition)
                 await postgres_store.pool.execute(
-                    "UPDATE jobs SET created_at = clock_timestamp() WHERE id = $1", orphan.id
+                    """UPDATE jobs SET created_at = clock_timestamp(),
+                       partition_id = (SELECT id FROM partitions WHERE partition = jobs.partition)
+                       WHERE id = $1""",
+                    orphan.id,
                 )
         return await try_lock(connection, partition, file_id)
 
@@ -2307,3 +2314,54 @@ async def test_the_reclaim_of_a_job_it_requeues_records_no_upload(postgres_store
 
     assert (await _row(postgres_store, job.id))["status"] == "QUEUED"
     assert await _upload_cleanups(postgres_store) == {}
+
+
+async def test_catalog_commit_blocks_reuse_of_purged_job_id(postgres_store, submission):
+    repo = postgres_store.job_repo
+    await _enqueue(postgres_store, submission)
+    [job] = await _claim(postgres_store)
+    assert await _commit(postgres_store, job)
+    assert (
+        await repo.settle_job(
+            job_id=job.id, attempt=job.attempt, owner=job.lease_owner, status=DocumentStatus.COMPLETED
+        )
+        == "settled"
+    )
+    await postgres_store.pool.execute("UPDATE jobs SET completed_at=now()-interval '40 days' WHERE id=$1", job.id)
+    assert (await _sweep(postgres_store)).purged == 1
+    replacement = submission.model_copy(update={"object_key": "uploads/new"})
+    with pytest.raises(ConflictError) as err:
+        await repo.enqueue(replacement, default_quota=50, replace=True)
+    assert err.value.code == "INDEXING_JOB_ID_CONFLICT"
+    await repo.enqueue(replacement.model_copy(update={"id": "fresh"}), default_quota=50, replace=True)
+    assert await repo.cancel_job("fresh") == "cancelled"
+
+
+async def test_recreated_partition_with_earlier_clock_cannot_claim_old_job(postgres_store, submission):
+    [old] = await _orphans(postgres_store, submission, "backwards")
+    await postgres_store.partition_repo.create_partition(old.partition)
+    await postgres_store.pool.execute(
+        "UPDATE partitions SET created_at=clock_timestamp()-interval '10 minutes' WHERE partition=$1", old.partition
+    )
+    assert await _claim(postgres_store) == []
+    assert (await _sweep(postgres_store)).cancelled == 1
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_sweeper_in_another_time_zone_keeps_live_job(postgres_store, submission, legacy):
+    from contextlib import asynccontextmanager
+
+    class WorkerPool:
+        @asynccontextmanager
+        async def acquire(self):
+            async with postgres_store.pool.acquire() as conn:
+                await conn.execute("SET TIME ZONE 'America/New_York'")
+                yield conn
+
+    job = await _enqueue(postgres_store, submission)
+    if legacy:
+        await postgres_store.pool.execute("UPDATE jobs SET partition_id = NULL WHERE id = $1", job.id)
+    worker = PgJobRepository(WorkerPool)
+    assert (await worker.sweep_queue()).cancelled == 0
+    [claimed] = await worker.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+    assert claimed.id == job.id
