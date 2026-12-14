@@ -733,6 +733,7 @@ _STORED_V1 = {
     "relationship_id": "thread-7",
     "mimetype": "application/pdf",
     "source": "/data/abc_report-v1.pdf",
+    "object_key": "originals/p1/f1/old-upload.pdf",
     "filename": "report-v1.pdf",
     "original_filename": "report-v1.pdf",
     "file_size": "2.00 MB",
@@ -782,6 +783,8 @@ async def test_a_replace_takes_what_describes_the_new_file_from_the_new_file(tmp
     assert md["source"].endswith("report-v2.docx")
     assert md["file_size"] == "11.00 B"
     assert md["content_sha256"] is None
+    # The previous version's original is not the new one's.
+    assert md.get("object_key") != _STORED_V1["object_key"]
     for key in ("mimetype", "degraded_stages", "_openrag_marker", "partition", "indexed_at"):
         assert key not in md
 
