@@ -7,18 +7,21 @@ loop claims up to its free concurrency and runs each job through the shared
 every lease it holds from a thread of its own, on a connection of its own, so
 a stage that holds the event loop for minutes doesn't lose its lease.
 
-- A job whose lease the heartbeat finds lost is stopped at once; its run
-  removes its own attempt's chunks unless it committed.
+- A job whose lease the heartbeat finds lost (renewed by no one, expired, or
+  ended by the sweeper) is stopped at once; its run removes its own attempt's
+  chunks unless it committed.
 - A job whose cancel is requested stops before its next pipeline stage and
   ends ``CANCELLED``.
-- A heartbeat that fails for a full lease stops every job (self-fencing): the
-  sweeper may already have handed them to another worker.
+- A heartbeat that fails for a full lease stops every job (self-fencing), at
+  that deadline: the sweeper may already have handed them to another worker.
+  A heartbeat thread that dies stops every job and the worker.
 - On shutdown the worker stops claiming, gives its jobs the grace period to
   finish, then stops the rest and gives their leases back, uncharged.
 
 A job ends with its writes, then the settle (which releases its fence, slot
 and content claim under the attempt's token), then its callback, then its
-upload's settlement: only once it is terminal, never on a retry.
+upload's settlement: only when this attempt's own report ended the job, never
+on a retry, and never for a job the sweeper ended.
 """
 
 from __future__ import annotations
@@ -38,7 +41,7 @@ from core.models.catalog import DocumentStatus, IndexationJob
 from core.ports.job_repo import JobRepository
 from core.ports.task_state import TaskRef
 from core.utils.error_summary import failure_reason_from_exception
-from core.utils.failure_kind import POISON, classify_failure
+from core.utils.failure_kind import classify_failure
 from core.utils.logging import get_logger
 from services.workers.jobs_task_state import JobsTaskState
 from services.workers.queue_sweeper import send_queue_callback
@@ -51,10 +54,12 @@ LEASE_SECONDS = 90
 HEARTBEAT_SECONDS = 30.0
 CLAIM_POLL_MIN_SECONDS = 0.5
 CLAIM_POLL_MAX_SECONDS = 5.0
-#: How long a stopped job's cleanup and give-back may take on shutdown.
+#: How long a stopped job's chunk removal may take, then its give-back on
+#: shutdown: two budgets, so a vector store that hangs can't keep the lease
+#: from going back. Compose's ``stop_grace_period`` covers both after the
+#: shutdown grace.
+CLEANUP_TIMEOUT_SECONDS = 10.0
 GIVE_BACK_TIMEOUT_SECONDS = 10.0
-
-_TERMINAL = frozenset({DocumentStatus.COMPLETED, DocumentStatus.FAILED, DocumentStatus.CANCELLED})
 
 #: Opens a job repository on a connection of the caller's thread's event loop,
 #: and returns it with the coroutine that closes it.
@@ -72,9 +77,12 @@ class Heartbeat:
     Every ``interval_seconds`` it renews the claims ``claims()`` lists, in one
     statement, and hands the sent claims and the answer to ``on_renewed``. A
     claim missing from the answer was not renewed; ``True`` means its cancel is
-    requested. After ``self_fence_after_seconds`` without a successful renewal
-    it calls ``on_self_fence``. Both callbacks run on the heartbeat's thread:
-    the worker hands them over to its own loop.
+    requested. ``self_fence_after_seconds`` after the last successful renewal
+    was sent, and no later, it calls ``on_self_fence``: a failed renewal is
+    tried again before that deadline, and one still pending at it is
+    abandoned. An unexpected error that ends the thread calls ``on_failed``:
+    nothing renews the leases after it. The callbacks run on the heartbeat's
+    thread: the worker hands them over to its own loop.
     """
 
     def __init__(
@@ -85,6 +93,7 @@ class Heartbeat:
         claims: Callable[[], list[tuple[str, int]]],
         on_renewed: Callable[[list[tuple[str, int]], dict[str, bool]], None],
         on_self_fence: Callable[[], None],
+        on_failed: Callable[[BaseException], None] | None = None,
         lease_seconds: int = LEASE_SECONDS,
         interval_seconds: float = HEARTBEAT_SECONDS,
         self_fence_after_seconds: float | None = None,
@@ -95,6 +104,7 @@ class Heartbeat:
         self._claims = claims
         self._on_renewed = on_renewed
         self._on_self_fence = on_self_fence
+        self._on_failed = on_failed
         self._lease_seconds = lease_seconds
         self._interval = interval_seconds
         self._self_fence_after = self_fence_after_seconds if self_fence_after_seconds is not None else lease_seconds
@@ -131,31 +141,48 @@ class Heartbeat:
             return
         self._ready.set()
         try:
-            last_ok = self._monotonic()
-            # Blocking this thread's own loop is harmless: nothing else runs on it.
-            while not self._stop.wait(self._interval):
-                claims = self._claims()
-                if not claims:
-                    last_ok = self._monotonic()
-                    continue
-                try:
-                    renewed = await repository.heartbeat_jobs(
-                        claims=claims, owner=self._owner, lease_seconds=self._lease_seconds
-                    )
-                except Exception as exc:  # noqa: BLE001 - counted toward self-fencing
-                    logger.warning("Queue heartbeat failed", error=str(exc), jobs=len(claims))
-                    if self._monotonic() - last_ok >= self._self_fence_after:
-                        logger.error("No heartbeat for a full lease; stopping every job of this worker")
-                        self._on_self_fence()
-                        last_ok = self._monotonic()
-                    continue
-                last_ok = self._monotonic()
-                self._on_renewed(claims, renewed)
+            await self._renew_until_stopped(repository)
+        except Exception as exc:  # noqa: BLE001 - the thread ends: the worker must know
+            logger.opt(exception=exc).error("The queue heartbeat stopped on an unexpected error")
+            if self._on_failed is not None:
+                self._on_failed(exc)
         finally:
             try:
                 await close()
             except Exception as exc:  # noqa: BLE001 - shutting down
                 logger.warning("Could not close the heartbeat's connection", error=str(exc))
+
+    async def _renew_until_stopped(self, repository: JobRepository) -> None:
+        # When the last successful renewal was sent: the lease it set runs
+        # from no earlier than that, so the deadline is never past it.
+        last_ok = self._monotonic()
+        wait = self._interval
+        # Blocking this thread's own loop is harmless: nothing else runs on it.
+        while not self._stop.wait(wait):
+            wait = self._interval
+            claims = self._claims()
+            now = self._monotonic()
+            if not claims:
+                last_ok = now
+                continue
+            deadline = last_ok + self._self_fence_after
+            if now >= deadline:
+                logger.error("No heartbeat for a full lease; stopping every job of this worker")
+                self._on_self_fence()
+                last_ok = now
+                continue
+            try:
+                renewed = await asyncio.wait_for(
+                    repository.heartbeat_jobs(claims=claims, owner=self._owner, lease_seconds=self._lease_seconds),
+                    timeout=deadline - now,
+                )
+            except Exception as exc:  # noqa: BLE001 - counted toward self-fencing
+                logger.warning("Queue heartbeat failed", error=str(exc) or type(exc).__name__, jobs=len(claims))
+                # Again before the deadline, never after it.
+                wait = min(self._interval, max(deadline - self._monotonic(), 0.0))
+                continue
+            last_ok = now
+            self._on_renewed(claims, renewed)
 
 
 @dataclass
@@ -165,6 +192,12 @@ class _Run:
     cancel_requested: bool = False
     #: Why the worker stopped the run: ``lost``, ``self_fenced`` or ``shutdown``.
     stopped_by: str | None = None
+    #: The run reported its outcome (sent, or answered): it is ending, and a
+    #: missed renewal no longer stops it.
+    reporting: bool = False
+    #: How this attempt's own report ended the job, if it did: its callback
+    #: and its upload's settlement follow it, and nothing else's.
+    ended: DocumentStatus | None = None
 
 
 class QueueWorker:
@@ -204,21 +237,27 @@ class QueueWorker:
         self._poll_min = poll_min_seconds
         self._poll_max = poll_max_seconds
         self._callback_sender = callback_sender
-        self._task_state = JobsTaskState(job_repo, lease_seconds=lease_seconds)
+        self._task_state = JobsTaskState(
+            job_repo, lease_seconds=lease_seconds, on_report=self._on_report, on_end=self._on_end
+        )
         self._worker = runtime.build_worker(self._task_state, max_active_tasks=concurrency)
-        self._runs: dict[str, _Run] = {}
-        # Read by the heartbeat's thread.
+        # By job and attempt: an attempt the sweeper requeued can still be
+        # cleaning up here when this worker claims the job's next one.
+        self._runs: dict[tuple[str, int], _Run] = {}
+        # The attempt of each job to renew. Read by the heartbeat's thread.
         self._claims: dict[str, int] = {}
         self._claims_lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._shutdown: asyncio.Event | None = None
         self._wake: asyncio.Event | None = None
+        self._heartbeat_error: BaseException | None = None
         self._heartbeat = Heartbeat(
             open_heartbeat_repository,
             owner=self.owner,
             claims=self._claim_snapshot,
             on_renewed=lambda sent, renewed: self._call_soon(self._on_renewed, sent, renewed),
             on_self_fence=lambda: self._call_soon(self._on_self_fence),
+            on_failed=lambda exc: self._call_soon(self._on_heartbeat_failed, exc),
             lease_seconds=lease_seconds,
             interval_seconds=heartbeat_seconds,
         )
@@ -251,8 +290,14 @@ class QueueWorker:
         finally:
             await asyncio.to_thread(self._heartbeat.stop)
             log.info("Queue worker stopped")
+        if self._heartbeat_error is not None:
+            # Exit with an error: a worker that can't keep a lease must not run.
+            raise RuntimeError("The queue heartbeat stopped: this worker can't keep its leases") from (
+                self._heartbeat_error
+            )
 
     async def _claim(self) -> list[IndexationJob]:
+        assert self._shutdown is not None
         free = self._concurrency - len(self._runs)
         if free <= 0:
             return []
@@ -263,9 +308,24 @@ class QueueWorker:
         except Exception as exc:  # noqa: BLE001 - the next poll retries
             logger.warning("Claiming queue jobs failed", error=str(exc))
             return []
+        if self._shutdown.is_set():
+            # Asked to stop while the claim ran: these never started, so they
+            # go straight back; the drain is for the jobs already running.
+            await self._give_back_unstarted(claimed)
+            return []
         for job in claimed:
             self._start(job)
         return claimed
+
+    async def _give_back_unstarted(self, jobs: list[IndexationJob]) -> None:
+        for job in jobs:
+            try:
+                async with asyncio.timeout(GIVE_BACK_TIMEOUT_SECONDS):
+                    await self._jobs.give_back_job(job_id=job.id, attempt=job.attempt, owner=self.owner)
+            except Exception as exc:  # noqa: BLE001 - the sweeper reclaims it once its lease expires
+                logger.bind(task_id=job.id).warning(
+                    "Could not give back a job claimed during shutdown", error=str(exc) or type(exc).__name__
+                )
 
     async def _wait(self, delay: float) -> None:
         """Until ``delay`` passes, a run ends or a shutdown is asked."""
@@ -303,34 +363,67 @@ class QueueWorker:
 
     def _on_renewed(self, sent: list[tuple[str, int]], renewed: dict[str, bool]) -> None:
         for job_id, attempt in sent:
-            run = self._runs.get(job_id)
-            if run is None or run.job.attempt != attempt:
+            run = self._runs.get((job_id, attempt))
+            if run is None:
                 continue
             if job_id not in renewed:
                 asyncio.ensure_future(self._confirm_lost(run))
-            elif renewed[job_id] and not run.cancel_requested:
-                logger.bind(task_id=job_id).info("Cancel requested; the job stops before its next stage")
-                run.cancel_requested = True
+            elif renewed[job_id]:
+                self._cancel_requested(run)
+
+    def _cancel_requested(self, run: _Run) -> None:
+        if not run.cancel_requested:
+            logger.bind(task_id=run.job.id).info("Cancel requested; the job stops before its next stage")
+            run.cancel_requested = True
 
     async def _confirm_lost(self, run: _Run) -> None:
-        """Stop a run whose lease wasn't renewed, unless its own settle is what ended the lease.
+        """Stop a run whose lease wasn't renewed, unless the run is reporting its own outcome.
 
-        The heartbeat can race the run's settle: a job this attempt just settled
+        The heartbeat can race the run's settle: a job this attempt is settling
         isn't renewed either, and stopping it would cut off its callback.
+        Otherwise the lease is renewed once more from this loop, against the
+        database's clock: a transient miss is renewed, while an expired lease,
+        a row the sweeper ended or requeued, or another worker's attempt is not.
         """
+        if run.reporting:
+            return
+        job = run.job
         try:
-            row = await self._jobs.get_job(run.job.id)
+            renewed = await self._jobs.heartbeat_jobs(
+                claims=[(job.id, job.attempt)], owner=self.owner, lease_seconds=self._lease_seconds
+            )
         except Exception:  # noqa: BLE001 - can't tell: the attempt is presumed lost
-            row = None
-        if row is not None and row.attempt == run.job.attempt and row.lease_owner == self.owner:
-            if row.status != DocumentStatus.QUEUED:
-                return  # still ours (a transient miss) or settled by this attempt
-        logger.bind(task_id=run.job.id, attempt=run.job.attempt).warning("Lease lost; stopping the job")
+            renewed = {}
+        if job.id in renewed:
+            if renewed[job.id]:
+                self._cancel_requested(run)
+            return
+        if run.reporting:
+            return  # its report began while the renewal ran
+        logger.bind(task_id=job.id, attempt=job.attempt).warning("Lease lost; stopping the job")
         self._stop_run(run, "lost")
 
     def _on_self_fence(self) -> None:
         for run in list(self._runs.values()):
             self._stop_run(run, "self_fenced")
+
+    def _on_heartbeat_failed(self, error: BaseException) -> None:
+        """Nothing renews the leases any more: stop every job, then the worker."""
+        self._heartbeat_error = error
+        self._on_self_fence()
+        self.request_shutdown()
+
+    # --- This attempt's reports, from its task state ----------------------------------
+
+    def _on_report(self, task: TaskRef) -> None:
+        run = self._runs.get((task.task_id, task.attempt or 0))
+        if run is not None:
+            run.reporting = True
+
+    def _on_end(self, task: TaskRef, status: DocumentStatus) -> None:
+        run = self._runs.get((task.task_id, task.attempt or 0))
+        if run is not None:
+            run.ended = status
 
     def _stop_run(self, run: _Run, reason: str) -> None:
         if run.stopped_by is None and run.task is not None and not run.task.done():
@@ -340,17 +433,29 @@ class QueueWorker:
     # --- One job --------------------------------------------------------------------
 
     def _start(self, job: IndexationJob) -> None:
+        for (job_id, attempt), older in list(self._runs.items()):
+            if job_id == job.id and attempt < job.attempt:
+                # The sweeper requeued it and this worker claimed it again: the
+                # older attempt is lost, and must not unregister this one.
+                self._stop_run(older, "lost")
         run = _Run(job=job)
-        self._runs[job.id] = run
+        self._runs[(job.id, job.attempt)] = run
         with self._claims_lock:
             self._claims[job.id] = job.attempt
         run.task = asyncio.create_task(self._run_job(run), name=f"queue-job-{job.id}")
-        run.task.add_done_callback(lambda _task, job_id=job.id: self._finished(job_id))
+        run.task.add_done_callback(lambda _task, run=run: self._finished(run))
 
-    def _finished(self, job_id: str) -> None:
-        self._runs.pop(job_id, None)
+    def _release_claim(self, job: IndexationJob) -> None:
+        """Stop renewing this attempt's lease, and only this attempt's."""
         with self._claims_lock:
-            self._claims.pop(job_id, None)
+            if self._claims.get(job.id) == job.attempt:
+                del self._claims[job.id]
+
+    def _finished(self, run: _Run) -> None:
+        key = (run.job.id, run.job.attempt)
+        if self._runs.get(key) is run:
+            del self._runs[key]
+        self._release_claim(run.job)
         if self._wake is not None:
             self._wake.set()
 
@@ -371,8 +476,7 @@ class QueueWorker:
         except Exception as exc:  # noqa: BLE001 - the run was reported where it failed
             log.debug("Queue job run ended with an error", error=str(exc))
         finally:
-            with self._claims_lock:
-                self._claims.pop(job.id, None)
+            self._release_claim(job)
         await self._after_run(run, path, log)
 
     async def _run_attempt(
@@ -405,7 +509,10 @@ class QueueWorker:
         try:
             indexed_by_job = await self._documents.get_indexed_by_job(job.file_id, job.partition)
             if indexed_by_job == job.id:
-                # R8: an earlier attempt committed and died before settling.
+                # R8: an earlier attempt committed and died before settling. It
+                # redoes the workspace attachment and settles with the degraded
+                # stages its commit recorded on the job. A replace's leftovers
+                # (the old chunks, original and topic tags) stay: decision D22.
                 log.info("The file was committed by an earlier attempt; finishing the job")
                 if attach is not None:
                     await attach()
@@ -413,16 +520,9 @@ class QueueWorker:
                 return
             if not await self._task_state.start(task):
                 return
-            if job.attempt > 1:
-                await remove_earlier_attempt_vectors(
-                    self._vectors,
-                    partition=job.partition,
-                    file_id=job.file_id,
-                    job_id=job.id,
-                    attempt=job.attempt,
-                    indexed_by_job=indexed_by_job,
-                )
-            await self._runtime.check_dependencies(embedder_name=embedder_name)
+            # The registry first: an endpoint registered since this worker
+            # started is loaded here (reload on a miss), before the check
+            # embeds through it. Nothing is parsed before the check.
             resolved_prompts = await self._runtime.prepare(
                 path=path,
                 metadata=metadata,
@@ -430,6 +530,11 @@ class QueueWorker:
                 indexation_config=indexation_config,
                 embedder_name=embedder_name,
             )
+            # Before the earlier attempts' cleanup too, which calls the vector
+            # store: an outage fails every attempt alike, as a dependency.
+            await self._runtime.check_dependencies(embedder_name=embedder_name)
+            if job.attempt > 1:
+                await self._remove_earlier_attempts(job, indexed_by_job, embedder_name)
         except Exception as exc:
             await self._report_failure(task, exc, log)
             return
@@ -455,6 +560,24 @@ class QueueWorker:
                 stop_requested=lambda: run.cancel_requested,
             )
 
+    async def _remove_earlier_attempts(
+        self, job: IndexationJob, indexed_by_job: str | None, embedder_name: str | None
+    ) -> None:
+        try:
+            await remove_earlier_attempt_vectors(
+                self._vectors,
+                partition=job.partition,
+                file_id=job.file_id,
+                job_id=job.id,
+                attempt=job.attempt,
+                indexed_by_job=indexed_by_job,
+            )
+        except Exception:
+            # A store that went down since the check: the outage's failure,
+            # retried as one, rather than the file's. Up, the delete's own.
+            await self._runtime.check_dependencies(embedder_name=embedder_name)
+            raise
+
     async def _report_failure(self, task: TaskRef, exc: Exception, log: Any) -> None:
         """A failure before the pipeline ran, reported as the pipeline's failures are."""
         try:
@@ -468,10 +591,15 @@ class QueueWorker:
             )
 
     async def _after_stop(self, run: _Run, log: Any) -> None:
-        """Clean up a run the worker stopped: its own chunks, and on shutdown its lease."""
+        """Clean up a run the worker stopped: its own chunks, then on shutdown its lease.
+
+        Each in its own time budget, and the give-back whatever the cleanup
+        did: the next attempt removes what an earlier one left before it
+        writes, while a lease not given back waits for its expiry.
+        """
         job = run.job
         try:
-            async with asyncio.timeout(GIVE_BACK_TIMEOUT_SECONDS):
+            async with asyncio.timeout(CLEANUP_TIMEOUT_SECONDS):
                 # A committed attempt's chunks are the file's vectors: they stay.
                 if await self._documents.get_indexed_by_job(job.file_id, job.partition) != job.id:
                     await remove_attempt_vectors(
@@ -481,32 +609,51 @@ class QueueWorker:
                         job_id=job.id,
                         attempt=job.attempt,
                     )
-                if run.stopped_by == "shutdown":
-                    given_back = await self._jobs.give_back_job(job_id=job.id, attempt=job.attempt, owner=self.owner)
-                    log.info("Job given back on shutdown", given_back=given_back)
-        except Exception as exc:  # noqa: BLE001 - the next attempt and the sweeper finish it
-            log.warning("Could not clean up a stopped queue job", stopped_by=run.stopped_by, error=str(exc))
+        except Exception as exc:  # noqa: BLE001 - the next attempt removes them before it writes
+            log.warning(
+                "Could not remove a stopped queue job's chunks",
+                stopped_by=run.stopped_by,
+                error=str(exc) or type(exc).__name__,
+            )
+        if run.stopped_by != "shutdown":
+            return
+        try:
+            async with asyncio.timeout(GIVE_BACK_TIMEOUT_SECONDS):
+                given_back = await self._jobs.give_back_job(job_id=job.id, attempt=job.attempt, owner=self.owner)
+                row = await self._jobs.get_job(job.id) if given_back else None
+        except Exception as exc:  # noqa: BLE001 - the sweeper reclaims it once its lease expires
+            log.warning("Could not give a stopped queue job back", error=str(exc) or type(exc).__name__)
+            return
+        log.info("Job given back on shutdown", given_back=given_back)
+        if (
+            row is not None
+            and row.status == DocumentStatus.CANCELLED
+            and (row.attempt, row.lease_owner) == (job.attempt, self.owner)
+        ):
+            # The give-back ended it (a cancel asked before its commit, or a
+            # delete), under this attempt's token: its upload is this run's to
+            # settle. A requeued job's owner is cleared.
+            run.ended = DocumentStatus.CANCELLED
 
     async def _after_run(self, run: _Run, path: str, log: Any) -> None:
-        """Once the job is terminal by this attempt's hand: its callback, then its upload."""
+        """Once this attempt's own report ended the job: its callback, then its upload.
+
+        Each tried whatever the other did. A job the sweeper ended (poisoned,
+        cancelled, its partition gone) is not this run's: the sweeper sends
+        that callback.
+        """
         job = run.job
-        try:
-            row = await self._jobs.get_job(job.id)
-        except Exception as exc:  # noqa: BLE001 - the sweeper clears an unsent callback
-            log.warning("Could not read the job after its run", error=str(exc))
+        if run.ended is None:
             return
-        if row is None or row.status not in _TERMINAL:
-            return
-        if row.attempt != job.attempt or row.lease_owner != self.owner:
-            return
-        if row.status == DocumentStatus.FAILED and row.error_code == POISON:
-            return  # the sweeper poisoned it, and sends its callback itself
-        try:
-            if row.status in (DocumentStatus.COMPLETED, DocumentStatus.FAILED):
+        if run.ended in (DocumentStatus.COMPLETED, DocumentStatus.FAILED):
+            try:
                 await send_queue_callback(self._jobs, job.id, self._sender())
-            await self._runtime.settle_upload(job.object_key, path, succeeded=row.status == DocumentStatus.COMPLETED)
+            except Exception as exc:  # noqa: BLE001 - the sweeper clears a token left behind
+                log.warning("Could not send a settled queue job's callback", error=str(exc) or type(exc).__name__)
+        try:
+            await self._runtime.settle_upload(job.object_key, path, succeeded=run.ended == DocumentStatus.COMPLETED)
         except Exception as exc:  # noqa: BLE001 - the job's outcome is already recorded
-            log.warning("Could not finish a settled queue job", error=str(exc))
+            log.warning("Could not settle a settled queue job's upload", error=str(exc) or type(exc).__name__)
 
     def _sender(self) -> Any:
         if self._callback_sender is not None:

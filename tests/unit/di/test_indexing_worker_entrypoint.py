@@ -18,10 +18,38 @@ def test_lanes_are_repeatable_and_deduplicated() -> None:
     assert (args.concurrency, args.shutdown_grace) == (4, 25.0)
 
 
-@pytest.mark.parametrize("argv", [[], ["--lane", "gpu"], ["--lane", "cpu", "--concurrency", "0"]])
+@pytest.mark.parametrize(
+    "argv",
+    [
+        [],
+        ["--lane", "gpu"],
+        ["--lane", "cpu", "--concurrency", "0"],
+        ["--lane", "cpu", "--shutdown-grace", "inf"],
+        ["--lane", "cpu", "--shutdown-grace", "nan"],
+        ["--lane", "cpu", "--shutdown-grace", "-1"],
+    ],
+)
 def test_bad_arguments_are_refused(argv) -> None:
     with pytest.raises(SystemExit):
         indexing_worker.parse_args(argv)
+
+
+def test_a_zero_grace_is_an_immediate_drain_cutoff() -> None:
+    assert indexing_worker.parse_args(["--lane", "cpu", "--shutdown-grace", "0"]).shutdown_grace == 0.0
+
+
+def test_the_worker_leaves_the_migrations_to_the_api() -> None:
+    """Started with the API, both would run alembic upgrade head at once."""
+    from core.config.infrastructure import RDBConfig, VectorDBConfig
+    from core.config.root import Settings
+    from di.repositories import create_catalog_store
+
+    settings = Settings(rdb=RDBConfig(password="x", run_migrations=True), vectordb=VectorDBConfig(collection_name="c"))
+
+    worker = indexing_worker.worker_settings(settings)
+
+    assert worker.rdb.run_migrations is False and settings.rdb.run_migrations is True
+    assert create_catalog_store(worker)._run_migrations is False
 
 
 def _settings(file_fences: str = "postgres") -> SimpleNamespace:

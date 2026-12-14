@@ -285,7 +285,9 @@ class ServiceContainer:
         worker only reads them. It opens the catalog store, loads the model
         endpoints into the settings the indexing factories read, and runs the
         sweeper (IDX_03B_SPEC section 5: in every worker and API process, one
-        round at a time across the cluster).
+        round at a time across the cluster). The store runs the migrations
+        unless its settings say not to: the worker's entrypoint leaves them to
+        the API (``di.indexing_worker.worker_settings``).
         """
         await self._initialize_step("initializing catalog store", self.catalog_store.initialize)
         await self._initialize_step("loading model endpoints", self.model_endpoint_service.load_all)

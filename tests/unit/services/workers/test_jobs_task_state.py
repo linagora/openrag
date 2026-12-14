@@ -182,3 +182,30 @@ async def test_every_call_needs_the_whole_fencing_token(task: TaskRef) -> None:
             await call
 
     assert jobs.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("settled", "ended"), [("settled", [DocumentStatus.CANCELLED]), ("stale", [])])
+async def test_the_report_hooks_see_a_cancel_ended_at_the_start(settled: str, ended: list) -> None:
+    """The worker settles the upload of a job its own start ended, and only that."""
+    reports: list[str] = []
+    ends: list[DocumentStatus] = []
+    state = JobsTaskState(
+        _Jobs(renewed={"job-1": True}, settled=settled),
+        lease_seconds=90,
+        on_report=lambda task: reports.append(task.task_id),
+        on_end=lambda task, status: ends.append(status),
+    )
+
+    assert await state.start(TASK) is False
+
+    assert reports == ["job-1"] and ends == ended
+
+
+@pytest.mark.asyncio
+async def test_a_start_that_only_renews_reports_nothing() -> None:
+    reports: list[str] = []
+    state = JobsTaskState(_Jobs(), lease_seconds=90, on_report=lambda task: reports.append(task.task_id))
+
+    assert await state.start(TASK) is True
+    assert reports == []

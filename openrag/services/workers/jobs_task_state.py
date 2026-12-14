@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from core.models.catalog import DocumentStatus
 from core.ports.job_repo import JobRepository
 from core.ports.task_state import TaskCompletion, TaskRef, TaskStatePort
 from core.utils.failure_kind import Failure
 
 #: ``fail_job`` outcomes that end the job FAILED: the client is told. The
-#: others (``requeued``, ``cancelled``, ``stale``) don't end it with this run.
+#: others don't: ``cancelled`` ends it with no callback, ``requeued`` and
+#: ``stale`` don't end it with this run.
 _ENDED = frozenset({"failed", "poisoned", "budget_exhausted"})
+#: How each ``fail_job`` outcome that ends the job ends it.
+_FAIL_ENDS = dict.fromkeys(_ENDED, DocumentStatus.FAILED) | {"cancelled": DocumentStatus.CANCELLED}
 
 
 def _token(task: TaskRef) -> tuple[int, str]:
@@ -34,12 +39,32 @@ class JobsTaskState(TaskStatePort):
       callback sent.
 
     The heartbeat that keeps a running attempt's lease is the worker's, not
-    this adapter's.
+    this adapter's. ``on_report`` is called as a settle or a failure is sent,
+    and ``on_end`` once one ended the job, with how: what the worker's
+    callback and upload settlement follow, from the outcome itself rather than
+    a later read of the row.
     """
 
-    def __init__(self, job_repo: JobRepository, *, lease_seconds: int) -> None:
+    def __init__(
+        self,
+        job_repo: JobRepository,
+        *,
+        lease_seconds: int,
+        on_report: Callable[[TaskRef], None] | None = None,
+        on_end: Callable[[TaskRef, DocumentStatus], None] | None = None,
+    ) -> None:
         self._jobs = job_repo
         self._lease_seconds = lease_seconds
+        self._on_report = on_report
+        self._on_end = on_end
+
+    def _reporting(self, task: TaskRef) -> None:
+        if self._on_report is not None:
+            self._on_report(task)
+
+    def _ended(self, task: TaskRef, status: DocumentStatus | None) -> None:
+        if status is not None and self._on_end is not None:
+            self._on_end(task, status)
 
     async def start(self, task: TaskRef) -> bool:
         attempt, owner = _token(task)
@@ -53,14 +78,17 @@ class JobsTaskState(TaskStatePort):
             # Cancelled while it waited for this worker: nothing ran, so it
             # ends now. A committed job ("committed") is never cancelled; it
             # can't be waiting to start.
-            await self._jobs.settle_job(
+            self._reporting(task)
+            outcome = await self._jobs.settle_job(
                 job_id=task.task_id, attempt=attempt, owner=owner, status=DocumentStatus.CANCELLED
             )
+            self._ended(task, DocumentStatus.CANCELLED if outcome == "settled" else None)
             return False
         return True
 
     async def complete(self, task: TaskRef, degraded_stages: list[str]) -> TaskCompletion:
         attempt, owner = _token(task)
+        self._reporting(task)
         outcome = await self._jobs.settle_job(
             job_id=task.task_id,
             attempt=attempt,
@@ -69,11 +97,15 @@ class JobsTaskState(TaskStatePort):
             degraded_stages=degraded_stages,
         )
         # "stale": the attempt lost its lease after its commit, and the job is
-        # someone else's to finish; this run says nothing.
+        # someone else's to finish; this run says nothing. Any answer but these
+        # three ended the job without completing it (a delete of its file, D20).
+        ended = {"settled": DocumentStatus.COMPLETED, "stale": None, "committed": None}
+        self._ended(task, ended.get(outcome, DocumentStatus.CANCELLED))
         return "completed" if outcome == "settled" else "cancelled"
 
     async def fail(self, task: TaskRef, failure: Failure, traceback_text: str, error_reason: str) -> bool:
         attempt, owner = _token(task)
+        self._reporting(task)
         outcome = await self._jobs.fail_job(
             job_id=task.task_id,
             attempt=attempt,
@@ -82,6 +114,7 @@ class JobsTaskState(TaskStatePort):
             error_reason=error_reason,
             failure=failure,
         )
+        self._ended(task, _FAIL_ENDS.get(outcome))
         return outcome in _ENDED
 
 

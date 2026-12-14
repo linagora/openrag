@@ -48,6 +48,9 @@ class _Parser:
         self.started = asyncio.Event()
         self.release: asyncio.Event | None = None
         self.calls = 0
+        # Set from the loop's thread right before it is held, read by another thread.
+        self.cpu_held = threading.Event()
+        self.cpu_released_at: float | None = None
 
     def blocking(self) -> _Parser:
         self.release = asyncio.Event()
@@ -57,7 +60,9 @@ class _Parser:
         self.calls += 1
         self.started.set()
         if self.hold_cpu:
+            self.cpu_held.set()
             time.sleep(self.hold_cpu)  # a CPU-bound stage: the loop is held
+            self.cpu_released_at = time.monotonic()
         if self.release is not None:
             await self.release.wait()
         if self.error is not None:
@@ -321,10 +326,12 @@ async def test_a_cancel_stops_the_job_before_its_next_stage(postgres_store, test
     parser = _Parser().blocking()
     runtime, sender = _Runtime(postgres_store, parser), _Sender()
 
-    async with _running(_worker(postgres_store, test_rdb_config, runtime, sender)):
+    worker = _worker(postgres_store, test_rdb_config, runtime, sender)
+    async with _running(worker):
         await asyncio.wait_for(parser.started.wait(), 10)
         await postgres_store.pool.execute("UPDATE jobs SET cancel_requested = true WHERE id = 'job-1'")
-        await asyncio.sleep(0.6)  # a few heartbeats
+        # The heartbeat delivered the cancel to the run: what follows is the stage boundary, not its speed.
+        await _until(lambda: any(run.cancel_requested for run in worker._runs.values()))
         parser.release.set()
         await _until(lambda: _status_is(postgres_store, "CANCELLED"))
         await _until(lambda: runtime.settled)
@@ -465,8 +472,9 @@ async def test_a_stage_holding_the_cpu_past_the_lease_keeps_the_lease(
 ):
     """The heartbeat runs on its own thread and connection: a held event loop doesn't lose the lease."""
     await _enqueue(postgres_store, user_id, tmp_path)
-    runtime, sender = _Runtime(postgres_store, _Parser(hold_cpu=3.5)), _Sender()
-    swept = threading.Event()
+    parser = _Parser(hold_cpu=3.5)
+    runtime, sender = _Runtime(postgres_store, parser), _Sender()
+    swept_at: list[float] = []
 
     def sweep_from_another_process() -> None:
         async def sweep() -> None:
@@ -477,19 +485,92 @@ async def test_a_stage_holding_the_cpu_past_the_lease_keeps_the_lease(
             finally:
                 await connections.shutdown()
 
+        # Started before the parse: it waits for the loop to be held, not for the test's loop to let it start.
+        assert parser.cpu_held.wait(20)
         time.sleep(2.8)  # past the 2 s lease, while the loop is held
         asyncio.run(sweep())
-        swept.set()
+        swept_at.append(time.monotonic())
 
-    worker = _worker(postgres_store, test_rdb_config, runtime, sender, lease_seconds=2, heartbeat_seconds=0.5)
     sweeper = threading.Thread(target=sweep_from_another_process)
+    sweeper.start()
+    worker = _worker(postgres_store, test_rdb_config, runtime, sender, lease_seconds=2, heartbeat_seconds=0.5)
     async with _running(worker):
-        await asyncio.wait_for(runtime.parser.started.wait(), 10)
-        sweeper.start()
         await _until(lambda: sender.statuses, timeout=20)
     sweeper.join(10)
 
-    assert swept.is_set()
+    # The sweep ran while the parser still held the loop: only the heartbeat's thread kept the lease.
+    assert swept_at and parser.cpu_released_at is not None and swept_at[0] < parser.cpu_released_at
     row = await _row(postgres_store)
     assert (row["status"], row["attempt"], row["failures"]) == ("COMPLETED", 1, 0)
     assert sender.statuses == ["success"]
+
+
+async def test_a_job_its_own_failure_poisons_is_called_back_and_its_upload_settled(
+    postgres_store, test_rdb_config, user_id, tmp_path, monkeypatch
+):
+    """``fail_job`` poisons a retryable failure at the attempt limit: the worker's own report, so its error
+    callback is the worker's to send. The sweeper sends only those of the jobs it poisons itself."""
+    import services.workers.indexer_actor as indexer_actor
+    from core.utils.failure_kind import Failure
+
+    # The classifier gives no `retryable` failure before the adapter audit (#1574): the kind is forced here.
+    monkeypatch.setattr(
+        indexer_actor, "classify_failure", lambda _exc: Failure("retryable", "transient", retryable=True)
+    )
+    await _enqueue(postgres_store, user_id, tmp_path)
+    await postgres_store.pool.execute("UPDATE jobs SET failures = max_attempts - 1 WHERE id = 'job-1'")
+    runtime, sender = _Runtime(postgres_store, _Parser(error=RuntimeError("flaky"))), _Sender()
+
+    async with _running(_worker(postgres_store, test_rdb_config, runtime, sender)):
+        await _until(lambda: sender.statuses and runtime.settled)
+
+    row = await _row(postgres_store)
+    assert (row["status"], row["error_code"]) == ("FAILED", "poison")
+    assert sender.statuses == ["error"]
+    assert runtime.settled == [("uploads/file-1", False)]
+
+
+async def test_a_run_whose_job_the_sweeper_ended_is_stopped_and_settles_nothing(
+    postgres_store, test_rdb_config, user_id, tmp_path
+):
+    """The sweeper ends a row with the attempt's token still on it: that alone doesn't make it this run's."""
+    await _enqueue(postgres_store, user_id, tmp_path)
+    parser = _Parser().blocking()
+    runtime, sender = _Runtime(postgres_store, parser), _Sender()
+    worker = _worker(postgres_store, test_rdb_config, runtime, sender)
+
+    async with _running(worker):
+        await asyncio.wait_for(parser.started.wait(), 10)
+        # As the sweeper's reclaim ends a cancelled job, or one of a deleted partition.
+        await postgres_store.pool.execute(
+            "UPDATE jobs SET status = 'CANCELLED', error_code = 'deleted' WHERE id = 'job-1'"
+        )
+        await _until(lambda: not worker._runs)
+        assert not parser.release.is_set()  # stopped in its stage, not at its end
+
+    assert sender.statuses == [] and runtime.settled == []
+    assert runtime.vectors.deleted_filters[0][INDEXING_ATTEMPT_METADATA_KEY] == 1
+    parser.release.set()
+
+
+async def test_a_run_whose_lease_expired_is_stopped_before_the_sweeper_reclaims_it(
+    postgres_store, test_rdb_config, user_id, tmp_path
+):
+    """Still SERIALIZING, with this attempt's token: only the database's clock says the lease is gone."""
+    await _enqueue(postgres_store, user_id, tmp_path)
+    parser = _Parser().blocking()
+    runtime, sender = _Runtime(postgres_store, parser), _Sender()
+    worker = _worker(postgres_store, test_rdb_config, runtime, sender)
+
+    async with _running(worker):
+        await asyncio.wait_for(parser.started.wait(), 10)
+        await postgres_store.pool.execute(
+            "UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = 'job-1'"
+        )
+        await _until(lambda: not worker._runs)
+
+    row = await _row(postgres_store)
+    assert (row["status"], row["attempt"]) == ("SERIALIZING", 1)  # no sweep ran: the worker stopped first
+    assert sender.statuses == [] and runtime.settled == []
+    assert runtime.vectors.deleted_filters[0][INDEXING_ATTEMPT_METADATA_KEY] == 1
+    parser.release.set()

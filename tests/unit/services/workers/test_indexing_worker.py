@@ -1,15 +1,18 @@
-"""The queue worker's heartbeat and identity, without a database (IDX_03, "Lease and heartbeat")."""
+"""The queue worker's heartbeat, identity and decisions, without a database (IDX_03, "Lease and heartbeat")."""
 
 from __future__ import annotations
 
 import asyncio
 import re
 import threading
+import time
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-from services.workers.indexing_worker import Heartbeat, QueueWorker, new_lease_owner
+from core.models.catalog import DocumentStatus, IndexationJob
+from core.ports.task_state import TaskRef
+from services.workers.indexing_worker import Heartbeat, QueueWorker, _Run, new_lease_owner
 
 
 class _Clock:
@@ -21,27 +24,51 @@ class _Clock:
 
 
 class _Repo:
-    """Answers each heartbeat with the next scripted answer: a dict, or an exception to raise."""
+    """Answers each heartbeat with the next scripted answer: a dict, or an exception to raise.
 
-    def __init__(self, answers: list[Any], clock: _Clock, step: float) -> None:
+    An answer may be ``(answer, seconds)``: the call then takes that long on the clock.
+    """
+
+    def __init__(self, answers: list[Any], clock: _Clock) -> None:
         self.answers = answers
         self.clock = clock
-        self.step = step
         self.calls: list[dict[str, Any]] = []
         self.done = threading.Event()
 
     async def heartbeat_jobs(self, **kwargs: Any) -> dict[str, bool]:
         self.calls.append(kwargs)
-        self.clock.now += self.step
         answer = self.answers.pop(0) if self.answers else {}
         if not self.answers:
             self.done.set()
+        if isinstance(answer, tuple):
+            answer, seconds = answer
+            self.clock.now += seconds
         if isinstance(answer, BaseException):
             raise answer
         return answer
 
 
-def _heartbeat(repo: _Repo, clock: _Clock, claims: list[tuple[str, int]], **kwargs: Any):
+class _ClockedStop:
+    """The heartbeat's stop event, waiting on the test's clock: each wait moves it on by the time asked."""
+
+    def __init__(self, clock: _Clock, waits: list[float]) -> None:
+        self.clock = clock
+        self.waits = waits
+        self.stopped = False
+
+    def wait(self, timeout: float) -> bool:
+        if not self.stopped:
+            self.waits.append(timeout)
+            self.clock.now += timeout
+            time.sleep(0.001)  # lets the test's thread run
+        return self.stopped
+
+    def set(self) -> None:
+        self.stopped = True
+
+
+def _heartbeat(repo: _Repo, clock: _Clock, claims: list[tuple[str, int]], *, tick: float = 0.0, **kwargs: Any):
+    """``tick`` moves the clock on at each round, as the interval passing would."""
     renewed: list[tuple[list[tuple[str, int]], dict[str, bool]]] = []
     fenced: list[float] = []
     closed = threading.Event()
@@ -52,16 +79,19 @@ def _heartbeat(repo: _Repo, clock: _Clock, claims: list[tuple[str, int]], **kwar
 
         return repo, close
 
+    def held() -> list[tuple[str, int]]:
+        clock.now += tick
+        return list(claims)
+
+    options = {"lease_seconds": 90, "interval_seconds": 0.01, **kwargs}
     heartbeat = Heartbeat(
         open_repository,
         owner="host-1-abcd",
-        claims=lambda: list(claims),
+        claims=held,
         on_renewed=lambda sent, answer: renewed.append((sent, answer)),
         on_self_fence=lambda: fenced.append(clock.now),
-        lease_seconds=90,
-        interval_seconds=0.01,
         monotonic=clock,
-        **kwargs,
+        **options,
     )
     return heartbeat, renewed, fenced, closed
 
@@ -75,8 +105,8 @@ def test_the_lease_owner_is_unique_per_process_start() -> None:
 
 def test_it_renews_every_held_claim_in_one_call_and_hands_over_the_answer() -> None:
     clock = _Clock()
-    repo = _Repo([{"job-1": False, "job-2": True}], clock, step=30)
-    heartbeat, renewed, fenced, closed = _heartbeat(repo, clock, [("job-1", 1), ("job-2", 3)])
+    repo = _Repo([{"job-1": False, "job-2": True}], clock)
+    heartbeat, renewed, fenced, closed = _heartbeat(repo, clock, [("job-1", 1), ("job-2", 3)], tick=30)
 
     heartbeat.start()
     assert repo.done.wait(5)
@@ -92,22 +122,22 @@ def test_a_full_lease_without_a_renewal_fences_the_worker_once() -> None:
     """IDX_03B_SPEC section 7: 90 s without a successful heartbeat stops every job."""
     clock = _Clock()
     down = ConnectionError("database unreachable")
-    repo = _Repo([down, down, down, {"job-1": False}], clock, step=30)
-    heartbeat, renewed, fenced, _ = _heartbeat(repo, clock, [("job-1", 1)])
+    repo = _Repo([down, down, {"job-1": False}], clock)
+    heartbeat, renewed, fenced, _ = _heartbeat(repo, clock, [("job-1", 1)], tick=30)
 
     heartbeat.start()
     assert repo.done.wait(5)
     heartbeat.stop()
 
-    assert fenced == [90]  # the third failure, a full lease after the last success
+    assert fenced == [90]  # a full lease after the start, the last time it held a lease
     assert renewed == [([("job-1", 1)], {"job-1": False})]
 
 
 def test_failures_shorter_than_a_lease_do_not_fence() -> None:
     clock = _Clock()
     down = ConnectionError("blip")
-    repo = _Repo([down, down, {"job-1": False}, down, down, {"job-1": False}], clock, step=30)
-    heartbeat, _, fenced, _ = _heartbeat(repo, clock, [("job-1", 1)])
+    repo = _Repo([down, {"job-1": False}, down, {"job-1": False}], clock)
+    heartbeat, _, fenced, _ = _heartbeat(repo, clock, [("job-1", 1)], tick=30)
 
     heartbeat.start()
     assert repo.done.wait(5)
@@ -116,10 +146,71 @@ def test_failures_shorter_than_a_lease_do_not_fence() -> None:
     assert fenced == []
 
 
+def test_after_a_failure_it_fences_at_the_leases_deadline_not_at_the_next_round() -> None:
+    """Renewed at 30 s; a failure at 60, then one at 90 that takes 25 s: the lease runs out at 120.
+
+    Waiting a full interval after each failure would only fence at the round
+    after 145 s, while the sweeper may already have reclaimed the job.
+    """
+    clock = _Clock()
+    down = ConnectionError("database unreachable")
+    repo = _Repo([{"job-1": False}, down, (down, 25.0), {"job-1": False}], clock)
+    waits: list[float] = []
+    heartbeat, _, fenced, _ = _heartbeat(repo, clock, [("job-1", 1)], interval_seconds=30.0)
+    heartbeat._stop = _ClockedStop(clock, waits)
+
+    heartbeat.start()
+    assert repo.done.wait(5)
+    heartbeat.stop()
+
+    assert fenced == [120.0]
+    assert waits[:4] == [30.0, 30.0, 30.0, 5.0]
+
+
+def test_a_renewal_still_pending_at_the_deadline_is_abandoned() -> None:
+    """A database that stops answering mid-call: the call is cut at the lease's deadline, then the worker fences."""
+    renewed_once = threading.Event()
+    fenced: list[float] = []
+
+    class _Hanging:
+        async def heartbeat_jobs(self, **_kwargs: Any) -> dict[str, bool]:
+            if not renewed_once.is_set():
+                renewed_once.set()
+                return {"job-1": False}
+            await asyncio.sleep(30)
+            return {}
+
+    async def open_repository():
+        async def close() -> None:
+            return None
+
+        return _Hanging(), close
+
+    started = time.monotonic()
+    heartbeat = Heartbeat(
+        open_repository,
+        owner="o",
+        claims=lambda: [("job-1", 1)],
+        on_renewed=lambda *_: None,
+        on_self_fence=lambda: fenced.append(time.monotonic() - started),
+        lease_seconds=1,
+        interval_seconds=0.05,
+        self_fence_after_seconds=0.4,
+    )
+
+    heartbeat.start()
+    deadline = time.monotonic() + 5
+    while not fenced and time.monotonic() < deadline:
+        time.sleep(0.02)
+    heartbeat.stop(timeout=5)
+
+    assert fenced and fenced[0] < 1.5
+
+
 def test_holding_nothing_is_never_fenced() -> None:
     clock = _Clock()
-    repo = _Repo([], clock, step=30)
-    heartbeat, renewed, fenced, _ = _heartbeat(repo, clock, [])
+    repo = _Repo([], clock)
+    heartbeat, renewed, fenced, _ = _heartbeat(repo, clock, [], tick=30)
 
     heartbeat.start()
     threading.Event().wait(0.1)
@@ -138,6 +229,47 @@ def test_start_raises_when_the_heartbeat_cannot_connect() -> None:
 
     with pytest.raises(OSError, match="connection refused"):
         heartbeat.start()
+
+
+def test_a_heartbeat_thread_that_dies_says_so() -> None:
+    """Andy's 5b note: a thread ended by an unexpected error renews nothing more, and the worker must know."""
+    failed: list[BaseException] = []
+    closed = threading.Event()
+    rounds: list[list[tuple[str, int]]] = [[("job-1", 1)]]
+
+    def claims() -> list[tuple[str, int]]:
+        if not rounds:
+            raise LookupError("claims vanished")  # an error the loop doesn't expect
+        return rounds.pop()
+
+    async def open_repository():
+        async def close() -> None:
+            closed.set()
+
+        class _Ok:
+            async def heartbeat_jobs(self, **_kwargs: Any) -> dict[str, bool]:
+                return {"job-1": False}
+
+        return _Ok(), close
+
+    heartbeat = Heartbeat(
+        open_repository,
+        owner="o",
+        claims=claims,
+        on_renewed=lambda *_: None,
+        on_self_fence=lambda: None,
+        on_failed=failed.append,
+        interval_seconds=0.01,
+    )
+
+    heartbeat.start()
+    assert closed.wait(5)
+    heartbeat.stop()
+
+    assert [type(error) for error in failed] == [LookupError]
+
+
+# --- The worker's decisions, with scripted repositories ------------------------------
 
 
 class _Runtime:
@@ -166,14 +298,23 @@ def test_a_worker_needs_a_lane_and_a_slot(kwargs, message) -> None:
         _queue_worker(**kwargs)
 
 
+def _job(attempt: int = 2, job_id: str = "job-1") -> IndexationJob:
+    return IndexationJob(id=job_id, partition="p", file_id="f1", attempt=attempt, lane="cpu", object_key="k")
+
+
+def _run_of(attempt: int = 2) -> _Run:
+    return _Run(job=_job(attempt))
+
+
+def _register(worker: QueueWorker, run: _Run) -> _Run:
+    worker._runs[(run.job.id, run.job.attempt)] = run
+    return run
+
+
 @pytest.mark.asyncio
 async def test_a_cancel_request_marks_the_run_and_a_stale_answer_is_ignored() -> None:
-    from core.models.catalog import IndexationJob
-    from services.workers.indexing_worker import _Run
-
     worker = _queue_worker()
-    current = _Run(job=IndexationJob(id="job-1", attempt=2, lane="cpu"))
-    worker._runs["job-1"] = current
+    current = _register(worker, _run_of(2))
 
     worker._on_renewed([("job-1", 1)], {"job-1": True})  # an answer about an earlier attempt
     assert not current.cancel_requested
@@ -184,16 +325,12 @@ async def test_a_cancel_request_marks_the_run_and_a_stale_answer_is_ignored() ->
 
 @pytest.mark.asyncio
 async def test_self_fencing_stops_every_run() -> None:
-    from core.models.catalog import IndexationJob
-    from services.workers.indexing_worker import _Run
-
     worker = _queue_worker()
     blocker = asyncio.Event()
     runs = []
     for index in (1, 2):
-        run = _Run(job=IndexationJob(id=f"job-{index}", attempt=1, lane="cpu"))
+        run = _register(worker, _Run(job=_job(1, f"job-{index}")))
         run.task = asyncio.create_task(blocker.wait())
-        worker._runs[run.job.id] = run
         runs.append(run)
 
     worker._on_self_fence()
@@ -203,22 +340,61 @@ async def test_self_fencing_stops_every_run() -> None:
     assert all(run.task.cancelled() for run in runs)
 
 
-# --- The decisions around a run, with a scripted job row -----------------------------
+@pytest.mark.asyncio
+async def test_a_dead_heartbeat_stops_every_run_and_the_worker() -> None:
+    worker = _queue_worker()
+    worker._shutdown = asyncio.Event()
+    run = _register(worker, _run_of())
+    run.task = asyncio.create_task(asyncio.Event().wait())
+
+    worker._on_heartbeat_failed(RuntimeError("thread died"))
+    await asyncio.gather(run.task, return_exceptions=True)
+
+    assert run.stopped_by == "self_fenced"
+    assert worker._shutdown.is_set()
+
+
+@pytest.mark.asyncio
+async def test_a_worker_whose_heartbeat_died_exits_with_an_error(monkeypatch) -> None:
+    worker = _queue_worker()
+    monkeypatch.setattr(worker._heartbeat, "start", lambda: worker._call_soon(worker._on_heartbeat_failed, OSError()))
+    monkeypatch.setattr(worker._heartbeat, "stop", lambda: None)
+
+    async def claim() -> list:
+        return []
+
+    worker._claim = claim
+
+    with pytest.raises(RuntimeError, match="heartbeat stopped"):
+        await asyncio.wait_for(worker.run(), 5)
 
 
 class _Jobs:
-    def __init__(self, row: Any = None, *, raises: bool = False) -> None:
+    def __init__(self, row: Any = None, *, renewed: dict[str, bool] | None = None, raises: bool = False) -> None:
         self.row = row
+        self.renewed = renewed if renewed is not None else {}
         self.raises = raises
         self.given_back: list[dict[str, Any]] = []
+        self.give_back_error: Exception | None = None
         self.callbacks: list[str] = []
+        self.claimed: list[IndexationJob] = []
+        self.renewals: list[dict[str, Any]] = []
 
-    async def get_job(self, job_id: str) -> Any:
+    async def heartbeat_jobs(self, **kwargs: Any) -> dict[str, bool]:
+        self.renewals.append(kwargs)
         if self.raises:
             raise ConnectionError("down")
+        return self.renewed
+
+    async def claim_jobs(self, **_kwargs: Any) -> list[IndexationJob]:
+        return self.claimed
+
+    async def get_job(self, job_id: str) -> Any:
         return self.row
 
     async def give_back_job(self, **kwargs: Any) -> bool:
+        if self.give_back_error is not None:
+            raise self.give_back_error
         self.given_back.append(kwargs)
         return True
 
@@ -250,10 +426,13 @@ class _Documents:
 
 
 class _Vectors:
-    def __init__(self) -> None:
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error = error
         self.deleted: list[dict[str, Any]] = []
 
     async def delete_by_filter(self, filters: dict[str, Any]) -> int:
+        if self.error is not None:
+            raise self.error
         self.deleted.append(filters)
         return 0
 
@@ -266,15 +445,15 @@ class _Uploads(_Runtime):
         self.settled.append((object_key, succeeded))
 
 
-def _row(status: str, *, attempt: int = 2, owner: str = "me", error_code: str | None = None) -> Any:
-    from core.models.catalog import DocumentStatus, IndexationJob
-
+def _row(status: str, *, attempt: int = 2, owner: str | None = "me", error_code: str | None = None) -> Any:
     return IndexationJob(
         id="job-1", status=DocumentStatus(status), attempt=attempt, lease_owner=owner, error_code=error_code, lane="cpu"
     )
 
 
-def _decider(jobs: _Jobs, *, indexed_by_job: str | None = None, sender: Any = None) -> tuple[QueueWorker, Any]:
+def _decider(
+    jobs: _Jobs, *, indexed_by_job: str | None = None, sender: Any = None, vectors: _Vectors | None = None
+) -> tuple[QueueWorker, Any]:
     async def open_repository():
         raise AssertionError("not started")
 
@@ -283,7 +462,7 @@ def _decider(jobs: _Jobs, *, indexed_by_job: str | None = None, sender: Any = No
         runtime=runtime,
         job_repo=jobs,
         document_repo=_Documents(indexed_by_job),
-        vector_store=_Vectors(),
+        vector_store=vectors or _Vectors(),
         lanes=["cpu"],
         concurrency=1,
         open_heartbeat_repository=open_repository,
@@ -293,29 +472,20 @@ def _decider(jobs: _Jobs, *, indexed_by_job: str | None = None, sender: Any = No
     return worker, runtime
 
 
-def _run_of(attempt: int = 2) -> Any:
-    from core.models.catalog import IndexationJob
-    from services.workers.indexing_worker import _Run
-
-    return _Run(job=IndexationJob(id="job-1", partition="p", file_id="f1", attempt=attempt, lane="cpu", object_key="k"))
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("row", "raises", "stopped"),
+    ("renewed", "raises", "stopped"),
     [
-        (_row("SERIALIZING"), False, False),  # a transient miss: still this attempt's
-        (_row("COMPLETED"), False, False),  # this attempt's own settle won the race
-        (_row("QUEUED"), False, True),  # reclaimed by the sweeper
-        (_row("SERIALIZING", attempt=3, owner="other"), False, True),  # claimed by another worker
-        (None, False, True),  # gone
-        (None, True, True),  # can't tell: presumed lost
+        ({"job-1": False}, False, False),  # a transient miss: renewed now
+        ({}, False, True),  # expired, ended or requeued by the sweeper, or another worker's attempt
+        ({}, True, True),  # can't tell: presumed lost
     ],
-    ids=["transient", "own-settle", "requeued", "reclaimed", "gone", "unreadable"],
+    ids=["renewed-now", "not-renewed", "unreadable"],
 )
-async def test_a_missed_renewal_stops_the_run_only_when_the_attempt_is_lost(row, raises, stopped) -> None:
-    worker, _ = _decider(_Jobs(row, raises=raises))
-    run = _run_of()
+async def test_a_missed_renewal_is_confirmed_by_renewing_once_more(renewed, raises, stopped) -> None:
+    """Against the database's clock: a row ended by the sweeper keeps this attempt's token, so it can't tell."""
+    worker, _ = _decider(_Jobs(renewed=renewed, raises=raises))
+    run = _register(worker, _run_of())
     stops: list[str] = []
     worker._stop_run = lambda _run, reason: stops.append(reason)
 
@@ -325,9 +495,45 @@ async def test_a_missed_renewal_stops_the_run_only_when_the_attempt_is_lost(row,
 
 
 @pytest.mark.asyncio
+async def test_a_renewal_confirmed_with_a_cancel_marks_the_run() -> None:
+    worker, _ = _decider(_Jobs(renewed={"job-1": True}))
+    run = _register(worker, _run_of())
+
+    await worker._confirm_lost(run)
+
+    assert run.cancel_requested and run.stopped_by is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["before", "during"])
+async def test_a_run_reporting_its_outcome_is_not_stopped(when) -> None:
+    """Its own settle ends the lease too: stopping it would cut off its callback."""
+    jobs = _Jobs(renewed={})
+    worker, _ = _decider(jobs)
+    run = _register(worker, _run_of())
+    if when == "before":
+        run.reporting = True
+    else:
+        renew = jobs.heartbeat_jobs
+
+        async def settling_meanwhile(**kwargs: Any) -> dict[str, bool]:
+            run.reporting = True
+            return await renew(**kwargs)
+
+        jobs.heartbeat_jobs = settling_meanwhile
+    stops: list[str] = []
+    worker._stop_run = lambda _run, reason: stops.append(reason)
+
+    await worker._confirm_lost(run)
+
+    assert stops == []
+    assert len(jobs.renewals) == (0 if when == "before" else 1)  # reporting already: no renewal is sent
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("reason", "given_back"), [("shutdown", True), ("lost", False), ("self_fenced", False)])
 async def test_a_stopped_run_removes_its_own_chunks_and_on_shutdown_gives_its_lease_back(reason, given_back) -> None:
-    jobs = _Jobs()
+    jobs = _Jobs(_row("QUEUED", owner=None))
     worker, _ = _decider(jobs)
     run = _run_of()
     run.stopped_by = reason
@@ -336,12 +542,13 @@ async def test_a_stopped_run_removes_its_own_chunks_and_on_shutdown_gives_its_le
 
     assert [f["_openrag_indexing_attempt"] for f in worker._vectors.deleted] == [2]
     assert jobs.given_back == ([{"job_id": "job-1", "attempt": 2, "owner": "me"}] if given_back else [])
+    assert run.ended is None
 
 
 @pytest.mark.asyncio
 async def test_a_stopped_run_that_committed_keeps_its_chunks() -> None:
     """They are the file's vectors: the next attempt finishes the job (R8)."""
-    worker, _ = _decider(_Jobs(), indexed_by_job="job-1")
+    worker, _ = _decider(_Jobs(_row("QUEUED", owner=None)), indexed_by_job="job-1")
     run = _run_of()
     run.stopped_by = "shutdown"
 
@@ -350,37 +557,180 @@ async def test_a_stopped_run_that_committed_keeps_its_chunks() -> None:
     assert worker._vectors.deleted == []
 
 
+@pytest.mark.asyncio
+async def test_a_failed_cleanup_still_gives_the_lease_back() -> None:
+    """Separate budgets: a vector store that refuses or hangs doesn't keep the lease out until it expires."""
+    jobs = _Jobs(_row("QUEUED", owner=None))
+    worker, _ = _decider(jobs, vectors=_Vectors(error=RuntimeError("milvus refused")))
+    run = _run_of()
+    run.stopped_by = "shutdown"
+
+    await worker._after_stop(run, MagicMock())
+
+    assert jobs.given_back == [{"job_id": "job-1", "attempt": 2, "owner": "me"}]
+
+
+@pytest.mark.asyncio
+async def test_a_give_back_that_ended_the_job_settles_its_upload() -> None:
+    """A cancel asked before the commit: the give-back ends it CANCELLED under this attempt's token."""
+    jobs = _Jobs(_row("CANCELLED"))
+    worker, runtime = _decider(jobs)
+    run = _run_of()
+    run.stopped_by = "shutdown"
+
+    await worker._after_stop(run, MagicMock())
+    await worker._after_run(run, "/data/x", MagicMock())
+
+    assert run.ended == DocumentStatus.CANCELLED
+    assert runtime.settled == [("k", False)]
+
+
 class _Sent:
-    def __init__(self) -> None:
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error = error
         self.statuses: list[str] = []
 
     async def __call__(self, url, partition, file_id, status, **kwargs) -> None:
         self.statuses.append(status)
+        if self.error is not None:
+            raise self.error
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("row", "callback", "settled"),
+    ("ended", "callback", "settled"),
     [
-        (_row("COMPLETED"), True, [("k", True)]),
-        (_row("FAILED", error_code="unexpected"), True, [("k", False)]),
-        (_row("CANCELLED"), False, [("k", False)]),
-        (_row("FAILED", error_code="poison"), False, []),  # the sweeper's, with its own callback
-        (_row("COMPLETED", attempt=3), False, []),  # a later attempt's
-        (_row("COMPLETED", owner="other"), False, []),  # another worker's
-        (_row("QUEUED"), False, []),  # retried: the upload stays for the next attempt
-        (_row("SERIALIZING"), False, []),
+        (DocumentStatus.COMPLETED, True, [("k", True)]),
+        (DocumentStatus.FAILED, True, [("k", False)]),  # a final failure, or this attempt's own poisoning
+        (DocumentStatus.CANCELLED, False, [("k", False)]),
+        (None, False, []),  # retried, stale, or ended by the sweeper (which calls back what it poisons)
     ],
-    ids=["completed", "failed", "cancelled", "poisoned", "later-attempt", "other-owner", "requeued", "running"],
+    ids=["completed", "failed", "cancelled", "not-by-this-attempt"],
 )
-async def test_only_a_job_this_attempt_ended_is_called_back_and_its_upload_settled(row, callback, settled) -> None:
+async def test_only_a_job_this_attempt_ended_is_called_back_and_its_upload_settled(ended, callback, settled) -> None:
     sent = _Sent()
-    worker, runtime = _decider(_Jobs(row), sender=sent)
+    worker, runtime = _decider(_Jobs(), sender=sent)
+    run = _run_of()
+    run.ended = ended
 
-    await worker._after_run(_run_of(), "/data/x", MagicMock())
+    await worker._after_run(run, "/data/x", MagicMock())
 
     assert sent.statuses == (["success"] if callback else [])
     assert runtime.settled == settled
+
+
+@pytest.mark.asyncio
+async def test_the_upload_is_settled_even_when_the_callback_fails() -> None:
+    worker, runtime = _decider(_Jobs(), sender=_Sent(error=RuntimeError("token cleanup failed")))
+    run = _run_of()
+    run.ended = DocumentStatus.COMPLETED
+
+    await worker._after_run(run, "/data/x", MagicMock())
+
+    assert runtime.settled == [("k", True)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "ended"),
+    [
+        ("failed", DocumentStatus.FAILED),
+        ("poisoned", DocumentStatus.FAILED),
+        ("budget_exhausted", DocumentStatus.FAILED),
+        ("cancelled", DocumentStatus.CANCELLED),
+        ("requeued", None),
+        ("stale", None),
+    ],
+)
+async def test_the_worker_learns_how_its_own_failure_report_ended_the_job(outcome, ended) -> None:
+    """Andy's poison case: fail_job poisons at the attempt limit, and the worker sends that error callback."""
+    from core.utils.failure_kind import classify_failure
+
+    class _Failing(_Jobs):
+        async def fail_job(self, **_kwargs: Any) -> str:
+            return outcome
+
+    worker, _ = _decider(_Failing())
+    run = _register(worker, _run_of())
+    task = TaskRef(task_id="job-1", partition="p", file_id="f1", user_id=1, attempt=2, lease_owner="me")
+
+    await worker._task_state.fail(task, classify_failure(RuntimeError("x")), "tb", "RuntimeError: x")
+
+    assert run.reporting and run.ended == ended
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "ended"),
+    [
+        ("settled", DocumentStatus.COMPLETED),
+        ("stale", None),
+        ("committed", None),
+        ("deleted", DocumentStatus.CANCELLED),
+    ],
+)
+async def test_the_worker_learns_how_its_own_completion_ended_the_job(outcome, ended) -> None:
+    class _Settling(_Jobs):
+        async def settle_job(self, **_kwargs: Any) -> str:
+            return outcome
+
+    worker, _ = _decider(_Settling())
+    run = _register(worker, _run_of())
+    task = TaskRef(task_id="job-1", partition="p", file_id="f1", user_id=1, attempt=2, lease_owner="me")
+
+    await worker._task_state.complete(task, [])
+
+    assert run.reporting and run.ended == ended
+
+
+@pytest.mark.asyncio
+async def test_jobs_claimed_after_a_shutdown_are_given_back_without_starting() -> None:
+    jobs = _Jobs()
+    jobs.claimed = [_job(1, "job-1"), _job(3, "job-2")]
+    worker, _ = _decider(jobs)
+    worker._concurrency = 2
+    worker._shutdown = asyncio.Event()
+    claim = jobs.claim_jobs
+
+    async def shutdown_during_the_claim(**kwargs: Any) -> list[IndexationJob]:
+        worker.request_shutdown()
+        return await claim(**kwargs)
+
+    jobs.claim_jobs = shutdown_during_the_claim
+
+    assert await worker._claim() == []
+    assert worker._runs == {}
+    assert jobs.given_back == [
+        {"job_id": "job-1", "attempt": 1, "owner": "me"},
+        {"job_id": "job-2", "attempt": 3, "owner": "me"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_older_attempt_finishing_leaves_the_newer_one_registered() -> None:
+    """The sweeper requeued attempt 1 while it ran here, and this worker claimed attempt 2."""
+    worker = _queue_worker()
+    worker._wake = asyncio.Event()
+    release = asyncio.Event()
+
+    async def run_job(run: _Run) -> None:
+        await release.wait()
+
+    worker._run_job = run_job
+    worker._start(_job(1))
+    older = worker._runs[("job-1", 1)]
+    await asyncio.sleep(0)  # attempt 1 is running
+    worker._start(_job(2))
+    newer = worker._runs[("job-1", 2)]
+
+    await asyncio.wait_for(asyncio.gather(older.task, return_exceptions=True), 5)
+    await asyncio.sleep(0)  # the done callbacks
+
+    assert older.stopped_by == "lost" and older.task.cancelled()
+    assert list(worker._runs) == [("job-1", 2)]
+    assert worker._claim_snapshot() == [("job-1", 2)]
+    release.set()
+    await newer.task
 
 
 @pytest.mark.asyncio
@@ -404,8 +754,101 @@ async def test_a_job_cancelled_while_it_waited_runs_no_check_and_no_preparation(
     runtime.check_dependencies = check_dependencies
     runtime.prepare = prepare
     worker._task_state = _Refused()
-    run = _run_of(attempt=1)
 
-    await worker._run_attempt(run, {}, {"file_id": "f1"}, "/data/x", MagicMock())
+    await worker._run_attempt(_run_of(attempt=1), {}, {"file_id": "f1"}, "/data/x", MagicMock())
 
     assert calls == ["start"]
+
+
+def _ordered(worker: QueueWorker, runtime: Any, calls: list[str], *, check_errors: list[Exception] | None = None):
+    class _Started:
+        async def start(self, task) -> bool:
+            calls.append("start")
+            return True
+
+        async def fail(self, task, failure, traceback_text, error_reason) -> bool:
+            calls.append(f"fail:{failure.kind}")
+            return False
+
+    errors = list(check_errors or [])
+
+    async def check_dependencies(**_kwargs) -> None:
+        calls.append("check")
+        if errors:
+            raise errors.pop(0)
+
+    async def prepare(**_kwargs) -> dict:
+        calls.append("prepare")
+        return {}
+
+    runtime.check_dependencies = check_dependencies
+    runtime.prepare = prepare
+    worker._task_state = _Started()
+
+    class _Stop(Exception):
+        pass
+
+    def stop_before_indexing(_config):
+        raise _Stop
+
+    runtime.indexation_config_active = stop_before_indexing
+    return _Stop
+
+
+@pytest.mark.asyncio
+async def test_the_registry_is_refreshed_and_the_services_checked_before_the_earlier_attempts_cleanup() -> None:
+    """An endpoint registered since the start is loaded before the probe embeds through it, and the probe
+    runs before the cleanup calls the vector store: an outage reads the same on every attempt."""
+    calls: list[str] = []
+    vectors = _Vectors()
+    worker, runtime = _decider(_Jobs(), vectors=vectors)
+    stop = _ordered(worker, runtime, calls)
+    original = vectors.delete_by_filter
+
+    async def recorded(filters):
+        calls.append("cleanup")
+        return await original(filters)
+
+    vectors.delete_by_filter = recorded
+
+    with pytest.raises(stop):
+        await worker._run_attempt(_run_of(attempt=2), {}, {"file_id": "f1"}, "/data/x", MagicMock())
+
+    assert calls == ["start", "prepare", "check", "cleanup"]
+
+
+@pytest.mark.asyncio
+async def test_a_cleanup_failing_while_the_store_is_down_is_a_dependency_failure() -> None:
+    """Down after the check: the delete's error says nothing a retry can't fix, the second check does."""
+    from core.utils.exceptions import VDBConnectionError, VDBDeleteError
+
+    calls: list[str] = []
+    worker, runtime = _decider(_Jobs(), vectors=_Vectors(error=VDBDeleteError("delete refused")))
+    _ordered(worker, runtime, calls, check_errors=[])
+    check = runtime.check_dependencies
+
+    async def down_on_the_second_check(**kwargs) -> None:
+        await check(**kwargs)
+        if calls.count("check") == 2:
+            raise VDBConnectionError("milvus down")
+
+    runtime.check_dependencies = down_on_the_second_check
+
+    await worker._run_attempt(_run_of(attempt=2), {}, {"file_id": "f1"}, "/data/x", MagicMock())
+
+    assert calls == ["start", "prepare", "check", "check", "fail:dependency"]
+
+
+@pytest.mark.asyncio
+async def test_a_cleanup_failing_with_the_store_up_keeps_its_own_failure() -> None:
+    from core.utils.exceptions import VDBDeleteError
+    from core.utils.failure_kind import classify_failure
+
+    calls: list[str] = []
+    error = VDBDeleteError("bad filter")
+    worker, runtime = _decider(_Jobs(), vectors=_Vectors(error=error))
+    _ordered(worker, runtime, calls)
+
+    await worker._run_attempt(_run_of(attempt=2), {}, {"file_id": "f1"}, "/data/x", MagicMock())
+
+    assert calls == ["start", "prepare", "check", "check", f"fail:{classify_failure(error).kind}"]

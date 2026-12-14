@@ -27,11 +27,13 @@ def test_the_worker_publishes_nothing_and_does_not_answer_for_the_api() -> None:
     assert worker["networks"] == {"default": {}}
 
 
-def test_compose_waits_longer_than_the_workers_grace_period() -> None:
-    """A job still running past --shutdown-grace is given back before Compose kills the worker (#1103)."""
+def test_compose_waits_for_the_grace_period_then_the_cleanup_and_the_give_back() -> None:
+    """A job still running past --shutdown-grace is cleaned up and given back before Compose kills the worker (#1103)."""
+    from services.workers.indexing_worker import CLEANUP_TIMEOUT_SECONDS, GIVE_BACK_TIMEOUT_SECONDS
+
     worker = _services()["indexing-worker-cpu"]
     command = worker["command"]
     grace = float(command[command.index("--shutdown-grace") + 1])
 
     assert worker["stop_grace_period"].endswith("s")
-    assert float(worker["stop_grace_period"][:-1]) > grace
+    assert float(worker["stop_grace_period"][:-1]) > grace + CLEANUP_TIMEOUT_SECONDS + GIVE_BACK_TIMEOUT_SECONDS

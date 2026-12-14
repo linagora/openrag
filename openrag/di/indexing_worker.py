@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import math
 import signal
 from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, get_args
@@ -54,8 +55,21 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.concurrency < 1:
         parser.error("--concurrency must be at least 1")
+    # inf would never cut the drain off, and nan compares false to everything.
+    if not math.isfinite(args.shutdown_grace) or args.shutdown_grace < 0:
+        parser.error("--shutdown-grace must be a finite number of seconds, 0 or more")
     args.lane = list(dict.fromkeys(args.lane))
     return args
+
+
+def worker_settings(settings: Settings) -> Settings:
+    """The API's settings, but the schema left to the API.
+
+    Started together (``--profile queue up``), both would run ``alembic upgrade
+    head`` at once on an upgrade. Until the API has migrated, a worker's claims
+    and sweeps fail, are logged and are tried again.
+    """
+    return settings.model_copy(update={"rdb": settings.rdb.model_copy(update={"run_migrations": False})})
 
 
 def check_settings(settings: Settings) -> None:
@@ -89,7 +103,7 @@ def heartbeat_repository_opener(
 
 async def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
-    settings = load_config()
+    settings = worker_settings(load_config())
     check_settings(settings)
     container = ServiceContainer(settings)
     try:
