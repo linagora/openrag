@@ -272,6 +272,35 @@ def test_a_session_found_closed_between_two_commands_is_unavailable(message):
     assert classify_failure(translated).error_code == "dependency_unavailable"
 
 
+def test_a_session_lost_after_a_command_timeout_is_unavailable():
+    """Review of #1574: a call timed out (translated to PostgresError), then the session dropped before the
+    transaction's exit, which raises the closed-session error with that timeout as its context."""
+    try:
+        try:
+            raise PostgresError("Postgres did not answer within the command timeout")
+        except PostgresError:
+            raise asyncpg.exceptions.InterfaceError(
+                "cannot call Transaction.__aexit__(): the underlying connection is closed"
+            )
+    except asyncpg.exceptions.InterfaceError as error:
+        translated = translate_postgres_error(error)
+    assert type(translated) is PostgresUnavailableError
+    assert classify_failure(translated).error_code == "dependency_unavailable"
+
+
+def test_a_session_lost_after_the_body_failed_otherwise_keeps_that_error():
+    """A body that failed for its own reason (a bug) keeps it: the closed session behind it isn't translated."""
+    try:
+        try:
+            raise ValueError("a bug in the body")
+        except ValueError:
+            raise asyncpg.exceptions.InterfaceError(
+                "cannot call Transaction.__aexit__(): the underlying connection is closed"
+            )
+    except asyncpg.exceptions.InterfaceError as error:
+        assert translate_postgres_error(error) is None
+
+
 @pytest.mark.parametrize("message", ["pool is closed", "cannot perform operation: another operation is in progress"])
 def test_an_interface_error_that_is_a_bug_goes_through(message):
     assert translate_postgres_error(asyncpg.exceptions.InterfaceError(message)) is None

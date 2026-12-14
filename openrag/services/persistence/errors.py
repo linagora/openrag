@@ -115,7 +115,11 @@ def translate_postgres_error(exc: BaseException) -> BaseException | None:
         # is closed"). Its class is the generic one; its text is fixed, and
         # sets it apart from the other InterfaceErrors ("pool is closed", "a
         # connection is already acquired"), which are bugs, left as they are.
-        if _closed_session(exc) and (inner is None or _closed_session(inner)):
+        # Behind it may also be a Postgres error we translated first, such as
+        # a command timeout, the session then dropped before the transaction's
+        # exit: still the session lost. A body that failed for anything else
+        # keeps its own error, which the closed session doesn't replace.
+        if _closed_session(exc) and (inner is None or _closed_session(inner) or isinstance(inner, PostgresError)):
             return PostgresUnavailableError("Postgres is unavailable (the session's connection is closed)")
         return None
     if _command_timeout(exc):
