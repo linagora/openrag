@@ -99,7 +99,7 @@ class ServiceContainer:
 
         return create_readiness_service(self)
 
-    def __init__(self, settings: Settings | None = None) -> None:
+    def __init__(self, settings: Settings | None = None, *, vector_store: VectorStore | None = None) -> None:
         register_embedders()
         register_llms()
         register_rerankers()
@@ -130,7 +130,9 @@ class ServiceContainer:
         self.llm_factory = self._missing_named_factory("llm")
         self.vlm_factory = self._missing_named_factory("vlm")
         self._catalog_store: CatalogStore | None = create_catalog_store(settings) if settings is not None else None
-        self._vector_store: VectorStore | None = create_vector_store(settings) if settings is not None else None
+        self._vector_store = vector_store
+        if self._vector_store is None and settings is not None:
+            self._vector_store = create_vector_store(settings)
         self._upload_store: ObjectStore | None = create_upload_store(settings) if settings is not None else None
         self._auth_service: AuthService | None = None
         self._user_service: UserService | None = None

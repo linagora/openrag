@@ -15,6 +15,7 @@ def test_the_worker_runs_only_under_the_queue_profile() -> None:
     worker = _services()["indexing-worker-cpu"]
 
     assert worker["profiles"] == ["queue"]
+    assert worker["restart"] == "on-failure"
     assert worker["command"][:5] == ["uv", "run", "--no-dev", "-m", "di.indexing_worker"]
     assert worker["command"][5:7] == ["--lane", "cpu"]
 

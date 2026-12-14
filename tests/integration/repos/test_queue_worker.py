@@ -415,7 +415,7 @@ async def test_r8_an_attempt_after_a_commit_finishes_without_indexing_again(
     assert await postgres_store.document_repo.add_file_to_partition(
         "file-1",
         PARTITION,
-        file_metadata={"source": "x"},
+        file_metadata={"source": "x", "degraded_stages": ["captioning"]},
         user_id=user_id,
         quota_reservation_id="job-1",
         fence_holder_id="job-1",
@@ -437,6 +437,7 @@ async def test_r8_an_attempt_after_a_commit_finishes_without_indexing_again(
 
     row = await _row(postgres_store)
     assert (row["status"], row["attempt"]) == ("COMPLETED", 2)
+    assert (await postgres_store.job_repo.get_job("job-1")).degraded_stages == ["captioning"]
     assert parser.calls == 0
     assert [call["workspace_ids"] for call in runtime.attached] == [["ws-1"]]
     assert sender.statuses == ["success"]
@@ -574,3 +575,47 @@ async def test_a_run_whose_lease_expired_is_stopped_before_the_sweeper_reclaims_
     assert sender.statuses == [] and runtime.settled == []
     assert runtime.vectors.deleted_filters[0][INDEXING_ATTEMPT_METADATA_KEY] == 1
     parser.release.set()
+
+
+@pytest.mark.parametrize("replace", [False, True])
+async def test_expired_attempt_cannot_commit_before_reclaim(postgres_store, user_id, tmp_path, replace):
+    from core.utils.exceptions import FileFenceLostError
+
+    await _enqueue(postgres_store, user_id, tmp_path)
+    [job] = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="old", lease_seconds=90)
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1", job.id
+    )
+    repo = postgres_store.document_repo
+    if replace:
+        await postgres_store.pool.execute(
+            "INSERT INTO files (file_id, partition_name, file_metadata) VALUES ($1, $2, '{}'::json)",
+            job.file_id,
+            PARTITION,
+        )
+    write = repo.update_file_in_partition if replace else repo.add_file_to_partition
+    with pytest.raises(FileFenceLostError):
+        await write(
+            job.file_id,
+            PARTITION,
+            file_metadata={"source": "old"},
+            fence_holder_id=job.id,
+            queue_attempt=job.attempt,
+            queue_owner="old",
+        )
+    assert await repo.get_indexed_by_job(job.file_id, PARTITION) is None
+
+
+async def test_claimed_file_identity_overrides_stale_upload_metadata(
+    postgres_store, test_rdb_config, user_id, tmp_path
+):
+    await _enqueue(postgres_store, user_id, tmp_path)
+    await postgres_store.pool.execute(
+        """UPDATE jobs SET payload = jsonb_set(payload, '{metadata,file_id}', '"other-file"') WHERE id = 'job-1'"""
+    )
+    runtime, sender = _Runtime(postgres_store, _Parser()), _Sender()
+    async with _running(_worker(postgres_store, test_rdb_config, runtime, sender)):
+        await _until(lambda: sender.statuses)
+    assert sender.statuses == ["success"]
+    assert await postgres_store.document_repo.get_indexed_by_job("file-1", PARTITION) == "job-1"
+    assert not await postgres_store.document_repo.file_exists_in_partition("other-file", PARTITION)

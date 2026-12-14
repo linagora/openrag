@@ -206,7 +206,8 @@ services:
     # Above --shutdown-grace plus a stopped job's cleanup (10 s) and give-back
     # (10 s), so a job past the grace is given back before SIGKILL (#1103):
     # Compose's default of 10 s would kill the worker first.
-    stop_grace_period: 50s
+    stop_grace_period: 60s
+    restart: on-failure
     profiles:
       - "queue"
     depends_on:

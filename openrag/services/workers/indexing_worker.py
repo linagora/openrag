@@ -318,14 +318,16 @@ class QueueWorker:
         return claimed
 
     async def _give_back_unstarted(self, jobs: list[IndexationJob]) -> None:
-        for job in jobs:
-            try:
-                async with asyncio.timeout(GIVE_BACK_TIMEOUT_SECONDS):
-                    await self._jobs.give_back_job(job_id=job.id, attempt=job.attempt, owner=self.owner)
-            except Exception as exc:  # noqa: BLE001 - the sweeper reclaims it once its lease expires
-                logger.bind(task_id=job.id).warning(
-                    "Could not give back a job claimed during shutdown", error=str(exc) or type(exc).__name__
-                )
+        # One shutdown budget for the entire batch, even if Postgres stalls.
+        async def give_back(job: IndexationJob) -> None:
+            run = _Run(job=job)
+            log = logger.bind(task_id=job.id, attempt=job.attempt)
+            await self._return_lease(run, log)
+            if run.ended is not None:
+                metadata = (job.payload or {}).get("metadata") or {}
+                await self._after_run(run, str(metadata.get("source") or ""), log)
+
+        await asyncio.gather(*(give_back(job) for job in jobs))
 
     async def _wait(self, delay: float) -> None:
         """Until ``delay`` passes, a run ends or a shutdown is asked."""
@@ -405,7 +407,8 @@ class QueueWorker:
 
     def _on_self_fence(self) -> None:
         for run in list(self._runs.values()):
-            self._stop_run(run, "self_fenced")
+            if run.ended is None:
+                self._stop_run(run, "self_fenced")
 
     def _on_heartbeat_failed(self, error: BaseException) -> None:
         """Nothing renews the leases any more: stop every job, then the worker."""
@@ -463,7 +466,7 @@ class QueueWorker:
         job = run.job
         payload = job.payload or {}
         metadata = dict(payload.get("metadata") or {})
-        metadata.setdefault("file_id", job.file_id)
+        metadata["file_id"] = job.file_id
         path = str(metadata.get("source") or "")
         log = logger.bind(task_id=job.id, file_id=job.file_id, partition=job.partition, attempt=job.attempt)
         try:
@@ -512,7 +515,14 @@ class QueueWorker:
                 # R8: an earlier attempt committed and died before settling. It
                 # redoes the workspace attachment and settles with the degraded
                 # stages its commit recorded on the job. A replace's leftovers
-                # (the old chunks, original and topic tags) stay: decision D22.
+                # (the old chunks, original and topic tags) stay: see the R8 decision under D20.
+                # A catalog lookup can outlast the lease. Verify ownership before
+                # writing workspace membership. A late cancel cannot undo a commit.
+                renewed = await self._jobs.heartbeat_jobs(
+                    claims=[(job.id, job.attempt)], owner=self.owner, lease_seconds=self._lease_seconds
+                )
+                if job.id not in renewed:
+                    return
                 log.info("The file was committed by an earlier attempt; finishing the job")
                 if attach is not None:
                     await attach()
@@ -615,8 +625,11 @@ class QueueWorker:
                 stopped_by=run.stopped_by,
                 error=str(exc) or type(exc).__name__,
             )
-        if run.stopped_by != "shutdown":
-            return
+        if run.stopped_by == "shutdown":
+            await self._return_lease(run, log)
+
+    async def _return_lease(self, run: _Run, log: Any) -> None:
+        job = run.job
         try:
             async with asyncio.timeout(GIVE_BACK_TIMEOUT_SECONDS):
                 given_back = await self._jobs.give_back_job(job_id=job.id, attempt=job.attempt, owner=self.owner)

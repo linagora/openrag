@@ -26,6 +26,7 @@ from core.utils.logging import get_logger
 from di.container import ServiceContainer
 from di.indexing_runtime import create_indexing_runtime
 from services.persistence.queue_callback import queue_callback_cipher
+from services.storage.milvus_store import MilvusVectorStore
 from services.workers.indexing_worker import QueueWorker
 
 if TYPE_CHECKING:
@@ -105,7 +106,8 @@ async def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
     settings = worker_settings(load_config())
     check_settings(settings)
-    container = ServiceContainer(settings)
+    # The queue owns backoff. Waiting for SDK retries here would hold a worker slot.
+    container = ServiceContainer(settings, vector_store=MilvusVectorStore(settings.vectordb, retry_on_rate_limit=False))
     try:
         await container.initialize_indexing_worker()
         worker = QueueWorker(

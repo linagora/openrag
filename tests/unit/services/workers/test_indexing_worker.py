@@ -852,3 +852,54 @@ async def test_a_cleanup_failing_with_the_store_up_keeps_its_own_failure() -> No
     await worker._run_attempt(_run_of(attempt=2), {}, {"file_id": "f1"}, "/data/x", MagicMock())
 
     assert calls == ["start", "prepare", "check", "check", f"fail:{classify_failure(error).kind}"]
+
+
+@pytest.mark.asyncio
+async def test_recovery_with_a_lost_claim_does_not_attach_or_settle():
+    from unittest.mock import AsyncMock
+
+    jobs = _Jobs(renewed={})
+    worker, runtime = _decider(jobs, indexed_by_job="job-1")
+    runtime.attach_to_workspaces = AsyncMock()
+    jobs.settle_job = AsyncMock()
+    await worker._run_attempt(_run_of(), {"workspace_ids": ["ws"]}, {"file_id": "f1"}, "/data/x", MagicMock())
+    assert jobs.renewals[0]["claims"] == [("job-1", 2)]
+    runtime.attach_to_workspaces.assert_not_awaited()
+    jobs.settle_job.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_give_back_does_not_delay_the_other_claims():
+    jobs = _Jobs()
+    worker, _ = _decider(jobs)
+    returned = asyncio.Event()
+
+    async def give_back(*, job_id, **kwargs):
+        if job_id == "job-1":
+            await asyncio.wait_for(returned.wait(), 1)
+        else:
+            returned.set()
+        jobs.given_back.append(job_id)
+        return True
+
+    jobs.give_back_job = give_back
+    await worker._give_back_unstarted([_job(1, "job-1"), _job(1, "job-2")])
+    assert jobs.given_back == ["job-2", "job-1"]
+
+
+@pytest.mark.asyncio
+async def test_self_fencing_does_not_interrupt_a_terminal_callback():
+    worker = _queue_worker()
+    run = _register(worker, _run_of())
+    run.ended = DocumentStatus.COMPLETED
+    run.task = asyncio.create_task(asyncio.sleep(0))
+    worker._on_self_fence()
+    await run.task
+    assert run.stopped_by is None
+
+
+@pytest.mark.asyncio
+async def test_returning_an_unstarted_cancelled_claim_settles_its_upload():
+    worker, runtime = _decider(_Jobs(_row("CANCELLED")))
+    await worker._give_back_unstarted([_job()])
+    assert runtime.settled == [("k", False)]

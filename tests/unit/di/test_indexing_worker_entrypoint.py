@@ -130,3 +130,36 @@ async def test_the_heartbeat_gets_a_one_connection_pool_of_its_own(monkeypatch) 
 
     assert isinstance(repository, PgJobRepository)
     assert repository.pool is pools[0]
+
+
+@pytest.mark.asyncio
+async def test_only_the_queue_disables_milvus_rate_limit_retries(monkeypatch):
+    from core.config.root import Settings
+    from di.container import ServiceContainer
+    from services.storage import milvus_store
+
+    settings = Settings()
+    monkeypatch.setattr(milvus_store, "MilvusClient", MagicMock())
+    monkeypatch.setattr(milvus_store, "AsyncMilvusClient", MagicMock())
+    monkeypatch.setattr(indexing_worker, "load_config", lambda: settings)
+    monkeypatch.setattr(indexing_worker, "check_settings", lambda _: None)
+    observed = []
+
+    async def check(store):
+        write = AsyncMock(return_value={"insert_count": 1})
+        await store._write_in_batches(write, [[{"_id": 1}]], operation="insert", count_key="insert_count")
+        observed.append(write.await_args.kwargs.get("retry_on_rate_limit", True))
+
+    class StartupChecked(Exception):
+        pass
+
+    async def initialize(container):
+        await check(container.vector_store)
+        raise StartupChecked
+
+    monkeypatch.setattr(ServiceContainer, "initialize_indexing_worker", initialize)
+    monkeypatch.setattr(ServiceContainer, "shutdown", AsyncMock())
+    with pytest.raises(StartupChecked):
+        await indexing_worker.main(["--lane", "cpu"])
+    await check(ServiceContainer(settings).vector_store)
+    assert observed == [False, True]
