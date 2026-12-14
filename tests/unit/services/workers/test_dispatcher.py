@@ -408,17 +408,19 @@ async def test_dispatch_indexing_relies_on_pool_worker_registration() -> None:
     )
     tsm.set_state.remote.assert_not_called()
     tsm.set_details.remote.assert_not_called()
+    sent = {
+        "file_id": "file-1",
+        "source": "/data/report.txt",
+        "filename": "report.txt",
+        "_openrag_job_created_at": "forged-created",
+        "_openrag_job_finished_at": "forged-finished",
+        "_openrag_job_outcome_pending": True,
+    }
     pool.submit.remote.assert_called_once_with(
         task_id="task-1",
         path="/data/report.txt",
-        metadata={
-            "file_id": "file-1",
-            "source": "/data/report.txt",
-            "filename": "report.txt",
-            "_openrag_job_created_at": "forged-created",
-            "_openrag_job_finished_at": "forged-finished",
-            "_openrag_job_outcome_pending": True,
-        },
+        # The replace keeps the stored title; the callback echoes the request.
+        metadata={"title": "old", **sent},
         partition="tenant-a",
         user={"id": 42},
         workspace_ids=["ws-1"],
@@ -427,6 +429,7 @@ async def test_dispatch_indexing_relies_on_pool_worker_registration() -> None:
         embedder_name="embed-fast",
         callback_url="https://cozy.example.com/callback",
         callback_token="jwt-token",
+        callback_metadata=sent,
         require_existing_partition=True,
     )
     tsm.set_object_ref.remote.assert_not_called()
@@ -4347,3 +4350,96 @@ async def test_a_copy_target_no_key_can_hold_is_refused_before_anything_is_writt
     assert set(memory_object_store.objects) == ({source_key} if with_original else set())
     vector_store.insert_entities.assert_not_called()
     document_repo.add_file_to_partition.assert_not_called()
+
+
+def _replaced_file_repo() -> MagicMock:
+    repo = _document_repo()
+    repo.get_file_metadata = AsyncMock(
+        return_value={
+            "file_id": "file-1",
+            "partition": "tenant-a",
+            "indexed_at": "2024-03-01T00:05:00+00:00",
+            "filename": "report-v1.pdf",
+            "mimetype": "application/pdf",
+            "created_at": "2024-03-01T00:00:00+00:00",
+            "title": "Annual report",
+            "doc_rev": "3-abc",
+        }
+    )
+    return repo
+
+
+async def _dispatch_replace(repo: MagicMock, metadata: dict[str, Any], *, replace: bool = True):
+    from services.workers.dispatcher import WorkerDispatcher
+
+    pool = _pool_with_ref(object())
+    tsm = _task_state_manager()
+    dispatcher = WorkerDispatcher(
+        pool=pool,
+        task_state_manager=tsm,
+        completion_tracker=_completion_tracker(),
+        vector_store=_vector_store(),
+        document_repo=repo,
+        workspace_repo=_workspace_repo(),
+        collection="default",
+    )
+    await dispatcher.dispatch_indexing(
+        path="/data/report-v2.docx",
+        metadata=metadata,
+        partition="tenant-a",
+        user={"id": 42},
+        workspace_ids=None,
+        replace=replace,
+    )
+    return pool.submit.remote.await_args.kwargs, tsm.set_queued_details_v2.remote.await_args.kwargs
+
+
+@pytest.mark.asyncio
+async def test_a_replace_indexes_the_previous_versions_metadata_under_the_requests() -> None:
+    request = {"file_id": "file-1", "filename": "report-v2.docx", "title": "Annual report, revised"}
+
+    submitted, _queued = await _dispatch_replace(_replaced_file_repo(), request)
+
+    assert submitted["metadata"] == {
+        "created_at": "2024-03-01T00:00:00+00:00",
+        "doc_rev": "3-abc",
+        "file_id": "file-1",
+        "filename": "report-v2.docx",
+        "title": "Annual report, revised",
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_replace_echoes_and_records_only_the_metadata_the_caller_sent() -> None:
+    request = {"file_id": "file-1", "filename": "report-v2.docx", "author": "alice"}
+
+    submitted, queued = await _dispatch_replace(_replaced_file_repo(), request)
+
+    # A revision marker the replace didn't send is the previous version's: the
+    # callback must not echo it back as this one's.
+    assert submitted["callback_metadata"] == request
+    assert "doc_rev" not in queued["metadata"]
+    assert queued["metadata"]["author"] == "alice"
+
+
+@pytest.mark.asyncio
+async def test_a_replace_with_nothing_to_keep_sends_the_worker_the_request_alone() -> None:
+    repo = _document_repo()
+    repo.get_file_metadata = AsyncMock(return_value={"file_id": "file-1", "partition": "tenant-a"})
+    request = {"file_id": "file-1", "filename": "report-v2.docx"}
+
+    submitted, _queued = await _dispatch_replace(repo, request)
+
+    assert submitted["metadata"] == request
+    assert "callback_metadata" not in submitted
+
+
+@pytest.mark.asyncio
+async def test_an_upload_does_not_read_the_catalog_for_metadata_to_keep() -> None:
+    repo = _replaced_file_repo()
+
+    submitted, _queued = await _dispatch_replace(repo, {"file_id": "file-1"}, replace=False)
+
+    repo.get_file_metadata.assert_not_awaited()
+    assert submitted["metadata"] == {"file_id": "file-1"}
+    assert "callback_metadata" not in submitted

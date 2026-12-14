@@ -114,6 +114,29 @@ UPLOAD_METADATA_SERVER_KEYS: frozenset[str] = frozenset(
 )
 
 
+# Stored keys a replace does not carry over to the new version. They describe
+# the previous bytes: the server's upload keys, ``mimetype`` (which picks the
+# parser) and ``source_url`` (where the MCP ``index_url`` tool fetched them).
+# Or they come from a catalog column (``partition``). The new version sets them
+# again, or goes without.
+NOT_KEPT_ON_REPLACE_KEYS: frozenset[str] = UPLOAD_METADATA_SERVER_KEYS | {"mimetype", "source_url", "partition"}
+
+
+def metadata_kept_on_replace(stored: dict | None) -> dict:
+    """What a replace keeps of the previous version's stored metadata.
+
+    The keys a caller gave the file (``created_at``, ``title``,
+    ``relationship_id``, any custom key), as stored: without internal and
+    protected keys, nor those in :data:`NOT_KEPT_ON_REPLACE_KEYS`.
+    """
+    kept = {
+        key: value
+        for key, value in strip_internal_metadata(stored or {}).items()
+        if key not in NOT_KEPT_ON_REPLACE_KEYS
+    }
+    return strip_protected_metadata(kept)[0]
+
+
 # Retrieval scores are *request-scoped*: they say how one query ranked a chunk,
 # not what the chunk is. They live as typed fields on ``ScoredChunk`` and are
 # stamped into metadata only at ``to_langchain()``, the boundary the API

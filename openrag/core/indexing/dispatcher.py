@@ -54,6 +54,12 @@ class IndexingDispatcher(ABC):
         ``task_id`` lets the caller name the task; a quota-capped upload passes
         the id of the file slot it reserved, which the worker's catalog insert
         then consumes (#664). ``None`` mints a fresh id.
+
+        A ``replace`` indexes the previous version's metadata too
+        (:func:`core.utils.consts.metadata_kept_on_replace`), read once the
+        file's fence is held, under the keys of ``metadata``. The task's details
+        and the callback keep ``metadata`` alone: the callback echoes what the
+        caller sent.
         """
         ...
 

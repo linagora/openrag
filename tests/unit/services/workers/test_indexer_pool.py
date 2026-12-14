@@ -201,7 +201,7 @@ def test_build_indexer_pool_uses_current_protocol_dispatcher_name(
     opts = options_calls[0]
     # A protocol-specific name prevents a rolling deployment from attaching to
     # a detached actor that still runs the previous claim implementation.
-    assert opts["name"] == "IndexerPoolDispatcher-v26"
+    assert opts["name"] == "IndexerPoolDispatcher-v27"
     assert opts["namespace"] == "openrag"
     assert opts["get_if_exists"] is True
     assert opts["lifetime"] == "detached"
@@ -242,9 +242,9 @@ def test_indexer_pool_actor_spawns_pool_size_detached_workers(
     # One detached worker actor per pool_size slot, each capped at max_tasks_per_worker.
     assert len(pool._workers) == 3
     assert {c["name"] for c in calls} == {
-        "IndexerWorker-v26-0",
-        "IndexerWorker-v26-1",
-        "IndexerWorker-v26-2",
+        "IndexerWorker-v27-0",
+        "IndexerWorker-v27-1",
+        "IndexerWorker-v27-2",
     }
     for c in calls:
         assert c["lifetime"] == "detached"
@@ -1374,7 +1374,7 @@ async def test_pool_drain_rejects_new_work_and_reports_accepted_work(monkeypatch
     await pool.submit(task_id="accepted-before-drain")
 
     assert await pool.begin_drain() == {
-        "protocol_version": "v26",
+        "protocol_version": "v27",
         "accepting_tasks": False,
         "inflight_jobs": 1,
         "worker_names": ["test-worker-0"],
@@ -1407,7 +1407,7 @@ async def test_pool_drain_rejects_new_work_and_reports_accepted_work(monkeypatch
 
     await _settle_pool_release_tasks(pool, worker.futures[0])
     assert await pool.status() == {
-        "protocol_version": "v26",
+        "protocol_version": "v27",
         "accepting_tasks": False,
         "inflight_jobs": 0,
         "worker_names": ["test-worker-0"],
@@ -1442,7 +1442,7 @@ async def test_pool_abort_drain_restores_acceptance() -> None:
         await pool.submit(task_id="rejected-while-draining")
 
     assert await pool.abort_drain() == {
-        "protocol_version": "v26",
+        "protocol_version": "v27",
         "accepting_tasks": True,
         "inflight_jobs": 0,
         "worker_names": ["test-worker-0"],
@@ -1457,7 +1457,7 @@ async def test_pool_abort_drain_restores_acceptance() -> None:
 async def test_pool_reports_current_protocol_version() -> None:
     pool = _bare_pool([_FakeWorker()])
 
-    assert await pool.protocol_version() == "v26"
+    assert await pool.protocol_version() == "v27"
 
 
 @pytest.mark.asyncio
@@ -2587,6 +2587,22 @@ async def test_actor_releases_content_claim_after_indexing(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sent", [None, {"file_id": "f"}])
+async def test_actor_hands_the_worker_what_its_callback_echoes(tmp_path, sent) -> None:
+    path = tmp_path / "doc.txt"
+    path.write_bytes(b"x")
+    worker = _RecordingWorker()
+    actor = _bare_worker_actor(save_uploaded_files=True, worker=worker)
+    metadata = {"file_id": "f", "doc_rev": "3-abc", CONTENT_CLAIM_TOKEN_METADATA_KEY: "attempt-1"}
+
+    await actor.process_file(task_id="t", path=str(path), metadata=metadata, partition="p", callback_metadata=sent)
+
+    # Without one, the callback echoes the metadata indexed, as before.
+    expected = sent if sent is not None else {"file_id": "f", "doc_rev": "3-abc"}
+    assert worker.last_kwargs["callback_metadata"] == expected
+
+
+@pytest.mark.asyncio
 async def test_actor_purges_upload_when_disabled(tmp_path) -> None:
     path = tmp_path / "doc.txt"
     path.write_bytes(b"x")
@@ -2853,6 +2869,39 @@ async def test_preflight_failure_sends_the_error_callback_and_sets_failed(tmp_pa
         callback_token="jwt",
         failure=Failure("fatal", "unexpected", retryable=False),
     )
+
+
+@pytest.mark.asyncio
+async def test_preflight_failure_of_a_replace_echoes_the_callers_own_metadata(tmp_path, monkeypatch) -> None:
+    import services.workers.indexer_pool as module
+
+    path = tmp_path / "doc.txt"
+    path.write_bytes(b"x")
+    worker = _RecordingWorker()
+    actor = _bare_worker_actor(save_uploaded_files=True, worker=worker)
+
+    async def _boom(*_a, **_k):
+        raise RuntimeError("postgres down")
+
+    actor._ensure_catalog = _boom
+    actor._await_worker_ref_registration = AsyncMock(return_value=None)
+    callback = AsyncMock()
+    monkeypatch.setattr(module, "send_indexing_callback", callback)
+    monkeypatch.setattr(module, "retry_idempotent_ray_actor_method", AsyncMock(return_value=True))
+    sent = {"file_id": "f"}
+
+    with pytest.raises(RuntimeError, match="postgres down"):
+        await actor.process_file(
+            task_id="t",
+            path=str(path),
+            metadata={**sent, "doc_rev": "3-abc"},
+            partition="p",
+            replace=True,
+            callback_url="https://cozy.example.com/ai/index/status",
+            callback_metadata=sent,
+        )
+
+    assert callback.await_args.args == ("https://cozy.example.com/ai/index/status", "p", "f", "error", sent)
 
 
 @pytest.mark.asyncio

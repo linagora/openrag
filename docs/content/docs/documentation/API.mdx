@@ -204,7 +204,8 @@ absent on `"success"`. A receiver that ignores them keeps working.
 `metadata` is whatever you sent at upload, echoed back unchanged — including
 a revision-tracking field under any name you like, if that's how your receiver
 orders these callbacks (the example above uses `doc_rev`). A field you didn't
-send is simply absent, not sent back as `null`. Only server-computed keys are
+send is simply absent, not sent back as `null`, on a replace too: the previous
+version's metadata the replace keeps is not echoed. Only server-computed keys are
 held back: the on-disk path, content hash, file size, filenames, and
 `file_id` (already a top-level field).
 
@@ -314,12 +315,20 @@ For context-aware search, see [search endpoints](#-semantic-search) and [relatio
 PUT /indexer/partition/{partition}/file/{file_id}
 ```
 
-Replace an existing file in the partition. Deletes the current entry and creates a new indexing task.
+Replace an existing file in the partition with a new indexing task. The `file_id` stays, and so
+does the previous version, until the new one is indexed: its chunks are removed only then, and a
+failed replace keeps it.
 
 The new version keeps the metadata of the previous one (`created_at`, `title`,
 `relationship_id`, any custom key); keys sent in `metadata` replace those values,
-and a key left out is kept, as with the metadata PATCH. The file name, size,
-content hash and `mimetype` come from the new file.
+and a key left out is kept, as with the metadata PATCH. What described the previous
+bytes is not kept: the file name, size and content hash come from the new file, and
+`mimetype` and `source_url` only if the request sends them. The indexing callback
+echoes only the metadata the request sent.
+
+The kept metadata is read when the task is queued. A metadata update made after that, while
+the replace runs, is lost; with `FILE_FENCES=postgres` it is refused instead (see
+[Concurrent operations on one file](#concurrent-operations-on-one-file)).
 
 **Parameters:** Same as POST endpoint
 **Request Body:** Same as POST endpoint

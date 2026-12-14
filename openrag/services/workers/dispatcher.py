@@ -23,7 +23,7 @@ from core.models.catalog import (
 )
 from core.utils import object_keys
 from core.utils.cancellation import wait_out
-from core.utils.consts import is_internal_metadata_key, strip_internal_metadata
+from core.utils.consts import is_internal_metadata_key, metadata_kept_on_replace, strip_internal_metadata
 from core.utils.error_summary import extract_task_error_reason, failure_reason_from_exception
 from core.utils.exceptions import (
     CatalogWriteNotStartedError,
@@ -411,6 +411,15 @@ class WorkerDispatcher(IndexingDispatcher):
                 await self._file_fences.release(partition=partition, file_id=file_id, holder_id=task_id)
 
         try:
+            # A replace keeps what the caller gave the previous version. Read
+            # once the fence is held: a metadata update that ended before is
+            # kept, and with FILE_FENCES=postgres none can start until the task
+            # settles. Without fences, one made meanwhile is still overwritten.
+            kept_metadata = (
+                metadata_kept_on_replace(await self._document_repo.get_file_metadata(file_id, partition))
+                if replace
+                else {}
+            )
             claimed_content = await self._claim_content(
                 partition=partition,
                 file_id=file_id,
@@ -496,7 +505,9 @@ class WorkerDispatcher(IndexingDispatcher):
                 filename=task_details["metadata"].get("filename"),
                 user_id=task_details["user_id"],
             )
-            worker_metadata = dict(metadata)
+            # The request's keys win. The task's details above and the callback
+            # keep only those: the callback echoes what the caller sent.
+            worker_metadata = {**kept_metadata, **metadata}
             if claimed_content:
                 worker_metadata[CONTENT_CLAIM_TOKEN_METADATA_KEY] = content_claim_token
             submit_kwargs: dict[str, Any] = {
@@ -512,6 +523,8 @@ class WorkerDispatcher(IndexingDispatcher):
                 "callback_url": callback_url,
                 "callback_token": callback_token,
             }
+            if kept_metadata:
+                submit_kwargs["callback_metadata"] = dict(metadata)
             if metadata.get("object_key"):
                 # The worker reads, deletes and copies the upload by its key;
                 # ``path``, its ``source``, is read only without one.

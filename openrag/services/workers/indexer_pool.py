@@ -111,7 +111,10 @@ _MISSING_WORKER_REF_ERROR = "Indexer worker did not receive a registered task re
 # the parser pools the upload's key. A v25 worker reused by name builds the
 # filesystem store whatever the setting, and can't read an upload kept in a
 # bucket.
-_INDEXER_ACTOR_PROTOCOL_VERSION = "v26"
+# v27: process_file takes callback_metadata, what the callback echoes when a
+# replace indexes the previous version's metadata too (#1425). A v26 worker
+# reused by name rejects it.
+_INDEXER_ACTOR_PROTOCOL_VERSION = "v27"
 _INDEXER_POOL_DISPATCHER_ACTOR_NAME = f"IndexerPoolDispatcher-{_INDEXER_ACTOR_PROTOCOL_VERSION}"
 
 # Detached actors default to max_restarts=0, so one that dies — an OOM on a
@@ -561,9 +564,14 @@ class IndexerWorkerActor:
         require_existing_partition: bool = False,
         fence_holder_id: str | None = None,
         object_key: str | None = None,
+        callback_metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         content_claim_token = metadata.get(CONTENT_CLAIM_TOKEN_METADATA_KEY)
         worker_metadata = {key: value for key, value in metadata.items() if key != CONTENT_CLAIM_TOKEN_METADATA_KEY}
+        # What the callback echoes: the request's own metadata, when a replace
+        # added the previous version's keys to the metadata indexed.
+        if callback_metadata is None:
+            callback_metadata = worker_metadata
         stage_progress_manager = self._get_stage_progress_manager()
         # Started before anything else, so the first renewal also tells the
         # task state this task left the actor's queue. Until the finally below,
@@ -646,7 +654,7 @@ class IndexerWorkerActor:
                     exc,
                     traceback.format_exc(),
                     partition=partition,
-                    worker_metadata=worker_metadata,
+                    callback_metadata=callback_metadata,
                     callback_url=callback_url,
                     callback_token=callback_token,
                 )
@@ -725,6 +733,7 @@ class IndexerWorkerActor:
                     embedder_name=embedder_name,
                     callback_url=callback_url,
                     callback_token=callback_token,
+                    callback_metadata=callback_metadata,
                     require_existing_partition=require_existing_partition,
                     resolved_prompts=resolved_prompts,
                     on_failure_report=stop_lease_interrupting,
@@ -765,7 +774,7 @@ class IndexerWorkerActor:
                 lost,
                 "".join(traceback.format_exception(lost)),
                 partition=partition,
-                worker_metadata=worker_metadata,
+                callback_metadata=callback_metadata,
                 callback_url=callback_url,
                 callback_token=callback_token,
             )
@@ -874,12 +883,12 @@ class IndexerWorkerActor:
         tb: str,
         *,
         partition: str,
-        worker_metadata: dict[str, Any],
+        callback_metadata: dict[str, Any],
         callback_url: str | None,
         callback_token: str | None,
     ) -> None:
         error_reason = failure_reason_from_exception(exc)
-        log = self._logger.bind(file_id=worker_metadata.get("file_id", ""), partition=partition, task_id=task_id)
+        log = self._logger.bind(file_id=callback_metadata.get("file_id", ""), partition=partition, task_id=task_id)
         try:
             was_failed = await retry_idempotent_ray_actor_method(
                 lambda: submit_task_failure(
@@ -900,9 +909,9 @@ class IndexerWorkerActor:
             await send_indexing_callback(
                 callback_url,
                 partition,
-                worker_metadata.get("file_id", ""),
+                callback_metadata.get("file_id", ""),
                 "error",
-                worker_metadata,
+                callback_metadata,
                 callback_token=callback_token,
                 failure=classify_failure(exc),
             )

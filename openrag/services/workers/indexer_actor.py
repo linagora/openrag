@@ -203,6 +203,7 @@ class IndexerWorker:
         embedder_name: str | None = None,
         callback_url: str | None = None,
         callback_token: str | None = None,
+        callback_metadata: dict[str, Any] | None = None,
         require_existing_partition: bool = False,
         resolved_prompts: dict[str, str] | None = None,
         on_failure_report: Callable[[], None] | None = None,
@@ -217,7 +218,8 @@ class IndexerWorker:
 
         When *callback_url* is provided, a best-effort ``POST`` notification is
         sent to it once the task reaches a terminal state; never affects the
-        indexing outcome.
+        indexing outcome. It echoes *callback_metadata* when given, *metadata*
+        otherwise.
 
         *on_failure_report* is called once the failed run is cleaned up, right
         before its failure is reported.
@@ -231,6 +233,8 @@ class IndexerWorker:
         run fails like any other.
         """
         file_id = metadata.get("file_id", "")
+        if callback_metadata is None:
+            callback_metadata = metadata
         task = TaskRef(
             task_id=task_id, partition=partition, file_id=metadata.get("file_id"), user_id=(user or {}).get("id")
         )
@@ -411,7 +415,7 @@ class IndexerWorker:
                     partition,
                     file_id,
                     "error",
-                    metadata,
+                    callback_metadata,
                     callback_token=callback_token,
                     failure=failure,
                 )
@@ -422,7 +426,7 @@ class IndexerWorker:
             # a failed run.
             log.info("File indexed successfully.")
             await send_indexing_callback(
-                callback_url, partition, file_id, "success", metadata, callback_token=callback_token
+                callback_url, partition, file_id, "success", callback_metadata, callback_token=callback_token
             )
             return {
                 "stored_count": row.get("stored_count", 0),
