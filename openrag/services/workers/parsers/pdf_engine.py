@@ -297,6 +297,7 @@ class LocalPdfEngine:
         name = self._backend.name
         slot = await self._free_slots.get(owner)
         recycle = False
+        submission: asyncio.Future | None = None
         # Registered before the closed check, with no await between them: a
         # close either refuses this chunk or waits for it.
         ended = asyncio.get_running_loop().create_future()
@@ -305,9 +306,10 @@ class LocalPdfEngine:
             if self._closed:
                 raise PdfEngineClosed(f"The {name} engine is closed")
             args = self._backend.chunk_args(page_range, **options)
-            ready, submitted = await asyncio.get_running_loop().run_in_executor(
-                self._threads, self._submit, slot, file_path, args
-            )
+            submission = asyncio.get_running_loop().run_in_executor(self._threads, self._submit, slot, file_path, args)
+            # Shielded: a cancelled caller leaves the submission to end, and the
+            # recycle below waits for it.
+            ready, submitted = await asyncio.shield(submission)
             child = asyncio.wrap_future(submitted)
             started_child = asyncio.wrap_future(ready)
             started_child.add_done_callback(_retrieve_outcome)
@@ -353,7 +355,12 @@ class LocalPdfEngine:
         finally:
             self._admitted.discard(ended)
             ended.set_result(None)
-            if recycle:
+            if recycle and submission is not None and not submission.done():
+                # Still submitting: a recycle started now could rebuild the slot
+                # before the submission takes its lock, which would then queue
+                # this chunk on the new child, ahead of the next file's.
+                submission.add_done_callback(functools.partial(self._recycle_after_submission, slot))
+            elif recycle:
                 self._recycle_later(slot)
             else:
                 self._free_slots.put_nowait(slot)
@@ -382,6 +389,11 @@ class LocalPdfEngine:
                 raise
             self._submitted[slot] += 1
             return self._started_children[slot], submitted
+
+    def _recycle_after_submission(self, slot: int, submission: asyncio.Future) -> None:
+        if not submission.cancelled():
+            submission.exception()
+        self._recycle_later(slot)
 
     def _recycle_later(self, slot: int) -> None:
         task = asyncio.get_running_loop().create_task(self._recycle(slot))

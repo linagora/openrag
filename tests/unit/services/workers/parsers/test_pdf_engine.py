@@ -375,6 +375,38 @@ async def test_a_cancelled_conversion_has_its_child_killed(engines, tmp_path):
     assert (await engine.convert(following.path))[0] == "p0-4"
 
 
+async def test_a_chunk_cancelled_while_it_is_submitted_is_not_left_on_the_rebuilt_child(engines, tmp_path, monkeypatch):
+    engine = engines(slots=1, child_timeout=3)
+    await engine.start()
+    abandoned = _Pdf(tmp_path, "abandoned", delay=60)
+    submit, rebuild = engine._submit, engine._rebuild
+    entered, gate, rebuilt = threading.Event(), threading.Event(), threading.Event()
+
+    def submit_held_before_the_lock(*args):
+        entered.set()
+        gate.wait(10)
+        return submit(*args)
+
+    def rebuild_and_record(slot):
+        rebuild(slot)
+        rebuilt.set()
+
+    monkeypatch.setattr(engine, "_submit", submit_held_before_the_lock)
+    monkeypatch.setattr(engine, "_rebuild", rebuild_and_record)
+    task = asyncio.create_task(engine.convert(abandoned.path))
+    await asyncio.to_thread(entered.wait, 10)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    # A recycle that does not wait for the submission rebuilds the slot first.
+    await asyncio.to_thread(rebuilt.wait, 2)
+    gate.set()
+
+    # The next file gets a child with nothing queued ahead of its chunk.
+    following = _Pdf(tmp_path, "next")
+    assert (await engine.convert(following.path))[0] == "p0-4"
+
+
 async def test_a_failed_rebuild_leaves_the_engine_unhealthy_until_one_succeeds(engines, tmp_path, monkeypatch):
     engine = engines(slots=1, child_timeout=2)
     slow = _Pdf(tmp_path, "slow", delay=60)
