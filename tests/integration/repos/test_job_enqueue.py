@@ -381,6 +381,11 @@ async def test_a_settled_jobs_slot_goes_only_to_the_newest_replace_that_needs_on
     # T11 supersedes the rest.
     store = postgres_store
     user_id = submission.user_id
+    # The waiting jobs below are dated minutes back: their partition is older,
+    # or they'd be orphans of a partition recreated since, which get no slot.
+    await store.pool.execute(
+        "UPDATE partitions SET created_at = now() - interval '1 hour' WHERE partition = $1", submission.partition
+    )
     await store.pool.execute("UPDATE users SET file_quota = 5 WHERE id = $1", user_id)
     await store.user_repo.try_reserve_file_slot(user_id, "settled", default_quota=-1)
     await store.pool.execute(

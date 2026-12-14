@@ -55,8 +55,10 @@ QueueFailOutcome = Literal["requeued", "failed", "poisoned", "budget_exhausted",
 #: fencing token no longer matches, nothing changed: the worker drops its
 #: result. ``committed``: a cancel of a job whose catalog commit happened,
 #: which only ends ``COMPLETED`` (I8): the worker still owns the job and
-#: finishes it.
-QueueSettleOutcome = Literal["settled", "stale", "committed"]
+#: finishes it. ``deleted``: a completion of a job whose file a delete holds or
+#: removed after its commit; the job ended ``CANCELLED`` with ``deleted``
+#: (D20), and no success callback is due.
+QueueSettleOutcome = Literal["settled", "stale", "committed", "deleted"]
 
 
 #: What ``cancel_job`` did (IDX_03B_SPEC T9, T10). ``cancelled``: the job was
@@ -155,7 +157,10 @@ class JobRepository(ABC):
         A cancel of a committed job returns ``committed`` and changes nothing
         (I6, I8), unless a delete holds the file's fence: the delete removes
         what the job wrote, so the job ends ``CANCELLED`` with ``deleted``
-        (D20).
+        (D20). A completion ends that way too, returning ``deleted``, when a
+        delete holds the fence or asked the job to stop: a commit is refused
+        once a cancel is requested, and a cancel after it sets nothing, so a
+        request seen after the commit is a delete's, which removed the file.
         """
 
     @abstractmethod
@@ -216,17 +221,29 @@ class JobRepository(ABC):
         get ``cancel_requested``, all in one transaction; with
         ``delete_holder_id`` the delete takes the file's fence over in that
         transaction too, so no job of the file can commit after it (I4).
-        Returns how many jobs were cancelled or asked to stop.
+        Returns how many jobs this call cancelled or asked to stop.
+
+        For a delete only, whose catalog row goes next, under the fence it took
+        over: a committed job's requeued attempt ends ``CANCELLED`` here too,
+        and the removal of its chunks waits until no catalog row names the job.
+        The catalog's own deletes cancel in their transaction instead
+        (``remove_file_from_partition``, ``delete_partition``).
         """
 
     @abstractmethod
     async def cancel_partition_jobs(self, partition: str, *, reason: str = "deleted") -> int:
         """``cancel_file_jobs`` for every file of a partition being deleted (T13).
 
-        One transaction with the partition's row locked, whatever its size: no
-        lock is taken per job. A partition delete does the same in its own
-        transaction (``PgPartitionRepository.delete_partition``), so a deleted
-        partition leaves no queued job behind (#1604).
+        One transaction with the partition's row locked, in a fixed number of
+        statements whatever its size: the job rows are locked by those
+        statements, and no advisory lock is taken per job or per upload key,
+        so a large partition fits in Postgres's shared lock table. ``0``, with
+        nothing changed, when the partition doesn't exist: an orphan job of a
+        partition already gone is the sweeper's (T13's repair).
+
+        For a delete only, as ``cancel_file_jobs``. A partition delete does the
+        same in its own transaction (``PgPartitionRepository.delete_partition``),
+        so a deleted partition leaves no queued job behind (#1604).
         """
 
     @abstractmethod

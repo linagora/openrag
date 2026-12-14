@@ -459,6 +459,8 @@ class PgDocumentRepository(DocumentRepository):
 
         Decrements the uploader's ``file_count`` (clamped at zero) to keep
         quota accounting honest, matching :meth:`remove_file_from_partition`.
+        Cancels no queue job of the file, unlike that one: not for a
+        deployment with the queue.
         """
         async with self.pool.acquire() as conn:
             async with conn.transaction():
@@ -500,7 +502,11 @@ class PgDocumentRepository(DocumentRepository):
                 return row is not None
 
     async def delete_documents_by_partition(self, partition: str) -> int:
-        """Bulk-delete every file in a partition and decrement uploader counts."""
+        """Bulk-delete every file in a partition and decrement uploader counts.
+
+        Cancels no queue job: not for a deployment with the queue, where the
+        partition's delete (``PgPartitionRepository.delete_partition``) does.
+        """
         async with self.pool.acquire() as conn:
             async with conn.transaction():
                 # The uploaders before the file rows, in id order, as every
