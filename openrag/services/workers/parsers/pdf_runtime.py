@@ -1,17 +1,19 @@
 """What a PDF conversion in child processes needs, whichever parser converts.
 
 Marker's Ray pool uses it today; the local engine shares it. The page count,
-the chunk plan (up to the shared page cap), the force-kill of
-a wedged child, and the mapping of an allocator failure to ``MemoryError``. It
-imports neither Marker nor Docling, so a process that converts with one parser
-never loads the other.
+the chunk plan (up to the shared page cap), the force-kill of a wedged child,
+the local engine's child initializer, and the mapping of an allocator failure
+to ``MemoryError``. It imports neither Marker nor Docling, so a process that
+converts with one parser never loads the other.
 """
 
 from __future__ import annotations
 
+import pickle
+
 from core.indexing.pdf_integrity import pdfium_page_count
 from core.indexing.pdf_page_cap import pdf_page_cap
-from core.utils.child_process import kill_process_group
+from core.utils.child_process import kill_process_group, tie_to_parent
 
 #: Torch's CPU allocator reports a refused allocation as a ``RuntimeError`` with
 #: this text, not as ``MemoryError`` — measured under ``RLIMIT_DATA`` with torch
@@ -129,11 +131,26 @@ def as_parse_memory_error(exc: BaseException) -> MemoryError | None:
     return None
 
 
+def init_child_from_file(child_init, prepared_file: str, memory_limit_mb: int, parent_pid: int) -> None:
+    """A ``LocalPdfEngine`` child's initializer: tie it to its parent, read ``prepared``, run the backend's.
+
+    ``prepared`` comes from a file and not from the pipe that started the child,
+    so a child that dies reading it breaks its executor instead of blocking the
+    parent's write. Tied first, so a child whose parent is already gone exits
+    before loading anything.
+    """
+    tie_to_parent(parent_pid)
+    with open(prepared_file, "rb") as file:
+        prepared = pickle.load(file)
+    child_init(prepared, memory_limit_mb, parent_pid)
+
+
 __all__ = [
     "as_parse_memory_error",
     "capped_page_count",
     "create_chunks",
     "force_kill_executor",
+    "init_child_from_file",
     "page_count",
     "plan_chunks",
 ]

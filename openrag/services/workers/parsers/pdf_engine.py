@@ -10,12 +10,15 @@ what each child loads, how a chunk is converted, and how chunks are joined.
 from __future__ import annotations
 
 import asyncio
+import functools
 import os
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Hashable
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass
+from multiprocessing.reduction import ForkingPickler
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -59,7 +62,8 @@ class PdfBackend(Protocol):
     ``child_init`` and ``child_convert`` run in the children: they must be
     module-level functions, importable without Ray. ``child_init`` is called as
     ``child_init(prepared, memory_limit_mb, parent_pid)`` and must call
-    ``tie_to_parent(parent_pid)`` first. ``child_convert`` is called as
+    ``tie_to_parent(parent_pid)`` first; the engine has already called it, before
+    the child read ``prepared``. ``child_convert`` is called as
     ``child_convert(file_path, *chunk_args(page_range, **options))`` and
     returns a picklable chunk result; it raises ``MemoryError`` for the memory
     ceiling. ``options`` are the keywords the engine's ``convert`` was given,
@@ -72,7 +76,11 @@ class PdfBackend(Protocol):
     child_convert: Callable[..., Any]
 
     def prepare(self) -> Any:
-        """Loaded once in this process, on a thread, and handed to every child's ``child_init``."""
+        """Loaded once in this process, on a thread, and handed to every child's ``child_init``.
+
+        Pickled for each new child into a file it reads, never through the pipe
+        that starts it (``pdf_runtime.init_child_from_file``).
+        """
         ...
 
     def chunk_args(self, page_range: list[int] | None, **options: Any) -> tuple[Any, ...]:
@@ -96,7 +104,9 @@ class LocalPdfEngine:
     it started, and a new executor before the slot is used again. A child that
     died on its own leaves a broken executor, rebuilt before the next chunk. A
     rebuild that fails leaves the slot without an executor: the next chunk that
-    takes it tries again, and ``healthy`` is False until one succeeds.
+    takes it tries again. ``healthy`` is False from a slot's failed rebuild, or
+    from a child of the slot that died before it was initialized, until one of
+    the slot's children is.
 
     The slots are shared between files as the Ray pool shares them
     (``FairSlotQueue``, #1534): a small file waits about one chunk behind
@@ -120,11 +130,17 @@ class LocalPdfEngine:
         self._executors: list[ProcessPoolExecutor | None] = [None] * slots
         # Serializes a slot's submit with its rebuild and with close.
         self._slot_locks = [threading.Lock() for _ in range(slots)]
+        # Guards _failed_rebuilds and _started_children. Not the slot's lock: a
+        # child's start can end inside a submit that holds it, and its callback
+        # then runs there.
+        self._health_lock = threading.Lock()
         self._failed_rebuilds: set[int] = set()
         # Chunks submitted to each slot's current child, for max_tasks_per_child.
         self._submitted = [0] * slots
         # Per slot, a call that ends once its current child is initialized.
         self._started_children: list[Future | None] = [None] * slots
+        # Per slot, the file its current child reads ``prepared`` from.
+        self._prepared_files: list[str | None] = [None] * slots
         self._prepared: Any = None
         self._started = False
         self._closed = False
@@ -139,7 +155,7 @@ class LocalPdfEngine:
 
     @property
     def healthy(self) -> bool:
-        """False once closed, or while a slot's last rebuild failed."""
+        """False once closed, or while a slot's last child failed to be built or initialized."""
         return not self._closed and not self._failed_rebuilds
 
     async def start(self) -> None:
@@ -396,24 +412,56 @@ class LocalPdfEngine:
         """Kill the slot's child, if any, and give the slot a new executor. Hold the slot's lock."""
         self._kill_slot(slot)
         try:
-            executor = self._new_executor()
+            prepared_file = self._write_prepared()
+            self._prepared_files[slot] = prepared_file
+            executor = self._new_executor(prepared_file)
             self._executors[slot] = executor
             # Starts the child now: its initializer runs before this call, so the
             # call ends when the child is ready for chunks.
-            self._started_children[slot] = executor.submit(os.getpid)
+            started = executor.submit(os.getpid)
         except Exception:
             self._kill_slot(slot)
-            self._failed_rebuilds.add(slot)
+            with self._health_lock:
+                self._failed_rebuilds.add(slot)
             raise
+        with self._health_lock:
+            self._started_children[slot] = started
+        # After the slot holds it: a start that already ended runs this now.
+        started.add_done_callback(functools.partial(self._child_started, slot, prepared_file))
         self._submitted[slot] = 0
-        self._failed_rebuilds.discard(slot)
         return executor
 
-    def _new_executor(self) -> ProcessPoolExecutor:
+    def _write_prepared(self) -> str:
+        """``prepared`` pickled for one child, in a file only this user can read.
+
+        Not passed through the pipe that starts the child: CPython writes it
+        there while it keeps the child's end open, so a child that dies before
+        reading it all (a full GPU, a memory kill) blocks the write for good,
+        with the slot's lock held. Pickled again for each child: torch hands a
+        shared CPU tensor's descriptor to one reader only.
+        """
+        data = ForkingPickler.dumps(self._prepared)
+        fd, path = tempfile.mkstemp(prefix=f"openrag-{self._backend.name.lower()}-prepared-")
+        with os.fdopen(fd, "wb") as file:
+            file.write(data)
+        return path
+
+    def _child_started(self, slot: int, prepared_file: str, started: Future) -> None:
+        """The slot's health from how its child's start ended; a replaced child's start changes nothing."""
+        _remove(prepared_file)
+        with self._health_lock:
+            if self._started_children[slot] is not started:
+                return
+            if started.cancelled() or started.exception() is not None:
+                self._failed_rebuilds.add(slot)
+            else:
+                self._failed_rebuilds.discard(slot)
+
+    def _new_executor(self, prepared_file: str) -> ProcessPoolExecutor:
         return ProcessPoolExecutor(
             max_workers=1,
-            initializer=self._backend.child_init,
-            initargs=(self._prepared, self._settings.memory_limit_mb, os.getpid()),
+            initializer=pdf_runtime.init_child_from_file,
+            initargs=(self._backend.child_init, prepared_file, self._settings.memory_limit_mb, os.getpid()),
             mp_context=mp.get_context("spawn"),
         )
 
@@ -422,11 +470,22 @@ class LocalPdfEngine:
         executor = self._executors[slot]
         self._executors[slot] = None
         pdf_runtime.force_kill_executor(executor, logger)
+        prepared_file = self._prepared_files[slot]
+        self._prepared_files[slot] = None
+        if prepared_file is not None:
+            _remove(prepared_file)
 
     def _kill_every_child(self) -> None:
         for slot in range(self._settings.slots):
             with self._slot_locks[slot]:
                 self._kill_slot(slot)
+
+
+def _remove(path: str) -> None:
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
 
 
 def _retrieve_outcome(child: asyncio.Future) -> None:
