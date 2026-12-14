@@ -17,7 +17,7 @@ from api.middleware.auth import (
     is_bypass_path,
     is_ui_path,
 )
-from core.auth.chainlit import CHAINLIT_TOKEN_COOKIE_NAME
+from core.auth.chainlit import CHAINLIT_IDP_LOGOUT_COOKIE_NAME, CHAINLIT_TOKEN_COOKIE_NAME
 from core.config.auth import (
     DEFAULT_API_PREFIXES,
     DEFAULT_BYPASS_PATHS,
@@ -326,6 +326,132 @@ async def test_oidc_chainlit_html_allows_valid_token_handoff_cookie(monkeypatch)
 
     assert response.status_code == 200
     svc.get_user_by_token_for_request.assert_awaited_once_with("or-user-token")
+
+
+@pytest.mark.asyncio
+async def test_oidc_chainlit_reload_after_chat_logout_goes_to_the_idp_logout(monkeypatch) -> None:
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setenv("AUTH_MODE", "oidc")
+    monkeypatch.setenv("AUTH_TOKEN", "secret")
+
+    svc = type("S", (), {})()
+    svc.is_chat_logout_pending = AsyncMock(return_value=True)
+
+    async def call_next(req):
+        return Response("chainlit")
+
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    response = await middleware.dispatch(
+        _request(
+            path="/chainlit/",
+            headers={
+                "accept": "text/html",
+                "cookie": f"{CHAINLIT_IDP_LOGOUT_COOKIE_NAME}=session-token",
+            },
+        ),
+        call_next,
+    )
+
+    assert response.status_code == 302
+    assert response.headers["location"] == "/auth/logout"
+    svc.is_chat_logout_pending.assert_awaited_once_with("session-token")
+    # Kept until /auth/logout succeeds, so a failed attempt is retried.
+    assert "set-cookie" not in response.headers
+
+
+def _handoff_service(*, pending=None, error=None, session=None):
+    from unittest.mock import AsyncMock
+
+    svc = type("S", (), {})()
+    svc.is_chat_logout_pending = AsyncMock(return_value=pending, side_effect=error)
+    svc.get_oidc_session_by_token_for_request = AsyncMock(return_value=session)
+    svc.get_user_by_token_for_request = AsyncMock(return_value=None)
+    return svc
+
+
+async def _chainlit_page(svc, cookie: str, accept: str = "text/html"):
+    async def call_next(req):
+        return Response("chainlit")
+
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    return await middleware.dispatch(
+        _request(path="/chainlit/", headers={"accept": accept, "cookie": cookie}), call_next
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_planted_chat_logout_cookie_does_not_end_a_live_session(monkeypatch) -> None:
+    """A sibling subdomain can set the hand-off cookie for the parent domain.
+    Beside the session cookie it is never followed, nor even looked up."""
+    monkeypatch.setenv("AUTH_MODE", "oidc")
+    monkeypatch.setenv("AUTH_TOKEN", "secret")
+    svc = _handoff_service(pending=True, session={"id": 1, "user_id": 7})
+
+    response = await _chainlit_page(
+        svc, f"{SESSION_COOKIE_NAME}=live-session; {CHAINLIT_IDP_LOGOUT_COOKIE_NAME}=planted"
+    )
+
+    assert response.status_code == 200
+    svc.is_chat_logout_pending.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pending", "error"),
+    [(False, None), (None, RuntimeError("db down"))],
+    ids=["unknown-value", "lookup-failure"],
+)
+async def test_a_chat_logout_cookie_naming_no_ended_session_is_not_followed(monkeypatch, pending, error) -> None:
+    monkeypatch.setenv("AUTH_MODE", "oidc")
+    monkeypatch.setenv("AUTH_TOKEN", "secret")
+    svc = _handoff_service(pending=pending, error=error)
+
+    response = await _chainlit_page(svc, f"{CHAINLIT_IDP_LOGOUT_COOKIE_NAME}=planted")
+
+    # Sent to log in, as without the cookie.
+    assert response.status_code == 302
+    assert response.headers["location"].startswith("/auth/login")
+
+
+@pytest.mark.asyncio
+async def test_chainlit_api_calls_are_never_sent_to_the_idp_logout(monkeypatch) -> None:
+    monkeypatch.setenv("AUTH_MODE", "oidc")
+    monkeypatch.setenv("AUTH_TOKEN", "secret")
+    svc = _handoff_service(pending=True)
+
+    response = await _chainlit_page(svc, f"{CHAINLIT_IDP_LOGOUT_COOKIE_NAME}=session-token", accept="application/json")
+
+    assert response.status_code == 200
+    svc.is_chat_logout_pending.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_oidc_redirected_chat_logout_reaches_the_logout_route(monkeypatch) -> None:
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setenv("AUTH_MODE", "oidc")
+    monkeypatch.setenv("AUTH_TOKEN", "secret")
+
+    svc = type("S", (), {})()
+    svc.get_oidc_session_by_token_for_request = AsyncMock(return_value=None)
+    reached = []
+
+    async def call_next(req):
+        reached.append(req.url.path)
+        return Response("logout")
+
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    response = await middleware.dispatch(
+        _request(
+            path="/auth/logout",
+            headers={"accept": "text/html", "cookie": f"{CHAINLIT_IDP_LOGOUT_COOKIE_NAME}=revoked-session"},
+        ),
+        call_next,
+    )
+
+    assert response.status_code == 200
+    assert reached == ["/auth/logout"]
 
 
 @pytest.mark.asyncio

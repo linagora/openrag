@@ -141,6 +141,19 @@ async def test_serialize_carries_the_files_own_path_on_the_document(monkeypatch,
 
 
 @pytest.mark.asyncio
+async def test_serialize_hands_a_parser_pool_the_key_of_the_object_it_reads(monkeypatch, tmp_path):
+    # extractText's local copy is on the API's node; a pool elsewhere reads the object.
+    path = tmp_path / "album.pdf"
+    path.write_bytes(b"x")
+    serializer, _ = _build_serializer(monkeypatch, PeakTrackingVLM(), vlm_semaphore=3)
+
+    await serializer.serialize(str(path), {"filename": "album.pdf"}, object_key="tmp/abc.pdf")
+
+    (document,) = serializer._dispatcher.calls
+    assert document.pooled_file(path).key == "tmp/abc.pdf"
+
+
+@pytest.mark.asyncio
 async def test_serialize_leaves_out_the_refs_of_images_it_did_not_caption(monkeypatch, tmp_path):
     """extractText returned ``![](docling_img_0)`` as if it were the document's text."""
     serializer, _ = _build_serializer(monkeypatch, None, vlm_semaphore=None)

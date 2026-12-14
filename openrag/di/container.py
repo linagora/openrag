@@ -270,7 +270,7 @@ class ServiceContainer:
                 from services.workers.superseded_upload_cleanup import watch_superseded_uploads
 
                 self._superseded_upload_cleanup = asyncio.create_task(
-                    watch_superseded_uploads(self.job_repo, self._upload_store, data_dir=self._settings.paths.data_dir),
+                    watch_superseded_uploads(self.job_repo, self._upload_store),
                     name="superseded-upload-cleanup",
                 )
             if seed_users and self._queue_sweeper_task is None:

@@ -99,9 +99,13 @@ class DocParser(DocumentParser):
                 # the sync libraries dispatch on it — so leaving "legacy.doc" here
                 # makes it reject the converted file, fall through to ``raw_bytes``
                 # (now None) and raise.
+                #
+                # ``object_key`` is the upload's: the .docx is no object of the
+                # store, and a parser pool handed both would read the .doc.
                 docx_doc = document.model_copy(
                     update={
                         "raw_bytes": None,
+                        "object_key": None,
                         "content_type": DocumentType.DOCX,
                         "source_path": docx_path,
                         "filename": f"{Path(document.filename).stem}.docx",

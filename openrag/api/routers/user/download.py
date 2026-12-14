@@ -10,7 +10,11 @@ is a 404), never the chunk's, so a copy serves its own original. The URL lives u
 browser ``?token=`` access works the same way.
 
 The bytes are streamed through the store, one range at a time when asked:
-Chainlit's audio and video players seek with ``Range`` requests.
+Chainlit's audio and video players seek with ``Range`` requests. With
+``S3_PRESIGN_DOWNLOADS``, a store that can sign a URL is read by the browser
+instead: the answer is a redirect to a URL of the object, signed for a few
+minutes with the same type and disposition headers, and the store answers the
+ranges.
 """
 
 import mimetypes
@@ -26,9 +30,9 @@ from core.ports.object_store import ByteRange, ObjectInfo, ObjectStore
 from core.utils.exceptions import ObjectNotFoundError, ObjectStoreError, ObjectStoreUnavailableError, ValidationError
 from core.utils.logging import get_logger
 from core.utils.object_keys import suffix_of
-from di.providers import get_conversion_service, get_upload_store
+from di.providers import get_config, get_conversion_service, get_upload_store
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import RedirectResponse, StreamingResponse
 from starlette.types import Receive, Scope, Send
 
 logger = get_logger()
@@ -43,6 +47,7 @@ async def download_source(
     user_partitions=Depends(current_user_or_admin_partitions_list),
     service=Depends(get_conversion_service),
     store: ObjectStore = Depends(get_upload_store),
+    config=Depends(get_config),
 ):
     """Download the source document a chunk came from, authorized by partition."""
     log = logger.bind(extract_id=extract_id)
@@ -71,7 +76,25 @@ async def download_source(
         info = await store.stat(key)
 
     filename = _save_as_name(_catalog_name(record) or PurePosixPath(key).name, info.key)
-    return await _object_response(store, info, filename, request, log)
+    media_type, disposition = _served_as(info.key, filename)
+    s3 = config.upload_store.s3
+    if s3.presign_downloads:
+        try:
+            url = await store.presign_get(
+                info.key,
+                s3.presign_ttl_seconds,
+                content_type=_declared_type(media_type),
+                content_disposition=disposition,
+            )
+        except ObjectStoreError as exc:
+            log.bind(error=str(exc)).warning("Couldn't sign a download URL; the API serves the file.")
+            url = None
+        if url:
+            # Signed for this user's request only: no cache may keep or share it.
+            return RedirectResponse(
+                url, status_code=status.HTTP_302_FOUND, headers={"Cache-Control": "private, no-store"}
+            )
+    return await _object_response(store, info, media_type, disposition, request, log)
 
 
 @contextmanager
@@ -121,10 +144,8 @@ def _save_as_name(filename: str, key: str) -> str:
 _MAX_SAVE_AS_CHARS = 255
 
 
-async def _object_response(
-    store: ObjectStore, info: ObjectInfo, filename: str, request: Request, log
-) -> "_ObjectResponse":
-    """The object, or the one range of it the request asks for, with the download headers.
+def _served_as(key: str, filename: str) -> tuple[str | None, str]:
+    """The media type and ``Content-Disposition`` the object is served with.
 
     Served inline (not as an attachment) so browser viewers can render the
     source in place: the Chainlit source preview embeds this URL in cl.Pdf /
@@ -133,21 +154,44 @@ async def _object_response(
     ``attachment`` so a crafted indexed file can't turn this same-origin route
     into a stored-XSS vector. The type comes from the suffix the file was
     stored under, the one it was parsed as (``memo`` sent as ``audio/mpeg`` is
-    an .mp3), else from its name. ``X-Content-Type-Options: nosniff`` stops the
-    browser from reading the body as another type than the one declared.
-    ``filename`` is the "Save as" name (:func:`_save_as_name`). The stream
-    is opened before the response starts: an object that can't be read is a
-    503 or a 404, not an empty ``200``.
+    an .mp3), else from its name. ``filename`` is the "Save as" name
+    (:func:`_save_as_name`).
     """
-    media_type = mimetypes.guess_type(f"x{suffix_of(info.key)}")[0] or mimetypes.guess_type(filename)[0]
+    media_type = mimetypes.guess_type(f"x{suffix_of(key)}")[0] or mimetypes.guess_type(filename)[0]
     inline_ok = bool(media_type) and (
         media_type == "application/pdf"
         or media_type.startswith(("audio/", "video/"))
         or (media_type.startswith("image/") and media_type != "image/svg+xml")
     )
+    return media_type, _content_disposition("inline" if inline_ok else "attachment", filename)
+
+
+def _declared_type(media_type: str | None) -> str:
+    """The ``Content-Type`` this route sends for ``media_type``, for a signed URL to send the same.
+
+    Starlette declares UTF-8 for a text type.
+    """
+    if media_type is None:
+        return "application/octet-stream"
+    if media_type.startswith("text/") and "charset=" not in media_type.lower():
+        return f"{media_type}; charset=utf-8"
+    return media_type
+
+
+async def _object_response(
+    store: ObjectStore, info: ObjectInfo, media_type: str | None, disposition: str, request: Request, log
+) -> "_ObjectResponse":
+    """The object, or the one range of it the request asks for, with the download headers.
+
+    ``X-Content-Type-Options: nosniff`` stops the browser from reading the body
+    as another type than the one declared; a signed URL is answered by the
+    store, without it, from the store's origin, not the app's. The stream is
+    opened before the response starts: an object that can't be read is a 503
+    or a 404, not an empty ``200``.
+    """
     headers = {
         "Accept-Ranges": "bytes",
-        "Content-Disposition": _content_disposition("inline" if inline_ok else "attachment", filename),
+        "Content-Disposition": disposition,
         "X-Content-Type-Options": "nosniff",
     }
     if info.sha256:

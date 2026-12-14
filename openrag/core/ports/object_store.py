@@ -73,13 +73,14 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Mapping
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType
 
 from core.utils.cancellation import wait_out
 from core.utils.exceptions import InvalidByteRangeError, InvalidObjectKeyError, ValidationError
 from core.utils.logging import get_logger
-from core.utils.object_keys import ORIGINALS, parse_key, validate_key
+from core.utils.object_keys import ORIGINALS, PREFIXES, parse_key, validate_key
 
 logger = get_logger()
 
@@ -106,6 +107,23 @@ class ObjectInfo:
     # starts, before the stream is read).
     sha256: str | None
     metadata: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+
+
+@dataclass(frozen=True, slots=True)
+class ListedObject:
+    """An object a listing found: what the store tells without reading it."""
+
+    key: str
+    size: int
+    # When the object was last written, timezone-aware.
+    modified: datetime
+
+
+def check_listing_prefix(prefix: str) -> str:
+    """``prefix`` if a store can list it: one of the key prefixes, else ``ValueError``."""
+    if prefix not in PREFIXES:
+        raise ValueError(f"A listing is of one key prefix: {', '.join(sorted(PREFIXES))}.")
+    return prefix
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,12 +253,40 @@ class ObjectStore(ABC):
         """
 
     @abstractmethod
-    async def presign_get(self, key: str, ttl_seconds: int) -> str | None:
+    async def presign_get(
+        self,
+        key: str,
+        ttl_seconds: int,
+        *,
+        content_type: str | None = None,
+        content_disposition: str | None = None,
+    ) -> str | None:
         """A URL that reads the object without credentials for ``ttl_seconds``.
 
         ``None`` when the store can't sign one (the filesystem), so the caller
         serves the bytes itself. ``ttl_seconds`` must be positive.
+        ``content_type`` and ``content_disposition``, when given, are the
+        headers the store answers that URL with, in place of the object's own.
         """
+
+    @abstractmethod
+    def list_objects(self, prefix: str) -> AsyncIterator[ListedObject]:
+        """Every object whose key is under ``prefix`` (``originals``, ``uploads``, ``tmp`` or ``legacy``).
+
+        In no set order. An object written or deleted while the listing runs
+        may or may not be in it. What the store keeps for itself (metadata,
+        temporary files) is never listed, nor an object whose key the port
+        refuses. Raises ``ValueError`` for another prefix.
+        """
+
+    def sources_for(self, key: str) -> list[str]:
+        """Every ``source`` a catalog row may record for the object under ``key``.
+
+        :meth:`source_for`'s first, then any locator written before this store
+        that :meth:`key_for_source` maps to the same object: whoever deletes an
+        object checks that no row records any of them.
+        """
+        return [self.source_for(key)]
 
     def source_for(self, key: str) -> str:
         """The ``source`` a catalog row records for the object under ``key``.

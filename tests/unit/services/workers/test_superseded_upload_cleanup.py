@@ -18,9 +18,11 @@ class _Repository:
         self.records = dict(records)
         self.failures = failures
         self.claims = 0
+        self.prefixes: list[str] = []
 
     async def claim_superseded_uploads(self, *, limit: int, source_prefix: str) -> list[tuple[str, str, datetime]]:
         self.claims += 1
+        self.prefixes.append(source_prefix)
         if self.failures:
             self.failures -= 1
             raise ConnectionError("database restarting")
@@ -32,9 +34,14 @@ class _Repository:
 
 
 class _Store:
+    """Names an upload by its key, as S3 does."""
+
     def __init__(self, *, hang_on: str | None = None) -> None:
         self.deleted: list[str] = []
         self.hang_on = hang_on
+
+    def source_for(self, key: str) -> str:
+        return key
 
     async def delete(self, key: str) -> None:
         if key == self.hang_on:
@@ -62,7 +69,7 @@ async def test_only_staged_uploads_and_originals_are_deleted_and_every_record_is
     repository = _Repository([("job", _KEYS[kind])])
     store = _Store()
 
-    await sweep_superseded_uploads(repository, store, data_dir=tmp_path)
+    await sweep_superseded_uploads(repository, store)
 
     assert store.deleted == ([_KEYS[kind]] if deleted else [])
     assert repository.records == {}
@@ -75,7 +82,7 @@ async def test_a_hanging_delete_keeps_its_record_and_lets_the_others_finish(monk
     repository = _Repository([("hangs", hanging), ("deletes", _KEYS["uploads"])])
     store = _Store(hang_on=hanging)
 
-    await asyncio.wait_for(sweep_superseded_uploads(repository, store, data_dir=tmp_path), timeout=5)
+    await asyncio.wait_for(sweep_superseded_uploads(repository, store), timeout=5)
 
     assert store.deleted == [_KEYS["uploads"]]
     assert repository.records == {"hangs": hanging}
@@ -87,7 +94,7 @@ async def test_the_watch_outlives_a_failed_round(monkeypatch, tmp_path):
     repository = _Repository([("job", _KEYS["uploads"])], failures=2)
     store = _Store()
 
-    watch = asyncio.create_task(watch_superseded_uploads(repository, store, data_dir=tmp_path))
+    watch = asyncio.create_task(watch_superseded_uploads(repository, store))
     try:
         for _ in range(200):
             if store.deleted:
@@ -99,3 +106,28 @@ async def test_the_watch_outlives_a_failed_round(monkeypatch, tmp_path):
     finally:
         watch.cancel()
         await asyncio.gather(watch, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_rows_are_matched_by_the_source_the_store_records(tmp_path, memory_object_store):
+    # On the filesystem a row's source is the upload's path under the data
+    # directory; on S3 (and in memory) it is the key itself. A prefix taken
+    # from DATA_DIR would make the sweep miss an S3 row naming the key.
+    from services.storage.fs_object_store import FsObjectStore
+
+    for store, prefix in (
+        (FsObjectStore(tmp_path / "data"), f"{(tmp_path / 'data').resolve()}/"),
+        (memory_object_store, ""),
+    ):
+        repository = _Repository([])
+        await sweep_superseded_uploads(repository, store)
+        assert repository.prefixes == [prefix]
+
+
+def test_a_store_whose_source_doesnt_end_with_the_key_is_refused():
+    class _Elsewhere(_Store):
+        def source_for(self, key: str) -> str:
+            return f"s3://bucket/{key}?versionId=1"
+
+    with pytest.raises(ValueError, match="doesn't end with its key"):
+        superseded_upload_cleanup.source_prefix(_Elsewhere())

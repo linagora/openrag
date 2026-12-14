@@ -23,6 +23,7 @@ from .infrastructure import (
     RayConfig,
     RDBConfig,
     ServerConfig,
+    UploadStoreConfig,
     VectorDBConfig,
     VerboseConfig,
 )
@@ -60,6 +61,7 @@ class Settings(ConfigMixin):
     server: ServerConfig = Field(default_factory=ServerConfig)
     llm_context: LLMContextConfig = Field(default_factory=LLMContextConfig)
     paths: PathsConfig = Field(default_factory=PathsConfig)
+    upload_store: UploadStoreConfig = Field(default_factory=UploadStoreConfig)
     prompts: PromptsConfig = Field(default_factory=PromptsConfig)
     loader: LoaderConfig = Field(default_factory=LoaderConfig)
     indexing_callback: IndexingCallbackConfig = Field(default_factory=IndexingCallbackConfig)

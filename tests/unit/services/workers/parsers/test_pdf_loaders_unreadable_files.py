@@ -114,7 +114,9 @@ def _pool_failing_with(cause: BaseException):
     async def fail():
         raise ray_error
 
-    return SimpleNamespace(process_pdf=SimpleNamespace(remote=lambda _path: fail()))
+    method = SimpleNamespace(remote=lambda _path, **_kwargs: fail())
+    # Marker's loader calls ``convert_pdf``, Docling's ``process_pdf``.
+    return SimpleNamespace(process_pdf=method, convert_pdf=method)
 
 
 _LOADERS = pytest.mark.parametrize(

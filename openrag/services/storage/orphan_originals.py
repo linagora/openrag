@@ -2,21 +2,20 @@
 
 Files deleted before their originals went with them, a cleanup the process
 stopped before it ended, and a failed job's ``.md`` copy with
-``SAVE_UPLOADED_FILES=false`` all leave files under ``paths.data_dir`` that
-no row references. :func:`scan_orphan_originals` lists them and, with
+``SAVE_UPLOADED_FILES=false`` all leave objects in the upload store that no
+row references. :func:`scan_orphan_originals` lists them and, with
 ``delete``, removes them.
 
 Only uploads are considered, ``.md`` copies included: every object the upload
-store wrote under ``originals/``, ``uploads/`` and ``tmp/`` (its key read back
-from the path; the store's hidden metadata and temporary files are not
-objects), and, from before the store, the regular files directly under
-``data_dir`` whose name carries the prefix every upload got
-(``1713700000000_a1b2_report.pdf``). Anything else there is never listed.
-Each is checked against the catalog by its key, as the cleaner checks it
-(:meth:`DocumentRepository.referenced_object_keys`).
-
-The scan walks the filesystem store's directory itself: another store
-(S3) needs its own listing.
+store lists under ``originals/``, ``uploads/`` and ``tmp/``
+(:meth:`ObjectStore.list_objects`; the store's hidden metadata and temporary
+files are not objects), and, from before the store, the ``legacy/`` objects
+of the files that were directly under ``data_dir`` with the prefix every
+upload got in their name (``1713700000000_a1b2_report.pdf``). Anything else
+is never listed. Each is checked against the catalog by its key, as the
+cleaner checks it (:meth:`DocumentRepository.referenced_object_keys`), and by
+every ``source`` a row may name it by (:meth:`ObjectStore.sources_for`): on
+S3, its key or the ``data_dir`` path it was copied from.
 
 Four rules keep the delete safe:
 
@@ -28,10 +27,9 @@ Four rules keep the delete safe:
   deleted while a job created before the cutoff hasn't settled. Job records
   are written best effort: one whose write failed isn't seen. A copy has no
   job: only the age spares one still running.
-* **The catalog must know this directory.** When no upload under
-  ``data_dir``, young ones included, is referenced at all, the scan most
-  likely runs with another ``DATA_DIR`` or database than the API, and nothing
-  is deleted.
+* **The catalog must know this store.** When no upload in it, young ones
+  included, is referenced at all, the scan most likely runs with another
+  ``DATA_DIR``, bucket or database than the API, and nothing is deleted.
 * **A failed check fails the scan** instead of reporting files as
   unreferenced. :class:`OriginalsCleaner` checks each file again just before
   deleting it, and a failure there fails the scan too. Only the files
@@ -46,17 +44,18 @@ import math
 import os
 import re
 import time
-from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
-from stat import S_ISREG
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 
-from core.utils.object_keys import ORIGINALS, TMP, UPLOADS, key_for_path
+from core.ports.object_store import ListedObject, ObjectStore
+from core.utils.object_keys import LEGACY, ORIGINALS, TMP, UPLOADS, parse_key
 from services.storage.fs_object_store import FsObjectStore
 from services.storage.originals import DEFAULT_BATCH_SIZE, OriginalsCleaner, parsed_from_key
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
     from core.ports.document_repo import DocumentRepository
     from core.ports.job_repo import JobRepository
 
@@ -70,7 +69,7 @@ JOB_AFTER_UPLOAD = timedelta(minutes=10)
 
 
 class OrphanScanRefused(RuntimeError):
-    """``delete`` was asked where the catalog doesn't seem to know ``data_dir``."""
+    """``delete`` was asked where the catalog doesn't seem to know the store."""
 
 
 def validate_min_age(min_age_seconds: float) -> None:
@@ -80,7 +79,7 @@ def validate_min_age(min_age_seconds: float) -> None:
 
 async def scan_orphan_originals(
     document_repo: DocumentRepository,
-    data_dir: str | os.PathLike[str],
+    store: ObjectStore | str | os.PathLike[str],
     *,
     min_age_seconds: float,
     delete: bool = False,
@@ -90,44 +89,58 @@ async def scan_orphan_originals(
 ) -> AsyncIterator[dict[str, Any]]:
     """Yield one ``orphan`` event per unreferenced upload, then a ``summary``.
 
-    With ``delete`` (which needs ``job_repo``), the orphans listed are deleted
-    once the scan is complete. Raises :class:`OrphanScanRefused` instead when
-    no upload is referenced or a job old enough to own one hasn't settled, and
-    lets a failed catalog check propagate.
+    ``store`` is the upload store; a directory stands for the filesystem
+    store over it. With ``delete`` (which needs ``job_repo``), the orphans
+    listed are deleted once the scan is complete. Raises
+    :class:`OrphanScanRefused` instead when no upload is referenced or a job
+    old enough to own one hasn't settled, and lets a failed catalog check or
+    listing propagate.
     """
     validate_min_age(min_age_seconds)
     if delete and job_repo is None:
         raise ValueError("Deleting orphans needs the job repository, to spare the uploads of unsettled jobs")
-    root = Path(data_dir).resolve()
+    if not isinstance(store, ObjectStore):
+        store = FsObjectStore(store)
+    location = _location(store)
+    root = getattr(getattr(store, "inner", store), "root", None)
+    if root is not None and not await asyncio.to_thread(os.path.isdir, root):
+        # Most likely another DATA_DIR than the API's (a relative one resolved
+        # elsewhere): an error, not a scan that finds nothing.
+        raise FileNotFoundError(f"{root} is not a directory: run this with the API's DATA_DIR.")
     cutoff = (time.time() if now is None else now) - min_age_seconds
-    uploads, young = await asyncio.to_thread(_uploads_by_age, root, cutoff)
-    store = FsObjectStore(root)
+    uploads, young = await _uploads_by_age(store, cutoff)
 
     orphans: list[str] = []
     orphan_bytes = 0
     referenced_count = 0
     for start in range(0, len(uploads), batch_size):
         batch = uploads[start : start + batch_size]
-        sources = [str(path) for path, _ in batch]
-        referenced = await _referenced(document_repo, store, [_key(source, root) for source in sources])
-        for (_, stat), source in zip(batch, sources, strict=True):
-            if _key(source, root) in referenced:
+        referenced = await _referenced(document_repo, store, [listed.key for listed in batch])
+        for listed in batch:
+            if listed.key in referenced:
                 referenced_count += 1
                 continue
-            orphans.append(source)
-            orphan_bytes += stat.st_size
+            orphans.append(listed.key)
+            orphan_bytes += listed.size
             yield {
                 "type": "orphan",
-                "path": source,
-                "bytes": stat.st_size,
-                "modified": datetime.fromtimestamp(stat.st_mtime, UTC).isoformat(),
+                # The source a row would name it by: on the filesystem, its path.
+                "path": store.source_for(listed.key),
+                "key": listed.key,
+                "bytes": listed.size,
+                "modified": listed.modified.astimezone(UTC).isoformat(),
             }
 
     deleted: int | None = None
     if delete:
-        if orphans and referenced_count == 0 and not await _any_referenced(document_repo, store, young, batch_size):
+        young_keys = [listed.key for listed in young]
+        if (
+            orphans
+            and referenced_count == 0
+            and not await _any_referenced(document_repo, store, young_keys, batch_size)
+        ):
             raise OrphanScanRefused(
-                f"No upload under {root} is referenced by the catalog, so DATA_DIR or the database "
+                f"No upload in {location} is referenced by the catalog, so the upload store or the database "
                 "probably differ from the API's. Run this where the API runs. Nothing was deleted."
             )
         if orphans:
@@ -140,13 +153,15 @@ async def scan_orphan_originals(
                     "they have."
                 )
         await OriginalsCleaner(document_repo, store, batch_size=batch_size).delete_unreferenced(
-            [_key(source, root) for source in orphans], with_sidecars=False, strict=True
+            orphans, with_sidecars=False, strict=True
         )
-        deleted = await asyncio.to_thread(lambda: sum(not Path(source).exists() for source in orphans))
+        deleted = 0
+        for key in orphans:
+            deleted += not await store.exists(key)
 
     yield {
         "type": "summary",
-        "data_dir": str(root),
+        "store": location,
         "uploads": len(uploads) + len(young),
         "young": len(young),
         "referenced": referenced_count,
@@ -156,78 +171,48 @@ async def scan_orphan_originals(
     }
 
 
-def _uploads_by_age(root: Path, cutoff: float) -> tuple[list[tuple[Path, os.stat_result]], list[str]]:
-    """The uploads under ``root`` modified before ``cutoff``, and the younger ones."""
-    aged: list[tuple[Path, os.stat_result]] = []
-    young: list[str] = []
-
-    def sort(path: str, stat: os.stat_result) -> None:
-        if stat.st_mtime > cutoff:
-            young.append(path)
-        else:
-            aged.append((Path(path), stat))
-
-    # Stored before the object store: directly under root, named like an upload.
-    with os.scandir(root) as entries:
-        for entry in entries:
-            # A name no key can carry (a backslash, a control character) is skipped.
-            if (
-                UPLOAD_NAME.match(entry.name)
-                and entry.is_file(follow_symlinks=False)
-                and key_for_path(entry.path, root) is not None
-            ):
-                if (stat := _lstat(entry.path)) is not None:
-                    sort(entry.path, stat)
-    # Stored by the object store: every key under its prefixes. A symlinked
-    # prefix or directory is not followed.
-    for prefix in (ORIGINALS, UPLOADS, TMP):
-        top = root / prefix
-        if top.is_symlink() or not top.is_dir():
-            continue
-        for directory, subdirectories, names in os.walk(top):
-            subdirectories[:] = [name for name in subdirectories if not name.startswith(".")]
-            for name in names:
-                path = os.path.join(directory, name)
-                # Hidden names are the store's metadata and temporary files.
-                if name.startswith(".") or key_for_path(path, root) is None:
-                    continue
-                stat = _lstat(path)
-                if stat is not None and S_ISREG(stat.st_mode):
-                    sort(path, stat)
-    aged.sort(key=lambda item: item[0])
+async def _uploads_by_age(store: ObjectStore, cutoff: float) -> tuple[list[ListedObject], list[ListedObject]]:
+    """The uploads in ``store`` written before ``cutoff``, and the younger ones."""
+    aged: list[ListedObject] = []
+    young: list[ListedObject] = []
+    for prefix in (LEGACY, ORIGINALS, UPLOADS, TMP):
+        async for listed in store.list_objects(prefix):
+            if prefix == LEGACY and not _named_like_an_upload(listed.key):
+                continue
+            (young if listed.modified.timestamp() > cutoff else aged).append(listed)
+    aged.sort(key=lambda listed: PurePosixPath(store.source_for(listed.key)))
     return aged, young
 
 
-def _lstat(path: str) -> os.stat_result | None:
-    """``os.lstat``, or ``None`` for a file deleted since it was listed: the store deletes as the scan runs."""
-    try:
-        return os.lstat(path)
-    except FileNotFoundError:
-        return None
+def _named_like_an_upload(key: str) -> bool:
+    """A ``legacy/`` object of a file that was directly under ``data_dir``, named like an upload."""
+    name = parse_key(key).relative_path or ""
+    return "/" not in name and UPLOAD_NAME.match(name) is not None
 
 
-def _key(path: str, root: Path) -> str:
-    """The key of a file the scan listed: it lists only files a key names."""
-    key = key_for_path(path, root)
-    assert key is not None, path
-    return key
+def _location(store: ObjectStore) -> str:
+    """Where the store keeps its objects, for the summary and the refusal."""
+    inner = getattr(store, "inner", store)
+    if (root := getattr(inner, "root", None)) is not None:
+        return str(root)
+    if (bucket := getattr(inner, "bucket", None)) is not None:
+        return f"s3://{bucket}"
+    return type(inner).__name__
 
 
-async def _referenced(document_repo: DocumentRepository, store: FsObjectStore, keys: list[str]) -> set[str]:
+async def _referenced(document_repo: DocumentRepository, store: ObjectStore, keys: list[str]) -> set[str]:
     """The ``keys`` a row names, and the ``.md`` copies of an upload a row names."""
     parsed_from = {key: origin for key in keys if (origin := parsed_from_key(key))}
     checked = dict.fromkeys([*keys, *parsed_from.values()])
-    named = await document_repo.referenced_object_keys({key: store.source_for(key) for key in checked})
+    named = await document_repo.referenced_object_keys({key: store.sources_for(key) for key in checked})
     return {key for key in keys if key in named or parsed_from.get(key) in named}
 
 
 async def _any_referenced(
-    document_repo: DocumentRepository, store: FsObjectStore, sources: list[str], batch_size: int
+    document_repo: DocumentRepository, store: ObjectStore, keys: list[str], batch_size: int
 ) -> bool:
-    for start in range(0, len(sources), batch_size):
-        batch = sources[start : start + batch_size]
-        keys = [key for source in batch if (key := store.key_for_source(source))]
-        if await _referenced(document_repo, store, keys):
+    for start in range(0, len(keys), batch_size):
+        if await _referenced(document_repo, store, keys[start : start + batch_size]):
             return True
     return False
 

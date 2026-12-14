@@ -13,12 +13,16 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
+    from core.models.document import PooledFile
     from docling_core.types.doc.document import DoclingDocument
 
 
 class MarkerConversion(Protocol):
-    async def convert(self, file_path: str, *, extract_images: bool = True) -> tuple[str, dict[str, Any]]:
+    async def convert(self, file_path: PooledFile | str, *, extract_images: bool = True) -> tuple[str, dict[str, Any]]:
         """Marker's markdown of the PDF at *file_path*, and its images by key.
+
+        A ``PooledFile`` with a key is read from the store where the conversion
+        runs, which may be another node.
 
         ``extract_images`` False extracts none, for a file whose images nothing
         will caption (#1533). An image is PNG bytes, or a decoded image from a
@@ -43,8 +47,11 @@ class DoclingResult(Protocol):
 
 
 class DoclingConversion(Protocol):
-    async def convert(self, file_path: str) -> list[DoclingResult]:
+    async def convert(self, file_path: PooledFile | str) -> list[DoclingResult]:
         """Docling's conversion of the PDF at *file_path*, up to ``pdf_page_cap()`` pages.
+
+        A ``PooledFile`` with a key is read from the store where the conversion
+        runs, which may be another node.
 
         One result per page chunk, in page order, the chunks' pages not
         overlapping. A conversion that does not split the file returns one.
