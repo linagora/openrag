@@ -77,8 +77,6 @@ def _as_user_conflict(exc: asyncpg.UniqueViolationError) -> ConflictError:
     return ConflictError("This user conflicts with an existing one.", code="USER_CONFLICT")
 
 
-#: Serialises :meth:`PgUserRepository.ensure_seed_users` across API replicas
-#: booting together. Transaction-scoped: released on commit or rollback.
 class SlotReleaseBusyError(Exception):
     """A slot release that may not wait found one of its locks held (``skip_locked``).
 
@@ -90,6 +88,8 @@ class SlotReleaseBusyError(Exception):
     """
 
 
+#: Serialises :meth:`PgUserRepository.ensure_seed_users` across API replicas
+#: booting together. Transaction-scoped: released on commit or rollback.
 _SEED_USERS_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtext('users.seed_users'))"
 
 
@@ -564,6 +564,11 @@ class PgUserRepository(UserRepository):
                       AND NOT EXISTS (SELECT 1 FROM file_quota_reservations own WHERE own.id = j.id)
                       AND NOT EXISTS (
                           SELECT 1 FROM files f WHERE f.partition_name = j.partition AND f.file_id = j.file_id
+                      )
+                      -- A job the claim would take: not one of a partition
+                      -- deleted since (an orphan), which no worker will run.
+                      AND EXISTS (
+                          SELECT 1 FROM partitions p WHERE p.partition = j.partition AND p.created_at <= j.created_at
                       )
                     ORDER BY j.created_at DESC, j.id DESC LIMIT 1 FOR UPDATE OF j{" NOWAIT" if skip_locked else ""}
                     """,

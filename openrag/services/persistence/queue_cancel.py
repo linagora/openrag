@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 async def cancel_queue_jobs_on(
     connection: asyncpg.Connection, *, partition: str, file_id: str | None = None, reason: str = "deleted"
 ) -> int:
-    """End the queued jobs ``CANCELLED`` and ask the running ones to stop; return how many.
+    """End the queued jobs ``CANCELLED`` and ask the running ones to stop; return how many it did.
 
     Each queued job ends as a single cancel ends one: its fence, quota slot and
     content claim released, its callback dropped, its earlier attempt's error
@@ -116,7 +116,9 @@ async def cancel_queue_jobs_on(
                 [job_id for job_id, _ in keyed],
                 [key for _, key in keyed],
             )
-    return len(running) + len(ids)
+    # The jobs this call ended or asked to stop: a running job asked before
+    # (a repeated delete) isn't counted again.
+    return len(asked) + len(ids)
 
 
 async def lock_delete_users_on(connection: asyncpg.Connection, *, partition: str, file_id: str | None = None) -> None:
