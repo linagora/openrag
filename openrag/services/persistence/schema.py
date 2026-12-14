@@ -436,6 +436,10 @@ jobs = Table(
     Column("lease_expires_at", DateTime(timezone=True)),
     Column("heartbeat_at", DateTime(timezone=True)),
     Column("cancel_requested", Boolean, server_default=text("false"), nullable=False),
+    # The code a requested cancel ends the job with (``cancelled``, or
+    # ``deleted`` for a delete's): a delete removes the catalog row that would
+    # otherwise tell the job's end it was deleted.
+    Column("cancel_reason", Text),
     Column("available_at", DateTime(timezone=True), server_default=text("now()"), nullable=False),
     Column("priority", SmallInteger, server_default=text("0"), nullable=False),
     Column("superseded_by", Text),

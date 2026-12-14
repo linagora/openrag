@@ -1786,3 +1786,120 @@ async def test_the_upload_cleanup_moves_past_records_whose_key_is_busy(postgres_
 
     assert first == []
     assert [job_id for job_id, _, _ in second] == ["free"]
+
+
+# --- Why a running job was asked to stop, whichever way it ends ------------------
+
+
+async def _end_by(store, job: IndexationJob, way: str):
+    """End a claimed attempt one of the five ways a running job ends."""
+    if way == "complete":
+        return await store.job_repo.settle_job(
+            job_id=job.id, attempt=job.attempt, owner=job.lease_owner, status=DocumentStatus.COMPLETED
+        )
+    if way == "cancelled-settle":
+        return await store.job_repo.settle_job(
+            job_id=job.id, attempt=job.attempt, owner=job.lease_owner, status=DocumentStatus.CANCELLED
+        )
+    if way == "fail":
+        return await _fail(store, job, ValueError("broken file"))
+    if way == "give-back":
+        return await store.job_repo.give_back_job(job_id=job.id, attempt=job.attempt, owner=job.lease_owner)
+    await _expire(store, job.id)
+    return await _sweep(store)
+
+
+_ENDS = ["complete", "cancelled-settle", "fail", "give-back", "reclaim"]
+
+
+@pytest.mark.parametrize("way", _ENDS)
+async def test_a_committed_job_whose_file_is_deleted_ends_deleted_whichever_way_it_ends(
+    postgres_store, submission, way
+):
+    """D20: the delete removed the row the job committed; only the job's row still says why it was asked to stop."""
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    assert await _commit(postgres_store, running)
+    assert await postgres_store.document_repo.remove_file_from_partition(job.file_id, PARTITION)
+
+    await _end_by(postgres_store, running, way)
+
+    row = await _row(postgres_store, job.id)
+    assert (row["status"], row["error_code"]) == ("CANCELLED", "deleted")
+
+
+@pytest.mark.parametrize("way", _ENDS[1:])
+async def test_a_job_a_delete_stops_before_its_commit_ends_deleted(postgres_store, submission, way):
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    assert await postgres_store.job_repo.cancel_file_jobs(PARTITION, job.file_id) == 1
+
+    await _end_by(postgres_store, running, way)
+
+    row = await _row(postgres_store, job.id)
+    assert (row["status"], row["error_code"]) == ("CANCELLED", "deleted")
+
+
+@pytest.mark.parametrize("deleted_after", [False, True], ids=["cancel-only", "then-deleted"])
+async def test_a_users_cancel_of_a_running_job_ends_cancelled_unless_its_file_is_deleted(
+    postgres_store, submission, deleted_after
+):
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    assert await postgres_store.job_repo.cancel_job(job.id) == "requested"
+    assert await postgres_store.pool.fetchval("SELECT cancel_reason FROM jobs WHERE id = $1", job.id) == "cancelled"
+    if deleted_after:
+        await postgres_store.job_repo.cancel_file_jobs(PARTITION, job.file_id)
+
+    await _fail(postgres_store, running, ValueError("broken file"))
+
+    expected = "deleted" if deleted_after else "cancelled"
+    assert (await _row(postgres_store, job.id))["error_code"] == expected
+
+
+async def test_a_requeue_after_the_commit_clears_the_reason_with_the_request(postgres_store, submission):
+    """A cancel after the commit is a no-op (I6): neither the request nor its reason outlives it."""
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    assert await _commit(postgres_store, running)
+    await postgres_store.job_repo.cancel_file_jobs(PARTITION, job.file_id)
+
+    assert await postgres_store.job_repo.give_back_job(job_id=job.id, attempt=running.attempt, owner="worker-a")
+
+    row = await postgres_store.pool.fetchrow(
+        "SELECT status, cancel_requested, cancel_reason FROM jobs WHERE id = $1", job.id
+    )
+    assert tuple(row) == ("QUEUED", False, None)
+
+
+@pytest.mark.parametrize("asked_by", ["cancel", "delete", "nobody"])
+async def test_the_reclaim_of_a_job_it_ends_records_its_upload_for_cleanup(postgres_store, submission, asked_by):
+    """Its worker, which would have settled the upload, is gone: a cancel, a delete, or a poisoning crash."""
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    if asked_by == "cancel":
+        assert await postgres_store.job_repo.cancel_job(job.id) == "requested"
+    elif asked_by == "delete":
+        await postgres_store.job_repo.cancel_file_jobs(PARTITION, job.file_id)
+    else:
+        # The solo run's last crash: the reclaim poisons it.
+        await postgres_store.pool.execute(
+            "UPDATE jobs SET run_alone = true, failures = max_attempts - 1 WHERE id = $1", job.id
+        )
+
+    await _expire(postgres_store, job.id)
+    await _sweep(postgres_store)
+
+    assert (await _row(postgres_store, job.id))["status"] in ("CANCELLED", "FAILED")
+    assert await _upload_cleanups(postgres_store) == {job.id: job.object_key}
+
+
+async def test_the_reclaim_of_a_job_it_requeues_records_no_upload(postgres_store, submission):
+    job = await _enqueue(postgres_store, submission)
+    await _claim(postgres_store)
+
+    await _expire(postgres_store, job.id)
+    await _sweep(postgres_store)
+
+    assert (await _row(postgres_store, job.id))["status"] == "QUEUED"
+    assert await _upload_cleanups(postgres_store) == {}

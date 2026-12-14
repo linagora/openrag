@@ -1126,6 +1126,16 @@ class PgJobRepository(JobRepository):
             )
         )
 
+    @staticmethod
+    async def _requested_cancel_code(connection: asyncpg.Connection, job_id: str) -> str:
+        """The code a job asked to stop ends with: its requester's, ``deleted`` for a delete.
+
+        Stored with the request: once a delete removed the catalog row the job
+        committed, nothing else tells its end from a user's cancel. A job asked
+        before the column existed ends ``cancelled``.
+        """
+        return await connection.fetchval("SELECT cancel_reason FROM jobs WHERE id = $1", job_id) or CANCELLED_CODE
+
     async def _deleted_under(
         self, connection: asyncpg.Connection, located: asyncpg.Record, job_id: str, attempt: int, owner: str
     ) -> bool:
@@ -1226,7 +1236,7 @@ class PgJobRepository(JobRepository):
             located = await self._lock_queue_file(connection, job_id)
             if located is None:
                 return "stale"
-            code = None if completed else CANCELLED_CODE
+            code = None if completed else await self._requested_cancel_code(connection, job_id)
             if completed and await self._deleted_under(connection, located, job_id, attempt, owner):
                 # D20: the file this job committed is being, or was, deleted.
                 # A success callback would announce a file that is gone.
@@ -1286,7 +1296,7 @@ class PgJobRepository(JobRepository):
                 return "stale"
             row = await connection.fetchrow(
                 """
-                SELECT failures, max_attempts, first_failed_at, run_alone, cancel_requested,
+                SELECT failures, max_attempts, first_failed_at, run_alone, cancel_requested, cancel_reason,
                        clock_timestamp() AS now
                   FROM jobs
                  WHERE id = $1 AND attempt = $2 AND lease_owner = $3 AND status = 'SERIALIZING'
@@ -1339,8 +1349,9 @@ class PgJobRepository(JobRepository):
                 return "requeued"
             if row["cancel_requested"]:
                 # Cancel before commit wins (I6): a lost fence, or any failure
-                # once a cancel was asked, ends the job CANCELLED, uncharged.
-                await end(DocumentStatus.CANCELLED, CANCELLED_CODE, charge=False)
+                # once a cancel was asked, ends the job CANCELLED, uncharged,
+                # for the reason it was asked.
+                await end(DocumentStatus.CANCELLED, row["cancel_reason"] or CANCELLED_CODE, charge=False)
                 return "cancelled"
 
             failures: int = row["failures"]
@@ -1425,7 +1436,8 @@ class PgJobRepository(JobRepository):
                    failures = failures + $5::integer, first_failed_at = $6, run_alone = $7,
                    available_at = $8, lease_owner = NULL, lease_expires_at = NULL, heartbeat_at = NULL,
                    completed_at = NULL, updated_at = clock_timestamp(),
-                   cancel_requested = cancel_requested AND NOT $9::boolean
+                   cancel_requested = cancel_requested AND NOT $9::boolean,
+                   cancel_reason = CASE WHEN $9::boolean THEN NULL ELSE cancel_reason END
              WHERE id = $1
             """,
             job_id,
@@ -1446,7 +1458,7 @@ class PgJobRepository(JobRepository):
                 return False
             row = await connection.fetchrow(
                 """
-                SELECT cancel_requested, first_failed_at, run_alone, error, error_reason, error_code,
+                SELECT cancel_requested, cancel_reason, first_failed_at, run_alone, error, error_reason, error_code,
                        clock_timestamp() AS now
                   FROM jobs
                  WHERE id = $1 AND attempt = $2 AND lease_owner = $3 AND status = 'SERIALIZING'
@@ -1470,7 +1482,7 @@ class PgJobRepository(JobRepository):
                     status=DocumentStatus.CANCELLED,
                     error=None,
                     error_reason=None,
-                    error_code=DELETED_CODE if deleted else CANCELLED_CODE,
+                    error_code=DELETED_CODE if deleted else row["cancel_reason"] or CANCELLED_CODE,
                     charge=False,
                     token_guard=(attempt, owner),
                 )
@@ -1617,9 +1629,14 @@ class PgJobRepository(JobRepository):
                 await self._cancel_queued(connection, job_id, CANCELLED_CODE)
                 return "cancelled"
             if not row["cancel_requested"]:
+                # A delete's request asked before keeps its reason: the file is gone.
                 await connection.execute(
-                    "UPDATE jobs SET cancel_requested = true, updated_at = clock_timestamp() WHERE id = $1",
+                    """
+                    UPDATE jobs SET cancel_requested = true, cancel_reason = $2, updated_at = clock_timestamp()
+                     WHERE id = $1
+                    """,
                     job_id,
+                    CANCELLED_CODE,
                 )
             return "requested"
 
@@ -1944,8 +1961,8 @@ class PgJobRepository(JobRepository):
                 return None
         row = await connection.fetchrow(
             """
-            SELECT id, failures, max_attempts, run_alone, cancel_requested, first_failed_at,
-                   error, error_reason, error_code, clock_timestamp() AS now
+            SELECT id, failures, max_attempts, run_alone, cancel_requested, cancel_reason, first_failed_at,
+                   object_key, error, error_reason, error_code, clock_timestamp() AS now
               FROM jobs
              WHERE id = $1 AND status = 'SERIALIZING' AND lease_expires_at < clock_timestamp()
                FOR UPDATE SKIP LOCKED
@@ -1967,6 +1984,19 @@ class PgJobRepository(JobRepository):
                 token_guard=None,
                 skip_locked=True,
             )
+            if row["object_key"] is not None:
+                # Its worker, which settles the upload once the job ends, is
+                # gone: the cleanup removes it once nothing uses it, as for a
+                # cancelled queued job. Without the key's lock, as a delete's
+                # cancel records them: the cleanup takes it and reads again.
+                await connection.execute(
+                    """
+                    INSERT INTO queue_superseded_uploads (job_id, object_key) VALUES ($1, $2)
+                    ON CONFLICT (job_id) DO NOTHING
+                    """,
+                    row["id"],
+                    row["object_key"],
+                )
 
         if not partition_gone and await self._committed_by(
             connection, candidate["partition"], candidate["file_id"], row["id"]
@@ -2001,7 +2031,7 @@ class PgJobRepository(JobRepository):
             )
             return "committed"
         if row["cancel_requested"]:
-            await end(DocumentStatus.CANCELLED, CANCELLED_CODE, charge=False)
+            await end(DocumentStatus.CANCELLED, row["cancel_reason"] or CANCELLED_CODE, charge=False)
             return "cancelled"
         if partition_gone:
             await end(DocumentStatus.CANCELLED, DELETED_CODE, charge=False)

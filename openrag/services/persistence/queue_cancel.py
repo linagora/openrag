@@ -54,14 +54,25 @@ async def cancel_queue_jobs_on(
     await lock_delete_users_on(connection, partition=partition, file_id=file_id)
     # The running jobs' rows by id, the order a heartbeat locks a worker's in.
     running = await connection.fetch(
-        f"SELECT id, cancel_requested FROM jobs WHERE {scope} AND status = 'SERIALIZING' ORDER BY id FOR UPDATE",
+        f"""
+        SELECT id, cancel_requested, cancel_reason FROM jobs
+         WHERE {scope} AND status = 'SERIALIZING' ORDER BY id FOR UPDATE
+        """,
         *args,
     )
     asked = [row["id"] for row in running if not row["cancel_requested"]]
-    if asked:
+    # The reason goes with the request, over a user's cancel asked before:
+    # once the catalog row is gone, whichever way the job ends (its settle, a
+    # failure, a give-back, the sweeper's reclaim) only the row tells why.
+    told = [row["id"] for row in running if not row["cancel_requested"] or row["cancel_reason"] != reason]
+    if told:
         await connection.execute(
-            "UPDATE jobs SET cancel_requested = true, updated_at = clock_timestamp() WHERE id = ANY($1::text[])",
-            asked,
+            """
+            UPDATE jobs SET cancel_requested = true, cancel_reason = $2, updated_at = clock_timestamp()
+             WHERE id = ANY($1::text[])
+            """,
+            told,
+            reason,
         )
     reason_arg = f"${len(args) + 1}::text"
     ended = await connection.fetch(
