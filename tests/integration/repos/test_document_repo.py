@@ -380,3 +380,60 @@ async def test_a_statement_the_catalog_refuses_is_raised_as_it_is_and_writes_not
     assert raised.value.sqlstate.startswith("22")
     assert await repo.get_indexation_config("f1", partition) is None
     assert await repo.add_file_to_partition(file_id="f1", partition=partition, file_metadata={})
+
+
+async def test_a_file_id_committed_after_the_check_refuses_the_insert_and_leaves_the_quota_alone(postgres_store):
+    import asyncio
+
+    partition = await _seed_partition(postgres_store)
+    repo = postgres_store.document_repo
+    pool = repo.pool
+    await pool.execute(
+        "INSERT INTO users (id, display_name, is_admin, file_count, created_at) VALUES (7, 'x', FALSE, 0, NOW())"
+    )
+    await pool.execute("INSERT INTO file_quota_reservations (id, user_id) VALUES ('r1', 7)")
+    # Another writer inserts the row and holds its transaction open: the check
+    # below misses it, and the INSERT waits for that writer to commit.
+    other = await pool.acquire()
+    try:
+        writing = other.transaction()
+        await writing.start()
+        await other.execute(
+            "INSERT INTO files (file_id, partition_name, file_metadata) VALUES ('f1', $1, $2::json)",
+            partition,
+            {"title": "first"},
+        )
+        adding = asyncio.ensure_future(
+            repo.add_file_to_partition(
+                file_id="f1",
+                partition=partition,
+                file_metadata={"title": "second"},
+                user_id=7,
+                quota_reservation_id="r1",
+                require_existing_partition=True,
+            )
+        )
+        await asyncio.sleep(0.3)
+        assert not adding.done()
+        await writing.commit()
+    finally:
+        await pool.release(other)
+
+    assert await adding is False
+    assert (await repo.get_file_metadata("f1", partition))["title"] == "first"
+    assert await pool.fetchval("SELECT file_count FROM users WHERE id = 7") == 0
+    assert await pool.fetchval("SELECT count(*) FROM file_quota_reservations WHERE id = 'r1'") == 1
+
+
+async def test_a_content_hash_another_file_holds_still_raises(postgres_store):
+    import asyncpg
+
+    partition = await _seed_partition(postgres_store)
+    repo = postgres_store.document_repo
+    sha = "a" * 64
+    assert await repo.add_file_to_partition(file_id="f1", partition=partition, file_metadata={}, content_sha256=sha)
+
+    with pytest.raises(asyncpg.UniqueViolationError) as raised:
+        await repo.add_file_to_partition(file_id="f2", partition=partition, file_metadata={}, content_sha256=sha)
+
+    assert raised.value.constraint_name == "uix_files_partition_content_sha256"
