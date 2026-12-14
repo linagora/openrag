@@ -238,6 +238,7 @@ OBJECT_STORE_METHOD_VALUES: tuple[str, ...] = (
     "delete_many",
     "copy",
     "presign_get",
+    "list_objects",
 )
 
 #: ``aborted``: the caller's stream raised (a client that went away, the size

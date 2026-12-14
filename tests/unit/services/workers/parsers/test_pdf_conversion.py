@@ -120,7 +120,11 @@ def _recording_call(monkeypatch, module, outcome):
 def _adapter(cls, **loader_settings):
     adapter = cls.__new__(cls)
     adapter.config = SimpleNamespace(loader=SimpleNamespace(**loader_settings))
-    adapter._pool = lambda: SimpleNamespace(process_pdf=SimpleNamespace(remote=lambda path: f"ref:{path}"))
+    # Marker asks ``convert_pdf``, Docling ``process_pdf``.
+    adapter._pool = lambda: SimpleNamespace(
+        convert_pdf=SimpleNamespace(remote=lambda path, **_kwargs: f"ref:{path}"),
+        process_pdf=SimpleNamespace(remote=lambda path: f"ref:{path}"),
+    )
     return adapter
 
 

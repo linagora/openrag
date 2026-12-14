@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from collections.abc import Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from pathlib import Path
@@ -25,8 +26,8 @@ from core.indexing.parsers.document_parser import BasePooledParser
 from core.indexing.parsers.progress import report_parser_substage
 from core.indexing.pdf_integrity import pdfium_page_count
 from core.indexing.pdf_page_cap import pdf_page_cap
-from core.models.document import Document, DocumentType, ImageBlock, ProcessedDocument, TextBlock
-from core.utils.exceptions import InvalidDocumentError
+from core.models.document import Document, DocumentType, ImageBlock, PooledFile, ProcessedDocument, TextBlock
+from core.utils.exceptions import ChunkTimeoutError, InvalidDocumentError
 from core.utils.logging import get_logger
 from docling.datamodel.document import ConversionResult
 from docling.datamodel.settings import DEFAULT_PAGE_RANGE
@@ -57,6 +58,7 @@ from pydantic import PrivateAttr
 from ..ray_utils import call_ray_actor_with_timeout, find_cause, retry_with_backoff
 from .docling_runtime import build_converter
 from .pdf_conversion import DoclingConversion, DoclingResult
+from .pooled_input import local_path, pool_actor_name
 
 logger = get_logger()
 
@@ -311,21 +313,69 @@ def _page_markdown(
     return (index or _PageIndex(document)).markdown(page_no, refs)
 
 
+class DoclingDocumentTimeout(ChunkTimeoutError):
+    """Docling stopped a conversion at its own document bound: the job's ``parse_timeout``.
+
+    Not retried: the same file stops at the same bound again, and a retry
+    started that late would be cut off by the bounds wrapping it, leaving its
+    thread converting.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        # Read through Ray's wrapper, whose ``str`` is the remote traceback.
+        self.message = message
+
+
+def _convert_within_bound(
+    converter, file_path: str, page_range: tuple[int, int], document_timeout: float | None, name: str
+) -> ConversionResult:
+    """Convert the file, failing when Docling stopped at ``document_timeout``.
+
+    Docling ends a conversion that goes over its bound by dropping the pages it
+    has not reached, with no error: indexing the result would store a truncated
+    document as the whole one. Its status doesn't tell: Docling computes it from
+    the pages kept, so a stopped conversion is a ``SUCCESS``. The last page asked
+    for does: it is missing only when the conversion stopped before it, or could
+    not read it.
+    """
+    start = time.monotonic()
+    result = converter.convert(file_path, page_range=page_range)
+    if document_timeout is None or time.monotonic() - start < document_timeout:
+        return result
+    last_page = min(page_range[1], result.input.page_count)
+    # Docling numbers its pages from 0.
+    if any(page.page_no + 1 == last_page for page in result.pages):
+        return result
+    raise DoclingDocumentTimeout(
+        f"Docling stopped converting {name} after its {document_timeout:.0f}s document bound "
+        f"({len(result.pages)} pages done); raise docling_timeout and parse_timeout to allow a longer conversion"
+    )
+
+
 @ray.remote
 class DoclingWorker:
     def __init__(self):
-        self.converter = build_converter()
+        self.document_timeout = load_config().loader.docling_document_timeout
+        self.converter = build_converter(self.document_timeout)
 
-    async def convert(self, file_path: str, page_range: tuple[int, int] | None = None) -> ConversionResult:
+    async def convert(self, file: PooledFile | str, page_range: tuple[int, int] | None = None) -> ConversionResult:
         """Convert the PDF, only pages ``page_range`` (1-based, inclusive) when given.
 
-        ``page_range`` is optional so a pool from the previous release, which
-        does not pass it, can still call a worker it created.
+        Read from the store on this actor's node, from the upload's key when
+        ``file`` carries one.
         """
-        with torch.no_grad():
-            return await asyncio.to_thread(
-                self.converter.convert, str(file_path), page_range=page_range or DEFAULT_PAGE_RANGE
-            )
+        async with local_path(file) as file_path:
+            with torch.no_grad():
+                return await asyncio.to_thread(
+                    _convert_within_bound,
+                    self.converter,
+                    str(file_path),
+                    page_range or DEFAULT_PAGE_RANGE,
+                    self.document_timeout,
+                    # The upload's name: the local copy of its object has another.
+                    Path(file).name,
+                )
 
 
 # max_restarts mirrors MarkerPool: the detached pool supervisor must survive its
@@ -356,14 +406,16 @@ class DoclingPool:
             f"Docling pool: {self.pool_size} actors × {self.max_tasks_per_worker} slots = {total_slots} PDF concurrency"
         )
 
-    async def process_pdf(self, file_path: str) -> ConversionResult:
+    async def process_pdf(self, file_path: PooledFile | str) -> ConversionResult:
         timeout = self.config.loader.docling_timeout
         # Docling reads the PDF with pdfium: a file pdfium cannot open raises
         # ``InvalidDocumentError`` here, before a worker is taken and outside the
         # retries, since the same bytes fail the same way every time. Off the
-        # loop, which every other conversion's bookkeeping runs on.
+        # loop, which every other conversion's bookkeeping runs on. It reads this
+        # actor's own copy: the path it is handed is on the dispatcher's node.
         try:
-            total_pages = await asyncio.to_thread(pdfium_page_count, file_path)
+            async with local_path(file_path) as local:
+                total_pages = await asyncio.to_thread(pdfium_page_count, local)
         except InvalidDocumentError:
             raise
         except Exception as exc:  # noqa: BLE001 - not the file's fault; the conversion retries it
@@ -391,12 +443,21 @@ class DoclingPool:
             finally:
                 await self._queue.put(actor)
 
-        return await retry_with_backoff(
-            attempt,
-            max_retries=self.config.loader.docling_max_task_retry,
-            base_delay=self.config.loader.docling_retry_base_delay,
-            task_description=description,
-        )
+        try:
+            return await retry_with_backoff(
+                attempt,
+                max_retries=self.config.loader.docling_max_task_retry,
+                base_delay=self.config.loader.docling_retry_base_delay,
+                task_description=description,
+                no_retry=(DoclingDocumentTimeout,),
+            )
+        except TimeoutError as exc:
+            # Raised as itself: Ray pickles the error without its ``__cause__``,
+            # so under its wrapper the loader could not tell it from another timeout.
+            stopped = find_cause(exc, DoclingDocumentTimeout)
+            if stopped is None:
+                raise
+            raise DoclingDocumentTimeout(stopped.message) from exc
 
 
 class RayDoclingConversion:
@@ -409,7 +470,7 @@ class RayDoclingConversion:
         """Look up the named ``DoclingPool`` actor; call once per dispatch.
 
         Never cached: this conversion lives as long as its indexer worker, and
-        ``POST /actors/DoclingPool/restart`` replaces the pool with a new actor,
+        ``POST /actors/DoclingPool-v2/restart`` replaces the pool with a new actor,
         so a cached handle would keep dispatching to the killed one. Store the
         result before calling a method on it: Ray's ``ActorMethod`` holds its
         handle weakly, so ``self._pool().process_pdf.remote()`` raises
@@ -420,9 +481,9 @@ class RayDoclingConversion:
         # select docling even when the global default is marker (see #569/#575).
         from services.workers.bootstrap import get_or_create_actor
 
-        return get_or_create_actor("DoclingPool", DoclingPool, lifetime="detached")
+        return get_or_create_actor(pool_actor_name("DoclingPool"), DoclingPool, lifetime="detached")
 
-    async def convert(self, file_path: str) -> list[ConversionResult]:
+    async def convert(self, file_path: PooledFile | str) -> list[ConversionResult]:
         pool = self._pool()
         try:
             # The pool converts the file in one piece: one chunk.
@@ -433,12 +494,16 @@ class RayDoclingConversion:
                 task_description=f"DoclingLoader PDF loading ({Path(file_path).name})",
             )
         except Exception as exc:
-            # The pool found the file unreadable: raise that error, not the Ray
-            # wrapper around it (see ``RayMarkerConversion.convert``).
+            # The pool found the file unreadable, or Docling stopped at its bound:
+            # raise that error, not the Ray wrapper around it (see
+            # ``RayMarkerConversion.convert``).
             invalid = find_cause(exc, InvalidDocumentError)
-            if invalid is None:
-                raise
-            raise InvalidDocumentError(invalid.message, code=invalid.code) from exc
+            if invalid is not None:
+                raise InvalidDocumentError(invalid.message, code=invalid.code) from exc
+            stopped = find_cause(exc, DoclingDocumentTimeout)
+            if stopped is not None:
+                raise DoclingDocumentTimeout(stopped.message) from exc
+            raise
         return [result]
 
 
@@ -470,7 +535,7 @@ class DoclingLoader(BasePooledParser):
 
         report_parser_substage("parse.convert", "Converting PDF with Docling")
         async with document.as_temporary_file() as path:
-            chunks = await self._dispatch(str(path))
+            chunks = await self._dispatch(document.pooled_file(path))
 
         # Exporting each page re-walks the whole document: it can take minutes of
         # CPU on a large PDF. On the loop that starves the lease renewals of every
@@ -563,7 +628,7 @@ class DoclingLoader(BasePooledParser):
             metadata={"markdown_ref": f"![](docling_img_{idx})"},
         )
 
-    async def _dispatch(self, file_path: str) -> list[DoclingResult]:
+    async def _dispatch(self, file_path: PooledFile | str) -> list[DoclingResult]:
         return await self._conversion.convert(file_path)
 
     @staticmethod

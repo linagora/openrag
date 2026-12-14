@@ -24,28 +24,24 @@ as before. A chunk of pages whose largest page would render above
 the default of 16, a chunk whose pages are all A2 or smaller is untouched. See
 `env_vars.md`.
 
-This release moves the indexer actors to a new generation, `v25`: the pipeline
-now tells the parser whether to extract images, which an older worker never does.
+This release moves the indexer actors to a new generation, `v26`: the pipeline
+now tells the parser whether to extract images, which an older worker never does,
+and workers read uploads from the store `UPLOAD_STORE` picks.
 With Ray inside the OpenRAG pod or container, the default, the upgrade restarts
-Ray and both the indexer workers and the detached `MarkerPool` actor are
-replaced, so nothing more is needed. On a shared Ray cluster (`ray.enabled:
+Ray and the indexer workers and the parser pools are replaced, so nothing more
+is needed. On a shared Ray cluster (`ray.enabled:
 true`, or an external cluster), the previous release's indexer workers keep
 running: stop traffic and wait until no indexing task is active before the
 first replica of this release starts, as in
 [Upgrades that change the indexer generation](/openrag/documentation/kubernetes/#upgrades-that-change-the-indexer-generation).
 On an external cluster, retire the previous generation there (`v22` from 2.3.7,
-`v23` or `v24` on a build of `develop`), as described in
+`v23` to `v25` on a build of `develop`), as described in
 [Retire an old indexer actor generation](/openrag/documentation/deploy_ray_cluster/#retire-an-old-indexer-actor-generation).
 
-The `MarkerPool` actor is detached too. On an external Ray cluster it survives
-the upgrade, and keeps the previous behavior, with a warning in the indexer
-logs, until it is restarted:
-
-```sh
-curl -X POST -H "Authorization: Bearer $AUTH_TOKEN" "$OPENRAG_URL/actors/MarkerPool/restart"
-```
-
-Restart it while no PDF is being parsed: the restart stops the parses in progress.
+The `MarkerPool` actor is detached too, and is replaced by `MarkerPool-v2` in
+this release (see [where uploaded files are stored](#openrag-unreleased-where-uploaded-files-are-stored)):
+the new pool extracts images only when needed. On an external Ray cluster, kill
+the previous `MarkerPool` once no previous replica indexes.
 
 ## OpenRAG UNRELEASED: query expansion removed
 
@@ -147,7 +143,7 @@ embedded Ray (its `Recreate` strategy).
 
 On a shared Ray cluster (`ray.enabled: true`, or an external cluster set through
 `RAY_ADDRESS`) this is required, and not enough: this release moves the indexer
-to generation `v25`, so follow
+to generation `v26`, so follow
 [Upgrades that change the indexer generation](/openrag/documentation/kubernetes/#upgrades-that-change-the-indexer-generation).
 The chart replaces OpenRAG pods one at a time, and with
 `postgresProvisioning.migrationJob.enabled` the migration Job runs while the
@@ -221,6 +217,30 @@ release sent) starts over from the beginning once: the route sends no
 `Last-Modified`, and resumes only on its ETag.
 
 `scripts/find_orphan_originals.py` lists the files under the new directories too.
+Its summary names the store it read (`store`) instead of `data_dir`.
+
+The parser pools are named `MarkerPool-v2`, `DoclingPool-v2`, `WhisperPool-v2`
+and `WhisperActor-v2`: they read an upload from the store by its key, on the
+node they run on, and the previous release's pools can't. With `UPLOAD_STORE=s3`
+they no longer need the uploads' volume; with `fs` they still read `DATA_DIR`,
+so every node that runs them keeps it mounted. On Docker Compose, and wherever Ray starts with the API,
+the old pools stop with it. On a shared Ray cluster that outlives the release,
+kill the old `MarkerPool`, `DoclingPool`, `WhisperPool` and `WhisperActor`
+actors once no previous replica indexes, or they keep their GPU memory.
+From a node of the cluster:
+
+```python
+import ray
+
+ray.init(address="auto", namespace="openrag")
+for name in ("MarkerPool", "DoclingPool", "WhisperPool", "WhisperActor"):
+    try:
+        ray.kill(ray.get_actor(name))
+    except ValueError:  # not running on this cluster
+        pass
+```
+
+`POST /actors/{name}/restart` takes only the new names.
 
 A chat source no longer carries a `file_url` when `/static` would answer `404`
 for it: a file uploaded with `SAVE_UPLOADED_FILES=false`, before this release

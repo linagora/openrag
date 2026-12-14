@@ -48,20 +48,21 @@ async def test_referenced_object_keys_names_the_keys_a_row_names(postgres_store)
 
     repo = postgres_store.document_repo
     sources = {
-        "originals/k1.pdf": "/data/originals/k1.pdf",
-        "legacy/2_notes.md": "/data/2_notes.md",
-        "originals/k3.pdf": "/data/originals/k3.pdf",
-        "originals/k4.pdf": "/data/originals/k4.pdf",
-        "originals/gone.pdf": "/data/originals/gone.pdf",
+        "originals/k1.pdf": ["/data/originals/k1.pdf"],
+        # On S3, the key and the data_dir path the object was copied from.
+        "legacy/2_notes.md": ["legacy/2_notes.md", "/data/2_notes.md"],
+        "originals/k3.pdf": ["/data/originals/k3.pdf"],
+        "originals/k4.pdf": ["/data/originals/k4.pdf"],
+        "originals/gone.pdf": ["/data/originals/gone.pdf"],
     }
     found = await repo.referenced_object_keys(sources)
     assert found == {"originals/k1.pdf", "legacy/2_notes.md", "originals/k3.pdf"}
     assert await repo.referenced_object_keys({}) == set()
 
     await repo.remove_file_from_partition("f1", "a")
-    assert await repo.referenced_object_keys({"originals/k1.pdf": "/x"}) == {"originals/k1.pdf"}
+    assert await repo.referenced_object_keys({"originals/k1.pdf": ["/x"]}) == {"originals/k1.pdf"}
     await repo.remove_file_from_partition("f1-copy", "b")
-    assert await repo.referenced_object_keys({"originals/k1.pdf": "/x"}) == set()
+    assert await repo.referenced_object_keys({"originals/k1.pdf": ["/x"]}) == set()
 
 
 async def test_list_partition_originals(postgres_store):

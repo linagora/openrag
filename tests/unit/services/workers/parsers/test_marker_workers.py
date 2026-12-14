@@ -1201,7 +1201,7 @@ def _loader_raising(monkeypatch, exc: BaseException, limit_mb: int):
     config = SimpleNamespace(loader=SimpleNamespace(marker_timeout=60, marker_parse_memory_limit_mb=limit_mb))
     conversion = marker_workers.RayMarkerConversion.__new__(marker_workers.RayMarkerConversion)
     conversion.config = config
-    conversion._pool = lambda: SimpleNamespace(process_pdf=SimpleNamespace(remote=lambda path: None))
+    conversion._pool = lambda: SimpleNamespace(convert_pdf=SimpleNamespace(remote=lambda path, **_kwargs: None))
     loader = marker_workers.MarkerLoader.__new__(marker_workers.MarkerLoader)
     loader.config = config
     loader._conversion = conversion
@@ -1599,20 +1599,6 @@ async def test_the_loader_asks_a_current_pool_for_images_only_when_wanted(monkey
     await loader._convert_pdf("f.pdf", extract_images=False)
 
     assert handle.calls == [("convert_pdf", ("f.pdf",), {"extract_images": False})]
-
-
-async def test_the_loader_still_works_with_a_pool_from_an_earlier_release(monkeypatch):
-    """The pool is detached: after an upgrade the loader can meet the previous
-    release's, whose handle has no ``convert_pdf``. It is asked the old way."""
-    handle = _RecordingHandle(["process_pdf"])
-    loader = _loader_on(monkeypatch, handle)
-    monkeypatch.setattr(marker_workers, "_warned_about_older_pool", False)
-
-    for _ in range(2):
-        assert await loader._convert_pdf("f.pdf", extract_images=False) == ("md", {})
-
-    assert handle.calls == [("process_pdf", ("f.pdf",), {})] * 2
-    assert marker_workers._warned_about_older_pool is True
 
 
 async def test_parse_hands_the_documents_image_hint_to_the_pool(monkeypatch):

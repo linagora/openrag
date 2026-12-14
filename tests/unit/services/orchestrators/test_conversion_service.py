@@ -10,9 +10,11 @@ class FakeSerializer:
     def __init__(self, *, content="  raw\x00 text  "):
         self._content = content
         self.calls: list[tuple[str, dict]] = []
+        self.keys: list[str | None] = []
 
-    async def serialize(self, path: str, metadata: dict) -> str:
+    async def serialize(self, path: str, metadata: dict, *, object_key: str | None = None) -> str:
         self.calls.append((path, metadata))
+        self.keys.append(object_key)
         return self._content
 
 
@@ -51,6 +53,18 @@ async def test_serialize_file_merges_metadata_and_sanitizes():
     path, md = ser.calls[0]
     assert path == "/tmp/x.pdf"
     assert md == {"author": "a", "source": "/tmp/x.pdf", "filename": "x.pdf"}
+    assert ser.keys == [None]
+
+
+@pytest.mark.asyncio
+async def test_serialize_file_hands_on_the_key_of_the_object_it_reads():
+    ser = FakeSerializer()
+
+    await _service(serializer=ser).serialize_file(
+        file_path="/tmp/x.pdf", filename="x.pdf", metadata={}, object_key="tmp/abc.pdf"
+    )
+
+    assert ser.keys == ["tmp/abc.pdf"]
 
 
 @pytest.mark.asyncio

@@ -324,6 +324,60 @@ async def test_a_presigned_url_reads_the_object_without_credentials(store):
     assert unsigned.status_code == 403
 
 
+async def test_a_presigned_url_answers_with_the_headers_it_was_signed_with(store):
+    key = original(".html")
+    await store.put_bytes(key, b"<script>alert(1)</script>")
+    disposition = "attachment; filename*=utf-8''rapport%20%C3%A9t%C3%A9.html"
+
+    url = await store.presign_get(key, 60, content_type="text/plain", content_disposition=disposition)
+
+    async with httpx.AsyncClient() as client:
+        response = await client.get(url, headers={"Range": "bytes=0-7"})
+    assert response.status_code == 206 and response.content == b"<script>"
+    assert response.headers["content-type"] == "text/plain"
+    assert response.headers["content-disposition"] == disposition
+
+
+def _loopback_alias(endpoint: str) -> str | None:
+    """The same server under its other loopback name, or None for any other host."""
+    if "127.0.0.1" in endpoint:
+        return endpoint.replace("127.0.0.1", "localhost")
+    if "localhost" in endpoint:
+        return endpoint.replace("localhost", "127.0.0.1")
+    return None
+
+
+async def test_a_presigned_url_names_the_endpoint_browsers_reach(s3_session, bucket, tmp_path):
+    # Signing sends no request, so any host works, whatever the store's own endpoint.
+    public = "https://files.example.test"
+    store = make_store(s3_session, bucket, tmp_path, presign_endpoint_url=public)
+
+    url = await store.presign_get(original(), 60)
+
+    assert url.startswith(f"{public}/")
+
+
+async def test_a_url_signed_for_the_public_endpoint_is_accepted_there(s3_session, bucket, tmp_path):
+    # SigV4 signs the host: the URL is signed for the public endpoint, not
+    # rewritten after signing, so the store accepts it when reached by that name.
+    public = _loopback_alias(ENDPOINT)
+    if public is None:
+        pytest.skip("OPENRAG_TEST_S3_ENDPOINT has no second name to reach it by")
+    store = make_store(s3_session, bucket, tmp_path, presign_endpoint_url=public)
+    key = original()
+    await store.put_bytes(key, b"%PDF public")
+
+    url = await store.presign_get(key, 60)
+
+    assert url.startswith(public)
+    async with httpx.AsyncClient() as client:
+        response = await client.get(url)
+    assert response.status_code == 200 and response.content == b"%PDF public"
+
+
+# --- errors ------------------------------------------------------------------------------
+
+
 # --- errors ------------------------------------------------------------------------------
 
 
@@ -1360,3 +1414,51 @@ async def test_a_write_that_fails_once_the_stream_is_read_leaves_no_parts(
 
     assert not await store.exists(key)
     assert s3_client.list_multipart_uploads(Bucket=bucket).get("Uploads", []) == []
+
+
+# --- listing and sources -----------------------------------------------------------------
+
+
+async def test_a_listing_reads_every_page(store, monkeypatch):
+    written = sorted(original() for _ in range(3))
+    for key in written:
+        await store.put_bytes(key, b"x")
+    list_page = store._client.list_objects_v2
+    pages: list[int] = []
+
+    def one_per_page(**params):
+        page = list_page(**params, MaxKeys=1)
+        pages.append(len(page.get("Contents", ())))
+        return page
+
+    monkeypatch.setattr(store._client, "list_objects_v2", one_per_page)
+
+    assert sorted([item.key async for item in store.list_objects("originals")]) == written
+    assert len(pages) >= 3
+
+
+async def test_a_listing_skips_what_the_port_did_not_write(store, s3_client, bucket):
+    s3_client.put_object(Bucket=bucket, Key="originals/not-a-key", Body=b"x")
+    s3_client.put_object(Bucket=bucket, Key="originals-elsewhere/x.pdf", Body=b"x")
+    key = original()
+    await store.put_bytes(key, b"x")
+
+    assert [item.key async for item in store.list_objects("originals")] == [key]
+
+
+def test_an_object_copied_from_data_dir_is_named_by_its_key_and_its_old_path(store, tmp_path):
+    data_dir = (tmp_path / "data").resolve()
+    legacy = keys.legacy_key("1713700000000_a1b2_report.pdf")
+    current = original()
+
+    assert store.sources_for(legacy) == [legacy, str(data_dir / "1713700000000_a1b2_report.pdf")]
+    assert store.sources_for(current) == [current, str(data_dir / current)]
+    for key in (legacy, current):
+        assert all(store.key_for_source(source) == key for source in store.sources_for(key))
+
+
+def test_without_a_data_dir_an_object_is_named_by_its_key_only(s3_session, bucket, tmp_path):
+    store = S3ObjectStore(S3StoreSettings(bucket=bucket, endpoint_url=ENDPOINT, region=REGION), session=s3_session)
+    key = original()
+
+    assert store.sources_for(key) == [key]

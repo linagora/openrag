@@ -6,15 +6,13 @@ that is the setting under which OpenRag deletes uploaded originals at all.
 """
 
 import asyncio
-import os
 from datetime import datetime
-from pathlib import Path
 
 from core.ports.job_repo import JobRepository
 from core.ports.object_store import ObjectStore
 from core.utils.exceptions import InvalidObjectKeyError
 from core.utils.logging import get_logger
-from core.utils.object_keys import ORIGINALS, UPLOADS, parse_key
+from core.utils.object_keys import ORIGINALS, UPLOADS, parse_key, upload_key
 
 logger = get_logger()
 
@@ -23,15 +21,22 @@ DELETE_TIMEOUT_SECONDS = 30.0
 SWEEP_INTERVAL_SECONDS = 30.0
 
 
-async def sweep_superseded_uploads(
-    repository: JobRepository, store: ObjectStore, *, data_dir: str | os.PathLike[str]
-) -> None:
-    """Delete the staged uploads of superseded jobs that nothing references any more.
+def source_prefix(store: ObjectStore) -> str:
+    """What a catalog row's ``source`` puts before the key of an upload in ``store``.
 
-    ``data_dir`` is the directory the store keeps uploads under: a catalog
-    row's ``source`` is the resolved path of its upload there.
+    On the filesystem, the resolved data directory and a ``/``: ``source`` is
+    the upload's path. On S3, nothing: ``source`` is the key itself.
     """
-    source_prefix = f"{Path(data_dir).resolve()}/"
+    probe = upload_key("0" * 32)
+    source = store.source_for(probe)
+    if not source.endswith(probe):
+        raise ValueError(f"The upload store names {probe} by {source!r}, which doesn't end with its key.")
+    return source[: len(source) - len(probe)]
+
+
+async def sweep_superseded_uploads(repository: JobRepository, store: ObjectStore) -> None:
+    """Delete the staged uploads of superseded jobs that nothing references any more."""
+    prefix = source_prefix(store)
 
     async def delete_one(job_id: str, object_key: str, lease: datetime) -> None:
         try:
@@ -49,16 +54,14 @@ async def sweep_superseded_uploads(
         except Exception as exc:  # noqa: BLE001 - the expired lease permits retry
             logger.warning("Superseded upload cleanup will retry", job_id=job_id, error_type=type(exc).__name__)
 
-    records = await repository.claim_superseded_uploads(limit=10, source_prefix=source_prefix)
+    records = await repository.claim_superseded_uploads(limit=10, source_prefix=prefix)
     await asyncio.gather(*(delete_one(*record) for record in records))
 
 
-async def watch_superseded_uploads(
-    repository: JobRepository, store: ObjectStore, *, data_dir: str | os.PathLike[str]
-) -> None:
+async def watch_superseded_uploads(repository: JobRepository, store: ObjectStore) -> None:
     while True:
         try:
-            await sweep_superseded_uploads(repository, store, data_dir=data_dir)
+            await sweep_superseded_uploads(repository, store)
         except Exception as exc:  # noqa: BLE001 - resume once Postgres is available
             logger.warning("Superseded upload sweep will retry", error_type=type(exc).__name__)
         await asyncio.sleep(SWEEP_INTERVAL_SECONDS)

@@ -134,6 +134,7 @@ These settings apply when `DoclingLoader` is selected (`PDFLOADER=DoclingLoader`
 | `DOCLING_POOL_SIZE` | `int` | 1 | Number of Docling worker actors in the Ray pool |
 | `DOCLING_MAX_TASKS_PER_WORKER` | `int` | 2 | Maximum number of PDFs processed concurrently per Docling worker |
 | `DOCLING_NUM_GPUS` | `float` | 0.01 | Fraction of a GPU reserved per Docling worker in Ray's resource accounting |
+| `DOCLING_DOCUMENT_TIMEOUT_RATIO` | `float` | 0.9 | Share of the shorter of `docling_timeout` and `parse_timeout` after which Docling stops a conversion itself. The rest is headroom, so that it normally stops, and frees its GPU, before those two timeouts give up on the file. Docling checks the limit only between batches of pages: a conversion can run one batch past it, and a page stuck in a model call is not interrupted. The file then fails with a timeout error rather than being indexed from the pages done so far. Must be above 0 and below 1. |
 
 ##### OpenAI-Compatible OCR Loader Configuration
 
@@ -357,6 +358,27 @@ Milvus stores its data in an S3-compatible object store, [SILO](/openrag/documen
 :::note
 The separate getting-started stack under `infra/quick_start/` names these credentials `MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD` instead (also required, no default).
 :::
+
+### Upload Store
+
+Where uploaded files are kept: on the filesystem under `DATA_DIR` (the default), or in a bucket of any S3-compatible store (AWS S3, SILO/MinIO, Ceph, Garage, …). The API, the indexing workers and the MCP server must use the same store. The S3 credentials come from the environment only, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (or the node's role): never from these variables or a request.
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| `UPLOAD_STORE` | `str` | `fs` | `fs`: files under `DATA_DIR`. `s3`: files in the bucket `S3_BUCKET`, under the same keys (`originals/…`, `uploads/…`, `tmp/…`), and a new upload's catalog `source` is its key. A row recorded under `DATA_DIR` before still names its file, under `legacy/<its path under DATA_DIR>` or, for a file in the 2.4.0 layout, the same key: an install that already holds files copies them to the bucket under those keys before it switches. |
+| `S3_BUCKET` | `str` | — | The bucket. Required with `UPLOAD_STORE=s3`; OpenRAG doesn't create it. |
+| `S3_ENDPOINT_URL` | `str` | AWS | The store's endpoint, e.g. `http://silo:9000`. Unset for AWS S3. |
+| `S3_REGION` | `str` | — | The bucket's region, when the store needs one. |
+| `S3_ADDRESSING_STYLE` | `str` | `auto` | `path` for a store that serves no bucket subdomains, `virtual`, or `auto` to let the client choose. |
+| `S3_MAX_POOL_CONNECTIONS` | `int` | `10` | Connections per process, and the threads its calls run in. |
+| `S3_CONNECT_TIMEOUT` / `S3_READ_TIMEOUT` | `float` | `5` / `60` | Seconds, per request. Failed requests are retried with the client's adaptive mode, `S3_MAX_ATTEMPTS` attempts in all (default `5`). |
+| `S3_PART_SIZE_MB` | `int` | `8` | Multipart part size, at least 5. An upload up to this size is sent in one request; a larger one is sent in parts as it arrives, one part held in memory at a time (parts grow past the first 1,000, to fit S3's 10,000). |
+| `S3_TEMP_DIR` | `str` | system | Where local copies of files being parsed wait. Size it for the largest accepted upload times the files parsed at once in a process, for the indexing workers and the parser pools, and for the API, which takes a copy to check that an uploaded PDF opens, for `extractText` and for MCP's `index_url`. The API also spools request bodies, before they reach the store, to the system's temporary directory (`TMPDIR`), not to this one. A directory a crashed process left behind is removed by the next process that starts. |
+| `S3_PRESIGN_DOWNLOADS` | `bool` | `false` | `true`: a source download (`/static/…`, the chat sources' `file_url`) answers with a redirect to a signed URL of the object, so the bytes don't go through the API and the store answers the range requests. The browser must reach the store's endpoint, and the bucket's CORS must allow the app's origin (`GET` with a `Range` header, exposing `Content-Range`, `Content-Length` and `Accept-Ranges`): Chainlit's PDF viewer fetches the file from script. `false`: the API streams the file, as with `UPLOAD_STORE=fs`. |
+| `S3_PRESIGN_TTL_SECONDS` | `int` | `900` | How long a signed URL reads the file, at most 7 days. A media player seeking after that gets a 403 from the store until the source is reopened. |
+| `S3_PRESIGN_ENDPOINT_URL` | `str` | `S3_ENDPOINT_URL` | The endpoint signed URLs name, when browsers reach the store at another address than the API (`https://files.example.com` for `http://silo:9000`). |
+
+The credentials need `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:ListBucket` (the orphan script lists the bucket, and a missing object is told apart from a forbidden one), `s3:AbortMultipartUpload` (a failed upload removes its parts) and, for a copy, `s3:GetObject` on the source. Set two lifecycle rules on the bucket: abort incomplete multipart uploads after a day (an upload whose process died before it could abort leaves parts that are billed and never listed), and expire `tmp/` after a few days as a safety net. Don't expire `uploads/`: with `SAVE_UPLOADED_FILES=false` a queued job reads its upload there until it settles, however long the workers are down; `scripts/find_orphan_originals.py` lists the ones no file references.
 
 ### Compose Storage Volumes
 
@@ -588,7 +610,7 @@ Ray is used for distributed task processing and parallel execution in the RAG pi
 | `RAY_MAX_TASKS_PER_WORKER` | `int` | 50 | Maximum number of files processed concurrently per indexer worker actor |
 | `RAY_DASHBOARD_PORT` | `int` | 8265 | Host port the Compose overlay `ray-dashboard.docker-compose.yaml` publishes the embedded Ray dashboard on, on `127.0.0.1`; inside the container the dashboard listens on Ray's default, 8265. In a [Ray cluster](/openrag/documentation/deploy_ray_cluster/), it is also the head node's `--dashboard-port`. The base Compose file does not publish the dashboard. See [Ray dashboard](/openrag/installation/docker/#ray-dashboard). |
 | `RAY_DASHBOARD_HOST` | `str` | `127.0.0.1` | Interface the **embedded** Ray dashboard binds to. Defaults to loopback because the Ray dashboard/job-submission API is **unauthenticated** ([CVE-2023-48022](https://nvd.nist.gov/vuln/detail/CVE-2023-48022)). Set to `0.0.0.0` only when the dashboard port is firewalled or sits behind an authenticating proxy. The Compose overlay `ray-dashboard.docker-compose.yaml` sets it to `0.0.0.0`, since a published port does not reach the container's loopback. Ignored when `RAY_ADDRESS` is set. |
-| `RAY_METRICS_EXPORT_PORT` | `int` | (unset) | Port the **embedded** Ray's metrics agent listens on. Unset, Ray picks a random port, so the metrics recorded in Ray actors (indexing, and the inference calls the indexing workers make) are exported but no scrape config can reach them. The Compose monitoring overlay sets it to `8091` and scrapes it; the Helm chart sets it to `8090` on the `openrag` pod when `ray.enabled=false`. Applies under `ENABLE_RAY_SERVE=true` too. Under embedded Ray Serve with `WITH_CHAINLIT_UI`, Chainlit listens on `CHAINLIT_PORT` (default `8090`), so keep the two different. Unauthenticated and bound to every interface: never publish it on the host. Ignored when `RAY_ADDRESS` is set. |
+| `RAY_METRICS_EXPORT_PORT` | `int` | (unset) | Port the **embedded** Ray's metrics agent listens on. Unset, Ray picks a random port, so the metrics recorded in Ray actors (indexing, and the inference calls the indexing workers make) are exported but no scrape config can reach them. The Compose monitoring overlay sets it to `8091` and scrapes it; the Helm chart sets it to `8090` on the `openrag` pod when `ray.enabled=false`. Applies under `ENABLE_RAY_SERVE=true` too. Under embedded Ray Serve with `WITH_CHAINLIT_UI`, Chainlit listens on `CHAINLIT_PORT` (default `8090`), so keep the two different. Unauthenticated and bound to every interface: never publish it on the host. Unset, the embedded Ray listens on loopback only, all its ports included; set, Ray keeps every interface for its ports, since it puts the metrics port on the node's address and the scraper is in another container or pod. Ignored when `RAY_ADDRESS` is set. |
 | `RAY_ADDRESS` | `str` | (unset) | When set, attach to an **external** Ray cluster at this address (e.g. `ray://HEAD_IP:10001`) instead of starting an embedded cluster in-process. In this mode the app does not start a local dashboard — the head node owns it. See [Ray Cluster deployment](/openrag/documentation/deploy_ray_cluster/). |
 
 :::danger[Attention]
