@@ -30,7 +30,12 @@ MAX_DETAIL_CHARS = 2000
 # (metadata.llm_override), so it is flattened and bounded like the rest.
 MAX_META_CHARS = 120
 
-_EMAIL = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
+# A match starts only where a run of non-space, non-@ characters starts: a start
+# inside the run reaches the same ``@`` or fails the same way, so the matches are
+# the same, and a long run with no ``@`` is scanned once instead of once per
+# position. The whole message is redacted before it is clipped, so that run can
+# be as long as the message.
+_EMAIL = re.compile(r"(?<![^\s@])[^\s@]+@[^\s@]+\.[^\s@]+")
 
 
 def _redact(text: str) -> str:

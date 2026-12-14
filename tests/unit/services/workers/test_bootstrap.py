@@ -16,8 +16,12 @@ from unittest.mock import Mock
 import pytest
 import ray
 import services.workers.bootstrap as bootstrap
+from services.workers.parsers.pooled_input import pool_actor_name
 
-PARSER_POOL_ACTORS = ("MarkerPool", "DoclingPool", "WhisperPool", "WhisperActor")
+# Versioned: they take an upload's key, which a pool of an older release can't read.
+PARSER_POOL_ACTORS = tuple(
+    pool_actor_name(name) for name in ("MarkerPool", "DoclingPool", "WhisperPool", "WhisperActor")
+)
 
 
 def _capture_actor_creations(monkeypatch) -> list[tuple]:
@@ -694,26 +698,19 @@ def test_pool_factory_creates_the_named_pool(monkeypatch, actor_name, module_nam
     calls = _capture_actor_creations(monkeypatch)
     bootstrap.register_parser_pool_restart_factories()
 
-    assert bootstrap.actor_creation_map[actor_name]() == "actor-handle"
+    assert bootstrap.actor_creation_map[pool_actor_name(actor_name)]() == "actor-handle"
 
     pool_cls = getattr(importlib.import_module(module_name), actor_name)
-    assert calls == [(actor_name, pool_cls, {"lifetime": "detached"})]
+    assert calls == [(pool_actor_name(actor_name), pool_cls, {"lifetime": "detached"})]
 
 
-def test_whisper_actor_factory_passes_actor_options(monkeypatch):
-    from core.config.root import Settings
-    from services.workers.parsers.whisper_workers import WhisperActor
+def test_whisper_actor_factory_creates_the_named_language_detector(monkeypatch):
+    from services.workers.parsers.whisper_workers import WhisperLanguageDetector
 
     calls = _capture_actor_creations(monkeypatch)
-    monkeypatch.setattr(bootstrap, "_settings", Settings())
     bootstrap.register_parser_pool_restart_factories()
 
-    assert bootstrap.actor_creation_map["WhisperActor"]() == "actor-handle"
-
-    ((name, cls, options),) = calls
-    assert name == "WhisperActor"
-    assert cls is WhisperActor
-    assert options["lifetime"] == "detached"
-    # The per-actor Ray options (GPU reservation, restarts, concurrency) must
-    # be recomputed at restart time, matching detect_language_via_actor.
-    assert {"num_gpus", "max_restarts", "max_concurrency"} <= options.keys()
+    assert bootstrap.actor_creation_map[pool_actor_name("WhisperActor")]() == "actor-handle"
+    assert calls == [
+        (pool_actor_name("WhisperActor"), WhisperLanguageDetector, {"lifetime": "detached", "max_restarts": 5})
+    ]

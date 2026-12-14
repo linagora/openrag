@@ -6,6 +6,7 @@ from typing import Any
 
 from core.indexing.parsers.document_parser import DocumentParser
 from core.models.document import Document, ProcessedDocument
+from core.utils.exceptions import ParseTimeoutError
 from services.workers.stages._common import scrub_credentials
 
 
@@ -53,4 +54,4 @@ async def _parse_with_timeout(
         # The bare TimeoutError from our deadline has an empty str(); give the
         # failed-file report (row["error"]) a message that names the file and
         # the bound that was exceeded.
-        raise TimeoutError(f"parse timed out after {timeout:g}s for {document.filename!r}") from exc
+        raise ParseTimeoutError(f"parse timed out after {timeout:g}s for {document.filename!r}") from exc

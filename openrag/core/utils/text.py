@@ -20,33 +20,69 @@ logger = get_logger()
 
 _cached_length_function = None
 
+# tiktoken takes time quadratic in the length of a piece its pattern doesn't
+# split, and a run of whitespace, or of letters, emoji or punctuation with no
+# break, is one such piece: 400,000 spaces take about a minute, 100,000 emoji
+# over 30 s. Texts are counted as they arrive, before any sanitizing collapses
+# such runs, so a run of whitespace or of non-whitespace this long is counted in
+# slices of this size instead. A match starts only where a run starts, so
+# scanning stays linear too.
+_RUN_SLICE = 256
+_LONG_RUN = re.compile(rf"(?<!\s)\s{{{_RUN_SLICE},}}|(?<!\S)\S{{{_RUN_SLICE},}}")
+
+
+def _count_long_runs_in_slices(count):
+    """Wrap ``count`` so a long run of whitespace or non-whitespace is counted slice by slice.
+
+    Text without such a run is counted exactly as before. Each cut moves a run's
+    count by about one token at most: under 1% for most runs, a few percent for
+    a run of short repeated words.
+    """
+
+    def counter(text: str) -> int:
+        total, start = 0, 0
+        for run in _LONG_RUN.finditer(text):
+            if run.start() > start:
+                total += count(text[start : run.start()])
+            for i in range(run.start(), run.end(), _RUN_SLICE):
+                total += count(text[i : min(i + _RUN_SLICE, run.end())])
+            start = run.end()
+        if start == 0:
+            return count(text)
+        return total + (count(text[start:]) if start < len(text) else 0)
+
+    return counter
+
+
+#: Model-name prefixes counted with ``o200k_base`` when tiktoken doesn't know
+#: the name (tiktoken 0.9.0 has no ``gpt-4.1``), as ``ChatOpenAI`` counted them.
+_O200K_PREFIXES = ("gpt-4o", "gpt-4.1")
+
+
+def _encoding_for(model: str):
+    """tiktoken's encoding for *model*.
+
+    A name tiktoken doesn't know is counted with ``o200k_base`` when it starts
+    with a prefix of ``_O200K_PREFIXES``, and with ``cl100k_base`` otherwise
+    (any non-OpenAI model), as ``ChatOpenAI._get_encoding_model`` chose.
+    """
+    import tiktoken
+
+    try:
+        return tiktoken.encoding_for_model(model)
+    except KeyError:
+        return tiktoken.get_encoding("o200k_base" if model.startswith(_O200K_PREFIXES) else "cl100k_base")
+
 
 def get_num_tokens():
-    """Return the configured token counter, with a local tiktoken fallback."""
+    """Return the token counter: tiktoken's encoding for the configured model (``_encoding_for``).
+
+    Literal control-token spellings count as ordinary text.
+    """
     global _cached_length_function
     if _cached_length_function is None:
-        try:
-            from langchain_openai import ChatOpenAI
-
-            config = load_config()
-            llm_kwargs = config.llm.model_dump()
-            llm_kwargs.pop("enable_thinking", None)
-            llm = ChatOpenAI(**llm_kwargs)
-            if llm.custom_get_token_ids is None:
-                # Keep LangChain's model/encoding selection, but count literal
-                # control-token spellings as ordinary user text.
-                _, encoding = llm._get_encoding_model()
-                llm.custom_get_token_ids = encoding.encode_ordinary
-            _cached_length_function = llm.get_num_tokens
-        except Exception as exc:
-            import tiktoken
-
-            logger.warning(
-                "ChatOpenAI unavailable for token counting, falling back to tiktoken cl100k_base",
-                error_type=type(exc).__name__,
-            )
-            encoding = tiktoken.get_encoding("cl100k_base")
-            _cached_length_function = lambda text: len(encoding.encode_ordinary(text))  # noqa: E731
+        encoding = _encoding_for(load_config().llm.model or "")
+        _cached_length_function = _count_long_runs_in_slices(lambda text: len(encoding.encode_ordinary(text)))
     return _cached_length_function
 
 
@@ -124,7 +160,9 @@ def sanitize_text(
         text = re.sub(r" {2,}", " ", text)
         text = re.sub(r"\t+", " ", text)
         text = re.sub(r"(?m)^ +", "", text)
-        text = re.sub(r"(?m) +$", "", text)
+        # A match starts only where a space run starts, so a long run that does
+        # not end its line is scanned once instead of once per position.
+        text = re.sub(r"(?m)(?<! ) ++$", "", text)
 
     text = re.sub(r"\r\n", "\n", text)
     text = re.sub(r"\r", "\n", text)

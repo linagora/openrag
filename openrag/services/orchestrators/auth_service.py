@@ -24,10 +24,11 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode, urlparse
 
+from core.auth.chainlit import CHAINLIT_IDP_LOGOUT_MAX_AGE_SECONDS
 from core.models.user import FileSlotGrant, OIDCSession, PartitionRole, User, UserPartition
 from core.utils.consts import is_reserved_partition_name
 from core.utils.exceptions import AuthError, OpenRAGError
-from core.utils.logging import get_logger, mask_email
+from core.utils.logging import get_logger, hash_oidc_sub, mask_email, safe_exception_stack
 from services.auth import (
     OIDCClient,
     StateCookiePayload,
@@ -37,7 +38,7 @@ from services.auth import (
     hash_session_token,
     issue_session_token,
 )
-from services.auth.oidc_client import _CLOCK_SKEW_LEEWAY, _LOGOUT_TOKEN_MAX_AGE_WITHOUT_EXP
+from services.auth.oidc_client import _CLOCK_SKEW_LEEWAY, _LOGOUT_TOKEN_MAX_AGE_WITHOUT_EXP, LogoutTokenClaims
 from services.auth.oidc_groups import extract_partition_roles
 
 if TYPE_CHECKING:
@@ -49,6 +50,24 @@ if TYPE_CHECKING:
 logger = get_logger()
 
 SESSION_COOKIE_NAME = "openrag_session"
+# How long after a session was revoked its IdP hint can still be read. Sized
+# for Chat logout: its cookie lives from when the browser receives it, which
+# is after the revoke, so twice its lifetime covers a reload at the end of it.
+# Any revocation in that window matches (back-channel logout, revoke-all, a
+# failed refresh); it only adds the hint to a logout already under way.
+_CHAT_LOGOUT_HINT_WINDOW = timedelta(seconds=2 * CHAINLIT_IDP_LOGOUT_MAX_AGE_SECONDS)
+
+
+def _safe_sqlstate(error: Exception) -> str | None:
+    """Return only a PostgreSQL SQLSTATE-shaped value from an exception."""
+    value = getattr(error, "sqlstate", None)
+    if (
+        isinstance(value, str)
+        and len(value) == 5
+        and all(char in "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ" for char in value)
+    ):
+        return value
+    return None
 
 
 class OIDCFlowError(OpenRAGError):
@@ -69,6 +88,13 @@ class OIDCFlowError(OpenRAGError):
     ) -> None:
         super().__init__(message, code="OIDC_FLOW_ERROR", status_code=status_code)
         self.error_description = error_description
+
+
+# Shown to the user when a login is refused because group sync could not take
+# access away; the cause is in the server log only. Answered with 503: these
+# writes have no guard and the role is checked by the database, so only an
+# unavailable database fails them, and the login can be retried.
+_GROUP_SYNC_FAILED = "OIDC group sync failed"
 
 
 # In-process replay cache for back-channel logout token jti values, mapping
@@ -148,9 +174,7 @@ class AuthService:
     ) -> None:
         self._user_repo = user_repo
         self._oidc_session_repo = oidc_session_repo
-        # Retained for the role/membership helpers that later phases will
-        # route through this service (8B onward); the OIDC flow itself
-        # does not touch it.
+        # Read to authorize requests, and written by the OIDC group sync at login.
         self._membership_repo = membership_repo
         self._oidc_client = oidc_client
         self._config = config
@@ -230,8 +254,9 @@ class AuthService:
             raise OIDCFlowError("OIDC code exchange failed") from e
 
         sub = bundle.claims.get("sub")
-        if not sub:
-            raise OIDCFlowError("ID token missing 'sub' claim.")
+        if not isinstance(sub, str) or not sub.strip():
+            logger.warning("Invalid OIDC ID token: 'sub' claim must be a non-empty string")
+            raise OIDCFlowError("ID token 'sub' claim must be a non-empty string.")
 
         user = await self._resolve_user(sub, bundle.claims)
         user = await self._sync_auto_provisioned(user, sub, bundle.claims)
@@ -275,6 +300,7 @@ class AuthService:
         client = self._require_client()
         try:
             claims = await client.verify_logout_token(logout_token)
+            self._validate_logout_claims(claims)
         except ValueError as e:
             logger.warning(f"Invalid back-channel logout token: {e}")
             raise OIDCFlowError(str(e), error_description=str(e)) from e
@@ -296,9 +322,21 @@ class AuthService:
         # IdP so it doesn't retry).
         logger.warning(
             f"Received sid-less back-channel logout token — not supported; "
-            f"ignoring per implementation policy (sub={claims.sub!r})"
+            f"ignoring per implementation policy (sub_hash={hash_oidc_sub(claims.sub)})"
         )
         return 0
+
+    @staticmethod
+    def _validate_logout_claims(claims: LogoutTokenClaims) -> None:
+        """Guard claim types from the verified-token adapter before use."""
+        for claim_name in ("sub", "sid"):
+            value = getattr(claims, claim_name, None)
+            if value is not None and (not isinstance(value, str) or not value):
+                raise ValueError(f"logout_token {claim_name} claim must be a non-empty string")
+        if not claims.sub and not claims.sid:
+            raise ValueError("logout_token must contain sub or sid")
+        if not isinstance(claims.jti, str) or not claims.jti:
+            raise ValueError("logout_token missing jti claim")
 
     async def revoke_user_oidc_sessions(self, user_id: int) -> int:
         """Revoke all active OIDC sessions for a user.
@@ -307,6 +345,60 @@ class AuthService:
         can't outlive the rotation.
         """
         return await self._oidc_session_repo.revoke_by_user(user_id)
+
+    async def end_oidc_session(self, session_cookie_value: str) -> bool:
+        """Revoke the session behind a browser cookie, without the IdP logout.
+
+        Chat logout calls this, then reloads the page into ``/auth/logout``
+        for the IdP side (see :meth:`logout`). Returns whether a live session
+        was revoked; a storage failure is raised to the caller.
+        """
+        session = await self._oidc_session_repo.get_by_token_hash(hash_session_token(session_cookie_value))
+        if session is None:
+            return False
+        return await self._oidc_session_repo.revoke_session(session.id)
+
+    async def is_chat_logout_pending(self, handoff_cookie_value: str) -> bool:
+        """Whether Chat logout's hand-off cookie names a session it just ended.
+
+        A session that is live (Chat logout couldn't revoke it) or was
+        revoked in the last ``_CHAT_LOGOUT_HINT_WINDOW``. Any other value was
+        not set by Chat logout: a page on a sibling subdomain can set a cookie
+        for the parent domain, and must not send the browser into logout. A
+        storage failure is raised to the caller.
+        """
+        token_hash = hash_session_token(handoff_cookie_value)
+        if await self._oidc_session_repo.get_by_token_hash(token_hash) is not None:
+            return True
+        revoked = await self._oidc_session_repo.get_recently_revoked_by_token_hash(
+            token_hash, within=_CHAT_LOGOUT_HINT_WINDOW
+        )
+        return revoked is not None
+
+    async def _session_to_log_out(self, session_cookie_value: str) -> OIDCSession | None:
+        """Revoke the session behind the cookie and return it, for the IdP hint.
+
+        A session revoked in the last ``_CHAT_LOGOUT_HINT_WINDOW`` is returned
+        too: Chat logout revokes its session itself, then reloads into this
+        logout. One revoked another way in that window is returned as well,
+        which only adds the hint. A storage error returns ``None``: the logout
+        still clears the cookies and goes to the IdP, without the hint.
+        """
+        token_hash = hash_session_token(session_cookie_value)
+        try:
+            session = await self._oidc_session_repo.get_by_token_hash(token_hash)
+            if session is None:
+                return await self._oidc_session_repo.get_recently_revoked_by_token_hash(
+                    token_hash, within=_CHAT_LOGOUT_HINT_WINDOW
+                )
+        except Exception as e:
+            logger.warning(f"Failed to read oidc_session during logout: {e}")
+            return None
+        try:
+            await self._oidc_session_repo.revoke_session(session.id)
+        except Exception as e:
+            logger.warning(f"Failed to revoke oidc_session during logout: {e}")
+        return session
 
     async def logout(self, session_cookie_value: str | None) -> str | None:
         """Revoke the local session and build the IdP end-session redirect.
@@ -319,22 +411,15 @@ class AuthService:
 
         id_token_hint: str | None = None
         if session_cookie_value:
-            session = await self._oidc_session_repo.get_by_token_hash(
-                hash_session_token(session_cookie_value),
-            )
-            if session:
-                if session.id_token_encrypted:
-                    try:
-                        id_token_hint = decrypt_token(
-                            session.id_token_encrypted,
-                            key=self._config.token_encryption_key,
-                        )
-                    except ValueError as e:
-                        logger.warning(f"Failed to decrypt id_token for logout: {e}")
+            session = await self._session_to_log_out(session_cookie_value)
+            if session and session.id_token_encrypted:
                 try:
-                    await self._oidc_session_repo.revoke_session(session.id)
-                except Exception as e:
-                    logger.warning(f"Failed to revoke oidc_session during logout: {e}")
+                    id_token_hint = decrypt_token(
+                        session.id_token_encrypted,
+                        key=self._config.token_encryption_key,
+                    )
+                except ValueError as e:
+                    logger.warning(f"Failed to decrypt id_token for logout: {e}")
 
         local_target = self._config.post_logout_redirect_uri or None
         redirect_target: str | None = local_target
@@ -413,6 +498,18 @@ class AuthService:
         count = await self._oidc_session_repo.revoke_by_user(user_id)
         logger.info("Revoked OIDC sessions by user", user_id=user_id, count=count)
         return count
+
+    @staticmethod
+    def oidc_session_needs_refresh(session: dict[str, Any]) -> bool:
+        from services.auth.refresh import session_needs_refresh
+
+        return session_needs_refresh(session)
+
+    @staticmethod
+    def oidc_session_was_refreshed_since(previous: dict[str, Any], current: dict[str, Any]) -> bool:
+        from services.auth.refresh import session_was_refreshed_since
+
+        return session_was_refreshed_since(previous, current)
 
     async def refresh_session_if_needed(self, *, session: dict[str, Any], enc_key: str) -> dict[str, Any] | None:
         """Refresh the IdP access token when it is near expiry.
@@ -727,7 +824,7 @@ class AuthService:
             return self._refuse_managed(user)
 
         if not self._config.auto_provision_login:
-            logger.warning(f"OIDC login rejected — user not registered (sub={sub!r})")
+            logger.warning(f"OIDC login rejected — user not registered (sub_hash={hash_oidc_sub(sub)})")
             raise OIDCFlowError("User not registered", status_code=403)
 
         display_name = self._display_name_from_claims(claims, sub)
@@ -745,7 +842,12 @@ class AuthService:
             # Concurrent first-login race or DB failure. Re-read by sub first;
             # if an email collision caused the insert failure, return an
             # actionable conflict instead of an opaque 500.
-            logger.exception(f"OIDC auto-provisioning failed for sub={sub!r}: {e}")
+            logger.bind(
+                sub_hash=hash_oidc_sub(sub),
+                error_type=type(e).__name__,
+                sqlstate=_safe_sqlstate(e),
+                exception_stack=safe_exception_stack(e),
+            ).error("OIDC auto-provisioning failed")
             user = await self._user_repo.get_user_by_external_id(sub)
             if user is not None:
                 return self._refuse_managed(user)
@@ -753,9 +855,10 @@ class AuthService:
                 existing = await self._user_repo.get_user_by_email(email)
                 if existing is not None:
                     logger.error(
-                        f"OIDC auto-provisioning blocked for sub={sub!r}: an account with email "
+                        f"OIDC auto-provisioning blocked for sub_hash={hash_oidc_sub(sub)}: an account with email "
                         f"{mask_email(email)} already exists under a different identity. Set that "
-                        f"user's external_user_id to this sub to allow login."
+                        f"user's external_user_id to the exact subject from the identity provider. "
+                        f"Use sub_hash to correlate this event with the provider's subject."
                     )
                     raise OIDCFlowError(
                         "An account with this email already exists. Ask your administrator to "
@@ -764,7 +867,7 @@ class AuthService:
                     ) from e
             raise OIDCFlowError("Failed to provision user", status_code=500) from e
         else:
-            logger.info(f"OIDC user auto-provisioned (id={user.id}, sub={sub!r})")
+            logger.info(f"OIDC auto-provisioned new user — user_id={user.id}, sub_hash={hash_oidc_sub(sub)}")
         return user
 
     @staticmethod
@@ -864,10 +967,13 @@ class AuthService:
         missing claim never prunes, to avoid mass-revocation on a
         misconfiguration. ``is_admin`` is never touched here.
 
-        Never raises: a single bad/unknown group (e.g. a partition that does
-        not exist yet, which trips the FK) is logged and skipped so it cannot
-        block an otherwise-valid login. Reads groups from the claims already in
-        hand — no extra IdP round-trip.
+        A failure that would leave the user with *less* access than the token
+        grants (an add or a role raise, e.g. on a partition that does not exist
+        yet, which trips the FK) is logged and skipped so it cannot block an
+        otherwise-valid login. A failure that would leave *more* access (a role
+        lowered, a membership pruned, or memberships that cannot be read) raises
+        :class:`OIDCFlowError`, so no session is created on stale rights. Reads
+        groups from the claims already in hand — no extra IdP round-trip.
         """
         if not (self._config.claim_groups or "").strip():
             return
@@ -877,14 +983,15 @@ class AuthService:
         try:
             current_memberships = await self._membership_repo.list_user_partitions(user.id)
         except Exception as e:
-            logger.bind(user_id=user.id).warning(f"OIDC group sync: failed to read memberships: {e}")
-            return
+            logger.bind(user_id=user.id).exception("OIDC group sync: failed to read memberships")
+            raise OIDCFlowError(_GROUP_SYNC_FAILED, status_code=503) from e
         current = {m.partition: m.role.value for m in current_memberships}
 
         # Add missing / update changed roles from the token.
         for partition, role in desired.items():
             if current.get(partition) == role:
                 continue
+            lowering = partition in current and self.ROLE_HIERARCHY[role] < self.ROLE_HIERARCHY[current[partition]]
             try:
                 if partition in current:
                     await self._membership_repo.update_partition_role(user.id, partition, PartitionRole(role))
@@ -899,7 +1006,11 @@ class AuthService:
                         "OIDC group sync: added partition membership"
                     )
             except Exception as e:
-                logger.bind(user_id=user.id, partition=partition, role=role).warning(
+                log = logger.bind(user_id=user.id, partition=partition, role=role)
+                if lowering:
+                    log.exception("OIDC group sync: could not lower partition role")
+                    raise OIDCFlowError(_GROUP_SYNC_FAILED, status_code=503) from e
+                log.warning(
                     f"OIDC group sync: could not apply membership (partition may not exist or other error): {e}"
                 )
 
@@ -936,7 +1047,8 @@ class AuthService:
                         "OIDC group sync: pruned partition membership"
                     )
                 except Exception as e:
-                    logger.bind(user_id=user.id, partition=partition).warning(f"OIDC group sync: prune failed: {e}")
+                    logger.bind(user_id=user.id, partition=partition).exception("OIDC group sync: prune failed")
+                    raise OIDCFlowError(_GROUP_SYNC_FAILED, status_code=503) from e
 
 
 __all__ = [

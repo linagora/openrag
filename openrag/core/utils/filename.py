@@ -6,8 +6,6 @@ Extracted from: components/indexer/utils/files.py (pure parts only).
 """
 
 import re
-import secrets
-import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -36,20 +34,6 @@ def sanitize_filename(filename: str) -> str:
     name = name.strip("_")
 
     return name + ext
-
-
-def make_unique_filename(filename: str) -> str:
-    """Generate a unique filename by prepending timestamp + random hex.
-
-    Args:
-        filename: Original filename
-
-    Returns:
-        Unique filename like "1713700000000_a1b2_original.pdf"
-    """
-    ts = int(time.time() * 1000)
-    rand = secrets.token_hex(2)
-    return f"{ts}_{rand}_{filename}"
 
 
 def extract_temporal_fields(metadata: dict, temporal_fields: list) -> dict:
