@@ -273,7 +273,13 @@ class _VmDataPeak:
         self._thread: threading.Thread | None = None
 
     def _sample(self) -> None:
-        reading = child_vmdata_mb()
+        try:
+            reading = child_vmdata_mb()
+        except MemoryError:
+            # A chunk at its ceiling can leave no room for the read: skip this
+            # one. Raised on the thread, it would end the sampling and print a
+            # traceback outside the logs.
+            return
         if reading is not None and (self.peak_mb is None or reading > self.peak_mb):
             self.peak_mb = reading
 

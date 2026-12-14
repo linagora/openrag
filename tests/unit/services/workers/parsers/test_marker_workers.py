@@ -1832,6 +1832,31 @@ def test_a_sampler_whose_first_reading_runs_out_of_memory_still_parses_the_chunk
     assert (fields["vmdata_before_mb"], fields["vmdata_after_mb"]) == (None, 500)
 
 
+def test_a_sampler_reading_that_runs_out_of_memory_skips_that_sample_and_goes_on(monkeypatch, chunk_memory):
+    log, vmdata = chunk_memory
+    calls = 0
+
+    def thread_first_reading_fails():
+        nonlocal calls
+        calls += 1
+        if calls == 2:  # the first reading on the sampler's thread, after start()'s own
+            raise MemoryError
+        return vmdata()
+
+    thread_errors = []
+    monkeypatch.setattr(threading, "excepthook", thread_errors.append)
+    monkeypatch.setattr(marker_runtime, "child_vmdata_mb", thread_first_reading_fails)
+    monkeypatch.setattr(
+        marker_runtime, "PdfConverter", _fake_converter(vmdata, peak_mb=900, after_mb=500, wait_for_sampler=True)
+    )
+
+    assert marker_runtime.convert_in_child("a.pdf", {}) == ("text", {})
+
+    assert thread_errors == []
+    [(_level, fields)] = log.named("Marker chunk memory")
+    assert (fields["vmdata_before_mb"], fields["vmdata_peak_mb"], fields["vmdata_after_mb"]) == (400, 900, 500)
+
+
 def test_a_cuda_cleanup_that_raises_still_stops_the_sampler(monkeypatch, chunk_memory):
     log, vmdata = chunk_memory
     error = RuntimeError("CUDA error: an illegal memory access was encountered")
