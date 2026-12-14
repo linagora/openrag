@@ -8,9 +8,15 @@ a GPU host.
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
+import os
+import tempfile
 import threading
 import time
+from concurrent.futures import Future
+from concurrent.futures.process import BrokenProcessPool
+from multiprocessing.reduction import DupFd
 from pathlib import Path
 
 import pdf_engine_children
@@ -376,11 +382,11 @@ async def test_a_failed_rebuild_leaves_the_engine_unhealthy_until_one_succeeds(e
     build = engine._new_executor
     failures = []
 
-    def fail_once():
+    def fail_once(*args):
         if not failures:
             failures.append(True)
             raise OSError("no more processes")
-        return build()
+        return build(*args)
 
     # The first chunk's executor is built before the failure is armed.
     task = asyncio.create_task(engine.convert(slow.path))
@@ -394,6 +400,104 @@ async def test_a_failed_rebuild_leaves_the_engine_unhealthy_until_one_succeeds(e
 
     following = _Pdf(tmp_path, "next")
     assert (await engine.convert(following.path))[0] == "p0-4"
+    assert engine.healthy
+
+
+def _prepared_files_in(tmp_path: Path, monkeypatch) -> Path:
+    """Where the engine writes what each child reads, for this test alone."""
+    prepared_dir = tmp_path / "prepared"
+    prepared_dir.mkdir()
+    # Only mkstemp: the temporary directory also holds the sockets multiprocessing
+    # shares descriptors through, whose paths can't be as long as tmp_path.
+    monkeypatch.setattr(tempfile, "mkstemp", functools.partial(tempfile.mkstemp, dir=prepared_dir))
+    return prepared_dir
+
+
+class _ExitOnceWhenUnpickled:
+    """Part of what ``prepare`` returns: the first child that unpickles it dies there."""
+
+    def __init__(self, flag: Path) -> None:
+        self.flag = str(flag)
+
+    def __reduce__(self):
+        return (pdf_engine_children.exit_once, (self.flag,))
+
+
+async def test_a_child_that_dies_reading_what_was_prepared_fails_its_chunk_without_blocking_the_slot(
+    tmp_path, monkeypatch
+):
+    prepared_dir = _prepared_files_in(tmp_path, monkeypatch)
+    # Followed by more than a pipe holds: through the pipe that starts the
+    # child, the parent's write would block for good once the child died.
+    engine = _engine(
+        slots=1,
+        file_timeout=20,
+        prepare=lambda: [_ExitOnceWhenUnpickled(tmp_path / "died"), b"x" * (1 << 20)],
+    )
+    try:
+        started = time.monotonic()
+        with pytest.raises(BrokenProcessPool):
+            await engine.convert(_Pdf(tmp_path, "first").path)
+        assert time.monotonic() - started < 10
+        await _until(lambda: not engine.healthy)
+
+        assert (await engine.convert(_Pdf(tmp_path, "next").path))[0] == "p0-4"
+        assert engine.healthy
+    finally:
+        await asyncio.wait_for(engine.close(grace=1), timeout=10)
+    assert not list(prepared_dir.iterdir())
+
+
+async def test_a_child_whose_initializer_fails_leaves_the_engine_unhealthy_until_one_starts(engines, tmp_path):
+    records = tmp_path / "inits"
+    records.mkdir()
+    engine = engines(slots=1, prepare=lambda: {"init_failures": 2, "init_record_dir": str(records)})
+
+    for name in ("a", "b"):
+        with pytest.raises(BrokenProcessPool):
+            await engine.convert(_Pdf(tmp_path, name).path)
+        await _until(lambda: not engine.healthy)
+
+    assert (await engine.convert(_Pdf(tmp_path, "c").path))[0] == "p0-4"
+    assert engine.healthy
+
+
+class _SharedFd:
+    """Part of what ``prepare`` returns, pickled as torch pickles a shared CPU tensor: a
+    descriptor the parent hands over once, to the first child that asks for it."""
+
+    def __init__(self, fd: int) -> None:
+        self.fd = fd
+
+    def __reduce__(self):
+        return (pdf_engine_children.read_shared_fd, (DupFd(self.fd),))
+
+
+async def test_each_new_child_gets_its_own_copy_of_what_was_prepared(engines, tmp_path, monkeypatch):
+    prepared_dir = _prepared_files_in(tmp_path, monkeypatch)
+    shared = os.open(tmp_path, os.O_RDONLY)
+    try:
+        engine = engines(slots=1, max_tasks_per_child=1, prepare=lambda: _SharedFd(shared))
+        pdfs = [_Pdf(tmp_path, name) for name in ("a", "b")]
+        for pdf in pdfs:
+            assert (await engine.convert(pdf.path))[0] == "p0-4"
+        assert pdfs[0].calls()[0]["pid"] != pdfs[1].calls()[0]["pid"]
+        # Each child's copy is gone once it has read it, while the child lives on.
+        assert not list(prepared_dir.iterdir())
+    finally:
+        os.close(shared)
+
+
+def test_the_start_of_a_replaced_child_does_not_change_the_slots_health(tmp_path):
+    engine = _engine(slots=1)
+    current = Future()
+    current.set_result(1)
+    engine._started_children[0] = current
+    replaced = Future()
+    replaced.add_done_callback(functools.partial(engine._child_started, 0, str(tmp_path / "gone")))
+
+    replaced.set_exception(BrokenProcessPool("the replaced child died"))
+
     assert engine.healthy
 
 
@@ -471,8 +575,8 @@ async def test_a_submit_that_raises_retires_its_executor(engines, tmp_path):
     made = []
     new_executor = engine._new_executor
 
-    def tracked():
-        executor = new_executor()
+    def tracked(*args):
+        executor = new_executor(*args)
         if not made:
 
             def refuse(*args, **kwargs):

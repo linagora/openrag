@@ -18,8 +18,26 @@ from core.utils.child_process import tie_to_parent
 def init(models, memory_limit_mb: int = 0, parent_pid: int | None = None) -> None:
     if parent_pid is not None:
         tie_to_parent(parent_pid)
+    models = models if isinstance(models, dict) else {}
     # As a child that loads its models here.
-    time.sleep((models or {}).get("init_delay", 0))
+    time.sleep(models.get("init_delay", 0))
+    # As a child that can't load them: the first ``init_failures`` children.
+    if models.get("init_failures") and _call_number(Path(models["init_record_dir"])) < models["init_failures"]:
+        raise RuntimeError("could not load the models")
+
+
+def read_shared_fd(shared) -> None:
+    """Unpickled in a child: takes the descriptor the parent shared, as torch does for a CPU tensor."""
+    os.close(shared.detach())
+
+
+def exit_once(flag: str) -> None:
+    """Unpickled in a child: the first child to read it dies there, mid-read; the next ones go on."""
+    try:
+        os.close(os.open(flag, os.O_CREAT | os.O_EXCL))
+    except FileExistsError:
+        return None
+    os._exit(1)
 
 
 def _call_number(record_dir: Path) -> int:
