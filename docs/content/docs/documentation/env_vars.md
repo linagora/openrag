@@ -134,6 +134,7 @@ These settings apply when `DoclingLoader` is selected (`PDFLOADER=DoclingLoader`
 | `DOCLING_POOL_SIZE` | `int` | 1 | Number of Docling worker actors in the Ray pool |
 | `DOCLING_MAX_TASKS_PER_WORKER` | `int` | 2 | Maximum number of PDFs processed concurrently per Docling worker |
 | `DOCLING_NUM_GPUS` | `float` | 0.01 | Fraction of a GPU reserved per Docling worker in Ray's resource accounting |
+| `DOCLING_DOCUMENT_TIMEOUT_RATIO` | `float` | 0.9 | Share of the shorter of `docling_timeout` and `parse_timeout` after which Docling stops a conversion itself. The rest is headroom, so that it normally stops, and frees its GPU, before those two timeouts give up on the file. Docling checks the limit only between batches of pages: a conversion can run one batch past it, and a page stuck in a model call is not interrupted. The file then fails with a timeout error rather than being indexed from the pages done so far. Must be above 0 and below 1. |
 
 ##### OpenAI-Compatible OCR Loader Configuration
 
