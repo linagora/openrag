@@ -497,6 +497,13 @@ class ObjectStoreUnavailableError(ObjectStoreError):
         super().__init__(message, code=code, status_code=status_code, **kwargs)
 
 
+class ObjectExistsError(ObjectStoreError):
+    """A write that must not replace an object, under a key that holds one."""
+
+    def __init__(self, message: str, **kwargs):
+        super().__init__(message, code="OBJECT_EXISTS", **kwargs)
+
+
 # ---------------------------------------------------------------------------
 # Embedding (preserves existing OpenRAG exception classes)
 # ---------------------------------------------------------------------------

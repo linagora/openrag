@@ -92,6 +92,7 @@ from core.utils.cancellation import wait_out
 from core.utils.exceptions import (
     InvalidByteRangeError,
     InvalidObjectKeyError,
+    ObjectExistsError,
     ObjectNotFoundError,
     ObjectStoreError,
     ObjectStoreUnavailableError,
@@ -128,6 +129,9 @@ _NOT_FOUND_CODES = frozenset({"404", "NoSuchKey", "NotFound"})
 _BARE_NOT_FOUND_CODES = frozenset({"404", "NotFound"})
 # A refusal to say anything about the bucket: the credentials may not ask.
 _REFUSED_CODES = frozenset({"403", "AccessDenied", "AllAccessDisabled"})
+_PRECONDITION_FAILED_CODES = frozenset({"412", "PreconditionFailed"})
+# A store without conditional writes.
+_NOT_IMPLEMENTED_CODES = frozenset({"501", "NotImplemented"})
 # Seven days: the longest a SigV4 signed URL is honored.
 _MAX_PRESIGN_SECONDS = 7 * 24 * 3600
 _UNAVAILABLE_CODES = frozenset(
@@ -299,6 +303,8 @@ class S3ObjectStore(ObjectStore):
         key: str,
         stream: AsyncIterable[bytes],
         metadata: Mapping[str, str] | None = None,
+        *,
+        if_absent: bool = False,
     ) -> ObjectInfo:
         """Up to one part, one ``PutObject``; above, a multipart upload whose parts go out as they fill.
 
@@ -307,6 +313,12 @@ class S3ObjectStore(ObjectStore):
         (decision D21 in ``docs/indexing_refactor_decisions.md``). At most one
         part is held in memory; nothing goes to disk. Parts grow every 1,000
         parts, and a stream too large for S3's 10,000 fails before the last.
+
+        With ``if_absent``, the store itself refuses to replace an object
+        (``If-None-Match: *``), one written while the stream was read
+        included: ``ObjectExistsError``. A store that answers that it
+        doesn't implement the condition (501) gets a plain write, with a
+        warning. One that ignores it replaces the object, and nothing tells.
         """
         validate_key(key)
         checked = validate_metadata(metadata)
@@ -350,7 +362,7 @@ class S3ObjectStore(ObjectStore):
             raise
         # The stream is read: from here the write completes, even if the
         # caller is cancelled, and the cancel is raised once it has.
-        finish = asyncio.ensure_future(self._finish_put(key, buffer, upload, extra))
+        finish = asyncio.ensure_future(self._finish_put(key, buffer, upload, extra, if_absent=if_absent))
         cancelled = await wait_out(finish)
         if cancelled is not None:
             if not finish.cancelled() and (error := finish.exception()) is not None:
@@ -388,7 +400,7 @@ class S3ObjectStore(ObjectStore):
             )
         except ObjectStoreError as exc:
             # boto3's managed copy checks the ETag with a HEAD first: a bare 412.
-            if _error_code(exc.__cause__) not in {"PreconditionFailed", "412"}:
+            if _error_code(exc.__cause__) not in _PRECONDITION_FAILED_CODES:
                 raise
             raise ObjectStoreError(f"{src!r} was replaced while it was copied.", key=src) from exc
         # The SHA-256 isn't kept on S3 objects (D21): a copy's is unknown too.
@@ -578,21 +590,24 @@ class S3ObjectStore(ObjectStore):
         upload.parts.append({"ETag": response["ETag"], "PartNumber": number})
 
     async def _finish_put(
-        self, key: str, tail: bytes | bytearray, upload: _Multipart | None, extra: Mapping[str, Any]
+        self,
+        key: str,
+        tail: bytes | bytearray,
+        upload: _Multipart | None,
+        extra: Mapping[str, Any],
+        *,
+        if_absent: bool,
     ) -> None:
         """Send what the stream left: the whole object, or the last part and the completion."""
         if upload is None:
-            await self._call(
-                key, self._client.put_object, Bucket=self._bucket, Key=key, Body=tail, transfer=True, **extra
-            )
+            await self._create(key, self._client.put_object, if_absent=if_absent, Body=tail, transfer=True, **extra)
             return
         try:
             await self._send_part(key, upload, tail)
-            await self._call(
+            await self._create(
                 key,
                 self._client.complete_multipart_upload,
-                Bucket=self._bucket,
-                Key=key,
+                if_absent=if_absent,
                 UploadId=upload.upload_id,
                 MultipartUpload={"Parts": upload.parts},
             )
@@ -601,6 +616,21 @@ class S3ObjectStore(ObjectStore):
             if cancelled is not None and not isinstance(exc, asyncio.CancelledError):
                 raise cancelled from None
             raise
+
+    async def _create(self, key: str, func: Callable[..., Any], *, if_absent: bool, **kwargs: Any) -> None:
+        """Send the request that makes the object appear; with ``if_absent``, only where the key holds none."""
+        if if_absent:
+            try:
+                await self._call(key, func, IfNoneMatch="*", Bucket=self._bucket, Key=key, **kwargs)
+                return
+            except ObjectStoreError as exc:
+                code = _error_code(exc.__cause__)
+                if code in _PRECONDITION_FAILED_CODES:
+                    raise ObjectExistsError(f"An object is already stored under {key!r}.", key=key) from exc
+                if code not in _NOT_IMPLEMENTED_CODES:
+                    raise
+                logger.bind(key=key).warning("The S3 store has no conditional writes; written without the condition.")
+        await self._call(key, func, Bucket=self._bucket, Key=key, **kwargs)
 
     async def _abort_multipart(self, key: str, upload: _Multipart) -> asyncio.CancelledError | None:
         """Drop the parts sent, even if the caller is cancelled meanwhile; a failure is only logged.
