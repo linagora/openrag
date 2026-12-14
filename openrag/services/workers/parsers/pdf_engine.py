@@ -18,7 +18,6 @@ import time
 from collections.abc import Callable, Hashable
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass
-from multiprocessing.reduction import ForkingPickler
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -79,7 +78,8 @@ class PdfBackend(Protocol):
         """Loaded once in this process, on a thread, and handed to every child's ``child_init``.
 
         Pickled for each new child into a file it reads, never through the pipe
-        that starts it (``pdf_runtime.init_child_from_file``).
+        that starts it (``pdf_runtime.init_child_from_file``); the descriptors of
+        its shared CPU tensors are passed to the child when it is spawned.
         """
         ...
 
@@ -113,8 +113,10 @@ class LocalPdfEngine:
     large ones instead of behind every chunk queued before it.
 
     Blocking work (preparing, starting a child, killing one, counting pages)
-    runs on the engine's own threads, never on the event loop. Those threads
-    live as long as the engine: a child dies with the thread that started it
+    runs on the engine's own threads, never on the event loop. Page counts have
+    a thread of their own: a count that stalls in pdfium, or many waiting for
+    its lock, never holds up a child's start or kill. Those threads live as
+    long as the engine: a child dies with the thread that started it
     (``tie_to_parent``).
     """
 
@@ -125,8 +127,10 @@ class LocalPdfEngine:
         slots = self._settings.slots
 
         # Enough threads for every slot to start or recycle a child at once,
-        # plus one for preparing and the page counts.
+        # plus one for preparing and for close.
         self._threads = ThreadPoolExecutor(max_workers=2 * slots + 1, thread_name_prefix=backend.name.lower())
+        # One: pdfium counts one file at a time in this process anyway.
+        self._counting = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"{backend.name.lower()}-pages")
         self._executors: list[ProcessPoolExecutor | None] = [None] * slots
         # Serializes a slot's submit with its rebuild and with close.
         self._slot_locks = [threading.Lock() for _ in range(slots)]
@@ -137,7 +141,8 @@ class LocalPdfEngine:
         self._failed_rebuilds: set[int] = set()
         # Chunks submitted to each slot's current child, for max_tasks_per_child.
         self._submitted = [0] * slots
-        # Per slot, a call that ends once its current child is initialized.
+        # Per slot, a call that ends once its current child is initialized;
+        # None once the child is killed, so that its start changes nothing.
         self._started_children: list[Future | None] = [None] * slots
         # Per slot, the file its current child reads ``prepared`` from.
         self._prepared_files: list[str | None] = [None] * slots
@@ -152,6 +157,8 @@ class LocalPdfEngine:
         # close gives its grace to, including a chunk still being submitted.
         self._admitted: set[asyncio.Future] = set()
         self._recycles: set[asyncio.Task] = set()
+        # The one shutdown every close awaits.
+        self._closing: asyncio.Task | None = None
 
     @property
     def healthy(self) -> bool:
@@ -219,19 +226,31 @@ class LocalPdfEngine:
             ) from exc
 
     async def close(self, grace: float) -> None:
-        """Convert nothing more: wait up to *grace* seconds for running chunks, then kill every child."""
+        """Convert nothing more: wait up to *grace* seconds for running chunks, then kill every child.
+
+        Every call awaits the same shutdown, started by the first with its
+        *grace*, and a caller that is cancelled leaves it running.
+        """
         self._closed = True
+        if self._closing is None:
+            self._closing = asyncio.create_task(self._shut_down(grace))
+        await asyncio.shield(self._closing)
+
+    async def _shut_down(self, grace: float) -> None:
         running = set(self._admitted)
         if running:
             await asyncio.wait(running, timeout=grace)
         await asyncio.get_running_loop().run_in_executor(self._threads, self._kill_every_child)
         self._threads.shutdown(wait=False, cancel_futures=True)
+        # Not cancelled: a count that ends lets its conversion fail as closed,
+        # where a cancelled one would raise CancelledError in a caller nobody cancelled.
+        self._counting.shutdown(wait=False)
 
     # ----- a file -----
 
     async def _convert(self, file_path: str, options: dict[str, Any]) -> Any:
         loop = asyncio.get_running_loop()
-        total_pages = await loop.run_in_executor(self._threads, self._page_count, file_path)
+        total_pages = await loop.run_in_executor(self._counting, self._page_count, file_path)
         pages = pdf_runtime.capped_page_count(total_pages)
         if pages < total_pages:
             logger.warning(f"PDF has {total_pages} pages; processing only the first {pages} (max page cap)")
@@ -424,9 +443,9 @@ class LocalPdfEngine:
         """Kill the slot's child, if any, and give the slot a new executor. Hold the slot's lock."""
         self._kill_slot(slot)
         try:
-            prepared_file = self._write_prepared()
+            prepared_file, fds = self._write_prepared()
             self._prepared_files[slot] = prepared_file
-            executor = self._new_executor(prepared_file)
+            executor = self._new_executor(prepared_file, fds)
             self._executors[slot] = executor
             # Starts the child now: its initializer runs before this call, so the
             # call ends when the child is ready for chunks.
@@ -443,20 +462,24 @@ class LocalPdfEngine:
         self._submitted[slot] = 0
         return executor
 
-    def _write_prepared(self) -> str:
-        """``prepared`` pickled for one child, in a file only this user can read.
+    def _write_prepared(self) -> tuple[str, list[int]]:
+        """``prepared`` pickled for one child, in a file only this user can read, and the descriptors it names.
 
         Not passed through the pipe that starts the child: CPython writes it
         there while it keeps the child's end open, so a child that dies before
         reading it all (a full GPU, a memory kill) blocks the write for good,
-        with the slot's lock held. Pickled again for each child: torch hands a
-        shared CPU tensor's descriptor to one reader only.
+        with the slot's lock held. Pickled again for each child: torch counts
+        each pickle of a CUDA tensor as one handoff, to one reader.
         """
-        data = ForkingPickler.dumps(self._prepared)
+        data, fds = pdf_runtime.pickle_prepared(self._prepared)
         fd, path = tempfile.mkstemp(prefix=f"openrag-{self._backend.name.lower()}-prepared-")
-        with os.fdopen(fd, "wb") as file:
-            file.write(data)
-        return path
+        try:
+            with os.fdopen(fd, "wb") as file:
+                file.write(data)
+        except BaseException:
+            _remove(path)
+            raise
+        return path, fds
 
     def _child_started(self, slot: int, prepared_file: str, started: Future) -> None:
         """The slot's health from how its child's start ended; a replaced child's start changes nothing."""
@@ -469,11 +492,17 @@ class LocalPdfEngine:
             else:
                 self._failed_rebuilds.discard(slot)
 
-    def _new_executor(self, prepared_file: str) -> ProcessPoolExecutor:
+    def _new_executor(self, prepared_file: str, fds: list[int]) -> ProcessPoolExecutor:
         return ProcessPoolExecutor(
             max_workers=1,
             initializer=pdf_runtime.init_child_from_file,
-            initargs=(self._backend.child_init, prepared_file, self._settings.memory_limit_mb, os.getpid()),
+            initargs=(
+                self._backend.child_init,
+                prepared_file,
+                pdf_runtime.PassedFds(fds),
+                self._settings.memory_limit_mb,
+                os.getpid(),
+            ),
             mp_context=mp.get_context("spawn"),
         )
 
@@ -481,6 +510,9 @@ class LocalPdfEngine:
         """Kill the slot's child and everything it started. Hold the slot's lock."""
         executor = self._executors[slot]
         self._executors[slot] = None
+        with self._health_lock:
+            # Its start may still end, in either way, after a replacement failed.
+            self._started_children[slot] = None
         pdf_runtime.force_kill_executor(executor, logger)
         prepared_file = self._prepared_files[slot]
         self._prepared_files[slot] = None

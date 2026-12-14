@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 from core.utils.child_process import tie_to_parent
+from core.utils.process_limits import apply_parse_memory_limit
 
 
 def init(models, memory_limit_mb: int = 0, parent_pid: int | None = None) -> None:
@@ -24,6 +25,8 @@ def init(models, memory_limit_mb: int = 0, parent_pid: int | None = None) -> Non
     # As a child that can't load them: the first ``init_failures`` children.
     if models.get("init_failures") and _call_number(Path(models["init_record_dir"])) < models["init_failures"]:
         raise RuntimeError("could not load the models")
+    # As Marker's child: the engine's memory_limit_mb, as RLIMIT_DATA.
+    apply_parse_memory_limit(memory_limit_mb, process="Test child", setting="memory_limit_mb", min_headroom_mb=0)
 
 
 def read_shared_fd(shared) -> None:
@@ -69,6 +72,9 @@ def convert(file_path: str, page_range: list[int] | None, options: dict | None =
         raise RuntimeError(f"conversion {number} failed")
     if spec.get("memory"):
         raise MemoryError("over the parse ceiling")
+    if spec.get("allocate_mb"):
+        # Counted against RLIMIT_DATA once reserved, whether or not it is touched.
+        bytearray(spec["allocate_mb"] << 20)
     delay = spec.get("delay", 0)
     if page_range and page_range[0] == 0:
         delay = spec.get("first_chunk_delay", delay)

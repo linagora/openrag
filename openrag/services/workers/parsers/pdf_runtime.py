@@ -2,14 +2,17 @@
 
 Marker's Ray pool uses it today; the local engine shares it. The page count,
 the chunk plan (up to the shared page cap), the force-kill of a wedged child,
-the local engine's child initializer, and the mapping of an allocator failure
-to ``MemoryError``. It imports neither Marker nor Docling, so a process that
-converts with one parser never loads the other.
+the local engine's handoff of ``prepared`` and its child initializer, and the
+mapping of an allocator failure to ``MemoryError``. It imports neither Marker
+nor Docling, so a process that converts with one parser never loads the other.
 """
 
 from __future__ import annotations
 
+import os
 import pickle
+from multiprocessing import context, reduction
+from multiprocessing.reduction import ForkingPickler
 
 from core.indexing.pdf_integrity import pdfium_page_count
 from core.indexing.pdf_page_cap import pdf_page_cap
@@ -131,26 +134,106 @@ def as_parse_memory_error(exc: BaseException) -> MemoryError | None:
     return None
 
 
-def init_child_from_file(child_init, prepared_file: str, memory_limit_mb: int, parent_pid: int) -> None:
+# In a starting child: the descriptors it inherited, while ``prepared`` is read.
+_inherited_fds: list[int] = []
+
+
+class _InheritedFd:
+    """A descriptor of ``prepared``, in a child that inherited it when it was spawned."""
+
+    def __init__(self, index: int) -> None:
+        self.index = index
+
+    def detach(self) -> int:
+        # A copy: torch closes what it detaches, and two tensors can share one descriptor.
+        return os.dup(_inherited_fds[self.index])
+
+
+class _DescriptorRecorder:
+    """Stands in for the popen of a child being spawned while ``prepared`` is pickled.
+
+    ``reduction.DupFd`` then records each descriptor and pickles its index, as it
+    does for a child's arguments, instead of handing a copy of it to the resource
+    sharer, which keeps that copy open until a child asks for it: a child that
+    dies before reading ``prepared`` would leave every one of them open here.
+    """
+
+    def __init__(self) -> None:
+        self.fds: dict[int, int] = {}
+
+    def duplicate_for_child(self, fd: int) -> int:
+        # Once each: a descriptor passed twice fails the spawn.
+        return self.fds.setdefault(fd, len(self.fds))
+
+    def DupFd(self, index: int) -> _InheritedFd:  # noqa: N802 - the name reduction.DupFd calls
+        return _InheritedFd(index)
+
+
+def pickle_prepared(prepared) -> tuple[bytes, list[int]]:
+    """``prepared`` pickled for the local engine's children, and the descriptors each child must inherit.
+
+    Torch pickles a shared CPU tensor as its descriptor (``reduction.DupFd``):
+    those are passed to a child when it is spawned (``PassedFds``), so nothing
+    stays open here when a child dies before reading them.
+    """
+    recorder = _DescriptorRecorder()
+    # Thread-local: a child spawned on another thread meanwhile is not affected.
+    previous = context.get_spawning_popen()
+    context.set_spawning_popen(recorder)
+    try:
+        data = ForkingPickler.dumps(prepared)
+    finally:
+        context.set_spawning_popen(previous)
+    return data, list(recorder.fds)
+
+
+class PassedFds:
+    """Descriptors a child inherits when it is spawned, from its initializer's arguments.
+
+    Pickled while the child is spawned, so ``reduction.DupFd`` passes each one to
+    the new process, and the child receives them as a list of descriptors.
+    """
+
+    def __init__(self, fds: list[int]) -> None:
+        self.fds = tuple(fds)
+
+    def __reduce__(self):
+        return (_received_fds, (tuple(reduction.DupFd(fd) for fd in self.fds),))
+
+
+def _received_fds(wrapped) -> list[int]:
+    return [fd.detach() for fd in wrapped]
+
+
+def init_child_from_file(child_init, prepared_file: str, fds: list[int], memory_limit_mb: int, parent_pid: int) -> None:
     """A ``LocalPdfEngine`` child's initializer: tie it to its parent, read ``prepared``, run the backend's.
 
     ``prepared`` comes from a file and not from the pipe that started the child,
     so a child that dies reading it breaks its executor instead of blocking the
-    parent's write. Tied first, so a child whose parent is already gone exits
-    before loading anything.
+    parent's write. *fds* are the descriptors it names (``pickle_prepared``),
+    closed once it is read. Tied first, so a child whose parent is already gone
+    exits before loading anything.
     """
     tie_to_parent(parent_pid)
-    with open(prepared_file, "rb") as file:
-        prepared = pickle.load(file)
+    _inherited_fds[:] = fds
+    try:
+        with open(prepared_file, "rb") as file:
+            prepared = pickle.load(file)
+    finally:
+        _inherited_fds.clear()
+        for fd in fds:
+            os.close(fd)
     child_init(prepared, memory_limit_mb, parent_pid)
 
 
 __all__ = [
+    "PassedFds",
     "as_parse_memory_error",
     "capped_page_count",
     "create_chunks",
     "force_kill_executor",
     "init_child_from_file",
     "page_count",
+    "pickle_prepared",
     "plan_chunks",
 ]
