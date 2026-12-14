@@ -8,6 +8,8 @@ import pytest
 from core.models.catalog import DocumentRecord, DocumentStatus
 from services.storage.postgres_store import PostgresStore
 
+from .test_file_fences import _wait_until_blocked_by
+
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")]
 
 
@@ -413,8 +415,8 @@ async def test_a_file_id_committed_after_the_check_refuses_the_insert_and_leaves
                 require_existing_partition=True,
             )
         )
-        await asyncio.sleep(0.3)
-        assert not adding.done()
+        # Only the INSERT waits on the open row: the check reads past it.
+        await _wait_until_blocked_by(postgres_store, other)
         await writing.commit()
     finally:
         await pool.release(other)
