@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING
 from core.models.workspace import Workspace
 from core.ports.workspace_repo import WorkspaceRepository
 from core.utils.exceptions import PostgresUnavailableError
-from services.persistence.errors import translates_postgres_errors
+from services.persistence.errors import session_closed, translates_postgres_errors
 from services.persistence.file_count import decrement_file_counts
 from services.persistence.queue_cancel import cancel_queue_jobs_on, lock_delete_users_on, lock_file_for_delete_on
 
@@ -75,13 +75,13 @@ class PgWorkspaceRepository(WorkspaceRepository):
                 owned._cleanup_target = None
                 # A disconnected owner cannot mutate state through a new
                 # connection. PostgreSQL releases its lock on disconnect.
-                if not conn.is_closed():
+                if not session_closed(conn):
                     await conn.execute("SELECT pg_advisory_unlock(hashtextextended($1, 0))", key)
 
     def _owned_connection(self, file_id: str, partition: str):
         if self._cleanup_conn is None or self._cleanup_target != (file_id, partition):
             raise RuntimeError("Cleanup requires an active owning session")
-        if self._cleanup_conn.is_closed():
+        if session_closed(self._cleanup_conn):
             # Lost while the cleanup waited on the vector store: asyncpg then
             # raises a bare InterfaceError("connection is closed"), with no
             # connection error behind it to translate.

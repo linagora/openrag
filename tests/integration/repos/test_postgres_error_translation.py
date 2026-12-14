@@ -151,3 +151,19 @@ async def test_a_session_dropped_while_idle_between_two_commands_is_an_outage(po
         assert classify_failure(raised.value).error_code == "dependency_unavailable"
     finally:
         await held.close()
+
+
+async def test_dropped_pooled_cleanup_session_is_an_outage(postgres_store):
+    from services.persistence.file_fence_repo import PgFileFenceRepository
+
+    async with postgres_store.workspace_repo.cleanup_session("f", "p") as owned:
+        held = owned._cleanup_conn
+        closed = asyncio.Event()
+        held.add_termination_listener(lambda _: closed.set())
+        await postgres_store.pool.execute("SELECT pg_terminate_backend($1)", held.get_server_pid())
+        await asyncio.wait_for(closed.wait(), timeout=5)
+        with pytest.raises(PostgresUnavailableError):
+            await owned.finalize_claimed_file_cleanup("f", "p")
+        for lock in (PgFileFenceRepository.try_lock_creation, PgFileFenceRepository.lock_creation):
+            with pytest.raises(PostgresUnavailableError):
+                await lock(held, "p", "f")

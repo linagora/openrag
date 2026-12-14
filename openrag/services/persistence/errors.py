@@ -80,6 +80,22 @@ def _command_timeout(exc: BaseException) -> bool:
     return "asyncpg/protocol/" in tb.tb_frame.f_code.co_filename.replace("\\", "/")
 
 
+def _closed_session(exc: BaseException | None) -> bool:
+    return isinstance(exc, asyncpg.InterfaceError) and str(exc).endswith(
+        ("connection is closed", "connection has been released back to the pool")
+    )
+
+
+def session_closed(connection: asyncpg.Connection) -> bool:
+    """A disconnected pool proxy can no longer answer is_closed()."""
+    try:
+        return connection.is_closed()
+    except asyncpg.InterfaceError as exc:
+        if _closed_session(exc):
+            return True
+        raise
+
+
 def translate_postgres_error(exc: BaseException) -> BaseException | None:
     """Our exception for a driver transport error, or ``None`` to let it through."""
     if isinstance(exc, PostgresError):
@@ -99,7 +115,7 @@ def translate_postgres_error(exc: BaseException) -> BaseException | None:
         # is closed"). Its class is the generic one; its text is fixed, and
         # sets it apart from the other InterfaceErrors ("pool is closed", "a
         # connection is already acquired"), which are bugs, left as they are.
-        if inner is None and str(exc).endswith("connection is closed"):
+        if _closed_session(exc) and (inner is None or _closed_session(inner)):
             return PostgresUnavailableError("Postgres is unavailable (the session's connection is closed)")
         return None
     if _command_timeout(exc):
@@ -181,11 +197,13 @@ def translates_postgres_errors[C: type](cls: C) -> C:
     for name, attribute in list(vars(cls).items()):
         if name.startswith("_"):
             continue
-        if inspect.iscoroutinefunction(attribute):
+        if isinstance(attribute, staticmethod) and inspect.iscoroutinefunction(attribute.__func__):
+            setattr(cls, name, staticmethod(_translating(attribute.__func__)))
+        elif inspect.iscoroutinefunction(attribute):
             setattr(cls, name, _translating(attribute))
         elif _is_async_context_manager(attribute):
             setattr(cls, name, _translating_context(attribute))
     return cls
 
 
-__all__ = ["translate_postgres_error", "translates_postgres_errors"]
+__all__ = ["session_closed", "translate_postgres_error", "translates_postgres_errors"]

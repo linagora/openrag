@@ -275,3 +275,11 @@ def test_a_session_found_closed_between_two_commands_is_unavailable(message):
 @pytest.mark.parametrize("message", ["pool is closed", "cannot perform operation: another operation is in progress"])
 def test_an_interface_error_that_is_a_bug_goes_through(message):
     assert translate_postgres_error(asyncpg.exceptions.InterfaceError(message)) is None
+
+
+def test_transaction_exit_after_pool_disconnect_is_an_outage():
+    error = asyncpg.InterfaceError("cannot call Transaction.__aexit__(): the underlying connection is closed")
+    error.__context__ = asyncpg.InterfaceError(
+        "cannot call Connection.execute(): connection has been released back to the pool"
+    )
+    assert isinstance(translate_postgres_error(error), PostgresUnavailableError)
