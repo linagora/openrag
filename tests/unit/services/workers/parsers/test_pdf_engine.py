@@ -8,6 +8,7 @@ a GPU host.
 from __future__ import annotations
 
 import asyncio
+import errno
 import functools
 import json
 import os
@@ -140,7 +141,8 @@ async def test_never_more_chunks_run_than_slots(engines, tmp_path):
     for _, step in edges:
         running += step
         most = max(most, running)
-    assert most == 2
+    # The ceiling only: two children running at once depends on how fast the second starts.
+    assert most <= 2
 
 
 async def test_a_pdf_over_the_page_cap_converts_only_the_capped_pages(engines, tmp_path):
@@ -345,6 +347,20 @@ async def test_a_chunk_over_the_memory_ceiling_is_not_retried_and_its_child_is_r
     assert _dead(old_pid)
 
 
+async def test_a_file_over_the_memory_ceiling_fails_alone(engines, tmp_path):
+    """#1584: each child runs under the engine's memory_limit_mb (RLIMIT_DATA)."""
+    engine = engines(slots=1, max_retries=2, memory_limit_mb=1024)
+    over = _Pdf(tmp_path, "over", allocate_mb=2048)
+
+    with pytest.raises(MemoryError):
+        await engine.convert(over.path)
+    assert len(over.calls()) == 1
+
+    under = _Pdf(tmp_path, "under", allocate_mb=64)
+    assert (await engine.convert(under.path))[0] == "p0-4"
+    assert under.calls()[0]["pid"] != over.calls()[0]["pid"]
+
+
 # ── A child that may still run ───────────────────────────────────────
 
 
@@ -373,6 +389,66 @@ async def test_a_cancelled_conversion_has_its_child_killed(engines, tmp_path):
     await _until(lambda: _dead(slow.calls()[0]["pid"]))
     following = _Pdf(tmp_path, "next")
     assert (await engine.convert(following.path))[0] == "p0-4"
+
+
+async def test_a_chunk_cancelled_while_it_is_submitted_is_not_left_on_the_rebuilt_child(engines, tmp_path, monkeypatch):
+    engine = engines(slots=1, child_timeout=3)
+    await engine.start()
+    abandoned = _Pdf(tmp_path, "abandoned", delay=60)
+    submit, rebuild = engine._submit, engine._rebuild
+    entered, gate, rebuilt = threading.Event(), threading.Event(), threading.Event()
+
+    def submit_held_before_the_lock(*args):
+        entered.set()
+        gate.wait(10)
+        return submit(*args)
+
+    def rebuild_and_record(slot):
+        rebuild(slot)
+        rebuilt.set()
+
+    monkeypatch.setattr(engine, "_submit", submit_held_before_the_lock)
+    monkeypatch.setattr(engine, "_rebuild", rebuild_and_record)
+    task = asyncio.create_task(engine.convert(abandoned.path))
+    assert await asyncio.to_thread(entered.wait, 10), "the submission never started"
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    # A recycle that does not wait for the submission rebuilds the slot first.
+    await asyncio.to_thread(rebuilt.wait, 2)
+    gate.set()
+
+    # The next file gets a child with nothing queued ahead of its chunk.
+    following = _Pdf(tmp_path, "next")
+    assert (await engine.convert(following.path))[0] == "p0-4"
+
+
+async def test_page_counts_that_stall_hold_up_neither_a_kill_nor_close(tmp_path):
+    gate = threading.Event()
+    stalling: list[str] = []
+
+    def count(file_path: str) -> int:
+        if "stalled" in file_path:
+            stalling.append(file_path)
+            gate.wait(30)
+        return _page_count(file_path)
+
+    engine = LocalPdfEngine(_Backend(slots=1), page_count=count)
+    running = _Pdf(tmp_path, "running", delay=60)
+    first = asyncio.create_task(engine.convert(running.path))
+    await _until(lambda: running.calls())
+    # As many as the engine has threads for its slots.
+    stalled = [asyncio.create_task(engine.convert(_Pdf(tmp_path, f"stalled{i}").path)) for i in range(3)]
+    # Once one count runs, all three are asked for: the others wait behind it.
+    await _until(lambda: stalling)
+    try:
+        await asyncio.wait_for(engine.close(grace=0), timeout=5)
+        assert _dead(running.calls()[0]["pid"])
+    finally:
+        gate.set()
+    for task in (first, *stalled):
+        with pytest.raises(PdfEngineClosed):
+            await task
 
 
 async def test_a_failed_rebuild_leaves_the_engine_unhealthy_until_one_succeeds(engines, tmp_path, monkeypatch):
@@ -407,8 +483,8 @@ def _prepared_files_in(tmp_path: Path, monkeypatch) -> Path:
     """Where the engine writes what each child reads, for this test alone."""
     prepared_dir = tmp_path / "prepared"
     prepared_dir.mkdir()
-    # Only mkstemp: the temporary directory also holds the sockets multiprocessing
-    # shares descriptors through, whose paths can't be as long as tmp_path.
+    # Only mkstemp: multiprocessing puts its own files in the temporary
+    # directory too, some under paths that can't be as long as tmp_path.
     monkeypatch.setattr(tempfile, "mkstemp", functools.partial(tempfile.mkstemp, dir=prepared_dir))
     return prepared_dir
 
@@ -463,8 +539,8 @@ async def test_a_child_whose_initializer_fails_leaves_the_engine_unhealthy_until
 
 
 class _SharedFd:
-    """Part of what ``prepare`` returns, pickled as torch pickles a shared CPU tensor: a
-    descriptor the parent hands over once, to the first child that asks for it."""
+    """Part of what ``prepare`` returns, pickled as torch pickles a shared CPU tensor:
+    a descriptor, through ``DupFd``."""
 
     def __init__(self, fd: int) -> None:
         self.fd = fd
@@ -486,6 +562,81 @@ async def test_each_new_child_gets_its_own_copy_of_what_was_prepared(engines, tm
         assert not list(prepared_dir.iterdir())
     finally:
         os.close(shared)
+
+
+def _descriptors_open_on(path: Path) -> int:
+    """How many descriptors this process has open on *path*."""
+    target = os.path.realpath(path)
+    count = 0
+    for fd in os.listdir("/proc/self/fd"):
+        try:
+            count += os.readlink(f"/proc/self/fd/{fd}") == target
+        except OSError:
+            continue  # closed meanwhile
+    return count
+
+
+async def test_a_child_that_dies_before_reading_a_shared_descriptor_leaves_no_copy_open(tmp_path):
+    shared_dir = tmp_path / "shared"
+    shared_dir.mkdir()
+    shared = os.open(shared_dir, os.O_RDONLY)
+    # The first child dies unpickling what comes before the descriptor.
+    engine = _engine(slots=1, prepare=lambda: [_ExitOnceWhenUnpickled(tmp_path / "died"), _SharedFd(shared)])
+    try:
+        with pytest.raises(BrokenProcessPool):
+            await engine.convert(_Pdf(tmp_path, "first").path)
+        assert _descriptors_open_on(shared_dir) == 1
+
+        assert (await engine.convert(_Pdf(tmp_path, "next").path))[0] == "p0-4"
+        assert _descriptors_open_on(shared_dir) == 1
+    finally:
+        await engine.close(grace=0)
+        os.close(shared)
+
+
+def test_a_prepared_file_that_cannot_be_written_is_removed(tmp_path, monkeypatch):
+    prepared_dir = _prepared_files_in(tmp_path, monkeypatch)
+    engine = _engine(slots=1)
+    opened = os.fdopen
+
+    class _Full:
+        def __init__(self, fd: int, mode: str) -> None:
+            self.file = opened(fd, mode)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc) -> None:
+            self.file.close()
+
+        def write(self, data: bytes) -> int:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(os, "fdopen", _Full)
+    with pytest.raises(OSError, match="No space"):
+        engine._write_prepared()
+    assert not list(prepared_dir.iterdir())
+
+
+def test_a_killed_childs_start_does_not_clear_its_replacements_failure(tmp_path, monkeypatch):
+    prepared_dir = _prepared_files_in(tmp_path, monkeypatch)
+    engine = _engine(slots=1)
+    killed = Future()
+    engine._started_children[0] = killed
+    killed.add_done_callback(functools.partial(engine._child_started, 0, str(tmp_path / "gone")))
+
+    def no_process(*args):
+        raise OSError("no more processes")
+
+    engine._new_executor = no_process
+    with pytest.raises(OSError):
+        engine._replace_executor(0)
+    assert not engine.healthy
+
+    # The killed child's start ends late, initialized.
+    killed.set_result(1234)
+    assert not engine.healthy
+    assert not list(prepared_dir.iterdir())
 
 
 def test_the_start_of_a_replaced_child_does_not_change_the_slots_health(tmp_path):
@@ -553,6 +704,26 @@ async def test_close_gives_its_grace_to_a_chunk_still_being_submitted(tmp_path):
     assert (await task)[0] == "p0-4"
 
 
+async def test_a_close_whose_caller_is_cancelled_still_kills_every_child(tmp_path):
+    engine = _engine(slots=1)
+    slow = _Pdf(tmp_path, "slow", delay=60)
+    task = asyncio.create_task(engine.convert(slow.path))
+    await _until(lambda: slow.calls())
+
+    closing = asyncio.create_task(engine.close(grace=1))
+    await asyncio.sleep(0.2)
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+
+    await _until(lambda: _dead(slow.calls()[0]["pid"]), timeout=10)
+    with pytest.raises(PdfEngineClosed):
+        await task
+    # Every later call awaits the same shutdown, over by now.
+    await asyncio.wait_for(engine.close(grace=0), timeout=5)
+    await asyncio.wait_for(engine.close(grace=0), timeout=5)
+
+
 async def test_a_child_is_replaced_by_the_engine_after_its_chunks(engines, tmp_path):
     engine = engines(slots=1, max_tasks_per_child=2)
     pdfs = [_Pdf(tmp_path, name) for name in ("a", "b", "c")]
@@ -578,24 +749,86 @@ async def test_a_submit_that_raises_retires_its_executor(engines, tmp_path):
     def tracked(*args):
         executor = new_executor(*args)
         if not made:
+            submit = executor.submit
 
-            def refuse(*args, **kwargs):
+            def refuse_chunks(fn, *args, **kwargs):
+                # The child starts: only its chunk is refused.
+                if fn is os.getpid:
+                    return submit(fn, *args, **kwargs)
                 raise OSError("no process slot left")
 
-            executor.submit = refuse
+            executor.submit = refuse_chunks
         made.append(executor)
         return executor
 
     engine._new_executor = tracked
     with pytest.raises(OSError):
         await engine.convert(_Pdf(tmp_path, "refused").path)
-    # A child that can't start is a failed rebuild, not a healthy slot.
-    assert not engine.healthy
+    assert engine._executors[0] is None
 
     # The chunk it may have queued is gone with it: the next one gets a new executor.
     assert (await engine.convert(_Pdf(tmp_path, "next").path))[0] == "p0-4"
     assert len(made) == 2
     assert engine.healthy
+
+
+@pytest.mark.parametrize("setting", [{"slots": 0}, {"max_retries": -1}])
+def test_settings_no_conversion_could_run_with_are_refused(setting):
+    with pytest.raises(ValueError):
+        _Backend(**setting)
+
+
+async def test_a_missing_file_is_named_without_its_path(engines, tmp_path):
+    hidden = tmp_path / "private-dir"
+
+    with pytest.raises(FileNotFoundError) as raised:
+        await engines(slots=1).convert(str(hidden / "gone.pdf"))
+    assert "gone.pdf" in str(raised.value) and "private-dir" not in str(raised.value)
+    assert raised.value.__cause__ is None and raised.value.__suppress_context__
+
+
+async def test_a_closed_engine_keeps_no_models_even_from_a_load_still_running(tmp_path):
+    loaded = threading.Event()
+
+    def prepare():
+        loaded.wait(10)
+        return {"models": "large"}
+
+    engine = _engine(slots=1, prepare=prepare)
+    starting = asyncio.create_task(engine.start())
+    await asyncio.sleep(0.2)
+    await engine.close(grace=0)
+    loaded.set()
+    with pytest.raises(PdfEngineClosed):
+        await starting
+    assert engine._prepared is None
+
+    used = _engine(slots=1)
+    assert (await used.convert(_Pdf(tmp_path, "a").path))[0] == "p0-4"
+    await used.close(grace=0)
+    assert used._prepared is None
+
+
+async def test_a_prepared_file_that_cannot_be_removed_stops_no_kill(tmp_path, monkeypatch):
+    _prepared_files_in(tmp_path, monkeypatch)
+    engine = _engine(slots=2)
+    slow = _Pdf(tmp_path, "slow", pages=20, delay=60)
+    task = asyncio.create_task(engine.convert(slow.path))
+    await _until(lambda: len(slow.calls()) == 2)
+    unlink = os.unlink
+
+    def refuse_prepared(path, *args, **kwargs):
+        if "prepared" in os.path.basename(path):
+            raise PermissionError(errno.EACCES, "Permission denied", path)
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", refuse_prepared)
+    await asyncio.wait_for(engine.close(grace=0), timeout=10)
+    monkeypatch.undo()
+
+    assert all(_dead(call["pid"]) for call in slow.calls())
+    with pytest.raises(PdfEngineClosed):
+        await task
 
 
 def test_building_the_engine_starts_no_child():

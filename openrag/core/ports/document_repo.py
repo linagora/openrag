@@ -121,6 +121,18 @@ class DocumentRepository(ABC):
         ...
 
     @abstractmethod
+    async def list_file_locators(
+        self, *, after: tuple[str, str] | None = None, limit: int = 1000
+    ) -> list[dict[str, str | None]]:
+        """One page of every file's ``file_id``, ``partition``, ``object_key`` and ``source``.
+
+        Ordered by file id, then partition; ``after`` is the ``(file_id,
+        partition)`` of the last row of the previous page. An empty page ends
+        the listing.
+        """
+        ...
+
+    @abstractmethod
     async def get_indexation_config(self, file_id: str, partition: str) -> dict[str, Any] | None:
         """Return the config snapshot, embedder included, one catalog row was indexed with."""
         ...

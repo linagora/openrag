@@ -156,6 +156,7 @@ _ENV_OVERRIDES: list[tuple[str, str, type]] = [
     ("DOCLING_NUM_GPUS", "loader.docling_num_gpus", float),
     ("DOCLING_POOL_SIZE", "loader.docling_pool_size", int),
     ("DOCLING_MAX_TASKS_PER_WORKER", "loader.docling_max_tasks_per_worker", int),
+    ("DOCLING_DOCUMENT_TIMEOUT_RATIO", "loader.docling_document_timeout_ratio", float),
     ("DOCLING_CHUNK_SIZE", "loader.docling_chunk_size", int),
     ("DOCLING_PARSE_MEMORY_LIMIT_MB", "loader.docling_parse_memory_limit_mb", int),
     ("DOCLING_MAX_TASKS_PER_CHILD", "loader.docling_max_tasks_per_child", int),

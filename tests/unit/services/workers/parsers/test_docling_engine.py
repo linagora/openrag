@@ -18,6 +18,8 @@ import pytest
 import torch
 from core.config.indexation import LoaderConfig
 from core.models.document import Document, DocumentType
+from core.utils.exceptions import ChunkTimeoutError
+from docling.datamodel.settings import DEFAULT_PAGE_RANGE
 from docling_core.types.doc.base import BoundingBox, Size
 from docling_core.types.doc.document import DoclingDocument, ImageRef, ProvenanceItem
 from docling_core.types.doc.labels import DocItemLabel
@@ -34,7 +36,8 @@ def _config(**loader) -> SimpleNamespace:
     settings = {
         "docling_max_tasks_per_worker": 2,
         "docling_chunk_size": 0,
-        "docling_child_timeout": 54.0,
+        "docling_child_timeout": 57.0,
+        "docling_document_timeout": 54.0,
         "docling_timeout": 60,
         "docling_max_task_retry": 3,
         "docling_retry_base_delay": 2.0,
@@ -68,7 +71,7 @@ def _chunk(first_page: int, last_page: int) -> DoclingPages:
 def test_the_engine_runs_on_the_docling_settings():
     settings = DoclingBackend(_config(docling_parse_memory_limit_mb=4096)).settings
 
-    assert (settings.slots, settings.chunk_size, settings.child_timeout, settings.file_timeout) == (2, 0, 54.0, 60)
+    assert (settings.slots, settings.chunk_size, settings.child_timeout, settings.file_timeout) == (2, 0, 57.0, 60)
     assert (settings.max_retries, settings.retry_base_delay) == (3, 2.0)
     assert (settings.memory_limit_mb, settings.max_tasks_per_child) == (4096, 20)
 
@@ -78,14 +81,30 @@ def test_by_default_docling_converts_a_whole_pdf_in_one_child_with_no_ceiling():
     loader = LoaderConfig()
 
     assert (loader.docling_chunk_size, loader.docling_parse_memory_limit_mb) == (0, 0)
-    # Strictly inside the bounds wrapping it, so the child times out, and is killed, first.
-    assert loader.docling_child_timeout == min(loader.docling_timeout, loader.parse_timeout) * 0.9
+
+
+@pytest.mark.parametrize(
+    "loader",
+    [
+        LoaderConfig(),
+        LoaderConfig(docling_timeout=900, parse_timeout=3600, docling_document_timeout_ratio=0.5),
+        LoaderConfig(docling_timeout=3600, parse_timeout=60, docling_document_timeout_ratio=0.99),
+    ],
+    ids=["defaults", "docling_timeout shortest", "parse_timeout shortest"],
+)
+def test_a_child_is_killed_after_docling_stops_itself_and_before_the_file_s_bound(loader):
+    """Docling stops after the page batch that goes over its bound: the child gets half the headroom more."""
+    shortest = min(loader.docling_timeout, loader.parse_timeout)
+
+    assert loader.docling_document_timeout < loader.docling_child_timeout < shortest
+    assert loader.docling_child_timeout == pytest.approx((loader.docling_document_timeout + shortest) / 2)
 
 
 def test_each_child_loads_its_own_converter_and_converts_its_chunk():
     backend = DoclingBackend(_config())
 
-    assert backend.prepare() is None
+    # What each child's initializer gets: the bound its converter stops at.
+    assert backend.prepare() == 54.0
     assert DoclingBackend.child_init is docling_runtime.init_child
     assert DoclingBackend.child_convert is docling_runtime.convert_in_child
     assert backend.chunk_args([3, 4]) == ([3, 4],)
@@ -109,35 +128,50 @@ def test_the_local_docling_engine_runs_the_docling_backend():
 
 
 class _Converter:
-    def __init__(self, error: Exception | None = None) -> None:
-        self.calls: list[tuple[str, dict]] = []
+    """A converter of a ``page_count``-page PDF; ``kept`` are the 0-based pages it converts, every page asked if None."""
+
+    def __init__(
+        self,
+        error: Exception | None = None,
+        *,
+        page_count: int = 2,
+        kept: list[int] | None = None,
+        seconds: float = 0,
+    ) -> None:
+        self.calls: list[tuple[str, tuple[int, int]]] = []
         self.grad_enabled: list[bool] = []
         self._error = error
+        self._page_count = page_count
+        self._kept = kept
+        self._seconds = seconds
 
-    def convert(self, path: str, **kwargs):
-        self.calls.append((path, kwargs))
+    def convert(self, path: str, *, page_range: tuple[int, int]):
+        self.calls.append((path, page_range))
         self.grad_enabled.append(torch.is_grad_enabled())
         if self._error is not None:
             raise self._error
-        first, last = kwargs.get("page_range", (1, 2))
+        time.sleep(self._seconds)
+        first, last = page_range[0], min(page_range[1], self._page_count)
+        kept = list(range(first - 1, last)) if self._kept is None else self._kept
         return SimpleNamespace(
+            input=SimpleNamespace(page_count=self._page_count),
             document=_document(first, last),
-            pages=[SimpleNamespace(page_no=index) for index in range(first - 1, last)],
+            pages=[SimpleNamespace(page_no=index) for index in kept],
         )
 
 
 @pytest.mark.parametrize(
-    ("page_range", "kwargs", "pages"),
-    [(None, {}, [0, 1]), ([10, 11, 12], {"page_range": (11, 13)}, [10, 11, 12])],
+    ("page_range", "page_count", "asked", "pages"),
+    [(None, 2, DEFAULT_PAGE_RANGE, [0, 1]), ([10, 11, 12], 20, (11, 13), [10, 11, 12])],
 )
-def test_a_child_converts_its_pages_and_sends_back_their_document(monkeypatch, page_range, kwargs, pages):
+def test_a_child_converts_its_pages_and_sends_back_their_document(monkeypatch, page_range, page_count, asked, pages):
     """The engine's page ranges count from 0; Docling's, from 1."""
-    converter = _Converter()
+    converter = _Converter(page_count=page_count)
     monkeypatch.setattr(docling_runtime, "_converter", converter)
 
     chunk = docling_runtime.convert_in_child("/tmp/doc.pdf", page_range)
 
-    assert converter.calls == [("/tmp/doc.pdf", kwargs)]
+    assert converter.calls == [("/tmp/doc.pdf", asked)]
     assert chunk.pages == pages
     assert isinstance(chunk.document, DoclingDocument)
     assert converter.grad_enabled == [False]
@@ -157,6 +191,34 @@ def test_a_child_failure_that_is_not_memory_keeps_its_type(monkeypatch):
 
     with pytest.raises(ValueError, match="not a PDF"):
         docling_runtime.convert_in_child("/tmp/doc.pdf", None)
+
+
+def test_a_child_that_docling_stopped_before_its_last_page_fails_instead_of_sending_a_truncated_document(
+    monkeypatch,
+):
+    """As on the Ray pool: Docling drops the pages past its bound without an error."""
+    monkeypatch.setattr(docling_runtime, "_converter", _Converter(page_count=10, kept=[0, 1, 2], seconds=0.05))
+    monkeypatch.setattr(docling_runtime, "_document_timeout", 0.01)
+
+    with pytest.raises(docling_runtime.DoclingDocumentTimeout, match=r"doc\.pdf.*\(3 pages done\)"):
+        docling_runtime.convert_in_child("/tmp/doc.pdf", None)
+
+
+def test_a_child_inside_its_document_bound_sends_back_every_page(monkeypatch):
+    monkeypatch.setattr(docling_runtime, "_converter", _Converter(page_count=10))
+    monkeypatch.setattr(docling_runtime, "_document_timeout", 60.0)
+
+    assert docling_runtime.convert_in_child("/tmp/doc.pdf", None).pages == list(range(10))
+
+
+def test_a_document_timeout_reaches_the_engine_whole_and_is_not_retried():
+    """Pickled back from the child; a ChunkTimeoutError, which the engine never retries."""
+    stopped = pickle.loads(pickle.dumps(docling_runtime.DoclingDocumentTimeout("Docling stopped converting a.pdf")))
+
+    assert isinstance(stopped, docling_runtime.DoclingDocumentTimeout)
+    assert isinstance(stopped, ChunkTimeoutError)
+    assert stopped.message == "Docling stopped converting a.pdf"
+    assert docling_workers.DoclingDocumentTimeout is docling_runtime.DoclingDocumentTimeout
 
 
 class _Pipelines:
@@ -182,18 +244,26 @@ def test_a_child_ties_itself_to_its_parent_then_loads_the_models_then_takes_its_
     converter = _Pipelines(order)
     monkeypatch.setattr(docling_runtime, "_MODELS_LOCK", tmp_path / "models.lock")
     monkeypatch.setattr(docling_runtime, "tie_to_parent", lambda pid: order.append(f"tie {pid}"))
-    monkeypatch.setattr(docling_runtime, "build_converter", lambda: order.append("converter") or converter)
+    monkeypatch.setattr(
+        docling_runtime,
+        "build_converter",
+        lambda document_timeout: order.append(f"converter {document_timeout}") or converter,
+    )
+    # Restored after the test: init_child sets them for the child's lifetime.
+    monkeypatch.setattr(docling_runtime, "_converter", None)
+    monkeypatch.setattr(docling_runtime, "_document_timeout", None)
 
     def ceiling(limit_mb, *, process, setting, min_headroom_mb):
         order.append(f"ceiling {limit_mb} {setting}")
 
     monkeypatch.setattr(docling_runtime, "apply_parse_memory_limit", ceiling)
 
-    docling_runtime.init_child(None, 2048, 42)
+    docling_runtime.init_child(30.0, 2048, 42)
 
     # The models load before the ceiling, so they are part of its baseline.
-    assert order == ["tie 42", "converter", "models pdf", "ceiling 2048 DOCLING_PARSE_MEMORY_LIMIT_MB"]
+    assert order == ["tie 42", "converter 30.0", "models pdf", "ceiling 2048 DOCLING_PARSE_MEMORY_LIMIT_MB"]
     assert docling_runtime._converter is converter
+    assert docling_runtime._document_timeout == 30.0
 
 
 def _load_in_a_child(record: Path) -> None:

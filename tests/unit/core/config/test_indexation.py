@@ -149,6 +149,36 @@ def test_marker_timeout_rejects_zero_and_negative_values():
             LoaderConfig(marker_timeout=bad)
 
 
+def test_docling_document_timeout_is_strictly_inside_every_wrapping_bound():
+    cfg = LoaderConfig()
+
+    assert cfg.docling_document_timeout < cfg.docling_timeout
+    assert cfg.docling_document_timeout < cfg.parse_timeout
+
+
+def test_docling_document_timeout_is_the_shortest_bound_times_the_ratio():
+    assert LoaderConfig(docling_timeout=900, docling_document_timeout_ratio=0.8).docling_document_timeout == 720
+    assert LoaderConfig(docling_timeout=3600, parse_timeout=60).docling_document_timeout == 54
+
+
+def test_docling_document_timeout_ratio_rejects_values_that_break_the_ordering():
+    for bad in (1.0, 1.5, 0.0, -0.1):
+        with pytest.raises(ValidationError):
+            LoaderConfig(docling_document_timeout_ratio=bad)
+
+
+def test_docling_document_timeout_ratio_reads_its_env_var(monkeypatch, tmp_path):
+    monkeypatch.setenv("DOCLING_DOCUMENT_TIMEOUT_RATIO", "0.5")
+
+    assert load_config(config_path=tmp_path).loader.docling_document_timeout_ratio == 0.5
+
+
+def test_docling_timeout_rejects_zero_and_negative_values():
+    for bad in (0, -1):
+        with pytest.raises(ValidationError):
+            LoaderConfig(docling_timeout=bad)
+
+
 def test_removed_image_captioning_url_key_is_ignored():
     # Removed in #1294: configs that still set it must keep loading.
     assert not hasattr(LoaderConfig(image_captioning_url=True), "image_captioning_url")

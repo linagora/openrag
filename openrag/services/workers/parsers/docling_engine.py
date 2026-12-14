@@ -39,10 +39,11 @@ class DoclingBackend:
             memory_limit_mb=loader.docling_parse_memory_limit_mb,
             max_tasks_per_child=loader.docling_max_tasks_per_child,
         )
+        self._document_timeout = loader.docling_document_timeout
 
-    def prepare(self) -> None:
-        """Nothing: each child loads its own converter."""
-        return None
+    def prepare(self) -> float:
+        """The document bound each child's converter stops at; each child loads its own converter."""
+        return self._document_timeout
 
     def chunk_args(self, page_range: list[int] | None) -> tuple[list[int] | None]:
         return (page_range,)

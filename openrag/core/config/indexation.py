@@ -19,11 +19,6 @@ _DEFAULT_DIRECT_UPLOAD_SUFFIXES = frozenset(
     {".wav", ".flac", ".ogg", ".mp3", ".mp4", ".m4a", ".webm", ".mpeg", ".mpga"}
 )
 
-# A Docling child's timeout as a share of the bounds wrapping it, so a wedged
-# child times out, and is killed, before the file's own bound fires. Marker's
-# share is a setting (MARKER_CHILD_TIMEOUT_RATIO) with the same default.
-_DOCLING_CHILD_TIMEOUT_RATIO = 0.9
-
 
 def _normalize_suffix(s: str) -> str:
     s = s.strip().lower()
@@ -266,7 +261,12 @@ class LoaderConfig(ConfigMixin):
     docling_num_gpus: float = Field(default=0.01, ge=0)
     docling_pool_size: int = Field(default=1, ge=1)
     docling_max_tasks_per_worker: int = Field(default=2, ge=1)
-    docling_timeout: int = 3600
+    # Must be > 0: it bounds the Ray actor calls and sets the ceiling for
+    # docling_document_timeout, so 0/negative would fail every conversion.
+    docling_timeout: int = Field(default=3600, gt=0)
+    # Headroom keeping Docling's own document bound under the bounds that wrap
+    # it, so a conversion stops itself before they cancel its await.
+    docling_document_timeout_ratio: float = Field(default=0.9, gt=0, lt=1)
     docling_max_task_retry: int = 3
     docling_retry_base_delay: float = 2.0
     # Used where Docling converts in this process, in child processes like
@@ -308,9 +308,30 @@ class LoaderConfig(ConfigMixin):
         return min(self.marker_timeout, self.parse_timeout) * self.marker_child_timeout_ratio
 
     @property
+    def docling_document_timeout(self) -> float:
+        """Bound for one Docling conversion, shorter than every bound wrapping it.
+
+        The wrapping bounds are ``docling_timeout`` (pool and loader) and
+        ``parse_timeout`` (parse stage). A cancelled await leaves the conversion
+        thread running, so Docling must stop itself first.
+
+        Counted from the conversion's start, while the wrapping bounds also count
+        the wait for a free worker: after a wait longer than the headroom they
+        can still expire first, and the thread runs on until this bound.
+        """
+        return min(self.docling_timeout, self.parse_timeout) * self.docling_document_timeout_ratio
+
+    @property
     def docling_child_timeout(self) -> float:
-        """Bound for one Docling child, strictly inside ``docling_timeout`` and ``parse_timeout``."""
-        return min(self.docling_timeout, self.parse_timeout) * _DOCLING_CHILD_TIMEOUT_RATIO
+        """Bound for one Docling child of the local engine: after Docling's own bound, before the wrapping ones.
+
+        Halfway between ``docling_document_timeout`` and the shortest of
+        ``docling_timeout`` and ``parse_timeout``. Docling stops a conversion
+        only after the page batch that goes over its bound, so the child gets
+        that much longer before it is killed; a child that doesn't stop still
+        times out, and is killed, before the file's own bound fires.
+        """
+        return min(self.docling_timeout, self.parse_timeout) * (1 + self.docling_document_timeout_ratio) / 2
 
 
 class IndexingCallbackConfig(ConfigMixin):

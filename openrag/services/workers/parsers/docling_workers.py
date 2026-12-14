@@ -55,7 +55,7 @@ from docling_core.types.doc.document import (
 from pydantic import PrivateAttr
 
 from ..ray_utils import call_ray_actor_with_timeout, find_cause, retry_with_backoff
-from .docling_runtime import build_converter
+from .docling_runtime import DoclingDocumentTimeout, build_converter, convert_within_bound
 from .pdf_conversion import DoclingConversion, DoclingResult
 from .pooled_input import local_path, pool_actor_name
 
@@ -315,7 +315,8 @@ def _page_markdown(
 @ray.remote
 class DoclingWorker:
     def __init__(self):
-        self.converter = build_converter()
+        self.document_timeout = load_config().loader.docling_document_timeout
+        self.converter = build_converter(self.document_timeout)
 
     async def convert(self, file: PooledFile | str, page_range: tuple[int, int] | None = None) -> ConversionResult:
         """Convert the PDF, only pages ``page_range`` (1-based, inclusive) when given.
@@ -326,7 +327,13 @@ class DoclingWorker:
         async with local_path(file) as file_path:
             with torch.no_grad():
                 return await asyncio.to_thread(
-                    self.converter.convert, str(file_path), page_range=page_range or DEFAULT_PAGE_RANGE
+                    convert_within_bound,
+                    self.converter,
+                    str(file_path),
+                    page_range or DEFAULT_PAGE_RANGE,
+                    self.document_timeout,
+                    # The upload's name: the local copy of its object has another.
+                    Path(file).name,
                 )
 
 
@@ -395,12 +402,21 @@ class DoclingPool:
             finally:
                 await self._queue.put(actor)
 
-        return await retry_with_backoff(
-            attempt,
-            max_retries=self.config.loader.docling_max_task_retry,
-            base_delay=self.config.loader.docling_retry_base_delay,
-            task_description=description,
-        )
+        try:
+            return await retry_with_backoff(
+                attempt,
+                max_retries=self.config.loader.docling_max_task_retry,
+                base_delay=self.config.loader.docling_retry_base_delay,
+                task_description=description,
+                no_retry=(DoclingDocumentTimeout,),
+            )
+        except TimeoutError as exc:
+            # Raised as itself: Ray pickles the error without its ``__cause__``,
+            # so under its wrapper the loader could not tell it from another timeout.
+            stopped = find_cause(exc, DoclingDocumentTimeout)
+            if stopped is None:
+                raise
+            raise DoclingDocumentTimeout(stopped.message) from exc
 
 
 class RayDoclingConversion:
@@ -437,12 +453,16 @@ class RayDoclingConversion:
                 task_description=f"DoclingLoader PDF loading ({Path(file_path).name})",
             )
         except Exception as exc:
-            # The pool found the file unreadable: raise that error, not the Ray
-            # wrapper around it (see ``RayMarkerConversion.convert``).
+            # The pool found the file unreadable, or Docling stopped at its bound:
+            # raise that error, not the Ray wrapper around it (see
+            # ``RayMarkerConversion.convert``).
             invalid = find_cause(exc, InvalidDocumentError)
-            if invalid is None:
-                raise
-            raise InvalidDocumentError(invalid.message, code=invalid.code) from exc
+            if invalid is not None:
+                raise InvalidDocumentError(invalid.message, code=invalid.code) from exc
+            stopped = find_cause(exc, DoclingDocumentTimeout)
+            if stopped is not None:
+                raise DoclingDocumentTimeout(stopped.message) from exc
+            raise
         return [result]
 
 
