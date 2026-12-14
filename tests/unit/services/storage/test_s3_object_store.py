@@ -37,7 +37,12 @@ from botocore.exceptions import (
     SSLError,
 )
 from core.utils import object_keys as keys
-from core.utils.exceptions import ObjectNotFoundError, ObjectStoreError, ObjectStoreUnavailableError
+from core.utils.exceptions import (
+    ObjectExistsError,
+    ObjectNotFoundError,
+    ObjectStoreError,
+    ObjectStoreUnavailableError,
+)
 from core.utils.failure_kind import classify_failure
 from object_store_conformance import ObjectStoreConformance, StreamFailed, chunks, failing, original
 from s3transfer.exceptions import S3DownloadFailedError
@@ -957,6 +962,55 @@ async def test_no_checksum_is_sent_unless_the_store_asks(store):
         names = {str(name).lower() for name in headers}
         assert not {name for name in names if name.startswith("x-amz-checksum-")}
         assert "x-amz-trailer" not in names and "x-amz-sdk-checksum-algorithm" not in names
+
+
+@pytest.mark.parametrize("size", [5, MIN_PART_BYTES + 1])
+async def test_the_store_refuses_a_body_changed_on_the_way(store, size):
+    """Each request, a part's too, is signed with the SHA-256 of its body, which the store checks."""
+
+    def change(request, **kwargs):
+        request.body = b"Z" * int(request.headers["Content-Length"])
+
+    for operation in ("PutObject", "UploadPart"):
+        store._client.meta.events.register(f"before-send.s3.{operation}", change)
+    key = original()
+
+    with pytest.raises(ObjectStoreError, match="XAmzContentSHA256Mismatch"):
+        await store.put_bytes(key, b"x" * size)
+    assert not await store.exists(key)
+
+
+@pytest.mark.parametrize("size", [5, MIN_PART_BYTES + 1])
+async def test_a_write_if_absent_never_replaces_an_object(store, s3_client, bucket, size):
+    key = original()
+    info = await store.put_stream(key, chunks(b"x" * size, 64 * 1024), {"filename": "a.pdf"}, if_absent=True)
+    assert (info.size, (await store.stat(key)).metadata) == (size, {"filename": "a.pdf"})
+
+    with pytest.raises(ObjectExistsError):
+        await store.put_stream(key, chunks(b"y" * (size + 1), 64 * 1024), if_absent=True)
+
+    assert (await store.stat(key)).size == size
+    # The parts of the refused upload are gone too.
+    assert not s3_client.list_multipart_uploads(Bucket=bucket).get("Uploads")
+
+
+@pytest.mark.parametrize(("size", "operation"), [(5, "put_object"), (MIN_PART_BYTES + 1, "complete_multipart_upload")])
+async def test_a_store_without_conditional_writes_gets_a_plain_one(store, monkeypatch, size, operation):
+    real, conditions = getattr(store._client, operation), []
+
+    def not_implemented(**kwargs):
+        conditions.append(kwargs.get("IfNoneMatch"))
+        if "IfNoneMatch" in kwargs:
+            raise _client_error("NotImplemented", 501)
+        return real(**kwargs)
+
+    monkeypatch.setattr(store._client, operation, not_implemented)
+    key = original()
+
+    await store.put_stream(key, chunks(b"x" * size, 64 * 1024), if_absent=True)
+
+    assert conditions == ["*", None]
+    assert (await store.stat(key)).size == size
 
 
 async def test_a_bucket_error_other_than_a_refusal_is_raised_and_asked_again(store, monkeypatch):
