@@ -50,6 +50,7 @@ from services.workers.task_cancellation import cancel_active_indexing_tasks
 
 if TYPE_CHECKING:
     from core.ports.object_store import ObjectStore
+    from core.ports.partition_repo import PartitionRepository
 from services.workers.task_state import (
     QUEUE_REFUSED_CANCELLED,
     QUEUE_REFUSED_FILE_DELETING,
@@ -87,6 +88,7 @@ class WorkerDispatcher(IndexingDispatcher):
         file_fence_repo: Any = None,
         originals_cleaner: OriginalsCleaner | None = None,
         upload_store: ObjectStore | None = None,
+        partition_repo: PartitionRepository | None = None,
         timeout: float = DEFAULT_TIMEOUT,
     ) -> None:
         self._pool = pool
@@ -106,6 +108,9 @@ class WorkerDispatcher(IndexingDispatcher):
         # Where a copy gets its own object of the original; ``None`` (tests)
         # leaves the copy on its source's ``source``.
         self._upload_store = upload_store
+        # Tells a refused copy whose winning row went from a missing partition;
+        # ``None`` (tests) reports every such refusal as a missing partition.
+        self._partition_repo = partition_repo
 
     async def _call(self, future: Any, task_description: str) -> Any:
         from services.workers.ray_utils import call_ray_actor_with_timeout
@@ -1055,11 +1060,13 @@ class WorkerDispatcher(IndexingDispatcher):
                 )
                 # A refusal, not a success: the target appeared (without fences,
                 # nothing kept it free since the check) or its partition went.
+                # The row that won can be deleted before the recheck: a partition
+                # still there means the refusal was that row's.
                 if not inserted:
                     refused = True
                     if await self._document_repo.file_exists_in_partition(
                         file_id=target_file_id, partition=target_partition
-                    ):
+                    ) or await self._target_partition_exists(target_partition):
                         raise target_exists(target_file_id, target_partition)
                     raise PartitionNotFoundError(f"Partition '{target_partition}' no longer exists.")
             except (Exception, asyncio.CancelledError) as exc:
@@ -1103,6 +1110,9 @@ class WorkerDispatcher(IndexingDispatcher):
                     content_sha256=content_sha256,
                     claim_token=claim_token,
                 )
+
+    async def _target_partition_exists(self, partition: str) -> bool:
+        return self._partition_repo is not None and await self._partition_repo.partition_exists(partition)
 
     async def _copy_original(
         self, source_row: Mapping[str, Any], source: tuple[str, str], partition: str, file_id: str
@@ -1389,6 +1399,7 @@ def from_ray_namespace(
     file_fence_repo: Any = None,
     originals_cleaner: OriginalsCleaner | None = None,
     upload_store: ObjectStore | None = None,
+    partition_repo: PartitionRepository | None = None,
 ) -> WorkerDispatcher:
     import ray
     from services.workers.indexer_pool import build_indexer_pool
@@ -1405,6 +1416,7 @@ def from_ray_namespace(
         file_fence_repo=file_fence_repo,
         originals_cleaner=originals_cleaner,
         upload_store=upload_store,
+        partition_repo=partition_repo,
         timeout=timeout,
     )
 
