@@ -27,7 +27,7 @@ from collections.abc import Awaitable, Callable
 from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
-from core.config.model_endpoints import DEFAULT_MODEL_IMPLEMENTATIONS
+from core.config.model_endpoints import DEFAULT_MODEL_IMPLEMENTATIONS, embedder_constructor_kwargs
 from core.embeddings import embedder_registry
 from core.llm import llm_registry
 from core.observability.inference_metrics import DEFAULT_PROVIDER, set_provider_name
@@ -175,23 +175,15 @@ class ServiceContainer:
         embed_defaults = settings.embedder
 
         def _embedder_extra_kwargs(cfg: Any) -> dict[str, Any]:
-            """Backfill max_model_len/embed_concurrency from static settings when the
-            endpoint's ``extra`` omits them (an explicit ``extra`` value wins).
+            """Every embedder constructor kwarg, from ``embedder_constructor_kwargs``.
 
-            Also carries ``batch_size`` — only the embedder consumes it, so it is
-            injected here rather than for every kind (see factories.py / #712).
-            Backfilled only when ``extra`` omits it, so an explicit ``extra``
-            value still wins (extra_kwargs_fn is merged last, so an
-            unconditional value would override the extra the base kwargs already
-            applied)."""
-            defaults: dict[str, Any] = {}
-            if "batch_size" not in cfg.extra:
-                defaults["batch_size"] = cfg.batch_size
-            if "max_model_len" not in cfg.extra:
-                defaults["max_model_len"] = embed_defaults.max_model_len
-            if cfg.extra.get("embed_concurrency") is None:
-                defaults["embed_concurrency"] = embed_defaults.embed_concurrency
-            return defaults
+            The indexer worker's ``_build_embedder_factory`` builds from the same
+            function, so search and indexing get the same client from the same
+            saved endpoint. ``extra_kwargs_fn`` is merged last, so this complete
+            set replaces the base kwargs ``make_component_factory`` assembled.
+            ``batch_size`` is injected here rather than for every kind, since
+            only the embedder consumes it (see factories.py / #712)."""
+            return embedder_constructor_kwargs(cfg, embed_defaults)
 
         self.embedder_factory, self._embedder_cache = make_component_factory(
             registry=embedder_registry,
