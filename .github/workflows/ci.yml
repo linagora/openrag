@@ -192,10 +192,29 @@ jobs:
     # The suite takes about 5 minutes. A hung test otherwise holds the runner
     # for GitHub's 6-hour default before anyone hears about it.
     timeout-minutes: 20
+    env:
+      # The S3 server the object store suite runs against: the image every
+      # stack runs for Milvus (test_minio_template.py checks they agree).
+      S3_TEST_IMAGE: pgsty/silo:RELEASE.2026-09-16T00-00-00Z@sha256:635197cb9f36d01bee221d34d1c7d7960f6a95c48b0b6c01d99cd13bdae51a46
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      # A step, not a service container: a service can't be given SILO's
+      # `server /data` command.
+      - name: Start an S3 server
+        run: |
+          set -euo pipefail
+          docker run -d --name s3 -p 127.0.0.1:9000:9000 \
+            -e MINIO_ROOT_USER=openrag-test -e MINIO_ROOT_PASSWORD=openrag-test-secret \
+            "$S3_TEST_IMAGE" server /data
+          for _ in $(seq 1 60); do
+            curl -fsS http://127.0.0.1:9000/minio/health/live >/dev/null && exit 0
+            sleep 1
+          done
+          docker logs s3
+          exit 1
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -281,8 +300,25 @@ jobs:
           # suite would go green while the rules went unchecked — the same
           # failure mode as an alert rule that matches nothing.
           REQUIRE_PROMTOOL: "1"
+          # The S3 object store suite runs against the server started above;
+          # skipping it there would leave the S3 adapter untested.
+          REQUIRE_S3_TESTS: "1"
+          OPENRAG_TEST_S3_ENDPOINT: http://127.0.0.1:9000
+          OPENRAG_TEST_S3_ACCESS_KEY: openrag-test
+          OPENRAG_TEST_S3_SECRET_KEY: openrag-test-secret
         run: |
           uv run pytest tests/unit/
+
+      # The OIDC lifecycle test sits with the API tests but starts no server:
+      # it stubs the repositories and fakes the IdP. The API job's bare Python
+      # lacks its libraries, so it skips itself there. It gets its own process
+      # because it replaces modules in sys.modules at import, and a skip here
+      # fails the step, since uv installs everything it needs.
+      - name: Run the OIDC lifecycle test
+        run: |
+          set -o pipefail
+          uv run pytest tests/integration/api/test_oidc_lifecycle.py -v --tb=short -rs | tee "$RUNNER_TEMP/oidc-lifecycle.log"
+          ! grep -qE '[0-9]+ skipped' "$RUNNER_TEMP/oidc-lifecycle.log"
 
   api-tests:
     needs: changes

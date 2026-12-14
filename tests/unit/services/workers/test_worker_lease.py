@@ -6,7 +6,8 @@ from types import SimpleNamespace
 import pytest
 from services.workers import worker_lease as worker_lease_module
 from services.workers.stage_tracker import StageTracker
-from services.workers.worker_lease import keep_worker_lease
+from services.workers.task_state import _WORKER_LEASE_TTL_SECONDS, WORKER_LEASE_RENEW_INTERVAL_SECONDS
+from services.workers.worker_lease import WorkerLeaseLostError, keep_worker_lease
 
 
 class _QuietLogger:
@@ -266,3 +267,41 @@ async def test_slow_sidecar_delivery_does_not_delay_worker_lease_renewal() -> No
         await lease
     with pytest.raises(asyncio.CancelledError):
         await worker_task
+
+
+@pytest.mark.asyncio
+async def test_a_loop_held_past_the_cutoff_loses_the_lease_without_a_failed_renewal(monkeypatch) -> None:
+    """The failure mode of #1489: synchronous work held the actor's event loop,
+    so no renewal was even sent. Once the loop is released, the lease is past
+    its cutoff and the worker is stopped, with no "Failed to renew" warning
+    before it. The loop's clock is advanced instead of waiting 45 seconds."""
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    held = [0.0]
+    monkeypatch.setattr(loop, "time", lambda: real_time() + held[0])
+    renewals: list[str] = []
+    warnings: list[str] = []
+
+    async def renew(task_id):
+        renewals.append(task_id)
+        return True
+
+    tsm = SimpleNamespace(renew_worker_lease=SimpleNamespace(remote=renew))
+    started = asyncio.Event()
+    worker_task = asyncio.create_task(asyncio.sleep(3600))
+    lease = asyncio.create_task(
+        keep_worker_lease(
+            tsm, "task-1", worker_task=worker_task, logger=SimpleNamespace(warning=warnings.append), started=started
+        )
+    )
+    await started.wait()
+
+    # The loop resumes one second after the worker's cutoff (ttl - interval).
+    held[0] = _WORKER_LEASE_TTL_SECONDS - WORKER_LEASE_RENEW_INTERVAL_SECONDS + 1
+
+    with pytest.raises(WorkerLeaseLostError, match="lost its worker lease"):
+        await asyncio.wait_for(lease, timeout=5)
+    await asyncio.gather(worker_task, return_exceptions=True)
+    assert worker_task.cancelled()
+    assert renewals == ["task-1"]
+    assert not any("Failed to renew" in warning for warning in warnings)

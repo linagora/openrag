@@ -1,0 +1,124 @@
+"""``QueueSweeper``: its rounds and the poison callbacks it sends (IDX_03B_SPEC section 3)."""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+from core.ports.job_repo import QueueCallback, QueueSweepResult
+from core.utils.failure_kind import failure_for_code
+from services.workers.queue_sweeper import QueueSweeper, send_queue_callback
+
+pytestmark = pytest.mark.asyncio
+
+
+class _Repository:
+    def __init__(self, results: list[QueueSweepResult | Exception]) -> None:
+        self.results = results
+        self.cleared: list[str] = []
+        self.rounds = 0
+
+    async def sweep_queue(self, *, batch_size: int = 100, retention_days: int = 30) -> QueueSweepResult:
+        self.rounds += 1
+        result = self.results.pop(0) if self.results else QueueSweepResult(lock_acquired=True)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    async def get_queue_callback(self, job_id: str) -> QueueCallback | None:
+        if job_id in self.cleared:
+            return None
+        return QueueCallback(
+            job_id=job_id,
+            callback_url="https://client.example/cb",
+            partition="p",
+            file_id=f"file-{job_id}",
+            status="error",
+            metadata={"doc_rev": "1"},
+            callback_token="secret",
+            failure=failure_for_code("poison"),
+        )
+
+    async def clear_queue_callback_token(self, job_id: str) -> bool:
+        self.cleared.append(job_id)
+        return True
+
+
+async def test_a_round_schedules_its_callbacks_without_waiting_for_them():
+    release = asyncio.Event()
+    calls: list[tuple] = []
+
+    async def slow_sender(url, partition, file_id, status, **kwargs):
+        calls.append((url, file_id, status, kwargs["failure"].error_code, kwargs["failure"].retryable))
+        await release.wait()
+
+    repository = _Repository([QueueSweepResult(lock_acquired=True, poisoned=("a", "b"))])
+    sweeper = QueueSweeper(repository, callback_sender=slow_sender)
+
+    await asyncio.wait_for(sweeper.run_once(), timeout=1)
+    await asyncio.sleep(0)
+    assert sorted(calls) == [
+        ("https://client.example/cb", "file-a", "error", "poison", False),
+        ("https://client.example/cb", "file-b", "error", "poison", False),
+    ]
+    assert repository.cleared == []  # still in flight
+    release.set()
+    await sweeper.drain()
+    assert sorted(repository.cleared) == ["a", "b"]
+
+
+async def test_the_token_is_cleared_even_when_the_send_fails():
+    async def failing_sender(*args, **kwargs):
+        raise RuntimeError("never raises in production; cleared anyway")
+
+    repository = _Repository([])
+    with pytest.raises(RuntimeError):
+        await send_queue_callback(repository, "a", failing_sender)
+    assert repository.cleared == ["a"]
+    assert not await send_queue_callback(repository, "a", failing_sender)
+
+
+async def test_a_failed_round_does_not_stop_the_loop(monkeypatch):
+    repository = _Repository([ConnectionResetError("postgres went away")])
+    sweeper = QueueSweeper(repository, interval_seconds=0.01, callback_sender=lambda *a, **k: None)
+
+    task = asyncio.create_task(sweeper.run_forever())
+    while repository.rounds < 3:
+        await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+async def test_the_interval_must_be_positive():
+    with pytest.raises(ValueError):
+        QueueSweeper(_Repository([]), interval_seconds=0)
+
+
+class _RemovalRepository(_Repository):
+    def __init__(self, results: list[QueueSweepResult | Exception]) -> None:
+        super().__init__(results)
+        self.removal_reads = 0
+
+    async def pending_vector_removals(self, *, limit: int = 100) -> list[tuple[str, str, str]]:
+        self.removal_reads += 1
+        return []
+
+
+class _VectorStore:
+    async def delete_by_filter(self, filters: dict) -> int:
+        return 0
+
+
+async def test_only_the_process_that_won_the_round_removes_chunks():
+    """A process that found the round's lock taken leaves the removals to the one that won it."""
+    repository = _RemovalRepository([QueueSweepResult(lock_acquired=False), QueueSweepResult(lock_acquired=True)])
+    sweeper = QueueSweeper(repository, vector_store=_VectorStore())
+
+    await sweeper.run_once()
+    await sweeper.drain()
+    assert repository.removal_reads == 0
+
+    await sweeper.run_once()
+    await sweeper.drain()
+    assert repository.removal_reads == 1

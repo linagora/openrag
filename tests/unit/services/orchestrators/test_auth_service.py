@@ -8,11 +8,16 @@ faked. Each test asserts behaviour the legacy router used to own.
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 import pytest
+from core.auth.chainlit import CHAINLIT_IDP_LOGOUT_MAX_AGE_SECONDS
 from core.config.auth import OIDCConfig
 from core.models.user import FileSlotGrant, PartitionRole, User, UserPartition
 from core.utils.exceptions import OpenRAGError
+from core.utils.logging import hash_oidc_sub
 from cryptography.fernet import Fernet
+from loguru import logger
 from services.auth import StateCookieSerializer, hash_session_token
 from services.auth.oidc_client import _CLOCK_SKEW_LEEWAY, LogoutTokenClaims, TokenBundle
 from services.orchestrators.auth_service import AuthService, OIDCFlowError
@@ -77,6 +82,7 @@ class FakeSessionRepo:
         self.revoked_ids: list[int] = []
         self.revoked_sids: list[str] = []
         self.revoked_users: list[int] = []
+        self.revoked_lookup_windows: list = []
         self._by_hash = {}
 
     async def create_session(self, session):
@@ -85,7 +91,13 @@ class FakeSessionRepo:
         return session
 
     async def get_by_token_hash(self, token_hash: str):
-        return self._by_hash.get(token_hash)
+        session = self._by_hash.get(token_hash)
+        return None if session is None or session.id in self.revoked_ids else session
+
+    async def get_recently_revoked_by_token_hash(self, token_hash: str, within):
+        self.revoked_lookup_windows.append(within)
+        session = self._by_hash.get(token_hash)
+        return session if session is not None and session.id in self.revoked_ids else None
 
     async def revoke_session(self, session_id: int) -> bool:
         self.revoked_ids.append(session_id)
@@ -320,32 +332,121 @@ async def test_callback_state_mismatch():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("claims", "marker"),
+    [
+        ({}, None),
+        ({"sub": None}, None),
+        ({"sub": ""}, None),
+        ({"sub": "   "}, None),
+        ({"sub": 987654321}, "987654321"),
+        ({"sub": 0}, None),
+        ({"sub": ["malformed-subject-in-list"]}, "malformed-subject-in-list"),
+        ({"sub": []}, None),
+        ({"sub": {"nested": "malformed-subject-in-dict"}}, "malformed-subject-in-dict"),
+        ({"sub": {}}, None),
+    ],
+)
+async def test_callback_rejects_malformed_sub_claim(claims, marker):
+    svc = _service(client=FakeOIDCClient(bundle=_bundle(claims=claims)))
+
+    log_messages = []
+    handler_id = logger.add(
+        lambda message: log_messages.append(str(message)),
+        format="{message} {extra}\n{exception}",
+        level="DEBUG",
+    )
+
+    try:
+        state, cookie = await _login_and_get_state(svc)
+        with pytest.raises(OIDCFlowError) as ei:
+            await svc.handle_oidc_callback(
+                code="abc",
+                state=state,
+                state_cookie_raw=cookie,
+            )
+    finally:
+        logger.remove(handler_id)
+
+    assert ei.value.status_code == 400
+    assert "must be a non-empty string" in ei.value.message
+
+    captured_logs = "".join(log_messages)
+    assert "Invalid OIDC ID token: 'sub' claim must be a non-empty string" in captured_logs
+    assert "AttributeError" not in captured_logs
+    if marker is not None:
+        assert marker not in captured_logs
+
+
+@pytest.mark.asyncio
 async def test_callback_unregistered_user_rejected():
-    svc = _service(user_repo=FakeUserRepo({}), client=FakeOIDCClient(bundle=_bundle()))
-    state, cookie = await _login_and_get_state(svc)
-    with pytest.raises(OIDCFlowError) as ei:
-        await svc.handle_oidc_callback(code="abc", state=state, state_cookie_raw=cookie)
+    sub = "kc-unregistered"
+    svc = _service(
+        user_repo=FakeUserRepo({}),
+        client=FakeOIDCClient(bundle=_bundle(claims={"sub": sub})),
+    )
+
+    log_messages = []
+    handler_id = logger.add(
+        lambda message: log_messages.append(str(message)),
+        level="WARNING",
+    )
+
+    try:
+        state, cookie = await _login_and_get_state(svc)
+        with pytest.raises(OIDCFlowError) as ei:
+            await svc.handle_oidc_callback(
+                code="abc",
+                state=state,
+                state_cookie_raw=cookie,
+            )
+    finally:
+        logger.remove(handler_id)
+
     assert ei.value.status_code == 403
     assert ei.value.message == "User not registered"
+
+    captured_logs = "".join(log_messages)
+    assert sub not in captured_logs
+    assert f"sub_hash={hash_oidc_sub(sub)}" in captured_logs
 
 
 @pytest.mark.asyncio
 async def test_callback_auto_provisions_when_enabled():
+    sub = "kc-bob"
     urepo = FakeUserRepo({})
     svc = _service(
         user_repo=urepo,
-        client=FakeOIDCClient(bundle=_bundle(claims={"sub": "kc-bob", "name": "Bob", "email": "bob@x.io"})),
+        client=FakeOIDCClient(bundle=_bundle(claims={"sub": sub, "name": "Bob", "email": "bob@x.io"})),
         cfg=_cfg(auto_provision_login=True),
     )
-    state, cookie = await _login_and_get_state(svc)
-    result = await svc.handle_oidc_callback(code="abc", state=state, state_cookie_raw=cookie)
+
+    log_messages = []
+    handler_id = logger.add(
+        lambda message: log_messages.append(str(message)),
+        level="INFO",
+    )
+
+    try:
+        state, cookie = await _login_and_get_state(svc)
+        result = await svc.handle_oidc_callback(
+            code="abc",
+            state=state,
+            state_cookie_raw=cookie,
+        )
+    finally:
+        logger.remove(handler_id)
 
     assert len(urepo.created) == 1
     created = urepo.created[0]
-    assert created.external_user_id == "kc-bob"
+    assert created.external_user_id == sub
     assert created.display_name == "Bob"
     assert created.is_admin is False
     assert result.next_url == "/home"
+
+    captured_logs = "".join(log_messages)
+    assert sub not in captured_logs
+    assert f"sub_hash={hash_oidc_sub(sub)}" in captured_logs
 
 
 @pytest.mark.asyncio
@@ -358,13 +459,30 @@ async def test_callback_auto_provision_email_collision_returns_conflict():
         cfg=_cfg(auto_provision_login=True),
     )
 
-    state, cookie = await _login_and_get_state(svc)
-    with pytest.raises(OIDCFlowError) as ei:
-        await svc.handle_oidc_callback(code="abc", state=state, state_cookie_raw=cookie)
+    log_messages = []
+    handler_id = logger.add(
+        lambda message: log_messages.append(str(message)),
+        level="ERROR",
+    )
+
+    try:
+        state, cookie = await _login_and_get_state(svc)
+        with pytest.raises(OIDCFlowError) as ei:
+            await svc.handle_oidc_callback(
+                code="abc",
+                state=state,
+                state_cookie_raw=cookie,
+            )
+    finally:
+        logger.remove(handler_id)
 
     assert ei.value.status_code == 409
     assert "already exists" in ei.value.message
     assert not urepo.created
+
+    captured_logs = "".join(log_messages)
+    assert "kc-new" not in captured_logs
+    assert f"sub_hash={hash_oidc_sub('kc-new')}" in captured_logs
 
 
 @pytest.mark.asyncio
@@ -396,6 +514,79 @@ async def test_callback_refuses_an_account_managed_by_config():
     assert (managed.display_name, managed.email, managed.is_admin) == ("cozy-stack", None, True)
     assert mrepo.assigned == [] and mrepo.updated == [] and mrepo.removed == []
     assert srepo.created == []
+
+
+class FailingUserRepo(FakeUserRepo):
+    def __init__(self, *, failure_message: str):
+        super().__init__({})
+        self.failure_message = failure_message
+
+    async def create_user(self, user: User) -> User:
+        error = RuntimeError(self.failure_message)
+        error.sqlstate = "23505"
+        raise error
+
+
+@pytest.mark.asyncio
+async def test_callback_auto_provision_failure_does_not_log_raw_sub():
+    sub = "kc-provision-failure"
+    id_token = "id-token-sensitive-value"
+    access_token = "access-token-sensitive-value"
+    refresh_token = "refresh-token-sensitive-value"
+    claim_secret = "private-claim-sensitive-value"
+    svc = _service(
+        user_repo=FailingUserRepo(
+            failure_message=f"database error {sub} {id_token} {access_token} {refresh_token} {claim_secret}"
+        ),
+        client=FakeOIDCClient(
+            bundle=_bundle(
+                id_token=id_token,
+                access_token=access_token,
+                refresh_token=refresh_token,
+                claims={
+                    "sub": sub,
+                    "name": "Bob",
+                    "email": "bob@example.com",
+                    "private_claim": claim_secret,
+                },
+            )
+        ),
+        cfg=_cfg(auto_provision_login=True),
+    )
+
+    log_messages = []
+    handler_id = logger.add(
+        lambda message: log_messages.append(str(message)),
+        format="{message} {extra}\n{exception}",
+        level="ERROR",
+    )
+
+    try:
+        state, cookie = await _login_and_get_state(svc)
+        with pytest.raises(OIDCFlowError) as ei:
+            await svc.handle_oidc_callback(
+                code="abc",
+                state=state,
+                state_cookie_raw=cookie,
+            )
+    finally:
+        logger.remove(handler_id)
+
+    assert ei.value.status_code == 500
+
+    captured_logs = "".join(log_messages)
+    assert sub not in captured_logs
+    assert id_token not in captured_logs
+    assert access_token not in captured_logs
+    assert refresh_token not in captured_logs
+    assert claim_secret not in captured_logs
+    assert hash_oidc_sub(sub) in captured_logs
+    assert "RuntimeError" in captured_logs
+    assert "database error" not in captured_logs
+    assert "23505" in captured_logs
+    assert "exception_stack" in captured_logs
+    assert "auth_service.py" in captured_logs
+    assert "_resolve_user" in captured_logs
 
 
 @pytest.mark.asyncio
@@ -455,7 +646,7 @@ async def test_claim_mapping_rejects_userinfo_sub_mismatch():
 @pytest.mark.asyncio
 async def test_backchannel_logout_revokes_by_sid():
     srepo = FakeSessionRepo()
-    claims = LogoutTokenClaims(iss="i", aud="openrag", sub="s", sid="sess-9", iat=0, jti=None, exp=1)
+    claims = LogoutTokenClaims(iss="i", aud="openrag", sub="s", sid="sess-9", iat=0, jti="jti-revoke-sid", exp=1)
     svc = _service(session_repo=srepo, client=FakeOIDCClient(logout_claims=claims))
     count = await svc.handle_backchannel_logout("tok")
     assert count == 3
@@ -473,10 +664,77 @@ async def test_backchannel_logout_invalid_token_carries_description():
 @pytest.mark.asyncio
 async def test_backchannel_logout_sidless_is_noop_200():
     srepo = FakeSessionRepo()
-    claims = LogoutTokenClaims(iss="i", aud="openrag", sub="s", sid=None, iat=0, jti=None, exp=1)
+    claims = LogoutTokenClaims(iss="i", aud="openrag", sub="s", sid=None, iat=0, jti="jti-sidless-noop", exp=1)
     svc = _service(session_repo=srepo, client=FakeOIDCClient(logout_claims=claims))
     assert await svc.handle_backchannel_logout("tok") == 0
     assert srepo.revoked_sids == []
+
+
+@pytest.mark.asyncio
+async def test_backchannel_logout_sidless_logs_sub_hash_and_hides_raw_sub():
+    sub = "private-sidless-sub-123"
+    srepo = FakeSessionRepo()
+    claims = LogoutTokenClaims(iss="i", aud="openrag", sub=sub, sid=None, iat=0, jti="jti-sidless-logs", exp=1)
+    svc = _service(session_repo=srepo, client=FakeOIDCClient(logout_claims=claims))
+
+    log_messages = []
+    handler_id = logger.add(
+        lambda message: log_messages.append(str(message)),
+        format="{message} {extra}\n{exception}",
+        level="WARNING",
+    )
+
+    try:
+        count = await svc.handle_backchannel_logout("tok")
+    finally:
+        logger.remove(handler_id)
+
+    assert count == 0
+    assert srepo.revoked_sids == []
+
+    captured_logs = "".join(log_messages)
+    assert sub not in captured_logs
+    assert f"sub_hash={hash_oidc_sub(sub)}" in captured_logs
+    assert "Received sid-less back-channel logout token" in captured_logs
+
+
+@pytest.mark.asyncio
+async def test_backchannel_logout_sid_only_token_revokes_by_sid():
+    srepo = FakeSessionRepo()
+    claims = LogoutTokenClaims(
+        iss="i",
+        aud="openrag",
+        sub=None,
+        sid="sess-sid-only",
+        iat=0,
+        jti="jti-sid-only",
+        exp=1,
+    )
+    svc = _service(session_repo=srepo, client=FakeOIDCClient(logout_claims=claims))
+
+    assert await svc.handle_backchannel_logout("tok") == 3
+    assert srepo.revoked_sids == ["sess-sid-only"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sub", "sid", "jti"),
+    [
+        (None, None, "jti-missing-identifiers"),
+        ({"malformed": "subject"}, None, "jti-malformed-sub"),
+        ("valid-sub", ["malformed", "sid"], "jti-malformed-sid"),
+        ("valid-sub", "valid-sid", ["malformed", "jti"]),
+    ],
+)
+async def test_backchannel_logout_rejects_malformed_claims(sub, sid, jti):
+    claims = LogoutTokenClaims(iss="i", aud="openrag", sub=sub, sid=sid, iat=0, jti=jti, exp=1)
+    svc = _service(client=FakeOIDCClient(logout_claims=claims))
+
+    with pytest.raises(OIDCFlowError) as ei:
+        await svc.handle_backchannel_logout("tok")
+
+    assert ei.value.status_code == 400
+    assert ei.value.error_description == ei.value.message
 
 
 @pytest.mark.asyncio
@@ -576,6 +834,69 @@ async def test_logout_revokes_and_builds_end_session_url():
     assert "client_id=openrag" in target
     assert "id_token_hint=idtok" in target
     assert srepo.revoked_ids == [srepo.created[0].id]
+
+
+@pytest.mark.asyncio
+async def test_chat_logout_ends_the_session_and_the_idp_logout_still_gets_its_hint():
+    user = User(id=5, external_user_id="kc-d")
+    srepo = FakeSessionRepo()
+    client = FakeOIDCClient(
+        bundle=_bundle(claims={"sub": "kc-d", "sid": "z"}),
+        meta={"end_session_endpoint": "https://idp.example/logout"},
+    )
+    svc = _service(user_repo=FakeUserRepo({"kc-d": user}), session_repo=srepo, client=client)
+    state, cookie = await _login_and_get_state(svc)
+    cb = await svc.handle_oidc_callback(code="abc", state=state, state_cookie_raw=cookie)
+
+    assert await svc.end_oidc_session(cb.session_cookie_value) is True
+    assert await svc.get_oidc_session_by_token_for_request(cb.session_cookie_value) is None
+
+    target = await svc.logout(cb.session_cookie_value)
+    assert "id_token_hint=idtok" in target
+    # The window outlasts the Chat logout cookie, which starts after the revoke.
+    assert srepo.revoked_lookup_windows == [timedelta(seconds=2 * CHAINLIT_IDP_LOGOUT_MAX_AGE_SECONDS)]
+
+
+@pytest.mark.asyncio
+async def test_logout_goes_on_without_the_hint_when_the_session_cannot_be_read():
+    class Unreachable(FakeSessionRepo):
+        async def get_by_token_hash(self, token_hash):
+            raise RuntimeError("db down")
+
+    client = FakeOIDCClient(meta={"end_session_endpoint": "https://idp.example/logout"})
+    svc = _service(session_repo=Unreachable(), client=client)
+
+    target = await svc.logout("some-cookie")
+
+    assert target.startswith("https://idp.example/logout?")
+    assert "id_token_hint" not in target
+
+
+@pytest.mark.asyncio
+async def test_end_oidc_session_without_a_live_session_revokes_nothing():
+    srepo = FakeSessionRepo()
+    svc = _service(session_repo=srepo)
+
+    assert await svc.end_oidc_session("unknown-cookie") is False
+    assert srepo.revoked_ids == []
+
+
+@pytest.mark.asyncio
+async def test_a_chat_logout_is_pending_for_the_session_it_ended_and_no_other():
+    user = User(id=5, external_user_id="kc-d")
+    srepo = FakeSessionRepo()
+    client = FakeOIDCClient(bundle=_bundle(claims={"sub": "kc-d", "sid": "z"}))
+    svc = _service(user_repo=FakeUserRepo({"kc-d": user}), session_repo=srepo, client=client)
+    state, cookie = await _login_and_get_state(svc)
+    cb = await svc.handle_oidc_callback(code="abc", state=state, state_cookie_raw=cookie)
+
+    # Live: Chat logout could not revoke it, /auth/logout retries.
+    assert await svc.is_chat_logout_pending(cb.session_cookie_value) is True
+    await svc.end_oidc_session(cb.session_cookie_value)
+    assert await svc.is_chat_logout_pending(cb.session_cookie_value) is True
+    assert srepo.revoked_lookup_windows == [timedelta(seconds=2 * CHAINLIT_IDP_LOGOUT_MAX_AGE_SECONDS)]
+    # A value Chat logout never set, e.g. planted by a sibling subdomain.
+    assert await svc.is_chat_logout_pending("planted-value") is False
 
 
 @pytest.mark.asyncio
@@ -813,17 +1134,85 @@ async def test_membership_sync_unknown_partition_is_isolated():
     assert (1, "ghost") not in [(u, p) for (u, p, _) in repo.assigned]
 
 
+class _FailingWritesRepo(FakeMembershipRepo):
+    """Membership store whose role updates and removals fail."""
+
+    async def update_partition_role(self, user_id, partition, role):
+        raise RuntimeError("db down")
+
+    async def remove_partition(self, user_id, partition):
+        raise RuntimeError("db down")
+
+
 @pytest.mark.asyncio
-async def test_membership_sync_survives_list_failure():
+async def test_membership_sync_fails_the_login_when_memberships_cannot_be_read():
     class Boom(FakeMembershipRepo):
         async def list_user_partitions(self, user_id):
             raise RuntimeError("db down")
 
-    repo = Boom()
+    svc = _service(cfg=_group_cfg(), membership_repo=Boom())
+    with pytest.raises(OIDCFlowError) as ei:
+        await svc._sync_oidc_memberships(User(id=1), {"groups": ["/openrag/alpha/owner"]})
+    assert ei.value.status_code == 503
+    assert "db down" not in ei.value.message
+
+
+@pytest.mark.asyncio
+async def test_membership_sync_fails_the_login_when_a_role_cannot_be_lowered():
+    repo = _FailingWritesRepo(seed=[(1, "alpha", "owner")])
     svc = _service(cfg=_group_cfg(), membership_repo=repo)
-    # Must not raise.
-    await svc._sync_oidc_memberships(User(id=1), {"groups": ["/openrag/alpha/owner"]})
-    assert repo.assigned == []
+    with pytest.raises(OIDCFlowError) as ei:
+        await svc._sync_oidc_memberships(User(id=1), {"groups": ["/openrag/alpha/viewer"]})
+    assert ei.value.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_membership_sync_fails_the_login_when_a_stale_membership_cannot_be_removed():
+    repo = _FailingWritesRepo(seed=[(1, "stale", "editor")])
+    svc = _service(cfg=_group_cfg(group_sync_prune=True), membership_repo=repo)
+    with pytest.raises(OIDCFlowError) as ei:
+        await svc._sync_oidc_memberships(User(id=1), {"groups": []})
+    assert ei.value.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_membership_sync_keeps_what_it_granted_when_a_later_removal_fails():
+    repo = _FailingWritesRepo(seed=[(1, "stale", "editor")])
+    svc = _service(cfg=_group_cfg(group_sync_prune=True), membership_repo=repo)
+    with pytest.raises(OIDCFlowError):
+        await svc._sync_oidc_memberships(User(id=1), {"groups": ["/openrag/beta/editor"]})
+    # Each write moves toward what the IdP asserts: the grant stays, the stale
+    # membership the sync could not remove is the only access left over.
+    assert repo.assigned == [(1, "beta", "editor")]
+
+
+@pytest.mark.asyncio
+async def test_membership_sync_skips_a_role_that_cannot_be_raised():
+    repo = _FailingWritesRepo(seed=[(1, "alpha", "viewer")])
+    svc = _service(cfg=_group_cfg(), membership_repo=repo)
+    # The user keeps less access than the token grants: the login goes on.
+    await svc._sync_oidc_memberships(User(id=1), {"groups": ["/openrag/alpha/owner", "/openrag/beta/editor"]})
+    assert repo.assigned == [(1, "beta", "editor")]
+
+
+@pytest.mark.asyncio
+async def test_callback_creates_no_session_when_group_sync_cannot_take_access_away():
+    user = User(id=7, external_user_id="kc-alice")
+    srepo = FakeSessionRepo()
+    client = FakeOIDCClient(bundle=_bundle(claims={"sub": "kc-alice", "groups": ["/openrag/alpha/viewer"]}))
+    svc = _service(
+        user_repo=FakeUserRepo({"kc-alice": user}),
+        session_repo=srepo,
+        client=client,
+        cfg=_group_cfg(),
+        membership_repo=_FailingWritesRepo(seed=[(7, "alpha", "owner")]),
+    )
+
+    state, cookie = await _login_and_get_state(svc)
+    with pytest.raises(OIDCFlowError):
+        await svc.handle_oidc_callback(code="abc", state=state, state_cookie_raw=cookie)
+
+    assert srepo.created == []
 
 
 class _RacingUserRepo(FakeUserRepo):

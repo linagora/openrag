@@ -31,6 +31,9 @@ from authlib.jose.errors import JoseError
 # small drift between the IdP and this host doesn't reject valid tokens.
 _CLOCK_SKEW_LEEWAY = 60
 _LOGOUT_TOKEN_MAX_AGE_WITHOUT_EXP = 300
+# Message of the ValueError authlib raises (KeySet.find_by_kid) when a token's
+# kid is absent from the key set; it is not a JoseError.
+_UNKNOWN_KID_MESSAGE = "Key not found"
 
 
 @dataclass
@@ -127,6 +130,27 @@ class OIDCClient:
         self._jwks = JsonWebKey.import_key_set(resp.json())
         self._jwks_fetched_at = time.time()
         return self._jwks
+
+    async def _decode_with_jwks_retry(self, token: str) -> Any:
+        """Decode and verify a JWT signature against the IdP's JWKS.
+
+        On failure, reload the JWKS once and retry, to cover IdP key rotation.
+        Two failures mean a rotated key: a ``JoseError`` (bad signature when
+        the new key reuses the old kid) and authlib's ``ValueError("Key not
+        found")`` (a kid absent from the cached set). Any other ``ValueError``
+        propagates without a reload.
+        """
+        jwt = JsonWebToken(["RS256", "ES256", "EdDSA", "RS384", "RS512"])
+        jwks = await self._load_jwks()
+        try:
+            return jwt.decode(token, jwks)
+        except JoseError:
+            pass
+        except ValueError as exc:
+            if str(exc) != _UNKNOWN_KID_MESSAGE:
+                raise
+        jwks = await self._load_jwks(force=True)
+        return jwt.decode(token, jwks)
 
     # ------------------------------------------------------------------
     # PKCE helpers
@@ -272,14 +296,7 @@ class OIDCClient:
         Retries with a fresh JWKS fetch on kid-miss (covers IdP key rotation).
         Raises JoseError / ValueError on any validation failure.
         """
-        jwks = await self._load_jwks()
-        jwt = JsonWebToken(["RS256", "ES256", "EdDSA", "RS384", "RS512"])
-        try:
-            claims = jwt.decode(token, jwks)
-        except JoseError:
-            # Force JWKS refresh in case of kid rotation; retry once.
-            jwks = await self._load_jwks(force=True)
-            claims = jwt.decode(token, jwks)
+        claims = await self._decode_with_jwks_retry(token)
 
         # Manual validation — avoids authlib version differences around claims.params
         decoded: dict[str, Any] = dict(claims)
@@ -340,13 +357,7 @@ class OIDCClient:
         Raises:
             ValueError: on any spec violation.
         """
-        jwks = await self._load_jwks()
-        jwt = JsonWebToken(["RS256", "ES256", "EdDSA", "RS384", "RS512"])
-        try:
-            claims = jwt.decode(token, jwks)
-        except JoseError:
-            jwks = await self._load_jwks(force=True)
-            claims = jwt.decode(token, jwks)
+        claims = await self._decode_with_jwks_retry(token)
 
         decoded: dict[str, Any] = dict(claims)
         now = int(time.time())
@@ -376,15 +387,21 @@ class OIDCClient:
             raise ValueError("logout_token without exp is too old")
 
         # jti is REQUIRED and is what enables replay detection by the caller.
-        if not decoded.get("jti"):
+        jti = decoded.get("jti")
+        if not isinstance(jti, str) or not jti:
             raise ValueError("logout_token missing jti claim")
 
-        events = decoded.get("events") or {}
-        if "http://schemas.openid.net/event/backchannel-logout" not in events:
+        events = decoded.get("events")
+        if not isinstance(events, dict) or "http://schemas.openid.net/event/backchannel-logout" not in events:
             raise ValueError("logout_token missing required back-channel-logout event claim")
 
         if "nonce" in decoded:
             raise ValueError("logout_token must not contain nonce")
+
+        for claim_name in ("sub", "sid"):
+            value = decoded.get(claim_name)
+            if value is not None and (not isinstance(value, str) or not value):
+                raise ValueError(f"logout_token {claim_name} claim must be a non-empty string")
 
         if not decoded.get("sub") and not decoded.get("sid"):
             raise ValueError("logout_token must contain sub or sid")

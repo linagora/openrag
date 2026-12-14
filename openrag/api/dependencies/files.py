@@ -1,16 +1,14 @@
 import asyncio
-import hashlib
 import os
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
-import aiofiles
 from core.indexing import validators as core_validators
 from core.models.document import Document
-from core.utils import consts
+from core.ports.object_store import ObjectInfo, ObjectStore
+from core.utils import consts, object_keys
 from core.utils.exceptions import ValidationError
-from core.utils.filename import make_unique_filename
 from di.providers import get_config
 from fastapi import Depends, Form, UploadFile
 
@@ -18,8 +16,14 @@ FORBIDDEN_CHARS_IN_FILE_ID = set("/")
 
 
 @dataclass(frozen=True, slots=True)
-class SavedUpload:
-    path: Path
+class StoredUpload:
+    """An upload written to the object store."""
+
+    # What the catalog row names it by (``object_key``), and the ``source`` it
+    # also records, which a release before the key read
+    # (decision D14 in docs/indexing_refactor_decisions.md).
+    key: str
+    source: str
     sha256: str
     size_bytes: int
 
@@ -77,99 +81,93 @@ async def validate_file_format(
     return file
 
 
-async def save_file_to_disk(
+async def store_upload(
     file: UploadFile,
-    dest_dir: Path,
-    chunk_size: int = consts.FILE_READ_CHUNK_SIZE,
-    with_random_prefix: bool = False,
-    mimetype: str | None = None,
-) -> Path:
-    """Save an uploaded file to disk in chunks and return the saved path."""
-    saved = await _save_file_to_disk(
-        file=file,
-        dest_dir=dest_dir,
-        chunk_size=chunk_size,
-        with_random_prefix=with_random_prefix,
-        mimetype=mimetype,
-        calculate_sha256=False,
-    )
-    return saved.path
-
-
-async def save_file_to_disk_with_sha256(
-    file: UploadFile,
-    dest_dir: Path,
-    chunk_size: int = consts.FILE_READ_CHUNK_SIZE,
-    with_random_prefix: bool = False,
-    mimetype: str | None = None,
-) -> SavedUpload:
-    """Save an upload and calculate its SHA-256 digest in the same pass."""
-    return await _save_file_to_disk(
-        file=file,
-        dest_dir=dest_dir,
-        chunk_size=chunk_size,
-        with_random_prefix=with_random_prefix,
-        mimetype=mimetype,
-        calculate_sha256=True,
-    )
-
-
-async def _save_file_to_disk(
+    store: ObjectStore,
     *,
+    partition: str,
+    file_id: str,
+    keep_original: bool,
+    mimetype: str | None = None,
+    chunk_size: int = consts.FILE_READ_CHUNK_SIZE,
+) -> StoredUpload:
+    """Write an upload to ``store`` under a fresh key, hashing it on the way.
+
+    With ``keep_original`` (``SAVE_UPLOADED_FILES``) the key is
+    ``originals/{partition}/{file_id}/{upload_id}{suffix}``, otherwise
+    ``uploads/{upload_id}{suffix}``, deleted once its job settles. A fresh
+    upload id per call means a replace never overwrites the object a running
+    job reads. The suffix is the one the file is parsed as (``report`` sent as
+    ``application/pdf`` is stored as ``….pdf``), so a path-based parser opens
+    the stored file itself.
+
+    The object carries no metadata: the catalog keeps the filename (decision
+    D17 in ``docs/indexing_refactor_decisions.md``).
+
+    Refused before the body is read: a missing filename, and a partition or
+    file id no key can hold (400). Over the size cap, 413, and the store keeps
+    nothing.
+    """
+    basename = _upload_basename(file)
+    suffix = object_keys.storable_suffix(Document.type_suffix(basename, mimetype))
+    upload_id = object_keys.new_upload_id()
+    # Built either way, so an id too long for a key is refused whatever
+    # SAVE_UPLOADED_FILES says: a copy of the file would need one.
+    original = object_keys.original_key(partition, file_id, upload_id, suffix)
+    key = original if keep_original else object_keys.upload_key(upload_id, suffix)
+    info = await _put_upload(store, key, file, chunk_size)
+    return StoredUpload(key=key, source=store.source_for(key), sha256=info.sha256, size_bytes=info.size)
+
+
+async def store_upload_to_read_once(
     file: UploadFile,
-    dest_dir: Path,
-    chunk_size: int,
-    with_random_prefix: bool,
-    mimetype: str | None,
-    calculate_sha256: bool,
-) -> SavedUpload:
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest_dir = dest_dir.resolve()
+    store: ObjectStore,
+    *,
+    mimetype: str | None = None,
+    chunk_size: int = consts.FILE_READ_CHUNK_SIZE,
+) -> StoredUpload:
+    """Write an upload read once, then deleted (``extractText``), under ``tmp/{uuid}{suffix}``.
 
-    raw_filename = file.filename or ""
-    safe_basename = raw_filename.replace("\\", "/").split("/")[-1].strip()
-    if not safe_basename:
-        raise ValidationError("Uploaded file must have a filename.", status_code=400)
+    The same refusals and size cap as :func:`store_upload`. The caller deletes
+    the object once it has read it.
+    """
+    suffix = object_keys.storable_suffix(Document.type_suffix(_upload_basename(file), mimetype))
+    key = object_keys.tmp_key(suffix)
+    info = await _put_upload(store, key, file, chunk_size)
+    return StoredUpload(key=key, source=store.source_for(key), sha256=info.sha256, size_bytes=info.size)
 
-    filename = make_unique_filename(safe_basename) if with_random_prefix else safe_basename
-    # Stored under the suffix it is parsed as: ``report`` sent as
-    # ``application/pdf`` is saved as ``….pdf``, so ``Document.as_temporary_file``
-    # hands the path-based parsers this shared-volume file instead of a
-    # node-local copy that a worker on another node cannot open.
-    suffix = Document.type_suffix(safe_basename, mimetype)
-    if suffix and Path(filename).suffix != suffix:
-        filename += suffix
-    file_path = (dest_dir / filename).resolve()
+
+async def _put_upload(store: ObjectStore, key: str, file: UploadFile, chunk_size: int) -> ObjectInfo:
+    """Write the body of ``file`` under ``key``, leaving nothing there if the write fails.
+
+    A write cancelled once the store has committed it (a filesystem write
+    runs to its end in a thread) raises with the object stored, and the
+    caller never learns its key: it is discarded here, as ``index_url`` does.
+    """
     try:
-        file_path.relative_to(dest_dir)
-    except ValueError:
-        raise ValidationError("Uploaded filename resolves outside destination directory.", status_code=400)
-
-    max_bytes = _max_upload_size_bytes()
-    total = 0
-    hasher = hashlib.sha256() if calculate_sha256 else None
-    try:
-        async with aiofiles.open(file_path, "wb") as buffer:
-            while True:
-                chunk = await file.read(chunk_size)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if max_bytes > 0 and total > max_bytes:
-                    raise ValidationError(
-                        f"File exceeds the maximum allowed size of {max_bytes // (1024 * 1024)} MB.",
-                        status_code=413,
-                    )
-                if hasher is not None:
-                    hasher.update(chunk)
-                await buffer.write(chunk)
+        return await store.put_stream(key, _bounded_chunks(file, chunk_size))
     except BaseException:
-        # Remove the partially written file before propagating.
-        file_path.unlink(missing_ok=True)
+        await store.discard(key)
         raise
 
-    return SavedUpload(
-        path=file_path,
-        sha256=hasher.hexdigest() if hasher is not None else "",
-        size_bytes=total,
-    )
+
+def _upload_basename(file: UploadFile) -> str:
+    raw_filename = file.filename or ""
+    basename = raw_filename.replace("\\", "/").split("/")[-1].strip()
+    if not basename:
+        raise ValidationError("Uploaded file must have a filename.", status_code=400)
+    return basename
+
+
+async def _bounded_chunks(file: UploadFile, chunk_size: int) -> AsyncIterator[bytes]:
+    """The body of ``file``, raising 413 once it passes the size cap."""
+    max_bytes = _max_upload_size_bytes()
+    total = 0
+    while chunk := await file.read(chunk_size):
+        total += len(chunk)
+        if max_bytes > 0 and total > max_bytes:
+            raise ValidationError(
+                f"File exceeds the maximum allowed size of {max_bytes // (1024 * 1024)} MB.",
+                status_code=413,
+            )
+        yield chunk
