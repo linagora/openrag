@@ -504,6 +504,13 @@ class ObjectExistsError(ObjectStoreError):
         super().__init__(message, code="OBJECT_EXISTS", **kwargs)
 
 
+class ObjectOutsideStoreError(ObjectStoreError):
+    """An object whose file is outside the filesystem store's root: a symlink on its path leaves it."""
+
+    def __init__(self, message: str, **kwargs):
+        super().__init__(message, code="OBJECT_OUTSIDE_STORE", **kwargs)
+
+
 # ---------------------------------------------------------------------------
 # Embedding (preserves existing OpenRAG exception classes)
 # ---------------------------------------------------------------------------
