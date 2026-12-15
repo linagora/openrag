@@ -180,6 +180,8 @@ async def test_each_pooled_loader_hands_its_pool_the_key(
     if loader_name == "LocalWhisperLoader":
         loader = getattr(module, loader_name)()
         monkeypatch.setattr(loader, "_pool", lambda: SimpleNamespace(transcribe=SimpleNamespace(remote=transcribe)))
+    elif loader_name == "DoclingLoader":
+        loader = getattr(module, loader_name)(_Conversion(), memory_limit_mb=0)
     else:
         loader = getattr(module, loader_name)(_Conversion())
 
