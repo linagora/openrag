@@ -49,8 +49,8 @@ SELECT partition_name, file_id, holder_kind, holder_id, acquired_at, expires_at
 """
 
 # Hands a released fence to the file's oldest QUEUED queue job. A file's or a
-# partition's delete cancels its queued jobs in its own transaction (T12, T13,
-# #1604), so none is left to take it. ``jobs`` has no foreign key to
+# partition's delete cancels its queued jobs in its own transaction (#1604),
+# so none is left to take it. ``jobs`` has no foreign key to
 # ``partitions``, though: a job of a partition deleted by a path that doesn't
 # cancel (a crash, a manual delete) outlives it. The partition id survives on the job to prevent
 # handing it the new partition's fence. Only legacy jobs use timestamps.

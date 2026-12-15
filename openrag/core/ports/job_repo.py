@@ -61,10 +61,10 @@ QueueFailOutcome = Literal["requeued", "failed", "poisoned", "budget_exhausted",
 QueueSettleOutcome = Literal["settled", "stale", "committed", "deleted"]
 
 
-#: What ``cancel_job`` did (IDX_03B_SPEC T9, T10). ``cancelled``: the job was
-#: queued and is now ``CANCELLED``. ``requested``: it is running, and stops at
-#: its next stage boundary. ``committed``: its catalog commit already happened,
-#: so the cancel is a no-op and the job completes (I6). ``already_terminal``,
+#: What ``cancel_job`` did. ``cancelled``: the job was queued and is now
+#: ``CANCELLED``. ``requested``: it is running, and stops at its next stage
+#: boundary. ``committed``: its catalog commit already happened,
+#: so the cancel is a no-op and the job completes. ``already_terminal``,
 #: ``unknown``: nothing to cancel.
 QueueCancelOutcome = Literal["cancelled", "requested", "committed", "already_terminal", "unknown"]
 
@@ -205,12 +205,12 @@ class JobRepository(ABC):
 
     @abstractmethod
     async def cancel_job(self, job_id: str) -> QueueCancelOutcome:
-        """Cancel one queue job (T9, or T10 when a worker holds it).
+        """Cancel one queue job, queued or held by a worker.
 
         A queued job ends ``CANCELLED`` at once, releasing its fence, slot and
         content claim, its upload handed to the staged-upload cleanup. A running
         one gets ``cancel_requested``. Either way, a job whose commit already
-        happened is left to complete (I6).
+        happened is left to complete.
         """
 
     @abstractmethod
@@ -222,12 +222,12 @@ class JobRepository(ABC):
         reason: str = "deleted",
         delete_holder_id: str | None = None,
     ) -> int:
-        """Cancel every unfinished queue job of a file, for its delete (T12).
+        """Cancel every unfinished queue job of a file, for its delete.
 
         Queued ones end ``CANCELLED`` with ``error_code = reason``, running ones
         get ``cancel_requested``, all in one transaction; with
         ``delete_holder_id`` the delete takes the file's fence over in that
-        transaction too, so no job of the file can commit after it (I4).
+        transaction too, so no job of the file can commit after it.
         Returns how many jobs this call cancelled or asked to stop: ``0``, with
         nothing changed, when the partition doesn't exist, as
         ``cancel_partition_jobs``. Raises ``ConflictError`` (409), with nothing
@@ -244,14 +244,14 @@ class JobRepository(ABC):
 
     @abstractmethod
     async def cancel_partition_jobs(self, partition: str, *, reason: str = "deleted") -> int:
-        """``cancel_file_jobs`` for every file of a partition being deleted (T13).
+        """``cancel_file_jobs`` for every file of a partition being deleted.
 
         One transaction with the partition's row locked, in a fixed number of
         statements whatever its size: the job rows are locked by those
         statements, and no advisory lock is taken per job or per upload key,
         so a large partition fits in Postgres's shared lock table. ``0``, with
         nothing changed, when the partition doesn't exist: an orphan job of a
-        partition already gone is the sweeper's (T13's repair).
+        partition already gone is left to the sweeper.
 
         For a delete only, as ``cancel_file_jobs``. A partition delete does the
         same in its own transaction (``PgPartitionRepository.delete_partition``),

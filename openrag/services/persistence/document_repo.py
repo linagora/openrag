@@ -688,8 +688,8 @@ class PgDocumentRepository(DocumentRepository):
                     return existing_file_id
 
                 # A queue job's claim lives as long as the job is not terminal,
-                # whatever its 24-hour expiry says (IDX_03B_SPEC section 5): a
-                # job can wait in the queue longer than that.
+                # whatever its 24-hour expiry says: a job can wait in the queue
+                # longer than that.
                 await conn.execute(
                     """
                     DELETE FROM file_content_claims c
