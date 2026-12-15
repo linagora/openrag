@@ -20,7 +20,7 @@ from core.observability.file_fence_metrics import record_file_fence_renewal_fail
 from core.observability.ray_metrics import initialize_stage_writer_counters
 from core.ports.task_state import TaskRef, TaskStatePort
 from core.utils.error_summary import failure_reason_from_exception
-from core.utils.exceptions import NoIndexableContentError
+from core.utils.exceptions import FileFenceLostError, NoIndexableContentError
 from core.utils.failure_kind import classify_failure
 from core.utils.logging import get_logger
 from services.workers.failure_reporting import log_interrupted_failure, log_task_failure
@@ -204,7 +204,7 @@ class IndexerWorker:
         attempt: int | None = None,
         lease_owner: str | None = None,
         stop_requested: Callable[[], bool] | None = None,
-        on_catalog_write: Callable[[], None] | None = None,
+        on_catalog_write: Callable[[bool], None] | None = None,
     ) -> dict[str, Any]:
         """Run one file through the indexing pipeline.
 
@@ -241,10 +241,10 @@ class IndexerWorker:
         True, the run fails with ``IndexingCancelledError``, the failure path
         removes what it stored, and the task state records the cancel.
 
-        *on_catalog_write* is called right before the catalog write, after
-        every chunk of the run was stored: a caller that stops the run can then
-        tell chunks that can't be the file's (the write never started) from
-        ones that may be.
+        *on_catalog_write* is called with True right before the catalog write,
+        after every chunk of the run was stored, and with False if the write is
+        then refused: a caller that stops the run can tell chunks that can't be
+        the file's from ones that may be.
         """
         if attempt is not None or lease_owner is not None:
             if attempt is None or attempt < 1 or not lease_owner or not fence_holder_id or fence_holder_id != task_id:
@@ -338,26 +338,34 @@ class IndexerWorker:
                     await cleaner.original_of(file_id, partition) if replace and cleaner is not None else None
                 )
                 if on_catalog_write is not None:
-                    on_catalog_write()
-                wrote_catalog = await _write_catalog_record(
-                    doc_repo=self._document_repo,
-                    task_id=task_id,
-                    metadata=metadata,
-                    partition=partition,
-                    user=user,
-                    replace=replace,
-                    indexation_config=catalog_config,
-                    indexed_at=indexed_at,
-                    chunk_count=stored_count,
-                    require_existing_partition=require_existing_partition,
-                    workspace_ids=workspace_ids,
-                    embedder_fingerprint=row.get("embedder_fingerprint"),
-                    degraded_stages=degraded_stages,
-                    fence_holder_id=fence_holder_id,
-                    queue_attempt=attempt,
-                    queue_owner=lease_owner,
-                )
+                    on_catalog_write(True)
+                try:
+                    wrote_catalog = await _write_catalog_record(
+                        doc_repo=self._document_repo,
+                        task_id=task_id,
+                        metadata=metadata,
+                        partition=partition,
+                        user=user,
+                        replace=replace,
+                        indexation_config=catalog_config,
+                        indexed_at=indexed_at,
+                        chunk_count=stored_count,
+                        require_existing_partition=require_existing_partition,
+                        workspace_ids=workspace_ids,
+                        embedder_fingerprint=row.get("embedder_fingerprint"),
+                        degraded_stages=degraded_stages,
+                        fence_holder_id=fence_holder_id,
+                        queue_attempt=attempt,
+                        queue_owner=lease_owner,
+                    )
+                except FileFenceLostError:
+                    # Refused: nothing was written, so this run's chunks aren't the file's.
+                    if on_catalog_write is not None:
+                        on_catalog_write(False)
+                    raise
                 if not wrote_catalog:
+                    if on_catalog_write is not None:
+                        on_catalog_write(False)
                     raise RuntimeError("Catalog row was not written after vector indexing")
                 catalog_written = True
                 await _delete_replaced_chunks_after_catalog(

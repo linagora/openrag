@@ -332,7 +332,7 @@ class QueueWorker:
             log.info("Queue worker stopped")
         if self._heartbeat_error is not None:
             # Exit with an error: a worker that can't keep a lease must not run.
-            raise RuntimeError("The queue heartbeat stopped: this worker can't keep its leases") from (
+            raise RuntimeError("The queue heartbeat stopped or fenced: this worker can't keep its leases") from (
                 self._heartbeat_error
             )
 
@@ -647,7 +647,7 @@ class QueueWorker:
                 attempt=job.attempt,
                 lease_owner=self.owner,
                 stop_requested=lambda: run.cancel_requested,
-                on_catalog_write=lambda: setattr(run, "catalog_write_started", True),
+                on_catalog_write=lambda started: setattr(run, "catalog_write_started", started),
             )
 
     async def _remove_earlier_attempts(
@@ -758,8 +758,16 @@ class QueueWorker:
                 cancelled = exc
                 self._abandon(callback)
             except TimeoutError:
-                log.warning("A settled queue job's callback outlasted its deadline; settling its upload anyway")
-                self._abandon(callback)
+                if callback.done():
+                    # The callback's own timeout (its lookup or its token's
+                    # clearing), not this deadline: it failed, and is over.
+                    log.warning("Could not send a settled queue job's callback", error="TimeoutError")
+                else:
+                    # Still going (a slow lookup, a send in flight): left to
+                    # finish on its own, each of its steps bounded, since a
+                    # cancelled send clears its token and is never sent again.
+                    log.warning("A settled queue job's callback outlasted its deadline; settling its upload meanwhile")
+                    self._hold(callback)
             except Exception as exc:  # noqa: BLE001 - the sweeper clears a token left behind
                 log.warning("Could not send a settled queue job's callback", error=str(exc) or type(exc).__name__)
         try:
@@ -772,6 +780,10 @@ class QueueWorker:
     def _abandon(self, task: asyncio.Task[Any]) -> None:
         """Cancel *task* without waiting for it to unwind; its outcome is read, so nothing is logged as lost."""
         task.cancel()
+        self._hold(task)
+
+    def _hold(self, task: asyncio.Task[Any]) -> None:
+        """Keep *task* referenced until it ends, and read its outcome then."""
         self._pending.add(task)
         task.add_done_callback(self._pending.discard)
         task.add_done_callback(_retrieve_exception)

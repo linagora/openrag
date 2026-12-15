@@ -1066,6 +1066,7 @@ async def test_a_stop_mid_callback_settles_the_upload_while_the_token_clearing_s
 
 @pytest.mark.asyncio
 async def test_a_callback_past_its_deadline_still_lets_the_upload_be_settled(monkeypatch):
+    """Settled first, the hanging callback left to its own deadlines."""
     import services.workers.indexing_worker as indexing_worker
 
     monkeypatch.setattr(indexing_worker, "CALLBACK_TIMEOUT_SECONDS", 0.05)
@@ -1081,6 +1082,52 @@ async def test_a_callback_past_its_deadline_still_lets_the_upload_be_settled(mon
     await asyncio.wait_for(worker._after_run(run, "/data/x", MagicMock()), 1)
 
     assert runtime.settled == [("k", False)]
+
+
+@pytest.mark.asyncio
+async def test_a_slow_callback_is_left_to_finish_once_the_upload_is_settled(monkeypatch):
+    """The reviewer's case: a slow lookup takes the callback past its deadline. Cancelled, it would clear its token
+    unsent and never be sent; it finishes on its own instead, after the upload is settled."""
+    import services.workers.indexing_worker as indexing_worker
+
+    monkeypatch.setattr(indexing_worker, "CALLBACK_TIMEOUT_SECONDS", 0.05)
+    jobs = _Jobs()
+    lookup = jobs.get_queue_callback
+
+    async def slow_lookup(job_id: str):
+        await asyncio.sleep(0.12)
+        return await lookup(job_id)
+
+    jobs.get_queue_callback = slow_lookup
+    sent = _Sent()
+    worker, runtime = _decider(jobs, sender=sent)
+    run = _run_of()
+    run.ended = DocumentStatus.COMPLETED
+
+    await asyncio.wait_for(worker._after_run(run, "/data/x", MagicMock()), 1)
+    assert runtime.settled == [("k", True)] and sent.statuses == []
+
+    await asyncio.wait_for(asyncio.gather(*worker._pending), 1)
+    assert sent.statuses == ["success"]
+
+
+@pytest.mark.asyncio
+async def test_a_callback_that_times_out_itself_is_reported_as_a_failed_send():
+    jobs = _Jobs()
+
+    async def times_out(job_id: str):
+        raise TimeoutError
+
+    jobs.get_queue_callback = times_out
+    worker, runtime = _decider(jobs, sender=_Sent())
+    run = _run_of()
+    run.ended = DocumentStatus.COMPLETED
+    log = MagicMock()
+
+    await worker._after_run(run, "/data/x", log)
+
+    assert "Could not send" in log.warning.call_args_list[0].args[0]
+    assert runtime.settled == [("k", True)] and not worker._pending
 
 
 @pytest.mark.asyncio
