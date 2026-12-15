@@ -8,7 +8,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 
 import ray
 from core.config.model_endpoints import CONTROL_EXTRA_KEYS, DEFAULT_ENDPOINT_ALIAS, embedder_fingerprint
@@ -175,12 +175,16 @@ class IndexingRuntime:
     prompts and the database pool are the container's. An injected catalog
     store is opened again by :meth:`_ensure_catalog`, which is a no-op once
     it is open.
+
+    ``pdf_engines`` is where PDFs convert: on the Ray pools (``"ray"``, the
+    actor's default) or in this process (``"local"``, a runtime without Ray).
     """
 
     def __init__(
         self,
         *,
         settings: Settings | None = None,
+        pdf_engines: Literal["ray", "local"] = "ray",
         catalog_store: Any = None,
         vector_store: Any = None,
         upload_store: ObjectStore | None = None,
@@ -213,6 +217,7 @@ class IndexingRuntime:
             cfg,
             transcription_prompt_resolver=self._resolve_transcription_prompt,
             transcription_endpoint_resolver=self._resolve_transcription_endpoint,
+            pdf_engines=pdf_engines,
         )
         parser_factory = _build_parser_factory(parser)
         vlm = build_caption_vlm(cfg)

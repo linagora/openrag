@@ -21,14 +21,23 @@ if TYPE_CHECKING:
 def create_indexing_runtime(container: ServiceContainer) -> IndexingRuntime:
     """An :class:`IndexingRuntime` over ``container``'s settings, stores and services.
 
-    Without Ray, the inference calls are bounded per process
-    (``use_process_local_semaphores``), not across the cluster.
+    Without Ray:
+
+    - the inference calls are bounded per process
+      (``use_process_local_semaphores``), not across the cluster, with the
+      container's limits;
+    - PDFs convert in this process (``pdf_engines="local"``): Marker on the
+      local engine. Docling has no local engine yet (#1516), so a Docling PDF
+      fails with that error rather than calling Ray. Audio needs a speech-to-
+      text endpoint (``OpenAIAudioLoader``): the local Whisper loader and its
+      language detection still run on Ray (IDX_07).
     """
     from services.workers.indexer_pool import IndexingRuntime
 
-    use_process_local_semaphores()
+    use_process_local_semaphores(container.config)
     return IndexingRuntime(
         settings=container.config,
+        pdf_engines="local",
         catalog_store=container.catalog_store,
         vector_store=container.vector_store,
         upload_store=container.upload_store,

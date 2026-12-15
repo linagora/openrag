@@ -1303,6 +1303,40 @@ class TestIndexingRuntimeFromTheContainer:
         assert worker._vector_store is c.vector_store
         assert worker._upload_store is c.upload_store
 
+    def test_its_shared_inference_gates_take_the_containers_limits(self, monkeypatch):
+        """The caption stage takes ``get_vlm_semaphore()``, which reads ``load_config()``: the gate is created with
+        the container's limit first, so injected settings bound the calls (#1613 review)."""
+        import services.inference.runtime as inference_runtime
+        from core.config.endpoints import SemaphoreConfig
+        from di.indexing_runtime import create_indexing_runtime
+
+        settings = _settings().model_copy(update={"semaphore": SemaphoreConfig(llm_semaphore=2, vlm_semaphore=1)})
+        elsewhere = _settings().model_copy(update={"semaphore": SemaphoreConfig(llm_semaphore=9, vlm_semaphore=9)})
+        monkeypatch.setattr(inference_runtime, "load_config", lambda: elsewhere)
+
+        create_indexing_runtime(ServiceContainer(settings))
+
+        assert inference_runtime.get_vlm_semaphore()._value == 1
+        assert inference_runtime.get_llm_semaphore()._value == 2
+
+    def test_it_converts_pdfs_in_this_process_and_the_ray_actor_on_the_pools(self):
+        """A runtime without Ray must not send PDFs to the Ray pools (#1613 review); the actor's default stays."""
+        from di.indexing_runtime import create_indexing_runtime
+        from services.workers.indexer_pool import IndexingRuntime
+
+        c = ServiceContainer(_settings())
+
+        assert create_indexing_runtime(c)._pipeline.parser._pdf_engines == "local"
+        assert (
+            IndexingRuntime(
+                settings=c.config,
+                catalog_store=c.catalog_store,
+                vector_store=c.vector_store,
+                upload_store=c.upload_store,
+            )._pipeline.parser._pdf_engines
+            == "ray"
+        )
+
     def test_it_calls_no_ray_and_bounds_inference_per_process(self, monkeypatch):
         import asyncio
 
