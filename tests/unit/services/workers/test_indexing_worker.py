@@ -1266,3 +1266,37 @@ def test_renewals_resume_once_an_abandoned_one_has_unwound() -> None:
 
     assert len(calls) >= 5  # renewing again after the abandoned one
     assert len(fenced) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_drain_is_not_held_by_an_upload_settlement_that_hangs(monkeypatch):
+    """A run the drain stopped, whose give-back ended the job, settles its upload in a bounded time: it can't be
+    stopped twice, so a pool or an object store that hangs would keep the worker from exiting (#1614 review)."""
+    import services.workers.indexing_worker as indexing_worker
+
+    monkeypatch.setattr(indexing_worker, "SETTLE_UPLOAD_TIMEOUT_SECONDS", 0.05)
+    worker, runtime = _decider(_Jobs(_row("CANCELLED")))
+    worker._grace = 0.01
+    hung = asyncio.Event()
+
+    async def settle_upload(object_key, path, *, succeeded: bool) -> None:
+        hung.set()
+        await asyncio.Event().wait()
+
+    runtime.settle_upload = settle_upload
+    run = _register(worker, _run_of())
+
+    async def indexing_then_stopped() -> None:
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            asyncio.current_task().uncancel()
+            await worker._after_stop(run, MagicMock())
+        await worker._after_run(run, "/data/x", MagicMock())
+
+    run.task = asyncio.create_task(indexing_then_stopped())
+
+    await asyncio.wait_for(worker._drain(), timeout=2)
+
+    assert run.stopped_by == "shutdown" and run.ended == DocumentStatus.CANCELLED
+    assert hung.is_set() and run.task.done()

@@ -203,14 +203,16 @@ services:
     networks:
       default: {}
     deploy: {}
-    # Above --shutdown-grace (25 s), plus the wait for a vector write already
-    # sent when a job is stopped (up to vectordb.timeout, 120 s by default: the
-    # write is waited for, so nothing lands after the give-back), plus the job's
-    # cleanup (10 s) and give-back (10 s); a job reporting its outcome gets at
-    # most 30 s more meanwhile. A job past the grace is then given
-    # back before SIGKILL (#1103); Compose's default of 10 s would kill the
-    # worker first. Raise it with vectordb.timeout.
-    stop_grace_period: 180s
+    # The longest stop, every step bounded: --shutdown-grace (25 s); then a
+    # stopped job waits for a vector write already sent (up to vectordb.timeout,
+    # 120 s by default, so nothing lands after the give-back), while a job
+    # reporting its outcome gets 30 s more and 30 s for a report in flight;
+    # then the job's cleanup (10 s), give-back (10 s), callback (15 s) and
+    # upload settlement (15 s); then the heartbeat's stop (35 s) and the
+    # sweeper's (10 s). About 240 s in all. A job past the grace is given back
+    # before SIGKILL (#1103); Compose's default of 10 s would kill the worker
+    # first. Raise it with vectordb.timeout.
+    stop_grace_period: 260s
     restart: on-failure
     profiles:
       - "queue"

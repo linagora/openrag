@@ -69,6 +69,10 @@ FINISH_TIMEOUT_SECONDS = 30.0
 #: How long a settled job's callback may take, its token's clearing included,
 #: before its upload is settled anyway. Within ``FINISH_TIMEOUT_SECONDS``.
 CALLBACK_TIMEOUT_SECONDS = 15.0
+#: How long a settled job's upload settlement may take (a pool connection,
+#: then the object store): a run the drain already stopped can't be stopped
+#: again, so an unbounded one would keep the worker from exiting.
+SETTLE_UPLOAD_TIMEOUT_SECONDS = 15.0
 
 #: Opens a job repository on a connection of the caller's thread's event loop,
 #: and returns it with the coroutine that closes it.
@@ -773,7 +777,8 @@ class QueueWorker:
             except Exception as exc:  # noqa: BLE001 - the sweeper clears a token left behind
                 log.warning("Could not send a settled queue job's callback", error=str(exc) or type(exc).__name__)
         try:
-            await self._runtime.settle_upload(job.object_key, path, succeeded=run.ended == DocumentStatus.COMPLETED)
+            async with asyncio.timeout(SETTLE_UPLOAD_TIMEOUT_SECONDS):
+                await self._runtime.settle_upload(job.object_key, path, succeeded=run.ended == DocumentStatus.COMPLETED)
         except Exception as exc:  # noqa: BLE001 - the job's outcome is already recorded
             log.warning("Could not settle a settled queue job's upload", error=str(exc) or type(exc).__name__)
         if cancelled is not None:
