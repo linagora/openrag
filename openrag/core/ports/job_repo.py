@@ -230,10 +230,11 @@ class JobRepository(ABC):
         transaction too, so no job of the file can commit after it.
         Returns how many jobs this call cancelled or asked to stop: ``0``, with
         nothing changed, when the partition doesn't exist, as
-        ``cancel_partition_jobs``. Raises ``ConflictError`` (409), with nothing
-        changed, when another delete or a metadata update holds the fence while
-        its lease runs: a delete takes over indexing only, and a retry by the
-        same delete holder takes its own fence again.
+        ``cancel_partition_jobs``. With ``delete_holder_id``, raises
+        ``ConflictError`` (409), with nothing changed, when another delete or a
+        metadata update holds the fence while its lease runs: a delete takes
+        over indexing only, and a retry by the same delete holder takes its own
+        fence again. Without it, the fence isn't checked.
 
         For a delete only, whose catalog row goes next, under the fence it took
         over: a committed job's requeued attempt ends ``CANCELLED`` here too,
