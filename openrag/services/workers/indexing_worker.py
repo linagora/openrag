@@ -331,6 +331,7 @@ class QueueWorker:
                 await self._wait(delay)
                 delay = min(delay * 2, self._poll_max)
             await self._drain()
+            await self._finish_held()
         finally:
             await asyncio.to_thread(self._heartbeat.stop)
             log.info("Queue worker stopped")
@@ -372,6 +373,16 @@ class QueueWorker:
                 await self._after_run(run, str(metadata.get("source") or ""), log)
 
         await asyncio.gather(*(give_back(job) for job in jobs))
+
+    async def _finish_held(self) -> None:
+        """Wait, at most ``CALLBACK_TIMEOUT_SECONDS``, for the tasks left to finish on their own.
+
+        A callback past its deadline is left to finish while its upload is
+        settled; the database pool closes once the worker stops, and a send
+        cut off then is lost, its token cleared unsent.
+        """
+        if self._pending:
+            await asyncio.wait(list(self._pending), timeout=CALLBACK_TIMEOUT_SECONDS)
 
     async def _wait(self, delay: float) -> None:
         """Until ``delay`` passes, a run ends or a shutdown is asked."""

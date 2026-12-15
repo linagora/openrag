@@ -1337,3 +1337,34 @@ async def test_a_drain_is_not_held_by_an_upload_settlement_that_hangs(monkeypatc
 
     assert run.stopped_by == "shutdown" and run.ended == DocumentStatus.CANCELLED
     assert hung.is_set() and run.task.done()
+
+
+@pytest.mark.asyncio
+async def test_a_stopping_worker_waits_a_bounded_time_for_callbacks_left_to_finish(monkeypatch) -> None:
+    """Independent review of #1614: a callback left to finish past its deadline was cut off when the worker stopped
+    and its pool closed, losing the send. The worker now waits for it, at most CALLBACK_TIMEOUT_SECONDS."""
+    import services.workers.indexing_worker as indexing_worker
+
+    monkeypatch.setattr(indexing_worker, "CALLBACK_TIMEOUT_SECONDS", 0.2)
+    worker = _queue_worker()
+    monkeypatch.setattr(worker._heartbeat, "start", lambda: worker.request_shutdown())
+    monkeypatch.setattr(worker._heartbeat, "stop", lambda: None)
+    sent: list[str] = []
+
+    async def slow_send() -> None:
+        await asyncio.sleep(0.05)
+        sent.append("sent")
+
+    async def claim() -> list:
+        return []
+
+    worker._claim = claim
+    worker._hold(asyncio.ensure_future(slow_send()))
+    hung = asyncio.ensure_future(asyncio.Event().wait())
+    worker._hold(hung)
+
+    await asyncio.wait_for(worker.run(), 5)
+
+    assert sent == ["sent"]  # finished before the worker stopped
+    assert not hung.done()  # one that hangs is waited for a bounded time only
+    hung.cancel()
