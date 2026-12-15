@@ -138,12 +138,15 @@ class JobRepository(ABC):
         attempt: int,
         owner: str,
         status: Literal[DocumentStatus.COMPLETED, DocumentStatus.CANCELLED],
-        degraded_stages: Sequence[str] = (),
+        degraded_stages: Sequence[str] | None = None,
     ) -> QueueSettleOutcome:
         """End a live attempt ``COMPLETED`` (T4) or ``CANCELLED`` (T10's end).
 
         ``degraded_stages``: the enrichment stages that degraded, recorded on a
-        completed job as the Ray path records them.
+        completed job as the Ray path records them. A list, even an empty one,
+        replaces what the job holds; ``None`` (omitted) keeps it, so the stages
+        a catalog commit recorded on the job survive a completion that doesn't
+        restate them.
 
         Guarded by the fencing token ``(job_id, attempt, owner)`` and
         ``SERIALIZING``; the same transaction releases the file's fence, the

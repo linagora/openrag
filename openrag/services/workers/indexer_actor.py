@@ -405,6 +405,7 @@ class IndexerWorker:
                     metadata=metadata,
                     partition=partition,
                     indexation_config=indexation_config,
+                    queue_token=(task_id, attempt, lease_owner) if attempt is not None else None,
                 )
             if before_success is not None:
                 await before_success()
@@ -734,7 +735,16 @@ async def _replace_topic_tags_if_needed(
     metadata: dict[str, Any],
     partition: str,
     indexation_config: dict[str, Any] | None,
+    queue_token: tuple[str, int, str] | None = None,
 ) -> None:
+    """Replace the document's topic tags with this run's.
+
+    *queue_token* is a queue attempt's ``(job_id, attempt, owner)``: its tags
+    are written only while it still holds its job, in the statement that
+    writes them. A stale attempt, whose lease expired after its catalog
+    commit, would otherwise overwrite the tags its successor wrote. It then
+    writes nothing, and its completion is refused as stale.
+    """
     file_id = metadata.get("file_id", "")
     if not file_id:
         return
@@ -752,6 +762,15 @@ async def _replace_topic_tags_if_needed(
         raise TypeError("topic_tags must be a list of strings")
 
     tags = [tag for tag in raw_tags if isinstance(tag, str) and tag.strip()]
+    if queue_token is not None:
+        job_id, attempt, owner = queue_token
+        if not await topic_tag_repo.replace_for_queue_attempt(
+            file_id, partition, tags, job_id=job_id, attempt=attempt, owner=owner
+        ):
+            logger.bind(task_id=job_id, file_id=file_id, partition=partition).info(
+                "The attempt no longer holds its job; leaving the topic tags to its successor"
+            )
+        return
     await topic_tag_repo.delete_by_document(file_id, partition=partition)
     if not tags:
         return

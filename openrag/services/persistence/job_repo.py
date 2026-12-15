@@ -1143,7 +1143,7 @@ class PgJobRepository(JobRepository):
         attempt: int,
         owner: str,
         status: Literal[DocumentStatus.COMPLETED, DocumentStatus.CANCELLED],
-        degraded_stages: Sequence[str] = (),
+        degraded_stages: Sequence[str] | None = None,
     ) -> QueueSettleOutcome:
         if status not in (DocumentStatus.COMPLETED, DocumentStatus.CANCELLED):
             raise ValueError("settle_job ends an attempt COMPLETED or CANCELLED; failures go through fail_job.")
@@ -1179,7 +1179,9 @@ class PgJobRepository(JobRepository):
                 error_code=code,
                 charge=False,
                 token_guard=(attempt, owner),
-                degraded_stages=list(degraded_stages) if completed else None,
+                # None keeps the stored stages (COALESCE); an explicit list,
+                # even empty, replaces them.
+                degraded_stages=list(degraded_stages) if completed and degraded_stages is not None else None,
             )
             return "settled" if row is not None else "stale"
 
