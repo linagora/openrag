@@ -42,9 +42,14 @@ CALLBACK_URL = "https://client.example/callback"
 class _Parser:
     """Parses at once, or blocks until released; ``hold_cpu`` blocks the event loop itself."""
 
-    def __init__(self, *, error: Exception | None = None, hold_cpu: float = 0.0) -> None:
+    def __init__(
+        self, *, error: Exception | None = None, hold_cpu: float = 0.0, hold_until: threading.Event | None = None
+    ) -> None:
         self.error = error
         self.hold_cpu = hold_cpu
+        # Once ``hold_cpu`` has passed, the loop stays held until this is set (at most 30 s): a test's other thread
+        # then has all the time it needs, instead of a margin that a slow database can miss.
+        self.hold_until = hold_until
         self.started = asyncio.Event()
         self.release: asyncio.Event | None = None
         self.calls = 0
@@ -62,6 +67,8 @@ class _Parser:
         if self.hold_cpu:
             self.cpu_held.set()
             time.sleep(self.hold_cpu)  # a CPU-bound stage: the loop is held
+            if self.hold_until is not None:
+                self.hold_until.wait(30)  # a blocking wait: still holding the loop
             self.cpu_released_at = time.monotonic()
         if self.release is not None:
             await self.release.wait()
@@ -477,7 +484,9 @@ async def test_a_stage_holding_the_cpu_past_the_lease_keeps_the_lease(
 ):
     """The heartbeat runs on its own thread and connection: a held event loop doesn't lose the lease."""
     await _enqueue(postgres_store, user_id, tmp_path)
-    parser = _Parser(hold_cpu=3.5)
+    swept = threading.Event()
+    # Held past the 2 s lease, then until the sweep below has run, whatever the database's speed.
+    parser = _Parser(hold_cpu=2.8, hold_until=swept)
     runtime, sender = _Runtime(postgres_store, parser), _Sender()
     swept_at: list[float] = []
 
@@ -493,8 +502,11 @@ async def test_a_stage_holding_the_cpu_past_the_lease_keeps_the_lease(
         # Started before the parse: it waits for the loop to be held, not for the test's loop to let it start.
         assert parser.cpu_held.wait(20)
         time.sleep(2.8)  # past the 2 s lease, while the loop is held
-        asyncio.run(sweep())
-        swept_at.append(time.monotonic())
+        try:
+            asyncio.run(sweep())
+            swept_at.append(time.monotonic())
+        finally:
+            swept.set()
 
     sweeper = threading.Thread(target=sweep_from_another_process)
     sweeper.start()
