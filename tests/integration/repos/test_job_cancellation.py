@@ -2598,3 +2598,59 @@ async def test_an_end_whose_partition_came_back_meanwhile_does_not_deadlock_with
     row = await _row(postgres_store, job.id)
     assert row["status"] == "CANCELLED"
     assert await postgres_store.pool.fetchval("SELECT count(*) FROM file_quota_reservations WHERE id = $1", job.id) == 0
+
+
+async def test_a_cancelled_settle_records_its_upload_in_its_own_transaction(postgres_store, submission):
+    """#1637: a job ended at its start (cancelled while it waited) records its upload for cleanup as it ends, so an
+    answer lost after the commit can't leave the upload behind; the worker's own removal of it is then a no-op."""
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    await postgres_store.pool.execute("UPDATE jobs SET cancel_requested = true WHERE id = $1", job.id)
+
+    outcome = await postgres_store.job_repo.settle_job(
+        job_id=job.id, attempt=running.attempt, owner="worker-a", status=DocumentStatus.CANCELLED
+    )
+
+    assert outcome == "settled"
+    assert (await _row(postgres_store, job.id))["status"] == "CANCELLED"
+    assert (await _upload_cleanups(postgres_store)) == {job.id: job.object_key}
+
+
+@pytest.mark.parametrize("ending", ["completed", "stale", "committed"])
+async def test_a_settle_that_doesnt_cancel_records_no_upload(postgres_store, submission, ending):
+    """A completion's upload is the worker's to settle (it may become the file's original), and a settle that ends
+    nothing (another attempt's, or a committed job's cancel) records nothing."""
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    if ending == "committed":
+        assert await _commit(postgres_store, running)
+    status = DocumentStatus.COMPLETED if ending == "completed" else DocumentStatus.CANCELLED
+    owner = "another-worker" if ending == "stale" else "worker-a"
+
+    outcome = await postgres_store.job_repo.settle_job(
+        job_id=job.id, attempt=running.attempt, owner=owner, status=status
+    )
+
+    assert outcome == {"completed": "settled", "stale": "stale", "committed": "committed"}[ending]
+    assert await _upload_cleanups(postgres_store) == {}
+
+
+async def test_a_cancelled_settle_takes_its_upload_key_before_its_users(postgres_store, submission):
+    """Recording the upload takes its key's lock, before the users, in an enqueue's and a cancel's order: an
+    enqueue of the same key, holding it while it reserves a slot of that user, doesn't deadlock with it."""
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+
+    async def reserve_a_slot_of_that_user(enqueue) -> None:
+        await enqueue.execute("UPDATE users SET file_count = file_count WHERE id = $1", job.user_id)
+
+    outcome = await _holding(
+        postgres_store,
+        _key_lock(job.object_key),
+        lambda: postgres_store.job_repo.settle_job(
+            job_id=job.id, attempt=running.attempt, owner="worker-a", status=DocumentStatus.CANCELLED
+        ),
+        reserve_a_slot_of_that_user,
+    )
+
+    assert outcome == "settled"
