@@ -699,8 +699,13 @@ class QueueWorker:
         """Clean up a run the worker stopped: its own chunks, then on shutdown its lease.
 
         Each in its own time budget, and the give-back whatever the cleanup
-        did: the next attempt removes what an earlier one left before it
-        writes, while a lease not given back waits for its expiry.
+        did, since a lease not given back waits for its expiry. A cleanup that
+        fails or times out is only logged: an attempt that starts later removes
+        what earlier ones left before it writes, but one already running does
+        not, so what this run wrote then stays until the orphan sweep, still to
+        come. Recording the removal on the job (``vector_removal_pending``)
+        would hand the sweeper the job's chunks while another attempt of it
+        writes them.
         """
         job = run.job
         try:
@@ -722,7 +727,7 @@ class QueueWorker:
                         job_id=job.id,
                         attempt=job.attempt,
                     )
-        except Exception as exc:  # noqa: BLE001 - the next attempt removes them before it writes
+        except Exception as exc:  # noqa: BLE001 - see the docstring: a later attempt or the orphan sweep
             log.warning(
                 "Could not remove a stopped queue job's chunks",
                 stopped_by=run.stopped_by,
