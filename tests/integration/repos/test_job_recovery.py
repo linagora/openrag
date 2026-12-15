@@ -1717,3 +1717,74 @@ async def test_r8_reclaim_preserves_degraded_stages_from_the_catalog_commit(post
         == "settled"
     )
     assert await postgres_store.pool.fetchval("SELECT degraded_stages FROM jobs WHERE id=$1", job.id) == ["captioning"]
+
+
+async def _attached_workspace(store, job: IndexationJob, attempt: IndexationJob) -> None:
+    from core.models.workspace import Workspace
+
+    await store.workspace_repo.create_workspace(Workspace(workspace_id="ws", partition=PARTITION))
+    assert (
+        await store.workspace_repo.add_files_to_workspace(
+            PARTITION, "ws", [job.file_id], queue_attempt=(job.id, attempt.attempt, attempt.lease_owner)
+        )
+        == []
+    )
+    assert await store.workspace_repo.list_workspace_files(PARTITION, "ws") == [job.file_id]
+
+
+async def test_an_attempt_that_lost_its_job_cannot_add_back_a_workspace_membership(postgres_store, submission):
+    """CodeRabbit on #1614: an attempt's lease lapses after its check, a newer attempt takes the job, the user removes
+    a membership; the older attempt's insert must not add it back. The token is checked in the insert's own
+    transaction, as the catalog commit checks it."""
+    from core.utils.exceptions import FileFenceLostError
+
+    job = await _enqueue(postgres_store, submission)
+    [first] = await _claim(postgres_store)
+    assert await _commit(postgres_store, first)
+    await _attached_workspace(postgres_store, job, first)
+    assert await postgres_store.workspace_repo.remove_file_from_workspace(PARTITION, "ws", job.file_id)
+    # The first attempt loses the job: its lease runs out, the sweeper requeues it (committed), another worker
+    # claims the next attempt.
+    await _expire(postgres_store, job.id)
+    await _sweep(postgres_store)
+    await _make_due(postgres_store, job.id)
+    [second] = await _claim(postgres_store, owner="worker-b")
+    assert second.attempt == first.attempt + 1
+
+    with pytest.raises(FileFenceLostError):
+        await postgres_store.workspace_repo.add_files_to_workspace(
+            PARTITION, "ws", [job.file_id], queue_attempt=(job.id, first.attempt, first.lease_owner)
+        )
+
+    assert await postgres_store.workspace_repo.list_workspace_files(PARTITION, "ws") == []
+
+
+async def test_a_cancel_after_the_commit_does_not_refuse_the_attachment(postgres_store, submission):
+    """A cancel after the commit is a no-op (I6): the attachment, which follows the commit, goes on."""
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    assert await _commit(postgres_store, running)
+    await postgres_store.pool.execute("UPDATE jobs SET cancel_requested = true WHERE id = $1", job.id)
+
+    await _attached_workspace(postgres_store, job, running)
+
+
+async def test_a_delete_holding_the_fence_refuses_the_attachment(postgres_store, submission):
+    """The fence is checked too: a delete that took the file over gets no membership added under it."""
+    from core.models.workspace import Workspace
+    from core.utils.exceptions import FileFenceLostError
+
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    assert await _commit(postgres_store, running)
+    await postgres_store.workspace_repo.create_workspace(Workspace(workspace_id="ws", partition=PARTITION))
+    await postgres_store.pool.execute(
+        "UPDATE file_fences SET holder_kind = 'delete', holder_id = 'delete-1' WHERE file_id = $1", job.file_id
+    )
+
+    with pytest.raises(FileFenceLostError):
+        await postgres_store.workspace_repo.add_files_to_workspace(
+            PARTITION, "ws", [job.file_id], queue_attempt=(job.id, running.attempt, running.lease_owner)
+        )
+
+    assert await postgres_store.workspace_repo.list_workspace_files(PARTITION, "ws") == []

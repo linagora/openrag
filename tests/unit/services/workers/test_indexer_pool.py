@@ -3916,3 +3916,53 @@ async def test_queue_workspace_failure_checks_the_catalog_fence_without_an_actor
     else:
         await attach
         runtime._logger.bind.return_value.info.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_a_queue_attachment_refused_as_stale_writes_nothing_more():
+    """An attempt that no longer holds its job is refused in the insert (#1614 review): it must not go on to mark the
+    file independently indexed either, which is a write of its own."""
+    from core.utils.exceptions import FileFenceLostError
+    from services.workers.indexer_pool import IndexingRuntime
+
+    runtime = IndexingRuntime.__new__(IndexingRuntime)
+    runtime._logger = MagicMock()
+    add = AsyncMock(side_effect=FileFenceLostError("f", "p"))
+    mark = AsyncMock(return_value=True)
+    runtime._catalog_store = SimpleNamespace(
+        workspace_repo=SimpleNamespace(add_files_to_workspace=add),
+        document_repo=SimpleNamespace(mark_file_independently_indexed=mark),
+    )
+
+    with pytest.raises(FileFenceLostError):
+        await runtime.attach_to_workspaces(
+            task_id="job",
+            partition="p",
+            file_id="f",
+            workspace_ids=["ws"],
+            fence_holder_id="job",
+            queue_attempt=(3, "me"),
+        )
+
+    add.assert_awaited_once_with("p", "ws", ["f"], queue_attempt=("job", 3, "me"))
+    mark.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_ray_attachment_sends_no_queue_token():
+    from services.workers.indexer_pool import IndexingRuntime
+
+    runtime = IndexingRuntime.__new__(IndexingRuntime)
+    runtime._logger = MagicMock()
+    add = AsyncMock(return_value=[])
+    finalize = AsyncMock()
+    runtime._catalog_store = SimpleNamespace(
+        workspace_repo=SimpleNamespace(add_files_to_workspace=add),
+        document_repo=SimpleNamespace(finalize_file_workspace_ownership=finalize),
+    )
+
+    await runtime.attach_to_workspaces(
+        task_id="t", partition="p", file_id="f", workspace_ids=["ws"], fence_holder_id=None
+    )
+
+    add.assert_awaited_once_with("p", "ws", ["f"])

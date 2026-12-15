@@ -645,11 +645,23 @@ class IndexingRuntime:
         file_id: str,
         workspace_ids: list[str],
         fence_holder_id: str | None,
+        queue_attempt: tuple[int, str] | None = None,
     ) -> None:
-        """Attach an indexed file to its workspaces, its last write; or keep it on its own if one fails."""
+        """Attach an indexed file to its workspaces, its last write; or keep it on its own if one fails.
+
+        ``queue_attempt`` is ``(attempt, lease_owner)`` for a queue job: each
+        insert checks the attempt still holds the job (its id is
+        ``task_id``), and an attempt that doesn't writes nothing more, not
+        even the file's independent ownership: ``FileFenceLostError`` is raised.
+        """
+        from core.utils.exceptions import FileFenceLostError
+
+        token = (task_id, *queue_attempt) if queue_attempt is not None else None
         results = await asyncio.gather(
             *(
-                self._catalog_store.workspace_repo.add_files_to_workspace(partition, workspace_id, [file_id])
+                self._catalog_store.workspace_repo.add_files_to_workspace(
+                    partition, workspace_id, [file_id], **({"queue_attempt": token} if token is not None else {})
+                )
                 for workspace_id in workspace_ids
             ),
             return_exceptions=True,
@@ -657,6 +669,9 @@ class IndexingRuntime:
         cancelled = next((result for result in results if isinstance(result, asyncio.CancelledError)), None)
         if cancelled is not None:
             raise cancelled
+        stale = next((result for result in results if isinstance(result, FileFenceLostError)), None)
+        if stale is not None:
+            raise stale
         failures = [
             (workspace_id, result)
             for workspace_id, result in zip(workspace_ids, results, strict=True)

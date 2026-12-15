@@ -122,7 +122,14 @@ async def _require_file_fence(conn: asyncpg.Connection, partition: str, file_id:
 
 
 async def _require_live_queue_attempt(
-    conn: asyncpg.Connection, partition: str, file_id: str, job_id: str, attempt: int, owner: str
+    conn: asyncpg.Connection,
+    partition: str,
+    file_id: str,
+    job_id: str,
+    attempt: int,
+    owner: str,
+    *,
+    after_commit: bool = False,
 ) -> None:
     """Refuse a queue attempt's catalog write unless it is still the live one (IDX_03B_SPEC section 4).
 
@@ -135,18 +142,21 @@ async def _require_live_queue_attempt(
     since no other attempt can exist before the reclaim, and the reclaim waits
     for this lock. Refusing it would fail the file instead of retrying it.
     The cancel check is what makes "cancel before commit wins" (I6) exact.
+    ``after_commit`` leaves it out, for a write that follows the commit (the
+    workspace attachment): a cancel after the commit is a no-op (I6).
     Locked after the fence, as every queue write does.
     """
     live = await conn.fetchval(
         """
         SELECT 1 FROM jobs
          WHERE id = $1 AND attempt = $2 AND lease_owner = $3
-           AND status = 'SERIALIZING' AND NOT cancel_requested
+           AND status = 'SERIALIZING' AND ($4::boolean OR NOT cancel_requested)
            FOR SHARE
         """,
         job_id,
         attempt,
         owner,
+        after_commit,
     )
     if not live:
         raise FileFenceLostError(file_id, partition)

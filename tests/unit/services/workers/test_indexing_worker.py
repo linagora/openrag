@@ -876,6 +876,22 @@ async def test_recovery_with_a_lost_claim_does_not_attach_or_settle():
 
 
 @pytest.mark.asyncio
+async def test_a_recovered_commit_attaches_its_workspaces_under_its_token() -> None:
+    """R8: the attachment carries the attempt's token, checked in each insert (#1614 review)."""
+    from unittest.mock import AsyncMock
+
+    jobs = _Jobs(renewed={"job-1": False})
+    worker, runtime = _decider(jobs, indexed_by_job="job-1")
+    runtime.attach_to_workspaces = AsyncMock()
+    jobs.settle_job = AsyncMock(return_value="settled")
+
+    await worker._run_attempt(_run_of(), {"workspace_ids": ["ws"]}, {"file_id": "f1"}, "/data/x", MagicMock())
+
+    runtime.attach_to_workspaces.assert_awaited_once()
+    assert runtime.attach_to_workspaces.await_args.kwargs["queue_attempt"] == (2, worker.owner)
+
+
+@pytest.mark.asyncio
 async def test_a_stalled_give_back_does_not_delay_the_other_claims():
     jobs = _Jobs()
     worker, _ = _decider(jobs)

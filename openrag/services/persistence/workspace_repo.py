@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING
 
 from core.models.workspace import Workspace
 from core.ports.workspace_repo import WorkspaceRepository
+from services.persistence.document_repo import _require_file_fence, _require_live_queue_attempt
 from services.persistence.file_count import decrement_file_counts
 
 CLEANUP_NONE = "NONE"
@@ -274,8 +275,16 @@ class PgWorkspaceRepository(WorkspaceRepository):
         *,
         expected_created_at: datetime | None = None,
         expected_created_at_is_null: bool = False,
+        queue_attempt: tuple[str, int, str] | None = None,
     ) -> list[str] | None:
         """Attach files identified by their string ``file_id`` to a workspace.
+
+        ``queue_attempt`` (``(job_id, attempt, lease_owner)``): a queue
+        worker's attachment, refused with ``FileFenceLostError`` unless that
+        attempt still holds each file's fence and the job's token, in this
+        transaction. An attempt whose lease ran out and was reclaimed can't add
+        back a membership removed since. Taken before the workspace, in the
+        order the catalog commit locks (partition, fence, job).
 
         Returns the list of supplied ``file_ids`` that do not exist in
         the workspace's partition — callers surface these to the user as
@@ -289,6 +298,13 @@ class PgWorkspaceRepository(WorkspaceRepository):
             return []
         async with self.pool.acquire() as conn:
             async with conn.transaction():
+                if queue_attempt is not None:
+                    job_id, attempt, owner = queue_attempt
+                    for file_id in sorted(file_ids):
+                        await _require_file_fence(conn, partition, file_id, job_id)
+                    await _require_live_queue_attempt(
+                        conn, partition, file_ids[0], job_id, attempt, owner, after_commit=True
+                    )
                 # Lock the workspace row before the file rows: ``delete_workspace``
                 # takes them in that order, and the ``workspace_files`` insert
                 # below would otherwise grab a KEY SHARE on the workspace only

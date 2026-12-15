@@ -541,6 +541,9 @@ class QueueWorker:
                 file_id=job.file_id,
                 workspace_ids=workspace_ids,
                 fence_holder_id=job.id,
+                # Checked in each insert's transaction: an attempt that lost the
+                # job meanwhile can't add back a membership removed since.
+                queue_attempt=(job.attempt, self.owner),
             )
 
         attach = attach_to_workspaces if workspace_ids and not replace else None
