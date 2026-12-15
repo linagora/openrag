@@ -57,7 +57,8 @@ CLAIM_POLL_MAX_SECONDS = 5.0
 #: How long a stopped job's chunk removal may take, then its give-back on
 #: shutdown: two budgets, so a vector store that hangs can't keep the lease
 #: from going back. Compose's ``stop_grace_period`` covers both after the
-#: shutdown grace.
+#: shutdown grace and the wait for a vector write already sent, which a
+#: stopped job lets finish (``vectordb.timeout``) so it can't land later.
 CLEANUP_TIMEOUT_SECONDS = 10.0
 GIVE_BACK_TIMEOUT_SECONDS = 10.0
 

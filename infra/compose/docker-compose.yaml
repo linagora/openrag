@@ -203,10 +203,13 @@ services:
     networks:
       default: {}
     deploy: {}
-    # Above --shutdown-grace plus a stopped job's cleanup (10 s) and give-back
-    # (10 s), so a job past the grace is given back before SIGKILL (#1103):
-    # Compose's default of 10 s would kill the worker first.
-    stop_grace_period: 60s
+    # Above --shutdown-grace (25 s), plus the wait for a vector write already
+    # sent when a job is stopped (up to vectordb.timeout, 120 s by default: the
+    # write is waited for, so nothing lands after the give-back), plus the job's
+    # cleanup (10 s) and give-back (10 s). A job past the grace is then given
+    # back before SIGKILL (#1103); Compose's default of 10 s would kill the
+    # worker first. Raise it with vectordb.timeout.
+    stop_grace_period: 180s
     restart: on-failure
     profiles:
       - "queue"
