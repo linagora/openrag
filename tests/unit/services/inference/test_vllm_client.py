@@ -1360,6 +1360,18 @@ class TestVLLMVision:
         result = await self._make_vision(handler).caption_image(b"\x89PNG\r\n\x1a\n", prompt="What is this?")
         assert result == "A red car"
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("error", [httpx.RemoteProtocolError("server closed"), httpx.ReadError("reset")])
+    async def test_a_caption_whose_connection_drops_mid_response_is_a_connection_error(self, error):
+        """The adapter audit (#1574): an image caption on the indexing path, as the LLM calls."""
+
+        def handler(_req: httpx.Request) -> httpx.Response:
+            raise error
+
+        with pytest.raises(InferenceConnectionError) as raised:
+            await self._make_vision(handler).caption_image(b"\x89PNG\r\n\x1a\n")
+        assert isinstance(raised.value.__cause__, type(error))
+
     @staticmethod
     def _png(width: int, height: int) -> bytes:
         from io import BytesIO

@@ -95,6 +95,21 @@ class TestOllamaClient:
         assert result["choices"][0]["text"] == "done"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("error", [httpx.RemoteProtocolError("server closed"), httpx.ReadError("reset")])
+    async def test_a_connection_dropped_mid_response_is_a_connection_error(self, error):
+        """The adapter audit (#1574): a connection dropped mid-response is an outage, never a raw httpx error."""
+
+        def handler(_req: httpx.Request) -> httpx.Response:
+            raise error
+
+        client = self._make_client(handler)
+        with pytest.raises(InferenceConnectionError) as chat:
+            await client.chat([{"role": "user", "content": "hi"}])
+        with pytest.raises(InferenceConnectionError) as generate:
+            await client.generate("hi")
+        assert isinstance(chat.value.__cause__, type(error)) and isinstance(generate.value.__cause__, type(error))
+
+    @pytest.mark.asyncio
     async def test_stream_chat_yields_raw_sse_lines(self):
         sse_body = (
             'data: {"choices":[{"delta":{"content":"Hello"}}]}\n'

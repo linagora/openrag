@@ -172,6 +172,12 @@ class TestParse:
 
         assert caught.value.__cause__ is error
         assert classify_failure(caught.value).error_code == code
+        from core.utils.exceptions import InferenceConnectionError, InferenceTimeoutError
+
+        expected = {"connection": InferenceConnectionError, "timeout": InferenceTimeoutError}.get(raised)
+        if expected is not None:
+            # A timeout is its own class, not the connection error it subclasses in the SDK.
+            assert type(caught.value) is expected
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("cause", ["unsupported_protocol", "local_protocol"])

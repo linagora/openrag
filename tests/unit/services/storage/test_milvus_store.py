@@ -2028,6 +2028,22 @@ class TestWriteBatches:
         assert [len(call.kwargs["data"]) for call in calls] == [2, 2, 1]
         assert all(call.kwargs["partial_update"] is True for call in calls)
 
+    @pytest.mark.parametrize(
+        ("error", "unavailable"),
+        [(_RpcError(grpc.StatusCode.UNAVAILABLE), True), (_RpcError(grpc.StatusCode.INVALID_ARGUMENT), False)],
+    )
+    async def test_a_new_fields_row_read_milvus_cannot_answer_is_classified_like_a_write(
+        self, store: MilvusVectorStore, error: Exception, unavailable: bool
+    ) -> None:
+        """The adapter audit (#1574): the rows a new vector field's write reads first, as its writes are."""
+        store._iter_query = MagicMock(side_effect=error)
+
+        with pytest.raises(VDBInsertError) as raised:
+            await store.write_vectors("vector_bge_m3", {"1": [0.1, 0.2]})
+
+        assert isinstance(raised.value, VDBUnavailableError) is unavailable
+        assert raised.value.__cause__ is error
+
     async def test_metadata_under_a_vector_name_is_counted_as_json(self, store: MilvusVectorStore) -> None:
         # Rows indexed before 2.3.0 can carry metadata keys named like a vector
         # field; a copy or a metadata change writes them back.
