@@ -418,7 +418,7 @@ async def test_a_lost_lease_stops_the_job_and_writes_nothing(postgres_store, tes
     parser.release.set()
 
 
-async def test_r8_an_attempt_after_a_commit_finishes_without_indexing_again(
+async def test_an_attempt_after_a_commit_finishes_without_indexing_again(
     postgres_store, test_rdb_config, user_id, tmp_path
 ):
     await _enqueue(postgres_store, user_id, tmp_path, workspace_ids=["ws-1"])

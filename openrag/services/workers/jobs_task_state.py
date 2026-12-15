@@ -127,7 +127,7 @@ class JobsTaskState(TaskStatePort):
         self._reporting(task)
         # "stale": the attempt lost its lease after its commit, and the job is
         # someone else's to finish; this run says nothing. Any answer but these
-        # three ended the job without completing it (a delete of its file, D20).
+        # three ended the job without completing it (a delete of its file).
         ended = {"settled": DocumentStatus.COMPLETED, "stale": None, "committed": None}
         outcome = await self._report(
             task,

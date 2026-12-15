@@ -598,7 +598,7 @@ class QueueWorker:
                 # An earlier attempt committed and died before settling. It
                 # redoes the workspace attachment and settles with the degraded
                 # stages its commit recorded on the job. A replace's leftovers
-                # (the old chunks, original and topic tags) stay: decision D29.
+                # (the old chunks, original and topic tags) stay, for later cleanup.
                 # A catalog lookup can outlast the lease. Verify ownership before
                 # writing workspace membership. A late cancel cannot undo a commit.
                 renewed = await self._jobs.heartbeat_jobs(
