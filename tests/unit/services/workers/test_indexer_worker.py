@@ -3226,3 +3226,54 @@ async def test_invalid_queue_holder_is_rejected_before_start(tmp_path, holder):
         )
     state.start.assert_not_awaited()
     state.fail.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "seen"),
+    [("written", [True]), ("not-written", [True, False]), ("refused", [True, False]), ("still-going", [True])],
+)
+async def test_a_stop_during_the_catalog_write_lets_it_finish_and_tells_its_outcome(
+    tmp_path, callbacks, monkeypatch, outcome, seen
+) -> None:
+    """Independent review of #1614: a stop that cancelled the write in flight left the announcement standing whatever
+    the write did, so a run that wrote nothing kept its chunks beside the attempt that committed. The write now
+    finishes, for a bounded time, and one that wrote nothing takes the announcement back. One still going after
+    that keeps it: removing the chunks could remove the file's."""
+    import services.workers.indexer_actor as indexer_actor
+    from core.utils.exceptions import FileFenceLostError
+
+    monkeypatch.setattr(indexer_actor, "CATALOG_WRITE_WAIT_SECONDS", 0.2 if outcome != "still-going" else 0.05)
+    docs = FakeDocumentRepo()
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def write(**kwargs: Any) -> bool:
+        entered.set()
+        await release.wait()
+        if outcome == "refused":
+            raise FileFenceLostError("f1", "p")
+        return outcome == "written"
+
+    docs.add_file_to_partition = write
+    worker = IndexerWorker(
+        pipeline=_indexing_pipeline(),
+        task_state=JobsTaskState(_QueueJobs(failed="cancelled"), lease_seconds=90),
+        document_repo=docs,
+    )
+    announced: list[bool] = []
+    run = asyncio.create_task(_run_queue_attempt(worker, tmp_path, on_catalog_write=announced.append))
+    await asyncio.wait_for(entered.wait(), timeout=5)
+
+    run.cancel()
+    if outcome != "still-going":
+        await asyncio.sleep(0)
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(run, timeout=5)
+
+    assert announced == seen
+    if outcome == "still-going":
+        assert len(indexer_actor._outliving_writes) == 1
+        release.set()
+        await asyncio.sleep(0.01)
+        assert not indexer_actor._outliving_writes

@@ -244,7 +244,9 @@ class IndexerWorker:
         *on_catalog_write* is called with True right before the catalog write,
         after every chunk of the run was stored, and with False if the write is
         then refused: a caller that stops the run can tell chunks that can't be
-        the file's from ones that may be.
+        the file's from ones that may be. A stop that lands while the write is
+        in flight lets it finish first, for a bounded time
+        (``CATALOG_WRITE_WAIT_SECONDS``), so the hook tells its outcome.
         """
         if attempt is not None or lease_owner is not None:
             if attempt is None or attempt < 1 or not lease_owner or not fence_holder_id or fence_holder_id != task_id:
@@ -340,7 +342,7 @@ class IndexerWorker:
                 if on_catalog_write is not None:
                     on_catalog_write(True)
                 try:
-                    wrote_catalog = await _write_catalog_record(
+                    write = _write_catalog_record(
                         doc_repo=self._document_repo,
                         task_id=task_id,
                         metadata=metadata,
@@ -357,6 +359,9 @@ class IndexerWorker:
                         fence_holder_id=fence_holder_id,
                         queue_attempt=attempt,
                         queue_owner=lease_owner,
+                    )
+                    wrote_catalog = await (
+                        write if on_catalog_write is None else _catalog_write_outliving_a_stop(write, on_catalog_write)
                     )
                 except FileFenceLostError:
                     # Refused: nothing was written, so this run's chunks aren't the file's.
@@ -521,6 +526,51 @@ def _with_embedder_provenance(
     if not provenance:
         return indexation_config
     return {**(indexation_config or {}), **provenance}
+
+
+#: How long a run stopped while its catalog write is in flight waits for that
+#: write's outcome. Within the queue worker's stop budget: a stopped run waits
+#: either for this or for a vector write in flight, never both.
+CATALOG_WRITE_WAIT_SECONDS = 10.0
+
+#: Catalog writes still running after a stop gave up waiting for them, held
+#: until they end: the event loop keeps only a weak reference to a task.
+_outliving_writes: set[asyncio.Future[Any]] = set()
+
+
+def _read_outcome(task: asyncio.Future[Any]) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
+async def _catalog_write_outliving_a_stop(write: Awaitable[bool], on_catalog_write: Callable[[bool], None]) -> bool:
+    """Run the catalog *write*; stopped meanwhile, tell *on_catalog_write* whether it wrote, then stop.
+
+    The write is one transaction under the attempt's token: it commits or it
+    doesn't, whatever the stop. Cancelled along with the run, its outcome
+    would be unknown, and the caller couldn't tell whether the run's chunks
+    are the file's: another attempt of the job may have committed the file
+    meanwhile, under the same job id. So a stop lets the write finish, for
+    at most ``CATALOG_WRITE_WAIT_SECONDS``, and one that wrote nothing
+    (refused, failed, or nothing to write) takes the announcement back.
+    Still going after that, the announcement stays, and the chunks with it:
+    removing them could remove the file's.
+    """
+    task = asyncio.ensure_future(write)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        try:
+            await asyncio.wait({task}, timeout=CATALOG_WRITE_WAIT_SECONDS)
+        except asyncio.CancelledError:
+            pass  # stopped again: decide on what is known now
+        if not task.done():
+            _outliving_writes.add(task)
+            task.add_done_callback(_outliving_writes.discard)
+            task.add_done_callback(_read_outcome)
+        elif task.cancelled() or task.exception() is not None or not task.result():
+            on_catalog_write(False)
+        raise
 
 
 async def _write_catalog_record(

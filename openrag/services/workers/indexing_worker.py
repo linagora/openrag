@@ -695,6 +695,8 @@ class QueueWorker:
                 # before its own catalog write removes its chunks whatever the
                 # catalog says: a later attempt may have committed meanwhile,
                 # and this run's write, landed late, must not stay beside it.
+                # A write in flight at the stop was let finish, and one that
+                # wrote nothing cleared the flag.
                 if not run.catalog_write_started or (
                     await self._documents.get_indexed_by_job(job.file_id, job.partition) != job.id
                 ):
