@@ -383,10 +383,18 @@ class QueueWorker:
 
         A callback past its deadline is left to finish while its upload is
         settled; the database pool closes once the worker stops, and a send
-        cut off then is lost, its token cleared unsent.
+        cut off then is lost, its token cleared unsent. What is still going
+        after the wait is cancelled, so it gives its connection back before
+        the pool closes; the entrypoint bounds that close too.
         """
-        if self._pending:
-            await asyncio.wait(list(self._pending), timeout=CALLBACK_TIMEOUT_SECONDS)
+        if not self._pending:
+            return
+        _, late = await asyncio.wait(list(self._pending), timeout=CALLBACK_TIMEOUT_SECONDS)
+        for task in late:
+            task.cancel()
+        if late:
+            logger.warning("Callbacks still in flight at shutdown were cancelled", tasks=len(late))
+            await asyncio.wait(late, timeout=1.0)
 
     async def _wait(self, delay: float) -> None:
         """Until ``delay`` passes, a run ends or a shutdown is asked."""

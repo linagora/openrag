@@ -34,6 +34,12 @@ if TYPE_CHECKING:
 
 logger = get_logger()
 
+#: How long the container's shutdown may take once the worker has stopped:
+#: the sweeper's drain, then the pools' close, which waits for every
+#: connection still checked out. Past it the process exits anyway, and the
+#: connections close with it.
+CONTAINER_SHUTDOWN_TIMEOUT_SECONDS = 20.0
+
 LANES: tuple[str, ...] = get_args(QueueLane)
 
 
@@ -125,7 +131,10 @@ async def main(argv: Sequence[str] | None = None) -> None:
             loop.add_signal_handler(signum, worker.request_shutdown)
         await worker.run()
     finally:
-        await container.shutdown()
+        try:
+            await asyncio.wait_for(container.shutdown(), CONTAINER_SHUTDOWN_TIMEOUT_SECONDS)
+        except TimeoutError:
+            logger.warning("The worker's shutdown outlasted its deadline; exiting with connections still open")
 
 
 if __name__ == "__main__":

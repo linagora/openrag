@@ -1366,8 +1366,9 @@ async def test_a_stopping_worker_waits_a_bounded_time_for_callbacks_left_to_fini
     await asyncio.wait_for(worker.run(), 5)
 
     assert sent == ["sent"]  # finished before the worker stopped
-    assert not hung.done()  # one that hangs is waited for a bounded time only
-    hung.cancel()
+    # One that hangs is waited for a bounded time, then cancelled so it gives its connection back before the pool
+    # closes (CodeRabbit on #1614).
+    assert hung.cancelled()
 
 
 @pytest.mark.asyncio

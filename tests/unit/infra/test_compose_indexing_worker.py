@@ -34,11 +34,12 @@ def test_compose_waits_for_the_longest_stop_the_worker_can_take() -> None:
     Every step of the stop is bounded, and the budget covers their sum (#1614 review): the grace; then the longest
     of a stopped job's wait for its vector write (``vectordb.timeout``, so nothing lands after its give-back) or its
     catalog write, and a reporting job's finish window plus its wait for a report in flight; then the job's cleanup,
-    give-back, callback and upload settlement; then the callbacks left to finish, the heartbeat's stop and the
-    sweeper's. Raising any of these
+    give-back, callback and upload settlement; then the callbacks left to finish (and the 1 s their cancel gets), the heartbeat's
+    stop and the container's. Raising any of these
     without the budget fails here.
     """
     from core.config.infrastructure import VectorDBConfig
+    from di.indexing_worker import CONTAINER_SHUTDOWN_TIMEOUT_SECONDS
     from services.workers.indexer_actor import CATALOG_WRITE_WAIT_SECONDS
     from services.workers.indexing_worker import (
         CALLBACK_TIMEOUT_SECONDS,
@@ -61,9 +62,9 @@ def test_compose_waits_for_the_longest_stop_the_worker_can_take() -> None:
     after = CLEANUP_TIMEOUT_SECONDS + GIVE_BACK_TIMEOUT_SECONDS + CALLBACK_TIMEOUT_SECONDS + SETTLE_UPLOAD_TIMEOUT_SECONDS
     held_callbacks = CALLBACK_TIMEOUT_SECONDS  # QueueWorker._finish_held
     heartbeat_stop = HEARTBEAT_SECONDS + 5.0  # Heartbeat.stop's default join
-    sweeper_stop = 10.0  # ServiceContainer.shutdown's wait for the sweeper's drain
+    container_stop = CONTAINER_SHUTDOWN_TIMEOUT_SECONDS  # the sweeper's drain, then the pools' close
 
     assert worker["stop_grace_period"].endswith("s")
     assert float(worker["stop_grace_period"][:-1]) > (
-        grace + stopped + after + held_callbacks + heartbeat_stop + sweeper_stop
+        grace + stopped + after + held_callbacks + 1.0 + heartbeat_stop + container_stop
     )

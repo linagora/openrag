@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -163,3 +164,33 @@ async def test_only_the_queue_disables_milvus_rate_limit_retries(monkeypatch):
         await indexing_worker.main(["--lane", "cpu"])
     await check(ServiceContainer(settings).vector_store)
     assert observed == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_a_shutdown_that_hangs_on_the_pools_is_cut_off(monkeypatch):
+    """CodeRabbit on #1614: closing a pool waits for every connection still checked out. Past its deadline, the
+    worker exits anyway, and its connections close with the process."""
+    from core.config.root import Settings
+    from di.container import ServiceContainer
+    from services.storage import milvus_store
+
+    monkeypatch.setattr(milvus_store, "MilvusClient", MagicMock())
+    monkeypatch.setattr(milvus_store, "AsyncMilvusClient", MagicMock())
+    monkeypatch.setattr(indexing_worker, "load_config", lambda: Settings())
+    monkeypatch.setattr(indexing_worker, "check_settings", lambda _: None)
+    monkeypatch.setattr(indexing_worker, "CONTAINER_SHUTDOWN_TIMEOUT_SECONDS", 0.05)
+
+    class Stopped(Exception):
+        pass
+
+    async def initialize(container):
+        raise Stopped
+
+    async def hangs(container):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(ServiceContainer, "initialize_indexing_worker", initialize)
+    monkeypatch.setattr(ServiceContainer, "shutdown", hangs)
+
+    with pytest.raises(Stopped):
+        await asyncio.wait_for(indexing_worker.main(["--lane", "cpu"]), timeout=5)

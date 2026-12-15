@@ -209,7 +209,8 @@ services:
     # reporting its outcome gets 30 s more and 30 s for a report in flight;
     # then the job's cleanup (10 s), give-back (10 s), callback (15 s) and
     # upload settlement (15 s); then the callbacks left to finish (15 s), the
-    # heartbeat's stop (35 s) and the sweeper's (10 s). About 255 s in all. A
+    # heartbeat's stop (35 s) and the container's (20 s, the sweeper and the
+    # pools). About 265 s in all. A
     # job past the grace is given back before SIGKILL (#1103); Compose's
     # default of 10 s would kill the worker first. Raise it with
     # vectordb.timeout.
