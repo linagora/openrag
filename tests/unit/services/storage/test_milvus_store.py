@@ -1649,6 +1649,7 @@ class TestCollectionArgDiscipline:
     async def test_delete_empty_list_is_noop(self, store: MilvusVectorStore) -> None:
         result = await store.delete([])
         assert result == 0
+        store._client.delete.assert_not_called()  # type: ignore[attr-defined]
         store._async_client.delete.assert_not_called()  # type: ignore[attr-defined]
 
     @pytest.mark.asyncio
@@ -1781,6 +1782,15 @@ class TestWriteBatches:
             (MilvusException(code=8, message="Retry timeout: 120s, message=rate limit exceeded[rate=0]"), True),
             # The pre-2.4 field.
             (MilvusException(code=1, message="rate limited", compatible_code=49), True),
+            # Milvus's memory or disk protection, or an administrator, denying
+            # every write (review of #1574, on Milvus 3.0.5): not the file's fault.
+            (
+                MilvusException(
+                    code=9, message="quota exceeded[reason=memory quota exceeded, please allocate more resources]"
+                ),
+                True,
+            ),
+            (MilvusException(code=1, message="force deny writing", compatible_code=48), True),
             # pymilvus 3.0.1 when its retry deadline falls between two tries: a new
             # exception, default code, no cause.
             (MilvusException(message="[insert] Retry timeout: 120.0s"), True),
@@ -1832,6 +1842,12 @@ class TestWriteBatches:
         [
             (MilvusException(message="[delete] Retry timeout: 120.0s"), True),
             (MilvusException(code=8, message="rate limit exceeded[rate=0]"), True),
+            (
+                MilvusException(
+                    code=9, message="quota exceeded[reason=memory quota exceeded, please allocate more resources]"
+                ),
+                True,
+            ),
             (MilvusException(code=1100, message="invalid filter"), False),
             (_RpcError(grpc.StatusCode.UNAVAILABLE), True),
             (_RpcError(grpc.StatusCode.PERMISSION_DENIED), False),
@@ -1840,7 +1856,9 @@ class TestWriteBatches:
     async def test_a_delete_refused_or_out_of_time_is_unavailable(
         self, store: MilvusVectorStore, error: Exception, unavailable: bool
     ) -> None:
-        store._async_client.delete = AsyncMock(side_effect=error)
+        # Deletes go through the sync client, which checks Milvus's answer
+        # (see test_a_refused_delete_raises_only_through_pymilvuss_sync_client).
+        store._client.delete = MagicMock(side_effect=error)
 
         with pytest.raises(VDBDeleteError) as by_filter:
             await store.delete_by_filter({"partition": "p", "file_id": "f"})
@@ -1851,7 +1869,20 @@ class TestWriteBatches:
             assert isinstance(raised, VDBDeleteUnavailableError) is unavailable
             assert classify_failure(raised).error_code == ("dependency_unavailable" if unavailable else "unexpected")
         # Every delete is bounded by the store's timeout, as every write is.
-        assert all(call.kwargs["timeout"] == store._timeout for call in store._async_client.delete.await_args_list)
+        assert [call.kwargs["timeout"] for call in store._client.delete.call_args_list] == [store._timeout] * 2
+        store._async_client.delete.assert_not_called()
+
+    async def test_a_delete_sends_its_target_and_returns_the_count(self, store: MilvusVectorStore) -> None:
+        store._client.delete = MagicMock(return_value={"delete_count": 3})
+
+        assert await store.delete(["1", "x", "2"]) == 3
+        assert await store.delete_by_filter({"partition": "p", "file_id": "f"}) == 3
+
+        by_ids, by_filter = store._client.delete.call_args_list
+        assert by_ids.kwargs["ids"] == [1, 2]
+        assert by_ids.kwargs["collection_name"] == by_filter.kwargs["collection_name"] == "test_collection"
+        assert "file_id" in by_filter.kwargs["filter"]
+        assert "ids" not in by_filter.kwargs
 
     async def test_a_cancel_lets_the_batch_in_flight_finish(self, store: MilvusVectorStore) -> None:
         # Milvus can apply a request its caller gave up on, after the caller's
@@ -4034,6 +4065,12 @@ def test_a_message_over_grpcs_size_limit_is_not_transient(error, transient):
         (_RpcError(grpc.StatusCode.DEADLINE_EXCEEDED), True),
         (_RpcError(grpc.StatusCode.UNAVAILABLE), True),
         (MilvusException(code=8, message="rate limit exceeded[rate=0]"), True),
+        (
+            MilvusException(
+                code=9, message="quota exceeded[reason=memory quota exceeded, please allocate more resources]"
+            ),
+            True,
+        ),
         (_RpcError(grpc.StatusCode.INVALID_ARGUMENT), False),
     ],
 )
@@ -4117,3 +4154,64 @@ async def test_pymilvus_retries_a_rate_limited_write_only_when_asked(retry, atte
             await insert_rows(**kwargs)
         assert milvus_store_module._is_transient(raised.value)
     assert calls == attempts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry", [True, False])
+async def test_a_store_sends_its_deletes_with_its_rate_limit_setting(vdb_config, monkeypatch, retry):
+    """Deletes fail fast in the queue worker's store, as its writes do."""
+    monkeypatch.setattr(milvus_store_module, "MilvusClient", MagicMock())
+    monkeypatch.setattr(milvus_store_module, "AsyncMilvusClient", MagicMock())
+    store = MilvusVectorStore(vdb_config, retry_on_rate_limit=retry)
+    store._client.delete.return_value = {"delete_count": 1}
+
+    await store.delete(["1"])
+    await store.delete_by_filter({"partition": "p", "file_id": "f"})
+
+    for call in store._client.delete.call_args_list:
+        assert call.kwargs["timeout"] == store._timeout
+        assert call.kwargs.get("retry_on_rate_limit", True) is retry
+
+
+def _refusing_delete_stub(code: int):
+    """A Delete stub answering with a refused status, as Milvus does when it denies writes."""
+    from pymilvus.grpc_gen import common_pb2, milvus_pb2
+
+    response = milvus_pb2.MutationResult(status=common_pb2.Status(code=code, reason="quota exceeded[reason=test]"))
+
+    class Future:
+        def result(self):
+            return response
+
+    async def delete(*args, **kwargs):
+        return response
+
+    stub = MagicMock()
+    stub.Delete.future = MagicMock(return_value=Future())
+    stub.Delete.side_effect = delete
+    return stub
+
+
+@pytest.mark.asyncio
+async def test_a_refused_delete_raises_only_through_pymilvuss_sync_client() -> None:
+    """Review of #1574 (pymilvus 3.0.2): its async delete returns a refused delete as a success, its sync one
+    raises it. The store sends deletes through the sync client; this pins why, at pymilvus's own handlers,
+    since a mocked client can't show it. If a pymilvus upgrade makes the async delete raise too, the second
+    half fails and the store can go back to the async client."""
+    from pymilvus.client.async_grpc_handler import AsyncGrpcHandler
+    from pymilvus.client.grpc_handler import GrpcHandler
+    from pymilvus.exceptions import ErrorCode
+
+    sync_handler = GrpcHandler.__new__(GrpcHandler)
+    sync_handler._stub = _refusing_delete_stub(ErrorCode.FORCE_DENY)
+    sync_handler._address = "localhost:19530"
+    with pytest.raises(MilvusException) as raised:
+        sync_handler.delete("c", "id in [1]", timeout=5)
+    assert raised.value.code == ErrorCode.FORCE_DENY
+    assert milvus_store_module._is_transient(raised.value)
+
+    async_handler = AsyncGrpcHandler.__new__(AsyncGrpcHandler)
+    async_handler._async_stub = _refusing_delete_stub(ErrorCode.FORCE_DENY)
+    async_handler._address = "localhost:19530"
+    result = await async_handler.delete("c", "id in [1]", timeout=5)
+    assert result.delete_count == 0  # the refusal, read as "nothing matched"

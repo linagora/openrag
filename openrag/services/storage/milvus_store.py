@@ -712,6 +712,11 @@ _PYMILVUS_DEADLINE = re.compile(r"\[\w+\] Retry (?:timeout: |run out of )")
 #: ``is_input_error`` flag, so the code is all that tells a refusal apart.
 _INPUT_REFUSAL_CODES = frozenset({1100})
 
+#: Milvus refusing a request for its rate limit or its write quota, in the
+#: current codes and the pre-2.4 ``compatible_code`` ones.
+_QUOTA_REFUSAL_CODES = frozenset({ErrorCode.RATE_LIMIT, ErrorCode.FORCE_DENY})
+_QUOTA_REFUSAL_COMPATIBLE_CODES = frozenset({common_pb2.RateLimit, common_pb2.ForceDeny})
+
 
 # gRPC codes pymilvus re-raises as they are (its IGNORE_RETRY_CODES) or that
 # mean the server is down or out of capacity: the call is fine, Milvus isn't.
@@ -758,10 +763,14 @@ def _read_unavailable(exc: BaseException) -> bool:
 
 
 def _is_transient(exc: MilvusException) -> bool:
-    """Milvus refused the write for its rate limit, or the write's deadline ran out (#1536).
+    """Milvus refused the write for its rate limit or its quota, or the write's deadline ran out (#1536).
 
     A rate-limited write carries ``ErrorCode.RATE_LIMIT`` (``compatible_code``
-    is the pre-2.4 field), as pymilvus itself tests it. pymilvus retries such a
+    is the pre-2.4 field), as pymilvus itself tests it. A write Milvus denies
+    outright carries ``ErrorCode.FORCE_DENY``: its memory or disk protection
+    stopped writes ("quota exceeded[reason=memory quota exceeded ...]"), or an
+    administrator turned them off. Neither is the file's fault, and pymilvus
+    doesn't retry it, so it is raised at once and the job waits for Milvus. pymilvus retries such a
     write in place until the call's timeout, and once its deadline runs out it
     raises a *new* ``MilvusException`` with the default code and its own
     message, ``"[<func>] Retry timeout: <t>s"`` or ``"[<func>] Retry run out of
@@ -777,7 +786,7 @@ def _is_transient(exc: MilvusException) -> bool:
     whose last try was refused for its input carries the deadline message
     and the refusal's code. The refusal decides.
     """
-    if exc.code == ErrorCode.RATE_LIMIT or getattr(exc, "compatible_code", None) == common_pb2.RateLimit:
+    if exc.code in _QUOTA_REFUSAL_CODES or getattr(exc, "compatible_code", None) in _QUOTA_REFUSAL_COMPATIBLE_CODES:
         return True
     if exc.code in _INPUT_REFUSAL_CODES:
         return False
@@ -2619,6 +2628,25 @@ class MilvusVectorStore(VectorStore):
 
         return self._parse_search_response(response)
 
+    async def _send_delete(self, **target: Any) -> Any:
+        """Send a delete of ``target`` (``ids=`` or ``filter=``) through the sync client.
+
+        pymilvus 3.0's async ``delete`` doesn't check the status of Milvus's
+        answer, unlike its async insert and upsert: a delete Milvus refuses
+        (writes denied for its memory quota, say) returns normally there, and
+        the rows stay while the caller goes on as if they were gone. The sync
+        client checks it and raises the refusal as a ``MilvusException``. The
+        delete carries the store's deadline and, like its writes, its
+        rate-limit retry setting.
+        """
+        return await asyncio.to_thread(
+            self._client.delete,
+            collection_name=self._collection_name,
+            timeout=self._timeout,
+            **target,
+            **self._write_retry_kwargs,
+        )
+
     async def delete(self, ids: list[str], collection: str = "default") -> int:
         """Delete chunks by Milvus ``_id``.
 
@@ -2638,11 +2666,7 @@ class MilvusVectorStore(VectorStore):
             return 0
 
         try:
-            result = await self._async_client.delete(
-                collection_name=self._collection_name,
-                ids=numeric_ids,
-                timeout=self._timeout,
-            )
+            result = await self._send_delete(ids=numeric_ids)
         except MilvusException as e:
             raise (VDBDeleteUnavailableError if _is_transient(e) else VDBDeleteError)(
                 f"Milvus delete failed: {e!s}",
@@ -3116,11 +3140,7 @@ class MilvusVectorStore(VectorStore):
                 "drop_collection() explicitly."
             )
         try:
-            result = await self._async_client.delete(
-                collection_name=self._collection_name,
-                filter=expr,
-                timeout=self._timeout,
-            )
+            result = await self._send_delete(filter=expr)
         except MilvusException as e:
             raise (VDBDeleteUnavailableError if _is_transient(e) else VDBDeleteError)(
                 f"Milvus delete-by-filter failed (expr=`{expr}`): {e!s}",
