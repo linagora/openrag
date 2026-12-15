@@ -123,28 +123,51 @@ async def detect_language_off_loop(text: str, *, min_confidence: float = 0.0):
     )
 
 
-def get_llm_semaphore() -> DistributedSemaphore:
-    """Return the distributed semaphore for LLM calls."""
+#: Set by :func:`use_process_local_semaphores`: the semaphores of a process
+#: that runs without Ray, by name. ``None``: the Ray actors.
+_process_local_semaphores: dict[str, asyncio.Semaphore] | None = None
+
+
+def use_process_local_semaphores() -> None:
+    """Bound this process's inference calls itself, instead of through Ray actors.
+
+    For a process that runs without a Ray cluster, such as a queue worker.
+    Each semaphore then bounds this process's calls only: N such processes
+    send up to N times the configured limit to an endpoint. Called before
+    the first inference call; again is a no-op.
+    """
+    global _process_local_semaphores
+    if _process_local_semaphores is None:
+        _process_local_semaphores = {}
+
+
+def inference_semaphore(name: str, max_concurrent_ops: int) -> DistributedSemaphore | asyncio.Semaphore:
+    """The semaphore named ``name``: the cluster's Ray actor, or this process's own.
+
+    A process-local semaphore is created once per name, with the limit of its
+    first call, as the Ray actor is.
+    """
+    if _process_local_semaphores is None:
+        return DistributedSemaphore(name=name, max_concurrent_ops=max_concurrent_ops)
+    semaphore = _process_local_semaphores.get(name)
+    if semaphore is None:
+        semaphore = _process_local_semaphores[name] = asyncio.Semaphore(max_concurrent_ops)
+    return semaphore
+
+
+def get_llm_semaphore() -> DistributedSemaphore | asyncio.Semaphore:
+    """Return the semaphore for LLM calls."""
     config = load_config()
-    return DistributedSemaphore(
-        name="llmSemaphore",
-        max_concurrent_ops=config.semaphore.llm_semaphore,
-    )
+    return inference_semaphore("llmSemaphore", config.semaphore.llm_semaphore)
 
 
-def get_vlm_semaphore() -> DistributedSemaphore:
-    """Return the distributed semaphore for VLM calls."""
+def get_vlm_semaphore() -> DistributedSemaphore | asyncio.Semaphore:
+    """Return the semaphore for VLM calls."""
     config = load_config()
-    return DistributedSemaphore(
-        name="vlmSemaphore",
-        max_concurrent_ops=config.semaphore.vlm_semaphore,
-    )
+    return inference_semaphore("vlmSemaphore", config.semaphore.vlm_semaphore)
 
 
-def get_audio_semaphore() -> DistributedSemaphore:
-    """Return the distributed semaphore for audio transcription calls."""
+def get_audio_semaphore() -> DistributedSemaphore | asyncio.Semaphore:
+    """Return the semaphore for audio transcription calls."""
     config = load_config()
-    return DistributedSemaphore(
-        name="audioSemaphore",
-        max_concurrent_ops=config.loader.transcriber.max_concurrent_chunks,
-    )
+    return inference_semaphore("audioSemaphore", config.loader.transcriber.max_concurrent_chunks)
