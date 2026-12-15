@@ -80,6 +80,7 @@ from pymilvus import (
     RRFRanker,
 )
 from pymilvus.client.entity_helper import convert_to_json
+from pymilvus.client.utils import check_status
 from pymilvus.exceptions import ErrorCode
 from pymilvus.grpc_gen import common_pb2
 
@@ -2628,24 +2629,33 @@ class MilvusVectorStore(VectorStore):
 
         return self._parse_search_response(response)
 
-    async def _send_delete(self, **target: Any) -> Any:
-        """Send a delete of ``target`` (``ids=`` or ``filter=``) through the sync client.
+    async def _send_delete(self, expr: str) -> int:
+        """Delete the rows matching ``expr``, raising if Milvus refuses; returns Milvus's count.
 
         pymilvus 3.0's async ``delete`` doesn't check the status of Milvus's
         answer, unlike its async insert and upsert: a delete Milvus refuses
         (writes denied for its memory quota, say) returns normally there, and
-        the rows stay while the caller goes on as if they were gone. The sync
-        client checks it and raises the refusal as a ``MilvusException``. The
-        delete carries the store's deadline and, like its writes, its
-        rate-limit retry setting.
+        the rows stay while the caller goes on as if they were gone. So this
+        sends it on the async client's connection and checks the status
+        itself, raising the refusal as the sync client would
+        (``MilvusException``). Not the sync client in a thread: that call
+        can't be cancelled, so it would outlive its caller's timeout and a
+        worker's shutdown, and could land after a re-upload of the file. The
+        delete carries the store's deadline. pymilvus doesn't retry an async
+        delete, so a rate-limited one raises at once.
         """
-        return await asyncio.to_thread(
-            self._client.delete,
-            collection_name=self._collection_name,
-            timeout=self._timeout,
-            **target,
-            **self._write_retry_kwargs,
-        )
+        connection = await self._async_client._get_connection()
+        result = await connection.delete(self._collection_name, expr, timeout=self._timeout)
+        status = getattr(getattr(result, "_raw", None), "status", None)
+        if status is None:
+            # pymilvus changed what its handler returns: an answer this can't
+            # read must not pass for a delete that went through.
+            raise UnexpectedVDBError(
+                "Milvus delete: pymilvus returned no status to check",
+                collection_name=self._collection_name,
+            )
+        check_status(status)
+        return int(getattr(result, "delete_count", 0) or 0)
 
     async def delete(self, ids: list[str], collection: str = "default") -> int:
         """Delete chunks by Milvus ``_id``.
@@ -2666,7 +2676,7 @@ class MilvusVectorStore(VectorStore):
             return 0
 
         try:
-            result = await self._send_delete(ids=numeric_ids)
+            deleted = await self._send_delete(f"_id in {numeric_ids}")
         except MilvusException as e:
             raise (VDBDeleteUnavailableError if _is_transient(e) else VDBDeleteError)(
                 f"Milvus delete failed: {e!s}",
@@ -2683,7 +2693,7 @@ class MilvusVectorStore(VectorStore):
                 collection_name=self._collection_name,
             ) from e
 
-        return int(result.get("delete_count", 0)) if isinstance(result, dict) else 0
+        return deleted
 
     def _fit_raw_entities(
         self,
@@ -3140,7 +3150,7 @@ class MilvusVectorStore(VectorStore):
                 "drop_collection() explicitly."
             )
         try:
-            result = await self._send_delete(filter=expr)
+            deleted = await self._send_delete(expr)
         except MilvusException as e:
             raise (VDBDeleteUnavailableError if _is_transient(e) else VDBDeleteError)(
                 f"Milvus delete-by-filter failed (expr=`{expr}`): {e!s}",
@@ -3157,7 +3167,7 @@ class MilvusVectorStore(VectorStore):
                 collection_name=self._collection_name,
             ) from e
 
-        return int(result.get("delete_count", 0)) if isinstance(result, dict) else 0
+        return deleted
 
     async def check_health(self) -> None:
         # A missing collection is normal before the first upload. A failed RPC

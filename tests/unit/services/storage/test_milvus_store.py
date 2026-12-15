@@ -1611,6 +1611,24 @@ class TestRawEntitySizing:
         assert len(convert_to_json(self._dynamic_payload(inserted))) <= 84
 
 
+def _answer(code: int, *, deleted: int = 0) -> Any:
+    """What pymilvus's async delete handler returns: Milvus's raw answer, its status unchecked."""
+    from pymilvus.client.abstract import MutationResult
+    from pymilvus.grpc_gen import common_pb2, milvus_pb2
+
+    return MutationResult(
+        milvus_pb2.MutationResult(status=common_pb2.Status(code=code, reason="refused"), delete_cnt=deleted)
+    )
+
+
+def _delete_connection(store: MilvusVectorStore, *answers: Any) -> Any:
+    """The async client's connection, answering each delete with the next of ``answers`` (raised if an error)."""
+    connection = MagicMock()
+    connection.delete = AsyncMock(side_effect=list(answers) if len(answers) > 1 else (answers[0] if answers else None))
+    store._async_client._get_connection = AsyncMock(return_value=connection)
+    return connection
+
+
 class TestCollectionArgDiscipline:
     @pytest.mark.asyncio
     async def test_upsert_rejects_foreign_collection(self, store: MilvusVectorStore) -> None:
@@ -1649,8 +1667,7 @@ class TestCollectionArgDiscipline:
     async def test_delete_empty_list_is_noop(self, store: MilvusVectorStore) -> None:
         result = await store.delete([])
         assert result == 0
-        store._client.delete.assert_not_called()  # type: ignore[attr-defined]
-        store._async_client.delete.assert_not_called()  # type: ignore[attr-defined]
+        store._async_client._get_connection.assert_not_called()  # type: ignore[attr-defined]
 
     @pytest.mark.asyncio
     async def test_delete_by_filter_empty_filter_raises(self, store: MilvusVectorStore) -> None:
@@ -1856,9 +1873,7 @@ class TestWriteBatches:
     async def test_a_delete_refused_or_out_of_time_is_unavailable(
         self, store: MilvusVectorStore, error: Exception, unavailable: bool
     ) -> None:
-        # Deletes go through the sync client, which checks Milvus's answer
-        # (see test_a_refused_delete_raises_only_through_pymilvuss_sync_client).
-        store._client.delete = MagicMock(side_effect=error)
+        connection = _delete_connection(store, error)
 
         with pytest.raises(VDBDeleteError) as by_filter:
             await store.delete_by_filter({"partition": "p", "file_id": "f"})
@@ -1869,20 +1884,58 @@ class TestWriteBatches:
             assert isinstance(raised, VDBDeleteUnavailableError) is unavailable
             assert classify_failure(raised).error_code == ("dependency_unavailable" if unavailable else "unexpected")
         # Every delete is bounded by the store's timeout, as every write is.
-        assert [call.kwargs["timeout"] for call in store._client.delete.call_args_list] == [store._timeout] * 2
+        assert [call.kwargs["timeout"] for call in connection.delete.await_args_list] == [store._timeout] * 2
         store._async_client.delete.assert_not_called()
 
     async def test_a_delete_sends_its_target_and_returns_the_count(self, store: MilvusVectorStore) -> None:
-        store._client.delete = MagicMock(return_value={"delete_count": 3})
+        connection = _delete_connection(store, _answer(0, deleted=3), _answer(0, deleted=3))
 
         assert await store.delete(["1", "x", "2"]) == 3
         assert await store.delete_by_filter({"partition": "p", "file_id": "f"}) == 3
 
-        by_ids, by_filter = store._client.delete.call_args_list
-        assert by_ids.kwargs["ids"] == [1, 2]
-        assert by_ids.kwargs["collection_name"] == by_filter.kwargs["collection_name"] == "test_collection"
-        assert "file_id" in by_filter.kwargs["filter"]
-        assert "ids" not in by_filter.kwargs
+        by_ids, by_filter = connection.delete.await_args_list
+        assert by_ids.args == ("test_collection", "_id in [1, 2]")
+        assert by_filter.args[0] == "test_collection" and "file_id" in by_filter.args[1]
+
+    @pytest.mark.parametrize(
+        ("code", "unavailable"), [(9, True), (8, True), (1100, False)], ids=["force-deny", "rate-limit", "input"]
+    )
+    async def test_a_delete_milvus_answers_with_a_refusal_raises(
+        self, store: MilvusVectorStore, code: int, unavailable: bool
+    ) -> None:
+        """pymilvus's async delete returns a refused status as a success (review of #1574): the store reads it."""
+        _delete_connection(store, _answer(code), _answer(code))
+
+        for delete in (store.delete(["1"]), store.delete_by_filter({"partition": "p", "file_id": "f"})):
+            with pytest.raises(VDBDeleteError) as raised:
+                await delete
+            assert isinstance(raised.value, VDBDeleteUnavailableError) is unavailable
+
+    async def test_a_delete_whose_answer_has_no_status_is_not_a_success(self, store: MilvusVectorStore) -> None:
+        """If pymilvus stops returning Milvus's raw answer, a delete fails rather than pass for one that went through."""
+        _delete_connection(store).delete.return_value = object()
+
+        with pytest.raises(UnexpectedVDBError, match="no status"):
+            await store.delete(["1"])
+
+    async def test_a_cancel_stops_a_delete_in_flight(self, store: MilvusVectorStore) -> None:
+        """Independent review of #1574: a delete in a thread outlived its caller's timeout and the worker's
+        shutdown. On the async connection, the caller's timeout cancels the call itself."""
+        started, cancelled = asyncio.Event(), asyncio.Event()
+
+        async def hangs(*args: Any, **kwargs: Any) -> Any:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        _delete_connection(store).delete.side_effect = hangs
+
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(store.delete(["1"]), timeout=0.05)
+        assert started.is_set() and cancelled.is_set()
 
     async def test_a_cancel_lets_the_batch_in_flight_finish(self, store: MilvusVectorStore) -> None:
         # Milvus can apply a request its caller gave up on, after the caller's
@@ -4154,23 +4207,6 @@ async def test_pymilvus_retries_a_rate_limited_write_only_when_asked(retry, atte
             await insert_rows(**kwargs)
         assert milvus_store_module._is_transient(raised.value)
     assert calls == attempts
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("retry", [True, False])
-async def test_a_store_sends_its_deletes_with_its_rate_limit_setting(vdb_config, monkeypatch, retry):
-    """Deletes fail fast in the queue worker's store, as its writes do."""
-    monkeypatch.setattr(milvus_store_module, "MilvusClient", MagicMock())
-    monkeypatch.setattr(milvus_store_module, "AsyncMilvusClient", MagicMock())
-    store = MilvusVectorStore(vdb_config, retry_on_rate_limit=retry)
-    store._client.delete.return_value = {"delete_count": 1}
-
-    await store.delete(["1"])
-    await store.delete_by_filter({"partition": "p", "file_id": "f"})
-
-    for call in store._client.delete.call_args_list:
-        assert call.kwargs["timeout"] == store._timeout
-        assert call.kwargs.get("retry_on_rate_limit", True) is retry
 
 
 def _refusing_delete_stub(code: int):
