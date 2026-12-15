@@ -369,6 +369,29 @@ async def test_a_worker_whose_heartbeat_died_exits_with_an_error(monkeypatch) ->
         await asyncio.wait_for(worker.run(), 5)
 
 
+@pytest.mark.asyncio
+async def test_a_worker_that_fenced_itself_stops_claiming_and_exits_with_an_error(monkeypatch) -> None:
+    """Andy on #1614: with the heartbeat's connection failing for good and the main pool working, a worker that
+    went on claiming would fence each new job a lease later, and the sweeper would poison healthy files."""
+    worker = _queue_worker()
+    monkeypatch.setattr(worker._heartbeat, "start", lambda: worker._call_soon(worker._on_self_fence))
+    monkeypatch.setattr(worker._heartbeat, "stop", lambda: None)
+    claims: list[int] = []
+
+    async def claim() -> list:
+        claims.append(1)
+        await asyncio.sleep(0)
+        return []
+
+    worker._claim = claim
+
+    with pytest.raises(RuntimeError, match="heartbeat stopped") as raised:
+        await asyncio.wait_for(worker.run(), 5)
+
+    assert "fenced itself" in str(raised.value.__cause__)
+    assert len(claims) <= 2  # the round under way when the fence landed, at most
+
+
 class _Jobs:
     def __init__(self, row: Any = None, *, renewed: dict[str, bool] | None = None, raises: bool = False) -> None:
         self.row = row

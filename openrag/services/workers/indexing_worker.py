@@ -14,7 +14,7 @@ a stage that holds the event loop for minutes doesn't lose its lease.
   ends ``CANCELLED``.
 - A heartbeat that fails for a full lease stops every job (self-fencing), at
   that deadline: the sweeper may already have handed them to another worker.
-  A heartbeat thread that dies stops every job and the worker.
+  The worker then exits with an error, as when the heartbeat thread dies.
 - On shutdown the worker stops claiming, gives its jobs the grace period to
   finish, then stops the rest and gives their leases back, uncharged.
 
@@ -465,15 +465,24 @@ class QueueWorker:
         return run.reporting or run.ended is not None
 
     def _on_self_fence(self) -> None:
+        """No lease renewed for a full lease: stop every job, then the worker.
+
+        The sweeper may already have handed the jobs to another worker. A
+        worker that went on claiming would fence each new job a lease later,
+        and the sweeper would end up poisoning healthy files; it exits with an
+        error instead, so a restart starts over on a fresh connection.
+        """
         for run in list(self._runs.values()):
             if not self._is_reporting(run):
                 self._stop_run(run, "self_fenced")
+        if self._heartbeat_error is None:
+            self._heartbeat_error = RuntimeError("No lease was renewed for a full lease: the worker fenced itself")
+        self.request_shutdown()
 
     def _on_heartbeat_failed(self, error: BaseException) -> None:
         """Nothing renews the leases any more: stop every job, then the worker."""
         self._heartbeat_error = error
         self._on_self_fence()
-        self.request_shutdown()
 
     # --- This attempt's reports, from its task state ----------------------------------
 
