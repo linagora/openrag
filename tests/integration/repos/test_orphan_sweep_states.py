@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import pytest
 import pytest_asyncio
 from core.models.catalog import TERMINAL_TASK_STATES, DocumentRecord, DocumentStatus, FileFenceKind, IndexationJob
 from core.utils.exceptions import FileFenceLostError
 from services.persistence.document_repo import _require_file_fence
+from services.storage.orphan_sweep import sweep_partition
 
 from .test_file_fences import _wait_until_blocked_by
 
@@ -214,3 +216,45 @@ async def test_a_commit_in_flight_on_a_stale_fence_is_waited_for_and_seen(store)
 
     state = (await sweep)[PARTITION, "f"]
     assert state.indexed_at is not None
+
+
+class _Chunks:
+    """The vector store side of a sweep: the chunks it reads, and what it deletes."""
+
+    def __init__(self, *rows):
+        self.rows = list(rows)
+        self.deleted = []
+
+    async def iter_chunk_metadata(self, collection, *, partition, file_ids=None, batch_size=500):
+        rows = [r for r in self.rows if r["partition"] == partition and (file_ids is None or r["file_id"] in file_ids)]
+        for offset in range(0, len(rows), batch_size):
+            yield rows[offset : offset + batch_size]
+
+    async def delete(self, ids, collection):
+        self.deleted.extend(ids)
+        return len(ids)
+
+
+async def test_a_preview_during_a_commit_on_a_stale_fence_reports_its_chunks_as_provisional(store):
+    """A copy paused mid-commit: the preview can't wait for it, so it can't call its chunks orphans."""
+    holder = await _fence(store, "f", expired_seconds_ago=2 * HOUR)
+    aged = (datetime.now(UTC) - timedelta(hours=2)).isoformat()
+    chunks = _Chunks({"_id": 1, "file_id": "f", "partition": PARTITION, "indexed_at": aged})
+    async with store.pool.acquire() as conn:
+        tx = conn.transaction()
+        await tx.start()
+        try:
+            await _require_file_fence(conn, PARTITION, "f", holder)
+            await conn.execute("INSERT INTO files (file_id, partition_name) VALUES ('f', $1)", PARTITION)
+            events = [
+                event
+                async for event in sweep_partition(store.document_repo, chunks, "collection", PARTITION, delete=False)
+            ]
+        finally:
+            await tx.rollback()
+
+    summary = events[-1]
+    assert [e["type"] for e in events] == ["sweep_provisional_chunks", "sweep_summary"]
+    assert (summary["orphan_chunks"], summary["provisional_chunks"]) == (0, 1)
+    assert chunks.deleted == []
+    assert await _fence_count(store, "f") == 1
