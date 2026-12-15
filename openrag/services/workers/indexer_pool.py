@@ -326,9 +326,9 @@ class IndexingRuntime:
     async def check_dependencies(self, *, embedder_name: str | None) -> None:
         """Check that the vector store answers and the file's embedder embeds, before parsing it.
 
-        IDX_03B_SPEC P1: a file that would wait on a service that is down
-        fails as a ``dependency`` failure here, without a parse per retry. A
-        vector store error that isn't already one of OpenRag's is raised as
+        A file that would wait on a service that is down fails as a
+        ``dependency`` failure here, without a parse per retry. A vector store
+        error that isn't already one of OpenRag's is raised as
         :class:`~core.utils.exceptions.VDBConnectionError`.
         """
         from core.utils.exceptions import OpenRAGError, VDBConnectionError

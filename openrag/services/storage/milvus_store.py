@@ -752,8 +752,8 @@ class MilvusVectorStore(VectorStore):
         """``retry_on_rate_limit=False`` fails a write Milvus refuses for its
         rate limit at once, rather than retrying it in pymilvus until
         ``vectordb.timeout``: the queue worker's store does, so the job goes back
-        to the queue as a dependency failure and frees its worker (IDX_03B_SPEC
-        section 6, fail fast). The Ray path keeps pymilvus's retry.
+        to the queue as a dependency failure and frees its worker (fail fast).
+        The Ray path keeps pymilvus's retry.
         """
         self._config = config
         self._write_retry_kwargs: dict[str, Any] = {} if retry_on_rate_limit else {"retry_on_rate_limit": False}

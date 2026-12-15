@@ -129,7 +129,7 @@ async def _require_queue_attempt_after_commit(
     ``queue_attempt`` is ``(job_id, attempt, lease_owner)``; ``None`` (the
     Ray path) checks nothing. The file's fence, then the job's token, as the
     commit takes them, without the cancel check: a cancel after the commit is
-    a no-op (I6). An attempt that lost the job gets ``FileFenceLostError``.
+    a no-op. An attempt that lost the job gets ``FileFenceLostError``.
     """
     if queue_attempt is None:
         return
@@ -148,19 +148,19 @@ async def _require_live_queue_attempt(
     *,
     after_commit: bool = False,
 ) -> None:
-    """Refuse a queue attempt's catalog write unless it is still the live one (IDX_03B_SPEC section 4).
+    """Refuse a queue attempt's catalog write unless it is still the live one.
 
     After the fence check, in the same transaction: the job row must still
     carry this attempt's fencing token, be running, and have no cancel
     requested. ``FOR SHARE`` holds it so: a sweeper reclaim, a settle and a
     cancel all write the row, so none of them lands between this check and
-    the commit. The token decides, not the lease's clock (I1): a lease that
+    the commit. The token decides, not the lease's clock: a lease that
     ran out but that the sweeper hasn't reclaimed yet is still this attempt's,
     since no other attempt can exist before the reclaim, and the reclaim waits
     for this lock. Refusing it would fail the file instead of retrying it.
-    The cancel check is what makes "cancel before commit wins" (I6) exact.
+    The cancel check is what makes "cancel before commit wins" exact.
     ``after_commit`` leaves it out, for a write that follows the commit (the
-    workspace attachment): a cancel after the commit is a no-op (I6).
+    workspace attachment): a cancel after the commit is a no-op.
     Locked after the fence, as every queue write does.
     """
     live = await conn.fetchval(

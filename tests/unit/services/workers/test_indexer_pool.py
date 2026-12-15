@@ -3783,7 +3783,7 @@ async def test_preflight_failure_frees_the_file_before_reporting_it(tmp_path, mo
     assert worker.released == [{"partition": "p", "file_id": "f", "holder_id": "t"}]
 
 
-# --- IDX_03B_SPEC P1: the services a file needs, checked before it is parsed ------
+# --- The services a file needs, checked before it is parsed ---------------------
 
 
 def _runtime_with(vector_store: Any, pipeline: Any) -> Any:

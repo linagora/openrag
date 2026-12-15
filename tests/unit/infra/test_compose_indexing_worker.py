@@ -1,4 +1,4 @@
-"""The indexing queue's worker in Compose: off by default, never mistaken for the API (IDX_03, 3c)."""
+"""The indexing queue's worker in Compose: off by default, never mistaken for the API."""
 
 from pathlib import Path
 

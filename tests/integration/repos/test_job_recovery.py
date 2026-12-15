@@ -1760,7 +1760,7 @@ async def test_an_attempt_that_lost_its_job_cannot_add_back_a_workspace_membersh
 
 
 async def test_a_cancel_after_the_commit_does_not_refuse_the_attachment(postgres_store, submission):
-    """A cancel after the commit is a no-op (I6): the attachment, which follows the commit, goes on."""
+    """A cancel after the commit is a no-op: the attachment, which follows the commit, goes on."""
     job = await _enqueue(postgres_store, submission)
     [running] = await _claim(postgres_store)
     assert await _commit(postgres_store, running)

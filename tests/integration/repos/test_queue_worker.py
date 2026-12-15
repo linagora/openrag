@@ -1,4 +1,4 @@
-"""The queue worker against Postgres: claim, run, settle, cancel, shutdown, lost leases (IDX_03, "The worker").
+"""The queue worker against Postgres: claim, run, settle, cancel, shutdown, lost leases.
 
 A real job repository, catalog and fences; the pipeline's parser, chunker,
 embedder and vector store are fakes, and the heartbeat opens its own pool on
@@ -310,7 +310,7 @@ async def test_a_fatal_failure_ends_the_job_and_calls_back_once(postgres_store, 
 async def test_a_service_down_before_parsing_requeues_without_a_parse(
     postgres_store, test_rdb_config, user_id, tmp_path
 ):
-    """IDX_03B_SPEC P1: the dependency check fails the attempt as a dependency failure, before any parse."""
+    """The dependency check fails the attempt as a dependency failure, before any parse."""
     await _enqueue(postgres_store, user_id, tmp_path)
     parser = _Parser()
     runtime = _Runtime(postgres_store, parser, dependency_error=VDBConnectionError("milvus down"))
@@ -595,7 +595,7 @@ async def test_a_run_whose_lease_expired_is_stopped_before_the_sweeper_reclaims_
 
 @pytest.mark.parametrize("replace", [False, True])
 async def test_an_expired_attempt_not_yet_reclaimed_still_commits(postgres_store, user_id, tmp_path, replace):
-    """The token decides, not the lease's clock (I1): before the sweeper reclaims the job, no other attempt can
+    """The token decides, not the lease's clock: before the sweeper reclaims the job, no other attempt can
     exist. Refusing the commit would fail the file for good instead of retrying it (Ahmath's review)."""
     await _enqueue(postgres_store, user_id, tmp_path)
     [job] = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="old", lease_seconds=90)

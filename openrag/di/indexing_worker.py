@@ -1,4 +1,4 @@
-"""A queue worker process: ``python -m di.indexing_worker --lane cpu`` (IDX_03, "The worker").
+"""A queue worker process: ``python -m di.indexing_worker --lane cpu``.
 
 Same image and settings as the API. The process builds the API's service
 container without Ray, opens what indexing reads, starts the queue's sweeper,

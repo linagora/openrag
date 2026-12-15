@@ -1,4 +1,4 @@
-"""The queue's indexing worker: claim the jobs of its lanes, run them, settle them (IDX_03, "The worker").
+"""The queue's indexing worker: claim the jobs of its lanes, run them, settle them.
 
 One process is one worker, with one ``lease_owner`` made when it starts. Its
 loop claims up to its free concurrency and runs each job through the shared
@@ -49,7 +49,7 @@ from services.workers.stages.store import remove_attempt_vectors, remove_earlier
 
 logger = get_logger()
 
-#: IDX_03B_SPEC section 7.
+#: The queue's timing: a lease lasts 90 s, and the heartbeat renews it every 30 s.
 LEASE_SECONDS = 90
 HEARTBEAT_SECONDS = 30.0
 CLAIM_POLL_MIN_SECONDS = 0.5
@@ -73,7 +73,7 @@ OpenRepository = Callable[[], Awaitable[tuple[JobRepository, Callable[[], Awaita
 
 
 def new_lease_owner() -> str:
-    """``<hostname>-<pid>-<8 random hex>``: unique per process start (IDX_03B_SPEC section 1)."""
+    """``<hostname>-<pid>-<8 random hex>``: unique per process start."""
     return f"{socket.gethostname()}-{os.getpid()}-{secrets.token_hex(4)}"
 
 
@@ -570,7 +570,7 @@ class QueueWorker:
         try:
             indexed_by_job = await self._documents.get_indexed_by_job(job.file_id, job.partition)
             if indexed_by_job == job.id:
-                # R8: an earlier attempt committed and died before settling. It
+                # An earlier attempt committed and died before settling. It
                 # redoes the workspace attachment and settles with the degraded
                 # stages its commit recorded on the job. A replace's leftovers
                 # (the old chunks, original and topic tags) stay: decision D29.

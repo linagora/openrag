@@ -1,4 +1,4 @@
-"""The queue worker's heartbeat, identity and decisions, without a database (IDX_03, "Lease and heartbeat")."""
+"""The queue worker's heartbeat, identity and decisions, without a database."""
 
 from __future__ import annotations
 
@@ -119,7 +119,7 @@ def test_it_renews_every_held_claim_in_one_call_and_hands_over_the_answer() -> N
 
 
 def test_a_full_lease_without_a_renewal_fences_the_worker_once() -> None:
-    """IDX_03B_SPEC section 7: 90 s without a successful heartbeat stops every job."""
+    """90 s without a successful heartbeat, a full lease, stops every job."""
     clock = _Clock()
     down = ConnectionError("database unreachable")
     repo = _Repo([down, down, {"job-1": False}], clock)
@@ -232,7 +232,7 @@ def test_start_raises_when_the_heartbeat_cannot_connect() -> None:
 
 
 def test_a_heartbeat_thread_that_dies_says_so() -> None:
-    """Andy's 5b note: a thread ended by an unexpected error renews nothing more, and the worker must know."""
+    """The review's note: a thread ended by an unexpected error renews nothing more, and the worker must know."""
     failed: list[BaseException] = []
     closed = threading.Event()
     rounds: list[list[tuple[str, int]]] = [[("job-1", 1)]]
@@ -554,7 +554,7 @@ async def test_a_stopped_run_removes_its_own_chunks_and_on_shutdown_gives_its_le
 
 @pytest.mark.asyncio
 async def test_a_stopped_run_that_committed_keeps_its_chunks() -> None:
-    """They are the file's vectors: the next attempt finishes the job (R8)."""
+    """They are the file's vectors: the next attempt finds the commit and finishes the job."""
     worker, _ = _decider(_Jobs(_row("QUEUED", owner=None)), indexed_by_job="job-1")
     run = _run_of()
     run.stopped_by = "shutdown"
@@ -877,7 +877,8 @@ async def test_recovery_with_a_lost_claim_does_not_attach_or_settle():
 
 @pytest.mark.asyncio
 async def test_a_recovered_commit_attaches_its_workspaces_under_its_token() -> None:
-    """R8: the attachment carries the attempt's token, checked in each insert (#1614 review)."""
+    """An attempt that finds its job's commit: the attachment carries the attempt's token, checked in each
+    insert (#1614 review)."""
     from unittest.mock import AsyncMock
 
     jobs = _Jobs(renewed={"job-1": False})

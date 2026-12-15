@@ -188,7 +188,7 @@ services:
         condition: service_healthy
     # No hard dependency on vllm-cpu (see the GPU service above).
 
-  # The indexing queue's CPU worker (IDX_03, 3c): claims the `cpu` lane's jobs
+  # The indexing queue's CPU worker: claims the `cpu` lane's jobs
   # from Postgres and runs them without Ray. Off until the queue is the default
   # indexing backend. Start it next to the API with
   # `docker compose --profile "" --profile queue up -d` (GPU) or
