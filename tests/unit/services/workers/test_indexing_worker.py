@@ -1268,6 +1268,43 @@ def test_renewals_resume_once_an_abandoned_one_has_unwound() -> None:
     assert len(fenced) == 1
 
 
+def test_a_claim_after_an_idle_stretch_longer_than_a_lease_is_renewed_not_fenced() -> None:
+    """Holding nothing keeps the deadline moving: a worker idle for longer than a lease, then handed a job,
+    renews it rather than fencing itself and exiting (independent review of #1614)."""
+    clock = _Clock()
+    repo = _Repo([{"job-1": True}], clock)
+    rounds = iter([[], [], [], [], [("job-1", 1)]])
+    fenced: list[float] = []
+
+    async def open_repository():
+        async def close() -> None:
+            pass
+
+        return repo, close
+
+    def held() -> list[tuple[str, int]]:
+        clock.now += 30
+        return next(rounds, [("job-1", 1)])
+
+    heartbeat = Heartbeat(
+        open_repository,
+        owner="host-1-abcd",
+        claims=held,
+        on_renewed=lambda *_: None,
+        on_self_fence=lambda: fenced.append(clock.now),
+        monotonic=clock,
+        lease_seconds=90,
+        interval_seconds=0.01,
+    )
+
+    heartbeat.start()
+    assert repo.done.wait(5)
+    heartbeat.stop()
+
+    assert repo.calls[0]["claims"] == [("job-1", 1)]
+    assert fenced == []
+
+
 @pytest.mark.asyncio
 async def test_a_drain_is_not_held_by_an_upload_settlement_that_hangs(monkeypatch):
     """A run the drain stopped, whose give-back ended the job, settles its upload in a bounded time: it can't be
