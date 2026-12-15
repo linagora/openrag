@@ -94,7 +94,7 @@ RAY_MODULES: tuple[str, ...] = (
     "core/observability/inference_metrics.py",
     "core/observability/object_store_metrics.py",
     # The Ray backend itself: off the queue path once the switch exists.
-    "services/inference/distributed_semaphore.py",  # the ConcurrencyLimiter port on the queue (#1588)
+    "services/inference/distributed_semaphore.py",  # replaced on the queue by the ConcurrencyLimiter port (#1588)
     "services/workers/bootstrap.py",
     "services/workers/dispatcher.py",
     "services/workers/indexer_pool.py",  # also holds IndexingRuntime, which the queue worker builds
