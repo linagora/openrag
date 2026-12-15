@@ -2419,6 +2419,38 @@ async def test_a_stop_requested_mid_run_lets_the_started_stage_finish_and_starts
     assert embedder.calls == [] and vector_store.calls == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("vectors", [[], [[]], [[1.0], [1.0]]], ids=["no-vector", "empty-vector", "two-vectors"])
+async def test_the_embedder_check_refuses_an_answer_without_one_vector(vectors):
+    """A 200 with ``{"data": []}`` is no healthy embedder: the check fails, as a dependency, before any parse
+    (#1614 review)."""
+    from core.utils.exceptions import EmbeddingAPIError
+    from core.utils.failure_kind import classify_failure
+
+    parser = FakeParser(ProcessedDocument(text_blocks=[TextBlock(text="hello")]))
+    pipeline = build_indexing_pipeline(
+        parser=parser,
+        chunker=FakeChunker([Chunk(id="c1", text="hello", partition="tenant-a")]),
+        embedder=FakeEmbedder(vectors),
+        vector_store=FakeVectorStore(),
+    )
+
+    with pytest.raises(EmbeddingAPIError) as raised:
+        await pipeline.check_embedder(None)
+
+    assert classify_failure(raised.value).kind == "dependency"
+    assert parser.calls == []
+
+
+@pytest.mark.asyncio
+async def test_the_embedder_check_passes_with_one_vector():
+    pipeline, _, _, embedder, _ = _stoppable_pipeline()
+
+    await pipeline.check_embedder(None)
+
+    assert embedder.calls == [["health check"]]
+
+
 class _StopOnceCalled:
     """A component that asks the run to stop once it has run: the next stage's guard sees it."""
 

@@ -779,9 +779,20 @@ class IndexingPipeline:
         """Embed one short text through the embedder a file of ``embedder_name`` would use.
 
         Raises what the embedder raises: a connection error or a timeout when
-        its service is down.
+        its service is down. An answer without exactly one non-empty vector
+        (an HTTP 200 with ``{"data": []}``) raises ``EmbeddingAPIError`` with a
+        503: the service is up but can't embed, a dependency failure, found
+        here rather than by the embed stage after the parse.
         """
-        await self._select_embedder({"embedder_name": embedder_name}).embed(["health check"])
+        from core.utils.exceptions import EmbeddingAPIError
+
+        vectors = await self._select_embedder({"embedder_name": embedder_name}).embed(["health check"])
+        if not isinstance(vectors, list) or len(vectors) != 1 or not vectors[0]:
+            count = len(vectors) if isinstance(vectors, list) else type(vectors).__name__
+            raise EmbeddingAPIError(
+                f"The embedder's health check got {count} vector(s) for one text, not one non-empty vector",
+                status_code=503,
+            )
 
     def _select_embedder(self, row: MutableMapping[str, Any]) -> Embedder:
         embedder_name = row.get("embedder_name")
