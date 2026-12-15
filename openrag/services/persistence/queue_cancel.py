@@ -43,8 +43,8 @@ async def cancel_queue_jobs_on(
     Each queued job ends as a single cancel ends one: its fence, quota slot and
     content claim released, its callback dropped, its earlier attempt's error
     cleared, its staged upload recorded for cleanup, and the removal of its
-    chunks recorded when an attempt ran. A committed one ends ``CANCELLED`` too
-    (D20): what deletes the file deletes what it wrote, and its chunks wait for
+    chunks recorded when an attempt ran. A committed one ends ``CANCELLED`` too:
+    what deletes the file deletes what it wrote, and its chunks wait for
     the catalog row to go. A running job is asked to stop; it ends through its
     worker or the sweeper.
     """

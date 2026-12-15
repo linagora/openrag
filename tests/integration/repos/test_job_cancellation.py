@@ -30,6 +30,7 @@ from .test_job_recovery import (
     _expire,
     _fail,
     _fence_holder,
+    _make_due,
     _row,
     _sweep,
 )
@@ -235,7 +236,7 @@ async def test_a_delete_refuses_the_commit_of_a_running_replace(postgres_store, 
 
 @pytest.mark.parametrize("path", ["fail", "sweep"])
 async def test_a_delete_after_the_commit_is_not_lost_when_the_job_goes_back(postgres_store, submission, path):
-    """D20, the review of #1540: the deleted file is not indexed again.
+    """The review of #1540: the deleted file is not indexed again.
 
     The job commits; the delete flags it and takes the fence; before the delete
     removes the catalog row, a post-commit step fails or the lease expires.
@@ -333,7 +334,7 @@ async def test_a_queued_jobs_content_claim_outlives_its_24_hours(postgres_store,
 
 
 async def test_a_cancel_of_a_job_that_already_ran_records_its_chunk_removal(postgres_store, submission):
-    """Section 4: a requeued job cancelled, superseded or deleted has no later run to clean up."""
+    """A requeued job cancelled, superseded or deleted has no later run to clean up."""
     ran = await _enqueue(postgres_store, submission, 1)
     never_ran = await _enqueue(postgres_store, submission, 2)
     [running] = await _claim(postgres_store)
@@ -1131,6 +1132,30 @@ async def test_two_file_deletes_with_crossed_uploaders_and_slot_owners_take_thei
     assert await _reservations(postgres_store, slot_owner) == 0
 
 
+async def test_a_file_delete_takes_a_slot_owner_other_than_its_jobs_user_before_any_job_row(postgres_store, submission):
+    """A queued job's slot held under another user than the job's: the delete gives that slot back, so it
+    locks that user too, before the job rows. The app reserves under the job's user today; the lock doesn't
+    rely on it."""
+    job = await _enqueue(postgres_store, submission, "slot-elsewhere")
+    slot_owner = await _create_user(postgres_store, file_quota=50)
+    await postgres_store.pool.execute(
+        "UPDATE file_quota_reservations SET user_id = $1 WHERE id = $2", slot_owner, job.id
+    )
+    assert await postgres_store.document_repo.add_file_to_partition(
+        job.file_id, PARTITION, file_metadata={"source": "x"}, user_id=submission.user_id
+    )
+
+    deleted = await _holding_user(
+        postgres_store,
+        slot_owner,
+        lambda: postgres_store.document_repo.remove_file_from_partition(job.file_id, PARTITION),
+        lambda holder: _lock_job(holder, job.id),
+    )
+
+    assert deleted is True
+    assert await _reservations(postgres_store, slot_owner) == 0
+
+
 async def test_a_workspace_cleanup_takes_its_uploader_and_slot_owners_before_any_file_or_job_row(
     postgres_store, submission
 ):
@@ -1585,7 +1610,7 @@ async def test_the_upload_cleanup_locks_only_the_keys_of_the_records_it_picks(po
 async def test_a_completion_after_the_files_delete_ends_cancelled_without_a_success_callback(
     postgres_store, submission, callback_key
 ):
-    """D20: the job committed, then its file was deleted; its completion must not announce the file."""
+    """The job committed, then its file was deleted; its completion must not announce the file."""
     job = await _enqueue(postgres_store, submission, callback=True)
     [running] = await _claim(postgres_store)
     assert await _commit(postgres_store, running)
@@ -1631,6 +1656,36 @@ async def test_a_completion_with_its_catalog_row_still_there_completes(postgres_
 
     assert outcome == "settled"
     assert (await _row(postgres_store, job.id))["status"] == "COMPLETED"
+
+
+async def test_a_stale_attempts_completion_under_a_delete_leaves_the_live_attempt_its_job(
+    postgres_store, submission, callback_key
+):
+    """An attempt whose job went to another attempt can't end it, even while a delete holds the file's fence:
+    its completion is stale, and the live attempt's ends the job."""
+    job = await _enqueue(postgres_store, submission, callback=True)
+    [first] = await _claim(postgres_store)
+    assert await _commit(postgres_store, first)
+    await _expire(postgres_store, job.id)
+    await _sweep(postgres_store)
+    await _make_due(postgres_store, job.id)
+    [second] = await _claim(postgres_store, owner="worker-b")
+    assert second.attempt > first.attempt
+    await postgres_store.job_repo.cancel_file_jobs(PARTITION, job.file_id, delete_holder_id="delete-1")
+
+    outcome = await postgres_store.job_repo.settle_job(
+        job_id=job.id, attempt=first.attempt, owner="worker-a", status=DocumentStatus.COMPLETED
+    )
+
+    assert outcome == "stale"
+    row = await _row(postgres_store, job.id)
+    assert (row["status"], row["attempt"], row["lease_owner"]) == ("SERIALIZING", second.attempt, "worker-b")
+    assert await _fence_holder(postgres_store, job.file_id) == "delete-1"
+    outcome = await postgres_store.job_repo.settle_job(
+        job_id=job.id, attempt=second.attempt, owner="worker-b", status=DocumentStatus.COMPLETED
+    )
+    assert outcome == "deleted"
+    assert (await _row(postgres_store, job.id))["status"] == "CANCELLED"
 
 
 def _reuse_before_the_file_locks(store, job_id: str, *, object_key: str, monkeypatch) -> None:
@@ -2242,7 +2297,7 @@ _ENDS = ["complete", "cancelled-settle", "fail", "give-back", "reclaim"]
 async def test_a_committed_job_whose_file_is_deleted_ends_deleted_whichever_way_it_ends(
     postgres_store, submission, way
 ):
-    """D20: the delete removed the row the job committed; only the job's row still says why it was asked to stop."""
+    """The delete removed the row the job committed; only the job's row still says why it was asked to stop."""
     job = await _enqueue(postgres_store, submission)
     [running] = await _claim(postgres_store)
     assert await _commit(postgres_store, running)
@@ -2281,6 +2336,36 @@ async def test_a_users_cancel_of_a_running_job_ends_cancelled_unless_its_file_is
 
     expected = "deleted" if deleted_after else "cancelled"
     assert (await _row(postgres_store, job.id))["error_code"] == expected
+
+
+async def test_a_completion_stopped_by_a_users_cancel_keeps_its_reason(postgres_store, submission):
+    """A completion of a job a user asked to stop, with no catalog row naming it, ends CANCELLED as a delete's
+    would, but labelled ``cancelled``: only a delete says ``deleted``."""
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    assert await postgres_store.job_repo.cancel_job(job.id) == "requested"
+
+    outcome = await postgres_store.job_repo.settle_job(
+        job_id=job.id, attempt=running.attempt, owner="worker-a", status=DocumentStatus.COMPLETED
+    )
+
+    assert outcome == "deleted"
+    row = await _row(postgres_store, job.id)
+    assert (row["status"], row["error_code"]) == ("CANCELLED", "cancelled")
+
+
+async def test_a_users_cancel_after_a_delete_keeps_the_deletes_reason(postgres_store, submission):
+    """The other order: a delete asked the running job to stop first, so its file is gone whatever the user asks."""
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    await postgres_store.job_repo.cancel_file_jobs(PARTITION, job.file_id)
+    assert await postgres_store.pool.fetchval("SELECT cancel_reason FROM jobs WHERE id = $1", job.id) == "deleted"
+
+    assert await postgres_store.job_repo.cancel_job(job.id) == "requested"
+
+    assert await postgres_store.pool.fetchval("SELECT cancel_reason FROM jobs WHERE id = $1", job.id) == "deleted"
+    await _fail(postgres_store, running, ValueError("broken file"))
+    assert (await _row(postgres_store, job.id))["error_code"] == "deleted"
 
 
 async def test_a_requeue_after_the_commit_clears_the_reason_with_the_request(postgres_store, submission):
