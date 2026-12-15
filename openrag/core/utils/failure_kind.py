@@ -88,7 +88,7 @@ _DEPENDENCY_ERRORS: tuple[type[BaseException], ...] = (
 
 # An OSError on a socket that says the other end could not be reached. Only
 # these numbers: a FileNotFoundError is an OSError too, and is the file's fault.
-_NETWORK_ERRNOS = frozenset(
+NETWORK_ERRNOS = frozenset(
     {
         errno.ECONNREFUSED,
         errno.ECONNRESET,
@@ -204,7 +204,7 @@ def _is_network_error(error: BaseException) -> bool:
     does not resolve (``socket.gaierror``, a stopped Compose service)."""
     if isinstance(error, (ConnectionError, socket.gaierror)):
         return True
-    return isinstance(error, OSError) and error.errno in _NETWORK_ERRNOS
+    return isinstance(error, OSError) and error.errno in NETWORK_ERRNOS
 
 
 def _cause_chain(exc: BaseException) -> list[BaseException]:

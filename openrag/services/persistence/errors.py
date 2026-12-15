@@ -17,6 +17,7 @@ violation, a check violation) keep catching it.
 
 from __future__ import annotations
 
+import errno
 import functools
 import inspect
 import socket
@@ -25,6 +26,7 @@ from typing import Any
 
 import asyncpg
 from core.utils.exceptions import PostgresError, PostgresUnavailableError
+from core.utils.failure_kind import NETWORK_ERRNOS
 
 _UNAVAILABLE: tuple[type[BaseException], ...] = (
     asyncpg.exceptions.PostgresConnectionError,  # SQLSTATE class 08, a dropped session included
@@ -126,6 +128,12 @@ def translate_postgres_error(exc: BaseException) -> BaseException | None:
         return PostgresError("Postgres did not answer within the command timeout")
     if isinstance(exc, _UNAVAILABLE):
         return PostgresUnavailableError(f"Postgres is unavailable ({type(exc).__name__})")
+    if type(exc) is OSError and exc.errno in NETWORK_ERRNOS:
+        # A host or a network that can't be reached (EHOSTUNREACH,
+        # ENETUNREACH...), raised as a bare OSError: the classifier's own list
+        # of socket errors, so an API answer and a queue job agree. Not any
+        # OSError: a full disk or a missing file is not an outage.
+        return PostgresUnavailableError(f"Postgres is unavailable ({errno.errorcode.get(exc.errno, 'OSError')})")
     if _connection_attempt_refused(exc):
         return PostgresUnavailableError("Postgres is unavailable (every address refused the connection)")
     if isinstance(exc, _TRANSIENT):

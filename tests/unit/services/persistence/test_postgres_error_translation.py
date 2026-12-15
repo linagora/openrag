@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import socket
 from contextlib import asynccontextmanager
 
@@ -48,6 +49,9 @@ from services.persistence.workspace_repo import PgWorkspaceRepository
         ),
         (ConnectionRefusedError(111, "Connection refused"), PostgresUnavailableError, "dependency_unavailable"),
         (socket.gaierror(-2, "Name or service not known"), PostgresUnavailableError, "dependency_unavailable"),
+        # CodeRabbit on #1574: a bare OSError for a host or a network that can't be reached.
+        (OSError(errno.EHOSTUNREACH, "No route to host"), PostgresUnavailableError, "dependency_unavailable"),
+        (OSError(errno.ENETUNREACH, "Network is unreachable"), PostgresUnavailableError, "dependency_unavailable"),
         (asyncpg.exceptions.SerializationError("could not serialize access"), PostgresError, "transient"),
         (asyncpg.exceptions.DeadlockDetectedError("deadlock detected"), PostgresError, "transient"),
         (asyncpg.exceptions.LockNotAvailableError("could not obtain lock"), PostgresError, "transient"),
@@ -312,3 +316,9 @@ def test_transaction_exit_after_pool_disconnect_is_an_outage():
         "cannot call Connection.execute(): connection has been released back to the pool"
     )
     assert isinstance(translate_postgres_error(error), PostgresUnavailableError)
+
+
+@pytest.mark.parametrize("error", [OSError(errno.ENOSPC, "No space left on device"), OSError(errno.ENOENT, "missing")])
+def test_an_oserror_that_is_not_a_network_failure_goes_through(error):
+    """Only the socket errors the classifier counts as an outage: a full disk or a missing file is not one."""
+    assert translate_postgres_error(error) is None
