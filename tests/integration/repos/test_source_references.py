@@ -88,6 +88,32 @@ async def test_list_partition_originals(postgres_store):
         assert ordered(await operation.list_partition_originals("a")) == ordered(originals)
 
 
+async def test_list_file_locators_pages_through_every_file(postgres_store):
+    for partition in ("a", "b"):
+        await postgres_store.partition_repo.create_partition(partition)
+    await _add(postgres_store, "f1", "b", "/data/originals/k1.pdf", "originals/k1.pdf")
+    await _add(postgres_store, "f1", "a", "/data/originals/k0.pdf", "originals/k0.pdf")
+    await _add(postgres_store, "f2", "a", "/data/2_notes.md")
+    await _add(postgres_store, "f3", "a", None)
+    repo = postgres_store.document_repo
+
+    pages, after = [], None
+    while page := await repo.list_file_locators(after=after, limit=2):
+        pages.append(page)
+        after = (page[-1]["file_id"], page[-1]["partition"])
+
+    assert pages == [
+        [
+            {"file_id": "f1", "partition": "a", "object_key": "originals/k0.pdf", "source": "/data/originals/k0.pdf"},
+            {"file_id": "f1", "partition": "b", "object_key": "originals/k1.pdf", "source": "/data/originals/k1.pdf"},
+        ],
+        [
+            {"file_id": "f2", "partition": "a", "object_key": None, "source": "/data/2_notes.md"},
+            {"file_id": "f3", "partition": "a", "object_key": None, "source": None},
+        ],
+    ]
+
+
 async def test_count_unsettled_jobs(postgres_store):
     now = datetime.now(UTC)
     jobs = postgres_store.job_repo

@@ -10,7 +10,10 @@ worker, implements the same three calls.
 
 The adapter also decides whether the client's callback is due: the worker
 sends the success callback only on ``completed``, and the error callback only
-when ``fail`` says so. A state the adapter couldn't confirm sends none.
+when ``fail`` answers ``True``. That answer authorizes the callback; it is not
+a promise that the failure was stored: the Ray adapter answers ``True`` when
+its actor stays unreachable, since nothing else would tell the client. An
+adapter that raises means the outcome is unknown, and the worker sends none.
 """
 
 from __future__ import annotations
@@ -24,8 +27,9 @@ from core.utils.failure_kind import Failure
 #: How the state took the worker's report of success.
 #:
 #: - ``completed``: the task is complete; the worker sends the success callback.
-#: - ``cancelled``: a cancel won after the catalog commit; the worker sends no
-#:   callback.
+#: - ``cancelled``: the task ends without this run's report, so the worker
+#:   sends no callback: a cancel that won after the catalog commit, or a queue
+#:   attempt that is no longer the live one.
 #: - ``rejected``: any other answer; the worker fails the run.
 TaskCompletion = Literal["completed", "cancelled", "rejected"]
 
@@ -38,6 +42,10 @@ class TaskRef:
     partition: str
     file_id: str | None = None
     user_id: int | None = None
+    #: A queue attempt's fencing token, from its claim; ``None`` on the Ray
+    #: path. The catalog commit and the queue's settle are refused without it.
+    attempt: int | None = None
+    lease_owner: str | None = None
 
 
 class TaskStatePort(ABC):
@@ -58,11 +66,12 @@ class TaskStatePort(ABC):
     async def fail(self, task: TaskRef, failure: Failure, traceback_text: str, error_reason: str) -> bool:
         """Report a failure, classified (``classify_failure``), and say whether the error callback is due.
 
-        ``True`` when the failure is recorded as the task's end, so the client
-        is told; ``False`` when it isn't (a cancelled task, a stale attempt, a
-        failure the state retries). Raises when the outcome is unknown: the
-        worker then sends no callback, and whatever settles the task later
-        sends it.
+        ``True`` authorizes the error callback: the failure ends the task (and,
+        on the Ray path, when the actor can't be reached to record it, since
+        nothing else would tell the client). ``False`` when the task doesn't
+        end with it: a cancelled task, a stale attempt, a failure the state
+        retries. Raises when the outcome is unknown: the worker then sends no
+        callback, and whatever settles the task later sends it.
         """
 
 

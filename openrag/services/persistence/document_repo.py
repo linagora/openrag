@@ -154,6 +154,13 @@ async def _require_live_queue_attempt(
         raise FileFenceLostError(file_id, partition)
 
 
+async def _record_degraded_stages(conn: asyncpg.Connection, job_id: str, file_metadata: dict | None) -> None:
+    """A later claim must see the committed stages even if this worker dies before settlement."""
+    stages = (file_metadata or {}).get("degraded_stages")
+    if stages:
+        await conn.execute("UPDATE jobs SET degraded_stages = $2::text[] WHERE id = $1", job_id, stages)
+
+
 def _queue_attempt_args(fence_holder_id: str | None, queue_attempt: int | None, queue_owner: str | None) -> bool:
     """Whether a commit carries a queue attempt's fencing token, checked for shape."""
     if queue_attempt is None and queue_owner is None:
@@ -611,6 +618,31 @@ class PgDocumentRepository(DocumentRepository):
     async def list_partition_originals(self, partition: str) -> list[dict[str, str | None]]:
         return await fetch_partition_originals(self.pool, partition)
 
+    async def list_file_locators(
+        self, *, after: tuple[str, str] | None = None, limit: int = 1000
+    ) -> list[dict[str, str | None]]:
+        # Keyset pagination on uix_file_id_partition (file_id, partition_name).
+        columns = (
+            "SELECT file_id, partition_name, file_metadata ->> 'object_key' AS object_key, "
+            "file_metadata ->> 'source' AS source FROM files "
+        )
+        order = "ORDER BY file_id, partition_name LIMIT $"
+        if after is None:
+            rows = await self.pool.fetch(columns + order + "1", limit)
+        else:
+            rows = await self.pool.fetch(
+                columns + "WHERE (file_id, partition_name) > ($1, $2) " + order + "3", after[0], after[1], limit
+            )
+        return [
+            {
+                "file_id": row["file_id"],
+                "partition": row["partition_name"],
+                "object_key": row["object_key"],
+                "source": row["source"],
+            }
+            for row in rows
+        ]
+
     async def get_indexation_config(self, file_id: str, partition: str) -> dict[str, Any] | None:
         config = await self.pool.fetchval(
             "SELECT indexation_config FROM files WHERE file_id = $1 AND partition_name = $2",
@@ -973,10 +1005,16 @@ class PgDocumentRepository(DocumentRepository):
                 # file_metadata is JSON, indexation_config is JSONB; the rest bind directly.
                 casts = {"file_metadata": "::json", "indexation_config": "::jsonb"}
                 placeholders = ", ".join(f"${i}{casts.get(col, '')}" for i, col in enumerate(columns, start=1))
-                await conn.execute(
-                    f"INSERT INTO files ({', '.join(columns)}) VALUES ({placeholders})",
+                # The check above can miss a row another writer commits meanwhile
+                # (a copy holds no fence with FILE_FENCES=ray): that row refuses
+                # this one as the check would have. Any other conflict still raises.
+                inserted = await conn.execute(
+                    f"INSERT INTO files ({', '.join(columns)}) VALUES ({placeholders}) "
+                    "ON CONFLICT ON CONSTRAINT uix_file_id_partition DO NOTHING",
                     *values,
                 )
+                if inserted == "INSERT 0 0":
+                    return False
                 if user_id is not None:
                     consumed = quota_reservation_id is not None and await conn.fetchval(
                         "DELETE FROM file_quota_reservations WHERE id = $1 AND user_id = $2 RETURNING 1",
@@ -1008,6 +1046,8 @@ class PgDocumentRepository(DocumentRepository):
                             "UPDATE users SET file_count = file_count + 1 WHERE id = $1",
                             user_id,
                         )
+                if queued:
+                    await _record_degraded_stages(conn, fence_holder_id, file_metadata)
                 return True
 
     async def get_indexed_by_job(self, file_id: str, partition: str) -> str | None:
@@ -1223,6 +1263,8 @@ class PgDocumentRepository(DocumentRepository):
                     if embedder_fingerprint is not None:
                         await _refuse_if_embedder_changed(conn, partition, embedder_fingerprint)
                     result = await conn.execute(sql, *params)
+                    if queued and result.endswith(" 1"):
+                        await _record_degraded_stages(conn, fence_holder_id, file_metadata)
         return result.endswith(" 1")
 
     async def list_partition_files(
