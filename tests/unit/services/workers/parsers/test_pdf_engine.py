@@ -316,6 +316,61 @@ async def test_a_conversion_waiting_on_the_first_start_stops_when_the_engine_clo
         await task
 
 
+async def test_start_returns_once_every_slots_child_is_initialized(tmp_path):
+    engine = _engine(slots=2, prepare=lambda: {"init_delay": 1})
+    try:
+        started = time.monotonic()
+        await engine.start()
+        assert time.monotonic() - started >= 1
+        assert all(
+            child is not None and child.done() and child.exception() is None for child in engine._started_children
+        )
+        assert engine.healthy
+        # Neither of the file's two chunks waits for a child's initializer.
+        started = time.monotonic()
+        assert (await engine.convert(_Pdf(tmp_path, "a", pages=20).path))[0] == "p0-9\n\np10-19"
+        assert time.monotonic() - started < 1
+    finally:
+        await engine.close(grace=0)
+
+
+async def test_a_start_whose_child_cannot_initialize_raises_and_the_next_one_starts_that_slot_again(tmp_path):
+    records = tmp_path / "inits"
+    records.mkdir()
+    prepared = []
+
+    def prepare():
+        prepared.append(True)
+        return {"init_failures": 1, "init_record_dir": str(records)}
+
+    engine = _engine(slots=2, prepare=prepare)
+    try:
+        with pytest.raises(BrokenProcessPool):
+            await engine.start()
+        assert not engine.healthy
+        kept = [child for child in engine._started_children if child.exception() is None]
+        assert len(kept) == 1
+
+        await engine.start()
+        assert engine.healthy
+        assert prepared == [True]
+        # The slot whose child started keeps it.
+        assert kept[0] in engine._started_children
+        assert (await engine.convert(_Pdf(tmp_path, "a").path))[0] == "p0-4"
+    finally:
+        await engine.close(grace=0)
+
+
+async def test_a_close_while_the_children_start_stops_the_start(tmp_path):
+    engine = _engine(slots=2, prepare=lambda: {"init_delay": 30})
+    start = asyncio.create_task(engine.start())
+    await _until(lambda: all(child is not None for child in engine._started_children))
+    await asyncio.wait_for(engine.close(grace=0), timeout=10)
+
+    with pytest.raises(PdfEngineClosed):
+        await asyncio.wait_for(start, timeout=5)
+
+
 # ── Retries ──────────────────────────────────────────────────────────
 
 
@@ -532,9 +587,11 @@ async def test_a_queued_count_freed_before_its_conversion_resumes_never_reads_th
 
 async def test_a_count_that_fails_after_close_ends_its_conversion_as_closed(tmp_path):
     gate = threading.Event()
+    counting = threading.Event()
     failed = threading.Event()
 
     def count(file_path: str) -> int:
+        counting.set()
         try:
             gate.wait(30)
             raise ValueError("not a PDF")
@@ -544,7 +601,7 @@ async def test_a_count_that_fails_after_close_ends_its_conversion_as_closed(tmp_
     engine = LocalPdfEngine(_Backend(slots=1), page_count=count)
     try:
         conversion = asyncio.create_task(engine.convert(_Pdf(tmp_path, "broken").path))
-        await asyncio.sleep(0.2)
+        await _until(counting.is_set)
         closing = await _signal_close(engine)
         # Both are done by the time the conversion resumes.
         gate.set()

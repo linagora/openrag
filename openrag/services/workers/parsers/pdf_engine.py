@@ -159,6 +159,8 @@ class LocalPdfEngine:
         # Per slot, the file its current child reads ``prepared`` from.
         self._prepared_files: list[str | None] = [None] * slots
         self._prepared: Any = None
+        # Whether ``prepare`` has run: a start that failed on a child doesn't run it again.
+        self._loaded = False
         self._started = False
         self._closed = False
         # The one preparation every caller awaits, created on first use in the
@@ -181,12 +183,18 @@ class LocalPdfEngine:
         return not self._closed and not self._failed_rebuilds
 
     async def start(self) -> None:
-        """Prepare the backend (Marker loads its models here). Idempotent; the first conversion calls it otherwise.
+        """Prepare the backend, then start every slot's child. Idempotent; the first conversion calls it otherwise.
 
-        Every caller awaits the same preparation, and a caller that is cancelled
-        or runs past its deadline leaves it running: its thread can't be
-        stopped, so the next caller waits for it rather than starting a second
-        load. A preparation that fails is tried again by the next caller.
+        Marker loads its models in ``prepare``, Docling in each child's
+        initializer: once ``start`` returns, every slot's child is initialized,
+        for both. A child whose initializer fails (models missing, a full GPU)
+        makes ``start`` raise how it failed, with ``healthy`` False; the next
+        call starts that slot's child again, without preparing again.
+
+        Every caller awaits the same start, and a caller that is cancelled or
+        runs past its deadline leaves it running: its threads can't be stopped,
+        so the next caller waits for it rather than starting a second load. A
+        start that fails is tried again by the next caller.
         """
         if self._closed:
             raise PdfEngineClosed(f"The {self._backend.name} engine is closed")
@@ -203,19 +211,56 @@ class LocalPdfEngine:
 
     async def _prepare(self) -> None:
         try:
-            self._backend.log_start()
-            prepared = await asyncio.get_running_loop().run_in_executor(self._threads, self._backend.prepare)
+            if not self._loaded:
+                self._backend.log_start()
+                prepared = await asyncio.get_running_loop().run_in_executor(self._threads, self._backend.prepare)
+                if self._closed:
+                    # Closed while it loaded: nothing will use it, and start() refuses.
+                    return
+                self._prepared = prepared
+                self._loaded = True
+            await self._start_children()
         except BaseException:
             self._preparing = None
             raise
-        if self._closed:
-            # Closed while it loaded: nothing will use it, and start() refuses.
-            return
-        self._prepared = prepared
         self._free_slots = FairSlotQueue()
         for slot in range(self._settings.slots):
             self._free_slots.put_nowait(slot)
         self._started = True
+
+    async def _start_children(self) -> None:
+        """Start the child of every slot that has none started, and wait for their initializers."""
+        loop = asyncio.get_running_loop()
+        submissions = [
+            loop.run_in_executor(self._threads, self._start_child, slot) for slot in range(self._settings.slots)
+        ]
+        outcomes = await asyncio.gather(*submissions, return_exceptions=True)
+        starts = [asyncio.wrap_future(outcome) for outcome in outcomes if isinstance(outcome, Future)]
+        if starts:
+            # A close kills the children, which ends their starts too.
+            await asyncio.wait(starts)
+        if self._closed:
+            for start in starts:
+                _retrieve_outcome(start)
+            raise PdfEngineClosed(f"The {self._backend.name} engine was closed while it started")
+        for outcome in outcomes:
+            if isinstance(outcome, BaseException):
+                raise outcome
+        for start in starts:
+            if start.exception() is not None:
+                raise start.exception()
+
+    def _start_child(self, slot: int) -> Future:
+        """The call that ends once the slot's child is initialized, after starting a child unless one already was."""
+        with self._slot_locks[slot]:
+            if self._closed:
+                raise PdfEngineClosed(f"The {self._backend.name} engine is closed")
+            executor = self._executors[slot]
+            with self._health_lock:
+                failed = slot in self._failed_rebuilds
+            if executor is None or failed or getattr(executor, "_broken", False):
+                self._replace_executor(slot)
+            return self._started_children[slot]
 
     async def convert(self, file_path: str | os.PathLike[str], **options: Any) -> Any:
         """The backend's conversion of the PDF at *file_path*; *options* go to its ``chunk_args``.
