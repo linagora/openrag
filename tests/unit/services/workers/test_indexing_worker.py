@@ -558,10 +558,25 @@ async def test_a_stopped_run_that_committed_keeps_its_chunks() -> None:
     worker, _ = _decider(_Jobs(_row("QUEUED", owner=None)), indexed_by_job="job-1")
     run = _run_of()
     run.stopped_by = "shutdown"
+    run.catalog_write_started = True
 
     await worker._after_stop(run, MagicMock())
 
     assert worker._vectors.deleted == []
+
+
+@pytest.mark.asyncio
+async def test_a_run_stopped_before_its_catalog_write_removes_its_chunks_whatever_the_catalog_says() -> None:
+    """Andy on #1614: attempt 2 is stopped as lost with a write in flight; attempt 3 indexes and commits, so the
+    catalog names the job; attempt 2's write lands late. Its chunks were never the file's: it removes them, and only
+    them (its attempt), leaving attempt 3's."""
+    worker, _ = _decider(_Jobs(_row("QUEUED", owner=None)), indexed_by_job="job-1")
+    run = _run_of(attempt=2)
+    run.stopped_by = "lost"
+
+    await worker._after_stop(run, MagicMock())
+
+    assert [f["_openrag_indexing_attempt"] for f in worker._vectors.deleted] == [2]
 
 
 @pytest.mark.asyncio

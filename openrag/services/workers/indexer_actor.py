@@ -204,6 +204,7 @@ class IndexerWorker:
         attempt: int | None = None,
         lease_owner: str | None = None,
         stop_requested: Callable[[], bool] | None = None,
+        on_catalog_write: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Run one file through the indexing pipeline.
 
@@ -239,6 +240,11 @@ class IndexerWorker:
         *stop_requested* is asked before each pipeline stage: once it answers
         True, the run fails with ``IndexingCancelledError``, the failure path
         removes what it stored, and the task state records the cancel.
+
+        *on_catalog_write* is called right before the catalog write, after
+        every chunk of the run was stored: a caller that stops the run can then
+        tell chunks that can't be the file's (the write never started) from
+        ones that may be.
         """
         if attempt is not None or lease_owner is not None:
             if attempt is None or attempt < 1 or not lease_owner or not fence_holder_id or fence_holder_id != task_id:
@@ -331,6 +337,8 @@ class IndexerWorker:
                 replaced_original = (
                     await cleaner.original_of(file_id, partition) if replace and cleaner is not None else None
                 )
+                if on_catalog_write is not None:
+                    on_catalog_write()
                 wrote_catalog = await _write_catalog_record(
                     doc_repo=self._document_repo,
                     task_id=task_id,

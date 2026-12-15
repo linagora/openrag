@@ -3150,6 +3150,42 @@ async def test_a_stop_requested_ends_the_run_through_the_task_state_without_a_ca
     assert callbacks.statuses == []
 
 
+@pytest.mark.asyncio
+async def test_the_catalog_write_is_announced_after_every_chunk_is_stored(tmp_path, callbacks) -> None:
+    """A stopped run removes its chunks unless it reached its catalog write (#1614 review): the hook fires once,
+    after the store and before the write, and never for a run stopped before it."""
+    jobs = _QueueJobs()
+    docs = FakeDocumentRepo()
+    pipeline = _indexing_pipeline()
+    worker = IndexerWorker(pipeline=pipeline, task_state=JobsTaskState(jobs, lease_seconds=90), document_repo=docs)
+    seen: list[tuple[int, int]] = []
+
+    await _run_queue_attempt(
+        worker, tmp_path, on_catalog_write=lambda: seen.append((len(pipeline.vector_store.calls), len(docs.add_calls)))
+    )
+
+    assert seen == [(1, 0)]
+
+
+@pytest.mark.asyncio
+async def test_a_run_stopped_before_its_catalog_write_never_announces_it(tmp_path, callbacks) -> None:
+    from core.utils.exceptions import IndexingCancelledError
+
+    worker = IndexerWorker(
+        pipeline=_indexing_pipeline(),
+        task_state=JobsTaskState(_QueueJobs(failed="cancelled"), lease_seconds=90),
+        document_repo=FakeDocumentRepo(),
+    )
+    seen: list[bool] = []
+
+    with pytest.raises(IndexingCancelledError):
+        await _run_queue_attempt(
+            worker, tmp_path, stop_requested=lambda: True, on_catalog_write=lambda: seen.append(True)
+        )
+
+    assert seen == []
+
+
 @pytest.mark.parametrize("holder", [None, "", "other-job"])
 async def test_invalid_queue_holder_is_rejected_before_start(tmp_path, holder):
     state = AsyncMock()

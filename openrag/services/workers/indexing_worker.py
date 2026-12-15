@@ -228,6 +228,10 @@ class _Run:
     #: How this attempt's own report ended the job, if it did: its callback
     #: and its upload's settlement follow it, and nothing else's.
     ended: DocumentStatus | None = None
+    #: The run reached its catalog write, after storing all its chunks. Until
+    #: then its chunks can't be the file's, whatever the catalog says: every
+    #: attempt of the job shares the job id the catalog records.
+    catalog_write_started: bool = False
 
 
 class QueueWorker:
@@ -626,6 +630,7 @@ class QueueWorker:
                 attempt=job.attempt,
                 lease_owner=self.owner,
                 stop_requested=lambda: run.cancel_requested,
+                on_catalog_write=lambda: setattr(run, "catalog_write_started", True),
             )
 
     async def _remove_earlier_attempts(
@@ -669,7 +674,13 @@ class QueueWorker:
         try:
             async with asyncio.timeout(CLEANUP_TIMEOUT_SECONDS):
                 # A committed attempt's chunks are the file's vectors: they stay.
-                if await self._documents.get_indexed_by_job(job.file_id, job.partition) != job.id:
+                # The catalog names the job, not the attempt, so a run stopped
+                # before its own catalog write removes its chunks whatever the
+                # catalog says: a later attempt may have committed meanwhile,
+                # and this run's write, landed late, must not stay beside it.
+                if not run.catalog_write_started or (
+                    await self._documents.get_indexed_by_job(job.file_id, job.partition) != job.id
+                ):
                     await remove_attempt_vectors(
                         self._vectors,
                         partition=job.partition,
