@@ -236,8 +236,13 @@ class ParserDispatcher(DocumentParser):
         from services.workers.parsers.docling_workers import DoclingLoader, RayDoclingConversion
 
         if self._pdf_engines == "local":
-            raise ValueError("Docling has no local engine yet; this process can only convert PDFs with marker")
-        return _create("core.indexing.parsers.pdf.docling", "docling", pool=DoclingLoader(RayDoclingConversion()))
+            from services.workers.parsers.docling_engine import local_docling_engine
+
+            conversion = local_docling_engine(self._config)
+        else:
+            conversion = RayDoclingConversion()
+        loader = DoclingLoader(conversion, memory_limit_mb=self._config.loader.docling_parse_memory_limit_mb)
+        return _create("core.indexing.parsers.pdf.docling", "docling", pool=loader)
 
     def _build_local_whisper(self) -> DocumentParser:
         from services.workers.parsers.whisper_workers import LocalWhisperLoader
@@ -426,10 +431,9 @@ def build_parser_dispatcher(
 ) -> ParserDispatcher:
     """Build the content-type dispatcher over the new parser stack.
 
-    ``pdf_engines`` is where PDFs convert: on the Ray pools (``"ray"``, Marker
-    and Docling), or in this process (``"local"``, Marker only until Docling has
-    a local engine). The process decides, not a setting: an indexer actor
-    converts on the pools.
+    ``pdf_engines`` is where Marker and Docling convert: on the Ray pools
+    (``"ray"``), or in this process (``"local"``). The process decides, not a
+    setting: an indexer actor converts on the pools.
     """
     return ParserDispatcher(
         config,
