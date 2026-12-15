@@ -1101,7 +1101,11 @@ class PgJobRepository(JobRepository):
                 )
                 is not None
             )
-        slot = await self._user_repo.release_file_slot_on(connection, job_id, skip_locked=skip_locked)
+        # A caller that waits took the file's locks (``_lock_queue_file``) and
+        # then the job's users: the release takes nothing before a user again.
+        slot = await self._user_repo.release_file_slot_on(
+            connection, job_id, skip_locked=skip_locked, file_locked=not skip_locked
+        )
         claims = await connection.fetchval(
             """
             WITH released AS (
@@ -1135,12 +1139,20 @@ class PgJobRepository(JobRepository):
         deleted ends ``CANCELLED`` with ``deleted``. Put back in the queue, it
         would lose the delete's cancel and, once the delete removed the
         catalog row, index the deleted file again from scratch.
+
+        Only while the delete's fence is live, as everywhere else a fence is
+        read: a running delete renews it, and one that died leaves the file in
+        the catalog and its fence to expire.
         """
         if file_id is None:
             return False
         return bool(
             await connection.fetchval(
-                "SELECT 1 FROM file_fences WHERE partition_name = $1 AND file_id = $2 AND holder_kind = 'delete'",
+                """
+                SELECT 1 FROM file_fences
+                 WHERE partition_name = $1 AND file_id = $2 AND holder_kind = 'delete'
+                   AND expires_at > clock_timestamp()
+                """,
                 partition,
                 file_id,
             )

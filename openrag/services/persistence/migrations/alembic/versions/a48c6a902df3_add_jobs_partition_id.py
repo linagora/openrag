@@ -3,6 +3,9 @@
 Recreating a partition reuses its name. Old jobs keep their original ID
 even after deletion. Existing jobs retain the legacy UTC timestamp check
 because their original partition cannot be inferred safely.
+
+Revision ID: a48c6a902df3
+Revises: 0de6450b70b9
 """
 
 from collections.abc import Sequence
