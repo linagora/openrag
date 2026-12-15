@@ -10,8 +10,7 @@ To upgrade a running release to 2.3.0, follow [Upgrading OpenRAG — 2.2.x to 2.
 ## Prerequisites
 
 - A **Kubernetes cluster** with **GPU nodes** available (NVIDIA runtime) and nvidia-gpu-operator installed.
-- A **StorageClass** that supports **ReadWriteMany** (`RWX`) access mode.  
-  This is required because the Ray cluster workers and the OpenRAG app need to access the same shared volumes (e.g. for `.venv`, model weights, logs, data).
+- A **StorageClass** that supports **ReadWriteMany** (`RWX`) access mode, for the volumes pods on several nodes mount: with `ray.enabled` or several `openrag` replicas, the venv and model weights, and the uploaded files' volume, which with a bucket only several `openrag` replicas need, until `uploadStore.s3.mountDataVolume: false` ([Uploaded files in a bucket](#uploaded-files-in-a-bucket)). A single `openrag` pod with the embedded Ray (the default) can take `ReadWriteOnce`: see [Volumes](#volumes).
 - If using ingress, the ingress-nginx controller needs to be installed on the cluster.
 
 ---
@@ -287,6 +286,116 @@ needs the Ray head's service account token, which the chart does not mount by
 default, so set `ray.automountServiceAccountToken: true` too. Upgrades follow
 [Upgrades that change the indexer generation](#upgrades-that-change-the-indexer-generation).
 See [Deploy a Ray cluster](/openrag/documentation/deploy_ray_cluster/).
+
+## Uploaded files in a bucket
+
+By default uploaded files are kept on the `data` volume (`DATA_DIR`, `/app/data`),
+which every pod that indexes mounts. `uploadStore.type: s3` keeps them in a bucket
+of any S3-compatible store instead:
+
+```yaml
+uploadStore:
+  type: s3
+  s3:
+    bucket: openrag-uploads          # required; OpenRAG doesn't create it
+    endpointUrl: http://silo.storage:9000   # blank for AWS S3
+    region: ""
+    addressingStyle: path            # path, virtual or auto (blank: auto)
+    presignDownloads: false
+    presignEndpointUrl: ""
+    existingSecret: openrag-uploads-s3
+    accessKeyIdKey: AWS_ACCESS_KEY_ID
+    secretAccessKeyKey: AWS_SECRET_ACCESS_KEY
+```
+
+The chart renders `UPLOAD_STORE` and these `S3_*` settings into the env ConfigMap,
+which the `openrag` pods and every Ray pod read, so the API and the workers always
+use the same store. It refuses `UPLOAD_STORE`, `S3_BUCKET`, `S3_ENDPOINT_URL`,
+`S3_REGION`, `S3_ADDRESSING_STYLE`, `S3_PRESIGN_DOWNLOADS` and
+`S3_PRESIGN_ENDPOINT_URL` in `env.config`, `env.secrets` and `openrag.extraEnv`.
+It can't read the Secret `env.existingSecret` names, whose values win over the
+ConfigMap's: remove these keys from it before you set `uploadStore`. With
+`UPLOAD_STORE: fs` left there, `type: s3` would leave the Ray pods on the
+filesystem without the volume that holds the files.
+The tuning settings (`S3_MAX_POOL_CONNECTIONS`, `S3_TEMP_DIR`, timeouts, part
+size, `S3_PRESIGN_TTL_SECONDS`) go in `env.config`; they are described with the
+bucket's permissions and lifecycle rules in
+[Upload Store](/openrag/documentation/env_vars/#upload-store).
+
+The access key pair comes from the Secret `existingSecret` names, which the chart
+reads and doesn't create: its two keys are set as `AWS_ACCESS_KEY_ID` and
+`AWS_SECRET_ACCESS_KEY` on the `openrag` and Ray containers.
+
+```bash
+kubectl create secret generic openrag-uploads-s3 -n <release namespace> \
+  --from-literal=AWS_ACCESS_KEY_ID=<access key> \
+  --from-literal=AWS_SECRET_ACCESS_KEY=<secret key>
+```
+
+Name other keys with `accessKeyIdKey` and `secretAccessKeyKey`. Without
+`existingSecret`, the pods read the pair from the env Secret, or authenticate with
+their workload identity (IRSA, Workload Identity). `env.secrets` fills that Secret
+only with the default provider (`values`): with `externalSecret`,
+`vaultStaticSecret` or `env.existingSecret`, put both keys in the Secret they
+provide, as `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. With
+`existingSecret` set, the chart refuses the pair in `env.secrets` and
+`openrag.extraEnv`, whose copy would be ignored, and `AWS_SECRET_ACCESS_KEY` in
+`env.config` in any case. With `ray.enabled`, it refuses the pair in
+`openrag.extraEnv` with or without `existingSecret`: the Ray pods don't get it, and
+their workers read the uploads from the bucket. The pods don't restart when the
+Secret changes: restart them after a rotation, as for `env.existingSecret`.
+
+With `type: fs` and `bucket` set, the pods get the bucket's settings and
+credentials but keep using the volume: that is the state the
+[migration](/openrag/documentation/upgrading/#moving-uploaded-files-to-a-bucket)
+runs in, from an `openrag` pod, before the switch.
+
+Files being parsed are copied out of the bucket into each process's temporary
+directory (`S3_TEMP_DIR`, the system's by default), in the `openrag` pods and the
+Ray pods alike: count the largest accepted upload times the files parsed at once
+in each pod's ephemeral storage. The API also spools request bodies, to the
+system's temporary directory (`TMPDIR`) whatever `S3_TEMP_DIR` says: size both when
+they are on different volumes.
+
+### Volumes
+
+| Volume | `uploadStore.type: fs` | `uploadStore.type: s3` |
+|---|---|---|
+| `data` (`/app/data`) | `openrag` pods and every Ray pod | `openrag` pods only, while `uploadStore.s3.mountDataVolume` is `true` (the default) |
+| `model-weights`, `venv` | `openrag` pods and every Ray pod | the same |
+
+With `s3`, nothing in a pod reads `DATA_DIR` but the store, which only uses the
+path to map the files older rows record to their keys, without reading the disk.
+The `openrag` pods keep the volume because the migration reads the files from it
+and a rollback to `fs` serves them again. Once both are behind you, set
+`uploadStore.s3.mountDataVolume: false`: no pod mounts it any more. The claim
+itself stays (`helm.sh/resource-policy: keep`); delete it by hand when you no
+longer need the files.
+
+Each of the three volumes takes its own access mode under
+`persistence.volumes.<name>.accessMode` (`modelWeights`, `data`, `venv`), and
+`persistence.accessMode` stays the default of the ones that don't set it. With
+`s3` and one `openrag` pod, `data` can be `ReadWriteOnce` (the chart refuses it
+with more replicas while they mount the volume):
+
+```yaml
+persistence:
+  accessMode: ReadWriteMany
+  volumes:
+    data: { size: 20Gi, accessMode: ReadWriteOnce }
+```
+
+Only one node at a time can mount such a volume, so an upgrade stops the `openrag`
+pod before it starts the new one, and the API is down in between. With
+`ray.enabled: true`, keep `ReadWriteMany` to avoid that, or set
+`mountDataVolume: false` once the migration is done. With the embedded Ray (the
+default), an upgrade stops the pod first whatever the volume.
+Keep `ReadWriteMany` too while you may go back to `type: fs` with Ray pods on other
+nodes: they mount the volume again.
+
+Kubernetes doesn't change a bound claim's access mode: on a release whose claim
+already exists, setting another one fails the upgrade until that claim is
+deleted and created again, with its content copied first.
 
 ## Notes
 

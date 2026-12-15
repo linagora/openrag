@@ -1876,7 +1876,6 @@ class _RecordingWorker:
         self.released: list[dict] = []
         self.renewals: list[dict] = []
         self.renewal_stopped = False
-        self.holds_fence = True
 
     async def process_file(self, **kwargs) -> dict:
         self.calls += 1
@@ -1898,9 +1897,6 @@ class _RecordingWorker:
             await asyncio.Event().wait()
         finally:
             self.renewal_stopped = True
-
-    async def holds_file_fence(self, **_kwargs) -> bool:
-        return self.holds_fence
 
 
 def _AsyncReturn(value):
@@ -2099,8 +2095,8 @@ async def test_actor_does_not_fail_a_file_a_delete_took_during_its_attachment(tm
     path = tmp_path / "doc.txt"
     path.write_bytes(b"x")
     worker = _RecordingWorker()
-    worker.holds_fence = False
     actor = _bare_worker_actor(save_uploaded_files=True, worker=worker)
+    actor._catalog_store.file_fence_repo = SimpleNamespace(get=AsyncMock(return_value=None))
     actor._catalog_store.workspace_repo.add_files_to_workspace = AsyncMock(return_value=["f"])
     actor._catalog_store.document_repo.mark_file_independently_indexed = AsyncMock(return_value=False)
 
@@ -3834,3 +3830,48 @@ async def test_preflight_failure_frees_the_file_before_reporting_it(tmp_path, mo
 
     assert events[:2] == ["released", "reported"]
     assert worker.released == [{"partition": "p", "file_id": "f", "holder_id": "t"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("holder", "expected"), [("t", True), ("delete-1", False), (None, False)])
+async def test_holds_file_fence_compares_the_current_holder(holder, expected) -> None:
+    current = None if holder is None else SimpleNamespace(holder_id=holder)
+    fences = SimpleNamespace(get=AsyncMock(return_value=current))
+    from services.workers.indexer_pool import IndexingRuntime
+
+    worker = IndexingRuntime.__new__(IndexingRuntime)
+    worker._catalog_store = SimpleNamespace(file_fence_repo=fences)
+
+    assert await worker.holds_file_fence(partition="p", file_id="f1", holder_id="t") is expected
+
+
+@pytest.mark.asyncio
+async def test_holds_file_fence_without_fences_is_always_true() -> None:
+    from services.workers.indexer_pool import IndexingRuntime
+
+    worker = IndexingRuntime.__new__(IndexingRuntime)
+
+    assert await worker.holds_file_fence(partition="p", file_id="f1", holder_id=None) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("holder", ["job", "delete"])
+async def test_queue_workspace_failure_checks_the_catalog_fence_without_an_actor(holder):
+    from services.workers.indexer_pool import IndexingRuntime
+
+    runtime = IndexingRuntime.__new__(IndexingRuntime)
+    runtime._logger = MagicMock()
+    runtime._catalog_store = SimpleNamespace(
+        workspace_repo=SimpleNamespace(add_files_to_workspace=AsyncMock(return_value=["f"])),
+        document_repo=SimpleNamespace(mark_file_independently_indexed=AsyncMock(return_value=False)),
+        file_fence_repo=SimpleNamespace(get=AsyncMock(return_value=SimpleNamespace(holder_id=holder))),
+    )
+    attach = runtime.attach_to_workspaces(
+        task_id="job", partition="p", file_id="f", workspace_ids=["ws"], fence_holder_id="job"
+    )
+    if holder == "job":
+        with pytest.raises(RuntimeError, match="Cannot protect indexed file"):
+            await attach
+    else:
+        await attach
+        runtime._logger.bind.return_value.info.assert_called_once()

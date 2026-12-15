@@ -134,6 +134,7 @@ These settings apply when `DoclingLoader` is selected (`PDFLOADER=DoclingLoader`
 | `DOCLING_POOL_SIZE` | `int` | 1 | Number of Docling worker actors in the Ray pool |
 | `DOCLING_MAX_TASKS_PER_WORKER` | `int` | 2 | Maximum number of PDFs processed concurrently per Docling worker |
 | `DOCLING_NUM_GPUS` | `float` | 0.01 | Fraction of a GPU reserved per Docling worker in Ray's resource accounting |
+| `DOCLING_DOCUMENT_TIMEOUT_RATIO` | `float` | 0.9 | Share of the shorter of `docling_timeout` and `parse_timeout` after which Docling stops a conversion itself. The rest is headroom, so that it normally stops, and frees its GPU, before those two timeouts give up on the file. Docling checks the limit only between batches of pages: a conversion can run one batch past it, and a page stuck in a model call is not interrupted. The file then fails with a timeout error rather than being indexed from the pages done so far. Must be above 0 and below 1. |
 
 ##### OpenAI-Compatible OCR Loader Configuration
 
@@ -378,6 +379,8 @@ Where uploaded files are kept: on the filesystem under `DATA_DIR` (the default),
 | `S3_PRESIGN_ENDPOINT_URL` | `str` | `S3_ENDPOINT_URL` | The endpoint signed URLs name, when browsers reach the store at another address than the API (`https://files.example.com` for `http://silo:9000`). |
 
 The credentials need `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:ListBucket` (the orphan script lists the bucket, and a missing object is told apart from a forbidden one), `s3:AbortMultipartUpload` (a failed upload removes its parts) and, for a copy, `s3:GetObject` on the source. Set two lifecycle rules on the bucket: abort incomplete multipart uploads after a day (an upload whose process died before it could abort leaves parts that are billed and never listed), and expire `tmp/` after a few days as a safety net. Don't expire `uploads/`: with `SAVE_UPLOADED_FILES=false` a queued job reads its upload there until it settles, however long the workers are down; `scripts/find_orphan_originals.py` lists the ones no file references.
+
+On Docker Compose, `infra/compose/s3.docker-compose.yaml` sets these, with a bucket on the stack's own SILO by default; on Kubernetes, the chart's `uploadStore` values set `UPLOAD_STORE`, the bucket, the endpoint, the region, the addressing style and the signed URLs ([Uploaded files in a bucket](/openrag/documentation/kubernetes/#uploaded-files-in-a-bucket)), and the other `S3_*` variables of the table (pool, timeouts, attempts, part size, `S3_TEMP_DIR`, `S3_PRESIGN_TTL_SECONDS`) go in `env.config`. An install that already holds files copies them into the bucket with `scripts/migrate_uploads_to_s3.py` before it switches ([upgrade notes](/openrag/documentation/upgrading/#moving-uploaded-files-to-a-bucket)). Back up the bucket with the store's own tools (versioning, replication, `mc mirror`).
 
 ### Compose Storage Volumes
 

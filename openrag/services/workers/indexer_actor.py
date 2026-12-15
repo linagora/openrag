@@ -33,7 +33,7 @@ from services.workers.pipeline_builder import (
 from services.workers.stage_event_writer import StageEventWriter
 from services.workers.stage_tracker import StageTracker
 from services.workers.stages._common import run_with_optional_timeout
-from services.workers.stages.store import INDEXING_TASK_ID_METADATA_KEY
+from services.workers.stages.store import INDEXING_TASK_ID_METADATA_KEY, remove_attempt_vectors
 
 if TYPE_CHECKING:
     from core.ports.object_store import ObjectStore
@@ -149,13 +149,6 @@ class IndexerWorker:
             if not renewed:
                 return
 
-    async def holds_file_fence(self, *, partition: str, file_id: str, holder_id: str | None) -> bool:
-        """Whether this task still holds the file's fence; always True without fences."""
-        if self._file_fence_repo is None or not holder_id or not file_id:
-            return True
-        fence = await self._file_fence_repo.get(partition=partition, file_id=file_id)
-        return fence is not None and fence.holder_id == holder_id
-
     async def close_stage_writer(self) -> None:
         if self._stage_writer is not None:
             await self._stage_writer.close()
@@ -209,6 +202,8 @@ class IndexerWorker:
         on_failure_report: Callable[[], None] | None = None,
         fence_holder_id: str | None = None,
         before_success: Callable[[], Awaitable[None]] | None = None,
+        attempt: int | None = None,
+        lease_owner: str | None = None,
     ) -> dict[str, Any]:
         """Run one file through the indexing pipeline.
 
@@ -231,12 +226,32 @@ class IndexerWorker:
         is still held, so the fence is released, the task completed and the
         callback sent only once the file is fully written. If it raises, the
         run fails like any other.
+
+        *attempt* and *lease_owner* are a queue attempt's fencing token, from
+        its claim. The task state receives them, the chunks and the stage
+        events carry the attempt, the catalog commit is refused unless the
+        attempt still holds its job, and a failed run removes only this
+        attempt's chunks. The worker doesn't release the file's fence itself
+        then: every attempt of a job holds it under the job's id, so a stale
+        attempt would release its successor's, and a retried job keeps it.
+        Settling or failing the attempt releases it, under the token, in the
+        same transaction, still before the callback.
         """
+        if attempt is not None or lease_owner is not None:
+            if attempt is None or attempt < 1 or not lease_owner or not fence_holder_id or fence_holder_id != task_id:
+                raise ValueError(
+                    "A queue attempt needs a positive attempt, a lease owner and its job id as fence holder"
+                )
         file_id = metadata.get("file_id", "")
         if callback_metadata is None:
             callback_metadata = metadata
         task = TaskRef(
-            task_id=task_id, partition=partition, file_id=metadata.get("file_id"), user_id=(user or {}).get("id")
+            task_id=task_id,
+            partition=partition,
+            file_id=metadata.get("file_id"),
+            user_id=(user or {}).get("id"),
+            attempt=attempt,
+            lease_owner=lease_owner,
         )
         log = logger.bind(file_id=file_id, partition=partition, task_id=task_id)
         row: dict[str, Any] | None = None
@@ -266,6 +281,8 @@ class IndexerWorker:
                 raise _TaskCancelledBeforeStart
             stage_tracker = StageTracker(
                 task_id,
+                # Each run of a queue job writes its own stage history.
+                attempt=attempt if attempt is not None else 1,
                 deliver=self._stage_writer.publish if self._stage_writer is not None else None,
             )
             if self._stage_writer is not None:
@@ -287,6 +304,8 @@ class IndexerWorker:
                 "indexation_config": indexation_config,
                 "embedder_name": embedder_name,
             }
+            if attempt is not None:
+                row["attempt"] = attempt
             # DB-resolved enrichment prompts (contextualizer/topic-tagger/caption)
             # for this partition; each stage prefers its row value over the
             # process-wide disk default. Absent keys leave the disk fallback.
@@ -326,6 +345,8 @@ class IndexerWorker:
                     embedder_fingerprint=row.get("embedder_fingerprint"),
                     degraded_stages=degraded_stages,
                     fence_holder_id=fence_holder_id,
+                    queue_attempt=attempt,
+                    queue_owner=lease_owner,
                 )
                 if not wrote_catalog:
                     raise RuntimeError("Catalog row was not written after vector indexing")
@@ -349,11 +370,12 @@ class IndexerWorker:
                 )
             if before_success is not None:
                 await before_success()
-            await self.release_file_fence(partition=partition, file_id=file_id, holder_id=fence_holder_id)
+            if attempt is None:
+                await self.release_file_fence(partition=partition, file_id=file_id, holder_id=fence_holder_id)
             finish_stage_tracker_once()
             completion_outcome = await self._task_state.complete(task, degraded_stages)
             if completion_outcome == "cancelled":
-                log.info("Task was cancelled after the catalog commit; suppressing terminal callback")
+                log.info("Task was cancelled or lost its lease after the catalog commit; suppressing terminal callback")
                 return {
                     "stored_count": row.get("stored_count", 0),
                     "stage": row.get("stage", ""),
@@ -381,8 +403,10 @@ class IndexerWorker:
                         metadata=metadata,
                         partition=partition,
                         task_id=task_id,
+                        attempt=attempt,
                     )
-                await self.release_file_fence(partition=partition, file_id=file_id, holder_id=fence_holder_id)
+                if attempt is None:
+                    await self.release_file_fence(partition=partition, file_id=file_id, holder_id=fence_holder_id)
                 tb = traceback.format_exc()
                 if on_failure_report is not None:
                     on_failure_report()
@@ -498,6 +522,8 @@ async def _write_catalog_record(
     embedder_fingerprint: dict[str, str | None] | None = None,
     degraded_stages: list[str] | None = None,
     fence_holder_id: str | None = None,
+    queue_attempt: int | None = None,
+    queue_owner: str | None = None,
 ) -> bool:
     """Record an indexed file in the catalog, which is what makes it visible.
 
@@ -508,6 +534,10 @@ async def _write_catalog_record(
     A new file consumes the file slot reserved under ``task_id``: a
     quota-capped upload runs under its reservation's id (#664). Any other task
     holds no slot, and the insert counts the file instead.
+
+    ``queue_attempt`` and ``queue_owner``, a queue attempt's fencing token:
+    the commit is refused unless that attempt still holds its job, and it
+    records the job as the file's ``indexed_by_job``.
     """
     file_id = metadata.get("file_id", "")
     file_metadata = {key: value for key, value in metadata.items() if key != "page"}
@@ -517,6 +547,9 @@ async def _write_catalog_record(
         config_kwargs["embedder_fingerprint"] = embedder_fingerprint
     if fence_holder_id is not None:
         config_kwargs["fence_holder_id"] = fence_holder_id
+    if queue_attempt is not None or queue_owner is not None:
+        config_kwargs["queue_attempt"] = queue_attempt
+        config_kwargs["queue_owner"] = queue_owner
     if replace:
         return await doc_repo.update_file_in_partition(
             file_id=file_id,
@@ -555,19 +588,26 @@ async def _cleanup_indexed_vectors(
     metadata: dict[str, Any],
     partition: str,
     task_id: str,
+    attempt: int | None = None,
 ) -> None:
+    """Remove the chunks this run stored; a queue attempt's only, never another attempt's."""
     file_id = metadata.get("file_id")
     if vector_store is None or not file_id or not task_id:
         return
     try:
         if await vector_store.collection_exists(collection):
-            await vector_store.delete_by_filter(
-                {
-                    "partition": partition,
-                    "file_id": file_id,
-                    INDEXING_TASK_ID_METADATA_KEY: str(task_id),
-                }
-            )
+            if attempt is not None:
+                await remove_attempt_vectors(
+                    vector_store, partition=partition, file_id=file_id, job_id=task_id, attempt=attempt
+                )
+            else:
+                await vector_store.delete_by_filter(
+                    {
+                        "partition": partition,
+                        "file_id": file_id,
+                        INDEXING_TASK_ID_METADATA_KEY: str(task_id),
+                    }
+                )
     except Exception:
         # Preserve the original indexing failure. A later file delete still runs
         # the broader partition/file cleanup path if this best-effort sweep fails.
