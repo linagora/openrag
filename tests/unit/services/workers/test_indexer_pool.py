@@ -3966,3 +3966,27 @@ async def test_a_ray_attachment_sends_no_queue_token():
     )
 
     add.assert_awaited_once_with("p", "ws", ["f"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("inserted", [True, False], ids=["finalize", "protect"])
+async def test_a_queue_attachment_writes_the_files_ownership_under_its_token(inserted):
+    """The ownership write after the inserts carries the attempt's token too (#1614 review)."""
+    from services.workers.indexer_pool import IndexingRuntime
+
+    runtime = IndexingRuntime.__new__(IndexingRuntime)
+    runtime._logger = MagicMock()
+    finalize, mark = AsyncMock(return_value=True), AsyncMock(return_value=True)
+    runtime._catalog_store = SimpleNamespace(
+        workspace_repo=SimpleNamespace(add_files_to_workspace=AsyncMock(return_value=[] if inserted else ["f"])),
+        document_repo=SimpleNamespace(finalize_file_workspace_ownership=finalize, mark_file_independently_indexed=mark),
+    )
+
+    await runtime.attach_to_workspaces(
+        task_id="job", partition="p", file_id="f", workspace_ids=["ws"], fence_holder_id="job", queue_attempt=(3, "me")
+    )
+
+    if inserted:
+        finalize.assert_awaited_once_with("f", "p", ["ws"], queue_attempt=("job", 3, "me"))
+    else:
+        mark.assert_awaited_once_with("f", "p", queue_attempt=("job", 3, "me"))

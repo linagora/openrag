@@ -657,11 +657,11 @@ class IndexingRuntime:
         from core.utils.exceptions import FileFenceLostError
 
         token = (task_id, *queue_attempt) if queue_attempt is not None else None
+        # Every write of the attachment carries it: the inserts, then the file's ownership either way.
+        guarded = {"queue_attempt": token} if token is not None else {}
         results = await asyncio.gather(
             *(
-                self._catalog_store.workspace_repo.add_files_to_workspace(
-                    partition, workspace_id, [file_id], **({"queue_attempt": token} if token is not None else {})
-                )
+                self._catalog_store.workspace_repo.add_files_to_workspace(partition, workspace_id, [file_id], **guarded)
                 for workspace_id in workspace_ids
             ),
             return_exceptions=True,
@@ -678,9 +678,13 @@ class IndexingRuntime:
             if isinstance(result, Exception) or result
         ]
         if not failures:
-            await self._catalog_store.document_repo.finalize_file_workspace_ownership(file_id, partition, workspace_ids)
+            await self._catalog_store.document_repo.finalize_file_workspace_ownership(
+                file_id, partition, workspace_ids, **guarded
+            )
             return
-        protected = await self._catalog_store.document_repo.mark_file_independently_indexed(file_id, partition)
+        protected = await self._catalog_store.document_repo.mark_file_independently_indexed(
+            file_id, partition, **guarded
+        )
         if not protected and not await self.holds_file_fence(
             partition=partition, file_id=file_id, holder_id=fence_holder_id
         ):

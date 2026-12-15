@@ -1788,3 +1788,43 @@ async def test_a_delete_holding_the_fence_refuses_the_attachment(postgres_store,
         )
 
     assert await postgres_store.workspace_repo.list_workspace_files(PARTITION, "ws") == []
+
+
+async def _independently_indexed(store, file_id: str) -> bool:
+    return await store.pool.fetchval(
+        "SELECT independently_indexed FROM files WHERE file_id = $1 AND partition_name = $2", file_id, PARTITION
+    )
+
+
+async def test_an_attempt_that_lost_its_job_cannot_change_the_files_ownership(postgres_store, submission):
+    """CodeRabbit on #1614: attempt A finishes its workspace inserts and stalls; B takes the job, an insert of B's
+    fails and B protects the file (independently indexed); A resumes. Neither of A's ownership writes may land: its
+    finalize would clear B's protection, its own protection would undo B's finalize."""
+    from core.models.workspace import Workspace
+    from core.utils.exceptions import FileFenceLostError
+
+    job = await _enqueue(postgres_store, submission)
+    [first] = await _claim(postgres_store)
+    assert await _commit(postgres_store, first)
+    await postgres_store.workspace_repo.create_workspace(Workspace(workspace_id="ws", partition=PARTITION))
+    await _expire(postgres_store, job.id)
+    await _sweep(postgres_store)
+    await _make_due(postgres_store, job.id)
+    [second] = await _claim(postgres_store, owner="worker-b")
+    live = (job.id, second.attempt, second.lease_owner)
+    stale = (job.id, first.attempt, first.lease_owner)
+    assert (
+        await postgres_store.workspace_repo.add_files_to_workspace(PARTITION, "ws", [job.file_id], queue_attempt=live)
+        == []
+    )
+    documents = postgres_store.document_repo
+
+    assert await documents.mark_file_independently_indexed(job.file_id, PARTITION, queue_attempt=live)
+    with pytest.raises(FileFenceLostError):
+        await documents.finalize_file_workspace_ownership(job.file_id, PARTITION, ["ws"], queue_attempt=stale)
+    assert await _independently_indexed(postgres_store, job.file_id) is True
+
+    assert await documents.finalize_file_workspace_ownership(job.file_id, PARTITION, ["ws"], queue_attempt=live)
+    with pytest.raises(FileFenceLostError):
+        await documents.mark_file_independently_indexed(job.file_id, PARTITION, queue_attempt=stale)
+    assert await _independently_indexed(postgres_store, job.file_id) is False

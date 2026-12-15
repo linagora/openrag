@@ -121,6 +121,23 @@ async def _require_file_fence(conn: asyncpg.Connection, partition: str, file_id:
         raise FileFenceLostError(file_id, partition)
 
 
+async def _require_queue_attempt_after_commit(
+    conn: asyncpg.Connection, partition: str, file_id: str, queue_attempt: tuple[str, int, str] | None
+) -> None:
+    """For a queue attempt's write that follows its commit (the workspace attachment and the file's ownership).
+
+    ``queue_attempt`` is ``(job_id, attempt, lease_owner)``; ``None`` (the
+    Ray path) checks nothing. The file's fence, then the job's token, as the
+    commit takes them, without the cancel check: a cancel after the commit is
+    a no-op (I6). An attempt that lost the job gets ``FileFenceLostError``.
+    """
+    if queue_attempt is None:
+        return
+    job_id, attempt, owner = queue_attempt
+    await _require_file_fence(conn, partition, file_id, job_id)
+    await _require_live_queue_attempt(conn, partition, file_id, job_id, attempt, owner, after_commit=True)
+
+
 async def _require_live_queue_attempt(
     conn: asyncpg.Connection,
     partition: str,
@@ -1011,28 +1028,47 @@ class PgDocumentRepository(DocumentRepository):
             partition,
         )
 
-    async def mark_file_independently_indexed(self, file_id: str, partition: str) -> bool:
-        """Protect an indexed file when requested workspace attachment fails."""
-        result = await self.pool.execute(
-            """
-            UPDATE files
-            SET independently_indexed = TRUE,
-                workspace_cleanup_state = 'NONE',
-                workspace_cleanup_claimed = FALSE,
-                workspace_cleanup_claimed_at = NULL
-            WHERE file_id = $1 AND partition_name = $2
-              AND workspace_cleanup_state IN ('NONE', 'CLAIMED')
-            """,
-            file_id,
-            partition,
-        )
+    async def mark_file_independently_indexed(
+        self, file_id: str, partition: str, *, queue_attempt: tuple[str, int, str] | None = None
+    ) -> bool:
+        """Protect an indexed file when requested workspace attachment fails.
+
+        ``queue_attempt`` (``(job_id, attempt, lease_owner)``): refused with
+        ``FileFenceLostError``, changing nothing, unless that attempt still
+        holds the file's fence and the job's token, in this transaction.
+        """
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                await _require_queue_attempt_after_commit(conn, partition, file_id, queue_attempt)
+                result = await conn.execute(
+                    """
+                    UPDATE files
+                    SET independently_indexed = TRUE,
+                        workspace_cleanup_state = 'NONE',
+                        workspace_cleanup_claimed = FALSE,
+                        workspace_cleanup_claimed_at = NULL
+                    WHERE file_id = $1 AND partition_name = $2
+                      AND workspace_cleanup_state IN ('NONE', 'CLAIMED')
+                    """,
+                    file_id,
+                    partition,
+                )
         return int(result.split()[-1]) > 0
 
-    async def finalize_file_workspace_ownership(self, file_id: str, partition: str, workspace_ids: list[str]) -> bool:
+    async def finalize_file_workspace_ownership(
+        self,
+        file_id: str,
+        partition: str,
+        workspace_ids: list[str],
+        *,
+        queue_attempt: tuple[str, int, str] | None = None,
+    ) -> bool:
+        """``queue_attempt``: as :meth:`mark_file_independently_indexed`."""
         if not workspace_ids:
             return False
         async with self.pool.acquire() as conn:
             async with conn.transaction():
+                await _require_queue_attempt_after_commit(conn, partition, file_id, queue_attempt)
                 # Serialize with workspace deletion, then use a fresh snapshot
                 # to recheck membership after waiting for the file row lock.
                 await conn.fetchrow(

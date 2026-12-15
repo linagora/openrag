@@ -158,13 +158,30 @@ class DocumentRepository(ABC):
         ...
 
     @abstractmethod
-    async def mark_file_independently_indexed(self, file_id: str, partition: str) -> bool:
-        """Protect a file from workspace-owned cleanup."""
+    async def mark_file_independently_indexed(
+        self, file_id: str, partition: str, *, queue_attempt: tuple[str, int, str] | None = None
+    ) -> bool:
+        """Protect a file from workspace-owned cleanup.
+
+        ``queue_attempt`` is ``(job_id, attempt, lease_owner)`` for a queue
+        worker: refused with ``FileFenceLostError``, changing nothing, unless
+        that attempt still holds the file's fence and the job.
+        """
         ...
 
     @abstractmethod
-    async def finalize_file_workspace_ownership(self, file_id: str, partition: str, workspace_ids: list[str]) -> bool:
-        """Transfer a new upload to its workspaces only if all attachments remain."""
+    async def finalize_file_workspace_ownership(
+        self,
+        file_id: str,
+        partition: str,
+        workspace_ids: list[str],
+        *,
+        queue_attempt: tuple[str, int, str] | None = None,
+    ) -> bool:
+        """Transfer a new upload to its workspaces only if all attachments remain.
+
+        ``queue_attempt``: as :meth:`mark_file_independently_indexed`.
+        """
         ...
 
     @abstractmethod

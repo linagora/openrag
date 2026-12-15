@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING
 
 from core.models.workspace import Workspace
 from core.ports.workspace_repo import WorkspaceRepository
-from services.persistence.document_repo import _require_file_fence, _require_live_queue_attempt
+from services.persistence.document_repo import _require_queue_attempt_after_commit
 from services.persistence.file_count import decrement_file_counts
 
 CLEANUP_NONE = "NONE"
@@ -298,13 +298,8 @@ class PgWorkspaceRepository(WorkspaceRepository):
             return []
         async with self.pool.acquire() as conn:
             async with conn.transaction():
-                if queue_attempt is not None:
-                    job_id, attempt, owner = queue_attempt
-                    for file_id in sorted(file_ids):
-                        await _require_file_fence(conn, partition, file_id, job_id)
-                    await _require_live_queue_attempt(
-                        conn, partition, file_ids[0], job_id, attempt, owner, after_commit=True
-                    )
+                for file_id in sorted(file_ids) if queue_attempt is not None else ():
+                    await _require_queue_attempt_after_commit(conn, partition, file_id, queue_attempt)
                 # Lock the workspace row before the file rows: ``delete_workspace``
                 # takes them in that order, and the ``workspace_files`` insert
                 # below would otherwise grab a KEY SHARE on the workspace only
