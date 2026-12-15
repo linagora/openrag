@@ -640,9 +640,9 @@ class VDBDeleteError(VDBError):
 class VDBDeleteUnavailableError(VDBDeleteError):
     """A Milvus delete that is itself fine, refused or timed out.
 
-    As :class:`VDBUnavailableError` is for a write: the rate limit, pymilvus
-    running out of time retrying, or the server not answering within the call's
-    deadline. A ``VDBDeleteError``, so every handler of a failed delete still
+    As :class:`VDBUnavailableError` is for a write: the rate limit, writes
+    denied for Milvus's quota (``FORCE_DENY``), pymilvus running out of time
+    retrying, or the server not answering within the call's deadline. A ``VDBDeleteError``, so every handler of a failed delete still
     catches it; ``classify_failure`` sees a dependency outage.
     """
 
