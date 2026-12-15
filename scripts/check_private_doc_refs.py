@@ -6,7 +6,9 @@ cites the public issue instead, or says in words what it means.
 
 The files in KNOWN_REFERENCES cited them before this check, each with how many
 times. The list only shrinks: a file citing more than its entry fails, and so
-does one citing fewer, until its entry is lowered or removed.
+does one citing fewer, until its entry is lowered or removed. The check reads
+the list as the change leaves it, so a raised or an added entry passes it:
+review refuses that.
 """
 
 from __future__ import annotations
