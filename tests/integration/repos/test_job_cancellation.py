@@ -2156,6 +2156,29 @@ async def test_the_sweepers_repairs_end_jobs_while_a_commit_names_their_user(pos
     assert await _reservations(postgres_store, submission.user_id) == 0
 
 
+@pytest.mark.parametrize("end", ["settle", "fail", "give_back"])
+async def test_a_jobs_end_does_not_wait_for_a_commit_naming_its_user(postgres_store, submission, end):
+    """A job's end locks its users ``FOR NO KEY UPDATE``: it still waits for an account delete, but not for a
+    foreign-key check on the user, such as another file's commit naming it, held until that commit ends."""
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    ends = {
+        "settle": lambda: postgres_store.job_repo.settle_job(
+            job_id=job.id, attempt=running.attempt, owner="worker-a", status=DocumentStatus.CANCELLED
+        ),
+        "fail": lambda: _fail(postgres_store, running, ValueError("broken file")),
+        "give_back": lambda: postgres_store.job_repo.give_back_job(
+            job_id=job.id, attempt=running.attempt, owner="worker-a"
+        ),
+    }
+
+    async with postgres_store.pool.acquire() as commit, commit.transaction():
+        await commit.execute("SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE", submission.user_id)
+        await asyncio.wait_for(ends[end](), timeout=5)
+
+    assert (await _row(postgres_store, job.id))["status"] != "SERIALIZING"
+
+
 async def test_the_leftover_sweep_moves_past_a_busy_hold(postgres_store, submission):
     """A finished job whose file is busy must not hold back the next one's leftover holds, round after round."""
     busy = await _enqueue(postgres_store, submission, 1)
