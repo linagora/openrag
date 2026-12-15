@@ -490,6 +490,72 @@ async def test_a_conversion_waiting_for_its_page_count_ends_as_closed_at_close(t
     assert counted == [stalled.path]
 
 
+async def _signal_close(engine: LocalPdfEngine) -> asyncio.Task:
+    """Start closing *engine*: on return the closure is signalled, and no conversion has resumed since."""
+    closing = asyncio.ensure_future(engine.close(grace=0))
+    await asyncio.sleep(0)
+    assert engine._closed
+    return closing
+
+
+async def test_a_queued_count_freed_before_its_conversion_resumes_never_reads_the_file(tmp_path):
+    gate = threading.Event()
+    counted: list[str] = []
+
+    def count(file_path: str) -> int:
+        counted.append(file_path)
+        if "stalled" in file_path:
+            gate.wait(30)
+        return _page_count(file_path)
+
+    engine = LocalPdfEngine(_Backend(slots=1), page_count=count)
+    stalled = _Pdf(tmp_path, "stalled")
+    queued = _Pdf(tmp_path, "queued")
+    try:
+        first = asyncio.create_task(engine.convert(stalled.path))
+        await _until(lambda: counted)
+        second = asyncio.create_task(engine.convert(queued.path))
+        await asyncio.sleep(0.2)
+        closing = await _signal_close(engine)
+        # The thread frees up while the loop is held: the queued count reaches
+        # it before its conversion can cancel it.
+        gate.set()
+        time.sleep(0.3)
+        await asyncio.wait_for(closing, timeout=5)
+        for task in (first, second):
+            with pytest.raises(PdfEngineClosed):
+                await asyncio.wait_for(task, timeout=5)
+    finally:
+        gate.set()
+    assert counted == [stalled.path]
+
+
+async def test_a_count_that_fails_after_close_ends_its_conversion_as_closed(tmp_path):
+    gate = threading.Event()
+    failed = threading.Event()
+
+    def count(file_path: str) -> int:
+        try:
+            gate.wait(30)
+            raise ValueError("not a PDF")
+        finally:
+            failed.set()
+
+    engine = LocalPdfEngine(_Backend(slots=1), page_count=count)
+    try:
+        conversion = asyncio.create_task(engine.convert(_Pdf(tmp_path, "broken").path))
+        await asyncio.sleep(0.2)
+        closing = await _signal_close(engine)
+        # Both are done by the time the conversion resumes.
+        gate.set()
+        assert failed.wait(5)
+        await asyncio.wait_for(closing, timeout=5)
+        with pytest.raises(PdfEngineClosed):
+            await asyncio.wait_for(conversion, timeout=5)
+    finally:
+        gate.set()
+
+
 async def test_a_failed_rebuild_leaves_the_engine_unhealthy_until_one_succeeds(engines, tmp_path, monkeypatch):
     engine = engines(slots=1, child_timeout=2)
     slow = _Pdf(tmp_path, "slow", delay=60)

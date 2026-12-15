@@ -308,7 +308,7 @@ class LocalPdfEngine:
         deadline. A count that has not started is cancelled; one that is
         running ends on its own.
         """
-        count = asyncio.get_running_loop().run_in_executor(self._counting, self._page_count, file_path)
+        count = asyncio.get_running_loop().run_in_executor(self._counting, self._count_if_open, file_path)
         try:
             await asyncio.wait({count, self._closed_signal}, return_when=asyncio.FIRST_COMPLETED)
         except asyncio.CancelledError:
@@ -316,14 +316,23 @@ class LocalPdfEngine:
                 # It ended as the caller was cancelled: nobody reads its outcome.
                 _retrieve_outcome(count)
             raise
-        if not count.done():
-            count.cancel()
+        # Closed, even if the count has also ended since: its outcome is for a
+        # file the engine no longer converts.
+        if self._closed_signal.done():
+            if not count.cancel():
+                _retrieve_outcome(count)
             raise PdfEngineClosed(f"The {self._backend.name} engine was closed during the conversion")
         try:
             return count.result()
         except FileNotFoundError:
             # pdfium names the path, which must not reach the task's error.
             raise FileNotFoundError(f"{Path(file_path).name} does not exist") from None
+
+    def _count_if_open(self, file_path: str) -> int:
+        """On the counting thread: a count that reaches it after close never reads the file."""
+        if self._closed:
+            raise PdfEngineClosed(f"The {self._backend.name} engine was closed during the conversion")
+        return self._page_count(file_path)
 
     async def _process_chunk(
         self,
