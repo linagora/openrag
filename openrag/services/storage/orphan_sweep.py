@@ -39,8 +39,13 @@ from datetime import datetime
 from typing import Any
 
 from core.ports.document_repo import DocumentRepository
+from core.ports.job_repo import JobRepository
+from core.ports.partition_repo import PartitionRepository
+from core.utils.logging import get_logger
 from core.vector_stores import VectorStore
 from services.storage.reconciliation import _files_with_current_generation, _timestamp, validate_scan_options
+
+logger = get_logger()
 
 #: Seconds before a chunk can be swept, and before a dead holder's fence stops
 #: protecting its file. Longer than any fence renewal interval.
@@ -64,6 +69,22 @@ class _Recent(OrderedDict):
         self.move_to_end(key)
         while len(self) > REMEMBERED_FILES:
             self.popitem(last=False)
+
+
+async def partitions_to_sweep(
+    partitions: PartitionRepository, jobs: JobRepository, *, page_size: int = 1000
+) -> AsyncIterator[str]:
+    """Every partition the sweep visits: the live ones, then the deleted ones job rows still name."""
+    for row in await partitions.list_partitions():
+        yield row["partition"]
+    after: str | None = None
+    while True:
+        names = await jobs.list_deleted_partitions(after=after, limit=page_size)
+        for name in names:
+            yield name
+        if len(names) < page_size:
+            return
+        after = names[-1]
 
 
 def _chunk_refs(rows: list[dict[str, Any]]) -> list[dict[str, str]]:
@@ -200,3 +221,68 @@ async def sweep_partition(
             if deleted:
                 yield {"type": "sweep_deleted_chunks", "partition": partition, "deleted_chunks": deleted}
     yield summary
+
+
+class OrphanSweeper:
+    """One round of the orphan sweep over every partition, live or deleted.
+
+    Report-only for now: each partition is swept without deleting, and the
+    round logs what it would remove. Removal is turned on by the setting that
+    comes with the choice of the queue backend, and the queue's sweeper runs
+    the round on its own interval; neither exists yet.
+    """
+
+    def __init__(
+        self,
+        catalog: DocumentRepository,
+        partitions: PartitionRepository,
+        jobs: JobRepository,
+        vectors: VectorStore,
+        collection: str,
+        *,
+        grace_seconds: float = DEFAULT_SWEEP_GRACE_SECONDS,
+        page_size: int = 500,
+    ) -> None:
+        self._catalog = catalog
+        self._partitions = partitions
+        self._jobs = jobs
+        self._vectors = vectors
+        self._collection = collection
+        self._grace_seconds = grace_seconds
+        self._page_size = page_size
+
+    async def run_once(self) -> dict[str, int]:
+        """Sweep every partition in turn; a partition that fails is logged and the round goes on."""
+        totals = {
+            "partitions": 0,
+            "failed_partitions": 0,
+            "orphan_chunks": 0,
+            "replaced_chunks": 0,
+            "provisional_chunks": 0,
+        }
+        names = partitions_to_sweep(self._partitions, self._jobs)
+        async with aclosing(names):
+            async for name in names:
+                totals["partitions"] += 1
+                try:
+                    events = sweep_partition(
+                        self._catalog,
+                        self._vectors,
+                        self._collection,
+                        name,
+                        delete=False,
+                        grace_seconds=self._grace_seconds,
+                        page_size=self._page_size,
+                    )
+                    async with aclosing(events):
+                        async for event in events:
+                            if event["type"] == "sweep_summary":
+                                totals["orphan_chunks"] += event["orphan_chunks"]
+                                totals["replaced_chunks"] += event["replaced_chunks"]
+                                totals["provisional_chunks"] += event["provisional_chunks"]
+                except Exception as exc:  # noqa: BLE001 - the next partitions are still swept
+                    totals["failed_partitions"] += 1
+                    logger.warning("Orphan sweep of a partition failed", partition=name, error_type=type(exc).__name__)
+        if any(totals[key] for key in ("orphan_chunks", "replaced_chunks", "provisional_chunks", "failed_partitions")):
+            logger.info("Orphan sweep would remove chunks; removal is not turned on", **totals)
+        return totals

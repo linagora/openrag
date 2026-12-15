@@ -263,3 +263,101 @@ async def test_rejects_invalid_options(options):
     args = {"partition": "a", "page_size": 2, **options}
     with pytest.raises(ValueError):
         _ = [e async for e in sweep_partition(Catalog(), Vectors([]), "collection", now=NOW, **args)]
+
+
+async def test_the_live_partitions_come_first_then_every_page_of_deleted_ones():
+    from services.storage.orphan_sweep import partitions_to_sweep
+
+    class Partitions:
+        async def list_partitions(self):
+            return [{"partition": "live-1"}, {"partition": "live-2"}]
+
+    class Jobs:
+        def __init__(self):
+            self.calls = []
+
+        async def list_deleted_partitions(self, *, after=None, limit=1000):
+            self.calls.append(after)
+            names = ["gone-1", "gone-2", "gone-3"]
+            start = 0 if after is None else names.index(after) + 1
+            return names[start : start + limit]
+
+    jobs = Jobs()
+
+    names = [name async for name in partitions_to_sweep(Partitions(), jobs, page_size=2)]
+
+    assert names == ["live-1", "live-2", "gone-1", "gone-2", "gone-3"]
+    assert jobs.calls == [None, "gone-2"]
+
+
+class _Partitions:
+    def __init__(self, *names):
+        self.names = names
+
+    async def list_partitions(self):
+        return [{"partition": name} for name in self.names]
+
+
+class _Jobs:
+    def __init__(self, *deleted):
+        self.deleted = list(deleted)
+
+    async def list_deleted_partitions(self, *, after=None, limit=1000):
+        return [] if after else self.deleted[:limit]
+
+
+async def test_a_round_reports_every_live_and_deleted_partition_and_removes_nothing():
+    from services.storage.orphan_sweep import OrphanSweeper
+
+    old = datetime.now(UTC) - timedelta(days=1)
+    catalog = Catalog({"f": (old, False), "copying": (None, False, True)})
+    vectors = Vectors(
+        [
+            row(1, "f", old - timedelta(days=1)),
+            row(2, "f", old),
+            row(3, "orphan", old),
+            row(4, "left", old, partition="gone"),
+            row(5, "copying", old),
+        ]
+    )
+    sweeper = OrphanSweeper(catalog, _Partitions("a"), _Jobs("gone"), vectors, "collection")
+
+    totals = await sweeper.run_once()
+
+    assert totals == {
+        "partitions": 2,
+        "failed_partitions": 0,
+        "orphan_chunks": 2,
+        "replaced_chunks": 1,
+        "provisional_chunks": 1,
+    }
+    assert vectors.deleted == []
+
+
+async def test_a_partition_that_fails_doesnt_stop_the_round():
+    from services.storage.orphan_sweep import OrphanSweeper
+
+    class Flaky(Vectors):
+        async def iter_chunk_metadata(self, collection, *, partition, file_ids=None, batch_size=500):
+            if partition == "broken":
+                raise RuntimeError("milvus down")
+                yield  # pragma: no cover - makes this an async generator
+            async for page in super().iter_chunk_metadata(
+                collection, partition=partition, file_ids=file_ids, batch_size=batch_size
+            ):
+                yield page
+
+    old = datetime.now(UTC) - timedelta(days=1)
+    vectors = Flaky([row(1, "orphan", old)])
+    sweeper = OrphanSweeper(Catalog(), _Partitions("broken", "a"), _Jobs(), vectors, "collection")
+
+    totals = await sweeper.run_once()
+
+    assert totals == {
+        "partitions": 2,
+        "failed_partitions": 1,
+        "orphan_chunks": 1,
+        "replaced_chunks": 0,
+        "provisional_chunks": 0,
+    }
+    assert vectors.deleted == []
