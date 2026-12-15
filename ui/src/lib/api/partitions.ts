@@ -261,6 +261,8 @@ export interface PartitionFile {
 export interface ListPartitionFilesOptions {
   limit?: number;
   degradedStage?: "caption" | "contextualize" | "topic_tag";
+  /** Cancels the download. */
+  signal?: AbortSignal;
 }
 
 export function listPartitionFiles(
@@ -271,7 +273,7 @@ export function listPartitionFiles(
   if (options.limit != null) query.set("limit", String(options.limit));
   if (options.degradedStage) query.set("degraded_stage", options.degradedStage);
   const qs = query.size ? `?${query.toString()}` : "";
-  return request<{ files: PartitionFile[] }>(`${P}/${enc(name)}${qs}`);
+  return request<{ files: PartitionFile[] }>(`${P}/${enc(name)}${qs}`, { signal: options.signal });
 }
 
 // ── Members (partition-centric; adopted by partitions/detail in a later commit) ─
