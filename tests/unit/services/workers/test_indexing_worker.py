@@ -430,11 +430,14 @@ class _Vectors:
         self.error = error
         self.exists = exists
         self.deleted: list[dict[str, Any]] = []
+        #: Every delete sent, refused ones included: a test that forbids a delete reads this.
+        self.attempted: list[dict[str, Any]] = []
 
     async def collection_exists(self, name: str) -> bool:
         return self.exists
 
     async def delete_by_filter(self, filters: dict[str, Any]) -> int:
+        self.attempted.append(filters)
         if self.error is not None:
             raise self.error
         self.deleted.append(filters)
@@ -959,7 +962,7 @@ async def test_a_retry_with_no_collection_yet_removes_nothing_and_goes_on() -> N
     with pytest.raises(stop):  # reached the indexing, past the cleanup
         await worker._run_attempt(_run_of(attempt=2), {}, {"file_id": "f1"}, "/data/x", MagicMock())
 
-    assert calls == ["start", "prepare", "check"] and vectors.deleted == []
+    assert calls == ["start", "prepare", "check"] and vectors.attempted == []
 
 
 @pytest.mark.asyncio
@@ -971,7 +974,7 @@ async def test_a_stopped_run_with_no_collection_yet_still_gives_its_lease_back()
 
     await worker._after_stop(run, MagicMock())
 
-    assert worker._vectors.deleted == []
+    assert worker._vectors.attempted == []
     assert jobs.given_back == [{"job_id": "job-1", "attempt": 2, "owner": "me"}]
 
 
