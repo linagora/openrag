@@ -63,9 +63,7 @@ UPDATE file_fences AS fence
          AND EXISTS (
              SELECT 1 FROM partitions p
               WHERE p.partition = jobs.partition
-                AND CASE WHEN jobs.partition_id IS NULL
-                         THEN p.created_at AT TIME ZONE 'UTC' <= jobs.created_at
-                         ELSE p.id = jobs.partition_id END
+                AND p.id = jobs.partition_id
          )
        ORDER BY created_at, id
        LIMIT 1

@@ -2272,6 +2272,31 @@ async def test_an_orphans_slot_is_not_handed_to_another_orphan(postgres_store, s
     assert await _reservations(postgres_store, user_id) == 0
 
 
+async def test_a_released_slot_is_not_handed_to_a_job_without_a_partition_id(postgres_store, submission):
+    """#1622: a first upload's slot goes to its waiting replace only if that replace belongs to the partition by id.
+    One without an id is an orphan the claim never takes, so the slot is given back, even with the partition's
+    clock behind."""
+    first = await _enqueue(postgres_store, submission)
+    await postgres_store.pool.execute(
+        """
+        INSERT INTO jobs (id, status, partition, file_id, lane, user_id, payload, object_key, created_at)
+        VALUES ('replace-no-id', 'QUEUED', $1, $2, 'cpu', $3, $4, 'uploads/replace-no-id', clock_timestamp())
+        """,
+        PARTITION,
+        first.file_id,
+        submission.user_id,
+        {"replace": True},
+    )
+    await postgres_store.pool.execute(
+        "UPDATE partitions SET created_at = clock_timestamp() - interval '1 hour' WHERE partition = $1", PARTITION
+    )
+    assert await _reservations(postgres_store, submission.user_id) == 1
+
+    assert await postgres_store.job_repo.cancel_job(first.id) == "cancelled"
+
+    assert await _reservations(postgres_store, submission.user_id) == 0
+
+
 async def test_the_upload_cleanup_moves_past_records_whose_key_is_busy(postgres_store):
     """The oldest due record's key is held: it goes back a little, and the next pass takes the record behind it."""
     for job_id, minutes_ago in (("busy", 10), ("free", 5)):
@@ -2470,24 +2495,61 @@ async def test_recreated_partition_with_earlier_clock_cannot_claim_old_job(postg
     assert (await _sweep(postgres_store)).cancelled == 1
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-async def test_sweeper_in_another_time_zone_keeps_live_job(postgres_store, submission, legacy):
+def _session_in(store, time_zone: str):
+    """A pool whose sessions run in ``time_zone``: a worker or a writer configured away from UTC."""
     from contextlib import asynccontextmanager
 
-    class WorkerPool:
+    class Pool:
         @asynccontextmanager
         async def acquire(self):
-            async with postgres_store.pool.acquire() as conn:
-                await conn.execute("SET TIME ZONE 'America/New_York'")
+            async with store.pool.acquire() as conn:
+                await conn.execute(f"SET TIME ZONE '{time_zone}'")
                 yield conn
 
+    return Pool
+
+
+@pytest.mark.parametrize("time_zone", ["UTC", "America/New_York", "Asia/Tokyo"])
+async def test_a_job_keeps_its_partition_whatever_the_sessions_time_zone(postgres_store, submission, time_zone):
+    """#1622: which jobs belong to a partition never depends on a clock. A live job is claimed and not swept from
+    any session's time zone."""
     job = await _enqueue(postgres_store, submission)
-    if legacy:
-        await postgres_store.pool.execute("UPDATE jobs SET partition_id = NULL WHERE id = $1", job.id)
-    worker = PgJobRepository(WorkerPool)
+    worker = PgJobRepository(_session_in(postgres_store, time_zone))
+
     assert (await worker.sweep_queue()).cancelled == 0
     [claimed] = await worker.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
     assert claimed.id == job.id
+
+
+@pytest.mark.parametrize("time_zone", ["UTC", "America/New_York", "Asia/Tokyo"])
+async def test_a_job_without_a_partition_id_is_an_orphan_whatever_the_time_zone(postgres_store, submission, time_zone):
+    """#1622: no queue job is written without its partition's id (only ``enqueue`` writes them, and it always
+    records it), so a job without one is never matched by time, which a session's time zone could shift by hours.
+    It is never claimed, handed the file's fence or a quota slot, and the sweeper cancels it."""
+    orphan = await _enqueue(postgres_store, submission)
+    await postgres_store.pool.execute("UPDATE jobs SET partition_id = NULL WHERE id = $1", orphan.id)
+    worker = PgJobRepository(_session_in(postgres_store, time_zone))
+
+    assert await worker.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90) == []
+    assert (await worker.sweep_queue()).cancelled == 1
+    assert (await _row(postgres_store, orphan.id))["status"] == "CANCELLED"
+
+
+async def test_a_job_without_a_partition_id_takes_no_fence_from_a_new_upload(postgres_store, submission):
+    """#1622: the fence handoff skips it as it skips a deleted partition's job, even with the partition's clock
+    behind."""
+    stale = await _enqueue(postgres_store, submission)
+    await postgres_store.pool.execute("UPDATE jobs SET partition_id = NULL WHERE id = $1", stale.id)
+    # Its fence gone (a crash, a manual cleanup): the next upload's enqueue hands the fence to the file's oldest
+    # queued job of the partition, which this one must not be.
+    await postgres_store.pool.execute("DELETE FROM file_fences WHERE holder_id = $1", stale.id)
+    await postgres_store.pool.execute(
+        "UPDATE partitions SET created_at = clock_timestamp() - interval '1 hour' WHERE partition = $1", PARTITION
+    )
+    fresh = await _enqueue(postgres_store, submission, "new", file_id=stale.file_id)
+
+    assert await _fence_holder(postgres_store, stale.file_id) == fresh.id
+    assert [job.id for job in await _claim(postgres_store)] == [fresh.id]
 
 
 async def test_the_purge_keeps_a_queue_job_that_holds_only_its_slot(postgres_store, submission):
