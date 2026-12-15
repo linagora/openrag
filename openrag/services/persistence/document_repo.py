@@ -1259,6 +1259,13 @@ class PgDocumentRepository(DocumentRepository):
                     if fence_holder_id is not None:
                         await _require_file_fence(conn, partition, file_id, fence_holder_id)
                     if queued:
+                        # The job's users before its row, as the insert commit
+                        # and every other queue write take them: an account
+                        # delete of the file's owner holds that user, nulls the
+                        # file's ``created_by`` and then waits on the job row,
+                        # while this commit, holding the row, would wait on
+                        # the file's row (review of #1560).
+                        await lock_job_users_on(conn, fence_holder_id)
                         await _require_live_queue_attempt(
                             conn, partition, file_id, fence_holder_id, queue_attempt, queue_owner
                         )
