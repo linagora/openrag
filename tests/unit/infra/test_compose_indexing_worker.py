@@ -35,12 +35,17 @@ def test_compose_waits_for_the_grace_then_a_write_in_flight_then_the_cleanup_and
     after its give-back (#1614 review): the budget covers that wait too.
     """
     from core.config.infrastructure import VectorDBConfig
-    from services.workers.indexing_worker import CLEANUP_TIMEOUT_SECONDS, GIVE_BACK_TIMEOUT_SECONDS
+    from services.workers.indexing_worker import (
+        CLEANUP_TIMEOUT_SECONDS,
+        FINISH_TIMEOUT_SECONDS,
+        GIVE_BACK_TIMEOUT_SECONDS,
+    )
 
     worker = _services()["indexing-worker-cpu"]
     command = worker["command"]
     grace = float(command[command.index("--shutdown-grace") + 1])
-    write = VectorDBConfig.model_fields["timeout"].default
+    # A stopped job's write and a reporting job's finish run alongside: the longer one counts.
+    write = max(VectorDBConfig.model_fields["timeout"].default, FINISH_TIMEOUT_SECONDS)
 
     assert worker["stop_grace_period"].endswith("s")
     assert float(worker["stop_grace_period"][:-1]) > grace + write + CLEANUP_TIMEOUT_SECONDS + GIVE_BACK_TIMEOUT_SECONDS

@@ -61,6 +61,11 @@ CLAIM_POLL_MAX_SECONDS = 5.0
 #: stopped job lets finish (``vectordb.timeout``) so it can't land later.
 CLEANUP_TIMEOUT_SECONDS = 10.0
 GIVE_BACK_TIMEOUT_SECONDS = 10.0
+#: On shutdown, how long past the grace a run reporting its outcome may take
+#: to finish it (its settle, callback and upload settlement) before it is
+#: stopped too. It runs alongside a stopped job's write, within Compose's
+#: ``stop_grace_period``.
+FINISH_TIMEOUT_SECONDS = 30.0
 
 #: Opens a job repository on a connection of the caller's thread's event loop,
 #: and returns it with the coroutine that closes it.
@@ -366,15 +371,30 @@ class QueueWorker:
                 waiter.cancel()
 
     async def _drain(self) -> None:
-        """Give the running jobs the grace period, then stop the rest and give them back."""
+        """Give the running jobs the grace period, then stop the rest and give them back.
+
+        A run already reporting its outcome is left to finish it, for at most
+        ``FINISH_TIMEOUT_SECONDS`` more, then stopped too: its writes are
+        token-guarded, and a stalled report must not use up the stop budget.
+        """
         tasks = [run.task for run in self._runs.values() if run.task is not None]
         if not tasks:
             return
         logger.info("Queue worker draining", jobs=len(tasks), grace_seconds=self._grace)
         _, pending = await asyncio.wait(tasks, timeout=self._grace)
+        finishing: list[_Run] = []
         for run in list(self._runs.values()):
-            if run.task in pending and not self._is_reporting(run):
-                self._stop_run(run, "shutdown")
+            if run.task in pending:
+                if self._is_reporting(run):
+                    finishing.append(run)
+                else:
+                    self._stop_run(run, "shutdown")
+        if finishing:
+            _, late = await asyncio.wait([run.task for run in finishing], timeout=FINISH_TIMEOUT_SECONDS)
+            for run in finishing:
+                if run.task in late:
+                    logger.bind(task_id=run.job.id).warning("A job's report outlasted the shutdown; stopping it")
+                    self._stop_run(run, "shutdown")
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
 
@@ -696,15 +716,22 @@ class QueueWorker:
         job = run.job
         if run.ended is None:
             return
+        cancelled: asyncio.CancelledError | None = None
         if run.ended in (DocumentStatus.COMPLETED, DocumentStatus.FAILED):
             try:
                 await send_queue_callback(self._jobs, job.id, self._sender())
+            except asyncio.CancelledError as exc:
+                # Stopped mid-callback (a report that outlasted the shutdown):
+                # the upload is still settled, then the stop goes on.
+                cancelled = exc
             except Exception as exc:  # noqa: BLE001 - the sweeper clears a token left behind
                 log.warning("Could not send a settled queue job's callback", error=str(exc) or type(exc).__name__)
         try:
             await self._runtime.settle_upload(job.object_key, path, succeeded=run.ended == DocumentStatus.COMPLETED)
         except Exception as exc:  # noqa: BLE001 - the job's outcome is already recorded
             log.warning("Could not settle a settled queue job's upload", error=str(exc) or type(exc).__name__)
+        if cancelled is not None:
+            raise cancelled
 
     def _sender(self) -> Any:
         if self._callback_sender is not None:

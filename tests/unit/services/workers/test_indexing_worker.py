@@ -961,6 +961,40 @@ async def test_a_drain_lets_a_run_finish_its_report_and_stops_the_others(reporti
 
 
 @pytest.mark.asyncio
+async def test_a_drain_stops_a_report_that_outlasts_its_finish_window(monkeypatch):
+    """A stalled report (its settle, or its callback's database calls) must not use up the stop budget (#1614 review)."""
+    import services.workers.indexing_worker as indexing_worker
+
+    monkeypatch.setattr(indexing_worker, "FINISH_TIMEOUT_SECONDS", 0.05)
+    worker = _queue_worker(shutdown_grace_seconds=0.01)
+    run = _register(worker, _run_of())
+    run.reporting = True
+    run.task = asyncio.create_task(asyncio.sleep(30))
+
+    await asyncio.wait_for(worker._drain(), timeout=2)
+
+    assert run.stopped_by == "shutdown" and run.task.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_callback_still_settles_the_upload():
+    """Stopped mid-callback, the run settles its upload, then the stop goes on (#1614 review)."""
+
+    class _Cancelled(_Sent):
+        async def __call__(self, *args, **kwargs) -> None:
+            raise asyncio.CancelledError
+
+    worker, runtime = _decider(_Jobs(), sender=_Cancelled())
+    run = _run_of()
+    run.ended = DocumentStatus.COMPLETED
+
+    with pytest.raises(asyncio.CancelledError):
+        await worker._after_run(run, "/data/x", MagicMock())
+
+    assert runtime.settled == [("k", True)]
+
+
+@pytest.mark.asyncio
 async def test_returning_an_unstarted_cancelled_claim_settles_its_upload():
     worker, runtime = _decider(_Jobs(_row("CANCELLED")))
     await worker._give_back_unstarted([_job()])
