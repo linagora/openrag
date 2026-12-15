@@ -1278,14 +1278,21 @@ class PgJobRepository(JobRepository):
             code = None if completed else await self._requested_cancel_code(connection, job_id)
             if completed and await self._deleted_under(connection, located, job_id, attempt, owner):
                 # The file this job committed is being, or was, deleted.
-                # A success callback would announce a file that is gone.
+                # A success callback would announce a file that is gone. A
+                # stop a user's cancel asked keeps its own reason: only a
+                # delete's says ``deleted``.
+                reason = (
+                    DELETED_CODE
+                    if await self._deleting(connection, located["partition"], located["file_id"])
+                    else await self._requested_cancel_code(connection, job_id)
+                )
                 row = await self._end_job(
                     connection,
                     job_id=job_id,
                     status=DocumentStatus.CANCELLED,
                     error=None,
                     error_reason=None,
-                    error_code=DELETED_CODE,
+                    error_code=reason,
                     charge=False,
                     token_guard=(attempt, owner),
                 )

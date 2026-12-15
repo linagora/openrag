@@ -2338,6 +2338,22 @@ async def test_a_users_cancel_of_a_running_job_ends_cancelled_unless_its_file_is
     assert (await _row(postgres_store, job.id))["error_code"] == expected
 
 
+async def test_a_completion_stopped_by_a_users_cancel_keeps_its_reason(postgres_store, submission):
+    """A completion of a job a user asked to stop, with no catalog row naming it, ends CANCELLED as a delete's
+    would, but labelled ``cancelled``: only a delete says ``deleted``."""
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    assert await postgres_store.job_repo.cancel_job(job.id) == "requested"
+
+    outcome = await postgres_store.job_repo.settle_job(
+        job_id=job.id, attempt=running.attempt, owner="worker-a", status=DocumentStatus.COMPLETED
+    )
+
+    assert outcome == "deleted"
+    row = await _row(postgres_store, job.id)
+    assert (row["status"], row["error_code"]) == ("CANCELLED", "cancelled")
+
+
 async def test_a_users_cancel_after_a_delete_keeps_the_deletes_reason(postgres_store, submission):
     """The other order: a delete asked the running job to stop first, so its file is gone whatever the user asks."""
     job = await _enqueue(postgres_store, submission)
