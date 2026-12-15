@@ -190,7 +190,7 @@ async def lock_file_for_delete_on(connection: asyncpg.Connection, *, partition: 
     nothing locked keeps it from being recreated meanwhile, so the caller
     must then neither cancel nor delete, or it could take the recreated
     partition's new upload or file for the deleted one's. A deleted
-    partition's leftover jobs are the sweeper's (T13's repair).
+    partition's leftover jobs are left to the sweeper.
     """
     if not await connection.fetchval("SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE", partition):
         return False

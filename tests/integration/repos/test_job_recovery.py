@@ -1683,3 +1683,38 @@ async def test_the_sweeper_reclaims_while_another_file_of_the_partition_is_busy(
         await busy.execute("SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE", PARTITION)
         result = await asyncio.wait_for(_sweep(postgres_store), timeout=5)
     assert result.sent_solo == 1
+
+
+@pytest.mark.parametrize("replace", [False, True])
+async def test_r8_reclaim_preserves_degraded_stages_from_the_catalog_commit(postgres_store, submission, replace):
+    job = await _enqueue(postgres_store, submission)
+    [first] = await _claim(postgres_store)
+    repo = postgres_store.document_repo
+    token = {"fence_holder_id": job.id, "queue_attempt": first.attempt, "queue_owner": first.lease_owner}
+    metadata = {"degraded_stages": ["captioning"]}
+    if replace:
+        await postgres_store.pool.execute(
+            "INSERT INTO files (file_id, partition_name, file_metadata) VALUES ($1, $2, '{}'::json)",
+            job.file_id,
+            PARTITION,
+        )
+        assert await repo.update_file_in_partition(job.file_id, PARTITION, file_metadata=metadata, **token)
+    else:
+        assert await repo.add_file_to_partition(
+            job.file_id, PARTITION, file_metadata=metadata, user_id=job.user_id, quota_reservation_id=job.id, **token
+        )
+    await _expire(postgres_store, job.id)
+    await _sweep(postgres_store)
+    [second] = await _claim(postgres_store, owner="worker-b")
+    assert second.degraded_stages == ["captioning"]
+    assert (
+        await postgres_store.job_repo.settle_job(
+            job_id=job.id,
+            attempt=second.attempt,
+            owner="worker-b",
+            status=DocumentStatus.COMPLETED,
+            degraded_stages=second.degraded_stages,
+        )
+        == "settled"
+    )
+    assert await postgres_store.pool.fetchval("SELECT degraded_stages FROM jobs WHERE id=$1", job.id) == ["captioning"]

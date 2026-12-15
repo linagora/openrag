@@ -360,7 +360,8 @@ class PgJobRepository(JobRepository):
                 )
 
             # Retention can purge a job while its catalog commit still identifies
-            # the file. Reusing its ID would skip indexing the new upload (R8).
+            # the file. Reusing its ID would skip indexing the new upload:
+            # an attempt that finds its job's commit takes the file as indexed.
             if await self._committed_by(conn, job.partition, job.file_id, job.id):
                 raise ConflictError("The file still refers to this job ID.", code="INDEXING_JOB_ID_CONFLICT")
 
@@ -419,8 +420,9 @@ class PgJobRepository(JobRepository):
                 partition_id,
             )
             if replace:
-                # T11: ``superseded`` in ``error_code``, and in ``error_reason``
-                # for admin views that read it. Nothing keys on either:
+                # A replace supersedes the file's older queued jobs:
+                # ``superseded`` in ``error_code``, and in ``error_reason`` for
+                # admin views that read it. Nothing keys on either:
                 # ``superseded_by`` marks a superseded job. One that already ran
                 # records its chunk removal, as every other end does.
                 # A committed job (``files.indexed_by_job`` is its id) back in
@@ -453,7 +455,7 @@ class PgJobRepository(JobRepository):
                 )
                 superseded_ids = [old_job["id"] for old_job in superseded]
                 if superseded_ids:
-                    # T11 releases their content claims; slots and the fence
+                    # Superseding releases their content claims; slots and the fence
                     # pass to the new job below.
                     await conn.execute(
                         "DELETE FROM file_content_claims WHERE claim_token = ANY($1::text[])",
@@ -1103,7 +1105,11 @@ class PgJobRepository(JobRepository):
                 )
                 is not None
             )
-        slot = await self._user_repo.release_file_slot_on(connection, job_id, skip_locked=skip_locked)
+        # A caller that waits took the file's locks (``_lock_queue_file``) and
+        # then the job's users: the release takes nothing before a user again.
+        slot = await self._user_repo.release_file_slot_on(
+            connection, job_id, skip_locked=skip_locked, file_locked=not skip_locked
+        )
         claims = await connection.fetchval(
             """
             WITH released AS (
@@ -1137,12 +1143,20 @@ class PgJobRepository(JobRepository):
         deleted ends ``CANCELLED`` with ``deleted``. Put back in the queue, it
         would lose the delete's cancel and, once the delete removed the
         catalog row, index the deleted file again from scratch.
+
+        Only while the delete's fence is live, as everywhere else a fence is
+        read: a running delete renews it, and one that died leaves the file in
+        the catalog and its fence to expire.
         """
         if file_id is None:
             return False
         return bool(
             await connection.fetchval(
-                "SELECT 1 FROM file_fences WHERE partition_name = $1 AND file_id = $2 AND holder_kind = 'delete'",
+                """
+                SELECT 1 FROM file_fences
+                 WHERE partition_name = $1 AND file_id = $2 AND holder_kind = 'delete'
+                   AND expires_at > clock_timestamp()
+                """,
                 partition,
                 file_id,
             )
@@ -1165,7 +1179,7 @@ class PgJobRepository(JobRepository):
 
         A delete holds the fence (``cancel_file_jobs`` with a delete holder),
         or it asked the job to stop and removed the catalog row the job's
-        commit wrote: a commit is refused once a cancel is requested (I6), so
+        commit wrote: a commit is refused once a cancel is requested, so
         a request on a completing job came after its commit, and with no row
         naming the job left, a delete made it.
         """
@@ -1196,6 +1210,7 @@ class PgJobRepository(JobRepository):
         charge: bool,
         token_guard: tuple[int, str] | None,
         skip_locked: bool = False,
+        degraded_stages: list[str] | None = None,
     ) -> asyncpg.Record | None:
         """Write a terminal state and release the job's holds, in the caller's transaction.
 
@@ -1225,6 +1240,7 @@ class PgJobRepository(JobRepository):
                        THEN (payload - 'callback_token_encrypted') || '{"callback_done": true}'
                        ELSE payload
                    END,
+                   degraded_stages = COALESCE($9::text[], degraded_stages),
                    completed_at = clock_timestamp(), updated_at = clock_timestamp()
              WHERE id = $1 AND status = 'SERIALIZING' AND lane IS NOT NULL
                AND ($7::integer IS NULL OR (attempt = $7 AND lease_owner = $8))
@@ -1238,6 +1254,7 @@ class PgJobRepository(JobRepository):
             int(charge),
             attempt,
             owner,
+            degraded_stages,
         )
         if row is not None:
             await self._release_holds(connection, row["id"], row["partition"], row["file_id"], skip_locked=skip_locked)
@@ -1250,6 +1267,7 @@ class PgJobRepository(JobRepository):
         attempt: int,
         owner: str,
         status: Literal[DocumentStatus.COMPLETED, DocumentStatus.CANCELLED],
+        degraded_stages: Sequence[str] = (),
     ) -> QueueSettleOutcome:
         if status not in (DocumentStatus.COMPLETED, DocumentStatus.CANCELLED):
             raise ValueError("settle_job ends an attempt COMPLETED or CANCELLED; failures go through fail_job.")
@@ -1300,6 +1318,7 @@ class PgJobRepository(JobRepository):
                 error_code=code,
                 charge=False,
                 token_guard=(attempt, owner),
+                degraded_stages=list(degraded_stages) if completed else None,
             )
             return "settled" if row is not None else "stale"
 
@@ -1533,13 +1552,14 @@ class PgJobRepository(JobRepository):
     async def _cancel_queued(
         self, connection: asyncpg.Connection, job_id: str, code: str, *, skip_locked: bool = False
     ) -> bool:
-        """T9's end for a job whose file locks and row lock the caller holds.
+        """Cancel a queued job whose file locks and row lock the caller holds.
 
-        Releases its holds (I5) and hands its staged upload to the cleanup the
-        supersede path already uses, so a cancelled upload does not stay in
-        the store. Sends nothing: a cancelled job has no callback. A job that
-        already ran (requeued after a crash or a failure) records the removal
-        of its chunks, since no later run of it will (section 4).
+        Releases its holds (fence, quota slot, content claim) and hands its
+        staged upload to the cleanup the supersede path already uses, so a
+        cancelled upload does not stay in the store. Sends nothing: a
+        cancelled job has no callback. A job that already ran (requeued after
+        a crash or a failure) records the removal of its chunks, since no
+        later run of it will.
 
         The upload is recorded under its key's lock: ``cancel_job`` holds it
         already, taken before the users; a sweep repair (``skip_locked``)
@@ -1589,7 +1609,7 @@ class PgJobRepository(JobRepository):
     async def cancel_job(self, job_id: str) -> QueueCancelOutcome:
         async with self.pool.acquire() as connection, connection.transaction():
             # File locks first, as the claim takes them: a claim that holds
-            # them has the job running by the time this reads it (R3). The
+            # them has the job running by the time this reads it. The
             # upload's identity (key, creation time) comes from the read that
             # chose those locks: one read later could be another upload's, its
             # id reused after a purge.
@@ -1633,7 +1653,7 @@ class PgJobRepository(JobRepository):
             if status in _TERMINAL_STATUSES:
                 return "already_terminal"
             if await self._committed_by(connection, located["partition"], located["file_id"], job_id):
-                # A cancel after the commit is a no-op: the job completes (I6).
+                # A cancel after the commit is a no-op: the job completes.
                 return "committed"
             if status == DocumentStatus.QUEUED.value:
                 await self._cancel_queued(connection, job_id, CANCELLED_CODE)
@@ -1679,11 +1699,11 @@ class PgJobRepository(JobRepository):
         # would be overwritten below and its job left queued, to index the
         # deleted file once the delete ends. Nothing locked when the partition
         # is gone: a recreated partition's upload isn't this cancel's, and
-        # orphans are the sweeper's (T13), as for ``cancel_partition_jobs``.
+        # orphans are left to the sweeper, as for ``cancel_partition_jobs``.
         if not await lock_file_for_delete_on(connection, partition=partition, file_id=file_id):
             return 0
         if delete_holder_id is not None:
-            # A delete takes over indexing only (I4): another delete or a
+            # A delete takes over indexing only: another delete or a
             # metadata update keeps its fence while its lease runs, as
             # ``FileFences.acquire_for_delete`` waits for it. Only this same
             # delete again is let through: a metadata fence is refused
@@ -1706,7 +1726,7 @@ class PgJobRepository(JobRepository):
         # Even a queued job that committed: the delete removes what it wrote.
         stopped = await cancel_queue_jobs_on(connection, partition=partition, file_id=file_id, reason=reason)
         if delete_holder_id is not None:
-            # The delete takes the fence over (I4): a running job's commit is
+            # The delete takes the fence over: a running job's commit is
             # refused from now on, and its settle releases nothing it holds.
             await connection.execute(
                 """
@@ -1731,7 +1751,7 @@ class PgJobRepository(JobRepository):
             # cancel_queue_jobs_on takes no lock per job.
             if not await connection.fetchval("SELECT 1 FROM partitions WHERE partition = $1 FOR UPDATE", partition):
                 # Nothing locked: a partition recreated meanwhile, and its new
-                # jobs, aren't this cancel's. Orphans are the sweeper's (T13).
+                # jobs, aren't this cancel's. Orphans are left to the sweeper.
                 return 0
             return await cancel_queue_jobs_on(connection, partition=partition, reason=reason)
 
@@ -1780,7 +1800,7 @@ class PgJobRepository(JobRepository):
                 elif outcome == "committed":
                     committed += 1
 
-            # T13's repair: a partition deleted without its queued jobs being
+            # The repair of a partition deleted without its queued jobs being
             # cancelled (a process that died in between). The claim skips
             # them, so nothing else would ever settle them.
             # File locks before the job row, without waiting, as the other
@@ -1962,7 +1982,7 @@ class PgJobRepository(JobRepository):
             return None
 
     async def _cancel_orphan(self, connection: asyncpg.Connection, job: asyncpg.Record) -> bool:
-        """T13's repair for one queued job of a deleted partition; ``False`` when its locks are busy."""
+        """Cancel one queued job of a deleted partition, for the sweeper; ``False`` when its locks are busy."""
         if not await self._try_lock_queue_file(connection, job["partition"], job["file_id"]):
             return False
         # And the creation lock, skipped if held: an enqueue into the

@@ -331,7 +331,7 @@ async def test_a_replace_never_supersedes_a_ray_job_of_the_same_file(postgres_st
 
 async def test_a_freed_fence_goes_to_the_oldest_waiting_queue_job(postgres_store, submission):
     # The oldest is the one that must run first: a committed job back in
-    # QUEUED (R34) is older than the replace waiting behind it. Both are newer
+    # QUEUED is older than the replace waiting behind it. Both are newer
     # than their partition, as every job of a live partition is: an older one
     # belongs to a deleted partition of the same name and is never handed it.
     await postgres_store.pool.execute(

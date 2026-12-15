@@ -513,6 +513,20 @@ class ObjectStoreUnavailableError(ObjectStoreError):
         super().__init__(message, code=code, status_code=status_code, **kwargs)
 
 
+class ObjectExistsError(ObjectStoreError):
+    """A write that must not replace an object, under a key that holds one."""
+
+    def __init__(self, message: str, **kwargs):
+        super().__init__(message, code="OBJECT_EXISTS", **kwargs)
+
+
+class ObjectOutsideStoreError(ObjectStoreError):
+    """An object whose file is outside the filesystem store's root: a symlink on its path leaves it."""
+
+    def __init__(self, message: str, **kwargs):
+        super().__init__(message, code="OBJECT_OUTSIDE_STORE", **kwargs)
+
+
 # ---------------------------------------------------------------------------
 # Embedding (preserves existing OpenRAG exception classes)
 # ---------------------------------------------------------------------------

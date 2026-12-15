@@ -489,7 +489,7 @@ class PgUserRepository(UserRepository):
             return await self.release_file_slot_on(conn, reservation_id)
 
     async def release_file_slot_on(
-        self, conn: asyncpg.Connection, reservation_id: str, *, skip_locked: bool = False
+        self, conn: asyncpg.Connection, reservation_id: str, *, skip_locked: bool = False, file_locked: bool = False
     ) -> bool:
         """``release_file_slot`` inside the caller's transaction.
 
@@ -502,6 +502,12 @@ class PgUserRepository(UserRepository):
         or successor job another transaction holds raises
         :class:`SlotReleaseBusyError` instead, and nothing it changed is meant
         to be kept (the caller rolls back to a savepoint).
+
+        ``file_locked``: the caller took the job's file locks already
+        (``PgJobRepository._lock_queue_file``), and the job's users after them.
+        Taken again here, after the users, a partition that had no row then,
+        and was recreated since and is being deleted, would be waited on while
+        that delete waits on the user (``lock_delete_users_on``): a deadlock.
         """
         lock_partition = "FOR KEY SHARE SKIP LOCKED" if skip_locked else "FOR KEY SHARE"
         lock_row = "FOR UPDATE SKIP LOCKED" if skip_locked else "FOR UPDATE"
@@ -520,7 +526,7 @@ class PgUserRepository(UserRepository):
             reservation_id,
             sorted(state.value for state in TERMINAL_TASK_STATES),
         )
-        if source and source["file_id"]:
+        if source and source["file_id"] and not file_locked:
             # Admission locks the file fence before the quota user. Keep
             # the same order here so settling a job cannot deadlock with
             # a replacement or a plain upload for the same file.
