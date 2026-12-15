@@ -4141,6 +4141,7 @@ def test_a_message_over_grpcs_size_limit_is_not_transient(error, transient):
             True,
         ),
         (_RpcError(grpc.StatusCode.INVALID_ARGUMENT), False),
+        (MilvusException(code=1100, message="invalid parameter[expr=partition == ]"), False),
     ],
 )
 async def test_a_filter_read_milvus_cannot_answer_now_is_a_dependency(store, reader, error, unavailable):
