@@ -354,7 +354,7 @@ async def test_a_conversion_stopped_at_its_bound_runs_once_and_settles_as_a_pars
     document = _pdf_document(tmp_path, 2)
 
     with pytest.raises(docling_workers.DoclingDocumentTimeout) as raised:
-        await _parse_with_timeout(docling_workers.DoclingLoader(conversion), document, timeout=60)
+        await _parse_with_timeout(docling_workers.DoclingLoader(conversion, memory_limit_mb=0), document, timeout=60)
 
     assert len(calls) == 1
     assert str(raised.value) == stopped
