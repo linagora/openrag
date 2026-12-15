@@ -527,7 +527,7 @@ class TestRemoval:
             raise asyncpg.exceptions.LockNotAvailableError("lock timeout")
 
         monkeypatch.setattr(repo, "_apply_seed_user", timeout)
-        # Translated by the repository (3b's adapter audit): a lock timeout is
+        # Translated by the repository (the adapter audit, #1574): a lock timeout is
         # a transient PostgresError, the driver's error kept as its cause.
         with pytest.raises(PostgresError) as raised:
             await repo.ensure_seed_users(seeds[1:], env={"SVC_B_TOKEN": TOKEN_A2})

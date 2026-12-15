@@ -1,4 +1,4 @@
-"""3b's adapter audit against Postgres: a session dropped mid-call is a dependency outage (IDX_03B_SPEC section 6)."""
+"""The adapter audit against Postgres (#1574): a session dropped mid-call is a dependency outage."""
 
 from __future__ import annotations
 

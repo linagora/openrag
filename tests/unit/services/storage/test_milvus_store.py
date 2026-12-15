@@ -1816,7 +1816,7 @@ class TestWriteBatches:
         assert exc_info.value.status_code == (503 if unavailable else 422)
 
     async def test_a_write_whose_raw_grpc_call_times_out_is_unavailable(self, store: MilvusVectorStore) -> None:
-        # pymilvus re-raises a call's own deadline as a raw grpc.RpcError (3b's adapter audit).
+        # pymilvus re-raises a call's own deadline as a raw grpc.RpcError.
         store._async_client.insert = AsyncMock(side_effect=_RpcError(grpc.StatusCode.DEADLINE_EXCEEDED))
 
         with pytest.raises(VDBUnavailableError):
@@ -4074,7 +4074,7 @@ async def test_a_filter_read_whose_projection_lookup_milvus_cannot_answer_is_a_d
 @pytest.mark.asyncio
 @pytest.mark.parametrize("retry", [True, False])
 async def test_a_store_can_send_its_writes_without_pymilvuss_rate_limit_retry(vdb_config, monkeypatch, retry):
-    """Review of #1574 (section 6, fail fast): the queue worker's store turns the retry off; the Ray path's keeps it."""
+    """Review of #1574 (fail fast): the queue worker's store turns the retry off; the Ray path's keeps it."""
     monkeypatch.setattr(milvus_store_module, "MilvusClient", MagicMock())
     monkeypatch.setattr(milvus_store_module, "AsyncMilvusClient", MagicMock())
     store = MilvusVectorStore(vdb_config, retry_on_rate_limit=retry)

@@ -174,7 +174,7 @@ class TestVLLMClient:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("error", [httpx.RemoteProtocolError("server closed"), httpx.ReadError("reset")])
     async def test_a_connection_dropped_mid_response_is_a_connection_error(self, error):
-        """3b's adapter audit: no raw httpx error leaves the client."""
+        """The adapter audit (#1574): no raw httpx error leaves the client."""
 
         async def fail(*a, **kw):
             raise error

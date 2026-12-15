@@ -80,7 +80,7 @@ def _raised_from(outer: BaseException, cause: BaseException) -> BaseException:
         (OSError(errno.EHOSTUNREACH, "No route to host"), DEPENDENCY),
         (_raised_from(PostgresError("query failed"), ConnectionRefusedError()), DEPENDENCY),
         (_raised_from(PostgresError("query failed"), socket.gaierror(-2, "Name or service not known")), DEPENDENCY),
-        # 3b's adapter audit: a transaction Postgres rolled back is transient,
+        # The adapter audit (#1574): a transaction Postgres rolled back is transient,
         # a server it can't reach an outage.
         (PostgresError("could not serialize access"), TRANSIENT),
         (PostgresUnavailableError("connection was closed"), DEPENDENCY),

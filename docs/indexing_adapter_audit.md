@@ -1,11 +1,11 @@
-# Adapter audit of the indexing path (IDX_03B_SPEC section 6)
+# Adapter audit of the indexing path
 
-Section 6 makes `classify_failure` (`core/utils/failure_kind.py`) decide whether a
-failed indexing job waits for a service (`dependency`), is tried again (`retryable`)
-or fails (`fatal`). It reads only our exceptions, never a driver's: "3b lists every
-adapter on the indexing path and checks that it wraps its transport errors; one that
-doesn't is fixed there, not matched in the classifier." This is that list, as of the
-3b head of the queue stack (#1540, #1560 and this PR).
+`classify_failure` (`core/utils/failure_kind.py`) decides whether a failed indexing
+job waits for a service (`dependency`), is tried again (`retryable`) or fails
+(`fatal`). It reads only our exceptions, never a driver's: every adapter on the
+indexing path must wrap its transport errors, and one that doesn't is fixed in the
+adapter, not matched in the classifier. This is the list of those adapters, as of the
+head of the queue stack (#1540, #1560 and #1574).
 
 A raw driver error that reaches the classifier is `unexpected`, and fails the job for
 good. A transport error must therefore leave its adapter as one of ours, with the
@@ -21,17 +21,17 @@ driver's error as `__cause__`.
 | Embedders (`VLLMClient.embed_*`, `OllamaClient.embed_*`) | httpx | Already translated, every transport error included | Unchanged | Existing tests |
 | Reranker (retrieval, not indexing) | httpx | As the LLM client | As the LLM client, for consistency | Existing tests |
 | Speech to text (`OpenAIAudioClient`) | OpenAI SDK | `APIConnectionError`, `APITimeoutError` and `APIStatusError` raw: an STT server down or answering 503 was `unexpected` | `InferenceConnectionError`, `InferenceTimeoutError` (`dependency_unavailable`), and `InferenceError` carrying the HTTP status, which the 429/502/503/504 rule reads | `test_openai_audio.py::test_sdk_transport_errors_are_translated` |
-| Object store, filesystem (`FsObjectStore`) | local disk | `ObjectNotFoundError` for a missing key (`not_found`); any other `OSError` is `ObjectStoreError` (`unexpected`) | Unchanged: a local disk's error does not heal by waiting (section 6) | Existing tests |
-| Object store, S3 (1D, #1606, not merged) | botocore | — | `ObjectStoreUnavailableError` (P8) belongs to #1606; its real verification is R19a, tracked against #1606 | R19a, with #1606 |
-| Ray parser actors (Marker, Docling) | Ray | Translated by `call_ray_actor_with_timeout`: the remote error as `__cause__`, a dead actor as `WorkerUnavailableError` (`unexpected`, as section 6 says) | Unchanged | Existing tests |
+| Object store, filesystem (`FsObjectStore`) | local disk | `ObjectNotFoundError` for a missing key (`not_found`); any other `OSError` is `ObjectStoreError` (`unexpected`) | Unchanged: a local disk's error does not heal by waiting | Existing tests |
+| Object store, S3 (#1606, not merged) | botocore | — | `ObjectStoreUnavailableError` belongs to #1606, and is checked there against a real S3 | With #1606 |
+| Ray parser actors (Marker, Docling) | Ray | Translated by `call_ray_actor_with_timeout`: the remote error as `__cause__`, a dead actor as `WorkerUnavailableError` (`unexpected`) | Unchanged | Existing tests |
 
 ## Found, not changed here
 
 - **Streamed chat** (`stream_chat`, both clients) is not on the indexing path and keeps
   a dropped connection raw: a chat client then gets the generic error event, with no
   endpoint URL in it (#1330, `test_a_dropped_stream_raises_the_transport_error_as_it_is`).
-- **Postgres errors left raw** (`unexpected`), since none is shown transient yet (section 6:
-  a class joins only once it is): a `TimeoutError` asyncpg's protocol did not raise (a
+- **Postgres errors left raw** (`unexpected`), since none is shown transient yet (a class
+  becomes transient only once it is shown to be): a `TimeoutError` asyncpg's protocol did not raise (a
   connect timeout, a pool acquire). Two are translated, each told apart by where it was
   raised rather than by its message: the client's `command_timeout`, as `PostgresError`
   (`transient`), since it is the server's `statement_timeout` seen from the client; and the
@@ -55,5 +55,4 @@ driver's error as `__cause__`.
   indexes as, so it is left for a decision of its own.
 - **`classify_failure` now returns `transient`** for a `PostgresError` that is not a
   lost connection, on the Ray path too: its callback sends `error_code: "transient"`,
-  `retryable: true` (listed in `API.mdx`), as the spec's error-code table says from this
-  audit on.
+  `retryable: true` (listed in `API.mdx`).

@@ -151,7 +151,7 @@ class TestParse:
         ],
     )
     async def test_sdk_transport_errors_are_translated(self, mock_openai_client, raised, code):
-        """3b's adapter audit: an STT server that is down or busy is an outage, not the file's fault."""
+        """The adapter audit (#1574): an STT server that is down or busy is an outage, not the file's fault."""
         import httpx
         import openai
         from core.utils.exceptions import InferenceError

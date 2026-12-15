@@ -481,7 +481,7 @@ class PostgresError(StorageError):
 
 
 class PostgresUnavailableError(PostgresError):
-    """Postgres can't be reached, or dropped the session (IDX_03B_SPEC section 6).
+    """Postgres can't be reached, or dropped the session.
 
     A dependency outage, not the request's fault: a 503, so every handler of a
     Postgres error still catches it and the status rule classifies it. Raised
@@ -638,7 +638,7 @@ class VDBDeleteError(VDBError):
 
 
 class VDBDeleteUnavailableError(VDBDeleteError):
-    """A Milvus delete that is itself fine, refused or timed out (IDX_03B_SPEC section 6).
+    """A Milvus delete that is itself fine, refused or timed out.
 
     As :class:`VDBUnavailableError` is for a write: the rate limit, pymilvus
     running out of time retrying, or the server not answering within the call's

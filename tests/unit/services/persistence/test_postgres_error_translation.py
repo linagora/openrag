@@ -1,4 +1,4 @@
-"""3b's adapter audit: the repositories translate the driver's transport errors (IDX_03B_SPEC section 6)."""
+"""The adapter audit (#1574): the repositories translate the driver's transport errors."""
 
 from __future__ import annotations
 

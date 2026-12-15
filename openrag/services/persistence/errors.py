@@ -1,4 +1,4 @@
-"""Translate the Postgres driver's transport errors into ours (IDX_03B_SPEC section 6).
+"""Translate the Postgres driver's transport errors into ours (the adapter audit, #1574).
 
 ``classify_failure`` lives in ``core`` and never imports asyncpg, so the
 repositories translate: a server that can't be reached, or dropped the session,

@@ -721,7 +721,7 @@ _TRANSIENT_RPC_CODES = frozenset(
 
 
 def _is_transient_rpc(exc: grpc.RpcError) -> bool:
-    """A raw gRPC error from a Milvus call that a later try can get through (3b's adapter audit).
+    """A raw gRPC error from a Milvus call that a later try can get through.
 
     pymilvus re-raises some gRPC errors without wrapping them, a call's own
     deadline (``DEADLINE_EXCEEDED``) among them; the adapter translates them
@@ -798,8 +798,8 @@ class MilvusVectorStore(VectorStore):
         """``retry_on_rate_limit=False`` fails a write Milvus refuses for its
         rate limit at once, rather than retrying it in pymilvus until
         ``vectordb.timeout``: the queue worker's store does, so the job goes back
-        to the queue as a dependency failure and frees its worker (IDX_03B_SPEC
-        section 6, fail fast). The Ray path keeps pymilvus's retry.
+        to the queue as a dependency failure and frees its worker at once. The
+        Ray path keeps pymilvus's retry.
         """
         self._config = config
         self._write_retry_kwargs: dict[str, Any] = {} if retry_on_rate_limit else {"retry_on_rate_limit": False}
@@ -1693,7 +1693,7 @@ class MilvusVectorStore(VectorStore):
             except MilvusException as e:
                 # Milvus refusing the write for its rate limit, or pymilvus running
                 # out of time retrying it, is a dependency outage, not a bad write
-                # (#1536, IDX_03B_SPEC section 6): the classifier sees our class.
+                # (#1536): the classifier sees our class.
                 error_class = VDBUnavailableError if _is_transient(e) else VDBInsertError
                 raise error_class(
                     f"Milvus {operation} failed{where}: {e!s}",

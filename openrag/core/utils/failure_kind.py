@@ -64,7 +64,7 @@ QUOTA_EXCEEDED = "quota_exceeded"
 NOT_FOUND = "not_found"
 UNEXPECTED = "unexpected"
 # A transient failure that is not a known outage (``retryable``): a Postgres
-# transaction rolled back for a conflict. Public since 3b's adapter audit.
+# transaction rolled back for a conflict (the adapter audit, #1574).
 TRANSIENT = "transient"
 # Set by the queue itself, never by an exception (IDX_03B_SPEC section 6):
 # ``poison`` when charged failures reach ``max_attempts``; the cancel codes stay

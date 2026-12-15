@@ -512,8 +512,8 @@ class OpenAIAudioClient(BaseClientParser):
             except openai.APITimeoutError as exc:
                 raise InferenceTimeoutError(f"Transcription request timed out ({model})") from exc
             except openai.APIConnectionError as exc:
-                # The SDK's transport errors are ours to translate (3b's adapter
-                # audit): an STT server that is down or restarting is an outage.
+                # The SDK's transport errors are ours to translate (the adapter
+                # audit, #1574): an STT server that is down or restarting is an outage.
                 # Not a request that can't be sent (an unsupported URL scheme, a
                 # local protocol error): that needs a fix, not a wait, and stays
                 # raw, as the LLM clients leave it.
