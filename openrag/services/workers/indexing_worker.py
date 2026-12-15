@@ -66,6 +66,9 @@ GIVE_BACK_TIMEOUT_SECONDS = 10.0
 #: stopped too. It runs alongside a stopped job's write, within Compose's
 #: ``stop_grace_period``.
 FINISH_TIMEOUT_SECONDS = 30.0
+#: How long a settled job's callback may take, its token's clearing included,
+#: before its upload is settled anyway. Within ``FINISH_TIMEOUT_SECONDS``.
+CALLBACK_TIMEOUT_SECONDS = 15.0
 
 #: Opens a job repository on a connection of the caller's thread's event loop,
 #: and returns it with the coroutine that closes it.
@@ -285,6 +288,9 @@ class QueueWorker:
         self._shutdown: asyncio.Event | None = None
         self._wake: asyncio.Event | None = None
         self._heartbeat_error: BaseException | None = None
+        # Tasks started for the heartbeat's results, held until they end: the
+        # event loop keeps only a weak reference to a task.
+        self._pending: set[asyncio.Task[Any]] = set()
         self._heartbeat = Heartbeat(
             open_heartbeat_repository,
             owner=self.owner,
@@ -418,7 +424,9 @@ class QueueWorker:
             if run is None:
                 continue
             if job_id not in renewed:
-                asyncio.ensure_future(self._confirm_lost(run))
+                task = asyncio.ensure_future(self._confirm_lost(run))
+                self._pending.add(task)
+                task.add_done_callback(self._pending.discard)
             elif renewed[job_id]:
                 self._cancel_requested(run)
 
@@ -738,12 +746,20 @@ class QueueWorker:
             return
         cancelled: asyncio.CancelledError | None = None
         if run.ended in (DocumentStatus.COMPLETED, DocumentStatus.FAILED):
+            # Its own task, waited for a bounded time: a cancelled callback
+            # still clears its token in a ``finally``, and a stalled database
+            # call there must not keep the upload from being settled.
+            callback = asyncio.ensure_future(send_queue_callback(self._jobs, job.id, self._sender()))
             try:
-                await send_queue_callback(self._jobs, job.id, self._sender())
+                await asyncio.wait_for(asyncio.shield(callback), CALLBACK_TIMEOUT_SECONDS)
             except asyncio.CancelledError as exc:
                 # Stopped mid-callback (a report that outlasted the shutdown):
                 # the upload is still settled, then the stop goes on.
                 cancelled = exc
+                self._abandon(callback)
+            except TimeoutError:
+                log.warning("A settled queue job's callback outlasted its deadline; settling its upload anyway")
+                self._abandon(callback)
             except Exception as exc:  # noqa: BLE001 - the sweeper clears a token left behind
                 log.warning("Could not send a settled queue job's callback", error=str(exc) or type(exc).__name__)
         try:
@@ -752,6 +768,13 @@ class QueueWorker:
             log.warning("Could not settle a settled queue job's upload", error=str(exc) or type(exc).__name__)
         if cancelled is not None:
             raise cancelled
+
+    def _abandon(self, task: asyncio.Task[Any]) -> None:
+        """Cancel *task* without waiting for it to unwind; its outcome is read, so nothing is logged as lost."""
+        task.cancel()
+        self._pending.add(task)
+        task.add_done_callback(self._pending.discard)
+        task.add_done_callback(_retrieve_exception)
 
     def _sender(self) -> Any:
         if self._callback_sender is not None:

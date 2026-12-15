@@ -1034,6 +1034,69 @@ async def test_a_cancelled_callback_still_settles_the_upload():
 
 
 @pytest.mark.asyncio
+async def test_a_stop_mid_callback_settles_the_upload_while_the_token_clearing_stalls():
+    """CodeRabbit on #1614: stopped during the callback, send_queue_callback still clears the token in its
+    ``finally``; a stalled database call there must not keep the upload from being settled, nor the stop."""
+    jobs = _Jobs()
+    stalled = asyncio.Event()
+
+    async def clear_stalls(job_id: str) -> bool:
+        await asyncio.Event().wait()
+        return True
+
+    jobs.clear_queue_callback_token = clear_stalls
+
+    class _Blocking(_Sent):
+        async def __call__(self, *args, **kwargs) -> None:
+            stalled.set()
+            await asyncio.Event().wait()
+
+    worker, runtime = _decider(jobs, sender=_Blocking())
+    run = _run_of()
+    run.ended = DocumentStatus.COMPLETED
+    after = asyncio.create_task(worker._after_run(run, "/data/x", MagicMock()))
+    await asyncio.wait_for(stalled.wait(), 1)
+
+    after.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(after, 1)
+
+    assert runtime.settled == [("k", True)]
+
+
+@pytest.mark.asyncio
+async def test_a_callback_past_its_deadline_still_lets_the_upload_be_settled(monkeypatch):
+    import services.workers.indexing_worker as indexing_worker
+
+    monkeypatch.setattr(indexing_worker, "CALLBACK_TIMEOUT_SECONDS", 0.05)
+
+    class _Hanging(_Sent):
+        async def __call__(self, *args, **kwargs) -> None:
+            await asyncio.Event().wait()
+
+    worker, runtime = _decider(_Jobs(), sender=_Hanging())
+    run = _run_of()
+    run.ended = DocumentStatus.FAILED
+
+    await asyncio.wait_for(worker._after_run(run, "/data/x", MagicMock()), 1)
+
+    assert runtime.settled == [("k", False)]
+
+
+@pytest.mark.asyncio
+async def test_a_lost_lease_check_is_held_until_it_ends():
+    """The event loop keeps only a weak reference to a task: the confirmation is held by the worker."""
+    worker, _ = _decider(_Jobs(renewed={"job-1": False}))
+    run = _register(worker, _run_of())
+
+    worker._on_renewed([("job-1", run.job.attempt)], {})
+
+    assert len(worker._pending) == 1
+    await asyncio.gather(*worker._pending)
+    assert not worker._pending
+
+
+@pytest.mark.asyncio
 async def test_returning_an_unstarted_cancelled_claim_settles_its_upload():
     worker, runtime = _decider(_Jobs(_row("CANCELLED")))
     await worker._give_back_unstarted([_job()])
