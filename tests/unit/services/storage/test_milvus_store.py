@@ -4181,7 +4181,7 @@ async def test_a_filter_read_whose_projection_lookup_milvus_cannot_answer_is_a_d
 @pytest.mark.asyncio
 @pytest.mark.parametrize("retry", [True, False])
 async def test_a_store_can_send_its_writes_without_pymilvuss_rate_limit_retry(vdb_config, monkeypatch, retry):
-    """Review of #1574 (fail fast): the queue worker's store turns the retry off; the Ray path's keeps it."""
+    """Review of #1574 (fail fast): a store built with the retry off sends no retry; the default keeps it."""
     monkeypatch.setattr(milvus_store_module, "MilvusClient", MagicMock())
     monkeypatch.setattr(milvus_store_module, "AsyncMilvusClient", MagicMock())
     store = MilvusVectorStore(vdb_config, retry_on_rate_limit=retry)
