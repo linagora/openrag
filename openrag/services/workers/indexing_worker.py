@@ -372,7 +372,7 @@ class QueueWorker:
         logger.info("Queue worker draining", jobs=len(tasks), grace_seconds=self._grace)
         _, pending = await asyncio.wait(tasks, timeout=self._grace)
         for run in list(self._runs.values()):
-            if run.task in pending:
+            if run.task in pending and not self._is_reporting(run):
                 self._stop_run(run, "shutdown")
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
@@ -429,9 +429,19 @@ class QueueWorker:
         logger.bind(task_id=job.id, attempt=job.attempt).warning("Lease lost; stopping the job")
         self._stop_run(run, "lost")
 
+    @staticmethod
+    def _is_reporting(run: _Run) -> bool:
+        """The run is reporting its outcome, or ended the job: it finishes, unstopped.
+
+        Its settle may have committed before ``ended`` is set; stopped there,
+        nothing would send its callback or settle its upload. Its writes are
+        token-guarded, so a stale one is refused anyway.
+        """
+        return run.reporting or run.ended is not None
+
     def _on_self_fence(self) -> None:
         for run in list(self._runs.values()):
-            if run.ended is None:
+            if not self._is_reporting(run):
                 self._stop_run(run, "self_fenced")
 
     def _on_heartbeat_failed(self, error: BaseException) -> None:

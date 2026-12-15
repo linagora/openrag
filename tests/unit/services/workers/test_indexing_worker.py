@@ -903,6 +903,45 @@ async def test_self_fencing_does_not_interrupt_a_terminal_callback():
 
 
 @pytest.mark.asyncio
+async def test_self_fencing_does_not_interrupt_a_report_in_flight():
+    """Its settle may have committed: stopped before ``ended`` is set, nothing would send its callback (#1614 review).
+
+    The report is token-guarded, so a stale one is refused anyway.
+    """
+    worker = _queue_worker()
+    run = _register(worker, _run_of())
+    run.reporting = True
+    run.task = asyncio.create_task(asyncio.sleep(0))
+    worker._on_self_fence()
+    await run.task
+    assert run.stopped_by is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reporting", [True, False], ids=["reporting", "indexing"])
+async def test_a_drain_lets_a_run_finish_its_report_and_stops_the_others(reporting):
+    """Past the grace, a run still indexing is stopped and given back; one reporting its outcome finishes it, so a
+    settle that committed is followed by its callback and its upload's settlement (#1614 review)."""
+    worker = _queue_worker(shutdown_grace_seconds=0.01)
+    run = _register(worker, _run_of())
+    run.reporting = reporting
+    finished: list[bool] = []
+
+    async def settle_then_call_back() -> None:
+        await asyncio.sleep(0.2)
+        finished.append(True)
+
+    run.task = asyncio.create_task(settle_then_call_back())
+
+    await worker._drain()
+
+    if reporting:
+        assert run.stopped_by is None and finished == [True]
+    else:
+        assert run.stopped_by == "shutdown" and finished == [] and run.task.cancelled()
+
+
+@pytest.mark.asyncio
 async def test_returning_an_unstarted_cancelled_claim_settles_its_upload():
     worker, runtime = _decider(_Jobs(_row("CANCELLED")))
     await worker._give_back_unstarted([_job()])
