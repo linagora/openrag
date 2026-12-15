@@ -864,8 +864,9 @@ majors included, and PostgreSQL does not start on a data directory that another
 major initialised. Bitnami publishes only `latest` under `bitnami/`, so the
 digest is the pin and the tag is ignored. That holds for your values too: while
 `postgresql.image.digest` is set, the sub-chart renders `repository@digest` and
-ignores `tag`, so to run another image by tag, also set `postgresql.image.digest: ""`.
-A new 18.x is a digest change in your values. A new major is not: dump the database with `pg_dumpall`, install the
+ignores `tag`, so to run another image by tag, also set `postgresql.image.digest: ""`. The sub-chart refuses any registry or
+repository other than its default unless `global.security.allowInsecureImages: true`
+is set. A new 18.x is a digest change in your values. A new major is not: dump the database with `pg_dumpall`, install the
 new major on an empty volume, and restore into it.
 
 ## Managed PostgreSQL
