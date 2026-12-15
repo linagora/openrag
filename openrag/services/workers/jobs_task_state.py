@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import asyncio
+import contextlib
+from collections.abc import Awaitable, Callable
+from typing import TypeVar
 
 from core.models.catalog import DocumentStatus
 from core.ports.job_repo import JobRepository
 from core.ports.task_state import TaskCompletion, TaskRef, TaskStatePort
 from core.utils.failure_kind import Failure
+
+_T = TypeVar("_T")
 
 #: ``fail_job`` outcomes that end the job FAILED: the client is told. The
 #: others don't: ``cancelled`` ends it with no callback, ``requeued`` and
@@ -66,6 +71,26 @@ class JobsTaskState(TaskStatePort):
         if status is not None and self._on_end is not None:
             self._on_end(task, status)
 
+    async def _report(self, task: TaskRef, call: Awaitable[_T], ended: Callable[[_T], DocumentStatus | None]) -> _T:
+        """Send a report that ends the attempt, and tell the worker how it ended the job (``on_end``).
+
+        Once sent, the report may commit whatever happens to this run. A stop
+        that lands while it is in flight doesn't abandon it: the report is
+        waited for (the database's own timeout bounds it), its outcome is told,
+        then the stop goes on. Otherwise a report that committed would lose its
+        callback and its upload's settlement, which follow ``on_end``.
+        """
+        report = asyncio.ensure_future(call)
+        try:
+            outcome = await asyncio.shield(report)
+        except asyncio.CancelledError:
+            # A failed report ended nothing this run must follow up on.
+            with contextlib.suppress(Exception):
+                self._ended(task, ended(await report))
+            raise
+        self._ended(task, ended(outcome))
+        return outcome
+
     async def start(self, task: TaskRef) -> bool:
         attempt, owner = _token(task)
         renewed = await self._jobs.heartbeat_jobs(
@@ -79,42 +104,51 @@ class JobsTaskState(TaskStatePort):
             # ends now. A committed job ("committed") is never cancelled; it
             # can't be waiting to start.
             self._reporting(task)
-            outcome = await self._jobs.settle_job(
-                job_id=task.task_id, attempt=attempt, owner=owner, status=DocumentStatus.CANCELLED
+            await self._report(
+                task,
+                self._jobs.settle_job(
+                    job_id=task.task_id, attempt=attempt, owner=owner, status=DocumentStatus.CANCELLED
+                ),
+                lambda outcome: DocumentStatus.CANCELLED if outcome == "settled" else None,
             )
-            self._ended(task, DocumentStatus.CANCELLED if outcome == "settled" else None)
             return False
         return True
 
     async def complete(self, task: TaskRef, degraded_stages: list[str]) -> TaskCompletion:
         attempt, owner = _token(task)
         self._reporting(task)
-        outcome = await self._jobs.settle_job(
-            job_id=task.task_id,
-            attempt=attempt,
-            owner=owner,
-            status=DocumentStatus.COMPLETED,
-            degraded_stages=degraded_stages,
-        )
         # "stale": the attempt lost its lease after its commit, and the job is
         # someone else's to finish; this run says nothing. Any answer but these
         # three ended the job without completing it (a delete of its file, D20).
         ended = {"settled": DocumentStatus.COMPLETED, "stale": None, "committed": None}
-        self._ended(task, ended.get(outcome, DocumentStatus.CANCELLED))
+        outcome = await self._report(
+            task,
+            self._jobs.settle_job(
+                job_id=task.task_id,
+                attempt=attempt,
+                owner=owner,
+                status=DocumentStatus.COMPLETED,
+                degraded_stages=degraded_stages,
+            ),
+            lambda outcome: ended.get(outcome, DocumentStatus.CANCELLED),
+        )
         return "completed" if outcome == "settled" else "cancelled"
 
     async def fail(self, task: TaskRef, failure: Failure, traceback_text: str, error_reason: str) -> bool:
         attempt, owner = _token(task)
         self._reporting(task)
-        outcome = await self._jobs.fail_job(
-            job_id=task.task_id,
-            attempt=attempt,
-            owner=owner,
-            error=traceback_text,
-            error_reason=error_reason,
-            failure=failure,
+        outcome = await self._report(
+            task,
+            self._jobs.fail_job(
+                job_id=task.task_id,
+                attempt=attempt,
+                owner=owner,
+                error=traceback_text,
+                error_reason=error_reason,
+                failure=failure,
+            ),
+            _FAIL_ENDS.get,
         )
-        self._ended(task, _FAIL_ENDS.get(outcome))
         return outcome in _ENDED
 
 

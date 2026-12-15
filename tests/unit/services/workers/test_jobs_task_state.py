@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import pytest
@@ -209,3 +210,62 @@ async def test_a_start_that_only_renews_reports_nothing() -> None:
 
     assert await state.start(TASK) is True
     assert reports == []
+
+
+class _SlowJobs(_Jobs):
+    """The report commits after a while; a stop can land before it answers."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.sent = asyncio.Event()
+
+    async def settle_job(self, **kwargs: Any) -> str:
+        self.sent.set()
+        await asyncio.sleep(0.05)
+        return await super().settle_job(**kwargs)
+
+    async def fail_job(self, **kwargs: Any) -> str:
+        self.sent.set()
+        await asyncio.sleep(0.05)
+        return await super().fail_job(**kwargs)
+
+
+async def _stop_mid_report(jobs: _SlowJobs, report) -> list:
+    ended: list = []
+    state = JobsTaskState(jobs, lease_seconds=90, on_end=lambda task, status: ended.append(status))
+    run = asyncio.create_task(report(state))
+    await asyncio.wait_for(jobs.sent.wait(), 1)
+    run.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(run, 1)
+    return ended
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("report", "jobs", "expected"),
+    [
+        (lambda state: state.complete(TASK, []), {"settled": "settled"}, [DocumentStatus.COMPLETED]),
+        (lambda state: state.complete(TASK, []), {"settled": "deleted"}, [DocumentStatus.CANCELLED]),
+        (lambda state: state.complete(TASK, []), {"settled": "stale"}, []),
+        (lambda state: state.fail(TASK, FAILURE, "tb", "boom"), {"failed": "failed"}, [DocumentStatus.FAILED]),
+        (lambda state: state.fail(TASK, FAILURE, "tb", "boom"), {"failed": "requeued"}, []),
+        (lambda state: state.start(TASK), {"renewed": {"job-1": True}}, [DocumentStatus.CANCELLED]),
+    ],
+    ids=["completed", "deleted", "stale", "failed", "requeued", "cancelled-at-start"],
+)
+async def test_a_stop_mid_report_still_tells_how_the_report_ended_the_job(report, jobs, expected) -> None:
+    """CodeRabbit on #1614: a stop landing after the report committed must not lose its outcome, which the callback
+    and the upload's settlement follow; a stale or requeued answer still tells nothing."""
+    assert await _stop_mid_report(_SlowJobs(**jobs), report) == expected
+
+
+@pytest.mark.asyncio
+async def test_a_stop_mid_report_whose_report_fails_tells_nothing_and_still_stops() -> None:
+    class _Failing(_SlowJobs):
+        async def settle_job(self, **kwargs: Any) -> str:
+            self.sent.set()
+            await asyncio.sleep(0.05)
+            raise ConnectionError("database gone")
+
+    assert await _stop_mid_report(_Failing(), lambda state: state.complete(TASK, [])) == []
