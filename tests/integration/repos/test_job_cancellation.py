@@ -2643,3 +2643,31 @@ async def test_a_replace_commit_and_an_account_delete_of_its_user_never_deadlock
         await _abandon(replace, account_delete)
 
     assert await postgres_store.pool.fetchval("SELECT count(*) FROM users WHERE id = $1", job.user_id) == 0
+
+
+async def test_a_completion_while_a_delete_only_holds_the_fence_ends_deleted(postgres_store, submission, callback_key):
+    """Review of #1560: a delete takes the file's fence first and runs its transaction later. A completion in between
+    finds no stop asked and no reason stored: the delete's fence alone says the file is being deleted, so the job ends
+    ``deleted``, not ``cancelled``, with no success callback."""
+    job = await _enqueue(postgres_store, submission, callback=True)
+    [running] = await _claim(postgres_store)
+    assert await _commit(postgres_store, running)
+    # As acquire_for_delete does: a delete takes the fence over from the indexing job.
+    assert await postgres_store.file_fence_repo.take_over(
+        partition=PARTITION,
+        file_id=job.file_id,
+        kind=FileFenceKind.DELETE,
+        holder_id="delete-1",
+        expected_holder_id=job.id,
+        ttl_seconds=60,
+    )
+    assert not (await _row(postgres_store, job.id))["cancel_requested"]
+
+    outcome = await postgres_store.job_repo.settle_job(
+        job_id=job.id, attempt=running.attempt, owner="worker-a", status=DocumentStatus.COMPLETED
+    )
+
+    assert outcome == "deleted"
+    row = await _row(postgres_store, job.id)
+    assert (row["status"], row["error_code"]) == ("CANCELLED", "deleted")
+    assert await postgres_store.job_repo.get_queue_callback(job.id) is None
