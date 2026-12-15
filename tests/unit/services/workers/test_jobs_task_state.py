@@ -269,3 +269,22 @@ async def test_a_stop_mid_report_whose_report_fails_tells_nothing_and_still_stop
             raise ConnectionError("database gone")
 
     assert await _stop_mid_report(_Failing(), lambda state: state.complete(TASK, [])) == []
+
+
+@pytest.mark.asyncio
+async def test_a_stop_mid_report_waits_a_bounded_time_for_a_report_stuck_on_the_pool(monkeypatch) -> None:
+    """CodeRabbit on #1614: a report waiting for a pool connection is bounded by nothing but this wait; past it, the
+    report is cancelled (it committed nothing), and the stop goes on, so a shutdown can't hang on an exhausted pool."""
+    import services.workers.jobs_task_state as jobs_task_state
+
+    monkeypatch.setattr(jobs_task_state, "REPORT_WAIT_SECONDS", 0.05)
+
+    class _Exhausted(_SlowJobs):
+        async def settle_job(self, **kwargs: Any) -> str:
+            self.sent.set()
+            await asyncio.Event().wait()  # never gets a connection
+            return "settled"
+
+    ended = await _stop_mid_report(_Exhausted(), lambda state: state.complete(TASK, []))
+
+    assert ended == []

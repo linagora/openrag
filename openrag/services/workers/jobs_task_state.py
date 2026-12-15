@@ -14,6 +14,12 @@ from core.utils.failure_kind import Failure
 
 _T = TypeVar("_T")
 
+#: How long a stop waits for a terminal report already in flight, its wait
+#: for a pool connection included (the database's command timeout doesn't
+#: bound that), before it abandons it: a shutdown stays bounded even with the
+#: pool exhausted. Within the worker's stop budget.
+REPORT_WAIT_SECONDS = 30.0
+
 #: ``fail_job`` outcomes that end the job FAILED: the client is told. The
 #: others don't: ``cancelled`` ends it with no callback, ``requeued`` and
 #: ``stale`` don't end it with this run.
@@ -76,7 +82,7 @@ class JobsTaskState(TaskStatePort):
 
         Once sent, the report may commit whatever happens to this run. A stop
         that lands while it is in flight doesn't abandon it: the report is
-        waited for (the database's own timeout bounds it), its outcome is told,
+        waited for, at most ``REPORT_WAIT_SECONDS``, its outcome is told,
         then the stop goes on. Otherwise a report that committed would lose its
         callback and its upload's settlement, which follow ``on_end``.
         """
@@ -84,9 +90,11 @@ class JobsTaskState(TaskStatePort):
         try:
             outcome = await asyncio.shield(report)
         except asyncio.CancelledError:
-            # A failed report ended nothing this run must follow up on.
+            # A failed report ended nothing this run must follow up on; one
+            # still waiting past REPORT_WAIT_SECONDS (a connection it never
+            # got) is cancelled, and committed nothing.
             with contextlib.suppress(Exception):
-                self._ended(task, ended(await report))
+                self._ended(task, ended(await asyncio.wait_for(report, REPORT_WAIT_SECONDS)))
             raise
         self._ended(task, ended(outcome))
         return outcome
