@@ -152,8 +152,8 @@ async def _shut_down_within_deadline(container: ServiceContainer, failure: BaseE
     pool close or a callback that ignores its cancel would hold the process
     until SIGKILL. So the shutdown gets ``CONTAINER_SHUTDOWN_TIMEOUT_SECONDS``,
     the tasks still left then get 1 s once cancelled, and past that the
-    process exits at once: every lease is given back by then, and the
-    connections close with the process.
+    process exits at once: every lease is given back by then, or left to
+    expire for the sweeper, and the connections close with the process.
     """
     shutdown = asyncio.ensure_future(container.shutdown())
     done, _ = await asyncio.wait({shutdown}, timeout=CONTAINER_SHUTDOWN_TIMEOUT_SECONDS)
