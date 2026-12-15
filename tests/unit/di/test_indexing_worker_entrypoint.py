@@ -166,6 +166,71 @@ async def test_only_the_queue_disables_milvus_rate_limit_retries(monkeypatch):
     assert observed == [False, True]
 
 
+_STALLED_WORKER = """
+import asyncio, sys
+from unittest.mock import MagicMock
+from core.config.root import Settings
+from di import indexing_worker
+from di.container import ServiceContainer
+from services.storage import milvus_store
+
+milvus_store.MilvusClient = MagicMock()
+milvus_store.AsyncMilvusClient = MagicMock()
+indexing_worker.load_config = lambda: Settings()
+indexing_worker.check_settings = lambda _: None
+indexing_worker.CONTAINER_SHUTDOWN_TIMEOUT_SECONDS = 0.2
+mode = sys.argv[1]
+
+
+async def ignore_cancels():
+    while True:
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            pass  # a pool close or a callback that won't let go
+
+
+async def initialize(container):
+    if mode == "callback":
+        asyncio.get_running_loop().create_task(ignore_cancels())
+    raise RuntimeError("stopped")
+
+
+async def shutdown(container):
+    if mode == "pool":
+        await ignore_cancels()
+
+
+ServiceContainer.initialize_indexing_worker = initialize
+ServiceContainer.shutdown = shutdown
+asyncio.run(indexing_worker.main(["--lane", "cpu"]))
+"""
+
+
+@pytest.mark.parametrize("stalled", ["pool", "callback"])
+def test_a_worker_whose_shutdown_ignores_its_cancel_still_exits_on_time(tmp_path, stalled):
+    """CodeRabbit on #1614: ``wait_for`` waits for a cancelled shutdown to unwind, and ``asyncio.run`` for every task
+    left. As a real process: a pool close, or a callback, that ignores its cancel can't keep the worker from exiting
+    within its shutdown budget."""
+    import os
+    import subprocess
+    import sys
+    import time
+    from pathlib import Path
+
+    script = tmp_path / "stalled_worker.py"
+    script.write_text(_STALLED_WORKER)
+    package = Path(indexing_worker.__file__).resolve().parents[1]
+    env = {**os.environ, "PYTHONPATH": str(package)}
+
+    started = time.monotonic()
+    result = subprocess.run([sys.executable, str(script), stalled], env=env, capture_output=True, text=True, timeout=60)
+
+    assert time.monotonic() - started < 30, result.stderr[-2000:]
+    assert result.returncode == 1, result.stderr[-2000:]
+    assert "outlasted its deadline" in result.stderr
+
+
 @pytest.mark.asyncio
 async def test_a_shutdown_that_hangs_on_the_pools_is_cut_off(monkeypatch):
     """CodeRabbit on #1614: closing a pool waits for every connection still checked out. Past its deadline, the
@@ -189,8 +254,16 @@ async def test_a_shutdown_that_hangs_on_the_pools_is_cut_off(monkeypatch):
     async def hangs(container):
         await asyncio.Event().wait()
 
+    class Exited(BaseException):
+        pass
+
+    def hard_exit(code: int):
+        raise Exited(code)
+
     monkeypatch.setattr(ServiceContainer, "initialize_indexing_worker", initialize)
     monkeypatch.setattr(ServiceContainer, "shutdown", hangs)
+    monkeypatch.setattr(indexing_worker, "_hard_exit", hard_exit)
 
-    with pytest.raises(Stopped):
+    with pytest.raises(Exited) as exited:
         await asyncio.wait_for(indexing_worker.main(["--lane", "cpu"]), timeout=5)
+    assert exited.value.args == (1,)

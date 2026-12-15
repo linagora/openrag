@@ -62,7 +62,8 @@ def test_compose_waits_for_the_longest_stop_the_worker_can_take() -> None:
     after = CLEANUP_TIMEOUT_SECONDS + GIVE_BACK_TIMEOUT_SECONDS + CALLBACK_TIMEOUT_SECONDS + SETTLE_UPLOAD_TIMEOUT_SECONDS
     held_callbacks = CALLBACK_TIMEOUT_SECONDS  # QueueWorker._finish_held
     heartbeat_stop = HEARTBEAT_SECONDS + 5.0  # Heartbeat.stop's default join
-    container_stop = CONTAINER_SHUTDOWN_TIMEOUT_SECONDS  # the sweeper's drain, then the pools' close
+    # The sweeper's drain and the pools' close, then 1 s for the tasks left once cancelled.
+    container_stop = CONTAINER_SHUTDOWN_TIMEOUT_SECONDS + 1.0
 
     assert worker["stop_grace_period"].endswith("s")
     assert float(worker["stop_grace_period"][:-1]) > (

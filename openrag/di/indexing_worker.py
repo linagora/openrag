@@ -14,9 +14,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import math
+import os
 import signal
 from collections.abc import Awaitable, Callable, Sequence
-from typing import TYPE_CHECKING, get_args
+from typing import TYPE_CHECKING, NoReturn, get_args
 
 from core.config import load_config
 from core.models.catalog import QueueLane
@@ -114,6 +115,7 @@ async def main(argv: Sequence[str] | None = None) -> None:
     check_settings(settings)
     # The queue owns backoff. Waiting for SDK retries here would hold a worker slot.
     container = ServiceContainer(settings, vector_store=MilvusVectorStore(settings.vectordb, retry_on_rate_limit=False))
+    failure: BaseException | None = None
     try:
         await container.initialize_indexing_worker()
         worker = QueueWorker(
@@ -130,11 +132,46 @@ async def main(argv: Sequence[str] | None = None) -> None:
         for signum in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(signum, worker.request_shutdown)
         await worker.run()
+    except BaseException as exc:
+        failure = exc
+        raise
     finally:
-        try:
-            await asyncio.wait_for(container.shutdown(), CONTAINER_SHUTDOWN_TIMEOUT_SECONDS)
-        except TimeoutError:
-            logger.warning("The worker's shutdown outlasted its deadline; exiting with connections still open")
+        await _shut_down_within_deadline(container, failure)
+
+
+#: Leaves the process at once, skipping what ``asyncio.run`` would still wait
+#: for. Replaced in tests.
+_hard_exit: Callable[[int], NoReturn] = os._exit
+
+
+async def _shut_down_within_deadline(container: ServiceContainer, failure: BaseException | None) -> None:
+    """Shut the container down, then leave no task behind, within a hard deadline.
+
+    ``asyncio.wait_for`` would still wait for a cancelled shutdown to unwind,
+    and ``asyncio.run`` waits for every task left when ``main`` returns: a
+    pool close or a callback that ignores its cancel would hold the process
+    until SIGKILL. So the shutdown gets ``CONTAINER_SHUTDOWN_TIMEOUT_SECONDS``,
+    the tasks still left then get 1 s once cancelled, and past that the
+    process exits at once: every lease is given back by then, and the
+    connections close with the process.
+    """
+    shutdown = asyncio.ensure_future(container.shutdown())
+    done, _ = await asyncio.wait({shutdown}, timeout=CONTAINER_SHUTDOWN_TIMEOUT_SECONDS)
+    stuck = not done
+    if not stuck:
+        shutdown.exception()  # read: a failed shutdown is logged by the container
+        current = asyncio.current_task()
+        left = {task for task in asyncio.all_tasks() if task is not current and not task.done()}
+        for task in left:
+            task.cancel()
+        if left:
+            _, still = await asyncio.wait(left, timeout=1.0)
+            stuck = bool(still)
+    if stuck:
+        if failure is not None:
+            logger.opt(exception=failure).error("The queue worker stopped on an error")
+        logger.warning("The worker's shutdown outlasted its deadline; exiting with connections still open")
+        _hard_exit(1)
 
 
 if __name__ == "__main__":
