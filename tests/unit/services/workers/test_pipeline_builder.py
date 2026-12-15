@@ -1,5 +1,7 @@
 import asyncio
+import inspect
 from contextlib import asynccontextmanager
+from typing import Any
 
 import pytest
 from core.config.indexation_pipeline import IndexationPipelineConfig
@@ -2415,6 +2417,90 @@ async def test_a_stop_requested_mid_run_lets_the_started_stage_finish_and_starts
 
     assert len(parser.calls) == 1
     assert embedder.calls == [] and vector_store.calls == []
+
+
+class _StopOnceCalled:
+    """A component that asks the run to stop once it has run: the next stage's guard sees it."""
+
+    def __init__(self, inner: Any, method: str, stop: list[bool]) -> None:
+        self._inner = inner
+        self._method = method
+        self._stop = stop
+
+    def __getattr__(self, name: str) -> Any:
+        attribute = getattr(self._inner, name)
+        if name != self._method:
+            return attribute
+
+        if not inspect.iscoroutinefunction(attribute):
+
+            def stop_after_sync(*args: Any, **kwargs: Any) -> Any:
+                result = attribute(*args, **kwargs)
+                self._stop.append(True)
+                return result
+
+            return stop_after_sync
+
+        async def stop_after(*args: Any, **kwargs: Any) -> Any:
+            result = await attribute(*args, **kwargs)
+            self._stop.append(True)
+            return result
+
+        return stop_after
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["caption", "contextualize", "topic_tag"])
+async def test_a_stop_requested_before_an_enrichment_stage_stops_the_run(tmp_path, stage):
+    """The enrichment stages degrade on failure; a stop before one is not a failure (#1614 review).
+
+    Before caption, with ``save_markdown``, a degraded caption went on to write the markdown copy of a stopped file.
+    """
+    from core.utils.exceptions import IndexingCancelledError
+
+    stop: list[bool] = []
+    upload = tmp_path / "note.pdf"
+    upload.write_bytes(b"%PDF-1.4")
+    document = _stored_document(upload)
+    processed = ProcessedDocument(
+        document_id=document.id, text_blocks=[TextBlock(text="hello")], images=[ImageBlock(image_bytes=b"png")]
+    )
+    vlm, contextualizer, tagger = FakeVLM(), FakeContextualizer(), FakeTopicTagger()
+    parser = FakeParser(processed)
+    chunker = FakeChunker([Chunk(id="c1", text="hello", partition="tenant-a")])
+    if stage == "caption":
+        parser = _StopOnceCalled(parser, "parse", stop)
+    elif stage == "contextualize":
+        chunker = _StopOnceCalled(chunker, "chunk", stop)
+    else:
+        contextualizer = _StopOnceCalled(contextualizer, "contextualize", stop)
+    embedder, vector_store = FakeEmbedder([[1.0]]), FakeVectorStore()
+    pipeline = build_indexing_pipeline(
+        parser=parser,
+        chunker=chunker,
+        embedder=embedder,
+        vector_store=vector_store,
+        vlm=vlm,
+        contextualizer=contextualizer,
+        topic_tagger=tagger,
+        save_markdown=True,
+        upload_store=FsObjectStore(tmp_path),
+    )
+    row = {
+        "document": document,
+        "partition": "tenant-a",
+        "filename": "note.pdf",
+        "indexation_config": {"enable_contextualization": True, "enable_topic_tagging": True},
+    }
+
+    with pytest.raises(IndexingCancelledError, match=f"before its {stage} stage"):
+        await pipeline.run(row, stop_requested=lambda: bool(stop))
+
+    assert "degraded_stages" not in row or stage not in row["degraded_stages"]
+    assert embedder.calls == [] and vector_store.calls == []
+    assert (vlm.calls == []) is (stage == "caption")
+    assert not (tmp_path / "note.pdf.md").exists() if stage == "caption" else True
+    assert (tagger.calls == []) is True
 
 
 @pytest.mark.asyncio

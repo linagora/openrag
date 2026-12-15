@@ -20,7 +20,13 @@ from core.models.document import Document, DocumentType, ProcessedDocument
 from core.observability.metric_specs import STAGE_VALUES
 from core.observability.ray_metrics import observe_stage_duration
 from core.ports.object_store import ObjectStore
-from core.utils.exceptions import ConfigError, InvalidObjectKeyError, NoIndexableContentError, PipelineError
+from core.utils.exceptions import (
+    ConfigError,
+    IndexingCancelledError,
+    InvalidObjectKeyError,
+    NoIndexableContentError,
+    PipelineError,
+)
 from core.utils.logging import get_logger
 from core.utils.object_keys import markdown_sidecar_key
 from core.vector_stores.vector_store import VectorStore
@@ -329,12 +335,17 @@ class IndexingPipeline:
 
             Cancellation still propagates: ``CancelledError`` is a
             ``BaseException``, so a cancelled task is never mistaken for a
-            degraded one. Each stage leaves the row's input intact on failure
+            degraded one, and a stop asked before the stage
+            (``IndexingCancelledError``) is re-raised. Each stage leaves the row's input intact on failure
             (only successful stages overwrite ``processed_document``/``chunks``),
             so the next stage runs on the un-enriched value.
             """
             try:
                 await _timed(name, coro, degradable=True)
+            except IndexingCancelledError:
+                # A stop asked before the stage is not the stage failing: the
+                # run ends here, before the markdown copy or any later write.
+                raise
             except Exception as exc:  # noqa: BLE001 - enrichment must not fail the file
                 row.setdefault("degraded_stages", {})[name] = str(exc)
                 logger.bind(
