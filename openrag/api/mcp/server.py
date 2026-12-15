@@ -36,6 +36,7 @@ from api.mcp.auth_context import (
     set_auth_context,
 )
 from core.config import load_config
+from core.config.indexing_backend import check_indexing_backend, uses_ray
 from core.utils.logging import get_logger
 from di.container import ServiceContainer
 from di.workers import ensure_worker_bootstrap
@@ -71,24 +72,34 @@ def _service():
     return _require_container().mcp_service
 
 
+def _start_ray() -> None:
+    """Start an embedded Ray, or join the cluster ``RAY_ADDRESS`` names, unless Ray is running."""
+    if ray.is_initialized():
+        return
+    _ray_address = os.environ.get("RAY_ADDRESS")
+    if _ray_address:
+        # Attach to an external Ray cluster; the head node owns the dashboard.
+        ray.init(address=_ray_address, ignore_reinit_error=True)
+    else:
+        # Bind the Ray dashboard to localhost by default; it is
+        # unauthenticated (CVE-2023-48022). Override via RAY_DASHBOARD_HOST
+        # behind an auth proxy. The cluster is this one node, so its other
+        # ports listen on loopback too.
+        ray.init(
+            dashboard_host=os.environ.get("RAY_DASHBOARD_HOST", "127.0.0.1"),
+            ignore_reinit_error=True,
+            _node_ip_address="127.0.0.1",
+        )
+
+
 async def _startup() -> None:
     global _container
-    if not ray.is_initialized():
-        _ray_address = os.environ.get("RAY_ADDRESS")
-        if _ray_address:
-            # Attach to an external Ray cluster; the head node owns the dashboard.
-            ray.init(address=_ray_address, ignore_reinit_error=True)
-        else:
-            # Bind the Ray dashboard to localhost by default; it is
-            # unauthenticated (CVE-2023-48022). Override via RAY_DASHBOARD_HOST
-            # behind an auth proxy. The cluster is this one node, so its other
-            # ports listen on loopback too.
-            ray.init(
-                dashboard_host=os.environ.get("RAY_DASHBOARD_HOST", "127.0.0.1"),
-                ignore_reinit_error=True,
-                _node_ip_address="127.0.0.1",
-            )
-    ensure_worker_bootstrap(config)
+    check_indexing_backend(config)
+    if uses_ray(config):
+        _start_ray()
+        ensure_worker_bootstrap(config)
+    else:
+        logger.info("MCP server: INDEXING_BACKEND=queue, Ray is not started")
     container = ServiceContainer(config)
     try:
         await container.initialize()

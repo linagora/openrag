@@ -1,0 +1,108 @@
+"""The API's startup with each indexing backend (#1599).
+
+The first part of the no-Ray acceptance test (#1602): with ``INDEXING_BACKEND=queue`` the
+lifespan neither starts nor joins Ray, nor creates the worker actors, so it runs
+here with both made to fail. The container is a fake: what it builds without
+Ray is the container wiring's own test (#1599).
+"""
+
+from __future__ import annotations
+
+import ast
+import importlib
+import sys
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from core.config import indexing_backend
+from core.utils.exceptions import ConfigError
+
+
+@pytest.fixture(scope="module")
+def main():
+    """``api.main``, imported without Chainlit, whose mount needs the app's working directory."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("WITH_CHAINLIT_UI", "false")
+        for name in ("api.runtime_flags", "api.main"):
+            patch.delitem(sys.modules, name, raising=False)
+        yield importlib.import_module("api.main")
+
+
+@pytest.fixture
+def startup(main, monkeypatch):
+    """Record what the lifespan starts; Ray and the worker bootstrap fail if it starts them."""
+    calls: list[str] = []
+    container = MagicMock()
+    container.initialize = AsyncMock(side_effect=lambda **_: calls.append("container"))
+    container.shutdown = AsyncMock()
+
+    def ray_init(*args, **kwargs):
+        calls.append("ray.init")
+        raise AssertionError("Ray started")
+
+    def bootstrap(settings):
+        calls.append("worker bootstrap")
+
+    monkeypatch.setattr(main.ray, "is_initialized", lambda: False)
+    monkeypatch.setattr(main.ray, "init", ray_init)
+    monkeypatch.setattr(main, "ensure_worker_bootstrap", bootstrap)
+    monkeypatch.setattr(main, "ServiceContainer", lambda settings: container)
+    monkeypatch.setattr(main, "prime_max_model_tokens", AsyncMock())
+    monkeypatch.setattr(main, "set_container", lambda live: None)
+    monkeypatch.delenv("RAY_ADDRESS", raising=False)
+    return calls
+
+
+def _backend(main, monkeypatch, backend: str) -> None:
+    settings = main.settings
+    loader = settings.loader.model_copy(update={"indexing_backend": backend})
+    monkeypatch.setattr(main, "settings", settings.model_copy(update={"loader": loader}))
+
+
+async def _run_lifespan(main) -> None:
+    async with main.lifespan(main.app):
+        pass
+
+
+async def test_the_queue_backend_starts_the_api_without_ray(main, monkeypatch, startup):
+    monkeypatch.setattr(indexing_backend, "QUEUE_DISPATCHER_AVAILABLE", True)
+    _backend(main, monkeypatch, "queue")
+
+    await _run_lifespan(main)
+
+    assert startup == ["container"]
+
+
+async def test_the_ray_backend_starts_ray_then_the_workers_then_the_container(main, monkeypatch, startup):
+    _backend(main, monkeypatch, "ray")
+    monkeypatch.setattr(main, "_init_ray", lambda: startup.append("ray.init"))
+
+    await _run_lifespan(main)
+
+    assert startup == ["ray.init", "worker bootstrap", "container"]
+
+
+async def test_a_backend_refused_stops_the_startup_before_anything_starts(main, monkeypatch, startup):
+    _backend(main, monkeypatch, "queue")
+
+    with pytest.raises(ConfigError, match="INDEXING_BACKEND=queue"):
+        await _run_lifespan(main)
+
+    assert startup == []
+
+
+def test_the_ray_serve_launcher_checks_the_backend_before_ray_serve_starts(main):
+    """``python -m api.main`` runs no lifespan before Ray Serve starts Ray: the launcher checks first."""
+    tree = ast.parse(Path(main.__file__).read_text(encoding="utf-8"))
+    launcher = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.If) and ast.unparse(node.test).replace("'", '"') == '__name__ == "__main__"'
+    )
+    calls = [node for node in ast.walk(launcher) if isinstance(node, ast.Call)]
+    checks = [call.lineno for call in calls if ast.unparse(call.func) == "check_indexing_backend"]
+    serve_starts = [call.lineno for call in calls if ast.unparse(call.func) in {"serve.start", "_init_ray"}]
+
+    assert checks, "the launcher never calls check_indexing_backend"
+    assert serve_starts and min(checks) < min(serve_starts)

@@ -281,3 +281,59 @@ async def test_startup_shuts_down_container_when_initialize_fails(monkeypatch):
 
     assert calls == ["bootstrap", "initialize", "shutdown"]
     assert server._container is None
+
+
+def _mcp_startup(monkeypatch, backend: str) -> list[str]:
+    """Run with *backend*; Ray and the worker bootstrap record a call, and fail if they are not expected."""
+    calls: list[str] = []
+
+    class Container:
+        async def initialize(self):
+            calls.append("container")
+
+        async def shutdown(self):
+            calls.append("shutdown")
+
+    loader = server.config.loader.model_copy(update={"indexing_backend": backend})
+    monkeypatch.setattr(server, "config", server.config.model_copy(update={"loader": loader}))
+    monkeypatch.setattr(server.ray, "is_initialized", lambda: False)
+    monkeypatch.setattr(server.ray, "init", lambda *args, **kwargs: calls.append("ray.init"))
+    monkeypatch.setattr(server, "ensure_worker_bootstrap", lambda settings: calls.append("worker bootstrap"))
+    monkeypatch.setattr(server, "ServiceContainer", lambda _config: Container())
+    monkeypatch.setattr(server, "_container", None)
+    monkeypatch.delenv("RAY_ADDRESS", raising=False)
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_the_queue_backend_starts_the_mcp_server_without_ray(monkeypatch):
+    from core.config import indexing_backend
+
+    monkeypatch.setattr(indexing_backend, "QUEUE_DISPATCHER_AVAILABLE", True)
+    calls = _mcp_startup(monkeypatch, "queue")
+
+    await server._startup()
+
+    assert calls == ["container"]
+    assert server._container is not None
+
+
+@pytest.mark.asyncio
+async def test_the_ray_backend_starts_ray_for_the_mcp_server(monkeypatch):
+    calls = _mcp_startup(monkeypatch, "ray")
+
+    await server._startup()
+
+    assert calls == ["ray.init", "worker bootstrap", "container"]
+
+
+@pytest.mark.asyncio
+async def test_a_backend_refused_stops_the_mcp_server_before_anything_starts(monkeypatch):
+    from core.utils.exceptions import ConfigError
+
+    calls = _mcp_startup(monkeypatch, "queue")
+
+    with pytest.raises(ConfigError, match="INDEXING_BACKEND=queue"):
+        await server._startup()
+
+    assert calls == []

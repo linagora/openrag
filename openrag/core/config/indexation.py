@@ -211,6 +211,11 @@ class LoaderConfig(ConfigMixin):
     # fences only, as before. ``postgres``: a Postgres fence too, which also
     # covers a replace and refuses a catalog write whose fence was taken.
     file_fences: Literal["ray", "postgres"] = "ray"
+    # Which runtime indexes files (#1582, #1598). ``ray``: the Ray worker
+    # actors, as before. ``queue``: jobs in Postgres run by queue workers, and
+    # no process starts or joins Ray. Read once at startup: changing it is a
+    # full restart. Checked by ``core.config.indexing_backend``.
+    indexing_backend: Literal["ray", "queue"] = "ray"
     mimetypes: MimetypesConfig = Field(default_factory=MimetypesConfig)
     local_whisper: LocalWhisperConfig = Field(default_factory=LocalWhisperConfig)
     file_loaders: FileLoadersConfig = Field(default_factory=FileLoadersConfig)

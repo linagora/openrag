@@ -186,7 +186,7 @@ prompts:
 # --- Document loader ---
 loader:
   # Env: IMAGE_CAPTIONING, SAVE_MARKDOWN, SAVE_UPLOADED_FILES,
-  #      CONTENT_DEDUPLICATION_ENABLED, FILE_FENCES, CSV_BATCH_SIZE,
+  #      CONTENT_DEDUPLICATION_ENABLED, FILE_FENCES, INDEXING_BACKEND, CSV_BATCH_SIZE,
   #      CSV_DELIMITER, XLSX_BATCH_SIZE, XLSX_CHARTS
   csv_batch_size: 10000
   # Null enables delimiter sniffing. Set one character to force a delimiter.
@@ -206,6 +206,8 @@ loader:
   content_deduplication_enabled: true
   # ray | postgres. Where the per-file fences live; see FILE_FENCES.
   file_fences: ray
+  # ray | queue. Which runtime indexes files; see INDEXING_BACKEND.
+  indexing_backend: ray
 
   mimetypes:
     text/plain: .txt
