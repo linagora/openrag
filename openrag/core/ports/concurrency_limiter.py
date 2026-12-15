@@ -12,6 +12,10 @@ The contract, for every implementation:
 * **One call.** ``async with limiter.permit("llm_indexing"): ...`` waits for a
   permit of that budget, holds it for the block, and gives it back when the
   block ends: on success, on an error and on a cancellation alike.
+* **One permit per block.** Each ``permit`` call gives a new permit, for one
+  ``async with`` block, entered once. A caller that makes many calls keeps the
+  limiter, or ``lambda: limiter.permit(name)`` as ``Summarizer`` takes its
+  semaphore, never one permit.
 * **Never more than the budget.** At no time are more permits of one budget
   held than the budget allows. Budgets are independent: permits held on one
   never delay another (indexing's ``llm_indexing`` never holds up chat's
@@ -25,8 +29,10 @@ The contract, for every implementation:
   budget is a code change, not a configuration value, so a typo can't create
   an unbounded limit: ``permit`` refuses any other name with ``ValueError``,
   before waiting.
-* **Budgets are read once,** when the limiter is built. A value is a whole
-  number of at least 1, or ``None`` for no limit.
+* **Budgets are read once,** when the limiter is built, from a mapping that
+  names every budget: a whole number of at least 1, or ``None`` for no limit.
+  A missing or an extra name, or any other value, is refused with
+  ``ValueError``.
 """
 
 from __future__ import annotations
@@ -42,17 +48,21 @@ LIMITER_NAMES: tuple[LimiterName, ...] = get_args(LimiterName)
 
 
 class ConcurrencyLimiter(ABC):
-    """Permits against one budget per :data:`LimiterName`."""
+    """Permits against one budget per :data:`LimiterName`.
+
+    An implementation provides :meth:`_permit`; :meth:`permit` refuses an
+    unknown name before asking it.
+    """
+
+    def permit(self, name: LimiterName) -> AbstractAsyncContextManager[None]:
+        """A new permit of budget *name*, for one ``async with`` block; ``ValueError`` for an unknown name."""
+        if name not in LIMITER_NAMES:
+            raise ValueError(f"unknown concurrency limiter {name!r}; the limiters are {', '.join(LIMITER_NAMES)}")
+        return self._permit(name)
 
     @abstractmethod
-    def permit(self, name: LimiterName) -> AbstractAsyncContextManager[None]:
-        """A permit of budget *name*, held for the ``async with`` block; ``ValueError`` for an unknown name."""
+    def _permit(self, name: LimiterName) -> AbstractAsyncContextManager[None]:
+        """A new permit of budget *name*, one of :data:`LIMITER_NAMES`."""
 
 
-def check_limiter_name(name: str) -> None:
-    """Refuse *name* unless it is one of :data:`LIMITER_NAMES`."""
-    if name not in LIMITER_NAMES:
-        raise ValueError(f"unknown concurrency limiter {name!r}; the limiters are {', '.join(LIMITER_NAMES)}")
-
-
-__all__ = ["LIMITER_NAMES", "ConcurrencyLimiter", "LimiterName", "check_limiter_name"]
+__all__ = ["LIMITER_NAMES", "ConcurrencyLimiter", "LimiterName"]

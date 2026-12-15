@@ -11,7 +11,8 @@ mapping that names every budget::
             return LocalConcurrencyLimiter
 
 What only one implementation does is tested in that implementation's own
-module, not here.
+module, not here. A limiter slower to hand a permit on than an in-process one
+raises :attr:`ConcurrencyLimiterConformance.SETTLE`.
 """
 
 from __future__ import annotations
@@ -22,9 +23,6 @@ from collections.abc import Callable, Mapping
 import pytest
 from core.ports.concurrency_limiter import LIMITER_NAMES, ConcurrencyLimiter, LimiterName
 
-#: Long enough for a waiter that could enter to have entered.
-SETTLE = 0.2
-
 MakeLimiter = Callable[[Mapping[LimiterName, int | None]], ConcurrencyLimiter]
 
 
@@ -33,10 +31,10 @@ def budgets(**given: int | None) -> dict[LimiterName, int | None]:
     return {name: given.get(name) for name in LIMITER_NAMES}
 
 
-async def enters_now(limiter: ConcurrencyLimiter, name: LimiterName) -> bool:
-    """Whether a permit of *name* is free: taken, then given back, within ``SETTLE``."""
+async def enters_now(limiter: ConcurrencyLimiter, name: LimiterName, settle: float) -> bool:
+    """Whether a permit of *name* is free: taken, then given back, within *settle* seconds."""
     try:
-        async with asyncio.timeout(SETTLE):
+        async with asyncio.timeout(settle):
             async with limiter.permit(name):
                 return True
     except TimeoutError:
@@ -46,7 +44,8 @@ async def enters_now(limiter: ConcurrencyLimiter, name: LimiterName) -> bool:
 class Holder:
     """A task holding a permit of *name* until :meth:`leave`."""
 
-    def __init__(self, limiter: ConcurrencyLimiter, name: LimiterName) -> None:
+    def __init__(self, limiter: ConcurrencyLimiter, name: LimiterName, settle: float) -> None:
+        self._settle = settle
         self.entered = asyncio.Event()
         self._leave = asyncio.Event()
         self.task = asyncio.create_task(self._hold(limiter, name))
@@ -57,7 +56,7 @@ class Holder:
             await self._leave.wait()
 
     async def wait_entered(self) -> None:
-        await asyncio.wait_for(self.entered.wait(), SETTLE * 5)
+        await asyncio.wait_for(self.entered.wait(), self._settle * 5)
 
     async def leave(self) -> None:
         self._leave.set()
@@ -66,6 +65,9 @@ class Holder:
 
 class ConcurrencyLimiterConformance:
     """Subclass it and provide ``make_limiter``."""
+
+    #: Long enough for a waiter that could enter to have entered.
+    SETTLE = 0.2
 
     @pytest.fixture
     def make_limiter(self) -> MakeLimiter:
@@ -85,17 +87,17 @@ class ConcurrencyLimiterConformance:
                     await asyncio.sleep(0)
                 in_flight -= 1
 
-        await asyncio.wait_for(asyncio.gather(*(call() for _ in range(30))), SETTLE * 25)
+        await asyncio.wait_for(asyncio.gather(*(call() for _ in range(30))), self.SETTLE * 25)
 
         assert peak == 3
         assert in_flight == 0
 
     async def test_a_waiter_enters_once_a_permit_comes_back(self, make_limiter):
         limiter = make_limiter(budgets(vlm=1))
-        holder = Holder(limiter, "vlm")
+        holder = Holder(limiter, "vlm", self.SETTLE)
         await holder.wait_entered()
-        waiter = Holder(limiter, "vlm")
-        await asyncio.sleep(SETTLE)
+        waiter = Holder(limiter, "vlm", self.SETTLE)
+        await asyncio.sleep(self.SETTLE)
         assert not waiter.entered.is_set()
 
         await holder.leave()
@@ -109,7 +111,7 @@ class ConcurrencyLimiterConformance:
         async with limiter.permit("stt"):
             pass
 
-        assert await enters_now(limiter, "stt")
+        assert await enters_now(limiter, "stt", self.SETTLE)
 
     async def test_a_permit_comes_back_when_the_block_raises(self, make_limiter):
         limiter = make_limiter(budgets(stt=1))
@@ -118,26 +120,26 @@ class ConcurrencyLimiterConformance:
             async with limiter.permit("stt"):
                 raise RuntimeError("endpoint failed")
 
-        assert await enters_now(limiter, "stt")
+        assert await enters_now(limiter, "stt", self.SETTLE)
 
     async def test_a_permit_comes_back_when_its_holder_is_cancelled(self, make_limiter):
         limiter = make_limiter(budgets(llm_chat=1))
-        holder = Holder(limiter, "llm_chat")
+        holder = Holder(limiter, "llm_chat", self.SETTLE)
         await holder.wait_entered()
 
         holder.task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await holder.task
 
-        assert await enters_now(limiter, "llm_chat")
+        assert await enters_now(limiter, "llm_chat", self.SETTLE)
 
     async def test_a_waiter_cancelled_while_it_waits_takes_nothing(self, make_limiter):
         limiter = make_limiter(budgets(llm_indexing=1))
-        holder = Holder(limiter, "llm_indexing")
+        holder = Holder(limiter, "llm_indexing", self.SETTLE)
         await holder.wait_entered()
-        cancelled = Holder(limiter, "llm_indexing")
-        after = Holder(limiter, "llm_indexing")
-        await asyncio.sleep(SETTLE)
+        cancelled = Holder(limiter, "llm_indexing", self.SETTLE)
+        after = Holder(limiter, "llm_indexing", self.SETTLE)
+        await asyncio.sleep(self.SETTLE)
 
         cancelled.task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -147,15 +149,15 @@ class ConcurrencyLimiterConformance:
         # The permit goes to the next waiter, and comes back whole after it.
         await after.wait_entered()
         await after.leave()
-        assert await enters_now(limiter, "llm_indexing")
+        assert await enters_now(limiter, "llm_indexing", self.SETTLE)
 
     async def test_a_waiter_cancelled_as_a_permit_comes_back_to_it_hands_the_permit_on(self, make_limiter):
         limiter = make_limiter(budgets(llm_indexing=1))
         held = limiter.permit("llm_indexing")
         await held.__aenter__()
-        cancelled = Holder(limiter, "llm_indexing")
-        after = Holder(limiter, "llm_indexing")
-        await asyncio.sleep(SETTLE)
+        cancelled = Holder(limiter, "llm_indexing", self.SETTLE)
+        after = Holder(limiter, "llm_indexing", self.SETTLE)
+        await asyncio.sleep(self.SETTLE)
 
         # Given back, then the waiter it went to is cancelled before it resumes.
         await held.__aexit__(None, None, None)
@@ -165,17 +167,17 @@ class ConcurrencyLimiterConformance:
 
         await after.wait_entered()
         await after.leave()
-        assert await enters_now(limiter, "llm_indexing")
+        assert await enters_now(limiter, "llm_indexing", self.SETTLE)
 
     async def test_budgets_are_independent(self, make_limiter):
         """Indexing holding all its LLM permits doesn't hold up chat's."""
         limiter = make_limiter(budgets(llm_indexing=2, llm_chat=1))
-        holders = [Holder(limiter, "llm_indexing") for _ in range(2)]
+        holders = [Holder(limiter, "llm_indexing", self.SETTLE) for _ in range(2)]
         for holder in holders:
             await holder.wait_entered()
 
-        assert not await enters_now(limiter, "llm_indexing")
-        assert await enters_now(limiter, "llm_chat")
+        assert not await enters_now(limiter, "llm_indexing", self.SETTLE)
+        assert await enters_now(limiter, "llm_chat", self.SETTLE)
 
         for holder in holders:
             await holder.leave()
@@ -183,11 +185,11 @@ class ConcurrencyLimiterConformance:
     @pytest.mark.parametrize("name", LIMITER_NAMES)
     async def test_an_unset_budget_never_waits(self, make_limiter, name):
         limiter = make_limiter(budgets())
-        holders = [Holder(limiter, name) for _ in range(50)]
+        holders = [Holder(limiter, name, self.SETTLE) for _ in range(50)]
 
         for holder in holders:
             await holder.wait_entered()
-        assert await enters_now(limiter, name)
+        assert await enters_now(limiter, name, self.SETTLE)
 
         for holder in holders:
             await holder.leave()
@@ -196,13 +198,13 @@ class ConcurrencyLimiterConformance:
     async def test_each_name_has_its_own_budget(self, make_limiter, name):
         """A budget set on one name bounds that name, whichever it is."""
         limiter = make_limiter(budgets(**{name: 1}))
-        holder = Holder(limiter, name)
+        holder = Holder(limiter, name, self.SETTLE)
         await holder.wait_entered()
 
-        assert not await enters_now(limiter, name)
+        assert not await enters_now(limiter, name, self.SETTLE)
 
         await holder.leave()
-        assert await enters_now(limiter, name)
+        assert await enters_now(limiter, name, self.SETTLE)
 
     @pytest.mark.parametrize("name", ["llm", "LLM_INDEXING", "embed", ""])
     def test_an_unknown_name_is_refused_before_waiting(self, make_limiter, name):
@@ -210,3 +212,30 @@ class ConcurrencyLimiterConformance:
 
         with pytest.raises(ValueError, match="unknown concurrency limiter"):
             limiter.permit(name)
+
+    async def test_each_call_gives_a_permit_of_its_own(self, make_limiter):
+        """A caller that kept one permit for many calls would fail on a limiter shared by pods."""
+        limiter = make_limiter(budgets(embed_indexing=2))
+        first, second = limiter.permit("embed_indexing"), limiter.permit("embed_indexing")
+
+        assert first is not second
+        async with first, second:
+            assert not await enters_now(limiter, "embed_indexing", self.SETTLE)
+        assert await enters_now(limiter, "embed_indexing", self.SETTLE)
+
+    def test_every_budget_must_be_named(self, make_limiter):
+        given = budgets(llm_indexing=4)
+        del given["stt"]
+
+        with pytest.raises(ValueError, match="stt"):
+            make_limiter(given)
+
+    def test_a_name_that_is_no_limiter_is_refused_at_build(self, make_limiter):
+        with pytest.raises(ValueError, match="llm"):
+            make_limiter({**budgets(), "llm": 4})
+
+    @pytest.mark.parametrize("budget", [0, -1, 2.5, "4", True])
+    def test_a_budget_must_be_a_whole_number_of_at_least_one(self, make_limiter, budget):
+        """A budget of 0 would make every call wait forever."""
+        with pytest.raises(ValueError, match="vlm"):
+            make_limiter(budgets(vlm=budget))
