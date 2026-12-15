@@ -236,7 +236,7 @@ async def test_a_delete_refuses_the_commit_of_a_running_replace(postgres_store, 
 
 @pytest.mark.parametrize("path", ["fail", "sweep"])
 async def test_a_delete_after_the_commit_is_not_lost_when_the_job_goes_back(postgres_store, submission, path):
-    """D20, the review of #1540: the deleted file is not indexed again.
+    """The review of #1540: the deleted file is not indexed again.
 
     The job commits; the delete flags it and takes the fence; before the delete
     removes the catalog row, a post-commit step fails or the lease expires.
@@ -334,7 +334,7 @@ async def test_a_queued_jobs_content_claim_outlives_its_24_hours(postgres_store,
 
 
 async def test_a_cancel_of_a_job_that_already_ran_records_its_chunk_removal(postgres_store, submission):
-    """Section 4: a requeued job cancelled, superseded or deleted has no later run to clean up."""
+    """A requeued job cancelled, superseded or deleted has no later run to clean up."""
     ran = await _enqueue(postgres_store, submission, 1)
     never_ran = await _enqueue(postgres_store, submission, 2)
     [running] = await _claim(postgres_store)
@@ -1610,7 +1610,7 @@ async def test_the_upload_cleanup_locks_only_the_keys_of_the_records_it_picks(po
 async def test_a_completion_after_the_files_delete_ends_cancelled_without_a_success_callback(
     postgres_store, submission, callback_key
 ):
-    """D20: the job committed, then its file was deleted; its completion must not announce the file."""
+    """The job committed, then its file was deleted; its completion must not announce the file."""
     job = await _enqueue(postgres_store, submission, callback=True)
     [running] = await _claim(postgres_store)
     assert await _commit(postgres_store, running)
@@ -2297,7 +2297,7 @@ _ENDS = ["complete", "cancelled-settle", "fail", "give-back", "reclaim"]
 async def test_a_committed_job_whose_file_is_deleted_ends_deleted_whichever_way_it_ends(
     postgres_store, submission, way
 ):
-    """D20: the delete removed the row the job committed; only the job's row still says why it was asked to stop."""
+    """The delete removed the row the job committed; only the job's row still says why it was asked to stop."""
     job = await _enqueue(postgres_store, submission)
     [running] = await _claim(postgres_store)
     assert await _commit(postgres_store, running)

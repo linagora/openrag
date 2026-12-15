@@ -1173,7 +1173,7 @@ class PgJobRepository(JobRepository):
     async def _deleted_under(
         self, connection: asyncpg.Connection, located: asyncpg.Record, job_id: str, attempt: int, owner: str
     ) -> bool:
-        """Whether a live attempt's file is being, or was, deleted, for its completion (D20).
+        """Whether a live attempt's file is being, or was, deleted, for its completion.
 
         A delete holds the fence (``cancel_file_jobs`` with a delete holder),
         or it asked the job to stop and removed the catalog row the job's
@@ -1277,7 +1277,7 @@ class PgJobRepository(JobRepository):
             await lock_job_users_on(connection, job_id)
             code = None if completed else await self._requested_cancel_code(connection, job_id)
             if completed and await self._deleted_under(connection, located, job_id, attempt, owner):
-                # D20: the file this job committed is being, or was, deleted.
+                # The file this job committed is being, or was, deleted.
                 # A success callback would announce a file that is gone.
                 row = await self._end_job(
                     connection,
@@ -2168,7 +2168,7 @@ class PgJobRepository(JobRepository):
             SELECT id, partition, file_id
               FROM jobs
              WHERE vector_removal_pending AND lane IS NOT NULL AND file_id IS NOT NULL
-               -- A committed job cancelled by its file's delete (D20): its
+               -- A committed job cancelled by its file's delete: its
                -- chunks are the file's live revision until the delete removes
                -- the catalog row, and stay if the delete never gets there. An
                -- ended job's commit can't come back, so this only ever opens.

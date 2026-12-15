@@ -56,8 +56,8 @@ QueueFailOutcome = Literal["requeued", "failed", "poisoned", "budget_exhausted",
 #: result. ``committed``: a cancel of a job whose catalog commit happened,
 #: which only ends ``COMPLETED`` (I8): the worker still owns the job and
 #: finishes it. ``deleted``: a completion of a job whose file a delete holds or
-#: removed after its commit; the job ended ``CANCELLED`` with ``deleted``
-#: (D20), and no success callback is due.
+#: removed after its commit; the job ended ``CANCELLED`` with ``deleted``,
+#: and no success callback is due.
 QueueSettleOutcome = Literal["settled", "stale", "committed", "deleted"]
 
 
@@ -160,8 +160,8 @@ class JobRepository(ABC):
         quota slot when the commit did not consume it, and the content claim.
         A cancel of a committed job returns ``committed`` and changes nothing
         (I6, I8), unless a delete holds the file's fence: the delete removes
-        what the job wrote, so the job ends ``CANCELLED`` with ``deleted``
-        (D20). A completion ends that way too, returning ``deleted``, when a
+        what the job wrote, so the job ends ``CANCELLED`` with ``deleted``.
+        A completion ends that way too, returning ``deleted``, when a
         delete holds the fence, or when a stop was requested and no catalog
         row names the job any more: a commit is refused once a cancel is
         requested, so a request on a completing job came after its commit, and
