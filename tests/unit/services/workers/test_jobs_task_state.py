@@ -288,3 +288,87 @@ async def test_a_stop_mid_report_waits_a_bounded_time_for_a_report_stuck_on_the_
     ended = await _stop_mid_report(_Exhausted(), lambda state: state.complete(TASK, []))
 
     assert ended == []
+
+
+class _AnswerLost(_Jobs):
+    """The report commits, then its answer is lost; the job's row says what it did."""
+
+    def __init__(self, row: Any) -> None:
+        super().__init__(raises=ConnectionResetError("connection lost after the commit"))
+        self.row = row
+
+    async def get_job(self, job_id: str) -> Any:
+        return self.row
+
+
+def _job_row(status: str, *, attempt: int = 3, owner: str = "host-1-abc", error_reason: str | None = None) -> Any:
+    from core.models.catalog import IndexationJob
+
+    return IndexationJob(
+        id="job-1",
+        status=DocumentStatus(status),
+        attempt=attempt,
+        lease_owner=owner,
+        error_reason=error_reason,
+        lane="cpu",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        (_job_row("COMPLETED"), [DocumentStatus.COMPLETED]),
+        (_job_row("COMPLETED", attempt=4, owner="host-2"), []),  # another attempt's
+        (_job_row("SERIALIZING"), []),  # the settle didn't commit
+        (_job_row("CANCELLED"), []),  # not this report's doing
+        (None, []),
+    ],
+    ids=["committed", "another-attempt", "not-committed", "cancelled", "gone"],
+)
+async def test_a_completion_whose_answer_is_lost_is_followed_up_if_its_row_shows_it(row, expected) -> None:
+    """Andy's note 4 on #1614: a settle that commits but loses its answer raised, so the job got no callback and its
+    upload wasn't settled. The row now tells whether this attempt's settle completed it; the error still raises."""
+    ended: list[DocumentStatus] = []
+    state = JobsTaskState(_AnswerLost(row), lease_seconds=90, on_end=lambda task, status: ended.append(status))
+
+    with pytest.raises(ConnectionResetError):
+        await state.complete(TASK, [])
+
+    assert ended == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        (_job_row("FAILED", error_reason="r"), [DocumentStatus.FAILED]),
+        (_job_row("CANCELLED", error_reason="r"), [DocumentStatus.CANCELLED]),
+        (_job_row("FAILED", error_reason="the sweeper's reason"), []),  # poisoned by the sweeper
+        (_job_row("QUEUED", error_reason="r"), []),  # requeued: nothing ended
+        (_job_row("FAILED", attempt=4, error_reason="r"), []),
+    ],
+    ids=["failed", "cancelled", "sweeper", "requeued", "another-attempt"],
+)
+async def test_a_failure_whose_answer_is_lost_is_followed_up_if_its_row_shows_it(row, expected) -> None:
+    ended: list[DocumentStatus] = []
+    state = JobsTaskState(_AnswerLost(row), lease_seconds=90, on_end=lambda task, status: ended.append(status))
+
+    with pytest.raises(ConnectionResetError):
+        await state.fail(TASK, FAILURE, "tb", "r")
+
+    assert ended == expected
+
+
+@pytest.mark.asyncio
+async def test_a_stop_mid_report_whose_answer_is_lost_is_followed_up_too() -> None:
+    class _LostMidStop(_SlowJobs):
+        async def settle_job(self, **kwargs: Any) -> str:
+            self.sent.set()
+            await asyncio.sleep(0.05)
+            raise ConnectionResetError("connection lost after the commit")
+
+        async def get_job(self, job_id: str) -> Any:
+            return _job_row("COMPLETED")
+
+    assert await _stop_mid_report(_LostMidStop(), lambda state: state.complete(TASK, [])) == [DocumentStatus.COMPLETED]

@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 from collections.abc import Awaitable, Callable
 from typing import TypeVar
 
-from core.models.catalog import DocumentStatus
+from core.models.catalog import DocumentStatus, IndexationJob
 from core.ports.job_repo import JobRepository
 from core.ports.task_state import TaskCompletion, TaskRef, TaskStatePort
 from core.utils.failure_kind import Failure
@@ -77,7 +76,13 @@ class JobsTaskState(TaskStatePort):
         if status is not None and self._on_end is not None:
             self._on_end(task, status)
 
-    async def _report(self, task: TaskRef, call: Awaitable[_T], ended: Callable[[_T], DocumentStatus | None]) -> _T:
+    async def _report(
+        self,
+        task: TaskRef,
+        call: Awaitable[_T],
+        ended: Callable[[_T], DocumentStatus | None],
+        recorded: Callable[[IndexationJob], DocumentStatus | None] | None = None,
+    ) -> _T:
         """Send a report that ends the attempt, and tell the worker how it ended the job (``on_end``).
 
         Once sent, the report may commit whatever happens to this run. A stop
@@ -85,19 +90,43 @@ class JobsTaskState(TaskStatePort):
         waited for, at most ``REPORT_WAIT_SECONDS``, its outcome is told,
         then the stop goes on. Otherwise a report that committed would lose its
         callback and its upload's settlement, which follow ``on_end``.
+
+        A report can also commit and lose its answer (the connection dropped
+        after the commit): it raises, yet the job may be ended. ``recorded``
+        then reads the job's row and says how this report ended it, if the
+        row shows it did, so the callback and the upload's settlement still
+        follow; the error is raised as before.
         """
         report = asyncio.ensure_future(call)
         try:
             outcome = await asyncio.shield(report)
         except asyncio.CancelledError:
-            # A failed report ended nothing this run must follow up on; one
-            # still waiting past REPORT_WAIT_SECONDS (a connection it never
-            # got) is cancelled, and committed nothing.
-            with contextlib.suppress(Exception):
+            # One still waiting past REPORT_WAIT_SECONDS (a connection it
+            # never got) is cancelled, and committed nothing.
+            try:
                 self._ended(task, ended(await asyncio.wait_for(report, REPORT_WAIT_SECONDS)))
+            except Exception:  # noqa: BLE001 - its answer is lost: the row may still say
+                await self._ended_as_recorded(task, recorded)
+            raise
+        except Exception:
+            await self._ended_as_recorded(task, recorded)
             raise
         self._ended(task, ended(outcome))
         return outcome
+
+    async def _ended_as_recorded(
+        self, task: TaskRef, recorded: Callable[[IndexationJob], DocumentStatus | None] | None
+    ) -> None:
+        """After a report that raised: tell how it ended the job, if the job's row shows it did."""
+        if recorded is None:
+            return
+        try:
+            row = await asyncio.wait_for(self._jobs.get_job(task.task_id), REPORT_WAIT_SECONDS)
+        except Exception:  # noqa: BLE001 - unknown: nothing is followed up, as before
+            return
+        attempt, owner = _token(task)
+        if row is not None and (row.attempt, row.lease_owner) == (attempt, owner):
+            self._ended(task, recorded(row))
 
     async def start(self, task: TaskRef) -> bool:
         attempt, owner = _token(task)
@@ -139,6 +168,9 @@ class JobsTaskState(TaskStatePort):
                 degraded_stages=degraded_stages,
             ),
             lambda outcome: ended.get(outcome, DocumentStatus.CANCELLED),
+            # Only this attempt's own settle completes the job: no other writer
+            # sets COMPLETED, so a completed row under its token is its doing.
+            lambda row: DocumentStatus.COMPLETED if row.status == DocumentStatus.COMPLETED else None,
         )
         return "completed" if outcome == "settled" else "cancelled"
 
@@ -156,6 +188,13 @@ class JobsTaskState(TaskStatePort):
                 failure=failure,
             ),
             _FAIL_ENDS.get,
+            # The sweeper also ends jobs under the token it found (poisoned,
+            # cancelled): the reason this report wrote tells its end apart.
+            lambda row: (
+                row.status
+                if row.status in (DocumentStatus.FAILED, DocumentStatus.CANCELLED) and row.error_reason == error_reason
+                else None
+            ),
         )
         return outcome in _ENDED
 
