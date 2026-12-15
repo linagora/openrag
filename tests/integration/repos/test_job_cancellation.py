@@ -2598,3 +2598,48 @@ async def test_an_end_whose_partition_came_back_meanwhile_does_not_deadlock_with
     row = await _row(postgres_store, job.id)
     assert row["status"] == "CANCELLED"
     assert await postgres_store.pool.fetchval("SELECT count(*) FROM file_quota_reservations WHERE id = $1", job.id) == 0
+
+
+async def test_a_replace_commit_and_an_account_delete_of_its_user_never_deadlock(
+    postgres_store, submission, monkeypatch
+):
+    """Review of #1560: the replace commit (``update_file_in_partition``) takes the job's users before its row, as
+    the insert commit does. Paused right after its check of the job's row, an account delete of the file's owner then
+    waits on the users instead of locking the file's row first, and both go through."""
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    assert await _commit(postgres_store, running)
+    checked, release = asyncio.Event(), asyncio.Event()
+    require = document_repo_module._require_live_queue_attempt
+
+    async def require_then_pause(*args, **kwargs):
+        await require(*args, **kwargs)
+        checked.set()
+        await release.wait()
+
+    monkeypatch.setattr(document_repo_module, "_require_live_queue_attempt", require_then_pause)
+    replace = asyncio.create_task(
+        postgres_store.document_repo.update_file_in_partition(
+            job.file_id,
+            PARTITION,
+            file_metadata={"source": job.object_key, "replaced": True},
+            fence_holder_id=job.id,
+            queue_attempt=running.attempt,
+            queue_owner=running.lease_owner,
+        )
+    )
+    account_delete = None
+    try:
+        await asyncio.wait_for(checked.wait(), timeout=5)
+        account_delete = asyncio.create_task(
+            postgres_store.pool.execute("DELETE FROM users WHERE id = $1", job.user_id)
+        )
+        await asyncio.sleep(0.3)  # the delete gets as far as it can
+        release.set()
+        assert await asyncio.wait_for(replace, timeout=10) is True
+        await asyncio.wait_for(account_delete, timeout=10)
+    finally:
+        release.set()
+        await _abandon(replace, account_delete)
+
+    assert await postgres_store.pool.fetchval("SELECT count(*) FROM users WHERE id = $1", job.user_id) == 0
