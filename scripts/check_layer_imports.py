@@ -24,6 +24,11 @@ Two third-party rules apply inside openrag/ as well:
     langgraph.pregel.remote,
     langchain_openai        -> nowhere in openrag/
 
+Ray is confined to the modules listed in RAY_MODULES (#1602): with
+INDEXING_BACKEND=queue no process may start or call Ray, so only modules the
+backend switch keeps off that path may import it. A listed module that no
+longer imports Ray fails the guard too, so the list only shrinks.
+
 LangGraph only wires the chat workflows; the nodes call OpenRag's own LLM
 port with OpenAI-style message dicts, never LangChain's model layer.
 langgraph-sdk, the LangGraph Platform client, is loaded with langgraph
@@ -71,9 +76,44 @@ CONFINED_SERVICES: dict[str, tuple[str, ...]] = {
 }
 
 
-#: Third-party modules importable only under these openrag/ sub-paths.
+#: The modules that may import Ray (#1602). With ``INDEXING_BACKEND=queue``
+#: no process may start Ray or call it, so a module that does must be one the
+#: backend switch keeps off that path. The list only shrinks: a new module that
+#: needs Ray goes behind the switch first, and a module that stops importing
+#: Ray leaves the list (the guard fails while it is listed).
+RAY_MODULES: tuple[str, ...] = (
+    # Startup and admin paths the backend switch gates (#1598).
+    "api/main.py",  # the API's Ray startup and the Ray Serve launcher
+    "api/mcp/server.py",  # the MCP server's Ray startup
+    "di/readiness.py",  # readiness looks up the TaskStateManager
+    "di/workers.py",  # the worker bootstrap and the admin actor routes
+    "core/observability/ray_metrics.py",  # the ingestion metrics
+    # Metrics already recorded through Prometheus or Ray, whichever runs.
+    "core/observability/_dual_backend.py",
+    "core/observability/file_fence_metrics.py",
+    "core/observability/inference_metrics.py",
+    "core/observability/object_store_metrics.py",
+    # The Ray backend itself: off the queue path once the switch exists.
+    "services/inference/distributed_semaphore.py",  # the ConcurrencyLimiter port on the queue (#1588)
+    "services/workers/bootstrap.py",
+    "services/workers/dispatcher.py",
+    "services/workers/indexer_pool.py",  # also holds IndexingRuntime, which the queue worker builds
+    "services/workers/parsers/docling_workers.py",
+    "services/workers/parsers/marker_workers.py",
+    "services/workers/parsers/whisper_workers.py",
+    "services/workers/ray_utils.py",
+    "services/workers/retire_indexer_generation.py",
+    "services/workers/stage_progress_manager.py",
+    "services/workers/task_cancellation.py",
+    "services/workers/task_completion.py",
+    "services/workers/task_state.py",
+)
+
+#: Third-party modules importable only under these openrag/ sub-paths: a
+#: directory, or a single .py file.
 CONFINED_THIRD_PARTY: dict[str, tuple[str, ...]] = {
     "langgraph": ("services/chat/graphs",),
+    "ray": RAY_MODULES,
 }
 
 #: Third-party modules a layer must not import.
@@ -91,6 +131,39 @@ UNUSED_THIRD_PARTY: tuple[str, ...] = ("langgraph_sdk", "langgraph.pregel.remote
 
 def _is_module_or_submodule(module: str, prefix: str) -> bool:
     return module == prefix or module.startswith(prefix + ".")
+
+
+def _within(path: str, sub_path: str) -> bool:
+    """Whether *path* (relative to openrag/) is the file *sub_path* or under the directory *sub_path*."""
+    if sub_path.endswith(".py"):
+        return path == sub_path
+    return path.startswith(sub_path + "/")
+
+
+def _place(sub_path: str) -> str:
+    return f"openrag/{sub_path}" if sub_path.endswith(".py") else f"openrag/{sub_path}/"
+
+
+def stale_confinements() -> list[str]:
+    """Files CONFINED_THIRD_PARTY lists for a module that no longer import it, or no longer exist.
+
+    A stale entry would let that module come back unnoticed, so the lists only shrink.
+    """
+    stale: list[str] = []
+    for prefix, allowed in CONFINED_THIRD_PARTY.items():
+        for sub_path in allowed:
+            if not sub_path.endswith(".py"):
+                continue
+            path = OPENRAG / sub_path
+            if not path.is_file():
+                stale.append(f"{_place(sub_path)}  listed for {prefix} but missing: remove it from the list")
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            if not any(_is_module_or_submodule(dotted, prefix) for _, dotted in iter_absolute_imports(tree)):
+                stale.append(
+                    f"{_place(sub_path)}  listed for {prefix} but no longer imports it: remove it from the list"
+                )
+    return stale
 
 
 def layer_of(module: str) -> str | None:
@@ -155,12 +228,14 @@ def check_third_party(path: Path, tree: ast.AST) -> list[str]:
     seen: set[tuple[int, str]] = set()
     for lineno, dotted in iter_absolute_imports(tree):
         for prefix, allowed in CONFINED_THIRD_PARTY.items():
-            if _is_module_or_submodule(dotted, prefix) and not any(
-                within.startswith(sub_path + "/") for sub_path in allowed
-            ):
+            if _is_module_or_submodule(dotted, prefix) and not any(_within(within, sub_path) for sub_path in allowed):
                 if (lineno, prefix) not in seen:
                     seen.add((lineno, prefix))
-                    places = ", ".join(f"openrag/{sub_path}/" for sub_path in allowed)
+                    places = (
+                        ", ".join(_place(sub_path) for sub_path in allowed)
+                        if len(allowed) <= 3
+                        else f"the {len(allowed)} modules listed for it in scripts/check_layer_imports.py"
+                    )
                     violations.append(f"{rel}:{lineno}  {prefix} is only allowed in {places}  ({dotted})")
         for prefix in BANNED_THIRD_PARTY.get(src_layer, ()):
             if _is_module_or_submodule(dotted, prefix) and (lineno, prefix) not in seen:
@@ -242,6 +317,7 @@ def main() -> int:
     for root in (OPENRAG, REPO_ROOT / "tests", REPO_ROOT / "scripts"):
         for path in sorted(root.rglob("*.py")):
             all_violations.extend(check_file(path))
+    all_violations.extend(stale_confinements())
 
     if all_violations:
         print("layer import violations:")

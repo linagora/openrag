@@ -11,6 +11,24 @@ spec = importlib.util.spec_from_file_location(
 guard = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(guard)
 
+#: The repository's own rules, read before any test replaces them.
+REPO_CONFINED_THIRD_PARTY = dict(guard.CONFINED_THIRD_PARTY)
+REPO_RAY_MODULES = guard.RAY_MODULES
+
+
+@pytest.fixture(autouse=True)
+def no_listed_ray_modules(monkeypatch):
+    """The tests build their own openrag/ tree: none of the repository's Ray modules is in it."""
+    monkeypatch.setitem(guard.CONFINED_THIRD_PARTY, "ray", ())
+
+
+def test_the_repository_passes_and_its_ray_list_is_not_stale(monkeypatch):
+    assert REPO_CONFINED_THIRD_PARTY["ray"] is REPO_RAY_MODULES
+    monkeypatch.setitem(guard.CONFINED_THIRD_PARTY, "ray", REPO_RAY_MODULES)
+
+    assert guard.stale_confinements() == []
+    assert guard.main() == 0
+
 
 @pytest.mark.parametrize(
     "relative_path",
@@ -142,3 +160,75 @@ def test_chat_steps_import_other_services_only_through_ports(
     assert guard.main() == (1 if rejected else 0)
     if rejected:
         assert relative_path in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("relative_path", "source", "rejected"),
+    [
+        ("openrag/api/main.py", "import ray", False),
+        ("openrag/services/workers/parsers/marker_workers.py", "from ray.exceptions import TaskCancelledError", False),
+        ("openrag/services/workers/indexing_worker.py", "import ray", True),
+        ("openrag/services/workers/indexing_worker.py", "from ray.util import metrics", True),
+        ("openrag/services/workers/indexing_worker.py", "def run():\n    import ray.util.state\n", True),
+        # A listed file allows itself only, not its neighbours.
+        ("openrag/api/main_extra.py", "import ray", True),
+        ("openrag/api/main/startup.py", "import ray", True),
+        # Only openrag/ is confined.
+        ("tests/unit/services/workers/test_dispatcher.py", "import ray", False),
+        ("scripts/ray_probe.py", "import ray", False),
+        # Not Ray.
+        ("openrag/services/workers/indexing_worker.py", "import rayon_like", False),
+    ],
+)
+def test_ray_only_in_the_listed_modules(tmp_path, monkeypatch, capsys, relative_path, source, rejected):
+    monkeypatch.setattr(guard, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(guard, "OPENRAG", tmp_path / "openrag")
+    listed = ("api/main.py", "services/workers/parsers/marker_workers.py")
+    monkeypatch.setitem(guard.CONFINED_THIRD_PARTY, "ray", listed)
+    for sub_path in listed:
+        (tmp_path / "openrag" / sub_path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "openrag" / sub_path).write_text("import ray\n")
+    path = tmp_path / relative_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(source)
+
+    assert guard.main() == (1 if rejected else 0)
+    if rejected:
+        out = capsys.readouterr().out
+        assert relative_path in out
+        assert "ray is only allowed in" in out
+
+
+@pytest.mark.parametrize(
+    ("source", "reason"),
+    [("import asyncio\n", "no longer imports it"), (None, "missing")],
+    ids=["no longer imports ray", "file removed"],
+)
+def test_a_listed_ray_module_that_no_longer_imports_ray_fails(tmp_path, monkeypatch, capsys, source, reason):
+    """The list only shrinks: an entry nothing needs would let Ray come back unnoticed."""
+    monkeypatch.setattr(guard, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(guard, "OPENRAG", tmp_path / "openrag")
+    monkeypatch.setitem(guard.CONFINED_THIRD_PARTY, "ray", ("di/readiness.py",))
+    (tmp_path / "openrag" / "di").mkdir(parents=True)
+    if source is not None:
+        (tmp_path / "openrag" / "di" / "readiness.py").write_text(source)
+
+    assert guard.main() == 1
+    assert f"openrag/di/readiness.py  listed for ray but {reason}" in capsys.readouterr().out
+
+
+def test_a_long_list_is_named_not_spelled_out(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(guard, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(guard, "OPENRAG", tmp_path / "openrag")
+    listed = tuple(f"services/workers/w{index}.py" for index in range(4))
+    monkeypatch.setitem(guard.CONFINED_THIRD_PARTY, "ray", listed)
+    (tmp_path / "openrag" / "services" / "workers").mkdir(parents=True)
+    for sub_path in listed:
+        (tmp_path / "openrag" / sub_path).write_text("import ray\n")
+    (tmp_path / "openrag" / "services" / "workers" / "new.py").write_text("import ray\n")
+
+    assert guard.main() == 1
+    assert (
+        "ray is only allowed in the 4 modules listed for it in scripts/check_layer_imports.py"
+        in capsys.readouterr().out
+    )
