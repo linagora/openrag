@@ -1016,6 +1016,37 @@ async def test_a_drain_stops_a_report_that_outlasts_its_finish_window(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_a_run_cancelled_from_outside_ends_at_once_with_nothing_after_it() -> None:
+    """Andy on #1614: a cancel no stop asked for (the entrypoint's last pass, at its deadline) ends the run at once.
+    No cleanup, give-back, callback or upload settlement runs past that deadline, even for a run whose report ended
+    the job."""
+    jobs = _Jobs(_row("SERIALIZING"))
+    sent = _Sent()
+    worker, runtime = _decider(jobs, sender=sent)
+    entered = asyncio.Event()
+
+    async def reported_then_held(run: _Run, *_args: Any) -> None:
+        run.ended = DocumentStatus.COMPLETED
+        entered.set()
+        await asyncio.Event().wait()
+
+    worker._run_attempt = reported_then_held
+    run = _register(worker, _run_of())
+    run.task = asyncio.create_task(worker._run_job(run))
+    await asyncio.wait_for(entered.wait(), timeout=5)
+
+    run.task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run.task
+
+    assert run.stopped_by is None
+    assert worker._vectors.attempted == []
+    assert jobs.given_back == []
+    assert sent.statuses == []
+    assert runtime.settled == []
+
+
+@pytest.mark.asyncio
 async def test_a_cancelled_callback_still_settles_the_upload():
     """Stopped mid-callback, the run settles its upload, then the stop goes on (#1614 review)."""
 

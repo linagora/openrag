@@ -3331,7 +3331,9 @@ async def test_a_stop_during_the_catalog_write_lets_it_finish_and_tells_its_outc
 
     run.cancel()
     if outcome != "still-going":
-        await asyncio.sleep(0)
+        # Released after a real delay within the wait, not in the same loop turn: a wait cut short reports the
+        # write's outcome as unknown.
+        await asyncio.sleep(0.05)
         release.set()
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(run, timeout=5)
