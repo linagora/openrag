@@ -359,3 +359,13 @@ class JobRepository(ABC):
     @abstractmethod
     async def purge_terminal_jobs(self, *, older_than: datetime) -> int:
         """Drop finished records past retention so the table stays bounded."""
+
+    @abstractmethod
+    async def list_deleted_partitions(self, *, after: str | None = None, limit: int = 1000) -> list[str]:
+        """The partitions job rows still name that no longer exist, ordered by name.
+
+        Job rows outlive their partition until retention drops them, so these
+        are the deleted partitions whose chunks a delete may have left behind:
+        the orphan sweep visits them as well as the live ones. A keyset page:
+        ``after`` is the last name of the previous one.
+        """

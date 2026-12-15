@@ -2490,6 +2490,32 @@ class PgJobRepository(JobRepository):
             older_than,
         )
 
+    async def list_deleted_partitions(self, *, after: str | None = None, limit: int = 1000) -> list[str]:
+        if not 1 <= limit <= 10_000:
+            raise ValueError("The page size must be between 1 and 10000")
+        rows = await self.pool.fetch(
+            """
+            -- One index probe per distinct name after $1 (ix_jobs_partition_file_id),
+            -- not a read of every job row. The ORDER BY is what makes the pages
+            -- keyset pages: the anti-join may be hashed, and return names in any order.
+            WITH RECURSIVE names(name) AS (
+                SELECT min(partition) FROM jobs WHERE $1::text IS NULL OR partition > $1
+                UNION ALL
+                SELECT (SELECT min(partition) FROM jobs WHERE partition > names.name)
+                  FROM names
+                 WHERE names.name IS NOT NULL
+            )
+            SELECT name FROM names
+             WHERE name IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM partitions WHERE partitions.partition = names.name)
+             ORDER BY name
+             LIMIT $2
+            """,
+            after,
+            limit,
+        )
+        return [row["name"] for row in rows]
+
 
 def _summary_order(summary: StageProgressSummary) -> tuple[int, int, int]:
     return summary.attempt, summary.latest_sequence, summary.snapshot_revision
