@@ -11,10 +11,11 @@ Notable shape vs the deleted legacy module:
 * ``@app.on_event("startup"/"shutdown")`` -> single ``@asynccontextmanager``
   lifespan (FastAPI deprecated ``on_event`` in 0.105+).
 * ``ray.init`` runs inside the lifespan rather than at module load, so
-  importing this module does not touch the Ray runtime. The worker
-  bootstrap (``services.workers.bootstrap``) is imported from the
-  lifespan immediately after ``ray.init`` to create the detached worker
-  actors before the container reads from them.
+  importing this module does not touch the Ray runtime, and only with
+  ``INDEXING_BACKEND=ray`` (``uses_ray``). The worker bootstrap
+  (``services.workers.bootstrap``) runs from the lifespan immediately
+  after ``ray.init`` to create the detached worker actors before the
+  container reads from them.
 """
 
 from __future__ import annotations

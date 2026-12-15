@@ -22,11 +22,18 @@ from core.utils.exceptions import ConfigError
 @pytest.fixture(scope="module")
 def main():
     """``api.main``, imported without Chainlit, whose mount needs the app's working directory."""
+    names = ("api.runtime_flags", "api.main")
+    loaded = {name: sys.modules[name] for name in names if name in sys.modules}
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("WITH_CHAINLIT_UI", "false")
-        for name in ("api.runtime_flags", "api.main"):
-            patch.delitem(sys.modules, name, raising=False)
-        yield importlib.import_module("api.main")
+        for name in names:
+            sys.modules.pop(name, None)
+        try:
+            yield importlib.import_module("api.main")
+        finally:
+            for name in names:
+                sys.modules.pop(name, None)
+            sys.modules.update(loaded)
 
 
 @pytest.fixture
@@ -56,7 +63,8 @@ def startup(main, monkeypatch):
 
 def _backend(main, monkeypatch, backend: str) -> None:
     settings = main.settings
-    loader = settings.loader.model_copy(update={"indexing_backend": backend})
+    fences = "postgres" if backend == "queue" else settings.loader.file_fences
+    loader = settings.loader.model_copy(update={"indexing_backend": backend, "file_fences": fences})
     monkeypatch.setattr(main, "settings", settings.model_copy(update={"loader": loader}))
 
 

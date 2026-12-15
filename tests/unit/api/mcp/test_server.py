@@ -294,7 +294,8 @@ def _mcp_startup(monkeypatch, backend: str) -> list[str]:
         async def shutdown(self):
             calls.append("shutdown")
 
-    loader = server.config.loader.model_copy(update={"indexing_backend": backend})
+    fences = "postgres" if backend == "queue" else server.config.loader.file_fences
+    loader = server.config.loader.model_copy(update={"indexing_backend": backend, "file_fences": fences})
     monkeypatch.setattr(server, "config", server.config.model_copy(update={"loader": loader}))
     monkeypatch.setattr(server.ray, "is_initialized", lambda: False)
     monkeypatch.setattr(server.ray, "init", lambda *args, **kwargs: calls.append("ray.init"))

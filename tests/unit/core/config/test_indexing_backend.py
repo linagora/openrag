@@ -11,11 +11,11 @@ from core.utils.exceptions import ConfigError
 from pydantic import ValidationError
 
 
-def _settings(backend: str = "queue", *, serve: bool = False):
+def _settings(backend: str = "queue", *, serve: bool = False, fences: str = "postgres"):
     settings = load_config()
     return settings.model_copy(
         update={
-            "loader": settings.loader.model_copy(update={"indexing_backend": backend}),
+            "loader": settings.loader.model_copy(update={"indexing_backend": backend, "file_fences": fences}),
             "ray": settings.ray.model_copy(update={"serve": settings.ray.serve.model_copy(update={"enable": serve})}),
         }
     )
@@ -51,7 +51,7 @@ def test_only_the_ray_backend_uses_ray():
 
 def test_the_ray_backend_is_never_refused():
     """Ray Serve and a Ray cluster are the Ray backend's own settings."""
-    check_indexing_backend(_settings("ray", serve=True), {"RAY_ADDRESS": "ray://head:10001"})
+    check_indexing_backend(_settings("ray", serve=True, fences="ray"), {"RAY_ADDRESS": "ray://head:10001"})
 
 
 def test_the_queue_backend_is_refused_until_the_api_can_enqueue():
@@ -68,16 +68,17 @@ def test_the_queue_backend_starts_without_ray_settings():
 
 @pytest.mark.usefixtures("queue_dispatcher")
 @pytest.mark.parametrize(
-    ("serve", "environ", "names"),
+    ("serve", "environ", "fences", "names"),
     [
-        (True, {}, "ENABLE_RAY_SERVE"),
-        (False, {"RAY_ADDRESS": "ray://head:10001"}, "RAY_ADDRESS"),
+        (True, {}, "postgres", "ENABLE_RAY_SERVE"),
+        (False, {"RAY_ADDRESS": "ray://head:10001"}, "postgres", "RAY_ADDRESS"),
+        (False, {}, "ray", "FILE_FENCES=ray"),
     ],
-    ids=["ray serve", "ray cluster"],
+    ids=["ray serve", "ray cluster", "ray fences"],
 )
-def test_the_queue_backend_refuses_a_ray_setting_with_the_setting_to_fix(serve, environ, names):
+def test_the_queue_backend_refuses_a_ray_setting_with_the_setting_to_fix(serve, environ, fences, names):
     with pytest.raises(ConfigError, match=names) as refused:
-        check_indexing_backend(_settings("queue", serve=serve), environ)
+        check_indexing_backend(_settings("queue", serve=serve, fences=fences), environ)
 
     assert refused.value.code == "INDEXING_BACKEND_CONFLICT"
     assert "INDEXING_BACKEND" in refused.value.message

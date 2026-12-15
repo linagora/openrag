@@ -33,7 +33,8 @@ def check_indexing_backend(settings: Settings, environ: Mapping[str, str] = os.e
 
     With ``queue``: Ray Serve runs the API on Ray, and ``RAY_ADDRESS`` joins a
     cluster, so either one set shows a deployment half-migrated, which ignoring
-    it would hide.
+    it would hide. A queue job holds its file's fence in Postgres, so the fences
+    must be there too (``FILE_FENCES=postgres``), as the queue worker requires.
     """
     if uses_ray(settings):
         return
@@ -53,6 +54,12 @@ def check_indexing_backend(settings: Settings, environ: Mapping[str, str] = os.e
         raise ConfigError(
             "RAY_ADDRESS is set with INDEXING_BACKEND=queue, which joins no Ray cluster. "
             "Unset RAY_ADDRESS, or set INDEXING_BACKEND=ray.",
+            code="INDEXING_BACKEND_CONFLICT",
+        )
+    if settings.loader.file_fences != "postgres":
+        raise ConfigError(
+            f"FILE_FENCES={settings.loader.file_fences} with INDEXING_BACKEND=queue: a queue job holds "
+            "its file's fence in Postgres. Set FILE_FENCES=postgres, or set INDEXING_BACKEND=ray.",
             code="INDEXING_BACKEND_CONFLICT",
         )
 
