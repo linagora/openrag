@@ -1368,3 +1368,19 @@ async def test_a_stopping_worker_waits_a_bounded_time_for_callbacks_left_to_fini
     assert sent == ["sent"]  # finished before the worker stopped
     assert not hung.done()  # one that hangs is waited for a bounded time only
     hung.cancel()
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_run_whose_catalog_write_has_an_unknown_outcome_keeps_its_chunks() -> None:
+    """CodeRabbit on #1614: a write still going after the stop's wait, or failed after a possible commit, may have
+    committed or still commit. The catalog can't tell yet, so the run's chunks stay, whatever it says now."""
+    vectors = _Vectors()
+    worker, _ = _decider(_Jobs(), indexed_by_job=None, vectors=vectors)
+    run = _run_of()
+    run.stopped_by = "lost"
+    worker._on_catalog_write(run, True)
+    worker._on_catalog_write(run, None)
+
+    await worker._after_stop(run, MagicMock())
+
+    assert vectors.attempted == []

@@ -204,7 +204,7 @@ class IndexerWorker:
         attempt: int | None = None,
         lease_owner: str | None = None,
         stop_requested: Callable[[], bool] | None = None,
-        on_catalog_write: Callable[[bool], None] | None = None,
+        on_catalog_write: Callable[[bool | None], None] | None = None,
     ) -> dict[str, Any]:
         """Run one file through the indexing pipeline.
 
@@ -242,11 +242,16 @@ class IndexerWorker:
         removes what it stored, and the task state records the cancel.
 
         *on_catalog_write* is called with True right before the catalog write,
-        after every chunk of the run was stored, and with False if the write is
-        then refused: a caller that stops the run can tell chunks that can't be
-        the file's from ones that may be. A stop that lands while the write is
-        in flight lets it finish first, for a bounded time
-        (``CATALOG_WRITE_WAIT_SECONDS``), so the hook tells its outcome.
+        after every chunk of the run was stored; with False if the write then
+        surely wrote nothing (refused, or nothing to write); and with None if
+        its outcome is unknown (it failed for another reason, which can come
+        after the commit). A caller that stops the run can tell chunks that
+        can't be the file's from ones that may be. A stop that lands while the
+        write is in flight lets it finish first, for a bounded time
+        (``CATALOG_WRITE_WAIT_SECONDS``), so the hook tells its outcome. A
+        queue attempt whose write's outcome is unknown keeps its chunks when it
+        fails: the next attempt keeps them if the catalog names the job, and
+        removes them otherwise.
         """
         if attempt is not None or lease_owner is not None:
             if attempt is None or attempt < 1 or not lease_owner or not fence_holder_id or fence_holder_id != task_id:
@@ -265,6 +270,11 @@ class IndexerWorker:
         log = logger.bind(file_id=file_id, partition=partition, task_id=task_id)
         row: dict[str, Any] | None = None
         catalog_written = False
+        # A queue attempt's catalog write that raised for another reason than a
+        # refusal: it may have committed (the connection lost after the
+        # commit). Its chunks then stay; the next attempt keeps them if the
+        # catalog names the job, and removes them otherwise.
+        catalog_outcome_unknown = False
         stage_tracker: StageTracker | None = None
         stage_tracker_finalization_attempted = False
         # Holds the upload's local copy from the load to the end of the
@@ -368,6 +378,12 @@ class IndexerWorker:
                     if on_catalog_write is not None:
                         on_catalog_write(False)
                     raise
+                except Exception:
+                    if attempt is not None:
+                        catalog_outcome_unknown = True
+                        if on_catalog_write is not None:
+                            on_catalog_write(None)
+                    raise
                 if not wrote_catalog:
                     if on_catalog_write is not None:
                         on_catalog_write(False)
@@ -418,7 +434,7 @@ class IndexerWorker:
                 should_cleanup_vectors = row is not None and (
                     row.get("stored_count", 0) > 0 or row.get("stage") == "store_failed"
                 )
-                if not catalog_written and should_cleanup_vectors:
+                if not catalog_written and not catalog_outcome_unknown and should_cleanup_vectors:
                     await _cleanup_indexed_vectors(
                         vector_store=self._vector_store or getattr(self._pipeline, "vector_store", None),
                         collection=self._collection,
@@ -543,7 +559,9 @@ def _read_outcome(task: asyncio.Future[Any]) -> None:
         task.exception()
 
 
-async def _catalog_write_outliving_a_stop(write: Awaitable[bool], on_catalog_write: Callable[[bool], None]) -> bool:
+async def _catalog_write_outliving_a_stop(
+    write: Awaitable[bool], on_catalog_write: Callable[[bool | None], None]
+) -> bool:
     """Run the catalog *write*; stopped meanwhile, tell *on_catalog_write* whether it wrote, then stop.
 
     The write is one transaction under the attempt's token: it commits or it
@@ -551,10 +569,12 @@ async def _catalog_write_outliving_a_stop(write: Awaitable[bool], on_catalog_wri
     would be unknown, and the caller couldn't tell whether the run's chunks
     are the file's: another attempt of the job may have committed the file
     meanwhile, under the same job id. So a stop lets the write finish, for
-    at most ``CATALOG_WRITE_WAIT_SECONDS``, and one that wrote nothing
-    (refused, failed, or nothing to write) takes the announcement back.
-    Still going after that, the announcement stays, and the chunks with it:
-    removing them could remove the file's.
+    at most ``CATALOG_WRITE_WAIT_SECONDS``. One that surely wrote nothing
+    (refused for a lost fence, or nothing to write) takes the announcement
+    back (``False``). One whose outcome is unknown says so (``None``): still
+    going after the wait, cancelled, or failed for another reason, which can
+    come after the commit (a connection lost on its release). Its chunks
+    then stay, since removing them could remove the file's.
     """
     task = asyncio.ensure_future(write)
     try:
@@ -568,8 +588,14 @@ async def _catalog_write_outliving_a_stop(write: Awaitable[bool], on_catalog_wri
             _outliving_writes.add(task)
             task.add_done_callback(_outliving_writes.discard)
             task.add_done_callback(_read_outcome)
-        elif task.cancelled() or task.exception() is not None or not task.result():
+            on_catalog_write(None)
+        elif task.cancelled():
+            on_catalog_write(None)
+        elif isinstance(task.exception(), FileFenceLostError) or (task.exception() is None and not task.result()):
             on_catalog_write(False)
+        elif task.exception() is not None:
+            # Lost the connection, say, possibly after the commit.
+            on_catalog_write(None)
         raise
 
 

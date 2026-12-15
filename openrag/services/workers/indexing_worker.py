@@ -239,6 +239,10 @@ class _Run:
     #: then its chunks can't be the file's, whatever the catalog says: every
     #: attempt of the job shares the job id the catalog records.
     catalog_write_started: bool = False
+    #: The catalog write's outcome is unknown (still going after the stop's
+    #: wait, or failed in a way that can follow the commit): it may have
+    #: committed, so the run's chunks stay.
+    catalog_write_unknown: bool = False
 
 
 class QueueWorker:
@@ -662,8 +666,15 @@ class QueueWorker:
                 attempt=job.attempt,
                 lease_owner=self.owner,
                 stop_requested=lambda: run.cancel_requested,
-                on_catalog_write=lambda started: setattr(run, "catalog_write_started", started),
+                on_catalog_write=lambda started: self._on_catalog_write(run, started),
             )
+
+    @staticmethod
+    def _on_catalog_write(run: _Run, started: bool | None) -> None:
+        if started is None:
+            run.catalog_write_unknown = True
+        else:
+            run.catalog_write_started = started
 
     async def _remove_earlier_attempts(
         self, job: IndexationJob, indexed_by_job: str | None, embedder_name: str | None
@@ -716,8 +727,13 @@ class QueueWorker:
                 # catalog says: a later attempt may have committed meanwhile,
                 # and this run's write, landed late, must not stay beside it.
                 # A write in flight at the stop was let finish, and one that
-                # wrote nothing cleared the flag.
-                if not run.catalog_write_started or (
+                # surely wrote nothing cleared the flag. One whose outcome is
+                # unknown may still commit, or have committed: the catalog
+                # can't tell yet, so its chunks stay, for the next attempt or
+                # the orphan sweep.
+                if run.catalog_write_unknown:
+                    log.warning("A stopped queue job's catalog write has an unknown outcome; keeping its chunks")
+                elif not run.catalog_write_started or (
                     await self._documents.get_indexed_by_job(job.file_id, job.partition) != job.id
                 ):
                     await remove_attempt_vectors(

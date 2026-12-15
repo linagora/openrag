@@ -3231,15 +3231,23 @@ async def test_invalid_queue_holder_is_rejected_before_start(tmp_path, holder):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("outcome", "seen"),
-    [("written", [True]), ("not-written", [True, False]), ("refused", [True, False]), ("still-going", [True])],
+    [
+        ("written", [True]),
+        ("not-written", [True, False]),
+        ("refused", [True, False]),
+        # Failed for another reason (a connection lost on release, after the commit): unknown, not "nothing written".
+        ("failed", [True, None]),
+        ("still-going", [True, None]),
+    ],
 )
 async def test_a_stop_during_the_catalog_write_lets_it_finish_and_tells_its_outcome(
     tmp_path, callbacks, monkeypatch, outcome, seen
 ) -> None:
     """Independent review of #1614: a stop that cancelled the write in flight left the announcement standing whatever
     the write did, so a run that wrote nothing kept its chunks beside the attempt that committed. The write now
-    finishes, for a bounded time, and one that wrote nothing takes the announcement back. One still going after
-    that keeps it: removing the chunks could remove the file's."""
+    finishes, for a bounded time, and one that surely wrote nothing takes the announcement back. One whose outcome
+    is unknown (still going, or failed in a way that can follow the commit) says so: removing the chunks could
+    remove the file's."""
     import services.workers.indexer_actor as indexer_actor
     from core.utils.exceptions import FileFenceLostError
 
@@ -3252,6 +3260,8 @@ async def test_a_stop_during_the_catalog_write_lets_it_finish_and_tells_its_outc
         await release.wait()
         if outcome == "refused":
             raise FileFenceLostError("f1", "p")
+        if outcome == "failed":
+            raise ConnectionResetError("connection lost on release")
         return outcome == "written"
 
     docs.add_file_to_partition = write
@@ -3277,3 +3287,38 @@ async def test_a_stop_during_the_catalog_write_lets_it_finish_and_tells_its_outc
         release.set()
         await asyncio.sleep(0.01)
         assert not indexer_actor._outliving_writes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("queue", "cleaned"), [(True, False), (False, True)], ids=["queue", "ray"])
+async def test_a_catalog_write_that_raises_after_a_possible_commit_keeps_a_queue_attempts_chunks(
+    tmp_path, callbacks, queue, cleaned
+) -> None:
+    """CodeRabbit on #1614: a write can commit and then raise (a connection lost on its release). A queue attempt
+    then keeps its chunks: the next attempt keeps them if the catalog names the job, and removes them otherwise. The
+    Ray path is unchanged."""
+    docs = FakeDocumentRepo()
+
+    async def lost(**kwargs: Any) -> bool:
+        raise ConnectionResetError("connection lost on release")
+
+    docs.add_file_to_partition = lost
+    pipeline = _indexing_pipeline()
+    announced: list = []
+    if queue:
+        worker = IndexerWorker(
+            pipeline=pipeline,
+            task_state=JobsTaskState(_QueueJobs(failed="requeued"), lease_seconds=90),
+            document_repo=docs,
+        )
+        run = _run_queue_attempt(worker, tmp_path, on_catalog_write=announced.append)
+    else:
+        worker = IndexerWorker(pipeline=pipeline, task_state=RayTaskState(_fake_tsm()), document_repo=docs)
+        run = worker.process_file(task_id="t-1", path=_queue_file(tmp_path), metadata={"file_id": "f1"}, partition="p")
+
+    with pytest.raises(ConnectionResetError):
+        await run
+
+    assert bool(pipeline.vector_store.deleted_filters) is cleaned
+    if queue:
+        assert announced == [True, None]
