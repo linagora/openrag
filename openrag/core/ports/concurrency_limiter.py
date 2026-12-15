@@ -17,8 +17,8 @@ The contract, for every implementation:
   never delay another (indexing's ``llm_indexing`` never holds up chat's
   ``llm_chat``).
 * **A cancelled waiter takes nothing.** A call cancelled while it waits
-  raises ``CancelledError`` and holds no permit, and the next waiter gets the
-  one it would have had.
+  raises ``CancelledError`` and holds no permit, even when one came back to it
+  just before: that permit goes to another waiter.
 * **An unset budget is no limit.** Its ``permit`` is entered at once, however
   many are held.
 * **The names are fixed** (:data:`LIMITER_NAMES`), one per budget. A new

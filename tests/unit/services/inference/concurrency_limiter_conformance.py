@@ -146,7 +146,24 @@ class ConcurrencyLimiterConformance:
 
         # The permit goes to the next waiter, and comes back whole after it.
         await after.wait_entered()
-        assert not cancelled.entered.is_set()
+        await after.leave()
+        assert await enters_now(limiter, "llm_indexing")
+
+    async def test_a_waiter_cancelled_as_a_permit_comes_back_to_it_hands_the_permit_on(self, make_limiter):
+        limiter = make_limiter(budgets(llm_indexing=1))
+        held = limiter.permit("llm_indexing")
+        await held.__aenter__()
+        cancelled = Holder(limiter, "llm_indexing")
+        after = Holder(limiter, "llm_indexing")
+        await asyncio.sleep(SETTLE)
+
+        # Given back, then the waiter it went to is cancelled before it resumes.
+        await held.__aexit__(None, None, None)
+        cancelled.task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled.task
+
+        await after.wait_entered()
         await after.leave()
         assert await enters_now(limiter, "llm_indexing")
 

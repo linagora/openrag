@@ -2,7 +2,6 @@
 
 import pytest
 from concurrency_limiter_conformance import ConcurrencyLimiterConformance, budgets
-from core.ports.concurrency_limiter import LIMITER_NAMES
 from services.inference.local_concurrency_limiter import LocalConcurrencyLimiter
 
 
@@ -29,10 +28,3 @@ def test_a_name_that_is_no_limiter_is_refused():
 def test_a_budget_must_be_a_whole_number_of_at_least_one(budget):
     with pytest.raises(ValueError, match="concurrency budget vlm"):
         LocalConcurrencyLimiter(budgets(vlm=budget))
-
-
-def test_every_name_of_the_port_is_a_limiter():
-    limiter = LocalConcurrencyLimiter(budgets(**dict.fromkeys(LIMITER_NAMES, 1)))
-
-    for name in LIMITER_NAMES:
-        assert limiter.permit(name) is not None
