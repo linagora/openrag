@@ -3422,6 +3422,46 @@ async def test_actor_stops_before_its_lease_lapses_when_renewals_keep_failing(mo
 
 
 @pytest.mark.asyncio
+async def test_a_lost_lease_of_a_replace_echoes_the_callers_own_metadata(monkeypatch, tmp_path) -> None:
+    import services.workers.indexer_pool as module
+    from services.workers.worker_lease import WorkerLeaseLostError
+
+    _lease_timing(monkeypatch, interval=0.05, ttl=0.3)
+    actor = _bare_worker_actor(save_uploaded_files=True, worker=_StartRecordingWorker())
+    renewals = 0
+
+    async def renew(_task_id: str) -> bool:
+        nonlocal renewals
+        renewals += 1
+        if renewals > 2:
+            raise RuntimeError("task state unavailable")
+        return True
+
+    actor._task_state_manager.renew_worker_lease = SimpleNamespace(remote=renew)
+    actor._task_state_manager.end_worker_lease = SimpleNamespace(remote=AsyncMock())
+    actor._tsm = SimpleNamespace(set_failed_if_not_cancelled=SimpleNamespace(remote=AsyncMock(return_value=True)))
+    callback = AsyncMock()
+    monkeypatch.setattr(module, "send_indexing_callback", callback)
+    sent = {"file_id": "f"}
+
+    with pytest.raises(WorkerLeaseLostError):
+        await asyncio.wait_for(
+            actor.process_file(
+                task_id="t",
+                path=str(tmp_path / "doc.txt"),
+                metadata={**sent, "doc_rev": "3-abc"},
+                partition="p",
+                replace=True,
+                callback_url="https://cozy.example.com/ai/index/status",
+                callback_metadata=sent,
+            ),
+            timeout=5,
+        )
+
+    assert callback.await_args.args == ("https://cozy.example.com/ai/index/status", "p", "f", "error", sent)
+
+
+@pytest.mark.asyncio
 async def test_actor_reports_the_worker_returned_once_the_file_settles(monkeypatch, tmp_path) -> None:
     """Ending the lease settles an orphaned ref at once instead of after the TTL."""
     import services.workers.worker_lease as worker_lease

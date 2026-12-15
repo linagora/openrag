@@ -4364,6 +4364,7 @@ def _replaced_file_repo() -> MagicMock:
             "created_at": "2024-03-01T00:00:00+00:00",
             "title": "Annual report",
             "doc_rev": "3-abc",
+            "relationship_id": "thread-7",
         }
     )
     return repo
@@ -4397,12 +4398,16 @@ async def _dispatch_replace(repo: MagicMock, metadata: dict[str, Any], *, replac
 @pytest.mark.asyncio
 async def test_a_replace_indexes_the_previous_versions_metadata_under_the_requests() -> None:
     request = {"file_id": "file-1", "filename": "report-v2.docx", "title": "Annual report, revised"}
+    repo = _replaced_file_repo()
 
-    submitted, _queued = await _dispatch_replace(_replaced_file_repo(), request)
+    submitted, _queued = await _dispatch_replace(repo, request)
 
+    repo.get_file_metadata.assert_awaited_once_with("file-1", "tenant-a")
+    # relationship_id is a catalog column too: the worker writes it from this metadata.
     assert submitted["metadata"] == {
         "created_at": "2024-03-01T00:00:00+00:00",
         "doc_rev": "3-abc",
+        "relationship_id": "thread-7",
         "file_id": "file-1",
         "filename": "report-v2.docx",
         "title": "Annual report, revised",
