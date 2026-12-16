@@ -40,20 +40,21 @@ class AttachmentIntentRouter:
     async def classify(self, llm: LLM, messages: list[dict]) -> Intent:
         """``"summary"`` when the LLM says so; ``"question"`` on any failure, timeout or other reply."""
         try:
-            async with self._semaphore():
-                resp = await asyncio.wait_for(
-                    llm.chat(
-                        build_intent_messages(messages),
-                        # Room for a reasoning model to think before the JSON.
-                        max_completion_tokens=_MAX_COMPLETION_TOKENS,
-                        temperature=0,
-                        response_format={"type": "json_object"},
-                    ),
-                    timeout=self._timeout,
-                )
+            # The wait for the semaphore counts towards the timeout.
+            resp = await asyncio.wait_for(self._ask(llm, messages), timeout=self._timeout)
             data = json.loads(json_object_slice(resp["choices"][0]["message"]["content"]))
             intent = str(data.get("intent", "")).strip().lower()
         except Exception as e:
             logger.warning("Attachment intent routing failed, treating the request as a question", error=str(e))
             return "question"
         return "summary" if intent == "summary" else "question"
+
+    async def _ask(self, llm: LLM, messages: list[dict]) -> dict:
+        async with self._semaphore():
+            return await llm.chat(
+                build_intent_messages(messages),
+                # Room for a reasoning model to think before the JSON.
+                max_completion_tokens=_MAX_COMPLETION_TOKENS,
+                temperature=0,
+                response_format={"type": "json_object"},
+            )

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import re
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
@@ -28,7 +30,7 @@ class FakeReader:
 
 
 class FakeLLM:
-    """Answers a map call with ``S(<first word of each chunk>)`` and a merge with ``M(...)``."""
+    """Answers a map call with ``S(<first word of each chunk>)`` and a merge with ``M(<number of parts>)``."""
 
     def __init__(self, fail_on: str | None = None, reply: dict | None = None):
         self.calls: list[str] = []
@@ -45,8 +47,8 @@ class FakeLLM:
         if self._fail_on and self._fail_on in body:
             raise RuntimeError("down")
         if "Part 1:" in body:
-            merged = [line.split(":", 1)[0] for line in body.split("\n\n")[1:]]
-            return {"choices": [{"message": {"content": "M(" + "+".join(merged) + ")"}}]}
+            merged = [line.split(":", 1)[0] for line in body.split("\n\n")[1:] if line.startswith("Part ")]
+            return {"choices": [{"message": {"content": f"M({len(merged)})"}}]}
         words = [w for w in body.split() if w.startswith("c")]
         return {"choices": [{"message": {"content": "S(" + ",".join(words) + ")"}}]}
 
@@ -63,8 +65,10 @@ def _chunk(file_id: str, n: int, words: int = 1) -> dict:
     }
 
 
-def _summarizer(reader, *, max_tokens=10_000, group_tokens=50) -> AttachmentSummarizer:
-    config = SimpleNamespace(attachment_summary=SimpleNamespace(max_tokens=max_tokens, group_tokens=group_tokens))
+def _summarizer(reader, *, max_tokens=10_000, group_tokens=50, timeout=120.0) -> AttachmentSummarizer:
+    config = SimpleNamespace(
+        attachment_summary=SimpleNamespace(max_tokens=max_tokens, group_tokens=group_tokens, timeout=timeout)
+    )
     return AttachmentSummarizer(reader=reader, config=config, semaphore=_no_semaphore)
 
 
@@ -104,13 +108,13 @@ async def test_summaries_are_merged_over_several_rounds_until_they_fit_the_room(
     llm = FakeLLM()
 
     docs = await _summarizer(reader, group_tokens=12).summarize(
-        llm, _scope("f"), room=12 + _overhead(_chunk("f", 0)["metadata"], get_num_tokens())
+        llm, _scope("f"), room=6 + _overhead(_chunk("f", 0)["metadata"], get_num_tokens())
     )
 
     merges = [c for c in llm.calls if "Part 1:" in c]
     assert len(llm.calls) - len(merges) == 8
     # A merge's result is merged again while it is still too long for the room.
-    assert len(merges) > 2
+    assert len(merges) > 3
     assert any("M(" in c for c in merges)
     assert docs[0].page_content.startswith("M(")
 
@@ -276,3 +280,97 @@ async def test_a_group_never_exceeds_the_window_of_the_request():
     # 400 tokens go to the instructions; the group and its summary share the rest.
     assert len(llm.calls) > 1
     assert all(count(c) + kw["max_completion_tokens"] <= 500 for c, kw in zip(llm.calls, llm.kwargs, strict=True))
+
+
+class ScriptedLLM:
+    """A map call gets ``Z<first chunk word> <filler>`` after *delay* seconds; a merge gets *merge*."""
+
+    def __init__(self, merge: dict | None = None, delay=lambda body: 0.0, filler: int = 30):
+        self.calls: list[str] = []
+        self.kwargs: list[dict] = []
+        self._merge, self._delay, self._filler = merge, delay, filler
+
+    async def chat(self, messages, **kwargs):
+        body = messages[1]["content"]
+        self.calls.append(body)
+        self.kwargs.append(kwargs)
+        await asyncio.sleep(self._delay(body))
+        if "Part 1:" in body:
+            return {"choices": [self._merge or {"message": {"content": "merged"}, "finish_reason": "stop"}]}
+        first = next(w for w in body.split() if re.fullmatch(r"c\d+", w))
+        return {"choices": [{"message": {"content": f"Z{first} " + "filler " * self._filler}}]}
+
+
+def _three_groups():
+    return FakeReader({("p", "f"): [_chunk("f", n, words=30) for n in range(6)]})
+
+
+@pytest.mark.asyncio
+async def test_the_map_and_merge_prompts_state_a_length_below_the_output_cap():
+    llm = ScriptedLLM()
+    target = 60 + _overhead(_chunk("f", 0)["metadata"], get_num_tokens())
+
+    await _summarizer(_three_groups(), group_tokens=70).summarize(llm, _scope("f"), room=target)
+
+    assert any("Part 1:" in c for c in llm.calls) and any("Part 1 of" in c for c in llm.calls)
+    for body, kwargs in zip(llm.calls, llm.kwargs, strict=True):
+        (words,) = re.findall(r"at most (\d+) words", body)
+        # Words are fewer than tokens, and the cap leaves room for an overrun.
+        assert int(words) * 2 * 1.5 <= kwargs["max_completion_tokens"]
+
+
+@pytest.mark.asyncio
+async def test_a_merge_cut_short_still_covers_every_partial_summary():
+    cut = {"message": {"content": "Zc0 beginning only"}, "finish_reason": "length"}
+    llm = ScriptedLLM(merge=cut)
+    room = 60 + _overhead(_chunk("f", 0)["metadata"], get_num_tokens())
+
+    docs = await _summarizer(_three_groups(), group_tokens=70).summarize(llm, _scope("f"), room=room)
+
+    text = docs[0].page_content
+    assert all(f"Zc{n}" in text for n in (0, 2, 4))
+    assert "cut to fit" in text
+
+
+@pytest.mark.asyncio
+async def test_a_digest_past_the_time_limit_keeps_the_summaries_done_and_says_so():
+    sem = asyncio.Semaphore(1)
+    llm = ScriptedLLM(delay=lambda body: 0.0 if "Part 1 of" in body else 30.0)
+    config = SimpleNamespace(attachment_summary=SimpleNamespace(max_tokens=10_000, group_tokens=70, timeout=0.5))
+    summarizer = AttachmentSummarizer(reader=_three_groups(), config=config, semaphore=lambda: sem)
+
+    started = asyncio.get_running_loop().time()
+    docs = await summarizer.summarize(llm, _scope("f"), room=10_000)
+
+    assert asyncio.get_running_loop().time() - started < 5
+    text = docs[0].page_content
+    assert "Zc0" in text
+    assert "Zc2" not in text and "Zc4" not in text
+    assert "ran out of time" in text
+    # The call that was running and the one waiting for the semaphore both let it go.
+    assert not sem.locked()
+
+
+@pytest.mark.asyncio
+async def test_a_digest_with_nothing_done_by_the_time_limit_says_so():
+    llm = ScriptedLLM(delay=lambda body: 30.0)
+
+    docs = await _summarizer(_three_groups(), group_tokens=70, timeout=0.2).summarize(llm, _scope("f"), room=10_000)
+
+    assert "ran out of time" in docs[0].page_content
+
+
+@pytest.mark.asyncio
+async def test_the_cancellation_of_the_request_stops_every_call_and_frees_the_semaphore():
+    sem = asyncio.Semaphore(2)
+    llm = ScriptedLLM(delay=lambda body: 30.0)
+    config = SimpleNamespace(attachment_summary=SimpleNamespace(max_tokens=10_000, group_tokens=70, timeout=60.0))
+    summarizer = AttachmentSummarizer(reader=_three_groups(), config=config, semaphore=lambda: sem)
+
+    task = asyncio.create_task(summarizer.summarize(llm, _scope("f"), room=10_000))
+    await asyncio.sleep(0.1)
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert sem._value == 2

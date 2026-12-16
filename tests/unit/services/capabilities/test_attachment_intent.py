@@ -99,3 +99,14 @@ def test_a_question_about_what_the_file_is_about_is_a_summary():
 
     assert "what is this document about" in SYSTEM_PROMPT_INTENT
     assert "de quoi parle ce fichier" in SYSTEM_PROMPT_INTENT
+
+
+@pytest.mark.asyncio
+async def test_the_wait_for_a_free_slot_counts_towards_the_timeout():
+    sem = asyncio.Semaphore(0)
+    config = SimpleNamespace(attachment_summary=SimpleNamespace(router_timeout=0.05))
+    router = AttachmentIntentRouter(config=config, semaphore=lambda: sem)
+    llm = FakeLLM(reply=json.dumps({"intent": "summary"}))
+
+    assert await asyncio.wait_for(router.classify(llm, _MESSAGES), timeout=2) == "question"
+    assert llm.calls == []

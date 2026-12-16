@@ -45,18 +45,24 @@ def build_intent_messages(messages: list[dict]) -> list[dict[str, str]]:
     ]
 
 
-def build_group_messages(label: str, text: str, part: int, parts: int) -> list[dict[str, str]]:
-    """The map call: part *part* of *parts* of the document *label*."""
+def build_group_messages(label: str, text: str, part: int, parts: int, words: int) -> list[dict[str, str]]:
+    """The map call: part *part* of *parts* of the document *label*, summarised in at most *words* words."""
     return [
         {"role": "system", "content": SYSTEM_PROMPT_GROUP},
-        {"role": "user", "content": f"Document: {label}\nPart {part} of {parts}:\n\n{text}"},
+        {
+            "role": "user",
+            "content": f"Document: {label}\nPart {part} of {parts}:\n\n{text}\n\nSummarise this part in at most {words} words.",
+        },
     ]
 
 
-def build_merge_messages(label: str, summaries: list[str]) -> list[dict[str, str]]:
-    """The reduce call: the consecutive partial *summaries* of the document *label*."""
+def build_merge_messages(label: str, summaries: list[str], words: int) -> list[dict[str, str]]:
+    """The reduce call: the consecutive partial *summaries* of the document *label*, merged in at most *words* words."""
     body = "\n\n".join(f"Part {i}:\n{summary}" for i, summary in enumerate(summaries, 1))
     return [
         {"role": "system", "content": SYSTEM_PROMPT_MERGE},
-        {"role": "user", "content": f"Document: {label}\n\n{body}"},
+        {
+            "role": "user",
+            "content": f"Document: {label}\n\n{body}\n\nMerge them in at most {words} words.",
+        },
     ]

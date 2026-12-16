@@ -116,6 +116,9 @@ class AttachmentSummaryConfig(ConfigMixin):
     group_tokens: int = 6000
     # Seconds the router waits for the LLM before treating the request as a question.
     router_timeout: float = 10.0
+    # Seconds the digest of all the attached files may take; the partial
+    # summaries done by then are kept and the answer says the rest is not covered.
+    timeout: float = 120.0
 
 
 # ---------------------------------------------------------------------------

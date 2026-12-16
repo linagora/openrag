@@ -100,6 +100,7 @@ _ENV_OVERRIDES: list[tuple[str, str, type]] = [
     ("ATTACHMENT_SUMMARY_MAX_TOKENS", "attachment_summary.max_tokens", int),
     ("ATTACHMENT_SUMMARY_GROUP_TOKENS", "attachment_summary.group_tokens", int),
     ("ATTACHMENT_SUMMARY_ROUTER_TIMEOUT", "attachment_summary.router_timeout", float),
+    ("ATTACHMENT_SUMMARY_TIMEOUT", "attachment_summary.timeout", float),
     # Verbose
     ("LOG_LEVEL", "verbose.level", str),
     ("LOG_FORMAT", "verbose.format", str),
