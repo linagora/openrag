@@ -18,6 +18,7 @@ raises :attr:`ConcurrencyLimiterConformance.SETTLE`.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Callable, Mapping
 
 import pytest
@@ -39,6 +40,16 @@ async def enters_now(limiter: ConcurrencyLimiter, name: LimiterName, settle: flo
                 return True
     except TimeoutError:
         return False
+
+
+async def assert_budget_is(limiter: ConcurrencyLimiter, name: LimiterName, budget: int, settle: float) -> None:
+    """Exactly *budget* permits of *name* are free: that many enter, and then no more."""
+    async with contextlib.AsyncExitStack() as stack:
+        for _ in range(budget):
+            async with asyncio.timeout(settle):
+                await stack.enter_async_context(limiter.permit(name))
+        assert not await enters_now(limiter, name, settle)
+    assert await enters_now(limiter, name, settle)
 
 
 class Holder:
@@ -120,7 +131,7 @@ class ConcurrencyLimiterConformance:
             async with limiter.permit("stt"):
                 raise RuntimeError("endpoint failed")
 
-        assert await enters_now(limiter, "stt", self.SETTLE)
+        await assert_budget_is(limiter, "stt", 1, self.SETTLE)
 
     async def test_a_permit_comes_back_when_its_holder_is_cancelled(self, make_limiter):
         limiter = make_limiter(budgets(llm_chat=1))
@@ -131,7 +142,7 @@ class ConcurrencyLimiterConformance:
         with pytest.raises(asyncio.CancelledError):
             await holder.task
 
-        assert await enters_now(limiter, "llm_chat", self.SETTLE)
+        await assert_budget_is(limiter, "llm_chat", 1, self.SETTLE)
 
     async def test_a_waiter_cancelled_while_it_waits_takes_nothing(self, make_limiter):
         limiter = make_limiter(budgets(llm_indexing=1))
@@ -149,7 +160,7 @@ class ConcurrencyLimiterConformance:
         # The permit goes to the next waiter, and comes back whole after it.
         await after.wait_entered()
         await after.leave()
-        assert await enters_now(limiter, "llm_indexing", self.SETTLE)
+        await assert_budget_is(limiter, "llm_indexing", 1, self.SETTLE)
 
     async def test_a_waiter_cancelled_as_a_permit_comes_back_to_it_hands_the_permit_on(self, make_limiter):
         limiter = make_limiter(budgets(llm_indexing=1))
@@ -167,7 +178,7 @@ class ConcurrencyLimiterConformance:
 
         await after.wait_entered()
         await after.leave()
-        assert await enters_now(limiter, "llm_indexing", self.SETTLE)
+        await assert_budget_is(limiter, "llm_indexing", 1, self.SETTLE)
 
     async def test_budgets_are_independent(self, make_limiter):
         """Indexing holding all its LLM permits doesn't hold up chat's."""

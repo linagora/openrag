@@ -1,7 +1,7 @@
 """The in-process ConcurrencyLimiter: the conformance suite, then what only it does."""
 
 import pytest
-from concurrency_limiter_conformance import ConcurrencyLimiterConformance, budgets, enters_now
+from concurrency_limiter_conformance import ConcurrencyLimiterConformance, assert_budget_is, budgets
 from services.inference.local_concurrency_limiter import LocalConcurrencyLimiter
 
 
@@ -23,13 +23,18 @@ async def test_a_permit_entered_twice_is_refused(budget):
             pass
 
 
-async def test_a_permit_given_back_twice_never_grows_the_budget():
-    limiter = LocalConcurrencyLimiter(budgets(llm_indexing=1))
+@pytest.mark.parametrize("entered", [True, False], ids=["given-back-twice", "never-entered"])
+async def test_a_permit_that_holds_no_slot_never_grows_the_budget(entered):
+    """With another permit held, which the bounded semaphore alone would not catch."""
+    limiter = LocalConcurrencyLimiter(budgets(llm_indexing=2))
+    other = limiter.permit("llm_indexing")
+    await other.__aenter__()
     permit = limiter.permit("llm_indexing")
-    await permit.__aenter__()
-    await permit.__aexit__(None, None, None)
-
-    with pytest.raises(ValueError):
+    if entered:
+        await permit.__aenter__()
         await permit.__aexit__(None, None, None)
-    async with limiter.permit("llm_indexing"):
-        assert not await enters_now(limiter, "llm_indexing", ConcurrencyLimiterConformance.SETTLE)
+
+    with pytest.raises(RuntimeError, match="holds no slot"):
+        await permit.__aexit__(None, None, None)
+    await other.__aexit__(None, None, None)
+    await assert_budget_is(limiter, "llm_indexing", 2, ConcurrencyLimiterConformance.SETTLE)

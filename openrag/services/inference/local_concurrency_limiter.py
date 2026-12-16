@@ -22,12 +22,16 @@ class _Permit:
     """One block's permit: a slot of *semaphore* from entry to exit, none for no limit.
 
     Entered once, as the port requires: a caller that keeps one permit fails
-    here too, not only with a limiter shared by pods.
+    here too, not only with a limiter shared by pods. It gives back only the
+    slot it holds: a second exit, or an exit with no slot held, raises instead
+    of growing the budget. The bounded semaphore alone catches that only while
+    every other slot is free.
     """
 
     def __init__(self, semaphore: asyncio.BoundedSemaphore | None) -> None:
         self._semaphore = semaphore
         self._entered = False
+        self._held = False
 
     async def __aenter__(self) -> None:
         if self._entered:
@@ -35,10 +39,15 @@ class _Permit:
         self._entered = True
         if self._semaphore is not None:
             await self._semaphore.acquire()
+            self._held = True
 
     async def __aexit__(self, *exc_info: object) -> None:
-        if self._semaphore is not None:
-            self._semaphore.release()
+        if self._semaphore is None:
+            return
+        if not self._held:
+            raise RuntimeError("this permit holds no slot to give back")
+        self._held = False
+        self._semaphore.release()
 
 
 class LocalConcurrencyLimiter(ConcurrencyLimiter):
