@@ -236,13 +236,42 @@ def test_a_long_list_is_named_not_spelled_out(tmp_path, monkeypatch, capsys):
     )
 
 
+#: The modules that imported Ray on ``develop`` when the list landed. The list may only lose entries:
+#: adding one, or swapping one for another, is a change to this set, seen in review.
+RAY_MODULES_WHEN_LISTED = frozenset(
+    {
+        "api/main.py",
+        "api/mcp/server.py",
+        "di/readiness.py",
+        "di/workers.py",
+        "core/observability/ray_metrics.py",
+        "core/observability/_dual_backend.py",
+        "core/observability/file_fence_metrics.py",
+        "core/observability/inference_metrics.py",
+        "core/observability/object_store_metrics.py",
+        "services/inference/distributed_semaphore.py",
+        "services/workers/indexer_pool.py",
+        "services/workers/ray_utils.py",
+        "services/workers/task_cancellation.py",
+        "services/workers/task_state.py",
+        "services/workers/bootstrap.py",
+        "services/workers/dispatcher.py",
+        "services/workers/parsers/docling_workers.py",
+        "services/workers/parsers/marker_workers.py",
+        "services/workers/parsers/whisper_workers.py",
+        "services/workers/retire_indexer_generation.py",
+        "services/workers/stage_progress_manager.py",
+        "services/workers/task_completion.py",
+    }
+)
+
+
 def test_the_ray_list_names_files_only_and_never_grows():
     """A directory would let everything under it import Ray, unchecked by the stale-entry check, and a
-    duplicate would survive its module leaving. 22 is the count on ``develop`` when the list landed: a
-    module that stops importing Ray lowers it, and raising it is a change to this test, seen in review."""
+    duplicate would survive its module leaving."""
     assert all(sub_path.endswith(".py") for sub_path in REPO_RAY_MODULES)
     assert len(set(REPO_RAY_MODULES)) == len(REPO_RAY_MODULES)
-    assert len(REPO_RAY_MODULES) <= 22
+    assert set(REPO_RAY_MODULES) <= RAY_MODULES_WHEN_LISTED
 
 
 def test_a_listed_module_importing_only_a_lookalike_is_stale(tmp_path, monkeypatch, capsys):

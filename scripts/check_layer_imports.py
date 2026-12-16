@@ -97,9 +97,9 @@ RAY_MODULES: tuple[str, ...] = (
     "core/observability/file_fence_metrics.py",
     "core/observability/inference_metrics.py",
     "core/observability/object_store_metrics.py",
-    # Imported at load by a module outside this list, so loaded with either backend.
+    # Imported by a module outside this list, so loaded with either backend.
     "services/inference/distributed_semaphore.py",  # by services/inference/runtime.py; the ConcurrencyLimiter port replaces it (#1588)
-    "services/workers/indexer_pool.py",  # by di/indexing_runtime.py: it also holds IndexingRuntime, which the queue worker builds
+    "services/workers/indexer_pool.py",  # by di/indexing_runtime.py when the queue worker builds IndexingRuntime, which it holds
     "services/workers/ray_utils.py",  # by services/workers/ray_task_state.py
     "services/workers/task_cancellation.py",  # by the partition service and the embedder swap service
     "services/workers/task_state.py",  # by task_cancellation.py and services/workers/worker_lease.py
