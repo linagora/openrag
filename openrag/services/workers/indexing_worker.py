@@ -886,7 +886,7 @@ class QueueWorker:
         # Its own task too: a store that waits for its thread once cancelled
         # (the filesystem's delete) would hold this run past its budget.
         settle = asyncio.ensure_future(
-            self._runtime.settle_upload(job.object_key, path, succeeded=run.ended == DocumentStatus.COMPLETED)
+            self._settle_upload(job, path, succeeded=run.ended == DocumentStatus.COMPLETED, log=log)
         )
         try:
             await asyncio.wait_for(asyncio.shield(settle), SETTLE_UPLOAD_TIMEOUT_SECONDS)
@@ -903,6 +903,20 @@ class QueueWorker:
             log.warning("Could not settle a settled queue job's upload", error=str(exc) or type(exc).__name__)
         if cancelled is not None:
             raise cancelled
+
+    async def _settle_upload(self, job: IndexationJob, path: str, *, succeeded: bool, log: Any) -> None:
+        """Settle the job's upload, unless another unfinished queue job still uses its key.
+
+        A replacement can be admitted with the same key while this job runs:
+        deleting the object now would leave it nothing to read, and no retry
+        brings it back. The last job using the key deletes it. The key's lock
+        is held through the deletion, so no enqueue adopts the key meanwhile.
+        """
+        async with self._jobs.upload_release(job_id=job.id, object_key=job.object_key) as sole:
+            if not sole:
+                log.info("Another queue job still uses this upload; leaving it to that job")
+                return
+            await self._runtime.settle_upload(job.object_key, path, succeeded=succeeded)
 
     def _abandon(self, task: asyncio.Task[Any]) -> None:
         """Cancel *task* without waiting for it to unwind; its outcome is read, so nothing is logged as lost."""

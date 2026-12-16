@@ -365,6 +365,17 @@ class JobRepository(ABC):
         """Read list counts and matching actor task states in one snapshot."""
 
     @abstractmethod
+    def upload_release(self, *, job_id: str, object_key: str | None) -> AbstractAsyncContextManager[bool]:
+        """Whether a queue job that ended may delete its staged upload now, held until the context exits.
+
+        ``False`` while another unfinished queue job uses the same key (a
+        replacement admitted with it): that job reads it, and the last one
+        using it deletes it. Holds the key's lock, which an enqueue of the key
+        takes too, so no job can adopt the key between the check and the
+        deletion done inside the context. ``True`` with no key.
+        """
+
+    @abstractmethod
     def task_list_snapshot(self) -> AbstractAsyncContextManager[JobListSnapshot]:
         """Open one repeatable-read snapshot for task-list metadata and page reads."""
 

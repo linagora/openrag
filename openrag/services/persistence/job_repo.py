@@ -199,6 +199,30 @@ class PgJobRepository(JobRepository):
         return self._pool_getter()
 
     @asynccontextmanager
+    async def upload_release(self, *, job_id: str, object_key: str | None) -> AsyncIterator[bool]:
+        if object_key is None:
+            yield True
+            return
+        async with self.pool.acquire() as connection, connection.transaction():
+            # The key's lock, as an enqueue of the key takes it: held through
+            # the caller's deletion, so no job adopts the key meanwhile.
+            await connection.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"indexing-upload-key:{object_key}"
+            )
+            shared = await connection.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM jobs
+                     WHERE object_key = $1 AND id <> $2
+                       AND lane IS NOT NULL AND status IN ('QUEUED', 'SERIALIZING')
+                )
+                """,
+                object_key,
+                job_id,
+            )
+            yield not shared
+
+    @asynccontextmanager
     async def task_list_snapshot(self) -> AsyncIterator[JobListSnapshot]:
         """Keep task-list metadata and page reads on one repeatable-read snapshot."""
         async with self.pool.acquire() as connection:

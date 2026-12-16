@@ -1901,3 +1901,37 @@ async def test_an_ownership_write_and_an_account_delete_of_its_user_never_deadlo
                 task.cancel()
 
     assert await postgres_store.pool.fetchval("SELECT count(*) FROM users WHERE id = $1", job.user_id) == 0
+
+
+# --- An upload two unfinished jobs use (CodeRabbit on #1614) ---------------------------
+
+
+async def test_a_job_may_delete_its_upload_only_once_no_other_unfinished_job_uses_it(postgres_store, submission):
+    """A replacement admitted with the same key reads it after this job ends: this job leaves it. Once the other job
+    has ended too, the key is free to delete."""
+    first = await _enqueue(postgres_store, submission, 1, object_key="uploads/shared")
+    second = await _enqueue(postgres_store, submission, 2, object_key="uploads/shared")
+    repo = postgres_store.job_repo
+
+    async with repo.upload_release(job_id=first.id, object_key="uploads/shared") as sole:
+        assert sole is False
+    await postgres_store.pool.execute("UPDATE jobs SET status = 'COMPLETED' WHERE id = $1", second.id)
+    async with repo.upload_release(job_id=first.id, object_key="uploads/shared") as sole:
+        assert sole is True
+    async with repo.upload_release(job_id=first.id, object_key=None) as sole:
+        assert sole is True
+
+
+async def test_an_upload_release_holds_the_keys_lock_until_it_exits(postgres_store, submission):
+    """The deletion runs inside the context: an enqueue of the key, which takes the same lock, can't adopt the key
+    between the check and the deletion."""
+    job = await _enqueue(postgres_store, submission, 1, object_key="uploads/held")
+    lock = "SELECT pg_try_advisory_lock(hashtextextended('indexing-upload-key:uploads/held', 0))"
+    unlock = "SELECT pg_advisory_unlock(hashtextextended('indexing-upload-key:uploads/held', 0))"
+
+    async with postgres_store.pool.acquire() as other:
+        async with postgres_store.job_repo.upload_release(job_id=job.id, object_key="uploads/held") as sole:
+            assert sole is True
+            assert await other.fetchval(lock) is False
+        assert await other.fetchval(lock) is True
+        await other.fetchval(unlock)

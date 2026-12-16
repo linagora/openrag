@@ -6,6 +6,8 @@ import asyncio
 import re
 import threading
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -408,6 +410,9 @@ class _Jobs:
         self.given_back: list[dict[str, Any]] = []
         self.give_back_error: Exception | None = None
         self.give_back_outcome: DocumentStatus | None = DocumentStatus.QUEUED
+        #: Another unfinished job uses the upload's key, as ``upload_release`` reads it.
+        self.upload_shared = False
+        self.upload_releases: list[dict[str, Any]] = []
         self.callbacks: list[str] = []
         self.claimed: list[IndexationJob] = []
         self.renewals: list[dict[str, Any]] = []
@@ -429,6 +434,11 @@ class _Jobs:
             raise self.give_back_error
         self.given_back.append(kwargs)
         return self.give_back_outcome
+
+    @asynccontextmanager
+    async def upload_release(self, **kwargs: Any) -> AsyncIterator[bool]:
+        self.upload_releases.append(kwargs)
+        yield not self.upload_shared
 
     async def get_queue_callback(self, job_id: str) -> Any:
         from core.ports.job_repo import QueueCallback
@@ -1604,3 +1614,21 @@ async def test_a_shutdown_does_not_wait_for_a_claim_in_flight_and_gives_back_wha
     release.set()
     await asyncio.wait_for(asyncio.gather(*worker._pending), timeout=1)
     assert [g["job_id"] for g in jobs.given_back] == ["job-1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("shared", "settled"), [(False, [("k", True)]), (True, [])], ids=["sole", "shared"])
+async def test_an_upload_another_unfinished_job_uses_is_left_to_that_job(shared, settled) -> None:
+    """CodeRabbit on #1614: a replacement can be admitted with the same upload key while this job runs. Deleting the
+    object when this job ends would leave the replacement nothing to read, and no retry brings it back: the job asks
+    first, under the key's lock, and leaves the upload to the last job using it."""
+    jobs = _Jobs()
+    jobs.upload_shared = shared
+    worker, runtime = _decider(jobs, sender=_Sent())
+    run = _run_of()
+    run.ended = DocumentStatus.COMPLETED
+
+    await worker._after_run(run, "/data/x", MagicMock())
+
+    assert jobs.upload_releases == [{"job_id": "job-1", "object_key": "k"}]
+    assert runtime.settled == settled
