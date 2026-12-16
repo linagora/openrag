@@ -2536,6 +2536,32 @@ async def test_a_job_without_a_partition_id_is_an_orphan_whatever_the_time_zone(
     assert (await _row(postgres_store, orphan.id))["status"] == "CANCELLED"
 
 
+async def test_sweeping_a_committed_legacy_job_keeps_its_catalog_row(postgres_store, submission, callback_key):
+    """A missing partition ID prevents recovery even if the original partition still exists."""
+    job = await _enqueue(postgres_store, submission, callback=True)
+    [running] = await _claim(postgres_store)
+    assert await _commit(postgres_store, running)
+
+    # The worker died after commit. Its retry predates the partition ID migration.
+    await _expire(postgres_store, job.id)
+    await _sweep(postgres_store)
+    before = await _row(postgres_store, job.id)
+    assert (before["status"], before["has_token"]) == ("QUEUED", True)
+    await _make_due(postgres_store, job.id)
+    await postgres_store.pool.execute("UPDATE jobs SET partition_id = NULL WHERE id = $1", job.id)
+
+    assert await _claim(postgres_store) == []
+    assert (await _sweep(postgres_store)).cancelled == 1
+    row = await _row(postgres_store, job.id)
+    assert (row["status"], row["error_code"], row["has_token"]) == ("CANCELLED", "deleted", False)
+    assert await postgres_store.pool.fetchval(
+        "SELECT (payload ->> 'callback_done')::boolean FROM jobs WHERE id = $1", job.id
+    )
+    assert await postgres_store.job_repo.get_queue_callback(job.id) is None
+    assert await postgres_store.document_repo.get_indexed_by_job(job.file_id, PARTITION) == job.id
+    assert await postgres_store.job_repo.pending_vector_removals() == []
+
+
 async def test_a_job_without_a_partition_id_takes_no_fence_from_a_new_upload(postgres_store, submission):
     """#1622: the fence handoff skips it as it skips a deleted partition's job, even with the partition's clock
     behind."""
