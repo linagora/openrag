@@ -8,10 +8,13 @@ a GPU host.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import errno
 import functools
+import gc
 import json
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -103,6 +106,13 @@ async def engines():
 
 
 def _dead(pid: int) -> bool:
+    if not Path("/proc/self").exists():
+        # No procfs: a child of this process stays a zombie, found by kill(), until reaped.
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
     try:
         status = Path(f"/proc/{pid}/status").read_text()
     except FileNotFoundError:
@@ -308,6 +318,121 @@ async def test_a_conversion_waiting_on_the_first_start_stops_when_the_engine_clo
         await task
 
 
+async def test_start_returns_once_every_slots_child_is_initialized(tmp_path):
+    engine = _engine(slots=2, prepare=lambda: {"init_delay": 1})
+    try:
+        started = time.monotonic()
+        await engine.start()
+        assert time.monotonic() - started >= 1
+        assert all(
+            child is not None and child.done() and child.exception() is None for child in engine._started_children
+        )
+        assert engine.healthy
+        # Neither of the file's two chunks waits for a child's initializer.
+        started = time.monotonic()
+        assert (await engine.convert(_Pdf(tmp_path, "a", pages=20).path))[0] == "p0-9\n\np10-19"
+        assert time.monotonic() - started < 1
+    finally:
+        await engine.close(grace=0)
+
+
+async def test_a_start_whose_child_cannot_initialize_raises_and_the_next_one_starts_that_slot_again(tmp_path):
+    records = tmp_path / "inits"
+    records.mkdir()
+    prepared = []
+
+    def prepare():
+        prepared.append(True)
+        return {"init_failures": 1, "init_record_dir": str(records)}
+
+    engine = _engine(slots=2, prepare=prepare)
+    try:
+        with pytest.raises(BrokenProcessPool):
+            await engine.start()
+        assert not engine.healthy
+        kept = [child for child in engine._started_children if child.exception() is None]
+        assert len(kept) == 1
+
+        await engine.start()
+        assert engine.healthy
+        assert prepared == [True]
+        # The slot whose child started keeps it.
+        assert kept[0] in engine._started_children
+        assert (await engine.convert(_Pdf(tmp_path, "a").path))[0] == "p0-4"
+    finally:
+        await engine.close(grace=0)
+
+
+async def test_a_start_whose_children_all_fail_reads_every_failure(tmp_path):
+    records = tmp_path / "inits"
+    records.mkdir()
+    engine = _engine(slots=3, prepare=lambda: {"init_failures": 3, "init_record_dir": str(records)})
+    loop = asyncio.get_running_loop()
+    reported = []
+    loop.set_exception_handler(lambda _loop, context: reported.append(context["message"]))
+    try:
+        try:
+            with pytest.raises(BrokenProcessPool):
+                await engine.start()
+        finally:
+            await engine.close(grace=0)
+        # The failed starts are let go of with the engine.
+        del engine
+        gc.collect()
+        await asyncio.sleep(0)
+        assert not [message for message in reported if "never retrieved" in message]
+    finally:
+        loop.set_exception_handler(None)
+
+
+async def test_a_starts_health_is_set_when_it_ends_even_before_the_childs_callback_runs(tmp_path, monkeypatch):
+    records = tmp_path / "inits"
+    records.mkdir()
+    engine = _engine(slots=1, prepare=lambda: {"init_failures": 1, "init_record_dir": str(records)})
+    # The child's callback is held back until released, as a slow one would be,
+    # and its start has ended before the engine waits for it.
+    released = threading.Event()
+    ran = threading.Event()
+    child_started = engine._child_started
+    start_child = engine._start_child
+
+    def delayed(*args):
+        released.wait(10)
+        child_started(*args)
+        ran.set()
+
+    def start_child_ended(slot):
+        started = start_child(slot)
+        concurrent.futures.wait([started])
+        return started
+
+    monkeypatch.setattr(engine, "_child_started", delayed)
+    monkeypatch.setattr(engine, "_start_child", start_child_ended)
+    try:
+        with pytest.raises(BrokenProcessPool):
+            await engine.start()
+        assert not engine.healthy
+        released.set()
+        await _until(ran.is_set)
+
+        released.clear()
+        await engine.start()
+        assert engine.healthy
+    finally:
+        released.set()
+        await engine.close(grace=0)
+
+
+async def test_a_close_while_the_children_start_stops_the_start(tmp_path):
+    engine = _engine(slots=2, prepare=lambda: {"init_delay": 30})
+    start = asyncio.create_task(engine.start())
+    await _until(lambda: all(child is not None for child in engine._started_children))
+    await asyncio.wait_for(engine.close(grace=0), timeout=10)
+
+    with pytest.raises(PdfEngineClosed):
+        await asyncio.wait_for(start, timeout=5)
+
+
 # ── Retries ──────────────────────────────────────────────────────────
 
 
@@ -347,6 +472,7 @@ async def test_a_chunk_over_the_memory_ceiling_is_not_retried_and_its_child_is_r
     assert _dead(old_pid)
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="RLIMIT_DATA only covers mmap on Linux")
 async def test_a_file_over_the_memory_ceiling_fails_alone(engines, tmp_path):
     """#1584: each child runs under the engine's memory_limit_mb (RLIMIT_DATA)."""
     engine = engines(slots=1, max_retries=2, memory_limit_mb=1024)
@@ -449,6 +575,104 @@ async def test_page_counts_that_stall_hold_up_neither_a_kill_nor_close(tmp_path)
     for task in (first, *stalled):
         with pytest.raises(PdfEngineClosed):
             await task
+
+
+async def test_a_conversion_waiting_for_its_page_count_ends_as_closed_at_close(tmp_path):
+    gate = threading.Event()
+    counted: list[str] = []
+
+    def count(file_path: str) -> int:
+        counted.append(file_path)
+        if "stalled" in file_path:
+            gate.wait(30)
+        return _page_count(file_path)
+
+    engine = LocalPdfEngine(_Backend(slots=1), page_count=count)
+    stalled = _Pdf(tmp_path, "stalled")
+    queued = _Pdf(tmp_path, "queued")
+    try:
+        first = asyncio.create_task(engine.convert(stalled.path))
+        await _until(lambda: counted)
+        second = asyncio.create_task(engine.convert(queued.path))
+        await asyncio.sleep(0.2)
+        await asyncio.wait_for(engine.close(grace=0), timeout=5)
+        # Well before file_timeout, whether its count is running or waiting.
+        for task in (first, second):
+            with pytest.raises(PdfEngineClosed):
+                await asyncio.wait_for(task, timeout=5)
+    finally:
+        gate.set()
+    # The waiting count was cancelled: it never runs, even once the thread is free.
+    await asyncio.sleep(0.2)
+    assert counted == [stalled.path]
+
+
+async def _signal_close(engine: LocalPdfEngine) -> asyncio.Task:
+    """Start closing *engine*: on return the closure is signalled, and no conversion has resumed since."""
+    closing = asyncio.ensure_future(engine.close(grace=0))
+    await asyncio.sleep(0)
+    assert engine._closed
+    return closing
+
+
+async def test_a_queued_count_freed_before_its_conversion_resumes_never_reads_the_file(tmp_path):
+    gate = threading.Event()
+    counted: list[str] = []
+
+    def count(file_path: str) -> int:
+        counted.append(file_path)
+        if "stalled" in file_path:
+            gate.wait(30)
+        return _page_count(file_path)
+
+    engine = LocalPdfEngine(_Backend(slots=1), page_count=count)
+    stalled = _Pdf(tmp_path, "stalled")
+    queued = _Pdf(tmp_path, "queued")
+    try:
+        first = asyncio.create_task(engine.convert(stalled.path))
+        await _until(lambda: counted)
+        second = asyncio.create_task(engine.convert(queued.path))
+        await asyncio.sleep(0.2)
+        closing = await _signal_close(engine)
+        # The thread frees up while the loop is held: the queued count reaches
+        # it before its conversion can cancel it.
+        gate.set()
+        time.sleep(0.3)
+        await asyncio.wait_for(closing, timeout=5)
+        for task in (first, second):
+            with pytest.raises(PdfEngineClosed):
+                await asyncio.wait_for(task, timeout=5)
+    finally:
+        gate.set()
+    assert counted == [stalled.path]
+
+
+async def test_a_count_that_fails_after_close_ends_its_conversion_as_closed(tmp_path):
+    gate = threading.Event()
+    counting = threading.Event()
+    failed = threading.Event()
+
+    def count(file_path: str) -> int:
+        counting.set()
+        try:
+            gate.wait(30)
+            raise ValueError("not a PDF")
+        finally:
+            failed.set()
+
+    engine = LocalPdfEngine(_Backend(slots=1), page_count=count)
+    try:
+        conversion = asyncio.create_task(engine.convert(_Pdf(tmp_path, "broken").path))
+        await _until(counting.is_set)
+        closing = await _signal_close(engine)
+        # Both are done by the time the conversion resumes.
+        gate.set()
+        assert failed.wait(5)
+        await asyncio.wait_for(closing, timeout=5)
+        with pytest.raises(PdfEngineClosed):
+            await asyncio.wait_for(conversion, timeout=5)
+    finally:
+        gate.set()
 
 
 async def test_a_failed_rebuild_leaves_the_engine_unhealthy_until_one_succeeds(engines, tmp_path, monkeypatch):
@@ -576,6 +800,7 @@ def _descriptors_open_on(path: Path) -> int:
     return count
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="counts descriptors through /proc/self/fd")
 async def test_a_child_that_dies_before_reading_a_shared_descriptor_leaves_no_copy_open(tmp_path):
     shared_dir = tmp_path / "shared"
     shared_dir.mkdir()
@@ -594,28 +819,29 @@ async def test_a_child_that_dies_before_reading_a_shared_descriptor_leaves_no_co
         os.close(shared)
 
 
-def test_a_prepared_file_that_cannot_be_written_is_removed(tmp_path, monkeypatch):
+def test_a_prepared_file_that_cannot_be_written_is_removed_and_closed(tmp_path, monkeypatch):
     prepared_dir = _prepared_files_in(tmp_path, monkeypatch)
     engine = _engine(slots=1)
-    opened = os.fdopen
+    made = tempfile.mkstemp
+    opened: list[int] = []
 
-    class _Full:
-        def __init__(self, fd: int, mode: str) -> None:
-            self.file = opened(fd, mode)
+    def mkstemp(*args, **kwargs):
+        fd, path = made(*args, **kwargs)
+        opened.append(fd)
+        return fd, path
 
-        def __enter__(self):
-            return self
+    def full(fd: int, data) -> int:
+        raise OSError(errno.ENOSPC, "No space left on device")
 
-        def __exit__(self, *exc) -> None:
-            self.file.close()
-
-        def write(self, data: bytes) -> int:
-            raise OSError(errno.ENOSPC, "No space left on device")
-
-    monkeypatch.setattr(os, "fdopen", _Full)
+    monkeypatch.setattr(tempfile, "mkstemp", mkstemp)
+    monkeypatch.setattr(os, "write", full)
     with pytest.raises(OSError, match="No space"):
         engine._write_prepared()
+    monkeypatch.undo()
     assert not list(prepared_dir.iterdir())
+    with pytest.raises(OSError) as closed:
+        os.fstat(opened[0])
+    assert closed.value.errno == errno.EBADF
 
 
 def test_a_killed_childs_start_does_not_clear_its_replacements_failure(tmp_path, monkeypatch):
@@ -637,6 +863,47 @@ def test_a_killed_childs_start_does_not_clear_its_replacements_failure(tmp_path,
     killed.set_result(1234)
     assert not engine.healthy
     assert not list(prepared_dir.iterdir())
+
+
+class _BrokenOnSubmit:
+    """An executor whose child broke it before its start ended: submit() raises, as CPython's does."""
+
+    _broken = False
+    _processes: dict = {}
+
+    def submit(self, *args):
+        raise BrokenProcessPool("the child died starting")
+
+    def shutdown(self, wait=True, cancel_futures=False) -> None:
+        pass
+
+
+def test_a_child_that_breaks_its_pool_before_its_start_ends_leaves_the_slot_unhealthy(tmp_path):
+    engine = _engine(slots=1)
+    starting = Future()
+    engine._executors[0] = _BrokenOnSubmit()
+    engine._started_children[0] = starting
+    starting.add_done_callback(functools.partial(engine._child_started, 0, str(tmp_path / "gone")))
+
+    with pytest.raises(BrokenProcessPool):
+        engine._submit(0, "file.pdf", ())
+    assert not engine.healthy
+
+    # Its start ends after the slot was cleared: the failure stays recorded.
+    starting.set_exception(BrokenProcessPool("the child died starting"))
+    assert not engine.healthy
+
+
+def test_a_pool_that_breaks_after_its_child_started_leaves_the_slot_healthy(tmp_path):
+    engine = _engine(slots=1)
+    started = Future()
+    started.set_result(1234)
+    engine._executors[0] = _BrokenOnSubmit()
+    engine._started_children[0] = started
+
+    with pytest.raises(BrokenProcessPool):
+        engine._submit(0, "file.pdf", ())
+    assert engine.healthy
 
 
 def test_the_start_of_a_replaced_child_does_not_change_the_slots_health(tmp_path):
@@ -772,10 +1039,17 @@ async def test_a_submit_that_raises_retires_its_executor(engines, tmp_path):
     assert engine.healthy
 
 
-@pytest.mark.parametrize("setting", [{"slots": 0}, {"max_retries": -1}])
+@pytest.mark.parametrize(
+    "setting", [{"slots": 0}, {"max_retries": -1}, {"max_tasks_per_child": 0}, {"max_tasks_per_child": -1}]
+)
 def test_settings_no_conversion_could_run_with_are_refused(setting):
     with pytest.raises(ValueError):
         _Backend(**setting)
+
+
+@pytest.mark.parametrize("limit", [None, 1])
+def test_a_child_replaced_never_or_after_one_chunk_is_accepted(limit):
+    assert _Backend(max_tasks_per_child=limit).settings.max_tasks_per_child == limit
 
 
 async def test_a_missing_file_is_named_without_its_path(engines, tmp_path):

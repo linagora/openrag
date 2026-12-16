@@ -1143,6 +1143,41 @@ async def test_a_copy_whose_target_partition_went_is_refused_and_removes_its_chu
 
 
 @pytest.mark.asyncio
+async def test_a_copy_refused_by_a_row_deleted_before_the_recheck_answers_409_not_a_missing_partition() -> None:
+    # #1625: the insert lost to another row, which went before the recheck.
+    dispatcher, repo, store = _copy_dispatcher(None)
+    partitions = MagicMock()
+    partitions.partition_exists = AsyncMock(return_value=True)
+    dispatcher._partition_repo = partitions
+    repo.add_file_to_partition.return_value = False
+    repo.get_file_metadata.side_effect = lambda file_id, _p: dict(SOURCE_ROW) if file_id == "source" else None
+
+    with pytest.raises(ConflictError) as caught:
+        await _copy(dispatcher)
+
+    assert caught.value.code == "DOCUMENT_ALREADY_EXISTS"
+    partitions.partition_exists.assert_awaited_once_with(PARTITION)
+    # A row implies its partition: the recheck reads the partition alone.
+    assert repo.file_exists_in_partition.await_count == 1
+    assert store.delete_by_filter.await_args.args[0]["file_id"] == FILE_ID
+
+
+@pytest.mark.asyncio
+async def test_a_copy_whose_target_partition_went_still_says_so_with_a_partition_repo() -> None:
+    dispatcher, repo, store = _copy_dispatcher(None)
+    partitions = MagicMock()
+    partitions.partition_exists = AsyncMock(return_value=False)
+    dispatcher._partition_repo = partitions
+    repo.add_file_to_partition.return_value = False
+    repo.get_file_metadata.side_effect = lambda file_id, _p: dict(SOURCE_ROW) if file_id == "source" else None
+
+    with pytest.raises(PartitionNotFoundError):
+        await _copy(dispatcher)
+
+    assert store.delete_by_filter.await_args.args[0]["file_id"] == FILE_ID
+
+
+@pytest.mark.asyncio
 async def test_a_deduplicated_copy_of_a_source_without_a_hash_yet_reads_it_after_the_snapshot() -> None:
     # The caller read no hash; a replace adding one settled before the snapshot.
     # Without the read, the copy would store the replacement with no hash and skip dedup.

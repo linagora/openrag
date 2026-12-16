@@ -129,7 +129,7 @@ _LOADERS = pytest.mark.parametrize(
             "MarkerLoader PDF loading",
         ),
         (
-            docling_workers.DoclingLoader,
+            lambda conversion: docling_workers.DoclingLoader(conversion, memory_limit_mb=0),
             docling_workers.RayDoclingConversion,
             lambda loader, path: loader._dispatch(path),
             "DoclingLoader PDF loading",
