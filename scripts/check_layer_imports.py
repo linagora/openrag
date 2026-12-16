@@ -24,10 +24,11 @@ Two third-party rules apply inside openrag/ as well:
     langgraph.pregel.remote,
     langchain_openai        -> nowhere in openrag/
 
-Ray is confined to the modules listed in RAY_MODULES (#1602): with
-INDEXING_BACKEND=queue no process may start or call Ray, so only modules the
-backend switch keeps off that path may import it. A listed module that no
-longer imports Ray fails the guard too, so the list only shrinks.
+Ray is confined to the modules listed in RAY_MODULES (#1602): only they may
+import ray. A listed module that no longer imports Ray fails the guard too, so
+the list only shrinks. The guard sees import statements, not calls: a module
+that reaches Ray through an actor handle (``.remote()``) without importing it
+is the no-Ray acceptance test's to catch (#1602).
 
 LangGraph only wires the chat workflows; the nodes call OpenRag's own LLM
 port with OpenAI-style message dicts, never LangChain's model layer.
@@ -76,37 +77,41 @@ CONFINED_SERVICES: dict[str, tuple[str, ...]] = {
 }
 
 
-#: The modules that may import Ray (#1602). With ``INDEXING_BACKEND=queue``
-#: no process may start Ray or call it, so a module that does must be one the
-#: backend switch keeps off that path. The list only shrinks: a new module that
-#: needs Ray goes behind the switch first, and a module that stops importing
-#: Ray leaves the list (the guard fails while it is listed).
+#: The modules that may import ``ray`` (#1602), grouped by where they are
+#: loaded. The list only shrinks: a module that stops importing Ray leaves it
+#: (the guard fails while it is listed), and a new module that imports Ray is
+#: added in review, with its reason. Importing Ray is not starting it: whether
+#: a process on ``INDEXING_BACKEND=queue`` calls Ray is the no-Ray acceptance
+#: test's to show (#1602).
 RAY_MODULES: tuple[str, ...] = (
-    # Startup and admin paths the backend switch gates (#1598).
+    # Ray's startup, which the backend switch gates (#1599).
     "api/main.py",  # the API's Ray startup and the Ray Serve launcher
     "api/mcp/server.py",  # the MCP server's Ray startup
-    "di/readiness.py",  # readiness looks up the TaskStateManager
-    "di/workers.py",  # the worker bootstrap and the admin actor routes
-    "core/observability/ray_metrics.py",  # the ingestion metrics
-    # Metrics already recorded through Prometheus or Ray, whichever runs.
+    # Readiness and the admin actor routes, which reach Ray with either backend until #1600.
+    "di/readiness.py",  # looks up the TaskStateManager
+    "di/workers.py",  # the admin actor routes (api/routers/admin/cluster.py); its worker bootstrap imports no Ray
+    # Metrics, imported with either backend by the modules that record them. The
+    # four below record through Prometheus or Ray, whichever runs.
+    "core/observability/ray_metrics.py",  # the ingestion pipeline's, imported by its modules at load
     "core/observability/_dual_backend.py",
     "core/observability/file_fence_metrics.py",
     "core/observability/inference_metrics.py",
     "core/observability/object_store_metrics.py",
-    # The Ray backend itself: off the queue path once the switch exists.
-    "services/inference/distributed_semaphore.py",  # replaced on the queue by the ConcurrencyLimiter port (#1588)
+    # Imported at load by a module outside this list, so loaded with either backend.
+    "services/inference/distributed_semaphore.py",  # by services/inference/runtime.py; the ConcurrencyLimiter port replaces it (#1588)
+    "services/workers/indexer_pool.py",  # by di/indexing_runtime.py: it also holds IndexingRuntime, which the queue worker builds
+    "services/workers/ray_utils.py",  # by services/workers/ray_task_state.py
+    "services/workers/task_cancellation.py",  # by the partition service and the embedder swap service
+    "services/workers/task_state.py",  # by task_cancellation.py and services/workers/worker_lease.py
+    # The Ray backend's own modules: no module outside this list imports them at load.
     "services/workers/bootstrap.py",
     "services/workers/dispatcher.py",
-    "services/workers/indexer_pool.py",  # also holds IndexingRuntime, which the queue worker builds
     "services/workers/parsers/docling_workers.py",
     "services/workers/parsers/marker_workers.py",
     "services/workers/parsers/whisper_workers.py",
-    "services/workers/ray_utils.py",
     "services/workers/retire_indexer_generation.py",
     "services/workers/stage_progress_manager.py",
-    "services/workers/task_cancellation.py",
     "services/workers/task_completion.py",
-    "services/workers/task_state.py",
 )
 
 #: Third-party modules importable only under these openrag/ sub-paths: a
@@ -158,7 +163,11 @@ def stale_confinements() -> list[str]:
             if not path.is_file():
                 stale.append(f"{_place(sub_path)}  listed for {prefix} but missing: remove it from the list")
                 continue
-            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            try:
+                tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            except SyntaxError:
+                # check_file reports it, with the line.
+                continue
             if not any(_is_module_or_submodule(dotted, prefix) for _, dotted in iter_absolute_imports(tree)):
                 stale.append(
                     f"{_place(sub_path)}  listed for {prefix} but no longer imports it: remove it from the list"

@@ -83,6 +83,8 @@ def test_layer_boundaries_only_apply_to_application_layers(tmp_path, monkeypatch
     [
         # LangGraph only wires the chat workflows.
         ("openrag/services/chat/graphs/classic.py", "from langgraph.graph import StateGraph", False),
+        # A listed directory allows what is under it, not a sibling sharing its name's start.
+        ("openrag/services/chat/graphs_extra.py", "from langgraph.graph import StateGraph", True),
         ("openrag/services/orchestrators/chat_service.py", "from langgraph.graph import StateGraph", True),
         ("openrag/services/chat/state.py", "import langgraph.types", True),
         ("openrag/core/chat/state.py", "from langgraph.types import Command", True),
@@ -232,3 +234,51 @@ def test_a_long_list_is_named_not_spelled_out(tmp_path, monkeypatch, capsys):
         "ray is only allowed in the 4 modules listed for it in scripts/check_layer_imports.py"
         in capsys.readouterr().out
     )
+
+
+def test_the_ray_list_names_files_only_and_never_grows():
+    """A directory would let everything under it import Ray, unchecked by the stale-entry check, and a
+    duplicate would survive its module leaving. 22 is the count on ``develop`` when the list landed: a
+    module that stops importing Ray lowers it, and raising it is a change to this test, seen in review."""
+    assert all(sub_path.endswith(".py") for sub_path in REPO_RAY_MODULES)
+    assert len(set(REPO_RAY_MODULES)) == len(REPO_RAY_MODULES)
+    assert len(REPO_RAY_MODULES) <= 22
+
+
+def test_a_listed_module_importing_only_a_lookalike_is_stale(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(guard, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(guard, "OPENRAG", tmp_path / "openrag")
+    monkeypatch.setitem(guard.CONFINED_THIRD_PARTY, "ray", ("di/readiness.py",))
+    (tmp_path / "openrag" / "di").mkdir(parents=True)
+    (tmp_path / "openrag" / "di" / "readiness.py").write_text("import rayon_like\n")
+
+    assert guard.main() == 1
+    assert "openrag/di/readiness.py  listed for ray but no longer imports it" in capsys.readouterr().out
+
+
+def test_a_short_list_is_spelled_out(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(guard, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(guard, "OPENRAG", tmp_path / "openrag")
+    listed = tuple(f"services/workers/w{index}.py" for index in range(3))
+    monkeypatch.setitem(guard.CONFINED_THIRD_PARTY, "ray", listed)
+    (tmp_path / "openrag" / "services" / "workers").mkdir(parents=True)
+    for sub_path in listed:
+        (tmp_path / "openrag" / sub_path).write_text("import ray\n")
+    (tmp_path / "openrag" / "services" / "workers" / "new.py").write_text("import ray\n")
+
+    assert guard.main() == 1
+    assert (
+        "ray is only allowed in openrag/services/workers/w0.py, openrag/services/workers/w1.py, "
+        "openrag/services/workers/w2.py" in capsys.readouterr().out
+    )
+
+
+def test_a_listed_module_that_does_not_parse_is_reported_not_raised(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(guard, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(guard, "OPENRAG", tmp_path / "openrag")
+    monkeypatch.setitem(guard.CONFINED_THIRD_PARTY, "ray", ("di/readiness.py",))
+    (tmp_path / "openrag" / "di").mkdir(parents=True)
+    (tmp_path / "openrag" / "di" / "readiness.py").write_text("import ray\ndef broken(:\n")
+
+    assert guard.main() == 1
+    assert "readiness.py:2  syntax error in file" in capsys.readouterr().out
