@@ -58,7 +58,7 @@ export function SourcePanel({
   const [maximized, setMaximized] = useState(false);
   const restoreWidth = useRef<number | null>(null);
   const endDrag = useRef<(() => void) | null>(null);
-  // Widest the panel may render now; re-measured as the row or the chat list changes.
+  // Widest the panel may render now; re-measured as the row changes.
   const [cap, setCap] = useState<number | null>(null);
 
   // A drag still running when the panel closes (Escape) must not keep resizing it.

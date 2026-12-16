@@ -23,13 +23,10 @@ import {
   FolderOpen,
   Globe,
   Lock,
-  PanelLeft,
   Pencil,
   RotateCcw,
-  Search,
   SquarePen,
   Square,
-  Trash2,
   TriangleAlert,
   X,
 } from "lucide-react";
@@ -40,6 +37,7 @@ import { useSidebar } from "@/components/ui/sidebar";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Markdown, StreamingMarkdown } from "@/components/chat/markdown";
 import { AttachMenu, AttachmentChips } from "@/components/chat/attach-menu";
+import { ChatSidebar, type ChatSidebarSlots } from "@/components/chat/chat-sidebar";
 import { LlmVendorLogo, ModelMenu, type LlmVendor } from "@/components/chat/model-menu";
 import { ScopeMenu } from "@/components/chat/scope-menu";
 import { ErrorNote, SourcePanel, errorMessage } from "@/components/chat/source-panel";
@@ -65,7 +63,6 @@ import {
   NO_WORKSPACE,
   TAB_ID,
   chatHistoryEpoch,
-  groupByDate,
   historyKey,
   historyOf,
   isAnswering,
@@ -273,7 +270,15 @@ function useLlmModelChoice(llm: AnsweringLlm | null, isAdmin: boolean) {
 }
 
 /** The chat page; it stays mounted on the other pages (`visible` false), so its answers keep streaming. */
-export default function ChatPage({ visible = true }: { visible?: boolean }) {
+export default function ChatPage({
+  visible = true,
+  sidebarTop = null,
+  sidebarHistory = null,
+}: {
+  visible?: boolean;
+  sidebarTop?: HTMLElement | null;
+  sidebarHistory?: HTMLElement | null;
+}) {
   const { user, isAdmin } = useAuth();
   const storageKey = historyKey(user?.id);
   // Keyed by user: a different user never sees, or overwrites, another's history.
@@ -284,6 +289,7 @@ export default function ChatPage({ visible = true }: { visible?: boolean }) {
       userName={user?.display_name ?? null}
       isAdmin={isAdmin}
       visible={visible}
+      slots={{ top: sidebarTop, history: sidebarHistory }}
     />
   );
 }
@@ -293,11 +299,13 @@ function ChatView({
   userName,
   isAdmin,
   visible,
+  slots,
 }: {
   storageKey: string;
   userName: string | null;
   isAdmin: boolean;
   visible: boolean;
+  slots: ChatSidebarSlots;
 }) {
   const navigate = useNavigate();
   // A chat another tab is answering stays "answering" here; one left mid-answer is settled.
@@ -312,13 +320,10 @@ function ChatView({
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
   const [openSource, setOpenSource] = useState<{ messageId: string; index: number } | null>(null);
   const [editing, setEditing] = useState<{ messageId: string; text: string } | null>(null);
-  const [search, setSearch] = useState("");
   const [workspacesWanted, setWorkspacesWanted] = useState(false);
   const isWide = useMediaQuery("(min-width: 1024px)");
-  // Room for the chat list, the conversation and an open source side by side.
-  const roomy = useMediaQuery("(min-width: 1800px)");
-  // Open on every visit where it fits beside the conversation; on a narrow screen it would cover it.
-  const [historyOpen, setHistoryOpen] = useState(() => window.matchMedia("(min-width: 1024px)").matches);
+  // On a phone the app's sidebar, the chat list in it, opens over the page.
+  const { open: navOpen, setOpen: setNavOpen, isMobile, setOpenMobile } = useSidebar();
   const [atBottom, setAtBottom] = useState(true);
   const [sourceWidth, setSourceWidth] = useState<number | null>(loadSourceWidth);
 
@@ -564,9 +569,7 @@ function ChatView({
   /** Start a new chat; from the shortcut, the message being typed is kept. */
   // Overlays take focus when they open and give it back when they close.
   const sourceOpener = useRef<HTMLElement | null>(null);
-  const historyToggle = useRef<HTMLButtonElement>(null);
-  const historySearch = useRef<HTMLInputElement>(null);
-  const refocusToggle = useRef(false);
+  const composeOnSidebarClose = useRef(false);
 
   const openSourceAt = (messageId: string, index: number) => {
     if (!openSource) sourceOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -578,10 +581,23 @@ function ChatView({
     sourceOpener.current = null;
     if (opener?.isConnected) window.setTimeout(() => opener.focus(), 0);
   };
-  const closeHistory = () => {
-    setHistoryOpen(false);
-    refocusToggle.current = !isWide;
-  };
+
+  /** On a phone, close the sidebar over the chat; `compose` then puts the focus in the message box. */
+  const leaveSidebar = useCallback(
+    (compose: boolean) => {
+      if (!isMobile || !slots.history) return false;
+      composeOnSidebarClose.current = compose;
+      setOpenMobile(false);
+      return true;
+    },
+    [isMobile, slots.history, setOpenMobile],
+  );
+  useEffect(() => {
+    if (slots.history || !composeOnSidebarClose.current) return;
+    composeOnSidebarClose.current = false;
+    // After the closing sidebar has given the focus back to its toggle.
+    window.setTimeout(() => inputRef.current?.focus(), 0);
+  }, [slots.history]);
 
   /**
    * Start a new chat, on the default scope. From the shortcut, the message
@@ -599,10 +615,9 @@ function ChatView({
         setDraftModel(models.includes(ALL_PARTITIONS_MODEL) ? ALL_PARTITIONS_MODEL : (models[0] ?? ""));
         setDraftWorkspace(NO_WORKSPACE);
       }
-      if (!isWide) setHistoryOpen(false);
-      window.setTimeout(() => inputRef.current?.focus(), 0);
+      if (!leaveSidebar(true)) window.setTimeout(() => inputRef.current?.focus(), 0);
     },
-    [isWide, models, model, workspace],
+    [leaveSidebar, models, model, workspace],
   );
 
   const onKey = useEffectEvent((event: globalThis.KeyboardEvent) => {
@@ -615,13 +630,11 @@ function ChatView({
       return;
     }
     if (event.key !== "Escape" || event.defaultPrevented) return;
-    // Escape belongs to a menu, a field or the edit box first; the chat list's search closes the list.
+    // Escape belongs to a menu, a field or the edit box first.
     const target = event.target instanceof Element ? event.target : null;
     if (target?.closest("[data-radix-popper-content-wrapper], [role=dialog]")) return;
-    if (historyOpen && !isWide && target?.closest("[data-chat-list]")) closeHistory();
-    else if (target?.closest("input, textarea, select, [contenteditable]")) return;
-    else if (openSource) closeSource();
-    else if (historyOpen && !isWide) closeHistory();
+    if (target?.closest("input, textarea, select, [contenteditable]")) return;
+    if (openSource) closeSource();
   });
   useEffect(() => {
     const listener = (event: globalThis.KeyboardEvent) => onKey(event);
@@ -913,14 +926,11 @@ function ChatView({
     toast("Chat deleted", { action: { label: "Undo", onClick: restore } });
   };
 
-  /** Open a chat; picked with the keyboard on a narrow screen, focus goes on to its message box. */
+  /** Open a chat; picked with the keyboard on a phone, focus goes on to its message box. */
   const selectConversation = (id: string, byKeyboard = false) => {
     if (id !== activeId) setAttachments([]);
     setActiveId(id);
-    if (!isWide) {
-      setHistoryOpen(false);
-      if (byKeyboard) window.setTimeout(() => inputRef.current?.focus(), 0);
-    }
+    leaveSidebar(byKeyboard);
   };
 
   const activeSource = useMemo(() => {
@@ -937,19 +947,6 @@ function ChatView({
       : model
         ? `Answers come only from the partition ${partitionOfModel(model)}.`
         : "";
-
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    if (!q) return conversations;
-    return conversations.filter(
-      (c) => c.title.toLowerCase().includes(q) || c.messages.some((m) => m.content.toLowerCase().includes(q)),
-    );
-  }, [conversations, search]);
-  const groups = useMemo(() => groupByDate(filtered), [filtered]);
-  const busyIds = useMemo(
-    () => new Set(conversations.filter((c) => c.messages.some((m) => m.status === "streaming")).map((c) => c.id)),
-    [conversations],
-  );
 
   const firstName = (userName ?? "").trim().split(/\s+/)[0];
   // A question, then its answers: one, or one per model compared.
@@ -995,11 +992,8 @@ function ChatView({
     />
   );
 
-  const showHistory = historyOpen && (roomy || !activeSource);
-
-  // A source open: the app's navigation folds to icons, to leave the room to
+  // A source open: the app's sidebar folds to icons, to leave the room to
   // the chat and the source; it comes back when the source closes or the page is left.
-  const { open: navOpen, setOpen: setNavOpen, isMobile } = useSidebar();
   const navFolded = useRef(false);
   const sourceShown = visible && !!activeSource && !isMobile;
   const foldNav = useEffectEvent((fold: boolean) => {
@@ -1015,140 +1009,30 @@ function ChatView({
     foldNav(sourceShown);
   }, [sourceShown]);
   useEffect(() => () => foldNav(false), []);
-  // On a narrow screen the chat list and the source panel cover the conversation.
-  const covered = !isWide && (showHistory || !!activeSource);
-  useEffect(() => {
-    if (showHistory && !isWide) historySearch.current?.focus();
-    else if (!showHistory && refocusToggle.current) {
-      refocusToggle.current = false;
-      historyToggle.current?.focus();
-    }
-  }, [showHistory, isWide]);
+  // On a narrow screen the source panel covers the conversation.
+  const covered = !isWide && !!activeSource;
 
   return (
     <TooltipProvider delayDuration={300}>
       <div className="relative -m-6 flex h-[calc(100svh-3.5rem)] min-h-[480px] overflow-hidden bg-background">
-        {/* Conversation history */}
-        {showHistory && (
-          <>
-            {!isWide && (
-              <button
-                type="button"
-                aria-label="Close chat list"
-                className="absolute inset-0 z-30 bg-black/20"
-                onClick={closeHistory}
-              />
-            )}
-            <aside
-              data-chat-list
-              className={cn(
-                "flex w-[264px] shrink-0 flex-col border-r bg-muted/40",
-                !isWide && "absolute inset-y-0 left-0 z-40 bg-card shadow-xl",
-              )}
-            >
-              <div className="flex h-12 shrink-0 items-center gap-1 px-2">
-                <IconButton label="Close chat list" onClick={closeHistory}>
-                  <PanelLeft className="h-[18px] w-[18px]" />
-                </IconButton>
-                <div className="flex-1" />
-                <IconButton label="New chat (Ctrl+Shift+O)" onClick={() => newChat()}>
-                  <SquarePen className="h-[18px] w-[18px]" />
-                </IconButton>
-              </div>
-              <div className="px-3 pb-2">
-                <button
-                  type="button"
-                  onClick={() => newChat()}
-                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-sm font-medium transition-colors hover:bg-muted"
-                >
-                  <img src={AVATAR_SRC} alt="" className="h-6 w-6 rounded-full" />
-                  New chat
-                </button>
-                <div className="relative mt-1.5">
-                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-                  <input
-                    ref={historySearch}
-                    value={search}
-                    onChange={(e) => setSearch(e.target.value)}
-                    placeholder="Search chats"
-                    aria-label="Search chats"
-                    className="h-8 w-full rounded-lg bg-transparent pl-8 pr-2 text-sm outline-none transition-colors placeholder:text-muted-foreground/80 hover:bg-muted/70 focus:bg-card focus:ring-1 focus:ring-border"
-                  />
-                </div>
-              </div>
-              <nav className="min-h-0 flex-1 overflow-y-auto px-3 pb-3" aria-label="Chats">
-                {groups.length === 0 && (
-                  <p className="px-2.5 py-6 text-center text-xs text-muted-foreground">
-                    {search ? "No chat matches your search." : "Your chats will appear here."}
-                  </p>
-                )}
-                {groups.map((group) => (
-                  <div key={group.label} className="mt-3 first:mt-1">
-                    <div className="px-2.5 pb-1 text-[11px] font-medium text-muted-foreground">{group.label}</div>
-                    {group.items.map((c) => (
-                      <div key={c.id} className="group/item relative">
-                        <button
-                          type="button"
-                          onClick={(event) => selectConversation(c.id, event.detail === 0)}
-                          className={cn(
-                            "flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 pr-8 text-left text-sm transition-colors",
-                            c.id === activeId ? "bg-muted font-medium text-foreground" : "text-foreground/80 hover:bg-muted/70",
-                          )}
-                          title={c.title}
-                        >
-                          <span className="truncate">{c.title}</span>
-                          {busyIds.has(c.id) && (
-                            <span className="ml-auto h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-primary" aria-label="Answering" />
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => deleteConversation(c)}
-                          aria-label={`Delete chat ${c.title}`}
-                          className="absolute right-1 top-1/2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground opacity-0 transition hover:bg-background hover:text-destructive focus:opacity-100 group-hover/item:opacity-100 [@media(hover:none)]:opacity-100"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                ))}
-              </nav>
-              <div className="shrink-0 p-3">
-                <div
-                  role="note"
-                  className="flex gap-2.5 rounded-xl border border-amber-300/70 bg-amber-50 px-3 py-2.5 text-xs leading-5 text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200"
-                >
-                  <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
-                  <p>
-                    <span className="font-semibold">Chats are not kept forever.</span> They are stored only in this
-                    browser: the {MAX_CONVERSATIONS} most recent, deleted when you sign out.
-                  </p>
-                </div>
-              </div>
-            </aside>
-          </>
+        {visible && (
+          <ChatSidebar
+            slots={slots}
+            conversations={conversations}
+            activeId={activeId}
+            onNew={() => newChat()}
+            onSelect={selectConversation}
+            onDelete={deleteConversation}
+          />
         )}
 
         {/* Main column: out of reach while an overlay covers it */}
         <div className="relative flex min-w-0 flex-1 flex-col" inert={covered}>
           <div className="flex h-12 shrink-0 items-center gap-1 px-2">
-            {!showHistory && (
-              <>
-                <IconButton
-                  label="Open chat list"
-                  buttonRef={historyToggle}
-                  onClick={() => {
-                    setHistoryOpen(true);
-                    if (!roomy) setOpenSource(null);
-                  }}
-                >
-                  <PanelLeft className="h-[18px] w-[18px]" />
-                </IconButton>
-                <IconButton label="New chat (Ctrl+Shift+O)" onClick={() => newChat()}>
-                  <SquarePen className="h-[18px] w-[18px]" />
-                </IconButton>
-              </>
+            {isMobile && (
+              <IconButton label="New chat (Ctrl+Shift+O)" onClick={() => newChat()}>
+                <SquarePen className="h-[18px] w-[18px]" />
+              </IconButton>
             )}
             <ScopePicker
               locked={locked}
@@ -1301,19 +1185,16 @@ function ChatView({
 function IconButton({
   label,
   onClick,
-  buttonRef,
   children,
 }: {
   label: string;
   onClick: () => void;
-  buttonRef?: RefObject<HTMLButtonElement | null>;
   children: React.ReactNode;
 }) {
   return (
     <Tooltip>
       <TooltipTrigger asChild>
         <button
-          ref={buttonRef}
           type="button"
           onClick={onClick}
           aria-label={label}

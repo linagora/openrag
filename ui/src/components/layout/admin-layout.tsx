@@ -15,9 +15,13 @@ export function AdminLayout() {
   const [chatOpened, setChatOpened] = useState(onChat);
   if (onChat && !chatOpened) setChatOpened(true);
 
+  // The open chat renders its "New chat" and its past chats in the sidebar.
+  const [sidebarTop, setSidebarTop] = useState<HTMLElement | null>(null);
+  const [sidebarHistory, setSidebarHistory] = useState<HTMLElement | null>(null);
+
   return (
     <SidebarProvider>
-      <AppSidebar />
+      <AppSidebar topRef={setSidebarTop} historyRef={setSidebarHistory} />
       <SidebarInset>
         <Header />
         <SuperAdminModeIndicator />
@@ -26,7 +30,7 @@ export function AdminLayout() {
           {chatOpened && (
             <div className={onChat ? "contents" : "hidden"}>
               <Suspense fallback={<div className="p-6">Loading...</div>}>
-                <ChatPage visible={onChat} />
+                <ChatPage visible={onChat} sidebarTop={sidebarTop} sidebarHistory={sidebarHistory} />
               </Suspense>
             </div>
           )}

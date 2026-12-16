@@ -1,3 +1,4 @@
+import type { Ref } from "react";
 import { Link, useLocation } from "react-router-dom";
 import {
   LayoutDashboard,
@@ -26,7 +27,7 @@ import { APP_NAME } from "@/lib/brand";
 import { useActiveJobsCount } from "@/lib/jobs-queries";
 import { usePermissions, type Permissions } from "@/lib/permissions";
 import { ReleaseNotes } from "./release-notes";
-import { sidebarItemInactiveClassName } from "./sidebar-item";
+import { sidebarItemClassName, sidebarItemInactiveClassName } from "./sidebar-item";
 
 interface NavItem {
   title: string;
@@ -52,10 +53,15 @@ const navItems: NavItem[] = [
 
 const settingsItem: NavItem = { title: "Settings", href: "/settings", icon: UserCog };
 
-const sidebarItemClassName =
-  "relative flex items-center gap-3 px-3 py-2 rounded-xl text-sm font-medium transition-colors overflow-hidden group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0";
-
-export function AppSidebar() {
+export function AppSidebar({
+  topRef,
+  historyRef,
+}: {
+  /** Where the chat page renders "New chat", above the navigation. */
+  topRef?: Ref<HTMLDivElement>;
+  /** Where the chat page renders the past chats, below the navigation. */
+  historyRef?: Ref<HTMLDivElement>;
+}) {
   const location = useLocation();
   const perms = usePermissions();
   const activeJobs = useActiveJobsCount();
@@ -136,12 +142,14 @@ export function AppSidebar() {
           </span>
         </Link>
       </SidebarHeader>
+      <div ref={topRef} className="shrink-0" />
       <SidebarContent className="px-3 py-3 overflow-x-hidden group-data-[collapsible=icon]:px-1.5">
         <SidebarGroup>
           <SidebarGroupContent>
             <SidebarMenu>{visibleItems.map(renderItem)}</SidebarMenu>
           </SidebarGroupContent>
         </SidebarGroup>
+        <div ref={historyRef} />
       </SidebarContent>
       {perms.isAdmin && (
         <div
