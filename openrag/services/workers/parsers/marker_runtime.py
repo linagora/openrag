@@ -303,7 +303,11 @@ class _VmDataPeak:
             self._stop.set()
             self._thread.join()
         self._sample()
-        self.after_mb = child_vmdata_mb()
+        try:
+            self.after_mb = child_vmdata_mb()
+        except MemoryError:
+            # As for a sample: the readings already taken are still logged.
+            self.after_mb = None
 
 
 def _finish_chunk_memory(memory: _VmDataPeak, *, path: str, label: str) -> None:
