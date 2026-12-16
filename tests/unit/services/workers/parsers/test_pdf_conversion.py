@@ -83,13 +83,15 @@ async def test_the_docling_loader_converts_through_its_conversion():
     result = [object()]
     conversion = _Conversion(result=result)
 
-    assert await docling_workers.DoclingLoader(conversion)._dispatch("/tmp/doc.pdf") is result
+    assert await docling_workers.DoclingLoader(conversion, memory_limit_mb=0)._dispatch("/tmp/doc.pdf") is result
     assert conversion.paths == ["/tmp/doc.pdf"]
 
 
 def test_the_dispatcher_builds_the_loaders_on_the_ray_pools():
     dispatcher = ParserDispatcher(
-        SimpleNamespace(loader=SimpleNamespace(file_loaders=SimpleNamespace(pdf="MarkerLoader")))
+        SimpleNamespace(
+            loader=SimpleNamespace(file_loaders=SimpleNamespace(pdf="MarkerLoader"), docling_parse_memory_limit_mb=0)
+        )
     )
 
     marker = dispatcher._build_marker()._pool
