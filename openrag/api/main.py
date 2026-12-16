@@ -220,7 +220,7 @@ async def lifespan(app: FastAPI):
         ensure_worker_bootstrap(settings)
         logger.info("Startup: worker bootstrap initialized")
     else:
-        logger.info("Startup: INDEXING_BACKEND=queue, Ray is not started")
+        logger.info("Startup: the indexing backend is queue, Ray is not started")
 
     container: ServiceContainer | None
     try:
@@ -442,7 +442,7 @@ if WITH_CHAINLIT_UI:
 
 
 if __name__ == "__main__":
-    # Before Ray Serve starts Ray: ENABLE_RAY_SERVE=true with the queue is refused.
+    # Before Ray Serve starts Ray: Ray Serve on with the queue is refused.
     check_indexing_backend(settings)
     if settings.ray.serve.enable:
         from ray import serve

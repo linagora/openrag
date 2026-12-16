@@ -99,7 +99,7 @@ async def _startup() -> None:
         _start_ray()
         ensure_worker_bootstrap(config)
     else:
-        logger.info("MCP server: INDEXING_BACKEND=queue, Ray is not started")
+        logger.info("MCP server: the indexing backend is queue, Ray is not started")
     container = ServiceContainer(config)
     try:
         await container.initialize()

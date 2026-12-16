@@ -76,10 +76,12 @@ def startup(main, monkeypatch):
 
 
 def _backend(main, monkeypatch, backend: str) -> None:
+    """Run with *backend* and Ray Serve off, whatever the environment sets."""
     settings = main.settings
     fences = "postgres" if backend == "queue" else settings.loader.file_fences
     loader = settings.loader.model_copy(update={"indexing_backend": backend, "file_fences": fences})
-    monkeypatch.setattr(main, "settings", settings.model_copy(update={"loader": loader}))
+    ray_settings = settings.ray.model_copy(update={"serve": settings.ray.serve.model_copy(update={"enable": False})})
+    monkeypatch.setattr(main, "settings", settings.model_copy(update={"loader": loader, "ray": ray_settings}))
 
 
 async def _run_lifespan(main) -> None:

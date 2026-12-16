@@ -23,11 +23,14 @@ def _settings(backend: str = "queue", *, serve: bool = False, fences: str = "pos
 
 @pytest.fixture
 def queue_dispatcher(monkeypatch):
-    """The last of #1582, #1599 and #1600 to land, which lifts the refusal of ``queue``."""
+    """The API running without Ray (#1602), which lifts the refusal of ``queue``."""
     monkeypatch.setattr(indexing_backend, "QUEUE_DISPATCHER_AVAILABLE", True)
 
 
-def test_ray_is_the_default():
+def test_ray_is_the_default(monkeypatch):
+    # Neither the environment nor a developer's .env, which load_config merges, may set it.
+    monkeypatch.delenv("INDEXING_BACKEND", raising=False)
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *args, **kwargs: False)
     assert LoaderConfig().indexing_backend == "ray"
     assert load_config().loader.indexing_backend == "ray"
 
@@ -61,7 +64,7 @@ def test_the_ray_backend_is_never_refused():
 )
 def test_the_queue_backend_is_refused_until_the_api_can_run_without_ray(serve, environ, fences):
     """First, so a deployment that also sets a Ray setting is told the backend isn't open, not to change it."""
-    with pytest.raises(ConfigError, match="INDEXING_BACKEND=queue is not available yet") as refused:
+    with pytest.raises(ConfigError, match=r"INDEXING_BACKEND=queue \(or loader.indexing_backend") as refused:
         check_indexing_backend(_settings("queue", serve=serve, fences=fences), environ)
 
     assert refused.value.code == "INDEXING_BACKEND_UNAVAILABLE"

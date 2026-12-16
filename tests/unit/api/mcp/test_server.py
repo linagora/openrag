@@ -294,9 +294,13 @@ def _mcp_startup(monkeypatch, backend: str) -> list[str]:
         async def shutdown(self):
             calls.append("shutdown")
 
+    # Ray Serve off, whatever the environment sets.
     fences = "postgres" if backend == "queue" else server.config.loader.file_fences
     loader = server.config.loader.model_copy(update={"indexing_backend": backend, "file_fences": fences})
-    monkeypatch.setattr(server, "config", server.config.model_copy(update={"loader": loader}))
+    ray_settings = server.config.ray.model_copy(
+        update={"serve": server.config.ray.serve.model_copy(update={"enable": False})}
+    )
+    monkeypatch.setattr(server, "config", server.config.model_copy(update={"loader": loader, "ray": ray_settings}))
     monkeypatch.setattr(server.ray, "is_initialized", lambda: False)
     monkeypatch.setattr(server.ray, "init", lambda *args, **kwargs: calls.append("ray.init"))
     monkeypatch.setattr(server, "ensure_worker_bootstrap", lambda settings: calls.append("worker bootstrap"))

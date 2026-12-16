@@ -18,12 +18,16 @@ from core.utils.exceptions import ConfigError
 if TYPE_CHECKING:
     from .root import Settings
 
-#: Whether the API can run with ``queue``. False until all three of these land:
-#: the queue dispatcher (#1582), and the container (#1599) and the readiness
-#: check and admin actor routes (#1600) choosing by backend. The last of them
-#: removes this flag and its refusal. Lifted earlier, the first request that
-#: reaches a Ray actor (``/users/info``, for one) would start a default Ray,
-#: without the startup's loopback and dashboard settings.
+#: Whether the API can run with ``queue``. False until the API runs without
+#: Ray, which takes at least: the queue dispatcher (#1582); the container
+#: (#1599) and the readiness check and admin actor routes (#1600) choosing by
+#: backend; the ConcurrencyLimiter port in place of the semaphore actor that
+#: chat's map-reduce summarizer uses (#1588); and ``extractText`` on an audio
+#: file, which still builds a Ray Whisper pool. The no-Ray acceptance test
+#: (#1602) passing is what removes this flag and its refusal. Lifted earlier,
+#: a request that reaches a Ray actor (``/users/info``, the metrics routes, an
+#: admin actor restart, any MCP tool call) would start a default Ray, without
+#: the startup's loopback and dashboard settings.
 QUEUE_DISPATCHER_AVAILABLE = False
 
 
@@ -44,8 +48,9 @@ def check_indexing_backend(settings: Settings, environ: Mapping[str, str] = os.e
         return
     if not QUEUE_DISPATCHER_AVAILABLE:
         raise ConfigError(
-            "INDEXING_BACKEND=queue is not available yet: the API cannot enqueue uploads, and still "
-            "reaches Ray outside its startup. Use INDEXING_BACKEND=ray.",
+            "INDEXING_BACKEND=queue (or loader.indexing_backend in the config file) is not available yet: "
+            "the API cannot enqueue uploads, and still reaches Ray outside its startup (#1602). "
+            "Use INDEXING_BACKEND=ray.",
             code="INDEXING_BACKEND_UNAVAILABLE",
         )
     if settings.ray.serve.enable:
