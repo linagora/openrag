@@ -25,6 +25,11 @@ from core.utils.exceptions import (
     PipelineError,
     PostgresError,
     QuotaExceededError,
+    RemoteInvalidResultError,
+    RemoteParseCancelledError,
+    RemoteParseFailedError,
+    RemoteParseTimeoutError,
+    RemoteProviderBusyError,
     ServiceUnavailableError,
     ValidationError,
     VDBConnectionError,
@@ -106,6 +111,13 @@ def _raised_from(outer: BaseException, cause: BaseException) -> BaseException:
         # A worker that died running the file: the file may be what killed it.
         (WorkerUnavailableError("Worker service is temporarily unavailable"), UNEXPECTED),
         (ValueError("anything else"), UNEXPECTED),
+        # A remote parser. Their statuses are 5xx, and none is read as such.
+        (RemoteProviderBusyError("429", retry_after=5), DEPENDENCY),
+        (RemoteParseFailedError("gateway lost its GPU", provider_code="WORKER_LOST", retryable=True), DEPENDENCY),
+        (RemoteParseFailedError("encrypted PDF", provider_code="ENCRYPTED", retryable=False), UNEXPECTED),
+        (RemoteParseTimeoutError("did not finish"), Failure("retryable", "remote_timeout", retryable=True)),
+        (RemoteInvalidResultError("a page is missing"), _fatal("remote_invalid_result")),
+        (RemoteParseCancelledError("cancelled while waiting"), _fatal("cancelled")),
     ],
 )
 def test_classify_failure(exc, expected):
@@ -200,6 +212,8 @@ def test_a_ray_actor_death_is_raised_as_a_worker_unavailable_error():
         ("unexpected", False),
         ("transient", True),
         ("interrupted", True),
+        ("remote_timeout", True),
+        ("remote_invalid_result", False),
     ],
 )
 def test_a_stored_code_gives_back_the_callbacks_retryable(code, retryable):
