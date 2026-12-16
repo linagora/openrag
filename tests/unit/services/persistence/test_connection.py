@@ -159,10 +159,19 @@ async def test_initialize_raises_an_outage_when_postgres_stays_unreachable(monke
 
 
 @pytest.mark.asyncio
-async def test_initialize_keeps_a_runtime_error_for_a_failure_waiting_cannot_fix(monkeypatch):
-    """A wrong password is a configuration fault, not an outage."""
+@pytest.mark.parametrize(
+    "error",
+    [
+        asyncpg.exceptions.InvalidPasswordError('password authentication failed for user "root"'),
+        # Transient to the repositories, not an outage: the start fails rather than waiting for Postgres.
+        asyncpg.exceptions.DeadlockDetectedError("deadlock detected"),
+    ],
+    ids=["wrong-password", "transient"],
+)
+async def test_initialize_keeps_a_runtime_error_for_a_failure_waiting_cannot_fix(monkeypatch, error):
+    """A wrong password is a configuration fault, not an outage. Nor is a failure the repositories call transient
+    (Andy on #1574): only an outage makes the start a ``PostgresUnavailableError``."""
     manager = ConnectionManager(RDBConfigStub())
-    error = asyncpg.exceptions.InvalidPasswordError('password authentication failed for user "root"')
     monkeypatch.setattr(manager, "_ensure_database_exists", AsyncMock(side_effect=error))
     monkeypatch.setattr("services.persistence.connection.asyncio.sleep", AsyncMock())
 
