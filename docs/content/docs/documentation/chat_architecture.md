@@ -35,7 +35,10 @@ flowchart TD
     start((Start)) -->|no partition, no web search| direct
     start -->|otherwise| scope
     direct --> stop((End))
-    scope --> route
+    scope -->|attachments| intent
+    scope -->|otherwise| route
+    intent -->|summary| budget
+    intent -->|question| route
     route -->|plain small talk| trace_config
     route -->|otherwise| contextualize
     contextualize --> trace_config
@@ -44,6 +47,8 @@ flowchart TD
     small_talk --> stop
     retrieve -->|web only, nothing found| stop
     retrieve -->|otherwise| budget
+    budget -->|summary of attachments| digest
+    digest --> prompt
     budget -->|map-reduce requested| summarize
     budget -->|otherwise| prompt
     summarize --> prompt
@@ -59,6 +64,8 @@ flowchart TD
 | `trace_config` | Records the retrieval plan and the configuration fingerprint, when the request asks for the retrieval trace | — |
 | `small_talk` | Writes a short casual-answer prompt, with no search | 413 when the conversation does not fit in the window |
 | `retrieve` | Searches the documents, the web, or both at the same time | — |
+| `intent` | Runs only when the scope kept at least one attachment. One small LLM call reads the last messages and answers "summary" or "question". A failure, a timeout or an unclear reply means "question" | — |
+| `digest` | Summary requests only. Reads every chunk of the attached files in document order, summarizes consecutive groups (map), then merges the partial summaries until they fit the room (reduce). Says so in the prompt when a file is only partly covered | — |
 | `budget` | Picks the answer template and works out how much room the window leaves for sources | 413 when the conversation alone does not fit |
 | `summarize` | Map-reduce: keeps the relevant documents and replaces each with its summary. Runs only when the request asks for it | — |
 | `prompt` | Fits as many sources as the room takes, numbered documents first, then web results. Orders the documents by date when the question asks for "the last" or "the first", then writes the prompt | — |
@@ -71,6 +78,8 @@ Typical paths:
 | "Thanks" to a partition | `scope` → `route` → `trace_config` → `small_talk` |
 | A question to a partition | `scope` → `route` → `contextualize` → `trace_config` → `retrieve` → `budget` → `prompt` |
 | The same, with `use_map_reduce` | … → `budget` → `summarize` → `prompt` |
+| "Summarize this file" with an attachment | `scope` → `intent` → `budget` → `digest` → `prompt` (no search) |
+| A question with an attachment | `scope` → `intent` → `route` → … as a question to a partition |
 | Web search only, no result | … → `retrieve`, then the model answers without sources |
 
 A greeting stops being small talk when the request forces a search: it then takes the question's path.
@@ -80,7 +89,7 @@ A greeting stops being small talk when the request forces a search: it then take
 ```mermaid
 flowchart TD
     wiring[Graph wiring<br/>which step runs next] --> steps[Steps<br/>one per node]
-    steps --> capabilities[Capabilities<br/>contextualize · scope · retrieve · web search · summarize]
+    steps --> capabilities[Capabilities<br/>contextualize · scope · retrieve · web search · summarize · attachment intent · attachment summary]
     steps --> rules[Core rules, no I/O<br/>small talk · history window · route · source fitting]
     capabilities --> ports[Ports<br/>retrieval · prompt library · workspaces · web search · LLM]
     ports --> backends[(Retrieval · web search provider · LLM · prompt library)]
