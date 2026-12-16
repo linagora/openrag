@@ -264,9 +264,16 @@ class StageEventWriter:
         return accepted
 
     def finish_task(self, tracker: StageTracker) -> None:
-        """Retain a bounded terminal tail while its final write is pending."""
+        """Retain a bounded terminal tail while its final write is pending.
+
+        Only *tracker* is unregistered: a later attempt of the same task may
+        have registered its own under the same task id meanwhile (a queue job
+        reclaimed while its earlier attempt unwinds), and it keeps being
+        sampled.
+        """
         tracker.finish_task()
-        self._trackers.pop(tracker.task_id, None)
+        if self._trackers.get(tracker.task_id) is tracker:
+            del self._trackers[tracker.task_id]
         snapshot = tracker.snapshot()
         self._put_live(snapshot)
         self._terminal[tracker.task_id] = (self._monotonic() + self._terminal_ttl, snapshot)

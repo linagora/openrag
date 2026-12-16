@@ -820,6 +820,30 @@ async def test_elapsed_sampler_updates_live_snapshot_without_durable_event() -> 
 
 
 @pytest.mark.asyncio
+async def test_an_earlier_attempt_finishing_keeps_the_later_attempts_tracker() -> None:
+    """Two attempts of a task share its id: a queue job reclaimed while its earlier attempt unwinds. The earlier one
+    finishing must not unregister the later one, which keeps being sampled."""
+    repo = _Repo()
+    samples = []
+    writer = StageEventWriter(repo, live_sink=lambda snapshot: _append(samples, snapshot), flush_interval=10)
+    now = [100.0]
+    earlier = StageTracker("task-1", attempt=1, deliver=writer.publish, monotonic=lambda: now[0])
+    writer.register_tracker(earlier)
+    earlier.start_stage("embed", 5)
+    later = StageTracker("task-1", attempt=2, deliver=writer.publish, monotonic=lambda: now[0])
+    writer.register_tracker(later)
+    later.start_stage("parse", 0)
+
+    writer.finish_task(earlier)
+    samples.clear()
+    now[0] = 101.5
+    await writer.sample_active_once()
+    await writer.close()
+
+    assert [sample.summary.attempt for sample in samples if sample.elapsed_ms == 1500] == [2]
+
+
+@pytest.mark.asyncio
 async def test_shutdown_drain_is_bounded_when_repository_write_never_returns() -> None:
     class StuckRepo:
         def __init__(self) -> None:
