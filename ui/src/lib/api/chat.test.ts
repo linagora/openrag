@@ -1,7 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  DEFAULT_CHAT_SETTINGS,
-  normalizeChatSettings,
   apiPathOf,
   buildChatPayload,
   fetchSourceObjectUrl,
@@ -62,29 +60,11 @@ describe("chat API helpers", () => {
     expect(buildChatPayload({ model: "openrag-p", messages, attachments: [] }).metadata).toEqual({});
   });
 
-  it("sends the tuned settings, and max_tokens only when set", () => {
-    const messages = [{ role: "user" as const, content: "hi" }];
-    const defaults = buildChatPayload({ model: "openrag-all", messages });
-    expect(defaults).toMatchObject({ temperature: 0.2, top_p: 1, frequency_penalty: 0.4 });
-    expect(defaults).not.toHaveProperty("max_tokens");
-    const tuned = buildChatPayload({
-      model: "openrag-all",
-      messages,
-      settings: { temperature: 0.8, topP: 0.9, frequencyPenalty: 0, maxTokens: 512 },
-    });
-    expect(tuned).toMatchObject({ temperature: 0.8, top_p: 0.9, frequency_penalty: 0, max_tokens: 512 });
-  });
-
-  it("normalizes stored settings into range", () => {
-    expect(normalizeChatSettings(null)).toEqual(DEFAULT_CHAT_SETTINGS);
-    expect(normalizeChatSettings({ temperature: 9, topP: -1, frequencyPenalty: "x", maxTokens: 0, extra: 1 })).toEqual({
-      temperature: 2,
-      topP: 0,
-      frequencyPenalty: DEFAULT_CHAT_SETTINGS.frequencyPenalty,
-      maxTokens: null,
-    });
-    expect(normalizeChatSettings({ maxTokens: "256" }).maxTokens).toBe(256);
-    expect(normalizeChatSettings({ maxTokens: 2.5 }).maxTokens).toBeNull();
+  it("sends the Chainlit chat's sampling, and leaves max_tokens to the server", () => {
+    const payload = buildChatPayload({ model: "openrag-all", messages: [{ role: "user" as const, content: "hi" }] });
+    expect(payload).toMatchObject({ temperature: 0.2, frequency_penalty: 0.4 });
+    expect(payload).not.toHaveProperty("top_p");
+    expect(payload).not.toHaveProperty("max_tokens");
   });
 
   it("keeps only the path of a server-built URL", () => {

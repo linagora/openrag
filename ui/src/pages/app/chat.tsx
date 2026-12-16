@@ -27,7 +27,6 @@ import {
   Pencil,
   RotateCcw,
   Search,
-  SlidersHorizontal,
   SquarePen,
   Square,
   Trash2,
@@ -37,7 +36,6 @@ import {
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { useSidebar } from "@/components/ui/sidebar";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Markdown, StreamingMarkdown } from "@/components/chat/markdown";
@@ -48,15 +46,12 @@ import { ErrorNote, SourcePanel, errorMessage } from "@/components/chat/source-p
 import { ApiError } from "@/lib/api/client";
 import {
   ALL_PARTITIONS_MODEL,
-  DEFAULT_CHAT_SETTINGS,
   PARTITION_PREFIX,
-  normalizeChatSettings,
   listChatModels,
   partitionOfModel,
   sourceLabel,
   streamChatCompletion,
   type ChatCompletionRequest,
-  type ChatSettings,
   type ChatSource,
 } from "@/lib/api/chat";
 import { IMPLEMENTATION_KEY, listModelEndpoints, validateStoredModelEndpoint } from "@/lib/api/models";
@@ -92,7 +87,6 @@ import {
 } from "@/lib/chat-history";
 import { cn } from "@/lib/utils";
 
-const SETTINGS_KEY = "openrag_chat_v2.settings";
 const SOURCE_WIDTH_KEY = "openrag_chat_v2.source_width";
 const AVATAR_SRC = `${import.meta.env.BASE_URL}logo-openrag-crimson.svg`;
 const SOURCES_SHOWN = 6;
@@ -168,14 +162,6 @@ function useWorkspaceOptions(model: string, models: string[], wanted: boolean) {
       return { options, failed };
     },
   });
-}
-
-function loadSettings(): ChatSettings {
-  try {
-    return normalizeChatSettings(JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? "null"));
-  } catch {
-    return DEFAULT_CHAT_SETTINGS;
-  }
 }
 
 function loadSourceWidth(): number | null {
@@ -334,7 +320,6 @@ function ChatView({
   // Open on every visit where it fits beside the conversation; on a narrow screen it would cover it.
   const [historyOpen, setHistoryOpen] = useState(() => window.matchMedia("(min-width: 1024px)").matches);
   const [atBottom, setAtBottom] = useState(true);
-  const [settings, setSettings] = useState<ChatSettings>(loadSettings);
   const [sourceWidth, setSourceWidth] = useState<number | null>(loadSourceWidth);
 
   const controllers = useRef(new Map<string, AbortController>());
@@ -533,8 +518,6 @@ function ChatView({
     const timer = window.setInterval(() => sync(false), ANSWERING_HEARTBEAT_MS);
     return () => window.clearInterval(timer);
   }, [answeringElsewhere]);
-
-  useEffect(() => persist(SETTINGS_KEY, JSON.stringify(settings)), [settings]);
 
   useEffect(() => persist(SOURCE_WIDTH_KEY, sourceWidth === null ? null : String(sourceWidth)), [sourceWidth]);
 
@@ -845,7 +828,6 @@ function ChatView({
           // Compared models each follow their own thread.
           messages: [...historyOf(prior, answer.llmModel), { role: "user", content: text }],
           workspace: selectedWorkspace?.workspaceId,
-          settings,
           llmModel: answer.llmModel && answer.llmModel !== own ? answer.llmModel : undefined,
           attachments: files.map((f) => f.fileId),
         },
@@ -905,7 +887,6 @@ function ChatView({
           model: answer.model ?? model,
           messages: [...historyOf(messages.slice(0, questionIndex), answer.llmModel), { role: "user", content: question.content }],
           workspace: selectedWorkspace?.workspaceId,
-          settings,
           llmModel: answer.llmModel,
           attachments: files.map((f) => f.fileId),
         },
@@ -1000,8 +981,6 @@ function ChatView({
       streaming={streaming && !elsewhere}
       disabled={!model}
       busyElsewhere={elsewhere}
-      settings={settings}
-      onSettingsChange={setSettings}
       llm={answeringLlm}
       llmModels={llmModels}
       llmModel={chosenLlmModel ?? answeringLlm?.model ?? null}
@@ -1448,8 +1427,6 @@ function Composer({
   streaming,
   disabled,
   busyElsewhere,
-  settings,
-  onSettingsChange,
   llm,
   llmModels,
   llmModel,
@@ -1471,8 +1448,6 @@ function Composer({
   disabled: boolean;
   /** Another tab is answering in this chat: it takes no question until it is done. */
   busyElsewhere: boolean;
-  settings: ChatSettings;
-  onSettingsChange: (settings: ChatSettings) => void;
   llm: AnsweringLlm | null;
   llmModels: string[];
   llmModel: string | null;
@@ -1595,7 +1570,6 @@ function Composer({
           )
         )}
         <div className="flex-1" />
-        <SettingsButton settings={settings} onChange={onSettingsChange} />
         {streaming ? (
           <button
             type="submit"
@@ -1616,91 +1590,6 @@ function Composer({
         )}
       </div>
     </form>
-  );
-}
-
-const SLIDERS: { key: "temperature" | "topP" | "frequencyPenalty"; label: string; hint: string; min: number; max: number; step: number }[] = [
-  { key: "temperature", label: "Temperature", hint: "Lower is more focused, higher more varied.", min: 0, max: 2, step: 0.05 },
-  { key: "topP", label: "Top P", hint: "Samples only from the most likely words that add up to P.", min: 0, max: 1, step: 0.05 },
-  {
-    key: "frequencyPenalty",
-    label: "Frequency penalty",
-    hint: "Discourages repeating the same words.",
-    min: -2,
-    max: 2,
-    step: 0.1,
-  },
-];
-
-function SettingsButton({ settings, onChange }: { settings: ChatSettings; onChange: (settings: ChatSettings) => void }) {
-  const tuned = JSON.stringify(settings) !== JSON.stringify(DEFAULT_CHAT_SETTINGS);
-  const set = (patch: Partial<ChatSettings>) => onChange(normalizeChatSettings({ ...settings, ...patch }));
-  return (
-    <Popover>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <PopoverTrigger asChild>
-            <button
-              type="button"
-              aria-label="Answer settings"
-              className="relative flex h-8 w-8 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground data-[state=open]:bg-muted data-[state=open]:text-foreground"
-            >
-              <SlidersHorizontal className="h-4 w-4" />
-              {tuned && <span className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-primary" aria-hidden />}
-            </button>
-          </PopoverTrigger>
-        </TooltipTrigger>
-        <TooltipContent>Answer settings</TooltipContent>
-      </Tooltip>
-      <PopoverContent side="top" align="end" className="w-80 rounded-2xl p-4">
-        <div className="mb-3 flex items-center justify-between">
-          <div className="text-sm font-semibold">Answer settings</div>
-          <button
-            type="button"
-            onClick={() => onChange(DEFAULT_CHAT_SETTINGS)}
-            disabled={!tuned}
-            className="rounded-md px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40"
-          >
-            Reset
-          </button>
-        </div>
-        <div className="space-y-4">
-          {SLIDERS.map((s) => (
-            <label key={s.key} className="block">
-              <div className="flex items-baseline justify-between text-xs">
-                <span className="font-medium">{s.label}</span>
-                <span className="font-mono text-muted-foreground">{settings[s.key].toFixed(2)}</span>
-              </div>
-              <input
-                type="range"
-                min={s.min}
-                max={s.max}
-                step={s.step}
-                value={settings[s.key]}
-                onChange={(e) => set({ [s.key]: Number(e.target.value) })}
-                className="mt-1.5 w-full accent-primary"
-              />
-              <div className="text-[11px] text-muted-foreground">{s.hint}</div>
-            </label>
-          ))}
-          <label className="block">
-            <div className="text-xs font-medium">Max output tokens</div>
-            <input
-              type="number"
-              min={1}
-              step={1}
-              inputMode="numeric"
-              placeholder="Endpoint default"
-              value={settings.maxTokens ?? ""}
-              onChange={(e) => set({ maxTokens: e.target.value === "" ? null : Number(e.target.value) })}
-              className="mt-1.5 h-8 w-full rounded-lg border bg-transparent px-2.5 text-sm outline-none focus:ring-1 focus:ring-ring"
-            />
-            <div className="mt-0.5 text-[11px] text-muted-foreground">Empty uses the answering endpoint's default.</div>
-          </label>
-        </div>
-        <p className="mt-4 border-t pt-3 text-[11px] text-muted-foreground">Applies to your next messages, in every chat.</p>
-      </PopoverContent>
-    </Popover>
   );
 }
 

@@ -9,46 +9,18 @@ export interface ChatTurn {
   content: string;
 }
 
-/** Generation settings the user can tune; sent with every request. */
-export interface ChatSettings {
-  temperature: number;
-  topP: number;
-  frequencyPenalty: number;
-  /** Output cap; null leaves it to the answering endpoint's default. */
-  maxTokens: number | null;
-}
-
-export const DEFAULT_CHAT_SETTINGS: ChatSettings = {
-  temperature: 0.2,
-  topP: 1,
-  frequencyPenalty: 0.4,
-  maxTokens: null,
-};
-
-function clamp(value: unknown, min: number, max: number, fallback: number): number {
-  const n = typeof value === "number" ? value : Number(value);
-  return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
-}
-
-/** Settings from storage or a form, every field in range, unknown keys dropped. */
-export function normalizeChatSettings(raw: unknown): ChatSettings {
-  const s = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-  const d = DEFAULT_CHAT_SETTINGS;
-  const maxTokens = s.maxTokens === null || s.maxTokens === undefined || s.maxTokens === "" ? null : Number(s.maxTokens);
-  return {
-    temperature: clamp(s.temperature, 0, 2, d.temperature),
-    topP: clamp(s.topP, 0, 1, d.topP),
-    frequencyPenalty: clamp(s.frequencyPenalty, -2, 2, d.frequencyPenalty),
-    maxTokens: maxTokens !== null && Number.isInteger(maxTokens) && maxTokens >= 1 ? maxTokens : null,
-  };
-}
+/**
+ * Sampling sent with every message, the values the Chainlit chat sends. Users
+ * can't tune them yet: the server must first leave them to the answering
+ * endpoint when unset, and bound them.
+ */
+const CHAT_SAMPLING = { temperature: 0.2, frequency_penalty: 0.4 } as const;
 
 export interface ChatCompletionRequest {
   model: string;
   messages: ChatTurn[];
   /** Workspace id inside the model's partition; the model must then name that partition. */
   workspace?: string;
-  settings?: ChatSettings;
   /** Another model on the answering endpoint (`metadata.llm_override`); unset, the endpoint's own. */
   llmModel?: string;
   /** file_ids to answer from (`metadata.attachments`), all in the partition `model` names. */
@@ -100,7 +72,6 @@ export function buildChatPayload({
   model,
   messages,
   workspace,
-  settings = DEFAULT_CHAT_SETTINGS,
   llmModel,
   attachments,
 }: ChatCompletionRequest) {
@@ -112,11 +83,7 @@ export function buildChatPayload({
   return {
     model,
     messages,
-    temperature: settings.temperature,
-    top_p: settings.topP,
-    frequency_penalty: settings.frequencyPenalty,
-    // Unset, the server fills it from the answering endpoint's budget.
-    ...(settings.maxTokens ? { max_tokens: settings.maxTokens } : {}),
+    ...CHAT_SAMPLING,
     stream: true,
     metadata,
   };
