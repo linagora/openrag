@@ -236,9 +236,9 @@ def test_a_long_list_is_named_not_spelled_out(tmp_path, monkeypatch, capsys):
     )
 
 
-#: The modules that imported Ray on ``develop`` when the list landed. The list may only lose entries:
-#: adding one, or swapping one for another, is a change to this set, seen in review.
-RAY_MODULES_WHEN_LISTED = frozenset(
+#: The list, again: any change to it (an entry leaving, coming back, added or swapped) changes this
+#: set too, seen in review. A subset of the first list would let a removed entry come back unseen.
+RAY_MODULES_LISTED = frozenset(
     {
         "api/main.py",
         "api/mcp/server.py",
@@ -266,12 +266,12 @@ RAY_MODULES_WHEN_LISTED = frozenset(
 )
 
 
-def test_the_ray_list_names_files_only_and_never_grows():
+def test_the_ray_list_names_files_only_and_changes_only_with_this_test():
     """A directory would let everything under it import Ray, unchecked by the stale-entry check, and a
     duplicate would survive its module leaving."""
     assert all(sub_path.endswith(".py") for sub_path in REPO_RAY_MODULES)
     assert len(set(REPO_RAY_MODULES)) == len(REPO_RAY_MODULES)
-    assert set(REPO_RAY_MODULES) <= RAY_MODULES_WHEN_LISTED
+    assert set(REPO_RAY_MODULES) == RAY_MODULES_LISTED
 
 
 def test_a_listed_module_importing_only_a_lookalike_is_stale(tmp_path, monkeypatch, capsys):
