@@ -6,6 +6,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ChangeEvent,
   type FormEvent,
   type KeyboardEvent,
   type RefObject,
@@ -1356,6 +1357,36 @@ function Composer({
     el.style.height = `${Math.min(el.scrollHeight, 240)}px`;
   }, [value, inputRef, visible]);
 
+  // The document picker, opened by its button or by an "@" typed at `at` in the message.
+  const [picker, setPicker] = useState<{ open: boolean; at: number | null }>({ open: false, at: null });
+  const caret = useRef(0);
+  const [form, setForm] = useState<HTMLFormElement | null>(null);
+  const onType = (event: ChangeEvent<HTMLTextAreaElement>) => {
+    const next = event.target.value;
+    const at = event.target.selectionStart - 1;
+    onChange(next);
+    // At the start of a word only: an email address is left alone.
+    if (attachPartitions.length && next.length === value.length + 1 && /(^|\s)@$/.test(next.slice(0, at + 1))) {
+      caret.current = at + 1;
+      setPicker({ open: true, at });
+    }
+  };
+  const mentionAt = picker.at;
+  const mention =
+    mentionAt === null
+      ? null
+      : {
+          consume: () => {
+            if (value[mentionAt] !== "@") return;
+            caret.current = mentionAt;
+            onChange(value.slice(0, mentionAt) + value.slice(mentionAt + 1));
+          },
+          focusMessage: () => {
+            inputRef.current?.focus();
+            inputRef.current?.setSelectionRange(caret.current, caret.current);
+          },
+        };
+
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault();
@@ -1371,6 +1402,7 @@ function Composer({
 
   return (
     <form
+      ref={setForm}
       onSubmit={handleSubmit}
       className="rounded-3xl border bg-card shadow-[0_2px_16px_-6px_rgba(15,23,42,0.12)] transition-[border-color,box-shadow] focus-within:border-foreground/20 focus-within:shadow-[0_4px_20px_-6px_rgba(15,23,42,0.18)]"
     >
@@ -1382,16 +1414,27 @@ function Composer({
       <textarea
         ref={inputRef}
         value={value}
-        onChange={(e) => onChange(e.target.value)}
+        onChange={onType}
         onKeyDown={onKeyDown}
         rows={1}
-        placeholder={busyElsewhere ? "Answering in another tab…" : "Send a message"}
+        placeholder={
+          busyElsewhere
+            ? "Answering in another tab…"
+            : attachPartitions.length
+              ? "Send a message, @ to add a document"
+              : "Send a message"
+        }
         aria-label="Message"
         autoFocus
         className="block max-h-[240px] w-full resize-none bg-transparent px-5 pb-1 pt-4 text-[15px] leading-6 outline-none placeholder:text-muted-foreground/70"
       />
       <div className="flex min-w-0 flex-wrap items-center gap-1 px-3 pb-3 pt-1">
         <AttachMenu
+          open={picker.open}
+          // Closing keeps `at`: the focus goes back to the message after that.
+          onOpenChange={(open) => setPicker((p) => (open ? { open, at: null } : { ...p, open }))}
+          anchor={form}
+          mention={mention}
           partitions={attachPartitions}
           workspace={attachWorkspace}
           value={attachments}

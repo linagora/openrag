@@ -1,9 +1,9 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, FileText, Loader2, Paperclip, X } from "lucide-react";
 
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { listPartitionFiles } from "@/lib/api/partitions";
 import { ApiError } from "@/lib/api/client";
@@ -24,12 +24,27 @@ const keyOf = (a: Pick<ChatAttachment, "partition" | "fileId">) => JSON.stringif
  * its partition, so one question takes files from one partition only.
  */
 export function AttachMenu({
+  open,
+  onOpenChange,
+  anchor,
+  mention,
   partitions,
   workspace,
   value,
   onChange,
   onWorkspaceGone,
 }: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  /** The message box: the list opens above it, the message stays in sight. */
+  anchor: HTMLElement | null;
+  /** Opened by an "@" in the message: one document is picked, then the message goes on. */
+  mention: {
+    /** A document was picked, or the "@" erased: take it out of the message. */
+    consume: () => void;
+    /** Closed from the keyboard, or by a pick: back to the message. */
+    focusMessage: () => void;
+  } | null;
   /** The partitions the chat can search. */
   partitions: string[];
   /** The chat's workspace, by id and generation: only its files are offered. */
@@ -39,8 +54,9 @@ export function AttachMenu({
   value: ChatAttachment[];
   onChange: (attachments: ChatAttachment[]) => void;
 }) {
-  const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
+  const clickedOutside = useRef(false);
+  const anchorRef = useMemo(() => ({ current: anchor! }), [anchor]);
   const sources = workspace ? [workspace.partition] : partitions;
   const queryClient = useQueryClient();
   const queryKey = ["chat-v2", "attachable-files", sources, workspace];
@@ -102,21 +118,28 @@ export function AttachMenu({
 
   const picked = new Set(value.map(keyOf));
   const partition = value[0]?.partition ?? null;
-  const toggle = (file: ChatAttachment) =>
-    onChange(picked.has(keyOf(file)) ? value.filter((a) => keyOf(a) !== keyOf(file)) : [...value, file]);
+  const changeOpen = (next: boolean) => {
+    onOpenChange(next);
+    if (next) return;
+    setSearch("");
+    // A list still loading isn't wanted any more.
+    void queryClient.cancelQueries({ queryKey });
+  };
+  const endMention = () => {
+    mention?.consume();
+    changeOpen(false);
+  };
+  const select = (file: ChatAttachment) => {
+    const isPicked = picked.has(keyOf(file));
+    if (mention) {
+      if (!isPicked) onChange([...value, file]);
+      endMention();
+    } else onChange(isPicked ? value.filter((a) => keyOf(a) !== keyOf(file)) : [...value, file]);
+  };
 
   return (
-    <Popover
-      open={open}
-      onOpenChange={(next) => {
-        setOpen(next);
-        if (!next) {
-          setSearch("");
-          // A list still loading isn't wanted any more.
-          void queryClient.cancelQueries({ queryKey });
-        }
-      }}
-    >
+    <Popover open={open} onOpenChange={changeOpen}>
+      {anchor && <PopoverAnchor virtualRef={anchorRef} />}
       <Tooltip>
         <TooltipTrigger asChild>
           <PopoverTrigger asChild>
@@ -129,16 +152,36 @@ export function AttachMenu({
             </button>
           </PopoverTrigger>
         </TooltipTrigger>
-        <TooltipContent>Ask about specific documents</TooltipContent>
+        <TooltipContent>Ask about specific documents (or type @)</TooltipContent>
       </Tooltip>
       <PopoverContent
         side="top"
         align="start"
         collisionPadding={{ top: HEADER_HEIGHT }}
         className="w-96 overflow-hidden rounded-xl p-0"
+        onInteractOutside={() => {
+          clickedOutside.current = true;
+        }}
+        onCloseAutoFocus={(event) => {
+          const clicked = clickedOutside.current;
+          clickedOutside.current = false;
+          if (!mention || clicked) return;
+          event.preventDefault();
+          mention.focusMessage();
+        }}
       >
         <Command shouldFilter={false} className="[&_[data-slot=command-input-wrapper]]:h-11">
-          <CommandInput placeholder="Search documents" value={search} onValueChange={setSearch} />
+          <CommandInput
+            placeholder="Search documents"
+            value={search}
+            onValueChange={setSearch}
+            onKeyDown={(event) => {
+              // The search follows the "@": erasing past its start erases it.
+              if (!mention || event.key !== "Backspace" || search) return;
+              event.preventDefault();
+              endMention();
+            }}
+          />
           <CommandList className="max-h-[min(360px,calc(var(--radix-popover-content-available-height,360px)-80px))] p-1">
             {filesQuery.isLoading ? (
               <div className="flex items-center justify-center gap-2 py-6 text-sm text-muted-foreground">
@@ -171,7 +214,7 @@ export function AttachMenu({
                       key={keyOf(file)}
                       value={keyOf(file)}
                       disabled={otherPartition}
-                      onSelect={() => toggle(file)}
+                      onSelect={() => select(file)}
                       className="rounded-lg px-2.5 py-2"
                     >
                       <FileText className="shrink-0 text-muted-foreground" />
