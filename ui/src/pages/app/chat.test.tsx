@@ -88,3 +88,7 @@ it("lists what the chat will connect to, none of it usable yet", async () => {
   expect(items.map((item) => item.textContent)).toEqual(["MCP serverUpcoming", "DriveUpcoming"]);
   expect(items.every((item) => item.getAttribute("aria-disabled") === "true")).toBe(true);
 });
+
+it("shows no LLM to a user who can't read which one answers", () => {
+  expect(screen.queryByText(/default llm/i)).toBeNull();
+});

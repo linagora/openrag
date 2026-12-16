@@ -202,8 +202,8 @@ interface AnsweringLlm {
 /**
  * The LLM endpoint the server will answer with, resolved as ChatService does:
  * the partition's own `chat_llm` when the request names one partition that
- * sets it, else the default endpoint. Endpoint names are admin-only: others
- * see "Default LLM" for the default.
+ * sets it, else the default endpoint. Null while it loads, and for the default
+ * one when its name can't be read (admin-only): nothing is shown then.
  */
 function useAnsweringLlm(model: string, workspacePartition: string | null, isAdmin: boolean): AnsweringLlm | null {
   const partition = workspacePartition ?? (model && model !== ALL_PARTITIONS_MODEL ? partitionOfModel(model) : null);
@@ -236,7 +236,7 @@ function useAnsweringLlm(model: string, workspacePartition: string | null, isAdm
   const overridable = !!endpoint && implementation !== "ollama";
   if (named) return { name: named, model: served, detail: `LLM endpoint set on partition ${partition}`, overridable, vendor };
   if (endpoint) return { name: endpoint.name, model: served, detail: "Default LLM endpoint", overridable, vendor };
-  return { name: "Default LLM", model: null, detail: "The default LLM endpoint answers" };
+  return null;
 }
 
 /**
