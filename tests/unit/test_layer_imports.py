@@ -268,7 +268,7 @@ RAY_MODULES_LISTED = frozenset(
 
 def test_the_ray_list_names_files_only_and_changes_only_with_this_test():
     """A directory would let everything under it import Ray, unchecked by the stale-entry check, and a
-    duplicate would survive its module leaving."""
+    duplicate would hide from the copy, which is compared as a set."""
     assert all(sub_path.endswith(".py") for sub_path in REPO_RAY_MODULES)
     assert len(set(REPO_RAY_MODULES)) == len(REPO_RAY_MODULES)
     assert set(REPO_RAY_MODULES) == RAY_MODULES_LISTED
@@ -310,4 +310,6 @@ def test_a_listed_module_that_does_not_parse_is_reported_not_raised(tmp_path, mo
     (tmp_path / "openrag" / "di" / "readiness.py").write_text("import ray\ndef broken(:\n")
 
     assert guard.main() == 1
-    assert "readiness.py:2  syntax error in file" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "readiness.py:2  syntax error in file" in out
+    assert "no longer imports it" not in out

@@ -26,7 +26,8 @@ Two third-party rules apply inside openrag/ as well:
 
 Ray is confined to the modules listed in RAY_MODULES (#1602): only they may
 import ray. A listed module that no longer imports Ray fails the guard too, so
-the list only shrinks. The guard sees import statements, not calls: a module
+the list stays exact; a unit test pins it, so every change to it is seen in
+review. The guard sees import statements, not calls: a module
 that reaches Ray through an actor handle (``.remote()``) without importing it
 is the no-Ray acceptance test's to catch (#1602).
 
@@ -77,14 +78,15 @@ CONFINED_SERVICES: dict[str, tuple[str, ...]] = {
 }
 
 
-#: The modules that may import ``ray`` (#1602), grouped by where they are
-#: loaded. The list only shrinks: a module that stops importing Ray leaves it
-#: (the guard fails while it is listed), and a new module that imports Ray is
-#: added in review, with its reason. Importing Ray is not starting it: whether
-#: a process on ``INDEXING_BACKEND=queue`` calls Ray is the no-Ray acceptance
-#: test's to show (#1602).
+#: The modules that may import ``ray`` (#1602), grouped by what they are. The
+#: list is exact: a module that stops importing Ray leaves it (the guard fails
+#: while it is listed), and a new module that imports Ray is added in review,
+#: with its reason. tests/unit/test_layer_imports.py pins it, so every change
+#: to it changes the test too; keeping it shrinking is review's. Importing Ray
+#: is not starting it: whether a process on ``INDEXING_BACKEND=queue`` calls
+#: Ray is the no-Ray acceptance test's to show (#1602).
 RAY_MODULES: tuple[str, ...] = (
-    # Ray's startup, which the backend switch gates (#1599).
+    # Ray's startup, which the backend switch gates (#1631).
     "api/main.py",  # the API's Ray startup and the Ray Serve launcher
     "api/mcp/server.py",  # the MCP server's Ray startup
     # Readiness and the admin actor routes, which reach Ray with either backend until #1600.
@@ -97,21 +99,22 @@ RAY_MODULES: tuple[str, ...] = (
     "core/observability/file_fence_metrics.py",
     "core/observability/inference_metrics.py",
     "core/observability/object_store_metrics.py",
-    # Imported by a module outside this list, so loaded with either backend.
-    "services/inference/distributed_semaphore.py",  # by services/inference/runtime.py; the ConcurrencyLimiter port replaces it (#1588)
+    # The Ray backend: its actors, their clients and its bootstrap. Each note
+    # names what loads the module from outside this list, or from a listed
+    # module that is itself loaded with either backend.
+    "services/inference/distributed_semaphore.py",  # by services/inference/__init__.py and runtime.py; the ConcurrencyLimiter port replaces it (#1588)
     "services/workers/indexer_pool.py",  # by di/indexing_runtime.py when the queue worker builds IndexingRuntime, which it holds
-    "services/workers/ray_utils.py",  # by services/workers/ray_task_state.py
+    "services/workers/stage_progress_manager.py",  # by indexer_pool.py
+    "services/workers/ray_utils.py",  # by di/readiness.py, and services/orchestrators/job_service.py in a function
     "services/workers/task_cancellation.py",  # by the partition service and the embedder swap service
-    "services/workers/task_state.py",  # by task_cancellation.py and services/workers/worker_lease.py
-    # The Ray backend's own modules: no module outside this list imports them at load.
-    "services/workers/bootstrap.py",
-    "services/workers/dispatcher.py",
-    "services/workers/parsers/docling_workers.py",
-    "services/workers/parsers/marker_workers.py",
-    "services/workers/parsers/whisper_workers.py",
-    "services/workers/retire_indexer_generation.py",
-    "services/workers/stage_progress_manager.py",
-    "services/workers/task_completion.py",
+    "services/workers/task_state.py",  # by task_cancellation.py
+    "services/workers/bootstrap.py",  # by di/container.py's partition, embedder swap and job services, in functions (#1599)
+    "services/workers/dispatcher.py",  # by di/container.py's indexing service, in a function (#1599)
+    "services/workers/parsers/docling_workers.py",  # by parser_dispatcher.py's Docling builder, before it checks pdf_engines
+    "services/workers/parsers/marker_workers.py",  # by parser_dispatcher.py's Marker builder, before it checks pdf_engines
+    "services/workers/parsers/whisper_workers.py",  # by parser_dispatcher.py's local Whisper builder
+    "services/workers/task_completion.py",  # by bootstrap.py
+    "services/workers/retire_indexer_generation.py",  # an operator script that retires a Ray actor generation
 )
 
 #: Third-party modules importable only under these openrag/ sub-paths: a
@@ -152,7 +155,7 @@ def _place(sub_path: str) -> str:
 def stale_confinements() -> list[str]:
     """Files CONFINED_THIRD_PARTY lists for a module that no longer import it, or no longer exist.
 
-    A stale entry would let that module come back unnoticed, so the lists only shrink.
+    A stale entry would let that module import it again unnoticed: the lists stay exact.
     """
     stale: list[str] = []
     for prefix, allowed in CONFINED_THIRD_PARTY.items():
