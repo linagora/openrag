@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { Search, SquarePen, Trash2, TriangleAlert } from "lucide-react";
 
-import { sidebarItemClassName, sidebarItemInactiveClassName } from "@/components/layout/sidebar-item";
+import { sidebarItemClassName } from "@/components/layout/sidebar-item";
 import { NewBadge } from "@/components/shared/new-badge";
 import { MAX_CONVERSATIONS, groupByDate, type Conversation } from "@/lib/chat-history";
 import { cn } from "@/lib/utils";
@@ -77,29 +77,30 @@ export function ChatSidebar({
         )}
       {slots.history &&
         createPortal(
-          <section aria-label="Chats" className="border-t border-sidebar-border px-2 pb-2 pt-3 group-data-[collapsible=icon]:hidden">
+          <section aria-label="Chats" className="border-t border-sidebar-foreground/30 px-2 pb-2 pt-4 group-data-[collapsible=icon]:hidden">
+            <h2 className="px-3 pb-2 text-base font-semibold text-sidebar-foreground">Chats</h2>
             <div className="relative">
-              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-sidebar-foreground/60" />
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-sidebar-foreground/80" />
               <input
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Search chats"
                 aria-label="Search chats"
-                className="h-8 w-full rounded-lg bg-transparent pl-9 pr-2 text-sm text-sidebar-foreground outline-none transition-colors placeholder:text-sidebar-foreground/60 hover:bg-sidebar-foreground/10 focus:bg-sidebar-foreground/10 focus:ring-1 focus:ring-sidebar-ring/50"
+                className="h-9 w-full rounded-lg border border-sidebar-foreground/30 bg-sidebar-foreground/10 pl-9 pr-2 text-sm text-sidebar-foreground outline-none transition-colors placeholder:text-sidebar-foreground/80 hover:bg-sidebar-foreground/15 focus:bg-sidebar-foreground/15 focus:ring-1 focus:ring-sidebar-ring/60"
               />
             </div>
-            <p role="note" className="mt-2 flex gap-2 px-3 text-[11px] leading-4 text-sidebar-foreground/70">
+            <p role="note" className="mt-2.5 flex gap-2 px-3 text-xs text-sidebar-foreground/85">
               <TriangleAlert className="mt-px h-3.5 w-3.5 shrink-0 text-amber-300" />
               <span>Kept only in this browser: the {MAX_CONVERSATIONS} most recent, deleted when you sign out.</span>
             </p>
             {groups.length === 0 && (
-              <p className="px-3 py-4 text-xs text-sidebar-foreground/70">
+              <p className="px-3 py-4 text-sm text-sidebar-foreground/90">
                 {search.trim() ? "No chat matches your search." : "Your chats will appear here."}
               </p>
             )}
             {groups.map((group) => (
               <div key={group.label} className="mt-3">
-                <div className="px-3 pb-1 text-[11px] font-medium text-sidebar-foreground/60">{group.label}</div>
+                <div className="px-3 pb-1 text-xs font-semibold text-sidebar-foreground/80">{group.label}</div>
                 {group.items.map((c) => (
                   <div key={c.id} className="group/item relative">
                     <button
@@ -110,7 +111,7 @@ export function ChatSidebar({
                         "flex w-full items-center gap-2 rounded-lg px-3 py-1.5 pr-8 text-left text-sm transition-colors",
                         onChatPage && c.id === activeId
                           ? "bg-sidebar-accent font-medium text-sidebar-accent-foreground"
-                          : sidebarItemInactiveClassName,
+                          : "text-sidebar-foreground/90 hover:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground",
                       )}
                       title={c.title}
                     >
