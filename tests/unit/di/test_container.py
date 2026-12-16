@@ -910,6 +910,28 @@ class TestPhase14NamedComponentFactories:
 
         assert c.embedder_factory("embed-a").kwargs["batch_size"] == 128
 
+    @pytest.mark.parametrize("setting", ["embed_concurrency", "batch_size_extra", "batch_size_column"])
+    @pytest.mark.parametrize("bad", ["4", 1.5, True, False, 0, -3])
+    def test_api_embedder_factory_rejects_invalid_saved_batching_settings(self, setting, bad):
+        """The API's named factory refuses legacy rows before a search embeds a query."""
+        import services.inference.vllm_client  # noqa: F401  register the production embedder
+
+        settings = _settings_with_named_models()
+        config = settings.models.embedder["embed-a"]
+        config.extra["implementation"] = "vllm"
+        if setting == "embed_concurrency":
+            config.extra[setting] = bad
+            match = setting
+        elif setting == "batch_size_extra":
+            config.extra["batch_size"] = bad
+            match = "batch_size"
+        else:
+            settings.models.embedder["embed-a"] = config.model_copy(update={"batch_size": bad})
+            match = "batch_size"
+
+        with pytest.raises(ValueError, match=match):
+            ServiceContainer(settings).embedder_factory("embed-a")
+
     @pytest.mark.asyncio
     async def test_a_partition_switched_elsewhere_resolves_its_endpoint_created_elsewhere(self):
         """Another process created embed-b, swapped p1 onto it and bumped the revision.

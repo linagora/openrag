@@ -1719,6 +1719,12 @@ def _build_embedder_factory(cfg: Settings) -> Any:
             if entry is not None and entry[0] == identity:
                 return entry[1]
             impl_kwargs = {key: value for key, value in model_cfg.extra.items() if key not in CONTROL_EXTRA_KEYS}
+            # The endpoint registry also accepts batch_size in `extra`, where
+            # it overrides the top-level column just like the API container's
+            # component factory. Pop it before calling the constructor to avoid
+            # passing `batch_size` twice; the embedder validates the selected
+            # value below, including values loaded from pre-validation rows.
+            batch_size = impl_kwargs.pop("batch_size", model_cfg.batch_size)
             impl = model_cfg.extra.get("implementation", "vllm")
             # Backfill max_model_len/embed_concurrency from static settings when the
             # endpoint's `extra` omits them — otherwise truncate_prompt_tokens is off
@@ -1734,7 +1740,7 @@ def _build_embedder_factory(cfg: Settings) -> Any:
                     impl,
                     endpoint=model_cfg.endpoint,
                     model_name=model_cfg.model_name,
-                    batch_size=model_cfg.batch_size,
+                    batch_size=batch_size,
                     timeout=model_cfg.timeout,
                     **impl_kwargs,
                 ),
