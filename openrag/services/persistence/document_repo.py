@@ -133,14 +133,21 @@ async def _require_queue_attempt_after_commit(
     """For a queue attempt's write that follows its commit (the workspace attachment and the file's ownership).
 
     ``queue_attempt`` is ``(job_id, attempt, lease_owner)``; ``None`` (the
-    Ray path) checks nothing. The file's fence, then the job's token, as the
-    commit takes them, without the cancel check: a cancel after the commit is
-    a no-op. An attempt that lost the job gets ``FileFenceLostError``.
+    Ray path) checks nothing. The file's fence, then the job's users, then
+    the job's token, as the commit takes them, without the cancel check: a
+    cancel after the commit is a no-op. An attempt that lost the job gets
+    ``FileFenceLostError``.
+
+    The users before the job's row: each of these writes then locks the
+    file's row, which an account delete of its uploader locks too (setting
+    ``created_by`` to NULL) before it waits on the job's row. Holding the job
+    row first would close that cycle.
     """
     if queue_attempt is None:
         return
     job_id, attempt, owner = queue_attempt
     await _require_file_fence(conn, partition, file_id, job_id)
+    await lock_job_users_on(conn, job_id)
     await _require_live_queue_attempt(conn, partition, file_id, job_id, attempt, owner, after_commit=True)
 
 

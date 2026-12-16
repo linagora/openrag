@@ -1828,3 +1828,64 @@ async def test_an_attempt_that_lost_its_job_cannot_change_the_files_ownership(po
     with pytest.raises(FileFenceLostError):
         await documents.mark_file_independently_indexed(job.file_id, PARTITION, queue_attempt=stale)
     assert await _independently_indexed(postgres_store, job.file_id) is False
+
+
+@pytest.mark.parametrize("write", ["attachment", "protection", "finalize"])
+async def test_an_ownership_write_and_an_account_delete_of_its_user_never_deadlock(
+    postgres_store, submission, monkeypatch, write
+):
+    """The writes that follow the commit (the workspace attachment, and the file's ownership either way) take the
+    job's users before its row, as the commit does. Paused right after their check of the job's row, an account delete
+    of the file's uploader then waits on the users instead of locking the file's row first, and both go through."""
+    import services.persistence.document_repo as document_repo_module
+    from core.models.workspace import Workspace
+
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    assert await _commit(postgres_store, running)
+    await postgres_store.workspace_repo.create_workspace(Workspace(workspace_id="ws", partition=PARTITION))
+    token = (job.id, running.attempt, running.lease_owner)
+    if write == "finalize":
+        assert (
+            await postgres_store.workspace_repo.add_files_to_workspace(
+                PARTITION, "ws", [job.file_id], queue_attempt=token
+            )
+            == []
+        )
+    checked, release = asyncio.Event(), asyncio.Event()
+    require = document_repo_module._require_live_queue_attempt
+
+    async def require_then_pause(*args, **kwargs):
+        await require(*args, **kwargs)
+        checked.set()
+        await release.wait()
+
+    monkeypatch.setattr(document_repo_module, "_require_live_queue_attempt", require_then_pause)
+    documents = postgres_store.document_repo
+    calls = {
+        "attachment": lambda: postgres_store.workspace_repo.add_files_to_workspace(
+            PARTITION, "ws", [job.file_id], queue_attempt=token
+        ),
+        "protection": lambda: documents.mark_file_independently_indexed(job.file_id, PARTITION, queue_attempt=token),
+        "finalize": lambda: documents.finalize_file_workspace_ownership(
+            job.file_id, PARTITION, ["ws"], queue_attempt=token
+        ),
+    }
+    writing = asyncio.create_task(calls[write]())
+    account_delete = None
+    try:
+        await asyncio.wait_for(checked.wait(), timeout=5)
+        account_delete = asyncio.create_task(
+            postgres_store.pool.execute("DELETE FROM users WHERE id = $1", job.user_id)
+        )
+        await asyncio.sleep(0.3)  # the delete gets as far as it can
+        release.set()
+        await asyncio.wait_for(writing, timeout=10)
+        await asyncio.wait_for(account_delete, timeout=10)
+    finally:
+        release.set()
+        for task in (writing, account_delete):
+            if task is not None and not task.done():
+                task.cancel()
+
+    assert await postgres_store.pool.fetchval("SELECT count(*) FROM users WHERE id = $1", job.user_id) == 0
