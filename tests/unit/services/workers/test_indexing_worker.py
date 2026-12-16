@@ -1499,12 +1499,52 @@ async def test_a_lost_lease_check_waits_a_bounded_time_and_one_at_a_time(monkeyp
     worker._stop_run = lambda _run, reason: stops.append(reason)
 
     worker._on_renewed([("job-1", 2)], {})
+    [check] = list(worker._pending)
     worker._on_renewed([("job-1", 2)], {})
-    await asyncio.sleep(0.3)
+    # Waited for, with a deadline, rather than slept on: a stalled loop can't fail a check that works (CodeRabbit).
+    await asyncio.wait_for(check, timeout=5)
 
     assert checks == [1]
     assert stops == ["lost"]
     assert run.confirming is False
+
+
+@pytest.mark.asyncio
+async def test_a_lost_lease_check_decides_in_time_even_when_its_renewal_is_slow_to_unwind(monkeypatch):
+    """CodeRabbit on #1614: a renewal cancelled while it holds a connection still waits for its rollback and the
+    connection's return. The decision doesn't wait for that: the run is stopped as lost at the bound, and the
+    renewal is left to unwind on its own."""
+    import services.workers.indexing_worker as indexing_worker
+
+    monkeypatch.setattr(indexing_worker, "LOST_CHECK_TIMEOUT_SECONDS", 0.05)
+    jobs = _Jobs()
+    released = asyncio.Event()
+
+    async def holding_a_connection(**kwargs: Any) -> dict[str, bool]:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            # The rollback and the release, slow to come back; bounded, so a regression fails rather than hangs.
+            await asyncio.wait_for(released.wait(), 2)
+            raise
+        return {}
+
+    jobs.heartbeat_jobs = holding_a_connection
+    worker, _ = _decider(jobs)
+    run = _register(worker, _run_of())
+    stops: list[str] = []
+    worker._stop_run = lambda _run, reason: stops.append(reason)
+
+    worker._on_renewed([("job-1", 2)], {})
+    [check] = list(worker._pending)
+    await asyncio.wait_for(asyncio.shield(check), timeout=1)
+
+    assert stops == ["lost"]
+    assert run.confirming is False
+    assert worker._pending  # the renewal, still unwinding
+    released.set()
+    await asyncio.sleep(0.01)
+    assert not worker._pending
 
 
 @pytest.mark.asyncio
