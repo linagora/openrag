@@ -11,6 +11,7 @@ import {
   Users,
   Activity,
   UserCog,
+  Plug,
 } from "lucide-react";
 import {
   Sidebar,
@@ -22,6 +23,7 @@ import {
   SidebarHeader,
   SidebarFooter,
 } from "@/components/ui/sidebar";
+import { UpcomingTag } from "@/components/shared/upcoming-tag";
 import { Badge } from "@/components/ui/badge";
 import { APP_NAME } from "@/lib/brand";
 import { useActiveJobsCount } from "@/lib/jobs-queries";
@@ -150,7 +152,21 @@ export function AppSidebar({
       <SidebarContent className="px-3 py-3 overflow-x-hidden group-data-[collapsible=icon]:px-1.5">
         <SidebarGroup>
           <SidebarGroupContent>
-            <SidebarMenu>{visibleItems.map(renderItem)}</SidebarMenu>
+            <SidebarMenu>
+              {visibleItems.map(renderItem)}
+              <SidebarMenuItem>
+                <button
+                  type="button"
+                  disabled
+                  title="Plug-ins (upcoming)"
+                  className={`${sidebarItemClassName} w-full cursor-not-allowed text-sidebar-foreground/70`}
+                >
+                  <Plug className="h-4.5 w-4.5 shrink-0 rotate-45" />
+                  <span className="truncate group-data-[collapsible=icon]:hidden">Plug-ins</span>
+                  <UpcomingTag className="ml-auto bg-sidebar-foreground/15 text-sidebar-foreground group-data-[collapsible=icon]:hidden" />
+                </button>
+              </SidebarMenuItem>
+            </SidebarMenu>
           </SidebarGroupContent>
         </SidebarGroup>
         <div ref={historyRef} />

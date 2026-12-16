@@ -40,6 +40,7 @@ import { Markdown, StreamingMarkdown } from "@/components/chat/markdown";
 import { AttachMenu, AttachmentChips } from "@/components/chat/attach-menu";
 import { ChatSidebar, type ChatSidebarSlots } from "@/components/chat/chat-sidebar";
 import { LlmVendorLogo, ModelMenu, type LlmVendor } from "@/components/chat/model-menu";
+import { ConnectMenu } from "@/components/chat/connect-menu";
 import { ScopeMenu } from "@/components/chat/scope-menu";
 import { ErrorNote, SourcePanel, errorMessage } from "@/components/chat/source-panel";
 import { ApiError } from "@/lib/api/client";
@@ -1429,6 +1430,7 @@ function Composer({
         className="block max-h-[240px] w-full resize-none bg-transparent px-5 pb-1 pt-4 text-[15px] leading-6 outline-none placeholder:text-muted-foreground/70"
       />
       <div className="flex min-w-0 flex-wrap items-center gap-1 px-3 pb-3 pt-1">
+        <ConnectMenu />
         <AttachMenu
           open={picker.open}
           // Closing keeps `at`: the focus goes back to the message after that.

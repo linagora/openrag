@@ -81,3 +81,10 @@ it("leaves an email address alone", async () => {
   expect(message().value).toBe("Write to ada@example.com");
   expect(search()).toBeNull();
 });
+
+it("lists what the chat will connect to, none of it usable yet", async () => {
+  await userEvent.click(screen.getByRole("button", { name: "Connect" }));
+  const items = await screen.findAllByRole("menuitem");
+  expect(items.map((item) => item.textContent)).toEqual(["MCP serverUpcoming", "DriveUpcoming"]);
+  expect(items.every((item) => item.getAttribute("aria-disabled") === "true")).toBe(true);
+});
