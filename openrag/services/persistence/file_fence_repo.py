@@ -48,19 +48,25 @@ SELECT partition_name, file_id, holder_kind, holder_id, acquired_at, expires_at
  WHERE partition_name = $1 AND file_id = $2
 """
 
-# Hands a released fence to the file's oldest QUEUED queue job. Safe only once
-# T12 and T13 (IDX_03B_SPEC) cancel a file's or a partition's queued jobs in
-# the delete's own transaction: until then a replacement still queued behind a
-# file delete gets the fence and would index the deleted file again, and since
-# ``jobs`` has no foreign key to ``partitions``, a partition deleted and
-# recreated hands it to a stale QUEUED job of the old one. Nothing claims queue
-# jobs yet, so the queue must stay disabled until T12 and T13 land.
+# Hands a released fence to the file's oldest QUEUED queue job. A file's or a
+# partition's delete cancels its queued jobs in its own transaction (#1604),
+# so none is left to take it. ``jobs`` has no foreign key to
+# ``partitions``, though: a job of a partition deleted by a path that doesn't
+# cancel (a crash, a manual delete) outlives it. The partition id survives on the job to prevent
+# handing it the new partition's fence. Only legacy jobs use timestamps.
 _HANDOFF_SQL = """
 UPDATE file_fences AS fence
    SET holder_kind = 'index', holder_id = pending.id
   FROM (
       SELECT id FROM jobs
        WHERE partition = $1 AND file_id = $2 AND lane IS NOT NULL AND status = 'QUEUED'
+         AND EXISTS (
+             SELECT 1 FROM partitions p
+              WHERE p.partition = jobs.partition
+                AND CASE WHEN jobs.partition_id IS NULL
+                         THEN p.created_at AT TIME ZONE 'UTC' <= jobs.created_at
+                         ELSE p.id = jobs.partition_id END
+         )
        ORDER BY created_at, id
        LIMIT 1
   ) AS pending
@@ -132,6 +138,11 @@ class PgFileFenceRepository(FileFenceRepository):
     @staticmethod
     async def try_lock_creation(connection: asyncpg.Connection, partition: str, file_id: str) -> bool:
         return await connection.fetchval(f"SELECT pg_try_advisory_xact_lock({_CREATION_LOCK_KEY})", partition, file_id)
+
+    @staticmethod
+    async def lock_creation(connection: asyncpg.Connection, partition: str, file_id: str) -> None:
+        """The lock every fence acquire takes first, waited for: until commit, no new holder of the file."""
+        await connection.execute(f"SELECT pg_advisory_xact_lock({_CREATION_LOCK_KEY})", partition, file_id)
 
     async def _acquire_in_transaction(
         self,
