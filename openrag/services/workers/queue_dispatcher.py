@@ -10,6 +10,7 @@ from core.config.indexation_pipeline import IndexationPipelineConfig
 from core.indexing.file_fences import indexing_in_progress
 from core.models.catalog import QUEUE_CONTENT_CLAIM_TOKEN_PREFIX, FileFenceKind, IndexationJob
 from core.ports.job_repo import JobRepository
+from core.ports.partition_repo import PartitionRepository
 from core.utils.cancellation import wait_out
 from core.utils.error_summary import extract_task_error_reason
 from core.utils.exceptions import ConflictError, OpenRAGError, mark_indexing_worker_may_be_running
@@ -30,6 +31,7 @@ class QueueDispatcher(FileOperations):
         document_repo: Any,
         workspace_repo: Any,
         collection: str,
+        partition_repo: PartitionRepository,
         originals_cleaner: Any = None,
         upload_store: Any = None,
         timeout: float = 60.0,
@@ -44,6 +46,7 @@ class QueueDispatcher(FileOperations):
             file_fence_repo=file_fence_repo,
             originals_cleaner=originals_cleaner,
             upload_store=upload_store,
+            partition_repo=partition_repo,
             timeout=timeout,
         )
         self._fences = file_fence_repo

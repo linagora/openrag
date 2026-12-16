@@ -38,6 +38,7 @@ from services.workers.task_cancellation import cancel_active_indexing_tasks
 
 if TYPE_CHECKING:
     from core.ports.object_store import ObjectStore
+    from core.ports.partition_repo import PartitionRepository
 from services.workers.task_state import (
     QUEUE_REFUSED_CANCELLED,
     QUEUE_REFUSED_FILE_DELETING,
@@ -75,6 +76,7 @@ class WorkerDispatcher(FileOperations):
         file_fence_repo: Any = None,
         originals_cleaner: OriginalsCleaner | None = None,
         upload_store: ObjectStore | None = None,
+        partition_repo: PartitionRepository | None = None,
         timeout: float = DEFAULT_TIMEOUT,
     ) -> None:
         self._pool = pool
@@ -89,6 +91,7 @@ class WorkerDispatcher(FileOperations):
             file_fence_repo=file_fence_repo,
             originals_cleaner=originals_cleaner,
             upload_store=upload_store,
+            partition_repo=partition_repo,
             timeout=timeout,
         )
 
@@ -883,6 +886,7 @@ def from_ray_namespace(
     file_fence_repo: Any = None,
     originals_cleaner: OriginalsCleaner | None = None,
     upload_store: ObjectStore | None = None,
+    partition_repo: PartitionRepository | None = None,
 ) -> WorkerDispatcher:
     import ray
     from services.workers.indexer_pool import build_indexer_pool
@@ -899,6 +903,7 @@ def from_ray_namespace(
         file_fence_repo=file_fence_repo,
         originals_cleaner=originals_cleaner,
         upload_store=upload_store,
+        partition_repo=partition_repo,
         timeout=timeout,
     )
 

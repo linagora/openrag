@@ -30,6 +30,7 @@ from services.workers.embedder_provenance import embedder_provenance
 
 if TYPE_CHECKING:
     from core.ports.object_store import ObjectStore
+    from core.ports.partition_repo import PartitionRepository
 
 logger = get_logger()
 
@@ -47,6 +48,7 @@ class FileOperations(IndexingDispatcher):
         file_fence_repo: Any,
         originals_cleaner: OriginalsCleaner | None,
         upload_store: ObjectStore | None,
+        partition_repo: PartitionRepository | None,
         timeout: float,
     ) -> None:
         self._vector_store = vector_store
@@ -62,6 +64,7 @@ class FileOperations(IndexingDispatcher):
         # Where a copy gets its own object of the original; ``None`` (tests)
         # leaves the copy on its source's ``source``.
         self._upload_store = upload_store
+        self._partition_repo = partition_repo
 
     async def _cleanup_submitted_vectors(self, task_id: str, *, metadata: dict, partition: str) -> None:
         file_id = metadata.get("file_id")
@@ -378,11 +381,12 @@ class FileOperations(IndexingDispatcher):
                 )
                 # A refusal, not a success: the target appeared (without fences,
                 # nothing kept it free since the check) or its partition went.
+                # The row that won can be deleted before the recheck: a partition
+                # still there means the refusal was that row's. A row implies its
+                # partition (a foreign key), so the partition alone answers.
                 if not inserted:
                     refused = True
-                    if await self._document_repo.file_exists_in_partition(
-                        file_id=target_file_id, partition=target_partition
-                    ):
+                    if await self._target_is_there(target_file_id, target_partition):
                         raise target_exists(target_file_id, target_partition)
                     raise PartitionNotFoundError(f"Partition '{target_partition}' no longer exists.")
             except (Exception, asyncio.CancelledError) as exc:
@@ -426,6 +430,11 @@ class FileOperations(IndexingDispatcher):
                     content_sha256=content_sha256,
                     claim_token=claim_token,
                 )
+
+    async def _target_is_there(self, file_id: str, partition: str) -> bool:
+        if self._partition_repo is not None:
+            return await self._partition_repo.partition_exists(partition)
+        return await self._document_repo.file_exists_in_partition(file_id=file_id, partition=partition)
 
     async def _copy_original(
         self, source_row: Mapping[str, Any], source: tuple[str, str], partition: str, file_id: str

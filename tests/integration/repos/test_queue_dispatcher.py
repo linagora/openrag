@@ -27,6 +27,7 @@ async def queue(postgres_store):
     vectors.collection_exists.return_value = True
     dispatcher = QueueDispatcher(
         job_repo=store.job_repo,
+        partition_repo=store.partition_repo,
         document_repo=store.document_repo,
         workspace_repo=store.workspace_repo,
         file_fence_repo=store.file_fence_repo,
