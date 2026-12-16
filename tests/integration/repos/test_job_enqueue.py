@@ -1919,10 +1919,13 @@ async def test_partition_delete_wait_does_not_block_same_user_in_other_partition
         assert (await asyncio.wait_for(pending, timeout=5)).id == blocked.id
 
 
-async def test_unfinished_queue_limit_ignores_ray_jobs(postgres_store, submission):
+@pytest.mark.parametrize("scope", ["user", "partition"])
+async def test_unfinished_queue_limit_ignores_ray_jobs(postgres_store, submission, monkeypatch, scope):
+    repo = postgres_store.job_repo
+    monkeypatch.setattr(repo, f"_max_unfinished_per_{scope}", 1)
     ray_job = submission.model_copy(update={"id": "ray-active", "lane": None, "file_id": "ray-file"})
-    await postgres_store.job_repo.upsert_job(ray_job)
-    admitted = await postgres_store.job_repo.enqueue(submission, default_quota=-1, max_unfinished_per_user=1)
+    await repo.upsert_job(ray_job)
+    admitted = await repo.enqueue(submission, default_quota=-1)
     assert admitted.id == submission.id
 
 
