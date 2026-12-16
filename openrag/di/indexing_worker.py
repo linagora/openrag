@@ -16,6 +16,7 @@ import asyncio
 import math
 import os
 import signal
+import threading
 from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, NoReturn, get_args
 
@@ -40,6 +41,10 @@ logger = get_logger()
 #: connection still checked out. Past it the process exits anyway, and the
 #: connections close with it.
 CONTAINER_SHUTDOWN_TIMEOUT_SECONDS = 20.0
+#: How long the process may take to exit once its tasks are done: ``asyncio.run``
+#: still waits for the threads ``asyncio.to_thread`` started (a chunker, a file
+#: read), which a cancel doesn't stop, for up to 300 s.
+EXIT_WATCHDOG_SECONDS = 5.0
 
 LANES: tuple[str, ...] = get_args(QueueLane)
 
@@ -154,6 +159,9 @@ async def _shut_down_within_deadline(container: ServiceContainer, failure: BaseE
     the tasks still left then get 1 s once cancelled, and past that the
     process exits at once: every lease is given back by then, or left to
     expire for the sweeper, and the connections close with the process.
+    Once the tasks are done, a watchdog thread still exits the process
+    ``EXIT_WATCHDOG_SECONDS`` later: a thread a cancelled run left running
+    would otherwise hold ``asyncio.run``'s exit.
     """
     shutdown = asyncio.ensure_future(container.shutdown())
     done, _ = await asyncio.wait({shutdown}, timeout=CONTAINER_SHUTDOWN_TIMEOUT_SECONDS)
@@ -172,6 +180,24 @@ async def _shut_down_within_deadline(container: ServiceContainer, failure: BaseE
             logger.opt(exception=failure).error("The queue worker stopped on an error")
         logger.warning("The worker's shutdown outlasted its deadline; exiting with connections still open")
         _hard_exit(1)
+    _arm_exit_watchdog(failure)
+
+
+def _arm_exit_watchdog(failure: BaseException | None) -> None:
+    """Exit the process if it is still alive ``EXIT_WATCHDOG_SECONDS`` from now.
+
+    A daemon thread: a process that exits sooner takes it along.
+    """
+
+    def expire() -> None:
+        if failure is not None:
+            logger.opt(exception=failure).error("The queue worker stopped on an error")
+        logger.warning("The worker's threads outlasted its exit deadline; exiting while they run")
+        _hard_exit(1 if failure is not None else 0)
+
+    watchdog = threading.Timer(EXIT_WATCHDOG_SECONDS, expire)
+    watchdog.daemon = True
+    watchdog.start()
 
 
 if __name__ == "__main__":

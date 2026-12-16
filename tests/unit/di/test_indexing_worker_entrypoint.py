@@ -12,6 +12,13 @@ from cryptography.fernet import Fernet
 from di import indexing_worker
 
 
+@pytest.fixture(autouse=True)
+def _no_exit_watchdog(request, monkeypatch):
+    """A watchdog armed by an in-process ``main`` would call the real ``os._exit`` seconds later, inside pytest."""
+    if "watchdog" not in request.node.name:
+        monkeypatch.setattr(indexing_worker, "_arm_exit_watchdog", lambda failure: None)
+
+
 def test_lanes_are_repeatable_and_deduplicated() -> None:
     args = indexing_worker.parse_args(["--lane", "cpu", "--lane", "remote", "--lane", "cpu"])
 
@@ -167,7 +174,7 @@ async def test_only_the_queue_disables_milvus_rate_limit_retries(monkeypatch):
 
 
 _STALLED_WORKER = """
-import asyncio, sys
+import asyncio, sys, time
 from unittest.mock import MagicMock
 from core.config.root import Settings
 from di import indexing_worker
@@ -179,6 +186,7 @@ milvus_store.AsyncMilvusClient = MagicMock()
 indexing_worker.load_config = lambda: Settings()
 indexing_worker.check_settings = lambda _: None
 indexing_worker.CONTAINER_SHUTDOWN_TIMEOUT_SECONDS = 0.2
+indexing_worker.EXIT_WATCHDOG_SECONDS = 0.5
 mode = sys.argv[1]
 
 
@@ -199,6 +207,10 @@ async def initialize(container):
 async def shutdown(container):
     if mode == "pool":
         await ignore_cancels()
+    if mode == "thread":
+        # A run's chunker, cancelled: its thread goes on, and asyncio.run waits for it on exit.
+        asyncio.get_running_loop().create_task(asyncio.to_thread(time.sleep, 60))
+        await asyncio.sleep(0)
 
 
 ServiceContainer.initialize_indexing_worker = initialize
@@ -207,11 +219,18 @@ asyncio.run(indexing_worker.main(["--lane", "cpu"]))
 """
 
 
-@pytest.mark.parametrize("stalled", ["pool", "callback"])
-def test_a_worker_whose_shutdown_ignores_its_cancel_still_exits_on_time(tmp_path, stalled):
+@pytest.mark.parametrize(
+    ("stalled", "said"),
+    [
+        ("pool", "shutdown outlasted its deadline"),
+        ("callback", "shutdown outlasted its deadline"),
+        ("thread", "threads outlasted its exit deadline"),
+    ],
+)
+def test_a_worker_whose_shutdown_ignores_its_cancel_still_exits_on_time_watchdog(tmp_path, stalled, said):
     """CodeRabbit on #1614: ``wait_for`` waits for a cancelled shutdown to unwind, and ``asyncio.run`` for every task
-    left. As a real process: a pool close, or a callback, that ignores its cancel can't keep the worker from exiting
-    within its shutdown budget."""
+    left, then for the threads ``asyncio.to_thread`` started. As a real process: a pool close, a callback, or a
+    thread a cancelled run left running can't keep the worker from exiting within its shutdown budget."""
     import os
     import subprocess
     import sys
@@ -228,7 +247,7 @@ def test_a_worker_whose_shutdown_ignores_its_cancel_still_exits_on_time(tmp_path
 
     assert time.monotonic() - started < 30, result.stderr[-2000:]
     assert result.returncode == 1, result.stderr[-2000:]
-    assert "outlasted its deadline" in result.stderr
+    assert said in result.stderr
 
 
 @pytest.mark.asyncio
@@ -267,3 +286,22 @@ async def test_a_shutdown_that_hangs_on_the_pools_is_cut_off(monkeypatch):
     with pytest.raises(Exited) as exited:
         await asyncio.wait_for(indexing_worker.main(["--lane", "cpu"]), timeout=5)
     assert exited.value.args == (1,)
+
+
+def test_the_exit_watchdog_exits_a_process_still_alive_after_its_deadline_watchdog(monkeypatch):
+    """With no failure, the exit is a clean one: only a thread outlasted the deadline."""
+    import threading
+
+    monkeypatch.setattr(indexing_worker, "EXIT_WATCHDOG_SECONDS", 0.05)
+    exited: list[int] = []
+    fired = threading.Event()
+
+    def hard_exit(code: int) -> None:
+        exited.append(code)
+        fired.set()
+
+    monkeypatch.setattr(indexing_worker, "_hard_exit", hard_exit)
+    indexing_worker._arm_exit_watchdog(None)
+
+    assert fired.wait(5)
+    assert exited == [0]
