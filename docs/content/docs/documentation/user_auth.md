@@ -203,6 +203,7 @@ matches.
 - When `SUPER_ADMIN_MODE=false`:
   - Admin privileges are **limited to admin-only operations** (user creation, actor management, etc.).
   - Data-level access (partitions/files) requires using a normal user account.
+- Either way, an admin can manage any partition's members (list, add, remove, change roles), so a partition no owner can reach is never stuck. That opens nothing else: without `SUPER_ADMIN_MODE`, reading the partition still takes a membership. `GET /partition/?include_non_member=true` lists, for an admin, the partitions they aren't a member of too, without a `role`.
 
 ---
 

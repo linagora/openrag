@@ -349,3 +349,31 @@ async def test_file_detail_does_not_mask_catalog_errors_with_empty_tags(async_cl
     async with async_client_factory(app) as client:
         with pytest.raises(NotFoundError):
             await client.get("/partition/legal/file/file-1")
+
+
+@pytest.mark.asyncio
+async def test_admin_lists_non_member_partitions_only_when_asked(async_client_factory):
+    """#287: an admin finds the partitions whose members they manage; the default list is unchanged."""
+    summaries = {n: _summary(n) for n in ("legal", "hr")}
+    principal = [{"partition": "legal", "role": "owner"}]
+    app = _build_app(_FakeService(summaries), principal, is_admin=True)
+    async with async_client_factory(app) as client:
+        default = await client.get("/partition/")
+        widened = await client.get("/partition/", params={"include_non_member": "true"})
+
+    assert [r["partition"] for r in default.json()["partitions"]] == ["legal"]
+    by_name = {r["partition"]: r for r in widened.json()["partitions"]}
+    assert set(by_name) == {"legal", "hr"}
+    assert by_name["legal"]["role"] == "owner"
+    assert "role" not in by_name["hr"]
+
+
+@pytest.mark.asyncio
+async def test_include_non_member_is_ignored_for_a_regular_user(async_client_factory):
+    summaries = {n: _summary(n) for n in ("legal", "secret")}
+    principal = [{"partition": "legal", "role": "owner"}]
+    app = _build_app(_FakeService(summaries), principal)
+    async with async_client_factory(app) as client:
+        resp = await client.get("/partition/", params={"include_non_member": "true"})
+
+    assert [r["partition"] for r in resp.json()["partitions"]] == ["legal"]
