@@ -3409,3 +3409,33 @@ async def test_a_catalog_write_that_raises_after_a_possible_commit_keeps_a_queue
     assert bool(pipeline.vector_store.deleted_filters) is cleaned
     if queue:
         assert announced == [True, None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("queue", "replace", "recorded"),
+    [(True, False, ["ws-1", "ws-2"]), (False, False, None), (True, True, None)],
+    ids=["queue-insert", "ray", "queue-replace"],
+)
+async def test_a_queue_insert_records_the_workspaces_its_attachment_is_for(queue, replace, recorded) -> None:
+    """#1645: the queue's commit records the workspaces its attachment is for, so a later attempt finishes it rather
+    than replays it. The Ray path has no later attempt, and a replace attaches nothing."""
+    from services.workers.indexer_actor import _write_catalog_record
+
+    docs = FakeDocumentRepo()
+    token = {"fence_holder_id": "job-1", "queue_attempt": 1, "queue_owner": "worker-a"} if queue else {}
+
+    assert await _write_catalog_record(
+        doc_repo=docs,
+        metadata={"file_id": "f1"},
+        task_id="job-1",
+        partition="p",
+        user=None,
+        replace=replace,
+        indexation_config=None,
+        workspace_ids=["ws-1", "ws-2"],
+        **token,
+    )
+
+    [call] = docs.update_calls if replace else docs.add_calls
+    assert call.get("queue_workspace_ids") == recorded

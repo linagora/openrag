@@ -128,7 +128,12 @@ async def _require_file_fence(conn: asyncpg.Connection, partition: str, file_id:
 
 
 async def _require_queue_attempt_after_commit(
-    conn: asyncpg.Connection, partition: str, file_id: str, queue_attempt: tuple[str, int, str] | None
+    conn: asyncpg.Connection,
+    partition: str,
+    file_id: str,
+    queue_attempt: tuple[str, int, str] | None,
+    *,
+    for_update: bool = False,
 ) -> None:
     """For a queue attempt's write that follows its commit (the workspace attachment and the file's ownership).
 
@@ -148,7 +153,9 @@ async def _require_queue_attempt_after_commit(
     job_id, attempt, owner = queue_attempt
     await _require_file_fence(conn, partition, file_id, job_id)
     await lock_job_users_on(conn, job_id)
-    await _require_live_queue_attempt(conn, partition, file_id, job_id, attempt, owner, after_commit=True)
+    await _require_live_queue_attempt(
+        conn, partition, file_id, job_id, attempt, owner, after_commit=True, for_update=for_update
+    )
 
 
 async def _require_live_queue_attempt(
@@ -160,6 +167,7 @@ async def _require_live_queue_attempt(
     owner: str,
     *,
     after_commit: bool = False,
+    for_update: bool = False,
 ) -> None:
     """Refuse a queue attempt's catalog write unless it is still the live one.
 
@@ -174,14 +182,18 @@ async def _require_live_queue_attempt(
     The cancel check is what makes "cancel before commit wins" exact.
     ``after_commit`` leaves it out, for a write that follows the commit (the
     workspace attachment): a cancel after the commit is a no-op.
+    ``for_update`` takes the row ``FOR NO KEY UPDATE`` instead, for a write
+    that then updates it: two of them holding it ``FOR SHARE`` would deadlock
+    on that update.
     Locked after the fence, as every queue write does.
     """
+    lock = "FOR NO KEY UPDATE" if for_update else "FOR SHARE"
     live = await conn.fetchval(
-        """
+        f"""
         SELECT 1 FROM jobs
          WHERE id = $1 AND attempt = $2 AND lease_owner = $3
            AND status = 'SERIALIZING' AND ($4::boolean OR NOT cancel_requested)
-           FOR SHARE
+           {lock}
         """,
         job_id,
         attempt,
@@ -190,6 +202,36 @@ async def _require_live_queue_attempt(
     )
     if not live:
         raise FileFenceLostError(file_id, partition)
+
+
+async def _record_workspace_attachment(
+    conn: asyncpg.Connection, job_id: str, partition: str, workspace_ids: Sequence[str] | None
+) -> None:
+    """Record the workspaces a queue commit's attachment is for, by the rows they name now (#1645).
+
+    Each requested id gets ``{"pk": <workspaces.id or null>, "done": false}``.
+    The attachment inserts into that row, not into whatever row has the id
+    later, and marks it done as it inserts, so a later attempt of the job
+    attaches only what isn't done: a link removed since stays removed, and a
+    workspace recreated with the same id doesn't get the file.
+    """
+    if not workspace_ids:
+        return
+    await conn.execute(
+        """
+        UPDATE jobs
+           SET workspace_attachment = (
+               SELECT jsonb_object_agg(requested.workspace_id, jsonb_build_object('pk', w.id, 'done', false))
+                 FROM unnest($3::text[]) AS requested(workspace_id)
+                 LEFT JOIN workspaces w
+                   ON w.partition_name = $2 AND w.workspace_id = requested.workspace_id
+           )
+         WHERE id = $1
+        """,
+        job_id,
+        partition,
+        list(dict.fromkeys(workspace_ids)),
+    )
 
 
 async def _record_degraded_stages(conn: asyncpg.Connection, job_id: str, file_metadata: dict | None) -> None:
@@ -904,6 +946,7 @@ class PgDocumentRepository(DocumentRepository):
         fence_holder_id: str | None = None,
         queue_attempt: int | None = None,
         queue_owner: str | None = None,
+        queue_workspace_ids: Sequence[str] | None = None,
     ) -> bool:
         """TODO(phase-9): remove. Mirror of legacy ``add_file_to_partition``.
 
@@ -915,6 +958,10 @@ class PgDocumentRepository(DocumentRepository):
         ``users.file_count`` is not bumped twice. With no such reservation
         (none was taken, or it was already released) the count is bumped here
         instead, so it keeps matching the files either way.
+
+        ``queue_workspace_ids`` (a queue insert): the workspaces the job's
+        attachment is for, recorded on the job in this transaction by the rows
+        they name now (``jobs.workspace_attachment``, #1645).
 
         ``recheck_quota_if_slot_gone`` is for a caller that passes an id only
         when it really took a slot (a copy). If that slot is gone (the orphan
@@ -1086,6 +1133,7 @@ class PgDocumentRepository(DocumentRepository):
                         )
                 if queued:
                     await _record_degraded_stages(conn, fence_holder_id, file_metadata)
+                    await _record_workspace_attachment(conn, fence_holder_id, partition, queue_workspace_ids)
                 return True
 
     async def get_indexed_by_job(self, file_id: str, partition: str) -> str | None:
