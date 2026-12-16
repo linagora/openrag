@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
+from core.models.catalog import FileFenceKind
 from core.utils.exceptions import ConflictError, VDBUnavailableError, indexing_worker_may_be_running
 from core.utils.failure_kind import classify_failure
 from cryptography.fernet import Fernet
@@ -76,6 +77,21 @@ async def test_worker_receives_snapshot_and_encrypted_callback(queue, postgres_s
     ) == {"one": True}
 
 
+@pytest.mark.parametrize("replace", [False, True], ids=["another-users-slot", "replacement-with-own-slot"])
+async def test_admission_rejects_an_incompatible_reservation(queue, postgres_store, replace):
+    dispatcher, user, _ = queue
+    owner = user if replace else await _create_user(postgres_store, file_quota=5)
+    await postgres_store.user_repo.try_reserve_file_slot(owner, "one", default_quota=5)
+
+    with pytest.raises(ConflictError) as err:
+        await submit(queue, replace=replace)
+
+    assert err.value.code == "INDEXING_JOB_ID_CONFLICT"
+    assert await dispatcher.get_task_state("one") is None
+    assert await _reservations(postgres_store, owner) == 1
+    assert await postgres_store.file_fence_repo.get(partition=PARTITION, file_id="file") is None
+
+
 async def test_conflicting_replace_rolls_back_supersession_and_claim(queue, postgres_store):
     dispatcher, user, _ = queue
     await submit(queue, digest="old")
@@ -126,6 +142,31 @@ async def test_delete_stops_waiting_replace_and_releases_fence(queue, postgres_s
     assert vectors.delete_by_filter.await_count == 2
     await dispatcher.delete_file("file", "missing")
     assert vectors.delete_by_filter.await_count == 2
+
+
+@pytest.mark.parametrize("kind", [FileFenceKind.DELETE, FileFenceKind.METADATA])
+async def test_delete_skips_a_new_partitions_fence(queue, postgres_store, monkeypatch, kind):
+    dispatcher, _, vectors = queue
+    cancel = postgres_store.job_repo.cancel_file_jobs
+    fences = postgres_store.file_fence_repo
+
+    async def recreate_after_cancel(partition, file_id, *, delete_holder_id):
+        assert await cancel(partition, file_id, delete_holder_id=delete_holder_id) == 0
+        await postgres_store.partition_repo.create_partition(partition)
+        # Match one half of the ownership check at a time.
+        await fences.acquire(
+            partition=partition,
+            file_id=file_id,
+            kind=kind,
+            ttl_seconds=60,
+            holder_id="other-delete" if kind == FileFenceKind.DELETE else delete_holder_id,
+        )
+        return 0
+
+    monkeypatch.setattr(postgres_store.job_repo, "cancel_file_jobs", recreate_after_cancel)
+    await dispatcher.delete_file("file", "recreated")
+    vectors.delete_by_filter.assert_not_awaited()
+    assert await fences.get_live(partition="recreated", file_id="file") is not None
 
 
 async def test_copy_and_metadata_share_storage_fences(queue, postgres_store):

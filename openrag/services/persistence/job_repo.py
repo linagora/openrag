@@ -58,6 +58,7 @@ from cryptography.fernet import InvalidToken
 from services.persistence.file_fence_repo import PgFileFenceRepository
 from services.persistence.queue_callback import queue_callback_cipher
 from services.persistence.queue_cancel import cancel_queue_jobs_on, lock_file_for_delete_on, lock_job_users_on
+from services.persistence.queue_locks import lock_enqueue_on
 from services.persistence.user_repo import PgUserRepository, SlotReleaseBusyError
 
 _COLUMNS = (
@@ -239,7 +240,7 @@ class PgJobRepository(JobRepository):
         async with self.pool.acquire() as conn, conn.transaction(isolation="read_committed"):
             # Serialize retries for this job ID, including unlimited users for
             # whom quota admission doesn't take a users-row lock.
-            await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"indexing-enqueue:{job.id}")
+            await lock_enqueue_on(conn, job.id)
             row = await conn.fetchrow(
                 f"""
                 SELECT {_COLUMNS}, payload,

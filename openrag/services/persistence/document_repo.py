@@ -48,6 +48,7 @@ from core.utils.logging import get_logger
 from core.utils.object_keys import absolute_source
 from services.persistence.file_count import decrement_file_counts
 from services.persistence.queue_cancel import cancel_queue_jobs_on, lock_file_for_delete_on, lock_job_users_on
+from services.persistence.queue_locks import lock_enqueue_on
 from services.persistence.schema import KEYLESS_RELATIVE_SOURCE
 
 if TYPE_CHECKING:
@@ -827,9 +828,7 @@ class PgDocumentRepository(DocumentRepository):
                     # Wait for an uncertain COMMIT before undoing admission.
                     # A retry may also have accepted this same job meanwhile.
                     job_id = claim_token.removeprefix(QUEUE_CONTENT_CLAIM_TOKEN_PREFIX)
-                    await conn.execute(
-                        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"indexing-enqueue:{job_id}"
-                    )
+                    await lock_enqueue_on(conn, job_id)
                     if await conn.fetchval(
                         """
                         SELECT 1 FROM jobs WHERE id = $1 AND partition = $2 AND file_id = $3

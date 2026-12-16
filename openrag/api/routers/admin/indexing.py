@@ -624,6 +624,9 @@ Returns task status information including:
 - `task_id`: The task identifier
 - `task_state`: Current state (QUEUED, RUNNING, SUCCESS, FAILED)
 - `details`: Additional task details
+  - For a queued job waiting to retry a dependency, `error_code` is `dependency_unavailable`
+    and `first_failed_at` is the ISO 8601 timestamp of the first failure.
+    Both fields are `null` for other queue jobs and absent for Ray tasks.
 - `error_url`: URL to get error details (if task failed)
 """,
 )
