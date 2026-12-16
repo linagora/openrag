@@ -41,3 +41,12 @@ def test_extract_in_another_partition_answers_like_a_missing_chunk():
     missing = _get(None, ["p1"])
     assert denied.status_code == 404
     assert denied.json() == missing.json()
+
+
+def test_extract_does_not_show_where_the_file_is_stored():
+    chunk = {
+        "page_content": "text",
+        "metadata": {"partition": "p1", "object_key": "legacy/a.pdf", "source": "/d/a.pdf"},
+    }
+    r = _get(chunk, ["p1"])
+    assert r.json()["metadata"] == {"partition": "p1", "source": "/d/a.pdf"}

@@ -114,7 +114,7 @@ class OpenAIChatCompletionRequest(BaseModel):
     # is known, so a default_factory could only ever read the *default*
     # endpoint's budget — capping a partition whose own chat_llm endpoint allows
     # more. The router fills it from the resolved endpoint via
-    # ``_apply_default_max_tokens`` once the partition is known.
+    # ``api.dependencies.token_budget.apply_default_max_tokens`` once the partition is known.
     max_tokens: int | None = Field(None, ge=1)
     logprobs: bool | None = Field(False)
     top_logprobs: int | None = Field(None)
@@ -217,7 +217,11 @@ class OpenAIChatCompletionRequest(BaseModel):
         if threshold is not None:
             if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
                 raise ValueError("retrieval_similarity_threshold must be a number")
-            if not math.isfinite(float(threshold)) or not 0 <= float(threshold) <= 1:
+            try:
+                value = float(threshold)
+            except OverflowError:  # an integer too large for a float
+                value = math.inf
+            if not math.isfinite(value) or not 0 <= value <= 1:
                 raise ValueError("retrieval_similarity_threshold must be between 0 and 1")
 
         top_k = metadata.get("retrieval_top_k")
@@ -278,7 +282,7 @@ class OpenAICompletionRequest(BaseModel):
     # is known, so a default_factory could only ever read the *default*
     # endpoint's budget — capping a partition whose own chat_llm endpoint allows
     # more. The router fills it from the resolved endpoint via
-    # ``_apply_default_max_tokens`` once the partition is known.
+    # ``api.dependencies.token_budget.apply_default_max_tokens`` once the partition is known.
     max_tokens: int | None = Field(None, ge=1)
     # Counted in the output budget like max_tokens: vLLM prefers it when both are set.
     max_completion_tokens: int | None = Field(None, ge=1)

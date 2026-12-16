@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from core.utils.exceptions import (
+    ChunkTimeoutError,
     DocumentNotFoundError,
     EmbeddingConnectionError,
     EmbeddingTimeoutError,
@@ -25,6 +26,7 @@ from core.utils.exceptions import (
     InferenceConnectionError,
     InferenceTimeoutError,
     NoIndexableContentError,
+    ObjectNotFoundError,
     OpenRAGError,
     ParseTimeoutError,
     PartitionNotFoundError,
@@ -41,8 +43,12 @@ from core.utils.exceptions import (
 RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
 
 #: ``dependency``: a service the job needs is down or refusing work.
-#: ``retryable``: transient, but not a known outage. ``fatal``: the rest.
-FailureKind = Literal["dependency", "retryable", "fatal"]
+#: ``retryable``: transient, but not a known outage. ``contended``: a
+#: whole-file deadline, which counts the time the file waited for slots: the
+#: load may be the cause, not the file (P6); the queue runs it again alone once,
+#: and the Ray path, which never runs a file alone, reports it like ``fatal``.
+#: ``fatal``: the rest.
+FailureKind = Literal["dependency", "retryable", "contended", "fatal"]
 
 # Public API: the callback carries these. The list only grows; a code is never
 # renamed or reused (IDX_03B_SPEC, "Error codes and the callback").
@@ -54,6 +60,13 @@ VALIDATION = "validation"
 QUOTA_EXCEEDED = "quota_exceeded"
 NOT_FOUND = "not_found"
 UNEXPECTED = "unexpected"
+# Set by the queue itself, never by an exception (IDX_03B_SPEC section 6):
+# ``poison`` when charged failures reach ``max_attempts``; the cancel codes stay
+# on the row (a cancelled job sends no callback).
+POISON = "poison"
+CANCELLED = "cancelled"
+SUPERSEDED = "superseded"
+DELETED = "deleted"
 
 _DEPENDENCY_ERRORS: tuple[type[BaseException], ...] = (
     ServiceUnavailableError,  # CircuitBreakerOpenError included
@@ -120,18 +133,41 @@ def classify_failure(exc: BaseException) -> Failure:
     return _UNEXPECTED
 
 
+# Codes a resend of the same request can heal without anyone acting: the
+# client callback's ``retryable`` for a job settled under that code.
+_RETRYABLE_CODES = frozenset({DEPENDENCY_UNAVAILABLE, "transient", "interrupted"})
+
+
+def failure_for_code(error_code: str) -> Failure:
+    """The callback's view of a job settled ``FAILED`` with ``error_code``.
+
+    The queue stores the code, not the kind; a callback sent after the settle
+    (the sweeper's poison, a sender that reads the row back) rebuilds its
+    ``retryable`` from it. ``poison`` is not retryable: the file failed
+    ``max_attempts`` times on its own.
+    """
+    if error_code == DEPENDENCY_UNAVAILABLE:
+        return _DEPENDENCY
+    return Failure("fatal", error_code, retryable=error_code in _RETRYABLE_CODES)
+
+
 def _classify_one(error: BaseException) -> Failure | None:
     if isinstance(error, MemoryError):
         return Failure("fatal", PARSE_MEMORY_LIMIT, retryable=False)
-    if isinstance(error, ParseTimeoutError):
+    if isinstance(error, ChunkTimeoutError):
         return Failure("fatal", PARSE_TIMEOUT, retryable=False)
+    if isinstance(error, ParseTimeoutError):
+        # Public answer unchanged (parse_timeout, not retryable); only the
+        # queue reads the kind, and settles a solo run's timeout as fatal.
+        return Failure("contended", PARSE_TIMEOUT, retryable=False)
     if isinstance(error, NoIndexableContentError):
         return Failure("fatal", NO_INDEXABLE_CONTENT, retryable=False)
     if isinstance(error, QuotaExceededError):
         return Failure("fatal", QUOTA_EXCEEDED, retryable=False)
     if isinstance(error, ValidationError):  # ContextWindowExceededError included
         return Failure("fatal", VALIDATION, retryable=False)
-    if isinstance(error, (DocumentNotFoundError, PartitionNotFoundError)):
+    if isinstance(error, (DocumentNotFoundError, PartitionNotFoundError, ObjectNotFoundError)):
+        # A task whose upload is gone: deleted with its file meanwhile.
         return Failure("fatal", NOT_FOUND, retryable=False)
     if isinstance(error, (FileFenceLostError, WorkerUnavailableError)):
         # A dead worker may have been killed by this very file; the Ray path

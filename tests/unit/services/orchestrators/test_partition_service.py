@@ -897,10 +897,10 @@ class RecordingCleaner:
         self.release = release
         self.deleted: list[list[str]] = []
 
-    async def sources_in_partition(self, partition, list_sources=None):
+    async def originals_in_partition(self, partition, list_originals=None):
         self.events.append("sources")
-        if list_sources is not None:
-            return await list_sources(partition)
+        if list_originals is not None:
+            return await list_originals(partition)
         return list(self.sources)
 
     async def delete_unreferenced(self, sources):
@@ -950,7 +950,7 @@ async def test_delete_partition_reads_its_originals_on_the_lock_connection():
         def __init__(self):
             self.listed: list[str] = []
 
-        async def list_partition_sources(self, name):
+        async def list_partition_originals(self, name):
             self.listed.append(name)
             return ["/data/held.pdf"]
 

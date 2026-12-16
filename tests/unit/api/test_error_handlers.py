@@ -392,6 +392,9 @@ def test_the_exception_keeps_the_providers_status() -> None:
         # The caller's own endpoint refused the call, including its own key (401 -> 400).
         (InferenceError("LLM error (404)", status_code=404, caller_shaped=True), 404, "INFO"),
         (InferenceError("LLM error (401)", status_code=401, caller_shaped=True), 400, "INFO"),
+        # The caller's own endpoint failed: theirs too, so no ERROR they could raise at will.
+        (InferenceError("LLM error (503)", status_code=503, caller_shaped=True), 503, "INFO"),
+        (InferenceTimeoutError("LLM timed out", caller_shaped=True), 504, "INFO"),
         # A provider refused OpenRag's call: its 4xx is passed through.
         (InferenceError("LLM error (404): no such model", status_code=404), 404, "WARNING"),
         (InferenceError("LLM error (400): context length", status_code=400), 400, "WARNING"),

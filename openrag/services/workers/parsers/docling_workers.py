@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from pathlib import Path
 from typing import Any
@@ -25,21 +25,11 @@ from core.indexing.parsers.document_parser import BasePooledParser
 from core.indexing.parsers.progress import report_parser_substage
 from core.indexing.pdf_integrity import pdfium_page_count
 from core.indexing.pdf_page_cap import pdf_page_cap
-from core.models.document import Document, DocumentType, ImageBlock, ProcessedDocument, TextBlock
+from core.models.document import Document, DocumentType, ImageBlock, PooledFile, ProcessedDocument, TextBlock
 from core.utils.exceptions import InvalidDocumentError
 from core.utils.logging import get_logger
-from docling.backend.pypdfium2_backend import PyPdfiumDocumentBackend
-from docling.datamodel.base_models import InputFormat
 from docling.datamodel.document import ConversionResult
-from docling.datamodel.pipeline_options import (
-    AcceleratorDevice,
-    AcceleratorOptions,
-    PdfPipelineOptions,
-    TableFormerMode,
-    TableStructureOptions,
-)
 from docling.datamodel.settings import DEFAULT_PAGE_RANGE
-from docling.document_converter import DocumentConverter, PdfFormatOption
 from docling_core.transforms.serializer.base import BaseDocSerializer, SerializationResult
 from docling_core.transforms.serializer.markdown import (
     MarkdownDocSerializer,
@@ -65,6 +55,9 @@ from docling_core.types.doc.document import (
 from pydantic import PrivateAttr
 
 from ..ray_utils import call_ray_actor_with_timeout, find_cause, retry_with_backoff
+from .docling_runtime import DoclingDocumentTimeout, build_converter, convert_within_bound
+from .pdf_conversion import DoclingConversion, DoclingResult
+from .pooled_input import local_path, pool_actor_name
 
 logger = get_logger()
 
@@ -322,33 +315,26 @@ def _page_markdown(
 @ray.remote
 class DoclingWorker:
     def __init__(self):
-        img_scale = 2
-        pipeline_options = PdfPipelineOptions(
-            do_ocr=True,
-            do_table_structure=True,
-            generate_picture_images=True,
-            images_scale=img_scale,
-        )
-        pipeline_options.table_structure_options = TableStructureOptions(
-            do_cell_matching=True, mode=TableFormerMode.ACCURATE
-        )
-        pipeline_options.accelerator_options = AcceleratorOptions(device=AcceleratorDevice.AUTO)
-        self.converter = DocumentConverter(
-            format_options={
-                InputFormat.PDF: PdfFormatOption(pipeline_options=pipeline_options, backend=PyPdfiumDocumentBackend)
-            }
-        )
+        self.document_timeout = load_config().loader.docling_document_timeout
+        self.converter = build_converter(self.document_timeout)
 
-    async def convert(self, file_path: str, page_range: tuple[int, int] | None = None) -> ConversionResult:
+    async def convert(self, file: PooledFile | str, page_range: tuple[int, int] | None = None) -> ConversionResult:
         """Convert the PDF, only pages ``page_range`` (1-based, inclusive) when given.
 
-        ``page_range`` is optional so a pool from the previous release, which
-        does not pass it, can still call a worker it created.
+        Read from the store on this actor's node, from the upload's key when
+        ``file`` carries one.
         """
-        with torch.no_grad():
-            return await asyncio.to_thread(
-                self.converter.convert, str(file_path), page_range=page_range or DEFAULT_PAGE_RANGE
-            )
+        async with local_path(file) as file_path:
+            with torch.no_grad():
+                return await asyncio.to_thread(
+                    convert_within_bound,
+                    self.converter,
+                    str(file_path),
+                    page_range or DEFAULT_PAGE_RANGE,
+                    self.document_timeout,
+                    # The upload's name: the local copy of its object has another.
+                    Path(file).name,
+                )
 
 
 # max_restarts mirrors MarkerPool: the detached pool supervisor must survive its
@@ -379,14 +365,16 @@ class DoclingPool:
             f"Docling pool: {self.pool_size} actors × {self.max_tasks_per_worker} slots = {total_slots} PDF concurrency"
         )
 
-    async def process_pdf(self, file_path: str) -> ConversionResult:
+    async def process_pdf(self, file_path: PooledFile | str) -> ConversionResult:
         timeout = self.config.loader.docling_timeout
         # Docling reads the PDF with pdfium: a file pdfium cannot open raises
         # ``InvalidDocumentError`` here, before a worker is taken and outside the
         # retries, since the same bytes fail the same way every time. Off the
-        # loop, which every other conversion's bookkeeping runs on.
+        # loop, which every other conversion's bookkeeping runs on. It reads this
+        # actor's own copy: the path it is handed is on the dispatcher's node.
         try:
-            total_pages = await asyncio.to_thread(pdfium_page_count, file_path)
+            async with local_path(file_path) as local:
+                total_pages = await asyncio.to_thread(pdfium_page_count, local)
         except InvalidDocumentError:
             raise
         except Exception as exc:  # noqa: BLE001 - not the file's fault; the conversion retries it
@@ -414,25 +402,25 @@ class DoclingPool:
             finally:
                 await self._queue.put(actor)
 
-        return await retry_with_backoff(
-            attempt,
-            max_retries=self.config.loader.docling_max_task_retry,
-            base_delay=self.config.loader.docling_retry_base_delay,
-            task_description=description,
-        )
+        try:
+            return await retry_with_backoff(
+                attempt,
+                max_retries=self.config.loader.docling_max_task_retry,
+                base_delay=self.config.loader.docling_retry_base_delay,
+                task_description=description,
+                no_retry=(DoclingDocumentTimeout,),
+            )
+        except TimeoutError as exc:
+            # Raised as itself: Ray pickles the error without its ``__cause__``,
+            # so under its wrapper the loader could not tell it from another timeout.
+            stopped = find_cause(exc, DoclingDocumentTimeout)
+            if stopped is None:
+                raise
+            raise DoclingDocumentTimeout(stopped.message) from exc
 
 
-class DoclingLoader(BasePooledParser):
-    """``BasePooledParser`` facade over the Docling Ray pool.
-
-    Materialises ``Document.raw_bytes`` to a temporary file, dispatches to the
-    named ``DoclingPool`` actor, and converts the ``ConversionResult`` into a
-    ``ProcessedDocument`` with one ``TextBlock`` per page and one ``ImageBlock``
-    per picture.  Image captioning is left to the downstream caption stage:
-    each picture is printed in its page's text as the ref of its block, and
-    each block keeps its picture's page (``prov[0].page_no``), so the stage can
-    land every caption where the figure was.
-    """
+class RayDoclingConversion:
+    """``DoclingConversion`` through the named ``DoclingPool`` Ray actor."""
 
     def __init__(self) -> None:
         self.config = load_config()
@@ -440,8 +428,8 @@ class DoclingLoader(BasePooledParser):
     def _pool(self) -> DoclingPool:
         """Look up the named ``DoclingPool`` actor; call once per dispatch.
 
-        Never cached: this loader lives as long as its indexer worker, and
-        ``POST /actors/DoclingPool/restart`` replaces the pool with a new actor,
+        Never cached: this conversion lives as long as its indexer worker, and
+        ``POST /actors/DoclingPool-v2/restart`` replaces the pool with a new actor,
         so a cached handle would keep dispatching to the killed one. Store the
         result before calling a method on it: Ray's ``ActorMethod`` holds its
         handle weakly, so ``self._pool().process_pdf.remote()`` raises
@@ -452,7 +440,61 @@ class DoclingLoader(BasePooledParser):
         # select docling even when the global default is marker (see #569/#575).
         from services.workers.bootstrap import get_or_create_actor
 
-        return get_or_create_actor("DoclingPool", DoclingPool, lifetime="detached")
+        return get_or_create_actor(pool_actor_name("DoclingPool"), DoclingPool, lifetime="detached")
+
+    async def convert(self, file_path: PooledFile | str) -> list[ConversionResult]:
+        pool = self._pool()
+        try:
+            # The pool converts the file in one piece: one chunk.
+            result = await call_ray_actor_with_timeout(
+                pool.process_pdf.remote(file_path),
+                timeout=self.config.loader.docling_timeout,
+                # The name, not the path: this ends up in the task's error.
+                task_description=f"DoclingLoader PDF loading ({Path(file_path).name})",
+            )
+        except Exception as exc:
+            # The pool found the file unreadable, or Docling stopped at its bound:
+            # raise that error, not the Ray wrapper around it (see
+            # ``RayMarkerConversion.convert``).
+            invalid = find_cause(exc, InvalidDocumentError)
+            if invalid is not None:
+                raise InvalidDocumentError(invalid.message, code=invalid.code) from exc
+            stopped = find_cause(exc, DoclingDocumentTimeout)
+            if stopped is not None:
+                raise DoclingDocumentTimeout(stopped.message) from exc
+            raise
+        return [result]
+
+
+def _out_of_memory_message(limit_mb: int) -> str:
+    if limit_mb > 0:
+        # The setting, not a ceiling known to apply: a child refuses one at or
+        # below its baseline and lowers one above a limit it inherited.
+        return (
+            f"Docling ran out of memory parsing this PDF. DOCLING_PARSE_MEMORY_LIMIT_MB is {limit_mb} MiB; "
+            "if the child ran under it, raising it may let this file index."
+        )
+    return "Docling ran out of memory parsing this PDF."
+
+
+class DoclingLoader(BasePooledParser):
+    """``BasePooledParser`` facade over a Docling conversion.
+
+    Materialises ``Document.raw_bytes`` to a temporary file, hands it to its
+    ``DoclingConversion`` (the Ray pool, ``RayDoclingConversion``, or the local
+    engine, ``local_docling_engine``), and converts
+    the results of its page chunks into a ``ProcessedDocument`` with one
+    ``TextBlock`` per page and one ``ImageBlock`` per picture.  Image captioning
+    is left to the downstream caption stage: each picture is printed in its
+    page's text as the ref of its block, and each block keeps its picture's page
+    (``prov[0].page_no``), so the stage can land every caption where the figure
+    was.
+    """
+
+    def __init__(self, conversion: DoclingConversion, *, memory_limit_mb: int) -> None:
+        self._conversion = conversion
+        # DOCLING_PARSE_MEMORY_LIMIT_MB of the configuration the conversion was built with.
+        self._memory_limit_mb = memory_limit_mb
 
     def supported_types(self) -> list[str]:
         return [DocumentType.PDF.value]
@@ -466,7 +508,7 @@ class DoclingLoader(BasePooledParser):
 
         report_parser_substage("parse.convert", "Converting PDF with Docling")
         async with document.as_temporary_file() as path:
-            result: ConversionResult = await self._dispatch(str(path))
+            chunks = await self._dispatch(document.pooled_file(path))
 
         # Exporting each page re-walks the whole document: it can take minutes of
         # CPU on a large PDF. On the loop that starves the lease renewals of every
@@ -474,7 +516,7 @@ class DoclingLoader(BasePooledParser):
         # A timeout or cancel cannot interrupt the thread; the event tells it to stop.
         cancelled = threading.Event()
         try:
-            text_blocks, image_blocks = await asyncio.to_thread(self._postprocess, result, cancelled)
+            text_blocks, image_blocks = await asyncio.to_thread(self._postprocess, chunks, cancelled)
         except asyncio.CancelledError:
             cancelled.set()
             raise
@@ -484,36 +526,51 @@ class DoclingLoader(BasePooledParser):
             text_blocks=text_blocks,
             images=image_blocks,
             metadata=dict(document.metadata),
-            page_count=len(result.pages),
+            page_count=sum(len(chunk.pages) for chunk in chunks),
         )
 
     def _postprocess(
-        self, result: ConversionResult, cancelled: threading.Event
+        self, chunks: Sequence[DoclingResult], cancelled: threading.Event
     ) -> tuple[list[TextBlock], list[ImageBlock]]:
-        """Build the text and image blocks off the loop.
+        """Build the text and image blocks off the loop, chunk by chunk, in page order.
 
-        The image blocks are built first: the page text prints each picture as
-        the ref of its block, looked up by the picture's ``self_ref``.
+        A chunk's image blocks are built first: the page text prints each
+        picture as the ref of its block, looked up by the picture's ``self_ref``.
+        Each chunk's document numbers its pictures from 0, so a ``self_ref`` is
+        looked up within its own chunk, while the refs' numbers run on across
+        chunks: no two blocks share one.
 
         ``cancelled`` is checked before each page and each picture: once set,
         the caller has gone and the result is discarded, so the work stops early.
         """
-        blocks: list[ImageBlock] = []
-        refs: dict[str, str] = {}
-        page_refs: dict[int, list[str]] = {}
-        for idx, picture in enumerate(result.document.pictures):
+        text_blocks: list[TextBlock] = []
+        image_blocks: list[ImageBlock] = []
+        first_picture = 0
+        pages_done = 0
+        total_pages = sum(len(chunk.document.pages) for chunk in chunks)
+        for chunk in chunks:
             if cancelled.is_set():
                 break
-            # Docling indexes pages from 1, like OpenRAG's TextBlock/Marker blocks.
-            page_no = picture.prov[0].page_no if picture.prov else None
-            block = self._build_image_block(picture, idx, page_no)
-            if block is not None:
-                ref = block.metadata["markdown_ref"]
-                refs[picture.self_ref] = ref
-                if page_no is not None:
-                    page_refs.setdefault(page_no, []).append(ref)
-                blocks.append(block)
-        return self._build_text_blocks(result, refs, page_refs, cancelled), blocks
+            refs: dict[str, str] = {}
+            page_refs: dict[int, list[str]] = {}
+            for idx, picture in enumerate(chunk.document.pictures, start=first_picture):
+                if cancelled.is_set():
+                    break
+                # Docling indexes pages from 1, like OpenRAG's TextBlock/Marker blocks.
+                page_no = picture.prov[0].page_no if picture.prov else None
+                block = self._build_image_block(picture, idx, page_no)
+                if block is not None:
+                    ref = block.metadata["markdown_ref"]
+                    refs[picture.self_ref] = ref
+                    if page_no is not None:
+                        page_refs.setdefault(page_no, []).append(ref)
+                    image_blocks.append(block)
+            first_picture += len(chunk.document.pictures)
+            text_blocks.extend(
+                self._build_text_blocks(chunk, refs, page_refs, cancelled, progress=(pages_done, total_pages))
+            )
+            pages_done += len(chunk.document.pages)
+        return text_blocks, image_blocks
 
     @staticmethod
     def _build_image_block(picture: Any, idx: int, page_no: int | None) -> ImageBlock | None:
@@ -544,28 +601,21 @@ class DoclingLoader(BasePooledParser):
             metadata={"markdown_ref": f"![](docling_img_{idx})"},
         )
 
-    async def _dispatch(self, file_path: str) -> ConversionResult:
-        pool = self._pool()
+    async def _dispatch(self, file_path: PooledFile | str) -> list[DoclingResult]:
         try:
-            return await call_ray_actor_with_timeout(
-                pool.process_pdf.remote(file_path),
-                timeout=self.config.loader.docling_timeout,
-                task_description=f"DoclingLoader PDF loading ({Path(file_path).name})",
-            )
-        except Exception as exc:
-            # The pool found the file unreadable: raise that error, not the Ray
-            # wrapper around it (see ``MarkerLoader._convert_pdf``).
-            invalid = find_cause(exc, InvalidDocumentError)
-            if invalid is None:
-                raise
-            raise InvalidDocumentError(invalid.message, code=invalid.code) from exc
+            return await self._conversion.convert(file_path)
+        except MemoryError as exc:
+            # Name the memory failure up front, and the setting that decides it,
+            # so an admin can act from the jobs view.
+            raise MemoryError(_out_of_memory_message(self._memory_limit_mb)) from exc
 
     @staticmethod
     def _build_text_blocks(
-        result: ConversionResult,
+        result: DoclingResult,
         refs: Mapping[str, str] | None = None,
         page_refs: Mapping[int, list[str]] | None = None,
         cancelled: threading.Event | None = None,
+        progress: tuple[int, int] | None = None,
     ) -> list[TextBlock]:
         """One ``TextBlock`` per page, each picture printed as its ref (``refs``).
 
@@ -582,16 +632,20 @@ class DoclingLoader(BasePooledParser):
         The pages are the ones the document holds, by their own number: a page
         Docling left out leaves a gap, so counting ``result.pages`` from 1
         would export a missing page and skip the last one.
+
+        ``progress`` is (pages the earlier chunks exported, pages of the whole
+        conversion), so the progress reported runs on across chunks.
         """
         blocks: list[TextBlock] = []
         page_numbers = sorted(result.document.pages)
         n_pages = len(page_numbers)
         refs = refs or {}
         page_refs = page_refs or {}
-        if n_pages:
-            report_parser_substage("parse.text", "Extracting page text", progress=0, total=n_pages)
-        else:
+        pages_before, total = progress if progress is not None else (0, n_pages)
+        if not total:
             report_parser_substage("parse.text", "Extracting page text")
+        elif not pages_before:
+            report_parser_substage("parse.text", "Extracting page text", progress=0, total=total)
         index: _PageIndex | None = None
         for done, page_no in enumerate(page_numbers, start=1):
             if cancelled is not None and cancelled.is_set():
@@ -606,8 +660,8 @@ class DoclingLoader(BasePooledParser):
             left_out = [ref for ref in page_refs.get(page_no, ()) if ref not in text]
             text = "\n\n".join([text, *left_out]).strip()
             blocks.append(TextBlock(text=text, page_number=page_no))
-            report_parser_substage("parse.text", "Extracting page text", progress=done, total=n_pages)
+            report_parser_substage("parse.text", "Extracting page text", progress=pages_before + done, total=total)
         return blocks
 
 
-__all__ = ["DoclingLoader", "DoclingPool", "DoclingWorker"]
+__all__ = ["DoclingLoader", "DoclingPool", "DoclingWorker", "RayDoclingConversion"]

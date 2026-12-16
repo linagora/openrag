@@ -77,22 +77,28 @@ TASK_CREATED_AT_METADATA_KEY = "_openrag_job_created_at"
 TASK_FINISHED_AT_METADATA_KEY = "_openrag_job_finished_at"
 CONTENT_CLAIM_TOKEN_METADATA_KEY = "_openrag_content_claim_token"
 INDEXING_CONTENT_CLAIM_TOKEN_PREFIX = "task:"
+# A queue job's content claim names the job (IDX_03B_SPEC section 5): it lives
+# as long as the job is not terminal, and the settle releases it.
+QUEUE_CONTENT_CLAIM_TOKEN_PREFIX = "job:"
 COPY_CONTENT_CLAIM_TOKEN_PREFIX = "copy:"
 # The lease of a file fence (#1430). Short, because nothing else reliably frees
 # the fence of a holder that crashed. A lapsed lease never fails its holder by
 # itself: the catalog commit checks the holder, not the expiry.
 FILE_FENCE_TTL_SECONDS = 120.0
-# Four renewals per lease: a holder survives three missed rounds in a row.
+# Four renewals per lease. An indexing worker survives three missed rounds in a
+# row (its catalog commit is checked); a delete, a metadata update or a copy
+# stops at the third, one round before the lease ends (FileFences.run_holding).
 FILE_FENCE_RENEW_INTERVAL_SECONDS = FILE_FENCE_TTL_SECONDS / 4
 
 
 class FileFenceKind(str, Enum):
     """What holds a file's fence (#1430).
 
-    ``INDEX`` covers indexing a new file and replacing it: the holder is the
-    indexing task. ``DELETE`` is held by one delete request for as long as it
-    runs. ``METADATA`` is meant for metadata updates and copies, which don't
-    take a fence yet.
+    ``INDEX`` covers indexing a new file and replacing it, the holder being the
+    indexing task, and a copy into the file, held under the copy's claim token.
+    ``DELETE`` is held by one delete request (a file delete or a workspace
+    delete) for as long as it runs, ``METADATA`` by one metadata update. A
+    copy holds nothing on its source.
     """
 
     INDEX = "index"
@@ -170,6 +176,12 @@ class IndexationJob(BaseModel):
     available_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     priority: int = Field(default=0, ge=-32768, le=32767)
     superseded_by: str | None = None
+    failures: int = Field(default=0, ge=0)
+    first_failed_at: datetime | None = None
+    run_alone: bool = False
+    error_code: str | None = None
+    claimed_at: datetime | None = None
+    vector_removal_pending: bool = False
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime | None = None
     started_at: datetime | None = None

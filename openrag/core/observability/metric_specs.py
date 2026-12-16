@@ -216,6 +216,64 @@ INFERENCE_OUTCOME_VALUES: tuple[str, ...] = ("success", "error", "timeout", "cir
 #: Token direction.
 TOKEN_KIND_VALUES: tuple[str, ...] = ("prompt", "completion")
 
+#: The operation that met a busy file (#1430): an upload or replace, a delete,
+#: a metadata update, or a copy (into the file, or of it).
+FILE_OPERATION_VALUES: tuple[str, ...] = ("index", "delete", "metadata", "copy")
+
+#: What held the file: ``FileFenceKind``'s values, one per operation that takes a fence,
+#: and ``copy`` for a copy into the file, which holds it as an ``index`` fence.
+FILE_FENCE_HOLDER_KIND_VALUES: tuple[str, ...] = ("index", "delete", "metadata", "copy")
+
+#: The store that holds uploaded files: ``fs`` (``data_dir``) or ``s3``.
+OBJECT_STORE_VALUES: tuple[str, ...] = ("fs", "s3")
+
+#: The ``ObjectStore`` port's methods that reach the store.
+OBJECT_STORE_METHOD_VALUES: tuple[str, ...] = (
+    "put_stream",
+    "open_stream",
+    "local_copy",
+    "stat",
+    "exists",
+    "delete",
+    "delete_many",
+    "copy",
+    "presign_get",
+    "list_objects",
+)
+
+#: ``aborted``: the caller's stream raised (a client that went away, the size
+#: cap), not the store. ``invalid``: a key, range or argument the port refuses.
+#: ``unavailable``: an outage the call may get through once it is over.
+OBJECT_STORE_OUTCOME_VALUES: tuple[str, ...] = (
+    "success",
+    "not_found",
+    "invalid",
+    "aborted",
+    "unavailable",
+    "error",
+    "cancelled",
+)
+
+#: ``in``: written to the store; ``out``: read from it.
+OBJECT_STORE_DIRECTION_VALUES: tuple[str, ...] = ("in", "out")
+
+OBJECT_STORE_DURATION_BUCKETS: tuple[float, ...] = (
+    0.005,
+    0.01,
+    0.025,
+    0.05,
+    0.1,
+    0.25,
+    0.5,
+    1.0,
+    2.5,
+    5.0,
+    10.0,
+    30.0,
+    60.0,
+    120.0,
+)
+
 
 # ---------------------------------------------------------------------------
 # Tier 1 — produced in Ray workers (exported via ray.util.metrics)
@@ -376,6 +434,70 @@ LLM_TOKENS_TOTAL = MetricSpec(
 )
 
 
+#: Each refusal of an operation because another one held the file (#1430).
+#: Recorded where the refusal is decided, in the API process; with
+#: ``FILE_FENCES=ray`` nothing is recorded.
+FILE_FENCE_CONFLICTS_TOTAL = MetricSpec(
+    name="openrag_file_fence_conflicts_total",
+    description="Operations refused because another operation held the file, by operation and holder",
+    kind="counter",
+    labels=("file_operation", "holder_kind"),
+)
+
+#: A catalog write refused because its operation had lost the file's fence:
+#: most often an indexing task whose file was deleted meanwhile. Expected now
+#: and then; a steady rate means fences lapse (see the renewal failures).
+FILE_FENCE_COMMITS_REFUSED_TOTAL = MetricSpec(
+    name="openrag_file_fence_commits_refused_total",
+    description="Catalog writes refused because their operation no longer held the file's fence",
+    kind="counter",
+    labels=(),
+)
+
+#: A renewal that failed: a database error, retried at the next round, or a
+#: renewal that failed or didn't answer on the last round before the lease ends,
+#: which stops the operation. The lease outlasts three missed rounds, so a burst
+#: is harmless; a sustained rate means fences are about to lapse.
+FILE_FENCE_RENEWAL_FAILURES_TOTAL = MetricSpec(
+    name="openrag_file_fence_renewal_failures_total",
+    description="File fence renewals that failed, retried or ending the operation, by the kind of holder",
+    kind="counter",
+    labels=("holder_kind",),
+)
+
+
+#: The store of uploaded files (#1429): the API writes uploads and serves
+#: ``/static``, the indexing workers read uploads and delete originals.
+OBJECT_STORE_REQUESTS_TOTAL = MetricSpec(
+    name="openrag_object_store_requests_total",
+    description="Calls to the store of uploaded files, by method and outcome",
+    kind="counter",
+    labels=("store", "method", "outcome"),
+)
+
+OBJECT_STORE_REQUEST_DURATION_SECONDS = MetricSpec(
+    name="openrag_object_store_request_duration_seconds",
+    description="Latency of calls to the store of uploaded files: to open a read, to download a local copy",
+    kind="histogram",
+    labels=("store", "method", "outcome"),
+    buckets=OBJECT_STORE_DURATION_BUCKETS,
+)
+
+OBJECT_STORE_BYTES_TOTAL = MetricSpec(
+    name="openrag_object_store_bytes_total",
+    description="Bytes written to the store of uploaded files, and read from it: streamed, or the size of a local copy handed out",
+    kind="counter",
+    labels=("store", "direction"),
+)
+
+OBJECT_STORE_TEMP_BYTES = MetricSpec(
+    name="openrag_object_store_temp_bytes",
+    description="Bytes of finished local copies in this process's temporary directory",
+    kind="gauge",
+    labels=("store",),
+)
+
+
 #: Every spec declared above. The cardinality test walks this; the backends
 #: instantiate from it. A metric that is not here is not covered by either.
 ALL_SPECS: tuple[MetricSpec, ...] = (
@@ -395,12 +517,24 @@ ALL_SPECS: tuple[MetricSpec, ...] = (
     INFERENCE_REQUESTS_TOTAL,
     INFERENCE_DURATION_SECONDS,
     LLM_TOKENS_TOTAL,
+    FILE_FENCE_CONFLICTS_TOTAL,
+    FILE_FENCE_COMMITS_REFUSED_TOTAL,
+    FILE_FENCE_RENEWAL_FAILURES_TOTAL,
+    OBJECT_STORE_REQUESTS_TOTAL,
+    OBJECT_STORE_REQUEST_DURATION_SECONDS,
+    OBJECT_STORE_BYTES_TOTAL,
+    OBJECT_STORE_TEMP_BYTES,
 )
 
 
 __all__ = [
     "ALL_SPECS",
     "CIRCUIT_BREAKER_STATE",
+    "FILE_FENCE_COMMITS_REFUSED_TOTAL",
+    "FILE_FENCE_CONFLICTS_TOTAL",
+    "FILE_FENCE_HOLDER_KIND_VALUES",
+    "FILE_FENCE_RENEWAL_FAILURES_TOTAL",
+    "FILE_OPERATION_VALUES",
     "FORBIDDEN_LABELS",
     "INFERENCE_DURATION_SECONDS",
     "INFERENCE_OPERATION_VALUES",
@@ -420,6 +554,15 @@ __all__ = [
     "INGEST_STAGE_EVENT_WRITE_BUCKETS",
     "INGEST_STAGE_HISTORY_INCOMPLETE",
     "INGEST_STAGE_HISTORY_PENDING",
+    "OBJECT_STORE_BYTES_TOTAL",
+    "OBJECT_STORE_DIRECTION_VALUES",
+    "OBJECT_STORE_DURATION_BUCKETS",
+    "OBJECT_STORE_METHOD_VALUES",
+    "OBJECT_STORE_OUTCOME_VALUES",
+    "OBJECT_STORE_REQUESTS_TOTAL",
+    "OBJECT_STORE_REQUEST_DURATION_SECONDS",
+    "OBJECT_STORE_TEMP_BYTES",
+    "OBJECT_STORE_VALUES",
     "INGEST_STATUS_VALUES",
     "INGEST_TASKS",
     "INGEST_TASK_STATE_VALUES",

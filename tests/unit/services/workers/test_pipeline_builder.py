@@ -8,9 +8,18 @@ from core.indexing.topic_tags import TopicTagger
 from core.models.chunk import Chunk
 from core.models.document import Document, DocumentType, ImageBlock, ProcessedDocument, TextBlock
 from core.models.stage_progress import StageEventStatus, StageFailureEffect
+from core.ports.object_store import ObjectStore
 from core.prompts.vlm_prompt_builder import wrap_caption
-from core.utils.exceptions import ConfigError, InferenceError, NoIndexableContentError, PipelineError
+from core.utils import object_keys
+from core.utils.exceptions import (
+    ConfigError,
+    InferenceError,
+    NoIndexableContentError,
+    ObjectStoreError,
+    PipelineError,
+)
 from services.inference import runtime as runtime_module
+from services.storage.fs_object_store import FsObjectStore
 from services.workers.pipeline_builder import build_indexing_pipeline
 from services.workers.stage_tracker import StageTracker
 from services.workers.stages import caption as caption_module
@@ -247,18 +256,32 @@ async def test_degraded_contextualization_is_failed_in_history_then_embedding_co
     assert any(event.stage_id == "embed" and event.status is StageEventStatus.STARTED for event in events)
 
 
-def _save_markdown_pipeline(save_markdown: bool, data_dir, processed: ProcessedDocument | None = None):
+def _save_markdown_pipeline(save_markdown: bool, store, processed: ProcessedDocument | None = None):
+    """A pipeline that saves the markdown to ``store``, a store or a filesystem root."""
     if processed is None:
         processed = ProcessedDocument(
             text_blocks=[TextBlock(text="# Title"), TextBlock(text=""), TextBlock(text="body")]
         )
+    if store is not None and not isinstance(store, ObjectStore):
+        store = FsObjectStore(store)
     return build_indexing_pipeline(
         parser=FakeParser(processed),
         chunker=FakeChunker([Chunk(id="c1", text="body", partition="tenant-a")]),
         embedder=FakeEmbedder([[1.0, 0.0]]),
         vector_store=FakeVectorStore(),
         save_markdown=save_markdown,
-        data_dir=data_dir,
+        upload_store=store,
+    )
+
+
+def _stored_document(path, *, source=None) -> Document:
+    """A document read from ``path``, its upload named by ``source`` (``path`` by default)."""
+    return Document(
+        filename=path.name,
+        text="x",
+        partition="tenant-a",
+        source_path=str(path),
+        metadata={"source": str(source if source is not None else path)},
     )
 
 
@@ -266,7 +289,7 @@ def _save_markdown_pipeline(save_markdown: bool, data_dir, processed: ProcessedD
 async def test_save_markdown_writes_parsed_text_next_to_the_upload(tmp_path):
     upload = tmp_path / "report.pdf"
     upload.write_bytes(b"%PDF-1.4")
-    document = Document(filename="report.pdf", text="x", partition="tenant-a", source_path=str(upload))
+    document = _stored_document(upload)
 
     await _save_markdown_pipeline(True, tmp_path).run({"document": document, "partition": "tenant-a"})
 
@@ -275,10 +298,66 @@ async def test_save_markdown_writes_parsed_text_next_to_the_upload(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_save_markdown_stores_the_sidecar_of_the_uploads_object(memory_object_store, tmp_path):
+    # The parser read a local copy (another store downloads one): the sidecar
+    # still goes next to the upload's object, found by its source.
+    key = object_keys.original_key("tenant-a", "f1", object_keys.new_upload_id(), ".pdf")
+    await memory_object_store.put_bytes(key, b"%PDF-1.4")
+    local_copy = tmp_path / "tmpk3x9q2.pdf"
+    local_copy.write_bytes(b"%PDF-1.4")
+    document = _stored_document(local_copy, source=memory_object_store.source_for(key))
+
+    await _save_markdown_pipeline(True, memory_object_store).run({"document": document, "partition": "tenant-a"})
+
+    assert set(memory_object_store.objects) == {key, f"{key}.md"}
+    assert memory_object_store.objects[f"{key}.md"][0] == b"# Title\n\nbody"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["tmpk3x9q2.pdf"]
+
+
+@pytest.mark.asyncio
+async def test_save_markdown_stores_the_sidecar_of_the_tasks_key(memory_object_store, tmp_path):
+    # The task names its upload by key; its source may name another mount.
+    key = object_keys.original_key("tenant-a", "f1", object_keys.new_upload_id(), ".pdf")
+    await memory_object_store.put_bytes(key, b"%PDF")
+    document = _stored_document(tmp_path / "copy.pdf", source="/old/mount/x.pdf")
+    document.metadata["object_key"] = key
+
+    await _save_markdown_pipeline(True, memory_object_store).run({"document": document, "partition": "tenant-a"})
+
+    assert memory_object_store.objects[f"{key}.md"][0] == b"# Title\n\nbody"
+
+
+@pytest.mark.asyncio
+async def test_save_markdown_stores_the_sidecar_of_an_object_without_a_suffix(memory_object_store, tmp_path):
+    # An index_url download of "https://host/notes", stored as {upload_id}.
+    key = object_keys.original_key("tenant-a", "notes", object_keys.new_upload_id())
+    await memory_object_store.put_bytes(key, b"text")
+    document = _stored_document(tmp_path / "copy", source=memory_object_store.source_for(key))
+    row = {"document": document, "partition": "tenant-a"}
+
+    await _save_markdown_pipeline(True, memory_object_store).run(row)
+
+    assert row["stage"] == "stored"
+    assert memory_object_store.objects[f"{key}.md"][0] == b"# Title\n\nbody"
+
+
+@pytest.mark.asyncio
+async def test_save_markdown_skips_a_legacy_name_with_no_room_for_a_sidecar(tmp_path):
+    upload = tmp_path / ("r" * 253)
+    upload.write_text("text", encoding="utf-8")
+    row = {"document": _stored_document(upload), "partition": "tenant-a"}
+
+    await _save_markdown_pipeline(True, tmp_path).run(row)
+
+    assert row["stage"] == "stored"
+    assert [path.name for path in tmp_path.iterdir()] == [upload.name]
+
+
+@pytest.mark.asyncio
 async def test_save_markdown_does_not_overwrite_a_markdown_upload(tmp_path):
     upload = tmp_path / "notes.md"
     upload.write_text("original", encoding="utf-8")
-    document = Document(filename="notes.md", text="x", partition="tenant-a", source_path=str(upload))
+    document = _stored_document(upload)
 
     await _save_markdown_pipeline(True, tmp_path).run({"document": document, "partition": "tenant-a"})
 
@@ -286,32 +365,40 @@ async def test_save_markdown_does_not_overwrite_a_markdown_upload(tmp_path):
     assert (tmp_path / "notes.md.md").exists()
 
 
+@pytest.mark.parametrize("store", ["fs", None], ids=["off", "no-store"])
 @pytest.mark.asyncio
-async def test_save_markdown_off_writes_nothing(tmp_path):
+async def test_save_markdown_off_writes_nothing(tmp_path, store):
     upload = tmp_path / "report.pdf"
     upload.write_bytes(b"%PDF-1.4")
-    document = Document(filename="report.pdf", text="x", partition="tenant-a", source_path=str(upload))
+    document = _stored_document(upload)
+    pipeline = _save_markdown_pipeline(store is None, tmp_path if store else None)
 
-    await _save_markdown_pipeline(False, tmp_path).run({"document": document, "partition": "tenant-a"})
+    await pipeline.run({"document": document, "partition": "tenant-a"})
 
     assert sorted(p.name for p in tmp_path.iterdir()) == ["report.pdf"]
 
 
+class _FailingStore(FsObjectStore):
+    async def put_stream(self, key, stream, metadata=None):
+        raise ObjectStoreError(f"Filesystem error on {key!r}: No space left on device.")
+
+
 @pytest.mark.asyncio
 async def test_save_markdown_write_failure_does_not_fail_the_file(tmp_path):
-    missing_dir_upload = tmp_path / "gone" / "report.pdf"
-    document = Document(filename="report.pdf", text="x", partition="tenant-a", source_path=str(missing_dir_upload))
-    row = {"document": document, "partition": "tenant-a"}
+    upload = tmp_path / "report.pdf"
+    upload.write_bytes(b"%PDF-1.4")
+    row = {"document": _stored_document(upload), "partition": "tenant-a"}
 
-    await _save_markdown_pipeline(True, tmp_path).run(row)
+    await _save_markdown_pipeline(True, _FailingStore(tmp_path)).run(row)
 
     assert row["stage"] == "stored"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["report.pdf"]
 
 
 def _upload(tmp_path) -> Document:
     upload = tmp_path / "report.pdf"
     upload.write_bytes(b"%PDF-1.4")
-    return Document(filename="report.pdf", text="x", partition="tenant-a", source_path=str(upload))
+    return _stored_document(upload)
 
 
 @pytest.mark.asyncio
@@ -321,7 +408,7 @@ async def test_save_markdown_skips_a_source_path_outside_the_data_dir(tmp_path):
     temp_download = tmp_path / "tmp" / "tmpk3x9q2"
     temp_download.parent.mkdir()
     temp_download.write_bytes(b"%PDF-1.4")
-    document = Document(filename="page.pdf", text="x", partition="tenant-a", source_path=str(temp_download))
+    document = _stored_document(temp_download)
     row = {"document": document, "partition": "tenant-a"}
 
     await _save_markdown_pipeline(True, data_dir).run(row)
@@ -934,6 +1021,41 @@ async def test_pipeline_skips_embedded_image_caption_when_partition_disables_it(
     await pipeline.run(row)
 
     assert vlm.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("captioning", "with_vlm", "expected"),
+    [
+        (False, True, False),  # the preset doesn't caption
+        (True, False, False),  # nothing can caption
+        (True, True, True),
+    ],
+)
+async def test_pipeline_tells_the_parser_before_the_parse_whether_images_are_wanted(captioning, with_vlm, expected):
+    """#1533: Marker extracted, copied and held every image of a PDF even when the
+    preset doesn't caption, only for the pipeline to drop them after the parse."""
+    seen: list[bool] = []
+
+    class RecordingParser(FakeParser):
+        async def parse(self, document: Document) -> ProcessedDocument:
+            seen.append(document.extract_images)
+            return await super().parse(document)
+
+    document = Document(filename="report.pdf", content_type=DocumentType.PDF, raw_bytes=b"%PDF", partition="tenant-a")
+    processed = ProcessedDocument(document_id=document.id, text_blocks=[TextBlock(text="hello")])
+    pipeline = build_indexing_pipeline(
+        parser=RecordingParser(processed),
+        chunker=FakeChunker([Chunk(id="c1", text="hello", partition="tenant-a")]),
+        embedder=FakeEmbedder([[1.0]]),
+        vector_store=FakeVectorStore(),
+        vlm=FakeVLM() if with_vlm else None,
+        indexation_config=IndexationPipelineConfig(enable_image_captioning=captioning),
+    )
+
+    await pipeline.run({"document": document, "partition": "tenant-a", "filename": "report.pdf"})
+
+    assert seen == [expected]
 
 
 @pytest.mark.asyncio

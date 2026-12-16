@@ -70,14 +70,16 @@ class FakeDispatcher:
         return self.processed
 
 
-def _build_serializer(monkeypatch, vlm, *, vlm_semaphore: int | None, image_count: int = 20):
+def _build_serializer(
+    monkeypatch, vlm, *, vlm_semaphore: int | None, image_count: int = 20, image_captioning: bool = True
+):
     processed = ProcessedDocument(
         document_id="doc-many-images",
         text_blocks=[TextBlock(text="body")],
         images=[ImageBlock(image_bytes=b"png") for _ in range(image_count)],
     )
     cfg = SimpleNamespace(
-        loader=SimpleNamespace(image_captioning=True),
+        loader=SimpleNamespace(image_captioning=image_captioning),
         semaphore=SimpleNamespace(vlm_semaphore=vlm_semaphore),
     )
     monkeypatch.setattr(core.config, "load_config", lambda: cfg)
@@ -139,6 +141,19 @@ async def test_serialize_carries_the_files_own_path_on_the_document(monkeypatch,
 
 
 @pytest.mark.asyncio
+async def test_serialize_hands_a_parser_pool_the_key_of_the_object_it_reads(monkeypatch, tmp_path):
+    # extractText's local copy is on the API's node; a pool elsewhere reads the object.
+    path = tmp_path / "album.pdf"
+    path.write_bytes(b"x")
+    serializer, _ = _build_serializer(monkeypatch, PeakTrackingVLM(), vlm_semaphore=3)
+
+    await serializer.serialize(str(path), {"filename": "album.pdf"}, object_key="tmp/abc.pdf")
+
+    (document,) = serializer._dispatcher.calls
+    assert document.pooled_file(path).key == "tmp/abc.pdf"
+
+
+@pytest.mark.asyncio
 async def test_serialize_leaves_out_the_refs_of_images_it_did_not_caption(monkeypatch, tmp_path):
     """extractText returned ``![](docling_img_0)`` as if it were the document's text."""
     serializer, _ = _build_serializer(monkeypatch, None, vlm_semaphore=None)
@@ -153,3 +168,26 @@ async def test_serialize_leaves_out_the_refs_of_images_it_did_not_caption(monkey
     path.write_bytes(b"%PDF")
 
     assert await serializer.serialize(str(path), {}) == "before  after"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("image_captioning", "with_vlm", "expected"),
+    [(False, True, False), (True, False, False), (True, True, True)],
+)
+async def test_serialize_tells_the_parser_whether_images_are_wanted(
+    monkeypatch, tmp_path, image_captioning, with_vlm, expected
+):
+    """#1533: the extract path, too, asks no parser for images it won't caption."""
+    path = tmp_path / "report.pdf"
+    path.write_bytes(b"x")
+    serializer, _ = _build_serializer(
+        monkeypatch,
+        PeakTrackingVLM() if with_vlm else None,
+        vlm_semaphore=3,
+        image_captioning=image_captioning,
+    )
+
+    await serializer.serialize(str(path), {"filename": "report.pdf"})
+
+    assert [document.extract_images for document in serializer._dispatcher.calls] == [expected]

@@ -1,0 +1,184 @@
+"""``JobsTaskState`` reports a queue attempt on its ``jobs`` row, under the attempt's fencing token."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+from core.models.catalog import DocumentStatus
+from core.ports.task_state import TaskRef, TaskStatePort
+from core.utils.failure_kind import Failure
+from services.workers.jobs_task_state import JobsTaskState
+
+TASK = TaskRef(task_id="job-1", partition="p", file_id="f1", user_id=42, attempt=3, lease_owner="host-1-abc")
+FAILURE = Failure("fatal", "unexpected", retryable=False)
+
+
+class _Jobs:
+    """Records the job repository calls; answers what each test sets."""
+
+    def __init__(
+        self,
+        *,
+        renewed: dict[str, bool] | None = None,
+        settled: str = "settled",
+        failed: str = "failed",
+        raises: Exception | None = None,
+    ) -> None:
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self._renewed = {"job-1": False} if renewed is None else renewed
+        self._settled = settled
+        self._failed = failed
+        self._raises = raises
+
+    def _record(self, name: str, kwargs: dict[str, Any]) -> None:
+        self.calls.append((name, kwargs))
+        if self._raises is not None:
+            raise self._raises
+
+    async def heartbeat_jobs(self, **kwargs: Any) -> dict[str, bool]:
+        self._record("heartbeat_jobs", kwargs)
+        return self._renewed
+
+    async def settle_job(self, **kwargs: Any) -> str:
+        self._record("settle_job", kwargs)
+        return self._settled
+
+    async def fail_job(self, **kwargs: Any) -> str:
+        self._record("fail_job", kwargs)
+        return self._failed
+
+
+def test_it_is_a_task_state_port() -> None:
+    assert isinstance(JobsTaskState(_Jobs(), lease_seconds=90), TaskStatePort)
+
+
+@pytest.mark.asyncio
+async def test_start_renews_the_attempts_lease_and_writes_nothing_else() -> None:
+    jobs = _Jobs()
+
+    assert await JobsTaskState(jobs, lease_seconds=90).start(TASK) is True
+
+    assert jobs.calls == [
+        ("heartbeat_jobs", {"claims": [("job-1", 3)], "owner": "host-1-abc", "lease_seconds": 90}),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_start_is_false_for_an_attempt_that_lost_its_claim() -> None:
+    jobs = _Jobs(renewed={})
+
+    assert await JobsTaskState(jobs, lease_seconds=90).start(TASK) is False
+
+    assert [name for name, _ in jobs.calls] == ["heartbeat_jobs"]
+
+
+@pytest.mark.asyncio
+async def test_start_ends_a_job_cancelled_while_it_waited() -> None:
+    jobs = _Jobs(renewed={"job-1": True})
+
+    assert await JobsTaskState(jobs, lease_seconds=90).start(TASK) is False
+
+    assert jobs.calls[1] == (
+        "settle_job",
+        {"job_id": "job-1", "attempt": 3, "owner": "host-1-abc", "status": DocumentStatus.CANCELLED},
+    )
+
+
+@pytest.mark.asyncio
+async def test_start_raises_when_the_jobs_table_cannot_be_reached() -> None:
+    with pytest.raises(ConnectionError):
+        await JobsTaskState(_Jobs(raises=ConnectionError("down")), lease_seconds=90).start(TASK)
+
+
+@pytest.mark.asyncio
+async def test_complete_settles_with_the_degraded_stages() -> None:
+    jobs = _Jobs()
+
+    assert await JobsTaskState(jobs, lease_seconds=90).complete(TASK, ["captioning"]) == "completed"
+
+    assert jobs.calls == [
+        (
+            "settle_job",
+            {
+                "job_id": "job-1",
+                "attempt": 3,
+                "owner": "host-1-abc",
+                "status": DocumentStatus.COMPLETED,
+                "degraded_stages": ["captioning"],
+            },
+        )
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["stale", "committed"])
+async def test_complete_by_a_stale_attempt_sends_no_callback(outcome: str) -> None:
+    assert await JobsTaskState(_Jobs(settled=outcome), lease_seconds=90).complete(TASK, []) == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_fail_passes_the_classified_failure_with_the_token() -> None:
+    jobs = _Jobs()
+
+    await JobsTaskState(jobs, lease_seconds=90).fail(TASK, FAILURE, "Traceback ...", "RuntimeError: boom")
+
+    assert jobs.calls == [
+        (
+            "fail_job",
+            {
+                "job_id": "job-1",
+                "attempt": 3,
+                "owner": "host-1-abc",
+                "error": "Traceback ...",
+                "error_reason": "RuntimeError: boom",
+                "failure": FAILURE,
+            },
+        )
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "callback_due"),
+    [
+        ("failed", True),
+        ("poisoned", True),
+        ("budget_exhausted", True),
+        ("requeued", False),
+        ("cancelled", False),
+        ("stale", False),
+    ],
+)
+async def test_fail_has_the_callback_sent_only_when_the_job_ended(outcome: str, callback_due: bool) -> None:
+    jobs = _Jobs(failed=outcome)
+
+    assert await JobsTaskState(jobs, lease_seconds=90).fail(TASK, FAILURE, "tb", "reason") is callback_due
+
+
+@pytest.mark.asyncio
+async def test_fail_raises_when_the_outcome_is_unknown() -> None:
+    """Unlike the Ray adapter: the sweeper settles the job later and sends its callback then."""
+    with pytest.raises(ConnectionError):
+        await JobsTaskState(_Jobs(raises=ConnectionError("down")), lease_seconds=90).fail(TASK, FAILURE, "tb", "r")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "task",
+    [
+        TaskRef(task_id="job-1", partition="p"),
+        TaskRef(task_id="job-1", partition="p", attempt=3),
+        TaskRef(task_id="job-1", partition="p", lease_owner="host-1-abc"),
+    ],
+    ids=["no-token", "no-owner", "no-attempt"],
+)
+async def test_every_call_needs_the_whole_fencing_token(task: TaskRef) -> None:
+    jobs = _Jobs()
+    state = JobsTaskState(jobs, lease_seconds=90)
+
+    for call in (state.start(task), state.complete(task, []), state.fail(task, FAILURE, "tb", "r")):
+        with pytest.raises(ValueError, match="fencing token"):
+            await call
+
+    assert jobs.calls == []
