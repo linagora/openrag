@@ -530,13 +530,27 @@ class QueueWorker:
         if run.reporting:
             return
         job = run.job
+        # Its own task, waited for a bounded time: a renewal cancelled while it
+        # holds a connection would still wait for its rollback and the
+        # connection's return, so the decision can't wait for its unwinding.
+        renewal = asyncio.ensure_future(
+            self._jobs.heartbeat_jobs(
+                claims=[(job.id, job.attempt)], owner=self.owner, lease_seconds=self._lease_seconds
+            )
+        )
         try:
-            async with asyncio.timeout(LOST_CHECK_TIMEOUT_SECONDS):
-                renewed = await self._jobs.heartbeat_jobs(
-                    claims=[(job.id, job.attempt)], owner=self.owner, lease_seconds=self._lease_seconds
-                )
-        except Exception:  # noqa: BLE001 - can't tell, or not in time: the attempt is presumed lost
-            renewed = {}
+            done, _ = await asyncio.wait({renewal}, timeout=LOST_CHECK_TIMEOUT_SECONDS)
+        except asyncio.CancelledError:
+            self._abandon(renewal)
+            raise
+        if not done:
+            # Not in time: presumed lost now; the renewal is left to unwind.
+            self._abandon(renewal)
+            renewed: dict[str, bool] = {}
+        elif renewal.exception() is not None:
+            renewed = {}  # can't tell: the attempt is presumed lost
+        else:
+            renewed = renewal.result()
         if job.id in renewed:
             if renewed[job.id]:
                 self._cancel_requested(run)
