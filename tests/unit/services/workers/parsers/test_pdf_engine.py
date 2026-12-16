@@ -8,6 +8,7 @@ a GPU host.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import errno
 import functools
 import gc
@@ -382,6 +383,44 @@ async def test_a_start_whose_children_all_fail_reads_every_failure(tmp_path):
         assert not [message for message in reported if "never retrieved" in message]
     finally:
         loop.set_exception_handler(None)
+
+
+async def test_a_starts_health_is_set_when_it_ends_even_before_the_childs_callback_runs(tmp_path, monkeypatch):
+    records = tmp_path / "inits"
+    records.mkdir()
+    engine = _engine(slots=1, prepare=lambda: {"init_failures": 1, "init_record_dir": str(records)})
+    # The child's callback is held back until released, as a slow one would be,
+    # and its start has ended before the engine waits for it.
+    released = threading.Event()
+    ran = threading.Event()
+    child_started = engine._child_started
+    start_child = engine._start_child
+
+    def delayed(*args):
+        released.wait(10)
+        child_started(*args)
+        ran.set()
+
+    def start_child_ended(slot):
+        started = start_child(slot)
+        concurrent.futures.wait([started])
+        return started
+
+    monkeypatch.setattr(engine, "_child_started", delayed)
+    monkeypatch.setattr(engine, "_start_child", start_child_ended)
+    try:
+        with pytest.raises(BrokenProcessPool):
+            await engine.start()
+        assert not engine.healthy
+        released.set()
+        await _until(ran.is_set)
+
+        released.clear()
+        await engine.start()
+        assert engine.healthy
+    finally:
+        released.set()
+        await engine.close(grace=0)
 
 
 async def test_a_close_while_the_children_start_stops_the_start(tmp_path):

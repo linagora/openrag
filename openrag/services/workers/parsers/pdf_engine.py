@@ -243,6 +243,11 @@ class LocalPdfEngine:
         if starts:
             # A close kills the children, which ends their starts too.
             await asyncio.wait(starts)
+        # A start is done before its callbacks run: the health they set is
+        # recorded here too, so start() never ends ahead of it.
+        for slot, outcome in enumerate(outcomes):
+            if isinstance(outcome, Future):
+                self._record_start(slot, outcome)
         # Every failed start is read, not only the one raised.
         for start in starts:
             _retrieve_outcome(start)
@@ -608,6 +613,10 @@ class LocalPdfEngine:
     def _child_started(self, slot: int, prepared_file: str, started: Future) -> None:
         """The slot's health from how its child's start ended; a replaced child's start changes nothing."""
         _remove(prepared_file)
+        self._record_start(slot, started)
+
+    def _record_start(self, slot: int, started: Future) -> None:
+        """Set the slot's health from how its child's start ended, unless that child was replaced."""
         with self._health_lock:
             if self._started_children[slot] is not started:
                 return
