@@ -21,7 +21,6 @@ from core.models.catalog import (
     IndexationJob,
     reconcile_task_state,
 )
-from core.models.chunk import INDEXING_TASK_ID_METADATA_KEY, chunk_generation, parse_indexed_at
 from core.utils import object_keys
 from core.utils.cancellation import wait_out
 from core.utils.consts import is_internal_metadata_key, strip_internal_metadata
@@ -46,6 +45,7 @@ from services.workers.ray_utils import (
     call_ray_actor_with_timeout,
     retry_idempotent_ray_actor_method,
 )
+from services.workers.stages.store import INDEXING_TASK_ID_METADATA_KEY
 from services.workers.task_cancellation import cancel_active_indexing_tasks
 
 if TYPE_CHECKING:
@@ -986,10 +986,6 @@ class WorkerDispatcher(IndexingDispatcher):
                 read_again=lambda: self._document_repo.get_file_metadata(file_id, partition),
                 own_holder_id=claim_token,
             )
-            # A failed replacement can leave both generations in the vector store.
-            source_stamp = parse_indexed_at(source_file_metadata.get("indexed_at"))
-            if source_stamp is not None:
-                rows = [row for row in rows if chunk_generation(row) in (None, source_stamp)]
             if not rows:
                 raise DocumentNotFoundError(f"No indexed chunks found for file '{file_id}' in partition '{partition}'.")
 

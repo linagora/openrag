@@ -13,7 +13,7 @@ from time import perf_counter
 from typing import Any
 
 from core.embeddings import Embedder
-from core.models.chunk import Chunk, _coerce_chunk_type, chunk_generation
+from core.models.chunk import Chunk, _coerce_chunk_type
 from core.ports.document_repo import DocumentRepository
 from core.retrieval.searcher import RetrievalSearcher, file_id_restriction
 from core.retrieval.trace import RetrievalTraceBuilder
@@ -54,7 +54,7 @@ def _dict_to_chunk(row: dict[str, Any]) -> Chunk:
         for k, v in {**dynamic_metadata, **row}.items()
         if k not in skip and not is_vector_field_key(k) and not is_internal_metadata_key(k)
     }
-    chunk = Chunk(
+    return Chunk(
         id=chunk_id,
         document_id=row.get("file_id", ""),
         text=row.get("text", ""),
@@ -63,8 +63,6 @@ def _dict_to_chunk(row: dict[str, Any]) -> Chunk:
         chunk_type=_coerce_chunk_type(row.get("chunk_type", "text")),
         metadata=metadata,
     )
-    chunk._generation = chunk_generation(row)
-    return chunk
 
 
 class VectorStoreSearcher(RetrievalSearcher):

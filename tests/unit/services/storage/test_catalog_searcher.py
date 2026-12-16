@@ -211,19 +211,3 @@ async def test_unknown_search_argument_is_rejected_before_delegating():
     with pytest.raises(TypeError):
         await CatalogSearcher(inner, AsyncMock()).search("q", ["a"], 5, misspelled_filter={})
     inner.search.assert_not_awaited()
-
-
-async def test_only_task_marked_chunks_must_match_the_catalog_generation():
-    from services.storage.vector_store_searcher import _dict_to_chunk
-
-    repo = AsyncMock()
-    repo.get_indexed_documents.return_value = {("a", "f"): datetime(2026, 1, 1, tzinfo=UTC)}
-    searcher = CatalogSearcher(AsyncMock(), repo)
-    row = {"file_id": "f", "partition": "a", "text": "chunk", "indexed_at": "2025-01-01T00:00:00Z"}
-    legacy = _dict_to_chunk(row)
-    stale = _dict_to_chunk({**row, "$meta": {"_openrag_indexing_task_id": "old"}})
-    live = _dict_to_chunk({**row, "indexed_at": "2026-01-01T01:00:00+01:00", "_openrag_indexing_task_id": "new"})
-    assert await searcher._filter([stale]) == []
-    assert await searcher._filter([legacy, stale, live]) == [legacy, live]
-    assert "_generation" not in live.model_dump()
-    assert "_openrag_indexing_task_id" not in live.metadata
