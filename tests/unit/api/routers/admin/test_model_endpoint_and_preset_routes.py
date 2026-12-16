@@ -358,8 +358,11 @@ async def test_update_model_endpoint_forwards_only_provided_fields(async_client_
 )
 @pytest.mark.asyncio
 async def test_update_embedder_rejects_invalid_batching_settings(async_client_factory, bad_setting):
+    from api.error_handlers import register_error_handlers
+
     model_service = FakeModelEndpointService()
     app = _build_app(model_service=model_service)
+    register_error_handlers(app)
 
     async with async_client_factory(app) as client:
         response = await client.put("/model-endpoints/embedder/embed-a", json=bad_setting)
