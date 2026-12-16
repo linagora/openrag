@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -31,9 +31,10 @@ vi.mock("@/lib/api/prompts", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api/prompts")>("@/lib/api/prompts");
   return { ...actual, listAllPrompts: vi.fn() };
 });
+const auth = vi.hoisted(() => ({ isAdmin: true }));
 vi.mock("@/lib/permissions", () => ({
   usePermissions: () => ({
-    isAdmin: true,
+    isAdmin: auth.isAdmin,
     superAdmin: false,
     superAdminModeResolved: true,
     canManageMembers: (role: string | null | undefined) => role === "owner",
@@ -85,6 +86,7 @@ function renderPartitionDetail(cachedPartition?: PartitionConfig) {
 describe("PartitionDetailPage read errors", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    auth.isAdmin = true;
     getPartitionConfigMock.mockReset();
     listPartitionsMock.mockReset().mockResolvedValue({ partitions: [{ partition: "docs", role: "owner" }] } as never);
     listPartitionMembersMock.mockReset().mockResolvedValue({ members: [] } as never);
@@ -111,11 +113,23 @@ describe("PartitionDetailPage read errors", () => {
   });
 
   it("does not offer retry when the caller is forbidden from viewing a partition", async () => {
+    auth.isAdmin = false;
     getPartitionConfigMock.mockRejectedValue(new ApiError(403, { detail: "Forbidden" }));
     renderPartitionDetail();
 
     expect(await screen.findByText("Partition is not available to your role")).not.toBeNull();
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  });
+
+  it("lets an admin who isn't a member manage the members, and nothing else", async () => {
+    getPartitionConfigMock.mockRejectedValue(new ApiError(403, { detail: "Forbidden" }));
+    listPartitionsMock.mockResolvedValue({ partitions: [] } as never);
+    renderPartitionDetail();
+
+    expect(await screen.findByText(/You aren't a member of this partition/)).not.toBeNull();
+    expect(screen.queryByText("Partition is not available to your role")).toBeNull();
+    expect(screen.queryByRole("tab", { name: "General" })).toBeNull();
+    await waitFor(() => expect(listPartitionMembersMock).toHaveBeenCalledWith("docs"));
   });
 
   it("does not label a failed permission lookup as read-only", async () => {
