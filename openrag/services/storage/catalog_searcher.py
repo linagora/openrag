@@ -85,12 +85,17 @@ class CatalogSearcher(RetrievalSearcher):
         keys = {(chunk.partition, chunk.document_id) for chunk in chunks}
         # No fallback or cache: a catalog outage must never expose deleted files.
         existing = await self._document_repo.get_indexed_documents(keys)
-        result = [chunk for chunk in chunks if (chunk.partition, chunk.document_id) in existing]
-        orphaned_chunks = [chunk for chunk in chunks if (chunk.partition, chunk.document_id) not in existing]
+        result, orphaned_chunks = [], []
+        for chunk in chunks:
+            key = (chunk.partition, chunk.document_id)
+            if key in existing and (chunk._generation is None or chunk._generation == existing[key]):
+                result.append(chunk)
+            else:
+                orphaned_chunks.append(chunk)
         dropped = len(orphaned_chunks)
         ORPHAN_CHUNKS_DROPPED.inc(dropped)
         if dropped:
-            _warn_orphans(keys - existing.keys(), dropped)
+            _warn_orphans({(chunk.partition, chunk.document_id) for chunk in orphaned_chunks}, dropped)
             if trace is not None:
                 _mark_trace_orphans(trace, {chunk.id for chunk in orphaned_chunks})
         return result

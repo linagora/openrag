@@ -35,6 +35,12 @@ class IndexedCorpusState:
 class DocumentRepository(ABC):
     """CRUD operations for documents."""
 
+    async def catalog_write_landed(
+        self, partition: str, file_id: str, holder_id: str | None, indexed_at: datetime | None
+    ) -> bool | None:
+        """Return a settled write outcome, or None when cleanup cannot be proven safe."""
+        return None
+
     @abstractmethod
     async def get_indexed_documents(self, keys: Collection[tuple[str, str]]) -> dict[tuple[str, str], datetime]:
         """Return existing (partition, file_id) keys and their indexing times.

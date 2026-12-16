@@ -178,11 +178,11 @@ class FakeDocumentRepo:
     def __init__(self) -> None:
         self.add_calls: list[dict[str, Any]] = []
         self.update_calls: list[dict[str, Any]] = []
-        #: ``indexed_at`` by ``(partition, file_id)``, as ``get_indexed_documents`` reads it.
+        #: ``indexed_at`` by ``(partition, file_id)``, for recovery after a failed write.
         self.recorded: dict[tuple[str, str], Any] = {}
 
-    async def get_indexed_documents(self, keys: Any) -> dict[tuple[str, str], Any]:
-        return {key: self.recorded[key] for key in keys if key in self.recorded}
+    async def catalog_write_landed(self, partition, file_id, holder_id, indexed_at):
+        return (partition, file_id) in self.recorded and self.recorded[partition, file_id] == indexed_at
 
     async def add_file_to_partition(self, **kwargs: Any) -> bool:
         self._check_token(kwargs)
@@ -1265,7 +1265,8 @@ async def test_clean_reindex_clears_catalog_degradation(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_process_file_deletes_replaced_chunks_after_catalog_update(tmp_path: Path) -> None:
+@pytest.mark.parametrize("outcome", ["success", "committed", "unknown", "rollback"])
+async def test_process_file_deletes_replaced_chunks_after_catalog_update(tmp_path: Path, outcome) -> None:
     path = tmp_path / "doc.txt"
     path.write_bytes(b"content")
 
@@ -1274,6 +1275,7 @@ async def test_process_file_deletes_replaced_chunks_after_catalog_update(tmp_pat
             row["stored_count"] = 1
             row["stage"] = "stored"
             row[REPLACE_OLD_CHUNK_COLLECTION_ROW_KEY] = "default"
+            row["indexed_at"] = datetime.now().astimezone()
             row[REPLACE_OLD_CHUNK_IDS_ROW_KEY] = ["old-1", "old-2"]
             return row
 
@@ -1286,17 +1288,32 @@ async def test_process_file_deletes_replaced_chunks_after_catalog_update(tmp_pat
         vector_store=vector_store,
     )
 
-    await worker.process_file(
+    if outcome != "success":
+        repo.update_file_in_partition = AsyncMock(side_effect=ConnectionResetError("lost"))
+        repo.catalog_write_landed = AsyncMock(
+            return_value={"committed": True, "unknown": None, "rollback": False}[outcome]
+        )
+    run = worker.process_file(
         task_id="t-replace",
         path=str(path),
         metadata={"file_id": "f1"},
         partition="p",
         replace=True,
+        fence_holder_id="t-replace",
     )
 
-    assert len(repo.update_calls) == 1
-    assert vector_store.deleted_ids == [(["old-1", "old-2"], "default")]
-    assert vector_store.deleted_filters == []
+    if outcome == "success":
+        await run
+        assert len(repo.update_calls) == 1
+    else:
+        with pytest.raises(ConnectionResetError, match="lost"):
+            await run
+        repo.catalog_write_landed.assert_awaited_once_with(
+            "p", "f1", "t-replace", repo.update_file_in_partition.await_args.kwargs["indexed_at"]
+        )
+    expected = [(["old-1", "old-2"], "default")] if outcome in ("success", "committed") else []
+    assert vector_store.deleted_ids == expected
+    assert bool(vector_store.deleted_filters) is (outcome == "rollback")
 
 
 @pytest.mark.asyncio
@@ -1846,8 +1863,8 @@ async def test_process_file_drops_vectors_the_catalog_refuses_as_stale(tmp_path:
         async def add_file_to_partition(self, **kwargs: Any) -> bool:
             raise ConflictError("changed", code="EMBEDDER_CHANGED_DURING_INDEXING")
 
-        async def get_indexed_documents(self, keys: Any) -> dict:
-            return {}  # refused: no row was written (#1638 reads it back before removing anything)
+        async def catalog_write_landed(self, *args):
+            return False
 
     tsm = _fake_tsm()
     vector_store = FakeVectorStore()
@@ -3412,12 +3429,12 @@ async def test_a_ray_tasks_catalog_write_that_raises_keeps_its_chunks_when_the_r
             docs.recorded[key] = datetime(2020, 1, 1, tzinfo=UTC)
         raise ConnectionResetError("connection lost on release")
 
-    async def unreadable(keys: Any) -> dict:
+    async def unreadable(*args):
         raise ConnectionResetError("still down")
 
     docs.add_file_to_partition = lost
     if landed == "unreadable":
-        docs.get_indexed_documents = unreadable
+        docs.catalog_write_landed = unreadable
     pipeline = _indexing_pipeline()
     worker = IndexerWorker(pipeline=pipeline, task_state=RayTaskState(_fake_tsm()), document_repo=docs)
 

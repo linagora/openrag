@@ -443,15 +443,18 @@ class IndexerWorker:
                     row.get("stored_count", 0) > 0 or row.get("stage") == "store_failed"
                 )
                 if catalog_write_raised and should_cleanup_vectors:
-                    # It may have committed, the connection lost after: then
-                    # these chunks are the file's. Removed only when the row
-                    # shows the write didn't land.
-                    committed = await _catalog_write_landed(
-                        self._document_repo,
-                        partition=partition,
-                        file_id=file_id,
-                        indexed_at=row.get("indexed_at") if row is not None else None,
-                    )
+                    try:
+                        committed = await self._document_repo.catalog_write_landed(
+                            partition, file_id, fence_holder_id, row.get("indexed_at")
+                        )
+                    except Exception:  # noqa: BLE001 - a failed read cannot justify deletion
+                        committed = None
+                    if committed is True and replace:
+                        await _delete_replaced_chunks_after_catalog(
+                            vector_store=self._vector_store or getattr(self._pipeline, "vector_store", None),
+                            row=row,
+                            timeout=getattr(getattr(self._pipeline, "timeouts", None), "store", None),
+                        )
                     if committed is not False:
                         log.warning(
                             "The catalog write raised but its row may have committed; keeping the file's chunks",
@@ -698,32 +701,6 @@ async def _write_catalog_record(
         quota_reservation_id=task_id,
         **config_kwargs,
     )
-
-
-async def _catalog_write_landed(
-    doc_repo: Any, *, partition: str, file_id: str | None, indexed_at: datetime | None
-) -> bool | None:
-    """After a catalog write that raised: whether it committed, read back under the file's fence.
-
-    A committed write stamped the row with this run's ``indexed_at``, which
-    the chunks carry too; the fence keeps any other writer out meanwhile.
-    ``True``: the row carries it, so the chunks are the file's. ``False``:
-    no row, or one with another stamp, so nothing landed. ``None``: the read
-    failed, or the run had no stamp to compare (the store stage always sets
-    one), so the outcome is unknown.
-    """
-    if doc_repo is None or not file_id:
-        return None
-    try:
-        recorded = await doc_repo.get_indexed_documents([(partition, file_id)])
-    except Exception:  # noqa: BLE001 - unknown: the chunks stay
-        return None
-    stamped = recorded.get((partition, file_id))
-    if stamped is None:
-        return False
-    if indexed_at is None:
-        return None
-    return stamped == indexed_at
 
 
 async def _cleanup_indexed_vectors(

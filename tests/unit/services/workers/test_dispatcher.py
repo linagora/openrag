@@ -4347,3 +4347,17 @@ async def test_a_copy_target_no_key_can_hold_is_refused_before_anything_is_writt
     assert set(memory_object_store.objects) == ({source_key} if with_original else set())
     vector_store.insert_entities.assert_not_called()
     document_repo.add_file_to_partition.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_copy_excludes_stale_task_chunks_before_reembedding() -> None:
+    row = {"file_id": "file-1", "partition": "a", "indexed_at": "1999-01-01T00:00:00Z", "vector_e5": [0.1, 0.2]}
+    rows = [
+        {**row, "_id": 1, "text": "legacy"},
+        {**row, "_id": 2, "text": "stale", "_openrag_indexing_task_id": "old"},
+        {**row, "_id": 3, "text": "live", "_openrag_indexing_task_id": "new", "indexed_at": "2000-01-01T00:00:00Z"},
+    ]
+    embedder = _CopyEmbedder()
+    store = await _copy(rows, embedder)
+    assert embedder.calls == [["legacy", "live"]]
+    assert [r["text"] for r in store.insert_entities.await_args.args[0]] == ["legacy", "live"]
