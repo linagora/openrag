@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import functools
+import gc
 import json
 import os
 import sys
@@ -359,6 +360,28 @@ async def test_a_start_whose_child_cannot_initialize_raises_and_the_next_one_sta
         assert (await engine.convert(_Pdf(tmp_path, "a").path))[0] == "p0-4"
     finally:
         await engine.close(grace=0)
+
+
+async def test_a_start_whose_children_all_fail_reads_every_failure(tmp_path):
+    records = tmp_path / "inits"
+    records.mkdir()
+    engine = _engine(slots=3, prepare=lambda: {"init_failures": 3, "init_record_dir": str(records)})
+    loop = asyncio.get_running_loop()
+    reported = []
+    loop.set_exception_handler(lambda _loop, context: reported.append(context["message"]))
+    try:
+        try:
+            with pytest.raises(BrokenProcessPool):
+                await engine.start()
+        finally:
+            await engine.close(grace=0)
+        # The failed starts are let go of with the engine.
+        del engine
+        gc.collect()
+        await asyncio.sleep(0)
+        assert not [message for message in reported if "never retrieved" in message]
+    finally:
+        loop.set_exception_handler(None)
 
 
 async def test_a_close_while_the_children_start_stops_the_start(tmp_path):

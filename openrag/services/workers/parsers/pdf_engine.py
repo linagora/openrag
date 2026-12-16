@@ -191,6 +191,10 @@ class LocalPdfEngine:
         makes ``start`` raise how it failed, with ``healthy`` False; the next
         call starts that slot's child again, without preparing again.
 
+        A worker calls it, and checks ``healthy``, before it takes files (#1585).
+        A start that a conversion triggers instead fails that file when a child
+        can't initialize, rather than leaving the slot to the chunk retry.
+
         Every caller awaits the same start, and a caller that is cancelled or
         runs past its deadline leaves it running: its threads can't be stopped,
         so the next caller waits for it rather than starting a second load. A
@@ -239,9 +243,10 @@ class LocalPdfEngine:
         if starts:
             # A close kills the children, which ends their starts too.
             await asyncio.wait(starts)
+        # Every failed start is read, not only the one raised.
+        for start in starts:
+            _retrieve_outcome(start)
         if self._closed:
-            for start in starts:
-                _retrieve_outcome(start)
             raise PdfEngineClosed(f"The {self._backend.name} engine was closed while it started")
         for outcome in outcomes:
             if isinstance(outcome, BaseException):
@@ -271,7 +276,9 @@ class LocalPdfEngine:
 
         Raises ``ParseTimeoutError`` when the whole file runs past
         ``file_timeout``, which counts the time its chunks waited for slots and
-        for the engine's first start, and
+        for the engine's first start when no ``start`` came before (Docling's
+        children load their models one at a time, so that is one load per
+        slot), and
         ``ChunkTimeoutError``, not retried, when a chunk runs past
         ``child_timeout`` on its slot: that time is the file's own.
 
