@@ -39,6 +39,7 @@ import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { useSidebar } from "@/components/ui/sidebar";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Markdown, StreamingMarkdown } from "@/components/chat/markdown";
 import { AttachMenu, AttachmentChips } from "@/components/chat/attach-menu";
@@ -1012,6 +1013,25 @@ function ChatView({
   );
 
   const showHistory = historyOpen && (roomy || !activeSource);
+
+  // A source open: the app's navigation folds to icons, to leave the room to
+  // the chat and the source; it comes back when the source closes or the page is left.
+  const { open: navOpen, setOpen: setNavOpen, isMobile } = useSidebar();
+  const navFolded = useRef(false);
+  const sourceShown = visible && !!activeSource && !isMobile;
+  const foldNav = useEffectEvent((fold: boolean) => {
+    if (fold && navOpen) {
+      navFolded.current = true;
+      setNavOpen(false);
+    } else if (!fold && navFolded.current) {
+      navFolded.current = false;
+      setNavOpen(true);
+    }
+  });
+  useEffect(() => {
+    foldNav(sourceShown);
+  }, [sourceShown]);
+  useEffect(() => () => foldNav(false), []);
   // On a narrow screen the chat list and the source panel cover the conversation.
   const covered = !isWide && (showHistory || !!activeSource);
   useEffect(() => {
