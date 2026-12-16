@@ -872,3 +872,37 @@ async def test_shutdown_drain_is_bounded_when_repository_write_never_returns() -
 
 async def _append(target, value):
     target.append(value)
+
+
+@pytest.mark.parametrize("failure", ["permanent", "overflow", "shutdown"])
+def test_failed_event_marks_only_its_own_attempt(failure: str) -> None:
+    writer = StageEventWriter(_Repo(), queue_capacity=1)
+    earlier = StageTracker("shared", attempt=1, deliver=writer.publish)
+    later = StageTracker("shared", attempt=2, deliver=writer.publish)
+    writer.register_tracker(earlier)
+    writer.register_tracker(later)
+    writer.finish_task(earlier)
+    event = _transition("shared", 1)
+
+    if failure == "permanent":
+        writer._drop_permanently_failed_tasks({"shared"}, [event], [])
+    elif failure == "overflow":
+        writer._events.append(event)
+        writer._requeue_failed_batch([_transition("other", 1)], [])
+    else:
+        writer._record_cancelled_batch_loss([event], [])
+
+    marker = writer.pending_summaries["shared"]
+    assert marker.attempt == 1
+    assert marker.known_loss
+    assert not later.snapshot().summary.known_loss
+    writer._put_latest_summary(later.snapshot().summary)
+    assert not writer.pending_summaries["shared"].known_loss
+
+
+def test_failed_event_leaves_a_pending_successor_summary_clean() -> None:
+    writer = StageEventWriter(_Repo())
+    successor = _summary("shared").model_copy(update={"attempt": 2})
+    writer._put_latest_summary(successor)
+    writer._drop_permanently_failed_tasks({"shared"}, [_transition("shared", 1)], [])
+    assert writer.pending_summaries["shared"] == successor
