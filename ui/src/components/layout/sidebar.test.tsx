@@ -171,6 +171,8 @@ describe("AppSidebar", () => {
     const plugins = screen.getByRole("button", { name: /Plug-ins/ }) as HTMLButtonElement;
     expect(plugins.disabled).toBe(true);
     expect(plugins.textContent).toContain("Upcoming");
+    // First, right under "New chat".
+    expect(plugins.compareDocumentPosition(screen.getByTitle("Overview"))).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
   });
 
   it("hides Release Notes from non-admin users", () => {

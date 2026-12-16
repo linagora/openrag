@@ -153,7 +153,6 @@ export function AppSidebar({
         <SidebarGroup>
           <SidebarGroupContent>
             <SidebarMenu>
-              {visibleItems.map(renderItem)}
               <SidebarMenuItem>
                 <button
                   type="button"
@@ -166,6 +165,7 @@ export function AppSidebar({
                   <UpcomingTag className="ml-auto bg-sidebar-foreground/15 text-sidebar-foreground group-data-[collapsible=icon]:hidden" />
                 </button>
               </SidebarMenuItem>
+              {visibleItems.map(renderItem)}
             </SidebarMenu>
           </SidebarGroupContent>
         </SidebarGroup>
