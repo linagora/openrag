@@ -399,6 +399,7 @@ class _Jobs:
         self.raises = raises
         self.given_back: list[dict[str, Any]] = []
         self.give_back_error: Exception | None = None
+        self.give_back_outcome: DocumentStatus | None = DocumentStatus.QUEUED
         self.callbacks: list[str] = []
         self.claimed: list[IndexationJob] = []
         self.renewals: list[dict[str, Any]] = []
@@ -415,11 +416,11 @@ class _Jobs:
     async def get_job(self, job_id: str) -> Any:
         return self.row
 
-    async def give_back_job(self, **kwargs: Any) -> bool:
+    async def give_back_job(self, **kwargs: Any) -> DocumentStatus | None:
         if self.give_back_error is not None:
             raise self.give_back_error
         self.given_back.append(kwargs)
-        return True
+        return self.give_back_outcome
 
     async def get_queue_callback(self, job_id: str) -> Any:
         from core.ports.job_repo import QueueCallback
@@ -616,9 +617,22 @@ async def test_a_failed_cleanup_still_gives_the_lease_back() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_give_back_that_ended_the_job_settles_its_upload() -> None:
-    """A cancel asked before the commit: the give-back ends it CANCELLED under this attempt's token."""
-    jobs = _Jobs(_row("CANCELLED"))
+@pytest.mark.parametrize(
+    ("outcome", "settled"),
+    [(DocumentStatus.CANCELLED, [("k", False)]), (DocumentStatus.QUEUED, []), (None, [])],
+    ids=["ended", "requeued", "stale"],
+)
+async def test_a_give_back_that_ended_the_job_settles_its_upload(outcome, settled) -> None:
+    """A cancel asked before the commit: the give-back ends it CANCELLED under this attempt's token, and says so
+    itself (CodeRabbit on #1614). The job's row isn't read: a read failing after the give-back's commit would lose
+    the settlement, with the job already ended."""
+
+    class _Unreadable(_Jobs):
+        async def get_job(self, job_id: str) -> Any:
+            raise ConnectionResetError("connection lost after the give-back's commit")
+
+    jobs = _Unreadable()
+    jobs.give_back_outcome = outcome
     worker, runtime = _decider(jobs)
     run = _run_of()
     run.stopped_by = "shutdown"
@@ -626,8 +640,8 @@ async def test_a_give_back_that_ended_the_job_settles_its_upload() -> None:
     await worker._after_stop(run, MagicMock())
     await worker._after_run(run, "/data/x", MagicMock())
 
-    assert run.ended == DocumentStatus.CANCELLED
-    assert runtime.settled == [("k", False)]
+    assert run.ended == (DocumentStatus.CANCELLED if outcome == DocumentStatus.CANCELLED else None)
+    assert runtime.settled == settled
 
 
 class _Sent:
@@ -942,7 +956,7 @@ async def test_a_stalled_give_back_does_not_delay_the_other_claims():
         else:
             returned.set()
         jobs.given_back.append(job_id)
-        return True
+        return DocumentStatus.QUEUED
 
     jobs.give_back_job = give_back
     await worker._give_back_unstarted([_job(1, "job-1"), _job(1, "job-2")])
@@ -1176,7 +1190,9 @@ async def test_a_lost_lease_check_is_held_until_it_ends():
 
 @pytest.mark.asyncio
 async def test_returning_an_unstarted_cancelled_claim_settles_its_upload():
-    worker, runtime = _decider(_Jobs(_row("CANCELLED")))
+    jobs = _Jobs()
+    jobs.give_back_outcome = DocumentStatus.CANCELLED
+    worker, runtime = _decider(jobs)
     await worker._give_back_unstarted([_job()])
     assert runtime.settled == [("k", False)]
 
@@ -1343,7 +1359,9 @@ async def test_a_drain_is_not_held_by_an_upload_settlement_that_hangs(monkeypatc
     import services.workers.indexing_worker as indexing_worker
 
     monkeypatch.setattr(indexing_worker, "SETTLE_UPLOAD_TIMEOUT_SECONDS", 0.05)
-    worker, runtime = _decider(_Jobs(_row("CANCELLED")))
+    jobs = _Jobs()
+    jobs.give_back_outcome = DocumentStatus.CANCELLED
+    worker, runtime = _decider(jobs)
     worker._grace = 0.01
     hung = asyncio.Event()
 

@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
-from core.models.catalog import IndexationJob
+from core.models.catalog import DocumentStatus, IndexationJob
 from core.models.chunk import Chunk
 from core.models.document import Document, DocumentType, ProcessedDocument, TextBlock
 from core.utils.exceptions import UnexpectedVDBError, VDBConnectionError
@@ -459,7 +459,10 @@ async def test_an_attempt_after_a_commit_finishes_without_indexing_again(
 async def test_a_new_attempt_removes_what_earlier_attempts_left(postgres_store, test_rdb_config, user_id, tmp_path):
     await _enqueue(postgres_store, user_id, tmp_path)
     [first] = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="gone", lease_seconds=90)
-    assert await postgres_store.job_repo.give_back_job(job_id="job-1", attempt=first.attempt, owner="gone")
+    assert (
+        await postgres_store.job_repo.give_back_job(job_id="job-1", attempt=first.attempt, owner="gone")
+        == DocumentStatus.QUEUED
+    )
     await postgres_store.pool.execute(
         "UPDATE jobs SET available_at = clock_timestamp() - interval '1 second' WHERE id = 'job-1'"
     )
@@ -664,7 +667,10 @@ async def test_a_retry_before_any_collection_exists_completes(postgres_store, te
     nothing to remove and must not fail the job for good."""
     await _enqueue(postgres_store, user_id, tmp_path)
     [first] = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="gone", lease_seconds=90)
-    assert await postgres_store.job_repo.give_back_job(job_id="job-1", attempt=first.attempt, owner="gone")
+    assert (
+        await postgres_store.job_repo.give_back_job(job_id="job-1", attempt=first.attempt, owner="gone")
+        == DocumentStatus.QUEUED
+    )
     await postgres_store.pool.execute(
         "UPDATE jobs SET available_at = clock_timestamp() - interval '1 second' WHERE id = 'job-1'"
     )

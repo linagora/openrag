@@ -198,12 +198,15 @@ class JobRepository(ABC):
         """
 
     @abstractmethod
-    async def give_back_job(self, *, job_id: str, attempt: int, owner: str) -> bool:
-        """Return a live attempt to the queue on shutdown, uncharged (T7).
+    async def give_back_job(self, *, job_id: str, attempt: int, owner: str) -> DocumentStatus | None:
+        """Return a live attempt to the queue on shutdown, uncharged, and say what it did.
 
-        A job with a cancel requested ends ``CANCELLED`` instead, since nothing
-        else would settle it; so does a committed job whose file a delete holds
-        (D20). ``False``: the attempt is stale.
+        ``QUEUED``: requeued. ``CANCELLED``: ended instead, under this
+        attempt's token, since nothing else would settle it: a cancel asked
+        before the commit, or a committed file a delete holds. The caller then
+        settles the job's upload. ``None``: the attempt is stale, and nothing
+        changed. Told by the transaction that did it: a later read of the
+        job's row can fail after the commit.
         """
 
     @abstractmethod

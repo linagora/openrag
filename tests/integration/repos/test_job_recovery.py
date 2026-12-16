@@ -206,7 +206,7 @@ async def test_settle_with_a_stale_token_changes_nothing(postgres_store, submiss
             )
             == "stale"
         )
-        assert not await postgres_store.job_repo.give_back_job(job_id=job.id, attempt=attempt, owner=owner)
+        assert await postgres_store.job_repo.give_back_job(job_id=job.id, attempt=attempt, owner=owner) is None
     row = await _row(postgres_store, job.id)
     assert row["status"] == "SERIALIZING" and row["lease_owner"] == "worker-a"
     assert await _fence_holder(postgres_store, job.file_id) == job.id
@@ -643,7 +643,10 @@ async def test_r13_three_shutdowns_charge_nothing(postgres_store, submission):
     job = await _enqueue(postgres_store, submission)
     for _ in range(3):
         [running] = await _claim(postgres_store)
-        assert await postgres_store.job_repo.give_back_job(job_id=job.id, attempt=running.attempt, owner="worker-a")
+        assert (
+            await postgres_store.job_repo.give_back_job(job_id=job.id, attempt=running.attempt, owner="worker-a")
+            == DocumentStatus.QUEUED
+        )
     row = await _row(postgres_store, job.id)
     assert (row["status"], row["failures"], row["attempt"], row["lease_owner"]) == ("QUEUED", 0, 3, None)
     assert row["available_at"] <= row["now"]
@@ -655,7 +658,10 @@ async def test_give_back_with_a_cancel_requested_ends_cancelled(postgres_store, 
     [running] = await _claim(postgres_store)
     await postgres_store.pool.execute("UPDATE jobs SET cancel_requested = true WHERE id = $1", job.id)
 
-    assert await postgres_store.job_repo.give_back_job(job_id=job.id, attempt=running.attempt, owner="worker-a")
+    assert (
+        await postgres_store.job_repo.give_back_job(job_id=job.id, attempt=running.attempt, owner="worker-a")
+        == DocumentStatus.CANCELLED
+    )
     assert (await _row(postgres_store, job.id))["status"] == "CANCELLED"
 
 
@@ -1414,7 +1420,10 @@ async def test_a_committed_job_is_not_cancelled(postgres_store, submission):
     assert again.id == job.id
 
     await cancel_after_the_commit()
-    assert await postgres_store.job_repo.give_back_job(job_id=job.id, attempt=again.attempt, owner="worker-a")
+    assert (
+        await postgres_store.job_repo.give_back_job(job_id=job.id, attempt=again.attempt, owner="worker-a")
+        == DocumentStatus.QUEUED
+    )
     row = await _row(postgres_store, job.id)
     assert (row["status"], row["cancel_requested"]) == ("QUEUED", False)
     [again] = await _claim(postgres_store)
@@ -1469,7 +1478,10 @@ async def test_a_committed_job_whose_file_is_being_deleted_ends_cancelled(postgr
     if path == "fail":
         assert await _fail(postgres_store, running, ConnectionResetError("post-commit step")) == "cancelled"
     elif path == "give_back":
-        assert await postgres_store.job_repo.give_back_job(job_id=job.id, attempt=running.attempt, owner="worker-a")
+        assert (
+            await postgres_store.job_repo.give_back_job(job_id=job.id, attempt=running.attempt, owner="worker-a")
+            == DocumentStatus.CANCELLED
+        )
     elif path == "sweep":
         await _expire(postgres_store, job.id)
         result = await _sweep(postgres_store)

@@ -2398,7 +2398,10 @@ async def test_a_requeue_after_the_commit_clears_the_reason_with_the_request(pos
     assert await _commit(postgres_store, running)
     await postgres_store.job_repo.cancel_file_jobs(PARTITION, job.file_id)
 
-    assert await postgres_store.job_repo.give_back_job(job_id=job.id, attempt=running.attempt, owner="worker-a")
+    assert (
+        await postgres_store.job_repo.give_back_job(job_id=job.id, attempt=running.attempt, owner="worker-a")
+        == DocumentStatus.QUEUED
+    )
 
     row = await postgres_store.pool.fetchrow(
         "SELECT status, cancel_requested, cancel_reason FROM jobs WHERE id = $1", job.id

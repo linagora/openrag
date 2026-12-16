@@ -1501,11 +1501,11 @@ class PgJobRepository(JobRepository):
             clear_cancel,
         )
 
-    async def give_back_job(self, *, job_id: str, attempt: int, owner: str) -> bool:
+    async def give_back_job(self, *, job_id: str, attempt: int, owner: str) -> DocumentStatus | None:
         async with self.pool.acquire() as connection, connection.transaction():
             located = await self._lock_queue_file(connection, job_id)
             if located is None:
-                return False
+                return None
             await lock_job_users_on(connection, job_id)
             row = await connection.fetchrow(
                 """
@@ -1521,12 +1521,12 @@ class PgJobRepository(JobRepository):
                 owner,
             )
             if row is None:
-                return False
+                return None
             committed = await self._committed_by(connection, located["partition"], located["file_id"], job_id)
             deleted = committed and await self._deleting(connection, located["partition"], located["file_id"])
             if (row["cancel_requested"] and not committed) or deleted:
-                # A cancel before the commit, or a delete of the committed file
-                # (D20): nothing else would settle the job.
+                # A cancel before the commit, or a delete of the committed file:
+                # nothing else would settle the job.
                 await self._end_job(
                     connection,
                     job_id=job_id,
@@ -1537,11 +1537,11 @@ class PgJobRepository(JobRepository):
                     charge=False,
                     token_guard=(attempt, owner),
                 )
-                return True
+                return DocumentStatus.CANCELLED
             # A shutdown is never the file's fault: no charge, no delay, and
             # the last failure stays visible on the row. A cancel still set
             # here came after the commit (an earlier one ended the job just
-            # above): a no-op (I6), so it is cleared.
+            # above): a no-op, so it is cleared.
             await self._requeue(
                 connection,
                 job_id=job_id,
@@ -1554,7 +1554,7 @@ class PgJobRepository(JobRepository):
                 available_at=row["now"],
                 clear_cancel=True,
             )
-            return True
+            return DocumentStatus.QUEUED
 
     async def _cancel_queued(
         self, connection: asyncpg.Connection, job_id: str, code: str, *, skip_locked: bool = False

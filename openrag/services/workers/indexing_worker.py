@@ -764,20 +764,16 @@ class QueueWorker:
         job = run.job
         try:
             async with asyncio.timeout(GIVE_BACK_TIMEOUT_SECONDS):
-                given_back = await self._jobs.give_back_job(job_id=job.id, attempt=job.attempt, owner=self.owner)
-                row = await self._jobs.get_job(job.id) if given_back else None
+                outcome = await self._jobs.give_back_job(job_id=job.id, attempt=job.attempt, owner=self.owner)
         except Exception as exc:  # noqa: BLE001 - the sweeper reclaims it once its lease expires
             log.warning("Could not give a stopped queue job back", error=str(exc) or type(exc).__name__)
             return
-        log.info("Job given back on shutdown", given_back=given_back)
-        if (
-            row is not None
-            and row.status == DocumentStatus.CANCELLED
-            and (row.attempt, row.lease_owner) == (job.attempt, self.owner)
-        ):
+        log.info("Job given back on shutdown", outcome=outcome.value if outcome is not None else "stale")
+        if outcome == DocumentStatus.CANCELLED:
             # The give-back ended it (a cancel asked before its commit, or a
             # delete), under this attempt's token: its upload is this run's to
-            # settle. A requeued job's owner is cleared.
+            # settle. Told by the give-back's own transaction, so a read that
+            # fails afterwards can't lose it.
             run.ended = DocumentStatus.CANCELLED
 
     async def _after_run(self, run: _Run, path: str, log: Any) -> None:
