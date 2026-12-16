@@ -106,6 +106,18 @@ class MapReduceConfig(ConfigMixin):
     debug: bool = False
 
 
+class AttachmentSummaryConfig(ConfigMixin):
+    """Summarising the files a request attaches, in full."""
+
+    # Tokens of text read per file (the limit divided among the attached
+    # files); a file past it is summarised in part, and the answer says so.
+    max_tokens: int = 200_000
+    # Tokens of consecutive chunks summarised by one LLM call.
+    group_tokens: int = 6000
+    # Seconds the router waits for the LLM before treating the request as a question.
+    router_timeout: float = 10.0
+
+
 # ---------------------------------------------------------------------------
 # WebSearch
 # ---------------------------------------------------------------------------
