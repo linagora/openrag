@@ -76,6 +76,17 @@ def _as_user_conflict(exc: asyncpg.UniqueViolationError) -> ConflictError:
     return ConflictError("This user conflicts with an existing one.", code="USER_CONFLICT")
 
 
+class SlotReleaseBusyError(Exception):
+    """A slot release that may not wait found one of its locks held (``skip_locked``).
+
+    The sweeper's repairs release slots this way: an earlier repair in the same
+    transaction may already hold a user's row, so waiting on a partition, a
+    fence or another user could deadlock with a transaction that holds that
+    lock and waits for the user. The repair is rolled back and retried at the
+    next round.
+    """
+
+
 #: Serialises :meth:`PgUserRepository.ensure_seed_users` across API replicas
 #: booting together. Transaction-scoped: released on commit or rollback.
 _SEED_USERS_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtext('users.seed_users'))"
@@ -146,6 +157,12 @@ def _resolve_seed_tokens(
             for seed in sharing:
                 refuse(seed, f"its token is shared by several seed users ({names})")
     return tokens, refused
+
+
+async def _raise_if_present(conn: asyncpg.Connection, table: str, where: str, *args: Any) -> None:
+    """After a ``SKIP LOCKED`` read found nothing: the row exists, so someone holds it."""
+    if await conn.fetchval(f"SELECT EXISTS (SELECT 1 FROM {table} WHERE {where})", *args):
+        raise SlotReleaseBusyError(f"{table} row held by another transaction")
 
 
 class PgUserRepository(UserRepository):
@@ -469,14 +486,34 @@ class PgUserRepository(UserRepository):
         async with self.pool.acquire() as conn, conn.transaction():
             return await self.release_file_slot_on(conn, reservation_id)
 
-    async def release_file_slot_on(self, conn: asyncpg.Connection, reservation_id: str) -> bool:
+    async def release_file_slot_on(
+        self, conn: asyncpg.Connection, reservation_id: str, *, skip_locked: bool = False, file_locked: bool = False
+    ) -> bool:
         """``release_file_slot`` inside the caller's transaction.
 
         The queue's settle releases a terminal job's slot in the transaction
         that settles it (IDX_03B_SPEC I5). It takes the same locks in the same
         order (partition, fence, user), so a caller that already holds the
         first two takes nothing new before the user's row.
+
+        With ``skip_locked`` it waits on none of them: a partition, fence, user
+        or successor job another transaction holds raises
+        :class:`SlotReleaseBusyError` instead, and nothing it changed is meant
+        to be kept (the caller rolls back to a savepoint).
+
+        ``file_locked``: the caller took the job's file locks already
+        (``PgJobRepository._lock_queue_file``), and the job's users after them.
+        Taken again here, after the users, a partition that had no row then,
+        and was recreated since and is being deleted, would be waited on while
+        that delete waits on the user (``lock_delete_users_on``): a deadlock.
         """
+        lock_partition = "FOR KEY SHARE SKIP LOCKED" if skip_locked else "FOR KEY SHARE"
+        lock_row = "FOR UPDATE SKIP LOCKED" if skip_locked else "FOR UPDATE"
+        # The user's row: FOR NO KEY UPDATE still conflicts with every writer
+        # of it and with an account delete, not with a foreign-key check (a
+        # catalog commit's file row naming the user), which a skip-locked
+        # repair would otherwise read as busy for as long as it lasts.
+        lock_user = "FOR NO KEY UPDATE SKIP LOCKED" if skip_locked else "FOR NO KEY UPDATE"
         reservation_user_id = await conn.fetchval(
             "SELECT user_id FROM file_quota_reservations WHERE id = $1", reservation_id
         )
@@ -487,23 +524,35 @@ class PgUserRepository(UserRepository):
             reservation_id,
             sorted(state.value for state in TERMINAL_TASK_STATES),
         )
-        if source and source["file_id"]:
+        if source and source["file_id"] and not file_locked:
             # Admission locks the file fence before the quota user. Keep
             # the same order here so settling a job cannot deadlock with
             # a replacement or a plain upload for the same file.
             partition_locked = await conn.fetchval(
-                "SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE", source["partition"]
+                f"SELECT 1 FROM partitions WHERE partition = $1 {lock_partition}", source["partition"]
             )
+            if partition_locked is None and skip_locked:
+                await _raise_if_present(conn, "partitions", "partition = $1", source["partition"])
             if partition_locked is not None:
-                await conn.fetchrow(
-                    "SELECT holder_id FROM file_fences WHERE partition_name = $1 AND file_id = $2 FOR UPDATE",
+                fence = await conn.fetchrow(
+                    f"SELECT holder_id FROM file_fences WHERE partition_name = $1 AND file_id = $2 {lock_row}",
                     source["partition"],
                     source["file_id"],
                 )
+                if fence is None and skip_locked:
+                    await _raise_if_present(
+                        conn,
+                        "file_fences",
+                        "partition_name = $1 AND file_id = $2",
+                        source["partition"],
+                        source["file_id"],
+                    )
         # Lock the quota user after the fence. The reservation is checked
         # again because another cleanup may have moved or released it while
         # we acquired the ordered locks.
-        await conn.execute("SELECT id FROM users WHERE id = $1 FOR UPDATE", reservation_user_id)
+        user_locked = await conn.fetchval(f"SELECT id FROM users WHERE id = $1 {lock_user}", reservation_user_id)
+        if user_locked is None and skip_locked:
+            await _raise_if_present(conn, "users", "id = $1", reservation_user_id)
         current_user_id = await conn.fetchval(
             "SELECT user_id FROM file_quota_reservations WHERE id = $1", reservation_id
         )
@@ -512,20 +561,36 @@ class PgUserRepository(UserRepository):
         if current_user_id != reservation_user_id:
             return False
         if source and source["file_id"]:
-            successor = await conn.fetchval(
-                """
-                SELECT j.id FROM jobs j
-                JOIN file_quota_reservations r ON r.id = $1 AND r.user_id = j.user_id
-                WHERE j.partition = $2 AND j.file_id = $3 AND j.lane IS NOT NULL
-                  AND j.status IN ('QUEUED', 'SERIALIZING') AND j.payload->>'replace' = 'true'
-                  AND NOT EXISTS (SELECT 1 FROM file_quota_reservations own WHERE own.id = j.id)
-                  AND NOT EXISTS (SELECT 1 FROM files f WHERE f.partition_name = j.partition AND f.file_id = j.file_id)
-                ORDER BY j.created_at DESC, j.id DESC LIMIT 1 FOR UPDATE OF j
-                """,
-                reservation_id,
-                source["partition"],
-                source["file_id"],
-            )
+            try:
+                # NOWAIT, not SKIP LOCKED: skipping a held successor would hand
+                # the slot to an older one, or release it, instead of waiting.
+                successor = await conn.fetchval(
+                    f"""
+                    SELECT j.id FROM jobs j
+                    JOIN file_quota_reservations r ON r.id = $1 AND r.user_id = j.user_id
+                    WHERE j.partition = $2 AND j.file_id = $3 AND j.lane IS NOT NULL
+                      AND j.status IN ('QUEUED', 'SERIALIZING') AND j.payload->>'replace' = 'true'
+                      AND NOT EXISTS (SELECT 1 FROM file_quota_reservations own WHERE own.id = j.id)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM files f WHERE f.partition_name = j.partition AND f.file_id = j.file_id
+                      )
+                      -- A job the claim would take: not one of a partition
+                      -- deleted since (an orphan), which no worker will run.
+                      AND EXISTS (
+                          SELECT 1 FROM partitions p
+                           WHERE p.partition = j.partition
+                             AND CASE WHEN j.partition_id IS NULL
+                                      THEN p.created_at AT TIME ZONE 'UTC' <= j.created_at
+                                      ELSE p.id = j.partition_id END
+                      )
+                    ORDER BY j.created_at DESC, j.id DESC LIMIT 1 FOR UPDATE OF j{" NOWAIT" if skip_locked else ""}
+                    """,
+                    reservation_id,
+                    source["partition"],
+                    source["file_id"],
+                )
+            except asyncpg.LockNotAvailableError as exc:
+                raise SlotReleaseBusyError("a successor job is held by another transaction") from exc
             if successor is not None:
                 moved = await conn.fetchval(
                     "UPDATE file_quota_reservations SET id = $2, created_at = clock_timestamp() WHERE id = $1 RETURNING 1",
@@ -597,7 +662,8 @@ class PgUserRepository(UserRepository):
         if not user_ids:
             return 0
         locked = await conn.fetch(
-            "SELECT id FROM users WHERE id = ANY($1::int[]) ORDER BY id FOR UPDATE",
+            # NO KEY: as release_file_slot_on, a foreign-key check on the user isn't a writer.
+            "SELECT id FROM users WHERE id = ANY($1::int[]) ORDER BY id FOR NO KEY UPDATE",
             sorted(set(user_ids)),
         )
         if not locked:
@@ -1214,4 +1280,4 @@ class PgUserRepository(UserRepository):
         )
 
 
-__all__ = ["PgUserRepository", "_hash_token"]
+__all__ = ["PgUserRepository", "SlotReleaseBusyError", "_hash_token"]
