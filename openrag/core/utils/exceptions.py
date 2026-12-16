@@ -453,6 +453,56 @@ class InferenceConnectionError(InferenceError):
         super().__init__(message, code="INFERENCE_CONNECTION_ERROR", **kwargs)
 
 
+class RemoteProviderBusyError(ServiceUnavailableError):
+    """A remote parser answered ``429``: ask again after ``retry_after`` seconds.
+
+    The remote-parsing engine waits and asks again without charging the file;
+    one that escapes it is a busy service, ``dependency_unavailable``.
+    """
+
+    def __init__(self, message: str, *, retry_after: float | None = None, **kwargs):
+        self.retry_after = retry_after
+        super().__init__(message, code="REMOTE_PROVIDER_BUSY", status_code=429, **kwargs)
+
+
+class RemoteParseFailedError(OpenRAGError):
+    """The remote parser reported the job failed, with its own ``provider_code``.
+
+    ``retryable`` is the provider's word: true, a service-side failure
+    (``dependency_unavailable``); false, the document's own failure.
+    """
+
+    def __init__(self, message: str, *, provider_code: str | None = None, retryable: bool = False, **kwargs):
+        self.provider_code = provider_code
+        self.retryable = retryable
+        super().__init__(message, code="REMOTE_PARSE_FAILED", status_code=502, **kwargs)
+
+
+class RemoteParseTimeoutError(OpenRAGError):
+    """The remote job did not finish within the provider's ``max_wait_s``.
+
+    Not a ``TimeoutError``: it is no bound of this process, and the Ray path's
+    timeout handlers must not read it as one.
+    """
+
+    def __init__(self, message: str, **kwargs):
+        super().__init__(message, code="REMOTE_TIMEOUT", status_code=504, **kwargs)
+
+
+class RemoteInvalidResultError(OpenRAGError):
+    """A remote parser's result breaks a rule indexing depends on; nothing of it is indexed."""
+
+    def __init__(self, message: str, **kwargs):
+        super().__init__(message, code="REMOTE_INVALID_RESULT", status_code=502, **kwargs)
+
+
+class RemoteParseCancelledError(OpenRAGError):
+    """The job's cancel was seen while its remote parse ran; the remote job was asked to stop."""
+
+    def __init__(self, message: str, **kwargs):
+        super().__init__(message, code="REMOTE_PARSE_CANCELLED", status_code=409, **kwargs)
+
+
 # ---------------------------------------------------------------------------
 # Storage
 # ---------------------------------------------------------------------------

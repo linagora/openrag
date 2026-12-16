@@ -31,6 +31,10 @@ from core.utils.exceptions import (
     ParseTimeoutError,
     PartitionNotFoundError,
     QuotaExceededError,
+    RemoteInvalidResultError,
+    RemoteParseCancelledError,
+    RemoteParseFailedError,
+    RemoteParseTimeoutError,
     ServiceUnavailableError,
     ValidationError,
     VDBConnectionError,
@@ -60,6 +64,11 @@ VALIDATION = "validation"
 QUOTA_EXCEEDED = "quota_exceeded"
 NOT_FOUND = "not_found"
 UNEXPECTED = "unexpected"
+# A remote parser's job that ran past its ``max_wait_s``: retryable, and
+# charged, since a file that never finishes in time is the file's own.
+REMOTE_TIMEOUT = "remote_timeout"
+# A remote parser's result that breaks a rule indexing depends on.
+REMOTE_INVALID_RESULT = "remote_invalid_result"
 # Set by the queue itself, never by an exception (IDX_03B_SPEC section 6):
 # ``poison`` when charged failures reach ``max_attempts``; the cancel codes stay
 # on the row (a cancelled job sends no callback).
@@ -135,7 +144,7 @@ def classify_failure(exc: BaseException) -> Failure:
 
 # Codes a resend of the same request can heal without anyone acting: the
 # client callback's ``retryable`` for a job settled under that code.
-_RETRYABLE_CODES = frozenset({DEPENDENCY_UNAVAILABLE, "transient", "interrupted"})
+_RETRYABLE_CODES = frozenset({DEPENDENCY_UNAVAILABLE, "transient", "interrupted", REMOTE_TIMEOUT})
 
 
 def failure_for_code(error_code: str) -> Failure:
@@ -152,6 +161,9 @@ def failure_for_code(error_code: str) -> Failure:
 
 
 def _classify_one(error: BaseException) -> Failure | None:
+    remote = _classify_remote(error)
+    if remote is not None:
+        return remote
     if isinstance(error, MemoryError):
         return Failure("fatal", PARSE_MEMORY_LIMIT, retryable=False)
     if isinstance(error, ChunkTimeoutError):
@@ -179,6 +191,20 @@ def _classify_one(error: BaseException) -> Failure | None:
         return _DEPENDENCY
     if _is_network_error(error):  # a lost connection to Postgres or Milvus
         return _DEPENDENCY
+    return None
+
+
+def _classify_remote(error: BaseException) -> Failure | None:
+    """A remote parser's outcome. Before the status rule: their statuses are 5xx."""
+    if isinstance(error, RemoteParseTimeoutError):
+        return Failure("retryable", REMOTE_TIMEOUT, retryable=True)
+    if isinstance(error, RemoteInvalidResultError):
+        return Failure("fatal", REMOTE_INVALID_RESULT, retryable=False)
+    if isinstance(error, RemoteParseFailedError):
+        # The provider's own word; its code stays in the message, error_reason.
+        return _DEPENDENCY if error.retryable else _UNEXPECTED
+    if isinstance(error, RemoteParseCancelledError):
+        return Failure("fatal", CANCELLED, retryable=False)
     return None
 
 
