@@ -272,9 +272,17 @@ def test_a_heartbeat_thread_that_dies_says_so() -> None:
 # --- The worker's decisions, with scripted repositories ------------------------------
 
 
+class _IndexingWorker:
+    def __init__(self) -> None:
+        self.stage_writer_closed = False
+
+    async def close_stage_writer(self) -> None:
+        self.stage_writer_closed = True
+
+
 class _Runtime:
     def build_worker(self, task_state, *, max_active_tasks: int) -> object:
-        return object()
+        return _IndexingWorker()
 
 
 def _queue_worker(**kwargs: Any) -> QueueWorker:
@@ -1434,3 +1442,125 @@ async def test_a_stopped_run_whose_catalog_write_has_an_unknown_outcome_keeps_it
     await worker._after_stop(run, MagicMock())
 
     assert vectors.attempted == []
+
+
+# --- Bounds on shutdown and on a lost lease's check (CodeRabbit on #1614) -----------
+
+
+@pytest.mark.asyncio
+async def test_an_upload_settlement_that_ignores_its_cancel_does_not_hold_the_run(monkeypatch):
+    """The filesystem store waits for its thread once cancelled: a delete stuck there would hold the run, and the
+    drain's wait for it, past the settlement's budget. The run goes on; the settlement is left to finish."""
+    import services.workers.indexing_worker as indexing_worker
+
+    monkeypatch.setattr(indexing_worker, "SETTLE_UPLOAD_TIMEOUT_SECONDS", 0.05)
+    worker, runtime = _decider(_Jobs(), sender=_Sent())
+    released = asyncio.Event()
+
+    async def settle_upload(object_key, path, *, succeeded: bool) -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            # As a store waiting for its thread; bounded, so a regression fails rather than hangs.
+            await asyncio.wait_for(released.wait(), 1)
+            raise
+
+    runtime.settle_upload = settle_upload
+    run = _run_of()
+    run.ended = DocumentStatus.COMPLETED
+
+    await asyncio.wait_for(worker._after_run(run, "/data/x", MagicMock()), timeout=2)
+
+    assert len(worker._pending) == 1  # held until its thread lets go
+    released.set()
+    await asyncio.sleep(0.01)
+    assert not worker._pending
+
+
+@pytest.mark.asyncio
+async def test_a_lost_lease_check_waits_a_bounded_time_and_one_at_a_time(monkeypatch):
+    """With the pool full, the check of a missed renewal can't get a connection. It is presumed lost after its
+    bound, so the run doesn't keep its slot, and missed renewals meanwhile don't pile up more checks."""
+    import services.workers.indexing_worker as indexing_worker
+
+    monkeypatch.setattr(indexing_worker, "LOST_CHECK_TIMEOUT_SECONDS", 0.1)
+    jobs = _Jobs()
+    checks: list[int] = []
+
+    async def pool_full(**kwargs: Any) -> dict[str, bool]:
+        checks.append(1)
+        await asyncio.Event().wait()
+        return {}
+
+    jobs.heartbeat_jobs = pool_full
+    worker, _ = _decider(jobs)
+    run = _register(worker, _run_of())
+    stops: list[str] = []
+    worker._stop_run = lambda _run, reason: stops.append(reason)
+
+    worker._on_renewed([("job-1", 2)], {})
+    worker._on_renewed([("job-1", 2)], {})
+    await asyncio.sleep(0.3)
+
+    assert checks == [1]
+    assert stops == ["lost"]
+    assert run.confirming is False
+
+
+@pytest.mark.asyncio
+async def test_a_stopping_worker_drains_its_stage_history_before_it_returns(monkeypatch) -> None:
+    """The catalog pool closes once the worker returns: the stage history the runs left buffered is written first."""
+    worker = _queue_worker()
+    monkeypatch.setattr(worker._heartbeat, "start", lambda: worker.request_shutdown())
+    monkeypatch.setattr(worker._heartbeat, "stop", lambda: None)
+
+    async def claim() -> list:
+        return []
+
+    worker._claim = claim
+
+    await asyncio.wait_for(worker.run(), 5)
+
+    assert worker._worker.stage_writer_closed
+
+
+@pytest.mark.asyncio
+async def test_a_stage_history_drain_that_hangs_is_left_after_its_bound(monkeypatch):
+    import services.workers.indexing_worker as indexing_worker
+
+    monkeypatch.setattr(indexing_worker, "STAGE_WRITER_CLOSE_TIMEOUT_SECONDS", 0.05)
+    worker = _queue_worker()
+
+    async def hangs() -> None:
+        await asyncio.Event().wait()
+
+    worker._worker.close_stage_writer = hangs
+
+    await asyncio.wait_for(worker._close_stage_writer(), timeout=2)
+
+
+@pytest.mark.asyncio
+async def test_a_shutdown_does_not_wait_for_a_claim_in_flight_and_gives_back_what_it_takes() -> None:
+    """A claim waiting for a pool connection when the shutdown comes: the drain starts at once, and the jobs the
+    claim takes once it ends go straight back, unstarted."""
+    jobs = _Jobs()
+    release = asyncio.Event()
+
+    async def slow_claim(**kwargs: Any) -> list[IndexationJob]:
+        await release.wait()
+        return [_job(1, "job-1")]
+
+    jobs.claim_jobs = slow_claim
+    worker, _ = _decider(jobs)
+    worker._shutdown = asyncio.Event()
+    worker._wake = asyncio.Event()
+    claiming = asyncio.create_task(worker._claim())
+    await asyncio.sleep(0)
+
+    worker._shutdown.set()
+    assert await asyncio.wait_for(claiming, timeout=1) == []
+    assert not worker._runs
+
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*worker._pending), timeout=1)
+    assert [g["job_id"] for g in jobs.given_back] == ["job-1"]

@@ -73,6 +73,12 @@ CALLBACK_TIMEOUT_SECONDS = 15.0
 #: then the object store): a run the drain already stopped can't be stopped
 #: again, so an unbounded one would keep the worker from exiting.
 SETTLE_UPLOAD_TIMEOUT_SECONDS = 15.0
+#: How long the check of a lease the heartbeat didn't renew may wait (for a
+#: pool connection, then the renewal) before the run is presumed lost.
+LOST_CHECK_TIMEOUT_SECONDS = 10.0
+#: On shutdown, how long the stage writer may take to write the stage history
+#: the runs left buffered, before the catalog pool closes.
+STAGE_WRITER_CLOSE_TIMEOUT_SECONDS = 10.0
 
 #: Opens a job repository on a connection of the caller's thread's event loop,
 #: and returns it with the coroutine that closes it.
@@ -243,6 +249,9 @@ class _Run:
     #: wait, or failed in a way that can follow the commit): it may have
     #: committed, so the run's chunks stay.
     catalog_write_unknown: bool = False
+    #: A check of a lease the heartbeat didn't renew is under way: the next
+    #: missed renewal doesn't start another.
+    confirming: bool = False
 
 
 class QueueWorker:
@@ -335,6 +344,7 @@ class QueueWorker:
                 await self._wait(delay)
                 delay = min(delay * 2, self._poll_max)
             await self._drain()
+            await self._close_stage_writer()
             await self._finish_held()
         finally:
             await asyncio.to_thread(self._heartbeat.stop)
@@ -350,10 +360,23 @@ class QueueWorker:
         free = self._concurrency - len(self._runs)
         if free <= 0:
             return []
+        claim = asyncio.ensure_future(
+            self._jobs.claim_jobs(lanes=self._lanes, limit=free, owner=self.owner, lease_seconds=self._lease_seconds)
+        )
+        stop = asyncio.ensure_future(self._shutdown.wait())
         try:
-            claimed = await self._jobs.claim_jobs(
-                lanes=self._lanes, limit=free, owner=self.owner, lease_seconds=self._lease_seconds
-            )
+            await asyncio.wait({claim, stop}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            stop.cancel()
+        if not claim.done():
+            # Asked to stop while the claim waits (for a pool connection, say):
+            # the drain starts now. What the claim takes once it ends is given
+            # back, within the wait for the tasks left to finish; past that,
+            # its leases expire and the sweeper recovers the jobs.
+            self._hold(asyncio.ensure_future(self._give_back_late_claim(claim)))
+            return []
+        try:
+            claimed = claim.result()
         except Exception as exc:  # noqa: BLE001 - the next poll retries
             logger.warning("Claiming queue jobs failed", error=str(exc))
             return []
@@ -365,6 +388,14 @@ class QueueWorker:
         for job in claimed:
             self._start(job)
         return claimed
+
+    async def _give_back_late_claim(self, claim: asyncio.Future[list[IndexationJob]]) -> None:
+        try:
+            claimed = await claim
+        except Exception as exc:  # noqa: BLE001 - nothing was claimed
+            logger.warning("Claiming queue jobs failed", error=str(exc))
+            return
+        await self._give_back_unstarted(claimed)
 
     async def _give_back_unstarted(self, jobs: list[IndexationJob]) -> None:
         # One shutdown budget for the entire batch, even if Postgres stalls.
@@ -435,6 +466,20 @@ class QueueWorker:
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
 
+    async def _close_stage_writer(self) -> None:
+        """Write the stage history the runs left buffered, before the catalog pool closes.
+
+        The writer bounds its own drain; this bounds the wait for it too, and
+        leaves it to the deadline after that.
+        """
+        close = asyncio.ensure_future(self._worker.close_stage_writer())
+        done, _ = await asyncio.wait({close}, timeout=STAGE_WRITER_CLOSE_TIMEOUT_SECONDS)
+        if not done:
+            logger.warning("The stage history outlasted its drain on shutdown; leaving it")
+            self._abandon(close)
+        elif close.exception() is not None:
+            logger.warning("Could not drain the stage history on shutdown", error=str(close.exception()))
+
     # --- Heartbeat results, on the worker's loop ------------------------------------
 
     def _call_soon(self, callback: Callable[..., Any], *args: Any) -> None:
@@ -451,6 +496,9 @@ class QueueWorker:
             if run is None:
                 continue
             if job_id not in renewed:
+                if run.confirming:
+                    continue  # one check at a time: the pool may be full
+                run.confirming = True
                 task = asyncio.ensure_future(self._confirm_lost(run))
                 self._pending.add(task)
                 task.add_done_callback(self._pending.discard)
@@ -470,15 +518,24 @@ class QueueWorker:
         Otherwise the lease is renewed once more from this loop, against the
         database's clock: a transient miss is renewed, while an expired lease,
         a row the sweeper ended or requeued, or another worker's attempt is not.
+        That renewal waits at most ``LOST_CHECK_TIMEOUT_SECONDS``: with the
+        pool full, the run is presumed lost rather than kept with its slot.
         """
+        try:
+            await self._check_lost(run)
+        finally:
+            run.confirming = False
+
+    async def _check_lost(self, run: _Run) -> None:
         if run.reporting:
             return
         job = run.job
         try:
-            renewed = await self._jobs.heartbeat_jobs(
-                claims=[(job.id, job.attempt)], owner=self.owner, lease_seconds=self._lease_seconds
-            )
-        except Exception:  # noqa: BLE001 - can't tell: the attempt is presumed lost
+            async with asyncio.timeout(LOST_CHECK_TIMEOUT_SECONDS):
+                renewed = await self._jobs.heartbeat_jobs(
+                    claims=[(job.id, job.attempt)], owner=self.owner, lease_seconds=self._lease_seconds
+                )
+        except Exception:  # noqa: BLE001 - can't tell, or not in time: the attempt is presumed lost
             renewed = {}
         if job.id in renewed:
             if renewed[job.id]:
@@ -812,9 +869,22 @@ class QueueWorker:
                     self._hold(callback)
             except Exception as exc:  # noqa: BLE001 - the sweeper clears a token left behind
                 log.warning("Could not send a settled queue job's callback", error=str(exc) or type(exc).__name__)
+        # Its own task too: a store that waits for its thread once cancelled
+        # (the filesystem's delete) would hold this run past its budget.
+        settle = asyncio.ensure_future(
+            self._runtime.settle_upload(job.object_key, path, succeeded=run.ended == DocumentStatus.COMPLETED)
+        )
         try:
-            async with asyncio.timeout(SETTLE_UPLOAD_TIMEOUT_SECONDS):
-                await self._runtime.settle_upload(job.object_key, path, succeeded=run.ended == DocumentStatus.COMPLETED)
+            await asyncio.wait_for(asyncio.shield(settle), SETTLE_UPLOAD_TIMEOUT_SECONDS)
+        except asyncio.CancelledError:
+            self._abandon(settle)
+            raise
+        except TimeoutError:
+            if settle.done():
+                log.warning("Could not settle a settled queue job's upload", error="TimeoutError")
+            else:
+                log.warning("A settled queue job's upload settlement outlasted its deadline; leaving it")
+                self._abandon(settle)
         except Exception as exc:  # noqa: BLE001 - the job's outcome is already recorded
             log.warning("Could not settle a settled queue job's upload", error=str(exc) or type(exc).__name__)
         if cancelled is not None:
