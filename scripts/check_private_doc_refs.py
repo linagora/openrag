@@ -39,7 +39,6 @@ KNOWN_REFERENCES: dict[str, int] = {
     "openrag/core/utils/failure_kind.py": 4,
     "openrag/di/container.py": 1,
     "openrag/services/persistence/document_repo.py": 2,
-    "openrag/services/persistence/file_fence_repo.py": 1,
     "openrag/services/persistence/job_repo.py": 4,
     "openrag/services/persistence/migrations/alembic/versions/293276cf64bc_add_queue_recovery_columns.py": 1,
     "openrag/services/persistence/migrations/alembic/versions/ab304ea03541_add_superseded_upload_cleanup.py": 1,
