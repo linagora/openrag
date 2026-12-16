@@ -3290,6 +3290,7 @@ async def test_invalid_queue_holder_is_rejected_before_start(tmp_path, holder):
         ("written", [True]),
         ("not-written", [True, False]),
         ("refused", [True, False]),
+        ("not-started", [True, False]),
         # Failed for another reason (a connection lost on release, after the commit): unknown, not "nothing written".
         ("failed", [True, None]),
         ("still-going", [True, None]),
@@ -3304,7 +3305,7 @@ async def test_a_stop_during_the_catalog_write_lets_it_finish_and_tells_its_outc
     is unknown (still going, or failed in a way that can follow the commit) says so: removing the chunks could
     remove the file's."""
     import services.workers.indexer_actor as indexer_actor
-    from core.utils.exceptions import FileFenceLostError
+    from core.utils.exceptions import CatalogWriteNotStartedError, FileFenceLostError
 
     monkeypatch.setattr(indexer_actor, "CATALOG_WRITE_WAIT_SECONDS", 0.2 if outcome != "still-going" else 0.05)
     docs = FakeDocumentRepo()
@@ -3315,6 +3316,8 @@ async def test_a_stop_during_the_catalog_write_lets_it_finish_and_tells_its_outc
         await release.wait()
         if outcome == "refused":
             raise FileFenceLostError("f1", "p")
+        if outcome == "not-started":
+            raise CatalogWriteNotStartedError("The catalog could not be reached to begin the write.")
         if outcome == "failed":
             raise ConnectionResetError("connection lost on release")
         return outcome == "written"
@@ -3344,6 +3347,33 @@ async def test_a_stop_during_the_catalog_write_lets_it_finish_and_tells_its_outc
         release.set()
         await asyncio.sleep(0.01)
         assert not indexer_actor._outliving_writes
+
+
+@pytest.mark.asyncio
+async def test_a_catalog_write_that_never_began_removes_a_queue_attempts_chunks(tmp_path, callbacks) -> None:
+    """CodeRabbit on #1614: a write that couldn't get a connection or begin its transaction wrote nothing, as a
+    refused one didn't, so the attempt removes its chunks now rather than leaving them to a later attempt."""
+    from core.utils.exceptions import CatalogWriteNotStartedError
+
+    docs = FakeDocumentRepo()
+
+    async def never_began(**kwargs: Any) -> bool:
+        raise CatalogWriteNotStartedError("The catalog could not be reached to begin the write.")
+
+    docs.add_file_to_partition = never_began
+    pipeline = _indexing_pipeline()
+    announced: list = []
+    worker = IndexerWorker(
+        pipeline=pipeline,
+        task_state=JobsTaskState(_QueueJobs(failed="requeued"), lease_seconds=90),
+        document_repo=docs,
+    )
+
+    with pytest.raises(CatalogWriteNotStartedError):
+        await _run_queue_attempt(worker, tmp_path, on_catalog_write=announced.append)
+
+    assert announced == [True, False]
+    assert pipeline.vector_store.deleted_filters
 
 
 @pytest.mark.asyncio

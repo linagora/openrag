@@ -20,7 +20,7 @@ from core.observability.file_fence_metrics import record_file_fence_renewal_fail
 from core.observability.ray_metrics import initialize_stage_writer_counters
 from core.ports.task_state import TaskRef, TaskStatePort
 from core.utils.error_summary import failure_reason_from_exception
-from core.utils.exceptions import FileFenceLostError, NoIndexableContentError
+from core.utils.exceptions import CatalogWriteNotStartedError, FileFenceLostError, NoIndexableContentError
 from core.utils.failure_kind import classify_failure
 from core.utils.logging import get_logger
 from services.workers.failure_reporting import log_interrupted_failure, log_task_failure
@@ -373,8 +373,9 @@ class IndexerWorker:
                     wrote_catalog = await (
                         write if on_catalog_write is None else _catalog_write_outliving_a_stop(write, on_catalog_write)
                     )
-                except FileFenceLostError:
-                    # Refused: nothing was written, so this run's chunks aren't the file's.
+                except (FileFenceLostError, CatalogWriteNotStartedError):
+                    # Refused, or never begun (no connection, no transaction): nothing
+                    # was written, so this run's chunks aren't the file's.
                     if on_catalog_write is not None:
                         on_catalog_write(False)
                     raise
@@ -571,7 +572,7 @@ async def _catalog_write_outliving_a_stop(
     are the file's: another attempt of the job may have committed the file
     meanwhile, under the same job id. So a stop lets the write finish, for
     at most ``CATALOG_WRITE_WAIT_SECONDS``. One that surely wrote nothing
-    (refused for a lost fence, or nothing to write) takes the announcement
+    (refused for a lost fence, never begun, or nothing to write) takes the announcement
     back (``False``). One whose outcome is unknown says so (``None``): still
     going after the wait, cancelled, or failed for another reason, which can
     come after the commit (a connection lost on its release). Its chunks
@@ -592,7 +593,9 @@ async def _catalog_write_outliving_a_stop(
             on_catalog_write(None)
         elif task.cancelled():
             on_catalog_write(None)
-        elif isinstance(task.exception(), FileFenceLostError) or (task.exception() is None and not task.result()):
+        elif isinstance(task.exception(), (FileFenceLostError, CatalogWriteNotStartedError)) or (
+            task.exception() is None and not task.result()
+        ):
             on_catalog_write(False)
         elif task.exception() is not None:
             # Lost the connection, say, possibly after the commit.
