@@ -1455,6 +1455,19 @@ async def test_load_all_populates_config_models():
 
 
 @pytest.mark.asyncio
+async def test_load_all_treats_legacy_null_embed_concurrency_as_inherit_default():
+    from core.config.root import Settings
+
+    legacy_row = _make_row(extra={"implementation": "vllm", "embed_concurrency": None})
+    settings = Settings()
+    svc = _make_service(_FakeEndpointRepo(rows=[legacy_row]), settings=settings)
+
+    await svc.load_all()
+
+    assert "embed_concurrency" not in settings.models.embedder["default"].extra
+
+
+@pytest.mark.asyncio
 async def test_load_all_no_default_alias_without_is_default():
     from core.config.root import Settings
 
@@ -1539,6 +1552,18 @@ async def test_create_model_endpoint_inserts_and_returns_row():
     assert result.name == "new-endpoint"
     assert "max_model_len" not in result.extra
     assert any(c[0] == "create" for c in repo.calls)
+
+
+@pytest.mark.asyncio
+async def test_create_model_endpoint_normalizes_null_embed_concurrency():
+    repo = _FakeEndpointRepo()
+    svc = _make_service(repo)
+    row = _make_row(extra={"implementation": "vllm", "embed_concurrency": None})
+
+    result = await svc.create_model_endpoint(row)
+
+    assert "embed_concurrency" not in result.extra
+    assert "embed_concurrency" not in repo._store[(row.name, row.model_type)].extra
 
 
 # ------------------------------------------------------------------

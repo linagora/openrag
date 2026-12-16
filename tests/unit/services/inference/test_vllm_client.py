@@ -1003,6 +1003,16 @@ class TestVLLMEmbedder:
         embedder._client = httpx.AsyncClient(transport=_make_transport(handler))
         return embedder
 
+    @pytest.mark.parametrize("field", ["batch_size", "embed_concurrency"])
+    @pytest.mark.parametrize("bad", ["4", 1.5, True, False, 0, -3])
+    def test_constructor_rejects_invalid_batching_settings(self, field, bad):
+        with pytest.raises(ValueError, match=field):
+            VLLMEmbedder(
+                endpoint="http://vllm:8000/v1",
+                model_name="bge-m3",
+                **{field: bad},
+            )
+
     @pytest.mark.asyncio
     async def test_embed_returns_sorted_vectors(self):
         def handler(request: httpx.Request) -> httpx.Response:

@@ -259,13 +259,19 @@ def _with_usage(row: ModelEndpointRow, counts: Mapping[tuple[str, str], int]) ->
 
 
 def _endpoint_config(row: ModelEndpointRow) -> ModelEndpointConfig:
+    extra = row.extra
+    if row.model_type == "embedder":
+        # Older rows may still contain null even though the API now removes it
+        # on writes. Keep the historical meaning: null inherits deployment
+        # defaults instead of reaching the embedder constructor as None.
+        extra = normalize_embedder_extra(extra)
     return ModelEndpointConfig(
         name=row.name,
         endpoint=row.endpoint,
         model_name=row.model_name,
         batch_size=row.batch_size,
         timeout=row.timeout,
-        extra=row.extra,
+        extra=extra,
         vector_field=row.vector_field,
     )
 
@@ -772,6 +778,8 @@ class ModelEndpointService:
         """Register a new endpoint; raises 409 if (name, model_type) already exists."""
         if row.model_type not in _VALID_TYPES:
             raise ValidationError(f"Invalid model_type '{row.model_type}'. Must be one of: {sorted(_VALID_TYPES)}")
+        if row.model_type == "embedder":
+            row = row.model_copy(update={"extra": normalize_embedder_extra(row.extra)})
         existing = await self._repo.get(row.name, row.model_type)
         if existing is not None:
             raise ValidationError(
