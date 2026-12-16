@@ -1,10 +1,12 @@
 """The indexing queue's worker in Compose: off by default, never mistaken for the API."""
 
+import re
 from pathlib import Path
 
 import yaml
 
-COMPOSE = Path(__file__).resolve().parents[3] / "infra/compose/docker-compose.yaml"
+COMPOSE_DIR = Path(__file__).resolve().parents[3] / "infra/compose"
+COMPOSE = COMPOSE_DIR / "docker-compose.yaml"
 
 
 def _services() -> dict:
@@ -77,3 +79,21 @@ def test_compose_waits_for_the_longest_stop_the_worker_can_take() -> None:
     assert float(worker["stop_grace_period"][:-1]) > (
         grace + stopped + after + stage_history + held_callbacks + 1.0 + heartbeat_stop + container_stop + threads_left
     )
+
+
+def test_every_queue_worker_is_in_the_s3_and_logging_overlays() -> None:
+    """Ahmath on #1614: a worker the S3 overlay leaves on the filesystem can't read an upload the API stored in the
+    bucket, and one the logging overlay leaves out logs plain text Alloy doesn't ship. Every queue worker service
+    gets the API's store, JSON logs, and Alloy's keep rule."""
+    workers = {name for name, service in _services().items() if "queue" in (service.get("profiles") or [])}
+    s3 = yaml.safe_load((COMPOSE_DIR / "s3.docker-compose.yaml").read_text(encoding="utf-8"))["services"]
+    logging = yaml.safe_load((COMPOSE_DIR / "logging.docker-compose.yaml").read_text(encoding="utf-8"))["services"]
+    alloy = (COMPOSE_DIR / "alloy" / "config.alloy").read_text(encoding="utf-8")
+    [kept] = re.findall(r'regex\s*=\s*"([^"]*openrag[^"]*)"', alloy)
+
+    assert workers == {"indexing-worker-cpu"}
+    for name in workers:
+        assert s3[name]["environment"]["UPLOAD_STORE"] == "${UPLOAD_STORE:-s3}"
+        assert "s3-bucket" in s3[name]["depends_on"]
+        assert logging[name]["environment"]["LOG_FORMAT"] == "json"
+        assert re.fullmatch(kept, name)
