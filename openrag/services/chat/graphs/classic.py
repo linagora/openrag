@@ -22,6 +22,11 @@ answer, outside the graph. The graph runs with LangSmith tracing off
                                                                   prompt  ◀─────────────────┘
                                                                      ▼
                                                                     END
+
+With attachments, scope goes through ``intent`` first. A question continues to
+``route`` as above. A request for a summary skips route, contextualize and
+retrieve: ``intent → budget → digest → prompt``, where ``digest`` replaces the
+sources with a summary of each attached file, read in full.
 """
 
 from __future__ import annotations
@@ -80,6 +85,10 @@ def build_classic_graph(steps: ClassicSteps) -> _UntracedGraph:
         log_step("classic", "scope")
         return await steps.scope(state, runtime.context)
 
+    async def intent(state: ClassicState, runtime: Runtime[ChatContext]) -> dict:
+        log_step("classic", "intent")
+        return await steps.intent(state, runtime.context)
+
     async def route(state: ClassicState, runtime: Runtime[ChatContext]) -> dict:
         log_step("classic", "route")
         return await steps.route(state, runtime.context)
@@ -109,12 +118,22 @@ def build_classic_graph(steps: ClassicSteps) -> _UntracedGraph:
         log_step("classic", "summarize")
         return await steps.summarize(state, runtime.context)
 
+    async def digest(state: ClassicState, runtime: Runtime[ChatContext]) -> dict:
+        log_step("classic", "digest")
+        return await steps.digest(state, runtime.context)
+
     async def prompt(state: ClassicState, runtime: Runtime[ChatContext]) -> dict:
         log_step("classic", "prompt")
         return await steps.prompt(state, runtime.context)
 
     def after_start(state: ClassicState, runtime: Runtime[ChatContext]) -> str:
         return "direct" if steps.is_direct(runtime.context) else "scope"
+
+    def after_scope(state: ClassicState) -> str:
+        return "intent" if steps.has_attachments(state) else "route"
+
+    def after_intent(state: ClassicState) -> str:
+        return "budget" if steps.is_summary(state) else "route"
 
     def after_route(state: ClassicState, runtime: Runtime[ChatContext]) -> str:
         return "contextualize" if steps.needs_queries(state, runtime.context) else "trace_config"
@@ -126,22 +145,39 @@ def build_classic_graph(steps: ClassicSteps) -> _UntracedGraph:
         return END if steps.found_nothing_on_the_web(state, runtime.context) else "budget"
 
     def after_budget(state: ClassicState, runtime: Runtime[ChatContext]) -> str:
+        if steps.is_summary(state):
+            return "digest"
         return "summarize" if steps.map_reduce_requested(state, runtime.context) else "prompt"
 
     graph = StateGraph(ClassicState, context_schema=ChatContext)
-    for node in (direct, scope, route, contextualize, trace_config, small_talk, retrieve, budget, summarize, prompt):
+    for node in (
+        direct,
+        scope,
+        intent,
+        route,
+        contextualize,
+        trace_config,
+        small_talk,
+        retrieve,
+        budget,
+        summarize,
+        digest,
+        prompt,
+    ):
         graph.add_node(node.__name__, node)
 
     graph.add_conditional_edges(START, after_start, ["direct", "scope"])
     graph.add_edge("direct", END)
-    graph.add_edge("scope", "route")
+    graph.add_conditional_edges("scope", after_scope, ["intent", "route"])
+    graph.add_conditional_edges("intent", after_intent, ["budget", "route"])
     graph.add_conditional_edges("route", after_route, ["contextualize", "trace_config"])
     graph.add_edge("contextualize", "trace_config")
     graph.add_conditional_edges("trace_config", after_trace_config, ["small_talk", "retrieve"])
     graph.add_edge("small_talk", END)
     graph.add_conditional_edges("retrieve", after_retrieve, ["budget", END])
-    graph.add_conditional_edges("budget", after_budget, ["summarize", "prompt"])
+    graph.add_conditional_edges("budget", after_budget, ["digest", "summarize", "prompt"])
     graph.add_edge("summarize", "prompt")
+    graph.add_edge("digest", "prompt")
     graph.add_edge("prompt", END)
     return _UntracedGraph(graph.compile(name="classic"))
 

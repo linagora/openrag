@@ -50,6 +50,8 @@ if TYPE_CHECKING:
     from core.llm.llm import LLM
     from core.models.chat import ChatOptions
     from core.models.preset import PartitionConfig
+    from services.capabilities.attachment_intent import AttachmentIntentRouter
+    from services.capabilities.attachment_summary import AttachmentSummarizer
     from services.capabilities.contextualize import QueryContextualizer
     from services.capabilities.retrieve import SourceRetriever
     from services.capabilities.scope import ScopeResolver
@@ -100,7 +102,8 @@ class ClassicSteps:
 
     *prompt_settings* is shared with the completions endpoint; *clock* gives
     the date the prompts show and *detect_language* the language of an
-    acknowledgement.
+    acknowledgement. Without *intent_router* and *attachment_summarizer*, a
+    request with attachments is always a question.
     """
 
     def __init__(
@@ -117,6 +120,8 @@ class ClassicSteps:
         prompt_settings: PartitionPromptSettings,
         clock: Callable[[], datetime],
         detect_language: Callable[..., str | None],
+        intent_router: AttachmentIntentRouter | None = None,
+        attachment_summarizer: AttachmentSummarizer | None = None,
     ) -> None:
         # Live reference: the partition configs are refreshed on every preset change.
         self._config = config
@@ -127,6 +132,8 @@ class ClassicSteps:
         self._retriever = retriever
         self._web = web_search
         self._summarizer = summarizer
+        self._intent_router = intent_router
+        self._attachment_summarizer = attachment_summarizer
         self._prompt_settings = prompt_settings
         self._clock = clock
         self._detect_language = detect_language
@@ -174,6 +181,27 @@ class ClassicSteps:
             "last_user_message": latest_user_query(messages),
             "scope": scope,
         }
+
+    # ------------------------------------------------------------------
+    # intent
+    # ------------------------------------------------------------------
+
+    def has_attachments(self, state: ClassicState) -> bool:
+        """Whether the router runs: files are attached and the summary is wired."""
+        return bool(self._intent_router and self._attachment_summarizer and state["scope"].attachment_ids)
+
+    async def intent(self, state: ClassicState, ctx: ChatContext) -> dict[str, Any]:
+        """Whether the last message asks for a summary of the attached files; else a question."""
+        intent = await self._intent_router.classify(ctx.llm, state["messages"])
+        if intent != "summary":
+            return {"intent": intent}
+        # No search runs: the prompt still needs queries, for the order of its sources.
+        return {"intent": intent, "queries": SearchQueries(query_list=[Query(query=state["last_user_message"])])}
+
+    @staticmethod
+    def is_summary(state: ClassicState) -> bool:
+        """Whether the files are read in full, not searched."""
+        return state.get("intent") == "summary"
 
     # ------------------------------------------------------------------
     # route → contextualize → trace_config
@@ -401,7 +429,7 @@ class ClassicSteps:
         """
         messages = sanitize_messages(state["messages"])
         partitions = state["scope"].partitions
-        docs = [chunk.to_langchain() for chunk in state["chunks"]]
+        docs = [chunk.to_langchain() for chunk in state.get("chunks", [])]
         prompt_type = "spoken_style_answer" if ctx.options.spoken_style_answer else "sys_prompt"
         template = await self._prompt_service.resolve_prompt(
             prompt_type,
@@ -445,6 +473,11 @@ class ClassicSteps:
         queries = state["queries"]
         docs = await self._summarizer.summarize(" ".join(q.query for q in queries.query_list), state["docs"])
         return {"docs": docs}
+
+    async def digest(self, state: ClassicState, ctx: ChatContext) -> dict[str, Any]:
+        """The attached files, each summarised from all of its chunks, as the sources."""
+        docs = await self._attachment_summarizer.summarize(ctx.llm, state["scope"], state.get("room"))
+        return {"docs": docs, "retrieved_docs": docs}
 
     async def prompt(self, state: ClassicState, ctx: ChatContext) -> dict[str, Any]:
         """The answer messages, with as many sources as the window takes."""
