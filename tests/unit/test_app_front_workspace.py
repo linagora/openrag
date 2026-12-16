@@ -721,3 +721,82 @@ async def test_workspace_catalogue_loads_partitions_concurrently(monkeypatch):
     assert loaded_partitions == 8
     assert peak_in_flight > 1  # requests overlapped rather than serializing
     assert peak_in_flight <= 4  # bounded by the semaphore
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("profile", "models", "expected"),
+    [
+        pytest.param("openrag-all", ["openrag-all"], ["no_partition"], id="no partition"),
+        pytest.param(None, ["openrag-all"], ["no_partition"], id="no partition, no profile"),
+        pytest.param("openrag-all", ["openrag-legal", "openrag-all"], [], id="has a partition"),
+        pytest.param("openrag-all", None, [], id="unknown"),
+        pytest.param("openrag-legal", ["openrag-all"], [], id="a partition is picked"),
+    ],
+)
+async def test_chat_start_says_when_there_is_no_document_to_search(monkeypatch, profile, models, expected):
+    module = _load_app_front(monkeypatch, module_name="app_front_no_partition_test")
+    _bind_user_session(monkeypatch, module, _UserSession({"chat_profile": profile}))
+    _Message.sent = []
+    monkeypatch.setattr(module.cl, "Message", _Message)
+    monkeypatch.setattr(module, "t", lambda key: key)
+
+    class ModelsClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def get(self, url: str, **_kwargs):
+            request = httpx.Request("GET", url)
+            if models is None:
+                return httpx.Response(503, request=request)
+            return httpx.Response(200, json={"data": [{"id": model} for model in models]}, request=request)
+
+    monkeypatch.setattr(module.httpx, "AsyncClient", ModelsClient)
+    await module._warn_when_no_partition("token")
+    assert _Message.sent == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("profile", "expected"), [(None, "openrag-all"), ("openrag-all", "openrag-all"), ("openrag-legal", "openrag-legal")]
+)
+async def test_a_message_always_names_a_model(monkeypatch, profile, expected):
+    module = _load_app_front(monkeypatch, module_name="app_front_always_a_model_test")
+    session = _UserSession({"chat_profile": profile, module.WORKSPACE_LOCKED_SESSION_KEY: True})
+    monkeypatch.setattr(module.cl, "user_session", session)
+    monkeypatch.setattr(module, "_workspace_runtime_ready", lambda: True)
+    monkeypatch.setattr(module, "_current_openrag_api_key", lambda: "token")
+    monkeypatch.setattr(module, "t", lambda key: key)
+    sent = []
+
+    class Step:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+    class OpenAI:
+        def __init__(self, **_kwargs):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+
+        async def create(self, **data):
+            sent.append(data["model"])
+            raise RuntimeError("stop here")
+
+    monkeypatch.setattr(module.cl, "Message", _Message)
+    monkeypatch.setattr(module.cl, "Step", Step)
+    monkeypatch.setattr(module, "AsyncOpenAI", OpenAI)
+
+    await module.on_message(SimpleNamespace(content="question", command=None))
+
+    assert sent == [expected]

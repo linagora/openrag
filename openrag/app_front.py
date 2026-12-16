@@ -1021,6 +1021,23 @@ async def chat_profile(current_user: cl.User):
         return []
 
 
+async def _warn_when_no_partition(api_key: str) -> None:
+    """Say that there is no document to search, when the user has no partition."""
+    all_partitions = f"{PARTITION_PREFIX}all"
+    if cl.user_session.get("chat_profile") not in (None, all_partitions):
+        return
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
+            model_ids = await _load_openrag_model_ids(client, api_key)
+    except Exception as e:
+        # Unknown, not "none".
+        logger.warning("Could not check the user's partitions for Chainlit", error=str(e))
+        return
+    # `openrag-all` is listed even with nothing behind it.
+    if all(model_id == all_partitions for model_id in model_ids):
+        await cl.Message(content=t("no_partition")).send()
+
+
 @cl.on_chat_start
 async def on_chat_start():
     session = get_context().session
@@ -1048,6 +1065,7 @@ async def on_chat_start():
             print(response.text)
         commands = t("commands")
         await cl.context.emitter.set_commands(commands if isinstance(commands, list) else [])
+        await _warn_when_no_partition(api_key)
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
                 items, failed_partitions, loaded_partitions = await _load_workspace_setting_items(
@@ -1254,7 +1272,9 @@ async def _format_sources(metadata_sources, only_txt=False, api_key=None):
 @cl.on_message
 async def on_message(message: cl.Message):
     messages: list = cl.user_session.get("messages", [])
-    model: str = cl.user_session.get("chat_profile")
+    # No profile when the list couldn't be loaded at login. Without a model, the LLM
+    # would answer on its own, with no document and no OpenRAG instructions.
+    model: str = cl.user_session.get("chat_profile") or f"{PARTITION_PREFIX}all"
 
     workspace_value = cl.user_session.get(WORKSPACE_SCOPE_VALUE_SESSION_KEY, WORKSPACE_NONE_VALUE)
     allowed_values = cl.user_session.get(WORKSPACE_VALUES_SESSION_KEY, {WORKSPACE_NONE_VALUE})

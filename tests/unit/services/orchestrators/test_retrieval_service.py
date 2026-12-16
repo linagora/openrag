@@ -709,6 +709,20 @@ async def test_retrieve_multi_fuses_subqueries():
     assert {c.id for c in out} == {"a", "b"}
 
 
+@pytest.mark.asyncio
+async def test_retrieve_multi_with_no_partition_searches_nothing():
+    """A user with no partition on ``openrag-all``: never a search over every partition."""
+    s = FakeSearcher()
+    s.search_result = [_chunk("of another user")]
+
+    out = await _svc_with_partition_p(s).retrieve_multi(
+        partitions=[], search_queries=SearchQueries(query_list=[Query(query="q1"), Query(query="q2")])
+    )
+
+    assert out == []
+    assert s.search_calls == []
+
+
 def test_fuse_rrf_merges_and_dedupes():
     a, b, c = _chunk("a"), _chunk("b"), _chunk("c")
     fused = RetrievalService.fuse([[a, b], [b, c]])
