@@ -178,6 +178,11 @@ class FakeDocumentRepo:
     def __init__(self) -> None:
         self.add_calls: list[dict[str, Any]] = []
         self.update_calls: list[dict[str, Any]] = []
+        #: ``indexed_at`` by ``(partition, file_id)``, as ``get_indexed_documents`` reads it.
+        self.recorded: dict[tuple[str, str], Any] = {}
+
+    async def get_indexed_documents(self, keys: Any) -> dict[tuple[str, str], Any]:
+        return {key: self.recorded[key] for key in keys if key in self.recorded}
 
     async def add_file_to_partition(self, **kwargs: Any) -> bool:
         self._check_token(kwargs)
@@ -1841,6 +1846,9 @@ async def test_process_file_drops_vectors_the_catalog_refuses_as_stale(tmp_path:
         async def add_file_to_partition(self, **kwargs: Any) -> bool:
             raise ConflictError("changed", code="EMBEDDER_CHANGED_DURING_INDEXING")
 
+        async def get_indexed_documents(self, keys: Any) -> dict:
+            return {}  # refused: no row was written (#1638 reads it back before removing anything)
+
     tsm = _fake_tsm()
     vector_store = FakeVectorStore()
     worker = IndexerWorker(
@@ -3377,13 +3385,57 @@ async def test_a_catalog_write_that_never_began_removes_a_queue_attempts_chunks(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("landed", "cleaned"),
+    [
+        ("committed", False),  # the row carries this run's stamp: the chunks are the file's
+        ("nothing", True),  # no row: nothing landed
+        ("other-stamp", True),  # a row this write didn't stamp
+        ("unreadable", False),  # can't tell: the chunks stay
+    ],
+)
+async def test_a_ray_tasks_catalog_write_that_raises_keeps_its_chunks_when_the_row_landed(
+    tmp_path, callbacks, landed, cleaned
+) -> None:
+    """#1638: a Ray task's write can commit and then raise (a connection lost on its release). Its failure path
+    reads the row back under the file's fence before removing anything: a row stamped with this run's ``indexed_at``
+    means the write landed, and removing the chunks would leave an indexed file nothing can find."""
+    from datetime import UTC, datetime
+
+    docs = FakeDocumentRepo()
+
+    async def lost(**kwargs: Any) -> bool:
+        key = (kwargs["partition"], kwargs["file_id"])
+        if landed == "committed":
+            docs.recorded[key] = kwargs["indexed_at"]
+        elif landed == "other-stamp":
+            docs.recorded[key] = datetime(2020, 1, 1, tzinfo=UTC)
+        raise ConnectionResetError("connection lost on release")
+
+    async def unreadable(keys: Any) -> dict:
+        raise ConnectionResetError("still down")
+
+    docs.add_file_to_partition = lost
+    if landed == "unreadable":
+        docs.get_indexed_documents = unreadable
+    pipeline = _indexing_pipeline()
+    worker = IndexerWorker(pipeline=pipeline, task_state=RayTaskState(_fake_tsm()), document_repo=docs)
+
+    with pytest.raises(ConnectionResetError):
+        await worker.process_file(task_id="t-1", path=_queue_file(tmp_path), metadata={"file_id": "f1"}, partition="p")
+
+    assert bool(pipeline.vector_store.deleted_filters) is cleaned
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("queue", "cleaned"), [(True, False), (False, True)], ids=["queue", "ray"])
 async def test_a_catalog_write_that_raises_after_a_possible_commit_keeps_a_queue_attempts_chunks(
     tmp_path, callbacks, queue, cleaned
 ) -> None:
     """CodeRabbit on #1614: a write can commit and then raise (a connection lost on its release). A queue attempt
-    then keeps its chunks: the next attempt keeps them if the catalog names the job, and removes them otherwise. The
-    Ray path is unchanged."""
+    then keeps its chunks: the next attempt keeps them if the catalog names the job, and removes them otherwise. A
+    Ray task reads the row back: here no row was written, so it removes them (the other cases:
+    test_a_ray_tasks_catalog_write_that_raises_keeps_its_chunks_when_the_row_landed)."""
     docs = FakeDocumentRepo()
 
     async def lost(**kwargs: Any) -> bool:
