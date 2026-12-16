@@ -279,12 +279,13 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 
 ## D20. A delete of a committed job's file ends the job `CANCELLED`
 
-**#1431**, `fail_job`, `give_back_job`, `settle_job` and the sweeper's reclaim (#1540, 3b-2, review of #1540). Status: taken.
+**#1431**, `fail_job`, `give_back_job`, `settle_job` and the sweeper's reclaim (#1540 and its review, #1560). Status: taken.
 
-- **Decision:** a job whose catalog commit happened ends `COMPLETED` whatever fails after it, except when a delete holds its file's fence. Then each path that would put it back in the queue (a failure, a shutdown's give-back, an expired lease) and a worker's cancelled settle end it `CANCELLED` with `deleted` instead, and record its vector removal, as the delete does for a committed job still waiting in the queue (#1560). Without a delete, a cancel after the commit stays a no-op, and `settle_job` answers the worker `committed`, not `stale`: it still owns the job and finishes it.
+- **Decision:** a job whose catalog commit happened ends `COMPLETED` whatever fails after it, except when a delete holds its file's fence. Then each path that would put it back in the queue (a failure, a shutdown's give-back, an expired lease), a worker's cancelled settle and its completion (`settle_job(COMPLETED)`, also once the delete removed the catalog row) end it `CANCELLED` with `deleted` instead, with no callback, and record its vector removal, as the delete does for a committed job still waiting in the queue (#1560). Without a delete, a cancel after the commit stays a no-op, and `settle_job` answers the worker `committed`, not `stale`: it still owns the job and finishes it.
 - **Why:** only a delete flags a committed job: a cancel leaves one alone, and the catalog commit refuses a flagged job. Put back in the queue with the flag cleared, the job would be claimed once the delete removed the catalog row, no longer find its commit, and index the deleted file again from scratch.
 - **Rejected:** keeping the flag on the requeued job (no claim takes a flagged job, so it would stay `QUEUED` for good), and letting it complete (the file is gone, and a `success` callback would announce it).
 - **Impact:** a committed job can now end `CANCELLED`, never `FAILED`. The delete removes the file's chunks; the job's own go through its recorded removal too.
+- **A delete that fails:** the job's end can't wait for the delete's outcome. A delete that took the fence over and then fails (its fence released, the file not removed) leaves a job that ended meanwhile `CANCELLED` with `deleted` and no callback, while the file stays in the catalog: its row still names the job, so the job's recorded removal doesn't run, and whatever chunks the delete didn't remove before failing stay searchable. The delete's own request fails, so its client retries it; the uploader's client, sent no callback, learns the file's state by reading it. A later delete or replace of the file settles it.
 
 ## D21. An S3 write streams its parts; the object keeps no SHA-256
 

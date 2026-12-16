@@ -124,10 +124,21 @@ class DocumentRepository(ABC):
     async def update_document(self, document_id: str, **fields: Any) -> DocumentRecord | None: ...
 
     @abstractmethod
-    async def delete_document(self, document_id: str) -> bool: ...
+    async def delete_document(self, document_id: str) -> bool:
+        """Delete one file by ``file_id``, in whichever partition holds it first.
+
+        Cancels no queue job of the file: a deployment with the queue deletes
+        through ``remove_file_from_partition``, which cancels them in its
+        transaction, so none is left to index the deleted file (#1604).
+        """
 
     @abstractmethod
-    async def delete_documents_by_partition(self, partition: str) -> int: ...
+    async def delete_documents_by_partition(self, partition: str) -> int:
+        """Delete every file of a partition, keeping the partition.
+
+        Cancels no queue job, as ``delete_document``: the partition's delete
+        (``PartitionRepository.delete_partition``) is the one that does.
+        """
 
     @abstractmethod
     async def count_documents(self, partition: str | list[str] | None = None, status: str | None = None) -> int: ...
