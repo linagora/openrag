@@ -20,7 +20,6 @@ const UserListPage = lazy(() => import("@/pages/admin/users/list"));
 const UserDetailPage = lazy(() => import("@/pages/admin/users/detail"));
 const SystemPage = lazy(() => import("@/pages/admin/system"));
 const SettingsPage = lazy(() => import("@/pages/app/settings"));
-const ChatPage = lazy(() => import("@/pages/app/chat"));
 
 const basename = import.meta.env.BASE_URL.replace(/\/+$/, "") || "/";
 
@@ -46,14 +45,8 @@ export const router = createBrowserRouter(
         { path: "documents/:partition/:fileId", element: <DocumentDetailPage /> },
         { path: "jobs", element: <JobListPage /> },
         { path: "jobs/:id", element: <JobDetailPage /> },
-        {
-          path: "chat",
-          element: (
-            <Suspense fallback={<div className="p-6">Loading...</div>}>
-              <ChatPage />
-            </Suspense>
-          ),
-        },
+        // Rendered by AdminLayout, which keeps it mounted across pages.
+        { path: "chat", element: null },
         {
           path: "settings",
           element: (

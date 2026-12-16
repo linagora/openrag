@@ -11,6 +11,7 @@ import {
   type RefObject,
 } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { useNavigate } from "react-router-dom";
 import {
   ArrowDown,
   ArrowUp,
@@ -280,14 +281,34 @@ function useLlmModelChoice(llm: AnsweringLlm | null, isAdmin: boolean) {
   return { models, chosen, choose, compare, setCompare };
 }
 
-export default function ChatPage() {
+/** The chat page; it stays mounted on the other pages (`visible` false), so its answers keep streaming. */
+export default function ChatPage({ visible = true }: { visible?: boolean }) {
   const { user, isAdmin } = useAuth();
   const storageKey = historyKey(user?.id);
   // Keyed by user: a different user never sees, or overwrites, another's history.
-  return <ChatView key={storageKey} storageKey={storageKey} userName={user?.display_name ?? null} isAdmin={isAdmin} />;
+  return (
+    <ChatView
+      key={storageKey}
+      storageKey={storageKey}
+      userName={user?.display_name ?? null}
+      isAdmin={isAdmin}
+      visible={visible}
+    />
+  );
 }
 
-function ChatView({ storageKey, userName, isAdmin }: { storageKey: string; userName: string | null; isAdmin: boolean }) {
+function ChatView({
+  storageKey,
+  userName,
+  isAdmin,
+  visible,
+}: {
+  storageKey: string;
+  userName: string | null;
+  isAdmin: boolean;
+  visible: boolean;
+}) {
+  const navigate = useNavigate();
   // A chat another tab is answering stays "answering" here; one left mid-answer is settled.
   const [initialConversations] = useState<Conversation[]>(() =>
     loadConversations(localStorage, storageKey, (tab, chat) => isAnswering(tab, chat)),
@@ -320,11 +341,13 @@ function ChatView({ storageKey, userName, isAdmin }: { storageKey: string; userN
   useLayoutEffect(() => {
     latest.current = conversations;
   }, [conversations]);
-  // Which chat is open when an answer finishes, read after the fact.
+  // Which chat is open, and whether the page is shown, when an answer finishes: read after the fact.
   const activeIdRef = useRef(activeId);
+  const visibleRef = useRef(visible);
   useLayoutEffect(() => {
     activeIdRef.current = activeId;
-  }, [activeId]);
+    visibleRef.current = visible;
+  }, [activeId, visible]);
   // Signing out clears the history while this page is still mounted: never write it back.
   const epoch = useRef(chatHistoryEpoch());
   const canSave = () => chatHistoryEpoch() === epoch.current;
@@ -595,6 +618,7 @@ function ChatView({ storageKey, userName, isAdmin }: { storageKey: string; userN
   );
 
   const onKey = useEffectEvent((event: globalThis.KeyboardEvent) => {
+    if (!visible) return;
     if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "o") {
       // An edit under way stays, and the browser keeps the key; a message being typed moves to the new chat.
       if (editing) return;
@@ -624,6 +648,7 @@ function ChatView({ storageKey, userName, isAdmin }: { storageKey: string; userN
   ) => {
     const controller = new AbortController();
     controllers.current.set(id, controller);
+    let failed = false;
     try {
       await Promise.all(
         jobs.map(async ({ answer, request, attached: files }) => {
@@ -651,16 +676,37 @@ function ChatView({ storageKey, userName, isAdmin }: { storageKey: string; userN
           } catch (error) {
             if (controller.signal.aborted)
               patchMessage(id, answer.id, () => ({ status: "stopped", tab: undefined, ...(cited ? { sources: cited } : {}) }));
-            else patchMessage(id, answer.id, () => ({ status: "error", error: errorMessage(error), tab: undefined }));
+            else {
+              failed = true;
+              patchMessage(id, answer.id, () => ({ status: "error", error: errorMessage(error), tab: undefined }));
+            }
           }
         }),
       );
     } finally {
       if (controllers.current.get(id) === controller) controllers.current.delete(id);
+      // Finished out of sight (another page, another chat): say so, with a way back.
+      if (!controller.signal.aborted && !(visibleRef.current && activeIdRef.current === id)) {
+        const title = latest.current.find((c) => c.id === id)?.title ?? "Chat";
+        const open = {
+          label: "Open",
+          onClick: () => {
+            setActiveId(id);
+            navigate("/chat");
+          },
+        };
+        if (failed) toast.error(`The answer failed: ${title}`, { action: open });
+        else toast.success(`Answer ready: ${title}`, { action: open });
+      }
       // Back to the box, unless the reader went elsewhere (another chat, an edit).
       const focused = document.activeElement;
       const composer = inputRef.current;
-      if (activeIdRef.current === id && composer && (!focused || focused === document.body || composer.form?.contains(focused)))
+      if (
+        visibleRef.current &&
+        activeIdRef.current === id &&
+        composer &&
+        (!focused || focused === document.body || composer.form?.contains(focused))
+      )
         composer.focus();
     }
   };
