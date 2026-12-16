@@ -1483,7 +1483,10 @@ async def test_claim_skips_expired_fence_held_by_a_queued_job(postgres_store, su
     await repository.enqueue(holder, default_quota=-1)
     # Model two persisted attempts for one file without exercising supersession.
     await postgres_store.pool.execute(
-        "INSERT INTO jobs (id, partition, file_id, user_id, lane, status) VALUES ($1, $2, $3, $4, 'cpu', 'QUEUED')",
+        """
+        INSERT INTO jobs (id, partition, partition_id, file_id, user_id, lane, status)
+        SELECT $1, p.partition, p.id, $3, $4, 'cpu', 'QUEUED' FROM partitions p WHERE p.partition = $2
+        """,
         submission.id,
         submission.partition,
         submission.file_id,
@@ -1505,8 +1508,9 @@ async def test_claim_skips_queued_jobs_whose_partition_was_deleted(postgres_stor
     repository = postgres_store.job_repo
     await postgres_store.pool.execute(
         """
-        INSERT INTO jobs (id, partition, file_id, user_id, lane, status, priority)
-        VALUES ('orphaned-partition-job', $1, 'orphaned-file', $2, 'cpu', 'QUEUED', 100)
+        INSERT INTO jobs (id, partition, partition_id, file_id, user_id, lane, status, priority)
+        SELECT 'orphaned-partition-job', p.partition, p.id, 'orphaned-file', $2, 'cpu', 'QUEUED', 100
+          FROM partitions p WHERE p.partition = $1
         """,
         submission.partition,
         submission.user_id,

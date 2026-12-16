@@ -1700,14 +1700,15 @@ def _reuse_before_the_file_locks(store, job_id: str, *, object_key: str, monkeyp
             await store.pool.execute("DELETE FROM jobs WHERE id = $1", job_id)
             await store.pool.execute(
                 """
-                INSERT INTO jobs (id, status, partition, file_id, lane, user_id, object_key, created_at)
-                VALUES ($1, 'QUEUED', $2, $3, 'cpu', $4, $5, clock_timestamp())
+                INSERT INTO jobs (id, status, partition, partition_id, file_id, lane, user_id, object_key, created_at)
+                VALUES ($1, 'QUEUED', $2, $6, $3, 'cpu', $4, $5, clock_timestamp())
                 """,
                 job_id,
                 old["partition"],
                 old["file_id"],
                 old["user_id"],
                 object_key,
+                old["partition_id"],
             )
         return await execute(self, query, *args, **kwargs)
 
