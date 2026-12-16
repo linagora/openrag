@@ -1,10 +1,9 @@
 import { useAuth } from "@/lib/auth";
 import { apiUrl, request, TOKEN_KEY } from "@/lib/api/client";
 import { useNavigate } from "react-router-dom";
-import { LogOut, MessageSquare, MessagesSquare } from "lucide-react";
+import { LogOut, MessageSquare } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { NewBadge } from "@/components/shared/new-badge";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { toast } from "sonner";
@@ -81,16 +80,6 @@ export function Header() {
       {user && (
         // Narrow screens: icons only, so Log out stays in view.
         <div className="flex min-w-0 items-center gap-2 sm:gap-5">
-          <Button variant="outline" size="sm" onClick={() => navigate("/chat")} aria-label="Open Chat v2 (Beta)">
-            <MessagesSquare className="h-4 w-4" />
-            <span className="hidden sm:inline">Chat v2</span>
-            <span className="hidden rounded bg-primary/10 px-1 py-px text-[10px] font-semibold uppercase text-primary sm:inline">
-              Beta
-            </span>
-            <span className="hidden sm:inline-flex">
-              <NewBadge feature="header.chat_v2" />
-            </span>
-          </Button>
           {user.chainlit_enabled === true && (
             <TooltipProvider>
               <Tooltip>

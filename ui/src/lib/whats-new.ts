@@ -63,7 +63,7 @@ export const NEW_SINCE: Readonly<Record<string, string>> = {
   // gate: each anchors on a whole registry line, which starts with the quoted
   // key and nothing else — see FEATURE_TAG.md.
   //   "models.reranker": "UNRELEASED",
-  "header.chat_v2": "UNRELEASED",
+  "sidebar.chat_v2": "UNRELEASED",
   "partitions.embedder_swap": "2.3.2",
   "partitions.workspaces": "2.3.6",
 };

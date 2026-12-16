@@ -211,7 +211,7 @@ function useAnsweringLlm(model: string, workspacePartition: string | null, isAdm
   });
   const endpointsQuery = useQuery({
     queryKey: ["chat-v2", "llm-endpoints"],
-    enabled: isAdmin,
+    enabled: isAdmin && !!model,
     staleTime: 60_000,
     retry: false,
     queryFn: () => listModelEndpoints("llm"),
@@ -269,7 +269,10 @@ function useLlmModelChoice(llm: AnsweringLlm | null, isAdmin: boolean) {
   return { models, chosen, choose, compare, setCompare };
 }
 
-/** The chat page; it stays mounted on the other pages (`visible` false), so its answers keep streaming. */
+/**
+ * The chat page. It is mounted on the other pages too (`visible` false): its
+ * chats show in the sidebar everywhere, and its answers keep streaming.
+ */
 export default function ChatPage({
   visible = true,
   sidebarTop = null,
@@ -407,7 +410,15 @@ function ChatView({
   // As in Chainlit, the scope is fixed once the conversation starts.
   const locked = !!active;
 
-  const modelsQuery = useQuery({ queryKey: ["chat-v2", "models"], queryFn: listChatModels, staleTime: 60_000 });
+  // Nothing is asked of the server until the page is first shown.
+  const [opened, setOpened] = useState(visible);
+  if (visible && !opened) setOpened(true);
+  const modelsQuery = useQuery({
+    queryKey: ["chat-v2", "models"],
+    queryFn: listChatModels,
+    enabled: opened,
+    staleTime: 60_000,
+  });
   const models = useMemo(() => modelsQuery.data ?? [], [modelsQuery.data]);
   const workspacesQuery = useWorkspaceOptions(model, models, workspacesWanted || workspace !== NO_WORKSPACE);
   const workspaceOptions = workspacesQuery.data?.options ?? [];
@@ -528,8 +539,8 @@ function ChatView({
 
   useLayoutEffect(() => {
     const el = scrollRef.current;
-    if (el && stickToBottom.current) el.scrollTop = el.scrollHeight;
-  }, [messages]);
+    if (el && visible && stickToBottom.current) el.scrollTop = el.scrollHeight;
+  }, [messages, visible]);
 
   useEffect(() => {
     stickToBottom.current = true;
@@ -566,10 +577,8 @@ function ChatView({
     [],
   );
 
-  /** Start a new chat; from the shortcut, the message being typed is kept. */
   // Overlays take focus when they open and give it back when they close.
   const sourceOpener = useRef<HTMLElement | null>(null);
-  const composeOnSidebarClose = useRef(false);
 
   const openSourceAt = (messageId: string, index: number) => {
     if (!openSource) sourceOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -582,31 +591,35 @@ function ChatView({
     if (opener?.isConnected) window.setTimeout(() => opener.focus(), 0);
   };
 
-  /** On a phone, close the sidebar over the chat; `compose` then puts the focus in the message box. */
-  const leaveSidebar = useCallback(
+  // Picked in the sidebar: from another page, or on a phone, where the sidebar covers the chat.
+  const outOfReach = !visible || (isMobile && !!slots.history);
+  const composeOnceReached = useRef(false);
+  /** Show the chat page, the phone's sidebar closed; `compose` puts the focus in the message box. */
+  const showChat = useCallback(
     (compose: boolean) => {
-      if (!isMobile || !slots.history) return false;
-      composeOnSidebarClose.current = compose;
-      setOpenMobile(false);
-      return true;
+      if (isMobile) setOpenMobile(false);
+      if (!visible) navigate("/chat");
+      if (outOfReach) composeOnceReached.current = compose;
+      else if (compose) window.setTimeout(() => inputRef.current?.focus(), 0);
     },
-    [isMobile, slots.history, setOpenMobile],
+    [isMobile, setOpenMobile, visible, navigate, outOfReach],
   );
   useEffect(() => {
-    if (slots.history || !composeOnSidebarClose.current) return;
-    composeOnSidebarClose.current = false;
+    if (outOfReach || !composeOnceReached.current) return;
+    composeOnceReached.current = false;
     // After the closing sidebar has given the focus back to its toggle.
     window.setTimeout(() => inputRef.current?.focus(), 0);
-  }, [slots.history]);
+  }, [outOfReach]);
 
   /**
    * Start a new chat, on the default scope. From the shortcut, the message
-   * being typed moves to it with its scope and documents.
+   * being typed moves to it with its scope and documents. From another page,
+   * a new chat not sent yet is found as it was left.
    */
   const newChat = useCallback(
     (keepDraft = false) => {
       setActiveId(null);
-      if (keepDraft) {
+      if (keepDraft || (!visible && activeId === null)) {
         setDraftModel(model);
         setDraftWorkspace(workspace);
       } else {
@@ -615,9 +628,9 @@ function ChatView({
         setDraftModel(models.includes(ALL_PARTITIONS_MODEL) ? ALL_PARTITIONS_MODEL : (models[0] ?? ""));
         setDraftWorkspace(NO_WORKSPACE);
       }
-      if (!leaveSidebar(true)) window.setTimeout(() => inputRef.current?.focus(), 0);
+      showChat(true);
     },
-    [leaveSidebar, models, model, workspace],
+    [showChat, visible, activeId, models, model, workspace],
   );
 
   const onKey = useEffectEvent((event: globalThis.KeyboardEvent) => {
@@ -926,11 +939,11 @@ function ChatView({
     toast("Chat deleted", { action: { label: "Undo", onClick: restore } });
   };
 
-  /** Open a chat; picked with the keyboard on a phone, focus goes on to its message box. */
+  /** Open a chat; picked with the keyboard from out of the chat's reach, focus goes on to its message box. */
   const selectConversation = (id: string, byKeyboard = false) => {
     if (id !== activeId) setAttachments([]);
     setActiveId(id);
-    leaveSidebar(byKeyboard);
+    showChat(byKeyboard && outOfReach);
   };
 
   const activeSource = useMemo(() => {
@@ -971,6 +984,7 @@ function ChatView({
   const composer = (
     <Composer
       inputRef={inputRef}
+      visible={visible}
       value={input}
       onChange={setInput}
       onSubmit={() => void submit(input)}
@@ -1015,16 +1029,15 @@ function ChatView({
   return (
     <TooltipProvider delayDuration={300}>
       <div className="relative -m-6 flex h-[calc(100svh-3.5rem)] min-h-[480px] overflow-hidden bg-background">
-        {visible && (
-          <ChatSidebar
-            slots={slots}
-            conversations={conversations}
-            activeId={activeId}
-            onNew={() => newChat()}
-            onSelect={selectConversation}
-            onDelete={deleteConversation}
-          />
-        )}
+        <ChatSidebar
+          slots={slots}
+          onChatPage={visible}
+          conversations={conversations}
+          activeId={activeId}
+          onNew={() => newChat()}
+          onSelect={selectConversation}
+          onDelete={deleteConversation}
+        />
 
         {/* Main column: out of reach while an overlay covers it */}
         <div className="relative flex min-w-0 flex-1 flex-col" inert={covered}>
@@ -1301,6 +1314,7 @@ function ScopePicker({
 
 function Composer({
   inputRef,
+  visible,
   value,
   onChange,
   onSubmit,
@@ -1321,6 +1335,8 @@ function Composer({
   onAttachWorkspaceGone,
 }: {
   inputRef: RefObject<HTMLTextAreaElement | null>;
+  /** The chat page is shown. */
+  visible: boolean;
   value: string;
   onChange: (value: string) => void;
   onSubmit: () => void;
@@ -1344,10 +1360,11 @@ function Composer({
   // Grow with the text up to a cap; `field-sizing` isn't supported everywhere (Firefox).
   useLayoutEffect(() => {
     const el = inputRef.current;
-    if (!el) return;
+    // Hidden, it has no height to measure.
+    if (!el || !visible) return;
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight, 240)}px`;
-  }, [value, inputRef]);
+  }, [value, inputRef, visible]);
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {

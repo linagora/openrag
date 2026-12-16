@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Header } from "./header";
 import { TOKEN_KEY } from "@/lib/api/client";
@@ -10,7 +10,6 @@ const authState = vi.hoisted(() => ({
 }));
 
 // The NEW badge reads the app version through a query: not what these tests are about.
-vi.mock("@/components/shared/new-badge", () => ({ NewBadge: () => null }));
 
 vi.mock("@/lib/auth", () => ({
   useAuth: () => ({
@@ -132,24 +131,6 @@ describe("Header", () => {
     await vi.advanceTimersByTimeAsync(3000);
 
     expect(openedWindow.location.href).toBe("/chainlit/");
-  });
-
-  it("opens Chat v2 in the app, with or without Chainlit", () => {
-    authState.chainlitEnabled = false;
-
-    render(
-      <MemoryRouter initialEntries={["/"]}>
-        <Routes>
-          <Route path="/" element={<Header />} />
-          <Route path="/chat" element={<div>chat page</div>} />
-        </Routes>
-      </MemoryRouter>,
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: /open chat v2/i }));
-
-    expect(screen.getByText("chat page")).toBeTruthy();
-    expect(openMock).not.toHaveBeenCalled();
   });
 
   it("hides the Chainlit chat link when Chainlit is disabled", () => {

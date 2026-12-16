@@ -57,9 +57,9 @@ export function AppSidebar({
   topRef,
   historyRef,
 }: {
-  /** Where the chat page renders "New chat", above the navigation. */
+  /** Where the chat renders "New chat", above the navigation. */
   topRef?: Ref<HTMLDivElement>;
-  /** Where the chat page renders the past chats, below the navigation. */
+  /** Where the chat renders the past chats, below the navigation. */
   historyRef?: Ref<HTMLDivElement>;
 }) {
   const location = useLocation();
@@ -142,7 +142,8 @@ export function AppSidebar({
           </span>
         </Link>
       </SidebarHeader>
-      <div ref={topRef} className="shrink-0" />
+      {/* The height of "New chat": the navigation doesn't move when the chat loads. */}
+      <div ref={topRef} className="min-h-12 shrink-0" />
       <SidebarContent className="px-3 py-3 overflow-x-hidden group-data-[collapsible=icon]:px-1.5">
         <SidebarGroup>
           <SidebarGroupContent>

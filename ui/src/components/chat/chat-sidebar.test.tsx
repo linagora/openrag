@@ -6,6 +6,8 @@ import { expect, it, vi } from "vitest";
 import type { Conversation } from "@/lib/chat-history";
 import { ChatSidebar } from "./chat-sidebar";
 
+vi.mock("@/components/shared/new-badge", () => ({ NewBadge: () => null }));
+
 const chat = (id: string, title: string, content: string): Conversation => ({
   id,
   title,
@@ -17,7 +19,7 @@ const chat = (id: string, title: string, content: string): Conversation => ({
 });
 const chats = [chat("a", "Invoices", "How many invoices?"), chat("b", "Holidays", "When is the office closed?")];
 
-function Harness({ onSelect = vi.fn(), onNew = vi.fn() }) {
+function Harness({ onSelect = vi.fn(), onNew = vi.fn(), onChatPage = true }) {
   const [top, setTop] = useState<HTMLElement | null>(null);
   const [history, setHistory] = useState<HTMLElement | null>(null);
   return (
@@ -26,6 +28,7 @@ function Harness({ onSelect = vi.fn(), onNew = vi.fn() }) {
       <div ref={setHistory} data-testid="history" />
       <ChatSidebar
         slots={{ top, history }}
+        onChatPage={onChatPage}
         conversations={chats}
         activeId="a"
         onNew={onNew}
@@ -50,6 +53,12 @@ it("puts New chat in the top slot and the chats in the history slot", async () =
   expect(onSelect.mock.calls[0][0]).toBe("b");
 });
 
+it("lists the chats on the other pages, none marked as open", () => {
+  render(<Harness onChatPage={false} />);
+  expect(screen.getByRole("button", { name: "New chat" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Invoices" }).getAttribute("aria-current")).toBeNull();
+});
+
 it("searches the titles and the messages", async () => {
   render(<Harness />);
   await userEvent.type(screen.getByRole("textbox", { name: "Search chats" }), "office");
@@ -64,6 +73,7 @@ it("renders nothing while the sidebar is closed", () => {
   const { container } = render(
     <ChatSidebar
       slots={{ top: null, history: null }}
+      onChatPage
       conversations={chats}
       activeId={null}
       onNew={vi.fn()}

@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { Search, SquarePen, Trash2, TriangleAlert } from "lucide-react";
 
 import { sidebarItemClassName, sidebarItemInactiveClassName } from "@/components/layout/sidebar-item";
+import { NewBadge } from "@/components/shared/new-badge";
 import { MAX_CONVERSATIONS, groupByDate, type Conversation } from "@/lib/chat-history";
 import { cn } from "@/lib/utils";
 
@@ -15,11 +16,13 @@ export interface ChatSidebarSlots {
 }
 
 /**
- * The chat's part of the app's sidebar: "New chat" at the top, the past chats
- * below the navigation. The sidebar folded to icons keeps only "New chat".
+ * The chat's part of the app's sidebar, on every page: "New chat" at the top,
+ * the past chats below the navigation. The sidebar folded to icons keeps only
+ * "New chat".
  */
 export function ChatSidebar({
   slots,
+  onChatPage,
   conversations,
   activeId,
   onNew,
@@ -27,6 +30,8 @@ export function ChatSidebar({
   onDelete,
 }: {
   slots: ChatSidebarSlots;
+  /** The chat page is the one shown: its open chat is marked, and its shortcut works. */
+  onChatPage: boolean;
   conversations: Conversation[];
   activeId: string | null;
   onNew: () => void;
@@ -53,7 +58,7 @@ export function ChatSidebar({
             <button
               type="button"
               onClick={onNew}
-              title="New chat (Ctrl+Shift+O)"
+              title={onChatPage ? "New chat (Ctrl+Shift+O)" : "New chat"}
               aria-label="New chat"
               className={cn(
                 sidebarItemClassName,
@@ -62,6 +67,10 @@ export function ChatSidebar({
             >
               <SquarePen className="h-4.5 w-4.5 shrink-0" />
               <span className="truncate group-data-[collapsible=icon]:hidden">New chat</span>
+              <span className="ml-auto flex items-center gap-1.5 group-data-[collapsible=icon]:hidden">
+                <span className="rounded bg-sidebar-foreground/15 px-1 py-px text-[10px] font-semibold uppercase">Beta</span>
+                <NewBadge feature="sidebar.chat_v2" className="bg-sidebar-primary text-sidebar-primary-foreground" />
+              </span>
             </button>
           </div>,
           slots.top,
@@ -96,10 +105,10 @@ export function ChatSidebar({
                     <button
                       type="button"
                       onClick={(event) => onSelect(c.id, event.detail === 0)}
-                      aria-current={c.id === activeId || undefined}
+                      aria-current={(onChatPage && c.id === activeId) || undefined}
                       className={cn(
                         "flex w-full items-center gap-2 rounded-lg px-3 py-1.5 pr-8 text-left text-sm transition-colors",
-                        c.id === activeId
+                        onChatPage && c.id === activeId
                           ? "bg-sidebar-accent font-medium text-sidebar-accent-foreground"
                           : sidebarItemInactiveClassName,
                       )}
