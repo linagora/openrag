@@ -338,3 +338,40 @@ async def test_a_backend_refused_stops_the_mcp_server_before_anything_starts(mon
         await server._startup()
 
     assert calls == []
+
+
+def _ray_init_calls(monkeypatch, *, initialized: bool, address: str | None) -> list[dict]:
+    calls: list[dict] = []
+    monkeypatch.setattr(server.ray, "is_initialized", lambda: initialized)
+    monkeypatch.setattr(server.ray, "init", lambda **kwargs: calls.append(kwargs))
+    monkeypatch.delenv("RAY_DASHBOARD_HOST", raising=False)
+    if address is None:
+        monkeypatch.delenv("RAY_ADDRESS", raising=False)
+    else:
+        monkeypatch.setenv("RAY_ADDRESS", address)
+    return calls
+
+
+def test_the_mcp_server_starts_an_embedded_ray_on_loopback(monkeypatch):
+    calls = _ray_init_calls(monkeypatch, initialized=False, address=None)
+
+    server._start_ray()
+
+    assert calls == [{"dashboard_host": "127.0.0.1", "ignore_reinit_error": True, "_node_ip_address": "127.0.0.1"}]
+
+
+def test_the_mcp_server_joins_the_cluster_ray_address_names(monkeypatch):
+    calls = _ray_init_calls(monkeypatch, initialized=False, address="ray://head:10001")
+
+    server._start_ray()
+
+    assert calls == [{"address": "ray://head:10001", "ignore_reinit_error": True}]
+
+
+@pytest.mark.parametrize("address", [None, "ray://head:10001"], ids=["embedded", "cluster"])
+def test_the_mcp_server_leaves_a_running_ray_alone(monkeypatch, address):
+    calls = _ray_init_calls(monkeypatch, initialized=True, address=address)
+
+    server._start_ray()
+
+    assert calls == []

@@ -18,8 +18,12 @@ from core.utils.exceptions import ConfigError
 if TYPE_CHECKING:
     from .root import Settings
 
-#: Whether the API can enqueue uploads with ``queue``. False until the queue
-#: dispatcher lands (#1582), which removes this flag and its refusal.
+#: Whether the API can run with ``queue``. False until all three of these land:
+#: the queue dispatcher (#1582), and the container (#1599) and the readiness
+#: check and admin actor routes (#1600) choosing by backend. The last of them
+#: removes this flag and its refusal. Lifted earlier, the first request that
+#: reaches a Ray actor (``/users/info``, for one) would start a default Ray,
+#: without the startup's loopback and dashboard settings.
 QUEUE_DISPATCHER_AVAILABLE = False
 
 
@@ -40,14 +44,14 @@ def check_indexing_backend(settings: Settings, environ: Mapping[str, str] = os.e
         return
     if not QUEUE_DISPATCHER_AVAILABLE:
         raise ConfigError(
-            "INDEXING_BACKEND=queue is not available yet: the API cannot enqueue uploads before the "
-            "queue dispatcher lands. Use INDEXING_BACKEND=ray.",
+            "INDEXING_BACKEND=queue is not available yet: the API cannot enqueue uploads, and still "
+            "reaches Ray outside its startup. Use INDEXING_BACKEND=ray.",
             code="INDEXING_BACKEND_UNAVAILABLE",
         )
     if settings.ray.serve.enable:
         raise ConfigError(
-            "ENABLE_RAY_SERVE=true needs INDEXING_BACKEND=ray: Ray Serve runs the API on Ray. "
-            "Set ENABLE_RAY_SERVE=false to run the queue backend.",
+            "Ray Serve is on (ENABLE_RAY_SERVE, or ray.serve.enable in the config file) with "
+            "INDEXING_BACKEND=queue: it belongs to the Ray backend. Turn it off to run the queue backend.",
             code="INDEXING_BACKEND_CONFLICT",
         )
     if environ.get("RAY_ADDRESS", "").strip():
@@ -58,8 +62,9 @@ def check_indexing_backend(settings: Settings, environ: Mapping[str, str] = os.e
         )
     if settings.loader.file_fences != "postgres":
         raise ConfigError(
-            f"FILE_FENCES={settings.loader.file_fences} with INDEXING_BACKEND=queue: a queue job holds "
-            "its file's fence in Postgres. Set FILE_FENCES=postgres, or set INDEXING_BACKEND=ray.",
+            f"FILE_FENCES={settings.loader.file_fences} (or loader.file_fences in the config file) with "
+            "INDEXING_BACKEND=queue: a queue job holds its file's fence in Postgres. "
+            "Set FILE_FENCES=postgres, or set INDEXING_BACKEND=ray.",
             code="INDEXING_BACKEND_CONFLICT",
         )
 

@@ -21,9 +21,18 @@ from core.utils.exceptions import ConfigError
 
 @pytest.fixture(scope="module")
 def main():
-    """``api.main``, imported without Chainlit, whose mount needs the app's working directory."""
+    """``api.main``, imported without Chainlit, whose mount needs the app's working directory.
+
+    The modules it replaces come back afterwards, in ``sys.modules`` and as the ``api`` package's
+    attributes, so a later ``from api import main`` gets the original.
+    """
+    import api
+
     names = ("api.runtime_flags", "api.main")
     loaded = {name: sys.modules[name] for name in names if name in sys.modules}
+    attributes = {
+        name: getattr(api, name.rpartition(".")[2]) for name in loaded if hasattr(api, name.rpartition(".")[2])
+    }
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("WITH_CHAINLIT_UI", "false")
         for name in names:
@@ -33,6 +42,11 @@ def main():
         finally:
             for name in names:
                 sys.modules.pop(name, None)
+                attribute = name.rpartition(".")[2]
+                if name in attributes:
+                    setattr(api, attribute, attributes[name])
+                elif hasattr(api, attribute):
+                    delattr(api, attribute)
             sys.modules.update(loaded)
 
 

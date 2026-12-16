@@ -23,7 +23,7 @@ def _settings(backend: str = "queue", *, serve: bool = False, fences: str = "pos
 
 @pytest.fixture
 def queue_dispatcher(monkeypatch):
-    """The queue dispatcher (#1582), which lifts the refusal of ``queue``."""
+    """The last of #1582, #1599 and #1600 to land, which lifts the refusal of ``queue``."""
     monkeypatch.setattr(indexing_backend, "QUEUE_DISPATCHER_AVAILABLE", True)
 
 
@@ -54,9 +54,15 @@ def test_the_ray_backend_is_never_refused():
     check_indexing_backend(_settings("ray", serve=True, fences="ray"), {"RAY_ADDRESS": "ray://head:10001"})
 
 
-def test_the_queue_backend_is_refused_until_the_api_can_enqueue():
+@pytest.mark.parametrize(
+    ("serve", "environ", "fences"),
+    [(False, {}, "postgres"), (True, {"RAY_ADDRESS": "ray://head:10001"}, "ray")],
+    ids=["alone", "before any conflict"],
+)
+def test_the_queue_backend_is_refused_until_the_api_can_run_without_ray(serve, environ, fences):
+    """First, so a deployment that also sets a Ray setting is told the backend isn't open, not to change it."""
     with pytest.raises(ConfigError, match="INDEXING_BACKEND=queue is not available yet") as refused:
-        check_indexing_backend(_settings("queue"), {})
+        check_indexing_backend(_settings("queue", serve=serve, fences=fences), environ)
 
     assert refused.value.code == "INDEXING_BACKEND_UNAVAILABLE"
 
