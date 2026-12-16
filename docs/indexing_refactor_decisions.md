@@ -359,7 +359,7 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Rejected:** walking `DATA_DIR` and copying every file (orphans and anything else stored there would be copied too, and a file the catalog names by an `object_key` of another layout would land under the wrong key); overwriting an object of another size; copying in parallel (two `legacy/` keys, one under the other, can't be written at once); sending S3 checksums (`ChecksumSHA256`): each request is already signed with the SHA-256 of its body, which the store checks on receipt.
 - **Impact:** files no row names stay on the volume. `scripts/find_orphan_originals.py`, run with `UPLOAD_STORE=fs`, lists the ones it takes for uploads: every file under `originals/`, `uploads/` and `tmp/`, whoever put it there (`--delete` removes it like the others), and those directly under `DATA_DIR` whose name starts with the upload's timestamp prefix. Nothing is deleted from the bucket either: a file deleted after a run copied it keeps its copy there, which `scripts/find_orphan_originals.py` removes after the switch (`upgrading.md` asks for it). Nothing is read back from the bucket, and a second run checks sizes only. The size check can't tell two files of one size apart; keys are written once per upload, so only a `legacy/` markdown copy rewritten after the switch could match it.
 
-## D30. The orphan sweep judges a chunk by `indexed_at` and by what may still write its file
+## D37. The orphan sweep judges a chunk by `indexed_at` and by what may still write its file
 
 **#1431**, `services/storage/orphan_sweep.py`, `DocumentRepository.get_sweep_states`, `JobRepository.list_deleted_partitions`, `scripts/reconcile_catalog.py --sweep`. Status: taken.
 
