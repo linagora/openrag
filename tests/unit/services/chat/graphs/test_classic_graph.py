@@ -82,6 +82,9 @@ class RecordingSteps(ClassicSteps):
     async def prompt(self, state, ctx):
         return await self._record("prompt")
 
+    def digested(self, state):
+        return state.get("intent") == "summary"
+
 
 def _context(*, route: Route = Route.DOCUMENTS, **metadata) -> ChatContext:
     return ChatContext(
@@ -142,6 +145,23 @@ async def test_a_summary_of_attachments_skips_the_search_and_reads_the_files_in_
     steps = RecordingSteps(scope=_ATTACHED, intent={"intent": "summary"})
 
     assert await _run(steps, _context()) == ["scope", "intent", "budget", "digest", "prompt"]
+
+
+@pytest.mark.asyncio
+async def test_attachments_without_text_go_back_to_the_search_path():
+    steps = RecordingSteps(
+        scope=_ATTACHED,
+        intent={"intent": "summary"},
+        digest={"intent": "question"},
+        route=_NOT_CASUAL,
+        contextualize={"queries": _QUERIES},
+        retrieve=_FOUND,
+    )
+
+    ran = await _run(steps, _context())
+
+    assert ran[:5] == ["scope", "intent", "budget", "digest", "route"]
+    assert "retrieve" in ran
 
 
 @pytest.mark.asyncio

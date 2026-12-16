@@ -60,6 +60,10 @@ if TYPE_CHECKING:
     from services.chat.prompt_settings import PartitionPromptSettings
 
 _DATE_FORMAT = "%A, %B %d, %Y, %H:%M:%S"
+_MISSING_NOTICE = (
+    "[Coverage notice: the summaries of these attached files do not fit in the prompt and are missing: "
+    "{files}. Tell the user that these files are not covered.]"
+)
 
 
 @dataclass(frozen=True)
@@ -476,8 +480,18 @@ class ClassicSteps:
 
     async def digest(self, state: ClassicState, ctx: ChatContext) -> dict[str, Any]:
         """The attached files, each summarised from all of its chunks, as the sources."""
-        docs = await self._attachment_summarizer.summarize(ctx.llm, state["scope"], state.get("room"))
+        docs = await self._attachment_summarizer.summarize(
+            ctx.llm, state["scope"], state.get("room"), ctx.max_prompt_tokens
+        )
+        if not docs:
+            # Nothing readable in the attached files: answer as a question, from a search.
+            return {"intent": "question"}
         return {"docs": docs, "retrieved_docs": docs}
+
+    @staticmethod
+    def digested(state: ClassicState) -> bool:
+        """Whether ``digest`` found the attached files' text, so the prompt can follow."""
+        return state.get("intent") == "summary"
 
     async def prompt(self, state: ClassicState, ctx: ChatContext) -> dict[str, Any]:
         """The answer messages, with as many sources as the window takes."""
@@ -503,9 +517,13 @@ class ClassicSteps:
             )
         headroom = None if room is None else room - web_tokens
         candidates = docs
+        # A file's digest is not one of many search results: none is left to top_n.
+        top_n = len(docs) if self.is_summary(state) else None
         docs = [
             docs[i]
-            for i in self._prompt_settings.fit_sources(docs, state["scope"].partitions, headroom, ctx.partition_configs)
+            for i in self._prompt_settings.fit_sources(
+                docs, state["scope"].partitions, headroom, ctx.partition_configs, top_n=top_n
+            )
         ]
 
         def assemble(docs: list, web_candidates: list) -> tuple[list[dict], list]:
@@ -515,6 +533,12 @@ class ClassicSteps:
                 any_retrieved=bool(candidates),
                 length_function=get_num_tokens(),
             )
+            if self.is_summary(state):
+                # Every attached file gets its digest; the answer names those that could not.
+                kept = {id(d) for d in docs}
+                missing = [_file_name(d) for d in candidates if id(d) not in kept]
+                if missing:
+                    context = f"{context}{SOURCE_SEPARATOR}{_MISSING_NOTICE.format(files=', '.join(missing))}"
             web_shown: list = []
             if web_candidates:
                 start = len(docs) + 1
@@ -545,6 +569,11 @@ class ClassicSteps:
             "web_results": web_results,
             "citation_protocol_active": True,
         }
+
+
+def _file_name(doc) -> str:
+    metadata = doc.metadata or {}
+    return str(metadata.get("filename") or metadata.get("original_filename") or metadata.get("file_id") or "unknown")
 
 
 class ClassicRun(NamedTuple):

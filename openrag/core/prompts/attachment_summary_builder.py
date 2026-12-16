@@ -10,7 +10,7 @@ from __future__ import annotations
 
 SYSTEM_PROMPT_INTENT = """You read the end of a conversation in which the user attached one or more files.
 Decide what the user's last message asks for:
-- "summary": a summary, synopsis, overview, abstract, recap or gist of the attached file(s) as a whole, or a request to redo or adjust such a summary (shorter, longer, other language, other format, other focus), in any language.
+- "summary": a summary, synopsis, overview, abstract, recap or gist of the attached file(s) as a whole, a question about what the file(s) as a whole are about or contain ("what is this document about?", "de quoi parle ce fichier ?"), or a request to redo or adjust such a summary (shorter, longer, other language, other format, other focus), in any language.
 - "question": anything else: a question about the content, a search for a fact, an extraction, a comparison, a translation or rewriting of a passage, a greeting.
 When unsure, answer "question".
 

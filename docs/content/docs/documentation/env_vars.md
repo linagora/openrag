@@ -730,7 +730,7 @@ When a chat request names files in `metadata.attachments`, a small LLM call deci
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| `ATTACHMENT_SUMMARY_MAX_TOKENS` | `int` | 200000 | Maximum tokens read across all attached files, shared equally between them. The rest is left unread and reported as partial |
+| `ATTACHMENT_SUMMARY_MAX_TOKENS` | `int` | 200000 | Maximum tokens read across all attached files, shared equally between the files (a file in two partitions counts twice). The rest is left unread and reported as partial |
 | `ATTACHMENT_SUMMARY_GROUP_TOKENS` | `int` | 6000 | Token budget of one group of consecutive chunks, summarized by one LLM call |
 | `ATTACHMENT_SUMMARY_ROUTER_TIMEOUT` | `float` | 10.0 | Seconds to wait for the question-or-summary decision. On timeout or failure, the request is treated as a question |
 

@@ -24,6 +24,8 @@ logger = get_logger()
 
 Intent = Literal["summary", "question"]
 
+_MAX_COMPLETION_TOKENS = 512
+
 
 class AttachmentIntentRouter:
     """Tells a request for a summary of the attached files from a question about them.
@@ -42,7 +44,8 @@ class AttachmentIntentRouter:
                 resp = await asyncio.wait_for(
                     llm.chat(
                         build_intent_messages(messages),
-                        max_tokens=32,
+                        # Room for a reasoning model to think before the JSON.
+                        max_completion_tokens=_MAX_COMPLETION_TOKENS,
                         temperature=0,
                         response_format={"type": "json_object"},
                     ),

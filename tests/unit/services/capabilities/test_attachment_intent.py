@@ -18,6 +18,7 @@ class FakeLLM:
 
     async def chat(self, messages, **kwargs):
         self.calls.append(messages)
+        self.kwargs = kwargs
         await asyncio.sleep(self._delay)
         if self._error:
             raise self._error
@@ -81,3 +82,20 @@ async def test_the_router_reads_the_last_turns_so_a_follow_up_is_understood():
     assert "Summarize the file" in prompt
     assert "and shorter?" in prompt
     assert "client prompt" not in prompt
+
+
+@pytest.mark.asyncio
+async def test_the_call_leaves_a_reasoning_model_room_to_think():
+    llm = FakeLLM(reply=json.dumps({"intent": "summary"}))
+
+    await _router().classify(llm, _MESSAGES)
+
+    assert llm.kwargs["max_completion_tokens"] >= 512
+    assert "max_tokens" not in llm.kwargs
+
+
+def test_a_question_about_what_the_file_is_about_is_a_summary():
+    from core.prompts.attachment_summary_builder import SYSTEM_PROMPT_INTENT
+
+    assert "what is this document about" in SYSTEM_PROMPT_INTENT
+    assert "de quoi parle ce fichier" in SYSTEM_PROMPT_INTENT

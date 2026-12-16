@@ -49,6 +49,7 @@ flowchart TD
     retrieve -->|otherwise| budget
     budget -->|summary of attachments| digest
     digest --> prompt
+    digest -->|no readable text| route
     budget -->|map-reduce requested| summarize
     budget -->|otherwise| prompt
     summarize --> prompt
@@ -65,7 +66,7 @@ flowchart TD
 | `small_talk` | Writes a short casual-answer prompt, with no search | 413 when the conversation does not fit in the window |
 | `retrieve` | Searches the documents, the web, or both at the same time | — |
 | `intent` | Runs only when the scope kept at least one attachment. One small LLM call reads the last messages and answers "summary" or "question". A failure, a timeout or an unclear reply means "question" | — |
-| `digest` | Summary requests only. Reads every chunk of the attached files in document order, summarizes consecutive groups (map), then merges the partial summaries until they fit the room (reduce). Says so in the prompt when a file is only partly covered | — |
+| `digest` | Summary requests only. Reads every chunk of the attached files in document order, summarizes consecutive groups (map), then merges the partial summaries until they fit the room (reduce). One digest per file and partition, every one kept in the prompt regardless of `top_n`. Says so in the prompt when a file is only partly covered or its digest does not fit. When no attached file has text, the request goes on to `route` as a question | — |
 | `budget` | Picks the answer template and works out how much room the window leaves for sources | 413 when the conversation alone does not fit |
 | `summarize` | Map-reduce: keeps the relevant documents and replaces each with its summary. Runs only when the request asks for it | — |
 | `prompt` | Fits as many sources as the room takes, numbered documents first, then web results. Orders the documents by date when the question asks for "the last" or "the first", then writes the prompt | — |

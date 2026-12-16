@@ -6,8 +6,10 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import pytest
+from core.chat.budget import fit_sources
 from core.chat.scope import Scope
-from services.capabilities.attachment_summary import AttachmentSummarizer
+from core.utils.text import get_num_tokens
+from services.capabilities.attachment_summary import AttachmentSummarizer, _overhead, _truncate
 
 
 class FakeReader:
@@ -28,13 +30,18 @@ class FakeReader:
 class FakeLLM:
     """Answers a map call with ``S(<first word of each chunk>)`` and a merge with ``M(...)``."""
 
-    def __init__(self, fail_on: str | None = None):
+    def __init__(self, fail_on: str | None = None, reply: dict | None = None):
         self.calls: list[str] = []
+        self.kwargs: list[dict] = []
         self._fail_on = fail_on
+        self._reply = reply
 
     async def chat(self, messages, **kwargs):
         body = messages[1]["content"]
         self.calls.append(body)
+        self.kwargs.append(kwargs)
+        if self._reply is not None:
+            return {"choices": [self._reply]}
         if self._fail_on and self._fail_on in body:
             raise RuntimeError("down")
         if "Part 1:" in body:
@@ -96,7 +103,9 @@ async def test_summaries_are_merged_over_several_rounds_until_they_fit_the_room(
     reader = FakeReader({("p", "f"): [_chunk("f", n, words=30) for n in range(8)]})
     llm = FakeLLM()
 
-    docs = await _summarizer(reader, group_tokens=12).summarize(llm, _scope("f"), room=12)
+    docs = await _summarizer(reader, group_tokens=12).summarize(
+        llm, _scope("f"), room=12 + _overhead(_chunk("f", 0)["metadata"], get_num_tokens())
+    )
 
     merges = [c for c in llm.calls if "Part 1:" in c]
     assert len(llm.calls) - len(merges) == 8
@@ -182,3 +191,88 @@ async def test_a_file_without_chunks_is_left_out():
     docs = await _summarizer(FakeReader({})).summarize(FakeLLM(), _scope("f"), room=None)
 
     assert docs == []
+
+
+@pytest.mark.asyncio
+async def test_the_same_file_id_in_two_partitions_is_two_files_with_their_own_digest():
+    reader = FakeReader(
+        {
+            ("a", "f"): [{**_chunk("f", n), "content": f"c{n} alpha"} for n in range(2)],
+            ("b", "f"): [{**_chunk("f", n), "content": f"c{n} beta"} for n in range(2)],
+        }
+    )
+    llm = FakeLLM()
+
+    docs = await _summarizer(reader, max_tokens=1000).summarize(llm, _scope("f", partitions=("a", "b")), room=2000)
+
+    assert len(docs) == 2
+    assert len(llm.calls) == 2
+    # Never "alpha" and "beta" in one call: the chunks of the two files are not interleaved.
+    assert all(("alpha" in c) != ("beta" in c) for c in llm.calls)
+    assert sorted(d.metadata["filename"] for d in docs) == ["f.txt (partition a)", "f.txt (partition b)"]
+    assert all("(partition" in c for c in llm.calls)
+
+
+@pytest.mark.asyncio
+async def test_the_limit_and_the_room_are_shared_between_the_files_of_two_partitions():
+    reader = FakeReader({(p, "f"): [_chunk("f", n, words=30) for n in range(6)] for p in ("a", "b")})
+    llm = FakeLLM()
+
+    docs = await _summarizer(reader, max_tokens=120, group_tokens=70).summarize(
+        llm, _scope("f", partitions=("a", "b")), room=10_000
+    )
+
+    # 120 tokens for two files: each reads about 60, the rest is reported as unread.
+    assert all("the end was not read" in d.page_content for d in docs)
+    assert all("c5" not in d.page_content for d in docs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("room", [150, 400, 1000])
+async def test_a_digest_that_fills_the_room_is_still_a_source_that_fits(room):
+    reader = FakeReader({("p", "a"): [_chunk("a", 0)], ("p", "b"): [_chunk("b", 0)]})
+    llm = FakeLLM(reply={"message": {"content": " ".join(["word"] * 3000)}, "finish_reason": "stop"})
+
+    docs = await _summarizer(reader).summarize(llm, _scope("a", "b"), room=room)
+
+    # fit_sources renders the marker, the header and the separator around each digest.
+    assert fit_sources(docs, top_n=len(docs), headroom=room, length_function=get_num_tokens()) == [0, 1]
+
+
+def test_a_truncated_text_ends_under_its_target():
+    count = get_num_tokens()
+    text = " ".join(f"w{i}" for i in range(2000))
+
+    for target in (1, 7, 100, 999):
+        assert count(_truncate(text, target, count)) <= target
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"message": {"content": ""}, "finish_reason": "stop"},
+        {"message": {"content": None}, "finish_reason": "length"},
+        {"message": {"content": "a half summ"}, "finish_reason": "length"},
+    ],
+)
+async def test_an_empty_or_cut_short_reply_is_not_a_complete_summary(reply):
+    reader = FakeReader({("p", "f"): [_chunk("f", 0)]})
+
+    docs = await _summarizer(reader).summarize(FakeLLM(reply=reply), _scope("f"), room=None)
+
+    assert "no passage could be summarised" in docs[0].page_content
+    assert "half summ" not in docs[0].page_content
+
+
+@pytest.mark.asyncio
+async def test_a_group_never_exceeds_the_window_of_the_request():
+    reader = FakeReader({("p", "f"): [_chunk("f", n, words=30) for n in range(12)]})
+    llm = FakeLLM()
+
+    await _summarizer(reader, group_tokens=6000).summarize(llm, _scope("f"), room=10_000, window=500)
+
+    count = get_num_tokens()
+    # 400 tokens go to the instructions; the group and its summary share the rest.
+    assert len(llm.calls) > 1
+    assert all(count(c) + kw["max_completion_tokens"] <= 500 for c, kw in zip(llm.calls, llm.kwargs, strict=True))

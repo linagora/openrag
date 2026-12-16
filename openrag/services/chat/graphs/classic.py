@@ -26,7 +26,8 @@ answer, outside the graph. The graph runs with LangSmith tracing off
 With attachments, scope goes through ``intent`` first. A question continues to
 ``route`` as above. A request for a summary skips route, contextualize and
 retrieve: ``intent → budget → digest → prompt``, where ``digest`` replaces the
-sources with a summary of each attached file, read in full.
+sources with a summary of each attached file, read in full. Files with no text
+send the request back to ``route``, as a question.
 """
 
 from __future__ import annotations
@@ -135,6 +136,9 @@ def build_classic_graph(steps: ClassicSteps) -> _UntracedGraph:
     def after_intent(state: ClassicState) -> str:
         return "budget" if steps.is_summary(state) else "route"
 
+    def after_digest(state: ClassicState) -> str:
+        return "prompt" if steps.digested(state) else "route"
+
     def after_route(state: ClassicState, runtime: Runtime[ChatContext]) -> str:
         return "contextualize" if steps.needs_queries(state, runtime.context) else "trace_config"
 
@@ -177,7 +181,7 @@ def build_classic_graph(steps: ClassicSteps) -> _UntracedGraph:
     graph.add_conditional_edges("retrieve", after_retrieve, ["budget", END])
     graph.add_conditional_edges("budget", after_budget, ["digest", "summarize", "prompt"])
     graph.add_edge("summarize", "prompt")
-    graph.add_edge("digest", "prompt")
+    graph.add_conditional_edges("digest", after_digest, ["prompt", "route"])
     graph.add_edge("prompt", END)
     return _UntracedGraph(graph.compile(name="classic"))
 
