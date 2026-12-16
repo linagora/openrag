@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { beforeEach, expect, it, vi } from "vitest";
@@ -78,4 +78,22 @@ it("keeps the other pages when the chat fails", async () => {
   expect(await screen.findByText(/chat could not be loaded/i, undefined, { timeout: 10_000 })).toBeTruthy();
   expect(screen.getByRole("heading", { name: "The documents" })).toBeTruthy();
   quiet.mockRestore();
+});
+
+it("resizes the sidebar, keeps its width, and resets it on a double-click", async () => {
+  renderAt("/documents");
+  const handle = screen.getByRole("separator", { name: "Resize the sidebar" });
+  const width = () =>
+    handle.closest<HTMLElement>("[data-slot=sidebar-wrapper]")!.style.getPropertyValue("--sidebar-width");
+  const initial = width();
+
+  // Nothing has a size in jsdom: the first step lands on the minimum.
+  fireEvent.keyDown(handle, { key: "ArrowRight" });
+  fireEvent.keyDown(handle, { key: "ArrowRight" });
+  expect(localStorage.getItem("openrag_sidebar_width")).toBe("240");
+  expect(width()).toBe("min(240px, 50vw)");
+
+  fireEvent.doubleClick(handle);
+  expect(localStorage.getItem("openrag_sidebar_width")).toBeNull();
+  expect(width()).toBe(initial);
 });

@@ -62,13 +62,16 @@ export function ChatSidebar({
               aria-label="New chat"
               className={cn(
                 sidebarItemClassName,
-                "w-full bg-sidebar-foreground/10 text-sidebar-foreground hover:bg-sidebar-foreground/20",
+                "@container w-full bg-sidebar-foreground/10 text-sidebar-foreground hover:bg-sidebar-foreground/20",
               )}
             >
               <SquarePen className="h-4.5 w-4.5 shrink-0" />
               <span className="truncate group-data-[collapsible=icon]:hidden">New chat</span>
               <span className="ml-auto flex items-center gap-1.5 group-data-[collapsible=icon]:hidden">
-                <span className="rounded bg-sidebar-foreground/15 px-1 py-px text-[10px] font-semibold uppercase">Beta</span>
+                {/* Gone when the sidebar is narrowed: "New chat" stays whole. */}
+                <span className="hidden rounded bg-sidebar-foreground/15 px-1 py-px text-[10px] font-semibold uppercase @min-[185px]:inline">
+                  Beta
+                </span>
                 <NewBadge feature="sidebar.chat_v2" className="bg-sidebar-primary text-sidebar-primary-foreground" />
               </span>
             </button>

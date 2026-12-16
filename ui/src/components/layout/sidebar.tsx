@@ -1,4 +1,4 @@
-import type { Ref } from "react";
+import type { ReactNode, Ref } from "react";
 import { Link, useLocation } from "react-router-dom";
 import {
   LayoutDashboard,
@@ -56,11 +56,14 @@ const settingsItem: NavItem = { title: "Settings", href: "/settings", icon: User
 export function AppSidebar({
   topRef,
   historyRef,
+  resizeHandle,
 }: {
   /** Where the chat renders "New chat", above the navigation. */
   topRef?: Ref<HTMLDivElement>;
   /** Where the chat renders the past chats, below the navigation. */
   historyRef?: Ref<HTMLDivElement>;
+  /** The handle on its right edge. */
+  resizeHandle?: ReactNode;
 }) {
   const location = useLocation();
   const perms = usePermissions();
@@ -163,6 +166,7 @@ export function AppSidebar({
       <SidebarFooter className="px-3 py-3 border-t border-sidebar-border group-data-[collapsible=icon]:px-1.5">
         <SidebarMenu>{renderItem(settingsItem)}</SidebarMenu>
       </SidebarFooter>
+      {resizeHandle}
     </Sidebar>
   );
 }

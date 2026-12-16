@@ -1,7 +1,9 @@
-import { Component, lazy, Suspense, useState, type ReactNode } from "react";
+import { Component, lazy, Suspense, useState, type CSSProperties, type ReactNode } from "react";
 import { Outlet, useLocation } from "react-router-dom";
 import { SidebarProvider, SidebarInset } from "@/components/ui/sidebar";
+import { sidebarWidthCss, useSidebarWidth } from "@/hooks/use-sidebar-width";
 import { AppSidebar } from "./sidebar";
+import { SidebarResizeHandle } from "./sidebar-resize-handle";
 import { Header } from "./header";
 import { SuperAdminModeIndicator } from "./super-admin-mode-indicator";
 
@@ -28,9 +30,19 @@ export function AdminLayout() {
   const [sidebarTop, setSidebarTop] = useState<HTMLElement | null>(null);
   const [sidebarHistory, setSidebarHistory] = useState<HTMLElement | null>(null);
 
+  const [sidebarWidth, resizeSidebar] = useSidebarWidth();
+
   return (
-    <SidebarProvider>
-      <AppSidebar topRef={setSidebarTop} historyRef={setSidebarHistory} />
+    <SidebarProvider
+      style={sidebarWidth === null ? undefined : ({ "--sidebar-width": sidebarWidthCss(sidebarWidth) } as CSSProperties)}
+      // Dragged, the sidebar follows the mouse: no easing.
+      className="data-resizing:[&_[data-slot=sidebar-container]]:transition-none data-resizing:[&_[data-slot=sidebar-gap]]:transition-none"
+    >
+      <AppSidebar
+        topRef={setSidebarTop}
+        historyRef={setSidebarHistory}
+        resizeHandle={<SidebarResizeHandle width={sidebarWidth} onResize={resizeSidebar} />}
+      />
       <SidebarInset>
         <Header />
         <SuperAdminModeIndicator />
