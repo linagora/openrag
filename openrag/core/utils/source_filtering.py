@@ -9,6 +9,8 @@ import re
 import unicodedata
 from collections.abc import Callable
 
+import httpx
+from core.utils.exceptions import InferenceError, OpenRAGError
 from core.utils.logging import get_logger
 
 logger = get_logger()
@@ -35,13 +37,39 @@ _EMAIL_RE = re.compile(r"(?<![\w.+-])[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}(?![\w.-])")
 #
 # The label up to its colon, with marks allowed before and after each bracket
 # and around "Sources".
-_SOURCES_LABEL = r"\n?(?<![ \t])[ \t]*+(?<![*_`])[*_`]*+\[?[*_`]*+Sources?[*_`]*+\]?[*_`]*+\s*+:\s*+[*_`]*+\[?[ \t]*+"
+_SOURCES_LABEL_PREFIX = (
+    r"\n?(?<![ \t])[ \t]*+(?<![*_`])[*_`]*+\[?[*_`]*+(?<![^\W_])(?<![^\W_]_)Sources?[*_`]*+\]?[*_`]*+\s*+"
+)
+_SOURCES_LABEL_VALUE_PREFIX = r"\s*+[*_`]*+\[?[ \t]*+"
+_SOURCES_LABEL = _SOURCES_LABEL_PREFIX + r":" + _SOURCES_LABEL_VALUE_PREFIX
+# The parser accepts separators (including line breaks and emphasis) before
+# each number. Keep the fragment check in step with that number grammar.
+_SOURCES_NUMBER_SEPARATOR = r"[,\s*_`]*+"
+# A closing bracket may follow commas, whitespace or emphasis, and may be on
+# the next line. The prefix check shares this parser rule.
+_SOURCES_TAG_CLOSE = r"[,\s*_`]*+\]"
+# Break the label as soon as its value starts with parser-recognized citation
+# syntax. A model can copy just that prefix from a longer prose line, so the
+# trailing text cannot be used to decide whether the colon is safe. In
+# particular, don't add a word boundary after "none": the parser accepts the
+# copied "Sources: none" prefix even when the source line continues a word.
+_SOURCES_TAG_PREFIX_COLON_RE = re.compile(
+    _SOURCES_LABEL_PREFIX
+    + r":(?="
+    + _SOURCES_LABEL_VALUE_PREFIX
+    + r"(?:"
+    + _SOURCES_NUMBER_SEPARATOR
+    + r"\d"
+    + r"|[*_`]*+none"
+    + r"|"
+    + _SOURCES_TAG_CLOSE
+    + r"))",
+    re.IGNORECASE,
+)
 # Any whitespace but a newline may end the line, as the final rstrip() removes
 # all of it: a no-break space after a tag must not hide the tag from the strip.
 _SOURCES_TAG_TAIL = r"(?:[.*_`]|[^\S\n])*+(?=\n|$)"
-# The closing bracket may sit on the next line ([Sources: 1, 3,\n]); without
-# one, the tag ends on its own line.
-_SOURCES_TAG_CLOSE = r"[,\s*_`]*+\]"
+# A bracketed tag ends at its closing bracket; an unbracketed tag ends at line end.
 _SOURCES_TAG_END = r"(?:" + _SOURCES_TAG_CLOSE + r"|[,*_` \t]*+)" + _SOURCES_TAG_TAIL
 _SOURCES_NONE_RE = re.compile(
     _SOURCES_LABEL + r"[*_`]*+none" + _SOURCES_TAG_END,
@@ -53,7 +81,7 @@ _SOURCES_NONE_RE = re.compile(
 # ("Sources: 1\n2. Next item"), it gives numbers back one at a time, which
 # costs one short scan each since every separator run stops at the next digit.
 _SOURCES_NUMS_RE = re.compile(
-    _SOURCES_LABEL + r"((?:[,\s*_`]*+\d++)+)" + _SOURCES_TAG_END,
+    _SOURCES_LABEL + r"((?:" + _SOURCES_NUMBER_SEPARATOR + r"\d++)+)" + _SOURCES_TAG_END,
     re.IGNORECASE,
 )
 # An empty tag ([Sources: ]) cites nothing but is still stripped. It needs its
@@ -75,6 +103,19 @@ _UNCLOSED_SOURCE_NUMS_RE = re.compile(
     re.IGNORECASE,
 )
 _DANGLING_SOURCE_RE = re.compile(r"(?<![ \t])[ \t]*+\[\s*Sources?\s*(?=\n|$)", re.IGNORECASE)
+_UNTRUSTED_SOURCE_BLOCK_RE = re.compile(r"\[\s*(sources?)\b(?![ \t]*\])(\s*:)?", re.IGNORECASE)
+
+
+def neutralize_sources_tags(text: str) -> str:
+    """Break citation labels and bracketed source markers recognized by the parser."""
+
+    text = _UNTRUSTED_SOURCE_BLOCK_RE.sub(
+        lambda match: "(" + match.group(1) + (" " if match.group(2) else ""),
+        text,
+    )
+
+    text = _SOURCES_TAG_PREFIX_COLON_RE.sub(lambda match: match.group(0)[:-1] + " ", text)
+    return text
 
 
 def _sanitize_log_preview(text: str, max_length: int = 150) -> str:
@@ -270,6 +311,64 @@ def _fold_point(
     return match.end(), folded
 
 
+def _is_error_event(data: dict) -> bool:
+    """An OpenAI-compatible error sent as a stream event: ``{"error": {...}}``,
+    or vLLM's older bare ``{"object": "error", ...}``."""
+    return isinstance(data.get("error"), dict) or data.get("object") == "error"
+
+
+#: What of an upstream event goes into a log record: a provider can send
+#: anything, at any size.
+_LOGGED_EVENT_CHARS = 500
+
+#: Failures that come from the upstream (its transport, or what it sent), as
+#: opposed to a bug in this filter, which stays an ERROR whoever's endpoint it is.
+UPSTREAM_STREAM_FAILURES = (OpenRAGError, httpx.RequestError)
+
+
+def _malformed_event(*, caller_endpoint: bool) -> InferenceError:
+    # The message is sent to the client: it does not echo the event.
+    return InferenceError(
+        "The LLM sent a malformed stream event",
+        code="LLM_PARSING_ERROR",
+        status_code=502,
+        caller_shaped=caller_endpoint,
+    )
+
+
+def _event_shape_ok(data) -> bool:
+    """Whether the fields this filter reads have the shape it reads them as:
+    ``choices`` a list of objects, the first one's ``delta`` an object, its
+    ``content`` and ``finish_reason`` strings (each may be absent or null,
+    except ``delta``: a null one is not an object)."""
+    if not isinstance(data, dict):
+        return False
+    choices = data.get("choices")
+    if not choices:
+        return choices is None or isinstance(choices, list)
+    if not isinstance(choices, list) or not isinstance(choices[0], dict):
+        return False
+    choice = choices[0]
+    delta = choice.get("delta", {})
+    if not isinstance(delta, dict):
+        return False
+    content = delta.get("content")
+    finish_reason = choice.get("finish_reason")
+    return isinstance(content, str | None) and isinstance(finish_reason, str | None)
+
+
+def _decode_event(line: str, *, caller_endpoint: bool) -> dict:
+    """Decode an SSE ``data:`` line. One that is not JSON, or whose fields the
+    filter reads have another shape, is the upstream's failure, not the filter's."""
+    try:
+        data = json.loads(line[len("data: ") :])
+    except json.JSONDecodeError as exc:
+        raise _malformed_event(caller_endpoint=caller_endpoint) from exc
+    if not _event_shape_ok(data):
+        raise _malformed_event(caller_endpoint=caller_endpoint)
+    return data
+
+
 async def stream_with_source_filtering(
     llm_stream,
     sources: list,
@@ -281,6 +380,7 @@ async def stream_with_source_filtering(
     include_all_retrieved: bool = False,
     extra_fields: dict | None = None,
     terminal_extra_fields: dict | Callable[[], dict] | None = None,
+    caller_endpoint: bool = False,
 ):
     """Process an LLM SSE stream and, when active, strip source tags.
 
@@ -313,6 +413,10 @@ async def stream_with_source_filtering(
     a clean completion; if nothing was ever streamed there is no tail to salvage,
     so a mid-stream error is re-raised to surface the real failure instead of a
     silent empty ``[DONE]``.
+
+    ``caller_endpoint`` says the stream comes from the caller's own endpoint
+    (``LLM.targets_caller_endpoint``): what it sends or how it fails is then
+    logged below ERROR. A bug of the filter's own stays an ERROR.
     """
     if buffer_size is None:
         buffer_size = max(_MIN_STREAM_LOOKAHEAD, _min_sources_tag_buffer_size(len(sources)))
@@ -338,6 +442,7 @@ async def stream_with_source_filtering(
     last_finish_reason = None
     saw_done = False
     stream_error = None
+    saw_error_event = False
 
     try:
         async for line in llm_stream:
@@ -348,8 +453,18 @@ async def stream_with_source_filtering(
                 saw_done = True
                 break
 
-            data = json.loads(line[len("data: ") :])
+            data = _decode_event(line, caller_endpoint=caller_endpoint)
             data["model"] = model_name
+            if not saw_error_event and not data.get("choices") and _is_error_event(data):
+                # The provider failed after its 200: nothing else would log it.
+                # Once per stream, and bounded.
+                saw_error_event = True
+                logger.log(
+                    "WARNING" if caller_endpoint else "ERROR",
+                    "LLM sent an error inside the stream",
+                    model=model_name,
+                    event=line[len("data: ") :][:_LOGGED_EVENT_CHARS],
+                )
 
             # `choices` can be present but empty — e.g. the OpenAI/litellm final
             # usage-report chunk sent when the caller requests
@@ -466,7 +581,8 @@ async def stream_with_source_filtering(
     # salvage. Surface the real error instead of a silent, clean-looking empty
     # `[DONE]` the caller can't distinguish from success.
     if stream_error is not None and template is None:
-        logger.warning("Upstream stream raised before any content; surfacing error", error=str(stream_error))
+        # The caller logs it, at the level of the exception.
+        logger.debug("Upstream stream raised before any content; surfacing error", error=repr(stream_error))
         raise stream_error
 
     if citation_protocol_active:
@@ -491,10 +607,28 @@ async def stream_with_source_filtering(
         extra_payload.update(extra_fields)
     if not saw_done:
         extra_payload["truncated"] = True
-        logger.warning(
+        # A provider's own 4xx comes before any content, so an exception this far
+        # in means the provider or the transport failed: ERROR, unless the answer
+        # was already complete (a finish_reason came) or the upstream was the
+        # caller's own endpoint. An error event already logged the upstream's
+        # failure; a bug in this filter is ERROR whatever came before it.
+        upstream = stream_error is None or isinstance(stream_error, UPSTREAM_STREAM_FAILURES)
+        theirs = caller_endpoint or getattr(stream_error, "caller_shaped", False)
+        if not upstream:
+            level = "ERROR"
+        elif saw_error_event:
+            level = "DEBUG"
+        elif stream_error is None or last_finish_reason is not None or theirs:
+            level = "WARNING"
+        else:
+            level = "ERROR"
+        logger.opt(exception=stream_error).log(
+            level,
             "Answer truncated: upstream stream ended without [DONE] "
             "(reason={reason}, model={model}, delivered_chars={chars}, sources={sources})",
-            reason=f"upstream error: {stream_error}" if stream_error is not None else "connection closed",
+            reason=f"{type(stream_error).__name__}: {stream_error}"
+            if stream_error is not None
+            else "connection closed",
             model=model_name,
             chars=len(final_clean),
             sources=len(filtered),

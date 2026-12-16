@@ -1,6 +1,6 @@
 [project]
 name = "openrag"
-version = "2.3.5"
+version = "2.3.7"
 description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -11,13 +11,11 @@ dependencies = [
     "einops>=0.8.1",
     "filetype>=1.2.0",
     "pyyaml>=6.0",
-    "langchain-community>=0.3.18",
-    "langchain-core>=0.3.39",
-    "langchain-experimental>=0.3.4",
-    "langchain-huggingface>=0.1.2",
-    "langchain-openai>=0.3.7",
+    "langchain-core>=1.4.7",
+    "langchain-text-splitters>=1.1.3",
+    "tiktoken>=0.9.0",
     "loguru>=0.7.3",
-    "marker-pdf>=0.2.17",
+    "marker-pdf>=1.8.2,<2",
     "pypdfium2>=4.30.0",
     "pydub>=0.25.1",
     # pydub imports audioop, which Python 3.13 removed from the stdlib.
@@ -26,12 +24,12 @@ dependencies = [
     "spire-doc>=13.1.0",
     "openai>=1.64.0",
     "ray[default]>=2.47.1",
-    "langchain-qdrant>=0.2.0",
     "python-dotenv>=1.0.1",
     "pip>=26.2.2",
     "chardet>=5.2.0",
     # XLSX: read-only reader and safe OOXML preflight.
     "openpyxl>=3.1.5,<4",
+    "xlrd>=2.0.2,<3",
     "defusedxml>=0.7.1,<1",
     "torch>=2.4.1",
     "robotframework>=7.2.2",
@@ -80,10 +78,21 @@ dependencies = [
     "aiobreaker>=1.2.0",
     "mcp>=1.11.0",
     "httpx>=0.27.0",
+    "selectolax>=1.0.2",
+    # Reads .odt and .odp: see core/indexing/parsers/odf.py, which works around
+    # 1.3's bugs and relies on its Markdown layout. 1.5 fails the ODT/ODP tests.
+    "xberg>=1.3.9,<1.4",
+    "langgraph==1.2.24",
+    # services/chat/graphs/classic.py imports it to run the chat graph with tracing off.
+    "langsmith>=0.8.18",
 ]
 
 [dependency-groups]
 dev = [
+    # The evaluation scripts under tests/load/ use its ChatOpenAI. 1.1.14 fixes
+    # GHSA-r7w7-9xr2-qq2r (image token counting, which they don't use), but needs
+    # openai 2, which marker-pdf 1.x refuses: raise the floor once Marker allows it.
+    "langchain-openai>=1.1.9",
     "markdown-it-py>=3.0.0",
     "pytest>=8.4.1",
     "pytest-asyncio>=1.3.0",

@@ -24,21 +24,37 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Collection, Mapping
+import os
+from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from core.config.model_endpoints import DEFAULT_ENDPOINT_ALIAS, embedder_fingerprint
-from core.models.catalog import INDEXING_CONTENT_CLAIM_TOKEN_PREFIX, DocumentRecord, DocumentStatus
+from core.models.catalog import (
+    INDEXING_CONTENT_CLAIM_TOKEN_PREFIX,
+    QUEUE_CONTENT_CLAIM_TOKEN_PREFIX,
+    DocumentRecord,
+    DocumentStatus,
+)
 from core.ports.document_repo import ContentClaimLease, DocumentRepository, IndexedCorpusState
 from core.utils.consts import is_reserved_partition_name
-from core.utils.exceptions import ConflictError, ValidationError
+from core.utils.exceptions import (
+    CatalogWriteNotStartedError,
+    ConflictError,
+    FileFenceLostError,
+    OpenRAGError,
+    ValidationError,
+)
 from core.utils.logging import get_logger
+from core.utils.object_keys import absolute_source
 from services.persistence.file_count import decrement_file_counts
+from services.persistence.queue_cancel import cancel_queue_jobs_on, lock_file_for_delete_on, lock_job_users_on
+from services.persistence.schema import KEYLESS_RELATIVE_SOURCE
 
 if TYPE_CHECKING:
     from datetime import datetime
 
     import asyncpg
+from core.observability.file_fence_metrics import record_file_fence_commit_refused
 
 # Note on JSON: ``ConnectionManager.initialize`` registers a json/jsonb codec
 # on every connection, so reading a JSON column yields a Python dict and
@@ -58,6 +74,100 @@ _LOCK_EMBEDDER_ENDPOINT_SQL = """
     WHERE model_type = 'embedder' AND (name = $1 OR ($1 = $2 AND is_default))
     FOR SHARE
     """
+
+
+class _BeforeTheWrite:
+    """Enter what a write needs before its transaction begins (a connection, the BEGIN).
+
+    A failure to enter it raises :class:`CatalogWriteNotStartedError` from the
+    error, since nothing is written yet. Leaving it is left to the wrapped
+    context: the COMMIT, a rollback, the release of the connection.
+    """
+
+    def __init__(self, context: Any) -> None:
+        self._context = context
+
+    async def __aenter__(self) -> Any:
+        try:
+            return await self._context.__aenter__()
+        except Exception as exc:
+            raise CatalogWriteNotStartedError("The catalog could not be reached to begin the write.") from exc
+
+    async def __aexit__(self, *exc_info: Any) -> Any:
+        return await self._context.__aexit__(*exc_info)
+
+
+async def _require_file_fence(conn: asyncpg.Connection, partition: str, file_id: str, holder_id: str) -> None:
+    """Refuse a catalog write by an operation that no longer holds the file's fence (#1430).
+
+    ``FOR SHARE`` keeps the fence from being taken over or dropped until this
+    transaction ends: a delete that takes the fence right after the write sees
+    the committed row and removes it, never a row it could miss.
+
+    The partition's row is locked first. A partition delete locks it before its
+    cascade removes the partition's fences, and the write locks it anyway (the
+    embedder check, the foreign key of a new file row): taking the fence first
+    would hold the two in the opposite order, and the delete and the write could
+    deadlock. Locked first, the write waits for the delete, then finds its fence
+    gone.
+    """
+    await conn.execute("SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE", partition)
+    held = await conn.fetchval(
+        """
+        SELECT 1 FROM file_fences
+         WHERE partition_name = $1 AND file_id = $2 AND holder_id = $3
+           FOR SHARE
+        """,
+        partition,
+        file_id,
+        holder_id,
+    )
+    if not held:
+        record_file_fence_commit_refused()
+        raise FileFenceLostError(file_id, partition)
+
+
+async def _require_live_queue_attempt(
+    conn: asyncpg.Connection, partition: str, file_id: str, job_id: str, attempt: int, owner: str
+) -> None:
+    """Refuse a queue attempt's catalog write unless it is still the live one (IDX_03B_SPEC section 4).
+
+    After the fence check, in the same transaction: the job row must still
+    carry this attempt's fencing token, be running, and have no cancel
+    requested. ``FOR SHARE`` holds it so: a sweeper reclaim, a settle and a
+    cancel all write the row, so none of them lands between this check and
+    the commit. The cancel check is what makes "cancel before commit wins"
+    (I6) exact. Locked after the fence, as every queue write does.
+    """
+    live = await conn.fetchval(
+        """
+        SELECT 1 FROM jobs
+         WHERE id = $1 AND attempt = $2 AND lease_owner = $3
+           AND status = 'SERIALIZING' AND NOT cancel_requested
+           FOR SHARE
+        """,
+        job_id,
+        attempt,
+        owner,
+    )
+    if not live:
+        raise FileFenceLostError(file_id, partition)
+
+
+async def _record_degraded_stages(conn: asyncpg.Connection, job_id: str, file_metadata: dict | None) -> None:
+    """A later claim must see the committed stages even if this worker dies before settlement."""
+    stages = (file_metadata or {}).get("degraded_stages")
+    if stages:
+        await conn.execute("UPDATE jobs SET degraded_stages = $2::text[] WHERE id = $1", job_id, stages)
+
+
+def _queue_attempt_args(fence_holder_id: str | None, queue_attempt: int | None, queue_owner: str | None) -> bool:
+    """Whether a commit carries a queue attempt's fencing token, checked for shape."""
+    if queue_attempt is None and queue_owner is None:
+        return False
+    if queue_attempt is None or queue_attempt < 1 or not queue_owner or fence_holder_id is None:
+        raise ValueError("A queue attempt's commit needs its job id as fence holder, its attempt and its owner.")
+    return True
 
 
 async def _refuse_if_embedder_changed(
@@ -98,11 +208,27 @@ async def _refuse_if_embedder_changed(
         )
 
 
+async def fetch_partition_originals(
+    executor: asyncpg.Pool | asyncpg.Connection, partition: str
+) -> list[dict[str, str | None]]:
+    """The distinct ``object_key`` and ``source`` pairs of a partition's files, read on ``executor``."""
+    rows = await executor.fetch(
+        "SELECT DISTINCT file_metadata ->> 'object_key' AS object_key, file_metadata ->> 'source' AS source "
+        "FROM files WHERE partition_name = $1 "
+        "AND (file_metadata ->> 'object_key' IS NOT NULL OR file_metadata ->> 'source' IS NOT NULL)",
+        partition,
+    )
+    return [{"object_key": row["object_key"], "source": row["source"]} for row in rows]
+
+
 class PgDocumentRepository(DocumentRepository):
     """asyncpg-backed implementation of :class:`DocumentRepository`."""
 
-    def __init__(self, pool_getter: Callable[[], asyncpg.Pool]) -> None:
+    def __init__(self, pool_getter: Callable[[], asyncpg.Pool], *, default_file_quota: int = -1) -> None:
         self._pool_getter = pool_getter
+        # Resolves a NULL ``users.file_quota`` when an insert re-checks the
+        # quota (``recheck_quota_if_slot_gone``), as admission does.
+        self._default_file_quota = default_file_quota
 
     @property
     def pool(self) -> asyncpg.Pool:
@@ -340,9 +466,23 @@ class PgDocumentRepository(DocumentRepository):
 
         Decrements the uploader's ``file_count`` (clamped at zero) to keep
         quota accounting honest, matching :meth:`remove_file_from_partition`.
+        Cancels no queue job of the file, unlike that one: not for a
+        deployment with the queue.
         """
         async with self.pool.acquire() as conn:
             async with conn.transaction():
+                # The uploader before the file's row, as every catalog delete
+                # takes them (``lock_delete_users_on``): one that took the row
+                # first, then waited on the user for the decrement, would
+                # deadlock with one holding the user and waiting on the row.
+                await conn.execute(
+                    """
+                    SELECT 1 FROM users
+                     WHERE id IN (SELECT created_by FROM files WHERE file_id = $1 ORDER BY id LIMIT 1)
+                       FOR NO KEY UPDATE
+                    """,
+                    document_id,
+                )
                 row = await conn.fetchrow(
                     """
                     WITH target AS (
@@ -369,9 +509,24 @@ class PgDocumentRepository(DocumentRepository):
                 return row is not None
 
     async def delete_documents_by_partition(self, partition: str) -> int:
-        """Bulk-delete every file in a partition and decrement uploader counts."""
+        """Bulk-delete every file in a partition and decrement uploader counts.
+
+        Cancels no queue job: not for a deployment with the queue, where the
+        partition's delete (``PgPartitionRepository.delete_partition``) does.
+        """
         async with self.pool.acquire() as conn:
             async with conn.transaction():
+                # The uploaders before the file rows, in id order, as every
+                # catalog delete takes them (``lock_delete_users_on``).
+                await conn.execute(
+                    """
+                    SELECT 1 FROM users
+                     WHERE id IN (SELECT created_by FROM files WHERE partition_name = $1)
+                     ORDER BY id
+                       FOR NO KEY UPDATE
+                    """,
+                    partition,
+                )
                 deleted_rows = await conn.fetch(
                     "DELETE FROM files WHERE partition_name = $1 RETURNING created_by",
                     partition,
@@ -427,6 +582,67 @@ class PgDocumentRepository(DocumentRepository):
             "indexed_at": indexed_at.isoformat() if indexed_at else None,
         }
 
+    async def referenced_object_keys(self, sources_by_key: Mapping[str, Sequence[str]]) -> set[str]:
+        keys = sorted(key for key in sources_by_key if key)
+        if not keys:
+            return set()
+        key_by_source = {source: key for key, sources in sources_by_key.items() if key for source in sources if source}
+        # Each side matches an expression index (``ix_files_object_key``,
+        # ``ix_files_source``), so the lookup is a bitmap OR of index scans.
+        rows = await self.pool.fetch(
+            "SELECT DISTINCT file_metadata ->> 'object_key' AS object_key, file_metadata ->> 'source' AS source "
+            "FROM files WHERE file_metadata ->> 'object_key' = ANY($1::text[]) "
+            "OR (file_metadata ->> 'source' = ANY($2::text[]) AND file_metadata ->> 'object_key' IS NULL)",
+            keys,
+            sorted(key_by_source),
+        )
+        found = {row["object_key"] if row["object_key"] is not None else key_by_source[row["source"]] for row in rows}
+        # A row written by 1.1.7 or earlier may record its source relative to
+        # the working directory, in any spelling (``../data/x``,
+        # ``../openrag/../data/x``). A download reads it normalized
+        # (``absolute_source``), so this check does too, for the keyless rows
+        # whose file name matches (``ix_files_keyless_relative_source``).
+        names = sorted({os.path.basename(source) for source in key_by_source})
+        if names:
+            relative = await self.pool.fetch(
+                "SELECT DISTINCT file_metadata ->> 'source' AS source FROM files "
+                f"WHERE {KEYLESS_RELATIVE_SOURCE} "
+                "AND regexp_replace(file_metadata ->> 'source', '^.*/', '') = ANY($1::text[])",
+                names,
+            )
+            for row in relative:
+                if (key := key_by_source.get(absolute_source(row["source"]))) is not None:
+                    found.add(key)
+        return found
+
+    async def list_partition_originals(self, partition: str) -> list[dict[str, str | None]]:
+        return await fetch_partition_originals(self.pool, partition)
+
+    async def list_file_locators(
+        self, *, after: tuple[str, str] | None = None, limit: int = 1000
+    ) -> list[dict[str, str | None]]:
+        # Keyset pagination on uix_file_id_partition (file_id, partition_name).
+        columns = (
+            "SELECT file_id, partition_name, file_metadata ->> 'object_key' AS object_key, "
+            "file_metadata ->> 'source' AS source FROM files "
+        )
+        order = "ORDER BY file_id, partition_name LIMIT $"
+        if after is None:
+            rows = await self.pool.fetch(columns + order + "1", limit)
+        else:
+            rows = await self.pool.fetch(
+                columns + "WHERE (file_id, partition_name) > ($1, $2) " + order + "3", after[0], after[1], limit
+            )
+        return [
+            {
+                "file_id": row["file_id"],
+                "partition": row["partition_name"],
+                "object_key": row["object_key"],
+                "source": row["source"],
+            }
+            for row in rows
+        ]
+
     async def get_indexation_config(self, file_id: str, partition: str) -> dict[str, Any] | None:
         config = await self.pool.fetchval(
             "SELECT indexation_config FROM files WHERE file_id = $1 AND partition_name = $2",
@@ -471,36 +687,55 @@ class PgDocumentRepository(DocumentRepository):
                 if existing_file_id is not None and not (replace and existing_file_id == file_id):
                     return existing_file_id
 
+                # A queue job's claim lives as long as the job is not terminal,
+                # whatever its 24-hour expiry says: a job can wait in the queue
+                # longer than that.
                 await conn.execute(
                     """
-                    DELETE FROM file_content_claims
-                    WHERE partition_name = $1 AND content_sha256 = $2 AND expires_at <= NOW()
+                    DELETE FROM file_content_claims c
+                    WHERE c.partition_name = $1 AND c.content_sha256 = $2 AND c.expires_at <= NOW()
+                      AND NOT (
+                          c.claim_token LIKE $3 || '%'
+                          AND EXISTS (
+                              SELECT 1 FROM jobs j
+                               WHERE j.id = substr(c.claim_token, length($3) + 1)
+                                 AND j.lane IS NOT NULL AND j.status IN ('QUEUED', 'SERIALIZING')
+                          )
+                      )
                     """,
                     partition,
                     content_sha256,
+                    QUEUE_CONTENT_CLAIM_TOKEN_PREFIX,
                 )
-                claimed = await conn.fetchval(
-                    """
-                    INSERT INTO file_content_claims (partition_name, content_sha256, file_id, claim_token)
-                    VALUES ($1, $2, $3, $4)
-                    ON CONFLICT (partition_name, content_sha256) DO NOTHING
-                    RETURNING file_id
-                    """,
-                    partition,
-                    content_sha256,
-                    file_id,
-                    claim_token,
-                )
-                if claimed is not None:
-                    return None
-                return await conn.fetchval(
-                    """
-                    SELECT file_id FROM file_content_claims
-                    WHERE partition_name = $1 AND content_sha256 = $2
-                    """,
-                    partition,
-                    content_sha256,
-                )
+                # A claim's release (a settle, a cancel, a supersede) doesn't
+                # take the advisory lock: the claim that refused the insert can
+                # be gone by the read after it. Insert again then, rather than
+                # answer "reserved" without a row.
+                while True:
+                    claimed = await conn.fetchval(
+                        """
+                        INSERT INTO file_content_claims (partition_name, content_sha256, file_id, claim_token)
+                        VALUES ($1, $2, $3, $4)
+                        ON CONFLICT (partition_name, content_sha256) DO NOTHING
+                        RETURNING file_id
+                        """,
+                        partition,
+                        content_sha256,
+                        file_id,
+                        claim_token,
+                    )
+                    if claimed is not None:
+                        return None
+                    holder = await conn.fetchval(
+                        """
+                        SELECT file_id FROM file_content_claims
+                        WHERE partition_name = $1 AND content_sha256 = $2
+                        """,
+                        partition,
+                        content_sha256,
+                    )
+                    if holder is not None:
+                        return holder
 
     async def get_recoverable_content_sha256_claim(
         self,
@@ -626,11 +861,29 @@ class PgDocumentRepository(DocumentRepository):
         independently_indexed: bool = True,
         chunk_count: int | None = None,
         embedder_fingerprint: Mapping[str, str | None] | None = None,
+        quota_reservation_id: str | None = None,
+        recheck_quota_if_slot_gone: bool = False,
+        fence_holder_id: str | None = None,
+        queue_attempt: int | None = None,
+        queue_owner: str | None = None,
     ) -> bool:
         """TODO(phase-9): remove. Mirror of legacy ``add_file_to_partition``.
 
         Creates the partition row on first use (legacy behaviour). Returns
         ``False`` if a row with the same (file_id, partition) already exists.
+
+        ``quota_reservation_id`` names the file slot the uploader reserved at
+        admission (#664). The insert consumes it in the same transaction, so
+        ``users.file_count`` is not bumped twice. With no such reservation
+        (none was taken, or it was already released) the count is bumped here
+        instead, so it keeps matching the files either way.
+
+        ``recheck_quota_if_slot_gone`` is for a caller that passes an id only
+        when it really took a slot (a copy). If that slot is gone (the orphan
+        sweep released it), the file is counted only if the quota still has
+        room, and refused with ``FILE_QUOTA_EXCEEDED`` otherwise, rolling the
+        insert back. An upload task passes its task id whether or not a slot
+        was taken, so it leaves this off.
 
         ``indexed_at`` pins the indexation timestamp so it matches the Milvus
         chunks; when ``None`` the ``files.indexed_at`` server default applies.
@@ -638,9 +891,37 @@ class PgDocumentRepository(DocumentRepository):
         ``embedder_fingerprint`` is the config the file's vectors were built
         with; the file is refused if the partition's embedder no longer matches
         it (see ``_refuse_if_embedder_changed``).
+
+        ``fence_holder_id`` is the holder of the file's fence (#1430), for an
+        operation that took one. The insert then refuses with
+        :class:`FileFenceLostError` unless that holder still holds it, checked
+        in the same transaction. ``None`` writes without the check.
+
+        ``queue_attempt`` and ``queue_owner`` make it a queue attempt's commit
+        (``fence_holder_id`` is then the job id): the job must still carry that
+        fencing token and no cancel, or :class:`FileFenceLostError`, and the
+        row records the job in ``indexed_by_job`` so a retried attempt can
+        recognise a commit its job already made (IDX_03B_SPEC R8).
+
+        A failure to get a connection or to BEGIN raises
+        :class:`CatalogWriteNotStartedError`: a caller can then tell that
+        nothing was written from a connection lost at the COMMIT.
         """
-        async with self.pool.acquire() as conn:
-            async with conn.transaction():
+        queued = _queue_attempt_args(fence_holder_id, queue_attempt, queue_owner)
+        async with _BeforeTheWrite(self.pool.acquire()) as conn:
+            async with _BeforeTheWrite(conn.transaction()):
+                if fence_holder_id is not None:
+                    await _require_file_fence(conn, partition, file_id, fence_holder_id)
+                if queued:
+                    # The job's users before its row, as every queue write
+                    # takes them: the commit counts the file on its uploader
+                    # when no slot was reserved (an admin, no quota), and
+                    # holding the row while waiting on that user could close a
+                    # cycle with a delete through a worker's heartbeat.
+                    await lock_job_users_on(conn, fence_holder_id)
+                    await _require_live_queue_attempt(
+                        conn, partition, file_id, fence_holder_id, queue_attempt, queue_owner
+                    )
                 existing = await conn.fetchval(
                     "SELECT 1 FROM files WHERE file_id = $1 AND partition_name = $2",
                     file_id,
@@ -669,7 +950,7 @@ class PgDocumentRepository(DocumentRepository):
                     created = await conn.fetchval(
                         """
                         INSERT INTO partitions (partition, created_at)
-                        VALUES ($1, NOW())
+                        VALUES ($1, clock_timestamp())
                         ON CONFLICT (partition) DO NOTHING
                         RETURNING 1
                         """,
@@ -718,19 +999,63 @@ class PgDocumentRepository(DocumentRepository):
                 if indexed_at is not None:
                     columns.append("indexed_at")
                     values.append(indexed_at)
+                if queued:
+                    columns.append("indexed_by_job")
+                    values.append(fence_holder_id)
                 # file_metadata is JSON, indexation_config is JSONB; the rest bind directly.
                 casts = {"file_metadata": "::json", "indexation_config": "::jsonb"}
                 placeholders = ", ".join(f"${i}{casts.get(col, '')}" for i, col in enumerate(columns, start=1))
-                await conn.execute(
-                    f"INSERT INTO files ({', '.join(columns)}) VALUES ({placeholders})",
+                # The check above can miss a row another writer commits meanwhile
+                # (a copy holds no fence with FILE_FENCES=ray): that row refuses
+                # this one as the check would have. Any other conflict still raises.
+                inserted = await conn.execute(
+                    f"INSERT INTO files ({', '.join(columns)}) VALUES ({placeholders}) "
+                    "ON CONFLICT ON CONSTRAINT uix_file_id_partition DO NOTHING",
                     *values,
                 )
+                if inserted == "INSERT 0 0":
+                    return False
                 if user_id is not None:
-                    await conn.execute(
-                        "UPDATE users SET file_count = file_count + 1 WHERE id = $1",
+                    consumed = quota_reservation_id is not None and await conn.fetchval(
+                        "DELETE FROM file_quota_reservations WHERE id = $1 AND user_id = $2 RETURNING 1",
+                        quota_reservation_id,
                         user_id,
                     )
+                    if not consumed and recheck_quota_if_slot_gone and quota_reservation_id is not None:
+                        counted = await conn.fetchval(
+                            """
+                            UPDATE users
+                               SET file_count = file_count + 1
+                             WHERE id = $1
+                               AND (is_admin
+                                    OR COALESCE(file_quota, $2::int) < 0
+                                    OR file_count < COALESCE(file_quota, $2::int))
+                            RETURNING 1
+                            """,
+                            user_id,
+                            self._default_file_quota,
+                        )
+                        if not counted:
+                            raise OpenRAGError(
+                                "File quota exceeded. Delete a file or ask an administrator to raise your quota.",
+                                code="FILE_QUOTA_EXCEEDED",
+                                status_code=403,
+                            )
+                    elif not consumed:
+                        await conn.execute(
+                            "UPDATE users SET file_count = file_count + 1 WHERE id = $1",
+                            user_id,
+                        )
+                if queued:
+                    await _record_degraded_stages(conn, fence_holder_id, file_metadata)
                 return True
+
+    async def get_indexed_by_job(self, file_id: str, partition: str) -> str | None:
+        return await self.pool.fetchval(
+            "SELECT indexed_by_job FROM files WHERE file_id = $1 AND partition_name = $2",
+            file_id,
+            partition,
+        )
 
     async def mark_file_independently_indexed(self, file_id: str, partition: str) -> bool:
         """Protect an indexed file when requested workspace attachment fails."""
@@ -785,9 +1110,21 @@ class PgDocumentRepository(DocumentRepository):
                 return row is not None
 
     async def remove_file_from_partition(self, file_id: str, partition: str) -> bool:
-        """TODO(phase-9): remove. Mirror of legacy ``remove_file_from_partition``."""
+        """TODO(phase-9): remove. Mirror of legacy ``remove_file_from_partition``.
+
+        Cancels the file's queue jobs in the same transaction (#1604).
+
+        ``False``, with nothing changed, when the partition doesn't exist: a
+        file row can't outlive its partition, and with nothing locked, a
+        partition recreated meanwhile could have a new file of that id, which
+        the delete would remove. Once locked, the partition stays until the
+        transaction ends.
+        """
         async with self.pool.acquire() as conn:
             async with conn.transaction():
+                if not await lock_file_for_delete_on(conn, partition=partition, file_id=file_id):
+                    return False
+                await cancel_queue_jobs_on(conn, partition=partition, file_id=file_id)
                 row = await conn.fetchrow(
                     """
                     DELETE FROM files
@@ -853,6 +1190,9 @@ class PgDocumentRepository(DocumentRepository):
         content_sha256: object = _UNSET,
         chunk_count: object = _UNSET,
         embedder_fingerprint: Mapping[str, str | None] | None = None,
+        fence_holder_id: str | None = None,
+        queue_attempt: int | None = None,
+        queue_owner: str | None = None,
     ) -> bool:
         """TODO(phase-9): remove. PUT-style in-place update.
 
@@ -864,8 +1204,11 @@ class PgDocumentRepository(DocumentRepository):
         matches the freshly re-upserted Milvus chunks; ``None`` leaves it.
 
         ``embedder_fingerprint`` refuses the update the way it refuses
-        ``add_file_to_partition``'s insert.
+        ``add_file_to_partition``'s insert, and ``fence_holder_id`` checks the
+        file's fence the same way, as ``queue_attempt`` and ``queue_owner``
+        check a queue attempt's fencing token and record ``indexed_by_job``.
         """
+        queued = _queue_attempt_args(fence_holder_id, queue_attempt, queue_owner)
         sets: list[str] = []
         params: list[Any] = []
         if file_metadata is not None:
@@ -889,21 +1232,46 @@ class PgDocumentRepository(DocumentRepository):
         if chunk_count is not self._UNSET:
             params.append(chunk_count)
             sets.append(f"chunk_count = ${len(params)}")
+        if queued:
+            # A queue commit records its job even with nothing else to write:
+            # ``indexed_by_job`` is what makes the job committed (I8, R8).
+            params.append(fence_holder_id)
+            sets.append(f"indexed_by_job = ${len(params)}")
         if not sets:
-            # Match legacy: report whether the row exists at all.
+            # Match legacy: report whether the row exists at all. A holder that
+            # lost the fence is refused here too, as it would be with fields.
+            if fence_holder_id is not None:
+                async with self.pool.acquire() as conn, conn.transaction():
+                    await _require_file_fence(conn, partition, file_id, fence_holder_id)
             return await self.file_exists_in_partition(file_id, partition)
         params.extend([file_id, partition])
         sql = f"""
             UPDATE files SET {", ".join(sets)}
             WHERE file_id = ${len(params) - 1} AND partition_name = ${len(params)}
             """
-        if embedder_fingerprint is None:
+        if embedder_fingerprint is None and fence_holder_id is None:
             result = await self.pool.execute(sql, *params)
         else:
             async with self.pool.acquire() as conn:
                 async with conn.transaction():
-                    await _refuse_if_embedder_changed(conn, partition, embedder_fingerprint)
+                    if fence_holder_id is not None:
+                        await _require_file_fence(conn, partition, file_id, fence_holder_id)
+                    if queued:
+                        # The job's users before its row, as the insert commit
+                        # and every other queue write take them: an account
+                        # delete of the file's owner holds that user, nulls the
+                        # file's ``created_by`` and then waits on the job row,
+                        # while this commit, holding the row, would wait on
+                        # the file's row (review of #1560).
+                        await lock_job_users_on(conn, fence_holder_id)
+                        await _require_live_queue_attempt(
+                            conn, partition, file_id, fence_holder_id, queue_attempt, queue_owner
+                        )
+                    if embedder_fingerprint is not None:
+                        await _refuse_if_embedder_changed(conn, partition, embedder_fingerprint)
                     result = await conn.execute(sql, *params)
+                    if queued and result.endswith(" 1"):
+                        await _record_degraded_stages(conn, fence_holder_id, file_metadata)
         return result.endswith(" 1")
 
     async def list_partition_files(

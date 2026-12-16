@@ -10,8 +10,7 @@ To upgrade a running release to 2.3.0, follow [Upgrading OpenRAG — 2.2.x to 2.
 ## Prerequisites
 
 - A **Kubernetes cluster** with **GPU nodes** available (NVIDIA runtime) and nvidia-gpu-operator installed.
-- A **StorageClass** that supports **ReadWriteMany** (`RWX`) access mode.  
-  This is required because the Ray cluster workers and the OpenRAG app need to access the same shared volumes (e.g. for `.venv`, model weights, logs, data).
+- A **StorageClass** that supports **ReadWriteMany** (`RWX`) access mode, for the volumes pods on several nodes mount: with `ray.enabled` or several `openrag` replicas, the venv and model weights, and the uploaded files' volume, which with a bucket only several `openrag` replicas need, until `uploadStore.s3.mountDataVolume: false` ([Uploaded files in a bucket](#uploaded-files-in-a-bucket)). A single `openrag` pod with the embedded Ray (the default) can take `ReadWriteOnce`: see [Volumes](#volumes).
 - If using ingress, the ingress-nginx controller needs to be installed on the cluster.
 
 ---
@@ -38,13 +37,13 @@ To upgrade a running release to 2.3.0, follow [Upgrading OpenRAG — 2.2.x to 2.
    helm upgrade\
       --install openrag oci://ghcr.io/linagora/openrag-stack\
       -f ./values.yaml\
-      --version 0.7.15
+      --version 0.7.17
    ```
 
    - `openrag` is the Helm release name.
    - `oci://ghcr.io/linagora/openrag-stack` is the remote chart location.
    - `-f ./values.yaml` specifies your custom configuration.
-   - `--version 0.7.15` deploys the chart published with OpenRAG 2.3.5. To deploy another release, use the chart version published with it.
+   - `--version 0.7.17` deploys the chart published with OpenRAG 2.3.7. To deploy another release, use the chart version published with it.
 
 ---
 
@@ -256,7 +255,7 @@ only**, by giving that pod more resources.
 
 From OpenRAG 2.3.5, the chart refuses both of these with the embedded Ray.
 
-- **`openrag.replicas` above 1 with the embedded Ray.** Each pod would have its own task state: each pod's job reconciler marks the jobs still queued on the other pods failed, and cancelling a task or counting pending uploads for the quota only sees one pod. The chart refuses it, and for the same reason replaces the pod on upgrade (`Recreate`) instead of rolling it, so two pods never run at once.
+- **`openrag.replicas` above 1 with the embedded Ray.** Each pod would have its own task state: each pod's job reconciler marks the jobs still queued on the other pods failed, cancelling a task only sees one pod, and each pod's quota sweep gives back the upload slots the other pods hold once they are older than five minutes, so a user can go over their file quota. The chart refuses it, and for the same reason replaces the pod on upgrade (`Recreate`) instead of rolling it, so two pods never run at once.
 - **GPU workers that don't fit the pod's GPUs.** Marker, Docling and Whisper workers each reserve part of a GPU, and Ray keeps a fraction on a single card: three workers at 0.6 do not fit on two GPUs. The workers that don't fit never start, and the files sent to them fail after the parser's timeout. The chart refuses it too, as long as it can read these settings (see [Scaling up](#scaling-up)).
 
 ### Large batches
@@ -287,6 +286,116 @@ needs the Ray head's service account token, which the chart does not mount by
 default, so set `ray.automountServiceAccountToken: true` too. Upgrades follow
 [Upgrades that change the indexer generation](#upgrades-that-change-the-indexer-generation).
 See [Deploy a Ray cluster](/openrag/documentation/deploy_ray_cluster/).
+
+## Uploaded files in a bucket
+
+By default uploaded files are kept on the `data` volume (`DATA_DIR`, `/app/data`),
+which every pod that indexes mounts. `uploadStore.type: s3` keeps them in a bucket
+of any S3-compatible store instead:
+
+```yaml
+uploadStore:
+  type: s3
+  s3:
+    bucket: openrag-uploads          # required; OpenRAG doesn't create it
+    endpointUrl: http://silo.storage:9000   # blank for AWS S3
+    region: ""
+    addressingStyle: path            # path, virtual or auto (blank: auto)
+    presignDownloads: false
+    presignEndpointUrl: ""
+    existingSecret: openrag-uploads-s3
+    accessKeyIdKey: AWS_ACCESS_KEY_ID
+    secretAccessKeyKey: AWS_SECRET_ACCESS_KEY
+```
+
+The chart renders `UPLOAD_STORE` and these `S3_*` settings into the env ConfigMap,
+which the `openrag` pods and every Ray pod read, so the API and the workers always
+use the same store. It refuses `UPLOAD_STORE`, `S3_BUCKET`, `S3_ENDPOINT_URL`,
+`S3_REGION`, `S3_ADDRESSING_STYLE`, `S3_PRESIGN_DOWNLOADS` and
+`S3_PRESIGN_ENDPOINT_URL` in `env.config`, `env.secrets` and `openrag.extraEnv`.
+It can't read the Secret `env.existingSecret` names, whose values win over the
+ConfigMap's: remove these keys from it before you set `uploadStore`. With
+`UPLOAD_STORE: fs` left there, `type: s3` would leave the Ray pods on the
+filesystem without the volume that holds the files.
+The tuning settings (`S3_MAX_POOL_CONNECTIONS`, `S3_TEMP_DIR`, timeouts, part
+size, `S3_PRESIGN_TTL_SECONDS`) go in `env.config`; they are described with the
+bucket's permissions and lifecycle rules in
+[Upload Store](/openrag/documentation/env_vars/#upload-store).
+
+The access key pair comes from the Secret `existingSecret` names, which the chart
+reads and doesn't create: its two keys are set as `AWS_ACCESS_KEY_ID` and
+`AWS_SECRET_ACCESS_KEY` on the `openrag` and Ray containers.
+
+```bash
+kubectl create secret generic openrag-uploads-s3 -n <release namespace> \
+  --from-literal=AWS_ACCESS_KEY_ID=<access key> \
+  --from-literal=AWS_SECRET_ACCESS_KEY=<secret key>
+```
+
+Name other keys with `accessKeyIdKey` and `secretAccessKeyKey`. Without
+`existingSecret`, the pods read the pair from the env Secret, or authenticate with
+their workload identity (IRSA, Workload Identity). `env.secrets` fills that Secret
+only with the default provider (`values`): with `externalSecret`,
+`vaultStaticSecret` or `env.existingSecret`, put both keys in the Secret they
+provide, as `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. With
+`existingSecret` set, the chart refuses the pair in `env.secrets` and
+`openrag.extraEnv`, whose copy would be ignored, and `AWS_SECRET_ACCESS_KEY` in
+`env.config` in any case. With `ray.enabled`, it refuses the pair in
+`openrag.extraEnv` with or without `existingSecret`: the Ray pods don't get it, and
+their workers read the uploads from the bucket. The pods don't restart when the
+Secret changes: restart them after a rotation, as for `env.existingSecret`.
+
+With `type: fs` and `bucket` set, the pods get the bucket's settings and
+credentials but keep using the volume: that is the state the
+[migration](/openrag/documentation/upgrading/#moving-uploaded-files-to-a-bucket)
+runs in, from an `openrag` pod, before the switch.
+
+Files being parsed are copied out of the bucket into each process's temporary
+directory (`S3_TEMP_DIR`, the system's by default), in the `openrag` pods and the
+Ray pods alike: count the largest accepted upload times the files parsed at once
+in each pod's ephemeral storage. The API also spools request bodies, to the
+system's temporary directory (`TMPDIR`) whatever `S3_TEMP_DIR` says: size both when
+they are on different volumes.
+
+### Volumes
+
+| Volume | `uploadStore.type: fs` | `uploadStore.type: s3` |
+|---|---|---|
+| `data` (`/app/data`) | `openrag` pods and every Ray pod | `openrag` pods only, while `uploadStore.s3.mountDataVolume` is `true` (the default) |
+| `model-weights`, `venv` | `openrag` pods and every Ray pod | the same |
+
+With `s3`, nothing in a pod reads `DATA_DIR` but the store, which only uses the
+path to map the files older rows record to their keys, without reading the disk.
+The `openrag` pods keep the volume because the migration reads the files from it
+and a rollback to `fs` serves them again. Once both are behind you, set
+`uploadStore.s3.mountDataVolume: false`: no pod mounts it any more. The claim
+itself stays (`helm.sh/resource-policy: keep`); delete it by hand when you no
+longer need the files.
+
+Each of the three volumes takes its own access mode under
+`persistence.volumes.<name>.accessMode` (`modelWeights`, `data`, `venv`), and
+`persistence.accessMode` stays the default of the ones that don't set it. With
+`s3` and one `openrag` pod, `data` can be `ReadWriteOnce` (the chart refuses it
+with more replicas while they mount the volume):
+
+```yaml
+persistence:
+  accessMode: ReadWriteMany
+  volumes:
+    data: { size: 20Gi, accessMode: ReadWriteOnce }
+```
+
+Only one node at a time can mount such a volume, so an upgrade stops the `openrag`
+pod before it starts the new one, and the API is down in between. With
+`ray.enabled: true`, keep `ReadWriteMany` to avoid that, or set
+`mountDataVolume: false` once the migration is done. With the embedded Ray (the
+default), an upgrade stops the pod first whatever the volume.
+Keep `ReadWriteMany` too while you may go back to `type: fs` with Ray pods on other
+nodes: they mount the volume again.
+
+Kubernetes doesn't change a bound claim's access mode: on a release whose claim
+already exists, setting another one fails the upgrade until that claim is
+deleted and created again, with its content copied first.
 
 ## Notes
 
@@ -348,6 +457,20 @@ OpenRAG names it (`RERANKER_MODEL`). Its port is set once, in
 which refuses `--model-id` and `--port`, and environment variables for the
 reranker alone in `reranker.extraEnv`.
 
+The reranker shares a GPU through the container runtime instead of requesting
+`nvidia.com/gpu`, which would take a whole card. Set
+`reranker.runtimeClassName` (`nvidia`) and a `reranker.nodeSelector` for your
+GPU nodes, as `values-linagora.yaml` does. Without them it runs on CPU, unless
+NVIDIA is the node's default runtime. The chart sets the variables the NVIDIA
+runtime reads, with the values Infinity's image also sets:
+`NVIDIA_VISIBLE_DEVICES=all` and `NVIDIA_DRIVER_CAPABILITIES=compute,utility`.
+The reranker's GPU therefore doesn't depend on the image. A value of yours in
+`reranker.extraEnv` or `env.config` replaces either one. On a node with several
+GPUs, `all` also exposes cards the scheduler gave to other pods: set
+`NVIDIA_VISIBLE_DEVICES` in `reranker.extraEnv` to the card to share (for
+example `"0"`). When `reranker.resources` requests an `nvidia.com/` resource,
+the chart leaves the device list to the device plugin.
+
 Readiness uses the configured model endpoints and API keys, just like inference.
 HTTP endpoints do not encrypt those credentials; configure HTTPS when transport
 encryption is required.
@@ -402,6 +525,76 @@ counts without exposing partition or preset names.
   and an empty `BASE_URL` does not remove it, even with `MODEL_ENDPOINT_SYNC_ON_BOOT=true`. Chat keeps
   failing with `Connection error` until you repoint or remove that LLM endpoint in the admin UI.
 
+## Rotating a secret
+
+What restarts the pods after a credential in the env Secret changes (`AUTH_TOKEN`,
+`POSTGRES_PASSWORD`, `METRICS_TOKEN`, an API key) depends on where that Secret comes from:
+
+- **`env.secrets`** (the default `values` provider): from OpenRAG 2.3.6, a `helm upgrade`
+  that changes any of them, or `postgresql.auth.password`, rolls the API Deployment. Its pod
+  template carries a checksum of the Secret's values. With the chart of an earlier release,
+  nothing rolls: restart the API as for `env.existingSecret` below.
+
+  With the bundled PostgreSQL (`postgresql.enabled: true`), changing
+  `postgresql.auth.password` changes only the password the API sends. PostgreSQL sets the
+  role's password when it creates its volume and ignores the value after that, so the
+  restarted API pods can't connect until the database has the new password too. Do one of:
+
+  - Change it in the database just before the `helm upgrade`: open `psql` as the
+    application role (`postgresql.auth.username`, `root` by default), run `\password`,
+    and type the new password. The command below reads the role and its current password
+    from the PostgreSQL container, whether `postgresql.auth.usePasswordFiles` is on (the
+    default) or off.
+
+    ```bash
+    kubectl exec -it -n <release namespace> <fullname>-postgresql-0 -- sh -c 'PGPASSWORD="${POSTGRES_PASSWORD:-$(cat "$POSTGRES_PASSWORD_FILE")}" psql -h 127.0.0.1 -U "${POSTGRES_USER:-postgres}" -d postgres'
+    ```
+
+  - Or set `postgresql.passwordUpdateJob.enabled: true` in the `helm upgrade` that changes
+    the password, and turn it off afterwards. The sub-chart then runs a Helm `pre-upgrade`
+    hook that changes it in the database, signing in with the old password from the Secret
+    already deployed. Use it with `helm upgrade` only: applying `helm template` output with
+    `kubectl` creates the job without that ordering, and it has not been tested under Argo
+    CD, which runs the hook as PreSync. The job also sets the `postgres` superuser's password
+    and refuses to render without `postgresql.auth.postgresPassword`: set it to the current
+    one, or the job changes it too.
+
+    ```bash
+    kubectl get secret -n <release namespace> <fullname>-postgresql -o jsonpath='{.data.postgres-password}' | base64 -d
+    ```
+
+  Either way, connections the old pods open between the database change and the end of the
+  rollout are refused.
+- **`env.secretsProvider.type: vaultStaticSecret`**: the Vault Secrets Operator rolls the
+  API Deployment itself once it has written the new value.
+- **`env.secretsProvider.type: externalSecret`** or **`env.existingSecret`**: the chart
+  never sees the values, so nothing rolls. Once the Secret holds the new value (the External
+  Secrets Operator refreshes it on its `refreshInterval`), restart the API, or run a
+  controller such as Reloader that does it:
+
+  ```bash
+  kubectl rollout restart -n <release namespace> deploy/<fullname>-openrag
+  ```
+
+Until it restarts, a pod keeps the value it started with: Prometheus scrapes fail with 403
+after a `METRICS_TOKEN` change. `AUTH_TOKEN` is different: the admin token is stored in the
+database, and each OpenRAG process that initializes with an `AUTH_TOKEN` writes its own value
+there. The old token works until a process starts with the new value. During a rolling
+update, or while old Ray pods still serve the API, a process that starts with the old value
+puts the old token back. Once no old pod is left, check that the old token is refused; if it
+still works, restart the API once more.
+
+With `ray.enabled: true`, also delete the Ray pods after any rotation, whichever provider
+you use. KubeRay never replaces a running Ray pod when the cluster's spec changes, so the
+head (which runs the API under Ray Serve) and the workers keep the old values until they
+are recreated:
+
+```bash
+kubectl delete pod -n <release namespace> -l ray.io/cluster=<fullname>-raycluster
+```
+
+`<fullname>` is `openrag` with the default `fullnameOverride`.
+
 ## Operator-managed accounts
 
 Service accounts whose token comes from your secret store (cozy-stack's, for example) are
@@ -445,9 +638,8 @@ The Secret value is hashed exactly as stored, as for `AUTH_TOKEN`: a trailing ne
 (common with `echo` piped into `base64`) becomes part of the token and the client's bearer
 no longer matches. Use `printf '%s'` or `stringData` when writing the Secret.
 
-Restarting the pods automatically when an External Secrets Operator Secret rotates
-(Reloader, or a Secret checksum annotation) is not done here; it is tracked in
-[#985](https://github.com/linagora/openrag/issues/985).
+What restarts the pods when the token rotates depends on the secrets provider: see
+[Rotating a secret](#rotating-a-secret).
 
 ## Monitoring
 
@@ -663,6 +855,19 @@ Before turning it on:
   cert-manager issues the certificate instead of the hooks, and validation
   works from the first sync.
 
+## Bundled PostgreSQL image
+
+With `postgresql.enabled: true` (the default), the bitnami sub-chart runs
+PostgreSQL 18, pinned by digest in `postgresql.image`. The sub-chart's own
+default, `bitnami/postgresql:latest`, follows each new PostgreSQL release,
+majors included, and PostgreSQL does not start on a data directory that another
+major initialised. Bitnami publishes only `latest` under `bitnami/`, so the
+digest is the pin and the tag is ignored. That holds for your values too: while
+`postgresql.image.digest` is set, the sub-chart renders `repository@digest` and
+ignores `tag`, so to run another image by tag, also set `postgresql.image.digest: ""`.
+A new 18.x is a digest change in your values. A new major is not: dump the database with `pg_dumpall`, install the
+new major on an empty volume, and restore into it.
+
 ## Managed PostgreSQL
 
 The chart can run against a database that is provisioned outside OpenRAG, which is the recommended setup on OpenShift or cloud-managed PostgreSQL.
@@ -677,7 +882,33 @@ If the Job fails, Helm 3.19 and later delete its copies along with the failure. 
 
 The Job is for an external PostgreSQL only. It runs before Helm creates any of the release's own resources, the bundled PostgreSQL included, so the chart refuses `migrationJob.enabled` together with `postgresql.enabled`.
 
-When `postgresProvisioning.migrationJob` is disabled (the default), the Job is not rendered at all, and the application runs the migrations itself at startup while `postgresProvisioning.runMigrationsInApp` is on (the default). With both off, nothing applies them, so the chart refuses to render unless you set `postgresProvisioning.externalMigrations: true` to say you run `python -m services.persistence.migrations.run` yourself. Set the app's side through `runMigrationsInApp` only: the chart also refuses an `env.config.POSTGRES_RUN_MIGRATIONS` or `env.secrets.POSTGRES_RUN_MIGRATIONS` that disagrees with it, since that entry would silently replace it. Do not put `POSTGRES_RUN_MIGRATIONS` in an `env.existingSecret` or in a secret from an external secrets operator: the pods read the Secret after the ConfigMap, so its value wins, and the chart cannot read it to check it.
+When `postgresProvisioning.migrationJob` is disabled (the default), the Job is not rendered at all, and the application runs the migrations itself at startup while `postgresProvisioning.runMigrationsInApp` is on (the default). With both off, nothing applies them, so the chart refuses to render unless you set `postgresProvisioning.externalMigrations: true` to say you run `python -m services.persistence.migrations.run` yourself. Set the app's side through `runMigrationsInApp` only: the chart also refuses an `env.config.POSTGRES_RUN_MIGRATIONS` or `env.secrets.POSTGRES_RUN_MIGRATIONS` that disagrees with it, since that entry would silently replace it. The same goes for `POSTGRES_AUTO_CREATE_DB`, which `autoCreateDatabase` sets. Do not put either key in an `env.existingSecret` or in a secret from an external secrets operator: the pods read the Secret after the ConfigMap, so its value wins, and the chart cannot read it to check it.
+
+## GPU sharing
+
+The API pod requests `nvidia.com/gpu: 1` by default (`openrag.resources`), for Marker. On a single-GPU node it shares the card with the embedder and the reranker. Pin it to that node with `openrag.nodeSelector`, `openrag.tolerations` or `openrag.affinity` (the reranker has `reranker.nodeSelector` only, so it cannot tolerate a taint), and pick one of two ways to share the card:
+
+- **Time-slicing, with a request.** Configure the NVIDIA device plugin to advertise each GPU as several `nvidia.com/gpu` replicas, and keep the request in every pod. The scheduler then counts the shares.
+- **A runtime class, without a request.** Set `openrag.runtimeClassName` (for example `nvidia`), remove `nvidia.com/gpu` from `openrag.resources.requests` and `openrag.resources.limits`, and expose the card through the container's environment:
+
+  ```yaml
+  openrag:
+    runtimeClassName: nvidia
+    resources:
+      requests:
+        nvidia.com/gpu: null
+      limits:
+        nvidia.com/gpu: null
+    extraEnv:
+      - name: NVIDIA_VISIBLE_DEVICES
+        value: all
+  ```
+
+  The scheduler no longer sees the GPU use, so the node selector is what keeps the pod on the GPU node. On a node with several GPUs, `all` also exposes cards the scheduler gave to other pods: set `NVIDIA_VISIBLE_DEVICES` in `openrag.extraEnv` to the card to share (for example `"0"`).
+
+  This relies on the NVIDIA Container Toolkit honouring `NVIDIA_VISIBLE_DEVICES` in an unprivileged container. A node configured with `accept-nvidia-visible-devices-envvar-when-unprivileged = false` ignores it, and the container then starts without a GPU and with no error. Check that setting on your nodes, or use time-slicing.
+
+`openrag.extraEnv` holds Kubernetes `EnvVar` objects for the API container alone. They take precedence over the shared `env.config` ConfigMap. The chart refuses `RAY_METRICS_EXPORT_PORT` there, since it sets that one itself. It also refuses `RAY_ADDRESS`, `ENABLE_RAY_SERVE` and `POSTGRES_RUN_MIGRATIONS`: the chart reads them from `env.config` to render the Ray mode, probes and migrations, so set them there. It refuses `POSTGRES_AUTO_CREATE_DB` as well, which the chart sets from `postgresProvisioning.autoCreateDatabase`: set that instead.
 
 ## GPU metrics
 

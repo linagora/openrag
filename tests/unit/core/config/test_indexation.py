@@ -52,6 +52,19 @@ def test_xlsx_limits_validate_names_at_config_load():
         LoaderConfig(xlsx_limits={"max_table": 3})
 
 
+def test_xlsx_charts_mode_defaults_to_full_and_rejects_unknown_modes():
+    assert LoaderConfig().xlsx_charts == "full"
+    assert LoaderConfig(xlsx_charts="off").xlsx_charts == "off"
+    with pytest.raises(ValidationError):
+        LoaderConfig(xlsx_charts="hidden")
+
+
+def test_xlsx_charts_mode_can_be_set_by_env(monkeypatch, tmp_path):
+    monkeypatch.setenv("XLSX_CHARTS", "without_hidden_data")
+
+    assert load_config(config_path=tmp_path).loader.xlsx_charts == "without_hidden_data"
+
+
 def test_transcriber_config_default_direct_upload_suffixes():
     cfg = TranscriberConfig()
     assert cfg.direct_upload_suffixes == set(_DEFAULT_DIRECT_UPLOAD_SUFFIXES)
@@ -134,6 +147,36 @@ def test_marker_timeout_rejects_zero_and_negative_values():
     for bad in (0, -1):
         with pytest.raises(ValidationError):
             LoaderConfig(marker_timeout=bad)
+
+
+def test_docling_document_timeout_is_strictly_inside_every_wrapping_bound():
+    cfg = LoaderConfig()
+
+    assert cfg.docling_document_timeout < cfg.docling_timeout
+    assert cfg.docling_document_timeout < cfg.parse_timeout
+
+
+def test_docling_document_timeout_is_the_shortest_bound_times_the_ratio():
+    assert LoaderConfig(docling_timeout=900, docling_document_timeout_ratio=0.8).docling_document_timeout == 720
+    assert LoaderConfig(docling_timeout=3600, parse_timeout=60).docling_document_timeout == 54
+
+
+def test_docling_document_timeout_ratio_rejects_values_that_break_the_ordering():
+    for bad in (1.0, 1.5, 0.0, -0.1):
+        with pytest.raises(ValidationError):
+            LoaderConfig(docling_document_timeout_ratio=bad)
+
+
+def test_docling_document_timeout_ratio_reads_its_env_var(monkeypatch, tmp_path):
+    monkeypatch.setenv("DOCLING_DOCUMENT_TIMEOUT_RATIO", "0.5")
+
+    assert load_config(config_path=tmp_path).loader.docling_document_timeout_ratio == 0.5
+
+
+def test_docling_timeout_rejects_zero_and_negative_values():
+    for bad in (0, -1):
+        with pytest.raises(ValidationError):
+            LoaderConfig(docling_timeout=bad)
 
 
 def test_removed_image_captioning_url_key_is_ignored():

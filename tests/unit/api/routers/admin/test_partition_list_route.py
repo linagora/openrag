@@ -50,16 +50,27 @@ class _FakeService:
         self.file_chunk_calls: list[dict] = []
         self.topic_tags: list[str] = []
         self.topic_tag_calls: list[dict] = []
+        self.files: list[dict] = []
+        self.stored: dict = {}
 
     async def list_partition_summaries(self) -> dict[str, dict]:
         return self._summaries
 
     async def list_files(self, partition: str, limit: int | None = None, degraded_stage: str | None = None) -> list:
         self.file_calls.append({"partition": partition, "limit": limit, "degraded_stage": degraded_stage})
-        return []
+        return list(self.files)
 
     async def get_file_metadata(self, partition: str, file_id: str) -> dict:
-        return {"filename": "catalog.pdf", "degraded_stages": ["caption"]}
+        return {"filename": "catalog.pdf", "degraded_stages": ["caption"], **self.stored}
+
+    async def file_exists(self, file_id: str, partition: str) -> bool:
+        return True
+
+    async def get_related_files(self, partition: str, relationship_id: str) -> list[dict]:
+        return list(self.files)
+
+    async def get_file_ancestors(self, partition: str, file_id: str, max_ancestor_depth=None) -> list[dict]:
+        return list(self.files)
 
     async def get_file_topic_tags(self, partition: str, file_id: str) -> list[str]:
         """Record the lookup and replay the canned tags."""
@@ -158,6 +169,26 @@ async def test_file_list_accepts_a_bounded_degraded_stage_filter(async_client_fa
 
     assert response.status_code == 200
     assert service.file_calls == [{"partition": "legal", "limit": 20, "degraded_stage": "caption"}]
+
+
+@pytest.mark.asyncio
+async def test_file_reads_do_not_show_where_a_file_is_stored(async_client_factory) -> None:
+    service = _FakeService({})
+    stored = {"object_key": "legacy/a.pdf", "source": "/d/a.pdf"}
+    service.files = [{"partition": "legal", "file_id": "f1", **stored}]
+    service.stored = stored
+    app = _build_app(service, [])
+
+    async with async_client_factory(app) as client:
+        listed = (await client.get("/partition/legal")).json()["files"]
+        detail = (await client.get("/partition/legal/file/f1")).json()["metadata"]
+        related = (await client.get("/partition/legal/relationships/r1")).json()["files"]
+        ancestors = (await client.get("/partition/legal/file/f1/ancestors")).json()["ancestors"]
+
+    assert related and ancestors
+    for metadata in (*listed, detail, *related, *ancestors):
+        assert "object_key" not in metadata
+        assert metadata["source"] == "/d/a.pdf"
 
 
 @pytest.mark.asyncio

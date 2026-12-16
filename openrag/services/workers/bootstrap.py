@@ -190,12 +190,15 @@ def get_stage_progress_manager():
 def _supports_task_completion_recovery(actor) -> bool:
     method_names = getattr(actor, "_ray_actor_method_names", None)
     # ``reconcile_jobs`` came with durable history: a tracker that predates it
-    # would never write a settled row or recover one a restart orphaned.
+    # would never write a settled row or recover one a restart orphaned. One
+    # without ``supports_file_slot_release`` would never give back the quota
+    # slot of a dispatched upload that ends without a file (#664).
     required = (
         "supports_cancellation_recovery",
         "supports_degraded_stage_history",
         "supports_error_reason_history",
         "supports_interrupted_stage_history",
+        "supports_file_slot_release",
         "reconcile_jobs",
     )
     if isinstance(method_names, (frozenset, list, set, tuple)) and not set(required) <= set(method_names):
@@ -210,6 +213,7 @@ def _supports_task_completion_recovery(actor) -> bool:
             "supports_degraded_stage_history",
             "supports_error_reason_history",
             "supports_interrupted_stage_history",
+            "supports_file_slot_release",
         ):
             method = getattr(actor, capability, None)
             remote = getattr(method, "remote", None)
@@ -234,33 +238,36 @@ def register_parser_pool_restart_factories() -> None:
 
     Imports stay inside the factories so the API process doesn't pay for
     the heavy parser dependencies (torch, marker, docling) at startup.
+    The names carry the pools' protocol version (``pooled_input``).
     """
+    from services.workers.parsers.pooled_input import pool_actor_name
 
     def marker_pool():
         from services.workers.parsers.marker_workers import MarkerPool
 
-        return get_or_create_actor("MarkerPool", MarkerPool, lifetime="detached")
+        return get_or_create_actor(pool_actor_name("MarkerPool"), MarkerPool, lifetime="detached")
 
     def docling_pool():
         from services.workers.parsers.docling_workers import DoclingPool
 
-        return get_or_create_actor("DoclingPool", DoclingPool, lifetime="detached")
+        return get_or_create_actor(pool_actor_name("DoclingPool"), DoclingPool, lifetime="detached")
 
     def whisper_pool():
         from services.workers.parsers.whisper_workers import WhisperPool
 
-        return get_or_create_actor("WhisperPool", WhisperPool, lifetime="detached")
+        return get_or_create_actor(pool_actor_name("WhisperPool"), WhisperPool, lifetime="detached")
 
     def whisper_actor():
-        from services.workers.parsers.whisper_workers import WhisperActor, whisper_actor_options
+        from services.workers.parsers.whisper_workers import WhisperLanguageDetector
 
-        config = _require_settings()
-        return get_or_create_actor("WhisperActor", WhisperActor, lifetime="detached", **whisper_actor_options(config))
+        return get_or_create_actor(
+            pool_actor_name("WhisperActor"), WhisperLanguageDetector, lifetime="detached", max_restarts=5
+        )
 
-    actor_creation_map["MarkerPool"] = marker_pool
-    actor_creation_map["DoclingPool"] = docling_pool
-    actor_creation_map["WhisperPool"] = whisper_pool
-    actor_creation_map["WhisperActor"] = whisper_actor
+    actor_creation_map[pool_actor_name("MarkerPool")] = marker_pool
+    actor_creation_map[pool_actor_name("DoclingPool")] = docling_pool
+    actor_creation_map[pool_actor_name("WhisperPool")] = whisper_pool
+    actor_creation_map[pool_actor_name("WhisperActor")] = whisper_actor
 
 
 def init_llm_semaphore():
