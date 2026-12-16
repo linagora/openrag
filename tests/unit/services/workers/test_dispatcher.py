@@ -1020,7 +1020,7 @@ async def test_copy_file_uses_non_task_content_claim_token() -> None:
         collection="default",
     )
 
-    with patch("services.workers.dispatcher.uuid") as mock_uuid:
+    with patch("services.workers.file_operations.uuid") as mock_uuid:
         mock_uuid.uuid4.return_value.hex = "copy-attempt"
         await dispatcher.copy_file(
             "file-1",

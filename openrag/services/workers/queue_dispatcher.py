@@ -1,0 +1,176 @@
+"""Submit indexing to Postgres. The API never starts or contacts a worker here."""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from typing import Any
+
+from core.config.indexation_pipeline import IndexationPipelineConfig
+from core.indexing.file_fences import indexing_in_progress
+from core.models.catalog import QUEUE_CONTENT_CLAIM_TOKEN_PREFIX, FileFenceKind, IndexationJob
+from core.ports.job_repo import JobRepository
+from core.utils.cancellation import wait_out
+from core.utils.error_summary import extract_task_error_reason
+from core.utils.exceptions import ConflictError, OpenRAGError, mark_indexing_worker_may_be_running
+from services.workers.file_operations import FileOperations
+from services.workers.parsers.routing import lane_for
+
+
+class QueueDispatcher(FileOperations):
+    """Use the same file mutations as Ray, fenced exclusively by Postgres."""
+
+    def __init__(
+        self,
+        *,
+        job_repo: JobRepository,
+        file_fence_repo: Any,
+        settings: Any,
+        vector_store: Any,
+        document_repo: Any,
+        workspace_repo: Any,
+        collection: str,
+        originals_cleaner: Any = None,
+        upload_store: Any = None,
+        timeout: float = 60.0,
+    ) -> None:
+        if file_fence_repo is None:
+            raise ValueError("Queue dispatch requires PostgreSQL file fences")
+        super().__init__(
+            vector_store=vector_store,
+            document_repo=document_repo,
+            workspace_repo=workspace_repo,
+            collection=collection,
+            file_fence_repo=file_fence_repo,
+            originals_cleaner=originals_cleaner,
+            upload_store=upload_store,
+            timeout=timeout,
+        )
+        self._fences = file_fence_repo
+        self._jobs = job_repo
+        self._settings = settings
+
+    async def dispatch_indexing(
+        self,
+        *,
+        path: str,
+        metadata: dict,
+        partition: str,
+        user: dict | None,
+        workspace_ids: list[str] | None,
+        replace: bool,
+        indexation_config: dict | None = None,
+        embedder_name: str | None = None,
+        callback_url: str | None = None,
+        callback_token: str | None = None,
+        require_existing_partition: bool = False,
+        allow_legacy_require_existing_partition_retry: bool = False,
+        task_id: str | None = None,
+    ) -> str:
+        filename = metadata["filename"]
+        config = IndexationPipelineConfig.model_validate(indexation_config) if indexation_config is not None else None
+        job = IndexationJob(
+            id=task_id or uuid.uuid4().hex,
+            partition=partition,
+            file_id=metadata["file_id"],
+            filename=filename,
+            user_id=user.get("id") if user else None,
+            object_key=metadata.get("object_key"),
+            lane=lane_for(filename, metadata.get("mimetype"), config, self._settings),
+            payload={
+                "metadata": {**metadata, "source": path},
+                "workspace_ids": workspace_ids,
+                "indexation_config": indexation_config,
+                "embedder_name": embedder_name,
+                "callback_url": callback_url,
+                "require_existing_partition": require_existing_partition,
+            },
+        )
+        # The route discards the upload and releases its slot on rejection.
+        # A disconnect during COMMIT must not take them from an accepted job.
+        admission = asyncio.create_task(self._admit(job, metadata.get("content_sha256"), replace, callback_token))
+        cancelled = await wait_out(admission)
+        try:
+            accepted = admission.result()
+        except (OpenRAGError, ValueError):
+            raise
+        except BaseException as exc:
+            # A lost connection can leave the commit outcome unknown.
+            mark_indexing_worker_may_be_running(exc)
+            raise
+        if cancelled is not None:
+            mark_indexing_worker_may_be_running(cancelled)
+            raise cancelled
+        return accepted.id
+
+    async def _admit(
+        self, job: IndexationJob, digest: str | None, replace: bool, callback_token: str | None
+    ) -> IndexationJob:
+        claim = None
+        # A retry must let enqueue compare the original submission, without
+        # acquiring a second claim or releasing the first caller's claim.
+        if digest and await self._jobs.get_job(job.id) is None:
+            args = {
+                "file_id": job.file_id,
+                "partition": job.partition,
+                "content_sha256": digest,
+                "claim_token": f"{QUEUE_CONTENT_CLAIM_TOKEN_PREFIX}{job.id}",
+            }
+            holder = await self._document_repo.claim_content_sha256(**args, replace=replace)
+            if holder is None:
+                claim = args
+            elif holder != job.file_id or not replace:
+                if holder == job.file_id:
+                    fence = await self._fences.get_live(partition=job.partition, file_id=job.file_id)
+                    if fence and fence.kind == FileFenceKind.INDEX and fence.holder_id != job.id:
+                        raise indexing_in_progress(job.file_id, job.partition, fence.holder_id)
+                raise ConflictError(
+                    f"This document already exists in partition '{job.partition}'.",
+                    code="DOCUMENT_CONTENT_EXISTS",
+                    existing_file_id=holder,
+                )
+            # For a replace of the same file, enqueue can transfer a queued
+            # predecessor's claim only if it actually supersedes that job.
+        try:
+            return await self._jobs.enqueue(
+                job,
+                default_quota=self._settings.rdb.default_file_quota,
+                replace=replace,
+                callback_token=callback_token,
+            )
+        except BaseException:
+            # The repository checks for a committed job under the enqueue lock.
+            if claim:
+                await self._document_repo.release_content_sha256_claim(**claim)
+            raise
+
+    async def delete_file(self, file_id: str, partition: str) -> None:
+        holder = uuid.uuid4().hex
+        await self._jobs.cancel_file_jobs(partition, file_id, delete_holder_id=holder)
+        # A missing partition takes no fence. Never delete storage belonging
+        # to a partition recreated in the meantime.
+        fence = await self._fences.get_live(partition=partition, file_id=file_id)
+        if fence is None or fence.kind != FileFenceKind.DELETE or fence.holder_id != holder:
+            return
+        await self._file_fences.hold(
+            partition=partition,
+            file_id=file_id,
+            holder_id=holder,
+            holder_kind=FileFenceKind.DELETE,
+            work=lambda: self._delete_storage(file_id=file_id, partition=partition),
+        )
+
+    async def cancel_task(self, task_id: str) -> bool:
+        return await self._jobs.cancel_job(task_id) in {"cancelled", "requested"}
+
+    async def get_task_state(self, task_id: str) -> str | None:
+        job = await self._jobs.get_job(task_id)
+        return job.status.value if job else None
+
+    async def get_task_error(self, task_id: str) -> str | None:
+        job = await self._jobs.get_job(task_id)
+        return job.error if job else None
+
+    async def get_task_error_reason(self, task_id: str) -> str | None:
+        job = await self._jobs.get_job(task_id)
+        return (job.error_reason or extract_task_error_reason(job.error)) if job else None

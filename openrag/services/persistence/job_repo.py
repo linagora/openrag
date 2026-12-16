@@ -389,7 +389,14 @@ class PgJobRepository(JobRepository):
                     conn, job.partition, job.file_id, job.user_id, default_quota, file_exists=file_exists
                 )
 
-            if not replace:
+            # The upload route can already own this slot. Do not charge
+            # twice or attach a different user's reservation to the job.
+            slot_owner = await conn.fetchval(
+                "SELECT user_id FROM file_quota_reservations WHERE id = $1 FOR UPDATE", job.id
+            )
+            if slot_owner is not None and (slot_owner != job.user_id or replace):
+                raise ConflictError("The job ID already has a reservation.", code="INDEXING_JOB_ID_CONFLICT")
+            if not replace and slot_owner is None:
                 grant = await self._user_repo.try_reserve_file_slot(
                     job.user_id, job.id, default_quota=default_quota, _connection=conn
                 )
@@ -417,6 +424,7 @@ class PgJobRepository(JobRepository):
                 job.priority,
                 partition_id,
             )
+            digest = (payload.get("metadata") or {}).get("content_sha256")
             if replace:
                 # A replace supersedes the file's older queued jobs:
                 # ``superseded`` in ``error_code``, and in ``error_reason`` for
@@ -452,6 +460,21 @@ class PgJobRepository(JobRepository):
                     job.id,
                 )
                 superseded_ids = [old_job["id"] for old_job in superseded]
+                # A same-file replacement can inherit its predecessor's
+                # existing claim. Never release it between the two jobs.
+                if digest and superseded_ids:
+                    await conn.execute(
+                        """
+                        UPDATE file_content_claims SET claim_token = $4
+                        WHERE partition_name = $1 AND file_id = $2 AND content_sha256 = $3
+                          AND claim_token = ANY($5::text[])
+                        """,
+                        job.partition,
+                        job.file_id,
+                        digest,
+                        f"{QUEUE_CONTENT_CLAIM_TOKEN_PREFIX}{job.id}",
+                        [f"{QUEUE_CONTENT_CLAIM_TOKEN_PREFIX}{old_id}" for old_id in superseded_ids],
+                    )
                 if superseded_ids:
                     # Superseding releases their content claims; slots and the fence
                     # pass to the new job below.
@@ -511,6 +534,22 @@ class PgJobRepository(JobRepository):
                     )
                     if grant is FileSlotGrant.DENIED:
                         raise AuthError("The user has reached their file quota.", code="FILE_QUOTA_EXCEEDED")
+            # Admission must still own the pre-enqueue claim. A competing
+            # replace may have changed the holder since the dispatcher read it.
+            if digest and not await conn.fetchval(
+                """
+                SELECT 1 FROM file_content_claims
+                 WHERE partition_name = $1 AND file_id = $2 AND content_sha256 = $3
+                   AND claim_token = $4 FOR UPDATE
+                """,
+                job.partition,
+                job.file_id,
+                digest,
+                f"{QUEUE_CONTENT_CLAIM_TOKEN_PREFIX}{job.id}",
+            ):
+                raise ConflictError(
+                    "Content is already claimed.", code="DOCUMENT_CONTENT_EXISTS", existing_file_id=job.file_id
+                )
             return self._row_to_job(row).model_copy(update={"payload": None})
 
     async def claim_jobs(

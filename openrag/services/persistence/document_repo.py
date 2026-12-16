@@ -823,6 +823,25 @@ class PgDocumentRepository(DocumentRepository):
     ) -> None:
         async with self.pool.acquire() as conn:
             async with conn.transaction():
+                if claim_token.startswith(QUEUE_CONTENT_CLAIM_TOKEN_PREFIX):
+                    # Wait for an uncertain COMMIT before undoing admission.
+                    # A retry may also have accepted this same job meanwhile.
+                    job_id = claim_token.removeprefix(QUEUE_CONTENT_CLAIM_TOKEN_PREFIX)
+                    await conn.execute(
+                        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"indexing-enqueue:{job_id}"
+                    )
+                    if await conn.fetchval(
+                        """
+                        SELECT 1 FROM jobs WHERE id = $1 AND partition = $2 AND file_id = $3
+                          AND lane IS NOT NULL AND status IN ('QUEUED', 'SERIALIZING')
+                          AND payload -> 'metadata' ->> 'content_sha256' = $4
+                        """,
+                        job_id,
+                        partition,
+                        file_id,
+                        content_sha256,
+                    ):
+                        return
                 await conn.execute(
                     "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
                     partition,

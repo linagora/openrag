@@ -1,6 +1,7 @@
 """JobService — task-queue queries (Phase 8D.2).
 
-Thin wrapper around the ``TaskStateManager`` Ray actor, extracted from
+With no task state manager, Postgres is authoritative for every read.
+The Ray path also reconciles live tasks with durable history. Extracted from
 ``routers/queue.py``. Aggregation/filtering (the active-status rollup,
 the per-status counts, the ``?task_status=`` filter) is business logic
 and lives here; ``request.url_for`` link building stays in the thin
@@ -35,6 +36,7 @@ from core.models.stage_progress import (
 from core.observability.metric_specs import STAGE_VALUES
 from core.utils.error_summary import summarize_task_error
 from core.utils.exceptions import ServiceUnavailableError
+from core.utils.failure_kind import DEPENDENCY_UNAVAILABLE
 from core.utils.logging import get_logger
 
 logger = get_logger()
@@ -67,6 +69,8 @@ class JobService:
         job_repo: Any = None,
         stage_progress_manager: Any = None,
     ) -> None:
+        if task_state_manager is None and (job_repo is None or stage_progress_manager is not None):
+            raise ValueError("Postgres-only task reads require a job repository and no live actor")
         self._tsm = task_state_manager
         self._timeout = timeout
         self._job_repo = job_repo
@@ -154,9 +158,18 @@ class JobService:
         return _count_active(effective)
 
     async def get_queue_info(self) -> dict:
-        all_states = await self._actor_states()
-        status_counts = await self._task_status_counts(all_states)
-        active = await self._active_task_counts(all_states)
+        if self._tsm is None:
+            status_counts = await self._job_repo.count_jobs()
+            active = {state: status_counts.get(state, 0) for state in _ACTIVE_STATES}
+            # A lease identifies busy workers only. It cannot tell us how
+            # many idle slots exist, so leave capacity unknown.
+            workers = {"total_slots": None, "pool_size": None, "max_per_actor": None}
+        else:
+            all_states = await self._actor_states()
+            status_counts = await self._task_status_counts(all_states)
+            active = await self._active_task_counts(all_states)
+            worker_info = await self._call(lambda: self._tsm.get_pool_info.remote(), "get_pool_info")
+            workers = self._format_pool_info(worker_info)
         task_summary = {
             "active": sum(active.values()),
             "active_statuses": active,
@@ -165,8 +178,7 @@ class JobService:
             "total_failed": status_counts.get("FAILED", 0),
         }
 
-        worker_info = await self._call(lambda: self._tsm.get_pool_info.remote(), "get_pool_info")
-        return {"workers": self._format_pool_info(worker_info), "tasks": task_summary}
+        return {"workers": workers, "tasks": task_summary}
 
     async def get_active_task_counts(self) -> dict[str, int]:
         """The ``active_statuses`` counts alone, without the worker-pool round trip.
@@ -175,6 +187,9 @@ class JobService:
         never uses; that second Ray call would just eat into its timeout budget.
         The counts themselves come from the same durable-first path.
         """
+        if self._tsm is None:
+            counts = await self._job_repo.count_jobs()
+            return {state: counts.get(state, 0) for state in _ACTIVE_STATES}
         return await self._active_task_counts(await self._actor_states())
 
     async def list_tasks(
@@ -204,8 +219,12 @@ class JobService:
                     f"task list pagination requires 1 <= limit <= 100 and 0 <= offset <= {_MAX_PAGINATION_OFFSET}"
                 )
 
-        if is_admin:
-            all_info: dict[str, dict] = await self._call(lambda: self._tsm.get_all_info.remote(), "get_all_info")
+        if self._tsm is None:
+            if not is_admin and user_id is None:
+                raise ValueError("A user ID is required for a non-admin task list")
+            all_info: dict[str, dict] = {}
+        elif is_admin:
+            all_info = await self._call(lambda: self._tsm.get_all_info.remote(), "get_all_info")
         else:
             all_info = await self._call(
                 lambda: self._tsm.get_all_user_info.remote(user_id),
@@ -425,6 +444,11 @@ class JobService:
         Used by UserService for the quota-usage block of ``/users/info``
         (the legacy router called the actor directly from the handler).
         """
+        if self._tsm is None:
+            if user_id is None:
+                return 0
+            total, _ = await self._job_repo.get_job_list_metadata(user_id=user_id, statuses=list(_ACTIVE_STATES))
+            return total
         return await self._call(
             lambda: self._tsm.get_user_pending_task_count.remote(user_id),
             f"get_user_pending_task_count({user_id})",
@@ -445,6 +469,12 @@ class JobService:
             except Exception as exc:
                 durable_read_failed = True
                 logger.warning("Failed to read durable job for task details", task_id=task_id, error=str(exc))
+        if self._tsm is None:
+            if durable_read_failed:
+                raise ServiceUnavailableError(
+                    "Task details are temporarily unavailable.", code="TASK_DETAILS_UNAVAILABLE"
+                )
+            return _task_details(_job_to_info(job)["details"])[0] if job is not None else None
         if job is not None:
             durable_info = _job_to_info(job)
             try:
@@ -537,7 +567,7 @@ class JobService:
                 logger.warning("Failed to read live task state for stage history", task_id=task_id, error=str(exc))
 
         if job is None and actor_state is None:
-            if durable_job_read and actor_state_read:
+            if durable_job_read and (self._tsm is None or actor_state_read):
                 return None
             raise ServiceUnavailableError(
                 "Task existence cannot be confirmed while stage history is temporarily unavailable.",
@@ -668,6 +698,8 @@ class JobService:
         self,
         task_infos: dict[str, dict[str, Any]],
     ) -> dict[str, StageProgressWorkerSnapshot]:
+        if self._tsm is None:
+            return {}
         active_task_ids = [task_id for task_id, info in task_infos.items() if info.get("state") in _ACTIVE_STATES]
         if not active_task_ids:
             return {}
@@ -758,6 +790,10 @@ class JobService:
                 limit=limit,
             )
         except Exception as exc:
+            if self._tsm is None:
+                raise ServiceUnavailableError(
+                    "Task list is temporarily unavailable.", code="TASK_LIST_UNAVAILABLE"
+                ) from exc
             logger.warning("Failed to list durable jobs", error=str(exc))
             return {}
         return {job.id: _job_to_info(job) for job in jobs}
@@ -1090,6 +1126,13 @@ def _job_to_info(job: Any) -> dict[str, Any]:
     created_at = job.created_at.isoformat() if job.created_at else None
     completed_at = job.completed_at.isoformat() if job.completed_at else None
     state = job.status.value
+    # A later attempt retains the dependency budget start. Only advertise
+    # a wait while this queue job is actually parked on a dependency.
+    waiting = {}
+    if getattr(job, "lane", None) is not None:
+        waiting = {"error_code": None, "first_failed_at": None}
+        if state == "QUEUED" and job.error_code == DEPENDENCY_UNAVAILABLE and job.first_failed_at is not None:
+            waiting = {"error_code": job.error_code, "first_failed_at": job.first_failed_at.isoformat()}
     return {
         "state": state,
         "error": job.error,
@@ -1100,6 +1143,7 @@ def _job_to_info(job: Any) -> dict[str, Any]:
             "metadata": {"filename": job.filename} if job.filename else {},
             "user_id": job.user_id,
             "degraded_stages": job.degraded_stages,
+            **waiting,
         },
         "created_at": created_at,
         "duration_ms": _duration_ms(created_at, completed_at, state=state, now=datetime.now(UTC)),

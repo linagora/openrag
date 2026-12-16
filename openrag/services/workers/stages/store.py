@@ -4,11 +4,11 @@ from collections.abc import Mapping, MutableMapping
 from datetime import UTC, datetime
 from typing import Any
 
+from core.models.catalog import INDEXING_TASK_ID_METADATA_KEY as INDEXING_TASK_ID_METADATA_KEY
 from core.models.chunk import Chunk
 from core.vector_stores.vector_store import VectorStore
 from services.workers.stages._common import run_with_optional_timeout, scrub_credentials, stage_timeout
 
-INDEXING_TASK_ID_METADATA_KEY = "_openrag_indexing_task_id"
 # A queue job's attempt, next to its task id (IDX_03B_SPEC section 4): every
 # run of a job shares the task id, so cleanup filters on the attempt too. Only
 # queue attempts set it; a Ray task's chunks keep the task id alone.
