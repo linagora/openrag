@@ -1079,7 +1079,7 @@ function ChatView({
 
           {messages.length === 0 ? (
             <div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-4 pb-[10vh]">
-              <div className="w-full max-w-3xl">
+              <div className="w-full max-w-[60rem]">
                 {modelsQuery.isError && (
                   <div className="mb-6">
                     <ErrorNote>Could not load your partitions: {errorMessage(modelsQuery.error)}</ErrorNote>
@@ -1113,7 +1113,7 @@ function ChatView({
                 <div
                   className={cn(
                     "mx-auto flex flex-col gap-8 px-4 pb-10 pt-4",
-                    comparing ? "max-w-6xl" : "max-w-3xl",
+                    comparing ? "max-w-6xl" : "max-w-[60rem]",
                   )}
                 >
                   {turns.map((turn) =>
@@ -1169,7 +1169,7 @@ function ChatView({
                 </button>
               )}
               <div className="shrink-0 px-4 pb-3">
-                <div className="mx-auto max-w-3xl">
+                <div className="mx-auto max-w-[60rem]">
                   {composer}
                   <p className="mt-2 text-center text-[11px] text-muted-foreground">
                     Answers come from your documents and can contain mistakes. Check the cited sources.
