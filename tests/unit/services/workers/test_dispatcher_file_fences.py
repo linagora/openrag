@@ -1111,6 +1111,8 @@ async def test_a_copy_refused_by_a_row_deleted_before_the_recheck_answers_409_no
 
     assert caught.value.code == "DOCUMENT_ALREADY_EXISTS"
     partitions.partition_exists.assert_awaited_once_with(PARTITION)
+    # A row implies its partition: the recheck reads the partition alone.
+    assert repo.file_exists_in_partition.await_count == 1
     assert store.delete_by_filter.await_args.args[0]["file_id"] == FILE_ID
 
 

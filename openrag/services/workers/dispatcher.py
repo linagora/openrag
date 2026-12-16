@@ -109,7 +109,8 @@ class WorkerDispatcher(IndexingDispatcher):
         # leaves the copy on its source's ``source``.
         self._upload_store = upload_store
         # Tells a refused copy whose winning row went from a missing partition;
-        # ``None`` (tests) reports every such refusal as a missing partition.
+        # ``None`` (tests) rechecks the row instead, so reports every such
+        # refusal as a missing partition.
         self._partition_repo = partition_repo
 
     async def _call(self, future: Any, task_description: str) -> Any:
@@ -1061,12 +1062,11 @@ class WorkerDispatcher(IndexingDispatcher):
                 # A refusal, not a success: the target appeared (without fences,
                 # nothing kept it free since the check) or its partition went.
                 # The row that won can be deleted before the recheck: a partition
-                # still there means the refusal was that row's.
+                # still there means the refusal was that row's. A row implies its
+                # partition (a foreign key), so the partition alone answers.
                 if not inserted:
                     refused = True
-                    if await self._document_repo.file_exists_in_partition(
-                        file_id=target_file_id, partition=target_partition
-                    ) or await self._target_partition_exists(target_partition):
+                    if await self._target_is_there(target_file_id, target_partition):
                         raise target_exists(target_file_id, target_partition)
                     raise PartitionNotFoundError(f"Partition '{target_partition}' no longer exists.")
             except (Exception, asyncio.CancelledError) as exc:
@@ -1111,8 +1111,10 @@ class WorkerDispatcher(IndexingDispatcher):
                     claim_token=claim_token,
                 )
 
-    async def _target_partition_exists(self, partition: str) -> bool:
-        return self._partition_repo is not None and await self._partition_repo.partition_exists(partition)
+    async def _target_is_there(self, file_id: str, partition: str) -> bool:
+        if self._partition_repo is not None:
+            return await self._partition_repo.partition_exists(partition)
+        return await self._document_repo.file_exists_in_partition(file_id=file_id, partition=partition)
 
     async def _copy_original(
         self, source_row: Mapping[str, Any], source: tuple[str, str], partition: str, file_id: str
