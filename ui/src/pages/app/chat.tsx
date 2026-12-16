@@ -118,8 +118,11 @@ function useMediaQuery(query: string): boolean {
   return matches;
 }
 
-/** The workspaces of the chat's partitions; under all partitions, only once `wanted` (one request each). */
-function useWorkspaceOptions(model: string, models: string[], wanted: boolean) {
+/**
+ * The workspaces of the chat's partition. Under all partitions none is offered:
+ * they load (one request each) only for a chat already `scoped` to one.
+ */
+function useWorkspaceOptions(model: string, models: string[], scoped: boolean) {
   const partitions = useMemo(() => {
     if (!model) return [];
     if (model === ALL_PARTITIONS_MODEL) {
@@ -130,7 +133,7 @@ function useWorkspaceOptions(model: string, models: string[], wanted: boolean) {
 
   return useQuery({
     queryKey: ["chat-v2", "workspaces", partitions],
-    enabled: partitions.length > 0 && (model !== ALL_PARTITIONS_MODEL || wanted),
+    enabled: partitions.length > 0 && (model !== ALL_PARTITIONS_MODEL || scoped),
     staleTime: 60_000,
     queryFn: async () => {
       const results = await Promise.allSettled(partitions.map((p) => listWorkspaces(p)));
@@ -323,7 +326,6 @@ function ChatView({
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
   const [openSource, setOpenSource] = useState<{ messageId: string; index: number } | null>(null);
   const [editing, setEditing] = useState<{ messageId: string; text: string } | null>(null);
-  const [workspacesWanted, setWorkspacesWanted] = useState(false);
   const isWide = useMediaQuery("(min-width: 1024px)");
   // On a phone the app's sidebar, the chat list in it, opens over the page.
   const { open: navOpen, setOpen: setNavOpen, isMobile, setOpenMobile } = useSidebar();
@@ -420,7 +422,7 @@ function ChatView({
     staleTime: 60_000,
   });
   const models = useMemo(() => modelsQuery.data ?? [], [modelsQuery.data]);
-  const workspacesQuery = useWorkspaceOptions(model, models, workspacesWanted || workspace !== NO_WORKSPACE);
+  const workspacesQuery = useWorkspaceOptions(model, models, workspace !== NO_WORKSPACE);
   const workspaceOptions = workspacesQuery.data?.options ?? [];
   // A started chat keeps its own workspace: one created again under the same id is not it.
   const selectedWorkspace =
@@ -1059,10 +1061,6 @@ function ChatView({
               }}
               workspace={workspace}
               workspaceOptions={workspaceOptions}
-              // Under all partitions they load when the menu opens: until then, whether there are any is unknown.
-              workspacesKnown={model !== ALL_PARTITIONS_MODEL || !!workspacesQuery.data}
-              workspacesLoading={workspacesQuery.isLoading}
-              onWorkspacesOpen={() => setWorkspacesWanted(true)}
               selectedWorkspace={selectedWorkspace}
               onWorkspaceChange={(w) => {
                 setDraftWorkspace(w);
@@ -1229,9 +1227,6 @@ function ScopePicker({
   onModelChange,
   workspace,
   workspaceOptions,
-  workspacesKnown,
-  workspacesLoading,
-  onWorkspacesOpen,
   selectedWorkspace,
   onWorkspaceChange,
 }: {
@@ -1242,9 +1237,6 @@ function ScopePicker({
   onModelChange: (model: string) => void;
   workspace: string;
   workspaceOptions: WorkspaceOption[];
-  workspacesKnown: boolean;
-  workspacesLoading: boolean;
-  onWorkspacesOpen: () => void;
   selectedWorkspace: WorkspaceOption | null;
   onWorkspaceChange: (workspace: string) => void;
 }) {
@@ -1286,7 +1278,7 @@ function ScopePicker({
         disabled={!models.length}
         className="text-[15px] font-medium"
       />
-      {(workspaceOptions.length > 0 || workspace !== NO_WORKSPACE || (!!model && !workspacesKnown)) && (
+      {((model !== ALL_PARTITIONS_MODEL && workspaceOptions.length > 0) || workspace !== NO_WORKSPACE) && (
         <>
           <span className="text-muted-foreground/50">/</span>
           <ScopeMenu
@@ -1302,8 +1294,6 @@ function ScopePicker({
             searchPlaceholder="Search workspaces"
             emptyText="No workspace found."
             onChange={onWorkspaceChange}
-            loading={workspacesLoading}
-            onOpenChange={(open) => open && onWorkspacesOpen()}
             className="text-sm"
           />
         </>

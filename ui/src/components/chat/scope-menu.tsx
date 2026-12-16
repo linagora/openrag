@@ -42,8 +42,6 @@ export function ScopeMenu({
   emptyText,
   onChange,
   disabled,
-  loading = false,
-  onOpenChange,
   className,
   "aria-label": ariaLabel,
 }: {
@@ -57,9 +55,6 @@ export function ScopeMenu({
   emptyText: string;
   onChange: (value: string) => void;
   disabled?: boolean;
-  /** The options are still loading: said in place of "none found". */
-  loading?: boolean;
-  onOpenChange?: (open: boolean) => void;
   className?: string;
   "aria-label": string;
 }) {
@@ -88,13 +83,7 @@ export function ScopeMenu({
   );
 
   return (
-    <Popover
-      open={open}
-      onOpenChange={(next) => {
-        setOpen(next);
-        onOpenChange?.(next);
-      }}
-    >
+    <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
         <button
           type="button"
@@ -116,9 +105,7 @@ export function ScopeMenu({
         <Command defaultValue={value} filter={filterByLabel} className="[&_[data-slot=command-input-wrapper]]:h-11">
           <CommandInput placeholder={searchPlaceholder} />
           <CommandList className="max-h-[min(340px,calc(var(--radix-popover-content-available-height,340px)-44px))] p-1">
-            <CommandEmpty className="py-5 text-center text-sm text-muted-foreground">
-              {loading ? "Loading…" : emptyText}
-            </CommandEmpty>
+            <CommandEmpty className="py-5 text-center text-sm text-muted-foreground">{emptyText}</CommandEmpty>
             {pinned && <CommandGroup className="p-0">{item(pinned)}</CommandGroup>}
             {pinned && sorted.length > 0 && <CommandSeparator className="mx-1 my-1" />}
             {sorted.length > 0 && (
