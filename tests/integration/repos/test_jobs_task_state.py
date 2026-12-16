@@ -141,3 +141,76 @@ async def test_another_owner_with_the_same_attempt_is_stale(postgres_store, runn
     assert await state.complete(_task(running, lease_owner="worker-b"), []) == "cancelled"
 
     assert (await _row(postgres_store, running.id))["status"] == "SERIALIZING"
+
+
+async def test_a_completion_that_omits_degraded_stages_keeps_the_committed_ones(postgres_store, running):
+    """The catalog commit recorded them on the job; a settle without the argument must not erase them."""
+    await postgres_store.pool.execute("UPDATE jobs SET degraded_stages = '{captioning}' WHERE id = $1", running.id)
+
+    outcome = await postgres_store.job_repo.settle_job(
+        job_id=running.id, attempt=running.attempt, owner=running.lease_owner, status=DocumentStatus.COMPLETED
+    )
+
+    assert outcome == "settled"
+    assert list((await _row(postgres_store, running.id))["degraded_stages"]) == ["captioning"]
+
+
+async def test_an_explicit_empty_list_still_replaces_the_degraded_stages(postgres_store, running):
+    await postgres_store.pool.execute("UPDATE jobs SET degraded_stages = '{captioning}' WHERE id = $1", running.id)
+
+    assert await _state(postgres_store).complete(_task(running), []) == "completed"
+
+    assert list((await _row(postgres_store, running.id))["degraded_stages"]) == []
+
+
+async def _tags(store, file_id: str) -> list[str]:
+    rows = await store.topic_tag_repo.get_by_document(file_id, PARTITION)
+    return [row["tag"] for row in rows]
+
+
+async def _commit_file(store, job: IndexationJob) -> None:
+    """The catalog row the attempt committed; topic tags reference it."""
+    await store.pool.execute(
+        "INSERT INTO files (file_id, partition_name, file_metadata, indexed_by_job) VALUES ($1, $2, '{}'::jsonb, $3)",
+        job.file_id,
+        PARTITION,
+        job.id,
+    )
+
+
+async def _replace_tags(store, job: IndexationJob, tags: list[str]) -> bool:
+    return await store.topic_tag_repo.replace_for_queue_attempt(
+        job.file_id, PARTITION, tags, job_id=job.id, attempt=job.attempt, owner=job.lease_owner
+    )
+
+
+async def test_the_attempt_holding_its_job_replaces_the_topic_tags(postgres_store, running):
+    await _commit_file(postgres_store, running)
+    await postgres_store.topic_tag_repo.bulk_insert(
+        [{"document_id": running.file_id, "partition": PARTITION, "tag": tag} for tag in ("old", "Finance")]
+    )
+
+    assert await _replace_tags(postgres_store, running, ["finance", "risk"]) is True
+
+    assert await _tags(postgres_store, running.file_id) == ["finance", "risk"]
+    assert await _replace_tags(postgres_store, running, []) is True
+    assert await _tags(postgres_store, running.file_id) == []
+
+
+async def test_a_stale_attempt_cannot_overwrite_its_successors_topic_tags(postgres_store, running):
+    """A's lease expires after its commit, B reclaims the job and writes its tags, then A resumes."""
+    await _commit_file(postgres_store, running)
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1", running.id
+    )
+    await postgres_store.job_repo.sweep_queue()
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET available_at = clock_timestamp() - interval '1 second' WHERE id = $1", running.id
+    )
+    [current] = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker-b", lease_seconds=90)
+    assert await _replace_tags(postgres_store, current, ["successor"]) is True
+
+    assert await _replace_tags(postgres_store, running, ["stale"]) is False
+    assert await _replace_tags(postgres_store, running, []) is False
+
+    assert await _tags(postgres_store, running.file_id) == ["successor"]
