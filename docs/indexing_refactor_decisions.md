@@ -358,3 +358,37 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Why:** the key is then the one the store will read for that row by construction, for the new layout (the same key) and for files directly under `DATA_DIR` (`legacy/<path>`), with no second mapping to keep in step. After the switch the workers write to the bucket (a parse's markdown copy, for one), so a rerun must never replace what they wrote.
 - **Rejected:** walking `DATA_DIR` and copying every file (orphans and anything else stored there would be copied too, and a file the catalog names by an `object_key` of another layout would land under the wrong key); overwriting an object of another size; copying in parallel (two `legacy/` keys, one under the other, can't be written at once); sending S3 checksums (`ChecksumSHA256`): each request is already signed with the SHA-256 of its body, which the store checks on receipt.
 - **Impact:** files no row names stay on the volume. `scripts/find_orphan_originals.py`, run with `UPLOAD_STORE=fs`, lists the ones it takes for uploads: every file under `originals/`, `uploads/` and `tmp/`, whoever put it there (`--delete` removes it like the others), and those directly under `DATA_DIR` whose name starts with the upload's timestamp prefix. Nothing is deleted from the bucket either: a file deleted after a run copied it keeps its copy there, which `scripts/find_orphan_originals.py` removes after the switch (`upgrading.md` asks for it). Nothing is read back from the bucket, and a second run checks sizes only. The size check can't tell two files of one size apart; keys are written once per upload, so only a `legacy/` markdown copy rewritten after the switch could match it.
+
+## D33. A parser reads its queue job through a binding around the parse
+
+**#1594**, `core/indexing/parsers/parse_job.py`. Status: taken.
+
+- **Decision:** a `ParseJob` (job id, attempt, the stored `RemoteRef`, `save_remote_ref`, `cancel_requested`) is bound around the parse with `bind_parse_job` and read with `current_parse_job`, as parser progress is (`core/indexing/parsers/progress.py`). The remote-parsing engine refuses to run without one.
+- **Why:** `DocumentParser.parse` takes the document only; a remote parse needs the job to resume a remote job after a crash and to see a cancel while it waits, which the worker today checks only between stages.
+- **Rejected:** a `parse(document, job)` signature (every parser changes for one); job fields on `Document` (it is document data, handed to parser pools).
+- **Impact:** the queue worker binds one around the parse stage. Remote parsing is not available on the Ray path or outside indexing.
+
+## D34. Remote parsing's errors and codes
+
+**#1594**, `core/utils/exceptions.py`, `core/utils/failure_kind.py`. Status: taken.
+
+- **Decision:** `RemoteParseTimeoutError` (`remote_timeout`, retryable, charged), `RemoteInvalidResultError` (`remote_invalid_result`), `RemoteParseFailedError` (the provider's `retryable`: `dependency_unavailable`, else `unexpected`, its code kept in `error_reason`), `RemoteProviderBusyError` (a `429`, waited out), `RemoteParseCancelledError` (`cancelled`). Classified before the status rule, since their statuses are 5xx.
+- **Why:** `RemoteTimeoutError` already names Ray's re-raised timeout (`services/workers/ray_utils.py`), and a remote wait is no `TimeoutError` of this process. A timeout is charged: a file that never finishes in time would otherwise retry for the whole dependency budget.
+- **Rejected:** a public code for a provider's own non-retryable failure, until a client needs to tell it apart.
+- **Impact:** the two new codes are documented with the callback codes when remote parsing is.
+
+## D35. Which remote job a later attempt sees
+
+**#1594**, `services/inference/parsers/remote/engine.py`. Status: taken.
+
+- **Decision:** a remote job that failed or timed out is cleared from the row, so the next attempt submits anew; one whose parse was cancelled as a task (lease lost, shutdown) is kept and resumed; one that succeeded is kept, so an attempt retried for a later stage fetches its result again. After `gone`, the file is submitted again once per attempt, under `<job id>:<attempt>:<n>`. The wait's deadline counts from the first submission, across attempts. A ref of another provider is cleared.
+- **Why:** a failed remote job read back would fail every attempt; an idempotent provider answering the first key could hand back the job it lost.
+- **Impact:** a crash between `submit` and storing its id costs one more submission, never two parses indexed.
+
+## D36. Remote parsing's bounds before the shared limiter
+
+**#1594**, `services/inference/parsers/remote/engine.py`. Status: taken.
+
+- **Decision:** at most `max_in_flight` remote jobs per process (a semaphore held from the submission to the fetched result). `submit` and `fetch_result` take `max_bytes`, so an adapter stops reading past it rather than after. Images are downloaded only from the hosts listed in settings, none by default, and not at all when nothing will caption them.
+- **Why:** the shared limiter is not merged; a result read whole before its size is checked is the memory the cap is for.
+- **Impact:** moving to the shared limiter needs a budget name for remote parsing there.
