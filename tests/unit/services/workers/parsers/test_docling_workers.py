@@ -32,7 +32,7 @@ from docling_core.types.doc.document import (
 )
 from docling_core.types.doc.labels import DocItemLabel, GroupLabel
 from PIL import Image
-from services.workers.parsers import docling_workers
+from services.workers.parsers import docling_runtime, docling_workers
 from services.workers.stages import caption as caption_module
 from services.workers.stages.caption import caption_stage, drop_uncaptioned_image_refs
 
@@ -111,14 +111,14 @@ def test_a_conversion_stopped_before_its_last_page_fails(pages):
     converter = _converter_keeping(pages, takes=0.05)
 
     with pytest.raises(docling_workers.DoclingDocumentTimeout, match=rf"big\.pdf.*\({len(pages)} pages done\)"):
-        docling_workers._convert_within_bound(converter, "/tmp/x/copy", (1, 10), 0.01, "big.pdf")
+        docling_runtime.convert_within_bound(converter, "/tmp/x/copy", (1, 10), 0.01, "big.pdf")
 
 
 def test_a_missing_last_page_inside_the_bound_is_not_a_timeout():
     """A page Docling could not read is dropped from its result too."""
     converter = _converter_keeping(range(9))
 
-    result = docling_workers._convert_within_bound(converter, "/tmp/x/a.pdf", (1, 10), 60.0, "a.pdf")
+    result = docling_runtime.convert_within_bound(converter, "/tmp/x/a.pdf", (1, 10), 60.0, "a.pdf")
 
     assert len(result.pages) == 9
 
@@ -131,7 +131,7 @@ def test_a_missing_last_page_inside_the_bound_is_not_a_timeout():
 def test_a_slow_conversion_that_reached_its_last_page_is_returned(pages, page_range):
     converter = _converter_keeping(pages, takes=0.05)
 
-    result = docling_workers._convert_within_bound(converter, "/tmp/x/a.pdf", page_range, 0.01, "a.pdf")
+    result = docling_runtime.convert_within_bound(converter, "/tmp/x/a.pdf", page_range, 0.01, "a.pdf")
 
     assert [page.page_no for page in result.pages] == list(pages)
 

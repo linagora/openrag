@@ -269,6 +269,13 @@ class LoaderConfig(ConfigMixin):
     docling_document_timeout_ratio: float = Field(default=0.9, gt=0, lt=1)
     docling_max_task_retry: int = 3
     docling_retry_base_delay: float = 2.0
+    # Used where Docling converts in this process, in child processes like
+    # Marker's (the Ray pool converts in threads and ignores them). Chunking is
+    # off by default: a chunk boundary can cut a table or change the reading
+    # order, so it stays opt-in until its output is compared with whole files.
+    docling_chunk_size: int = 0
+    docling_parse_memory_limit_mb: int = Field(default=0, ge=0)
+    docling_max_tasks_per_child: int = Field(default=20, ge=1)
 
     @field_validator("csv_delimiter")
     @classmethod
@@ -313,6 +320,18 @@ class LoaderConfig(ConfigMixin):
         can still expire first, and the thread runs on until this bound.
         """
         return min(self.docling_timeout, self.parse_timeout) * self.docling_document_timeout_ratio
+
+    @property
+    def docling_child_timeout(self) -> float:
+        """Bound for one Docling child of the local engine: after Docling's own bound, before the wrapping ones.
+
+        Halfway between ``docling_document_timeout`` and the shortest of
+        ``docling_timeout`` and ``parse_timeout``. Docling stops a conversion
+        only after the page batch that goes over its bound, so the child gets
+        that much longer before it is killed; a child that doesn't stop still
+        times out, and is killed, before the file's own bound fires.
+        """
+        return min(self.docling_timeout, self.parse_timeout) * (1 + self.docling_document_timeout_ratio) / 2
 
 
 class IndexingCallbackConfig(ConfigMixin):

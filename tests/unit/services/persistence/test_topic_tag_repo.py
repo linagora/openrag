@@ -102,3 +102,23 @@ async def test_search_is_partition_scoped_and_case_insensitive():
     assert "WHERE partition = $1 AND normalized_tag = $2" in query
     assert "LIMIT $3" in query
     assert params == ("tenant-a", "finance", 3)
+
+
+@pytest.mark.asyncio
+async def test_replace_for_queue_attempt_guards_the_write_in_the_same_statement():
+    """The lease check, the delete and the insert are one statement, under a lock on the job row."""
+    from services.persistence.topic_tag_repo import PgTopicTagRepository
+
+    pool = _FakePool()
+    pool._fetchval_result = True
+    repo = PgTopicTagRepository(pool_getter=lambda: pool)
+
+    assert await repo.replace_for_queue_attempt(
+        "file-1", "tenant-a", ["Finance", " finance ", "risk"], job_id="job-1", attempt=2, owner="w"
+    )
+
+    [(query, params)] = pool.executed
+    assert "FOR SHARE" in query
+    assert "DELETE FROM topic_tags" in query and "INSERT INTO topic_tags" in query
+    assert query.count("EXISTS (SELECT 1 FROM live)") == 3
+    assert params == ("file-1", "tenant-a", ["Finance", "risk"], ["finance", "risk"], "job-1", 2, "w")

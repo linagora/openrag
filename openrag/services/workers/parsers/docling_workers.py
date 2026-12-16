@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import threading
-import time
 from collections.abc import Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from pathlib import Path
@@ -27,7 +26,7 @@ from core.indexing.parsers.progress import report_parser_substage
 from core.indexing.pdf_integrity import pdfium_page_count
 from core.indexing.pdf_page_cap import pdf_page_cap
 from core.models.document import Document, DocumentType, ImageBlock, PooledFile, ProcessedDocument, TextBlock
-from core.utils.exceptions import ChunkTimeoutError, InvalidDocumentError
+from core.utils.exceptions import InvalidDocumentError
 from core.utils.logging import get_logger
 from docling.datamodel.document import ConversionResult
 from docling.datamodel.settings import DEFAULT_PAGE_RANGE
@@ -56,7 +55,7 @@ from docling_core.types.doc.document import (
 from pydantic import PrivateAttr
 
 from ..ray_utils import call_ray_actor_with_timeout, find_cause, retry_with_backoff
-from .docling_runtime import build_converter
+from .docling_runtime import DoclingDocumentTimeout, build_converter, convert_within_bound
 from .pdf_conversion import DoclingConversion, DoclingResult
 from .pooled_input import local_path, pool_actor_name
 
@@ -313,46 +312,6 @@ def _page_markdown(
     return (index or _PageIndex(document)).markdown(page_no, refs)
 
 
-class DoclingDocumentTimeout(ChunkTimeoutError):
-    """Docling stopped a conversion at its own document bound: the job's ``parse_timeout``.
-
-    Not retried: the same file stops at the same bound again, and a retry
-    started that late would be cut off by the bounds wrapping it, leaving its
-    thread converting.
-    """
-
-    def __init__(self, message: str) -> None:
-        super().__init__(message)
-        # Read through Ray's wrapper, whose ``str`` is the remote traceback.
-        self.message = message
-
-
-def _convert_within_bound(
-    converter, file_path: str, page_range: tuple[int, int], document_timeout: float | None, name: str
-) -> ConversionResult:
-    """Convert the file, failing when Docling stopped at ``document_timeout``.
-
-    Docling ends a conversion that goes over its bound by dropping the pages it
-    has not reached, with no error: indexing the result would store a truncated
-    document as the whole one. Its status doesn't tell: Docling computes it from
-    the pages kept, so a stopped conversion is a ``SUCCESS``. The last page asked
-    for does: it is missing only when the conversion stopped before it, or could
-    not read it.
-    """
-    start = time.monotonic()
-    result = converter.convert(file_path, page_range=page_range)
-    if document_timeout is None or time.monotonic() - start < document_timeout:
-        return result
-    last_page = min(page_range[1], result.input.page_count)
-    # Docling numbers its pages from 0.
-    if any(page.page_no + 1 == last_page for page in result.pages):
-        return result
-    raise DoclingDocumentTimeout(
-        f"Docling stopped converting {name} after its {document_timeout:.0f}s document bound "
-        f"({len(result.pages)} pages done); raise docling_timeout and parse_timeout to allow a longer conversion"
-    )
-
-
 @ray.remote
 class DoclingWorker:
     def __init__(self):
@@ -368,7 +327,7 @@ class DoclingWorker:
         async with local_path(file) as file_path:
             with torch.no_grad():
                 return await asyncio.to_thread(
-                    _convert_within_bound,
+                    convert_within_bound,
                     self.converter,
                     str(file_path),
                     page_range or DEFAULT_PAGE_RANGE,
@@ -507,11 +466,23 @@ class RayDoclingConversion:
         return [result]
 
 
+def _out_of_memory_message(limit_mb: int) -> str:
+    if limit_mb > 0:
+        # The setting, not a ceiling known to apply: a child refuses one at or
+        # below its baseline and lowers one above a limit it inherited.
+        return (
+            f"Docling ran out of memory parsing this PDF. DOCLING_PARSE_MEMORY_LIMIT_MB is {limit_mb} MiB; "
+            "if the child ran under it, raising it may let this file index."
+        )
+    return "Docling ran out of memory parsing this PDF."
+
+
 class DoclingLoader(BasePooledParser):
     """``BasePooledParser`` facade over a Docling conversion.
 
     Materialises ``Document.raw_bytes`` to a temporary file, hands it to its
-    ``DoclingConversion`` (the Ray pool: ``RayDoclingConversion``), and converts
+    ``DoclingConversion`` (the Ray pool, ``RayDoclingConversion``, or the local
+    engine, ``local_docling_engine``), and converts
     the results of its page chunks into a ``ProcessedDocument`` with one
     ``TextBlock`` per page and one ``ImageBlock`` per picture.  Image captioning
     is left to the downstream caption stage: each picture is printed in its
@@ -520,8 +491,10 @@ class DoclingLoader(BasePooledParser):
     was.
     """
 
-    def __init__(self, conversion: DoclingConversion) -> None:
+    def __init__(self, conversion: DoclingConversion, *, memory_limit_mb: int) -> None:
         self._conversion = conversion
+        # DOCLING_PARSE_MEMORY_LIMIT_MB of the configuration the conversion was built with.
+        self._memory_limit_mb = memory_limit_mb
 
     def supported_types(self) -> list[str]:
         return [DocumentType.PDF.value]
@@ -629,7 +602,12 @@ class DoclingLoader(BasePooledParser):
         )
 
     async def _dispatch(self, file_path: PooledFile | str) -> list[DoclingResult]:
-        return await self._conversion.convert(file_path)
+        try:
+            return await self._conversion.convert(file_path)
+        except MemoryError as exc:
+            # Name the memory failure up front, and the setting that decides it,
+            # so an admin can act from the jobs view.
+            raise MemoryError(_out_of_memory_message(self._memory_limit_mb)) from exc
 
     @staticmethod
     def _build_text_blocks(
