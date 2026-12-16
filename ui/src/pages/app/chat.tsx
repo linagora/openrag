@@ -27,7 +27,6 @@ import {
   Pencil,
   RotateCcw,
   Search,
-  Cpu,
   SlidersHorizontal,
   SquarePen,
   Square,
@@ -43,7 +42,7 @@ import { useSidebar } from "@/components/ui/sidebar";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Markdown, StreamingMarkdown } from "@/components/chat/markdown";
 import { AttachMenu, AttachmentChips } from "@/components/chat/attach-menu";
-import { ModelMenu } from "@/components/chat/model-menu";
+import { LlmVendorLogo, ModelMenu, type LlmVendor } from "@/components/chat/model-menu";
 import { ScopeMenu } from "@/components/chat/scope-menu";
 import { ErrorNote, SourcePanel, errorMessage } from "@/components/chat/source-panel";
 import { ApiError } from "@/lib/api/client";
@@ -208,6 +207,8 @@ interface AnsweringLlm {
   unknown?: boolean;
   /** Its client sends another model when asked (`llm_override`): native Ollama does not. */
   overridable?: boolean;
+  /** Its client (`implementation`), when the endpoint is known (admins). */
+  vendor?: LlmVendor | null;
 }
 
 /**
@@ -241,9 +242,12 @@ function useAnsweringLlm(model: string, workspacePartition: string | null, isAdm
   const named = configQuery.data?.chat_llm ?? null;
   const endpoint = named ? endpoints.find((e) => e.name === named) : endpoints.find((e) => e.is_default);
   const served = endpoint?.model_name || null;
-  const overridable = !!endpoint && endpoint.extra?.[IMPLEMENTATION_KEY] !== "ollama";
-  if (named) return { name: named, model: served, detail: `LLM endpoint set on partition ${partition}`, overridable };
-  if (endpoint) return { name: endpoint.name, model: served, detail: "Default LLM endpoint", overridable };
+  const implementation = endpoint?.extra?.[IMPLEMENTATION_KEY];
+  // No `implementation`: the server's default LLM client, vLLM's OpenAI-compatible one.
+  const vendor: LlmVendor | null = !endpoint ? null : implementation === "ollama" ? "ollama" : !implementation || implementation === "vllm" ? "vllm" : null;
+  const overridable = !!endpoint && implementation !== "ollama";
+  if (named) return { name: named, model: served, detail: `LLM endpoint set on partition ${partition}`, overridable, vendor };
+  if (endpoint) return { name: endpoint.name, model: served, detail: "Default LLM endpoint", overridable, vendor };
   return { name: "Default LLM", model: null, detail: "The default LLM endpoint answers" };
 }
 
@@ -1540,6 +1544,7 @@ function Composer({
               value={llmModel}
               onChange={onLlmModelChange}
               detail={llm.detail}
+              vendor={llm.vendor}
             />
             {compareModel ? (
               <span className="flex min-w-0 items-center gap-1">
@@ -1551,6 +1556,7 @@ function Composer({
                   value={compareModel}
                   onChange={onCompareModelChange}
                   detail="Compared with"
+                  vendor={llm.vendor}
                   aria-label="Model to compare"
                 />
                 <ActionButton label="Stop comparing" onClick={() => onCompareModelChange(null)}>
@@ -1574,7 +1580,7 @@ function Composer({
                 tabIndex={0}
                 className="flex min-w-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-xs text-muted-foreground outline-none hover:bg-muted focus-visible:bg-muted"
               >
-                <Cpu className="h-3.5 w-3.5 shrink-0" />
+                <LlmVendorLogo vendor={llm.vendor} className={llm.vendor ? undefined : "text-muted-foreground"} />
                 <span className="shrink-0">{llm.name}</span>
                 {llm.model && (
                   <>

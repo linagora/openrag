@@ -8,6 +8,29 @@ import { cn } from "@/lib/utils";
 // Keep the list clear of the app header.
 const HEADER_HEIGHT = 56;
 
+/** The client an LLM endpoint runs (`implementation`), shown by its logo. */
+export type LlmVendor = "vllm" | "ollama";
+
+const VENDORS: Record<LlmVendor, { name: string; src: string; className?: string }> = {
+  vllm: { name: "vLLM", src: `${import.meta.env.BASE_URL}providers/vllm.png` },
+  // A black mark: inverted on a dark background.
+  ollama: { name: "Ollama", src: `${import.meta.env.BASE_URL}providers/ollama.svg`, className: "dark:invert" },
+};
+
+/** The vendor's logo, or a chip icon when it isn't known (endpoints are admin-only). */
+export function LlmVendorLogo({ vendor, className }: { vendor: LlmVendor | null | undefined; className?: string }) {
+  const known = vendor ? VENDORS[vendor] : undefined;
+  if (!known) return <Cpu className={cn("h-3.5 w-3.5 shrink-0 text-primary", className)} />;
+  return (
+    <img
+      src={known.src}
+      alt={known.name}
+      title={known.name}
+      className={cn("h-5 w-5 shrink-0 object-contain", known.className, className)}
+    />
+  );
+}
+
 function filterByName(_value: string, search: string, keywords?: string[]): number {
   return (keywords ?? []).join(" ").toLowerCase().includes(search.trim().toLowerCase()) ? 1 : 0;
 }
@@ -24,9 +47,11 @@ export function ModelMenu({
   value,
   onChange,
   detail,
+  vendor,
   "aria-label": ariaLabel = "Answering model",
 }: {
   endpoint: string;
+  vendor?: LlmVendor | null;
   /** Every model the endpoint serves, `defaultModel` included. */
   models: string[];
   /** The endpoint's own model, answered with unless another is picked. */
@@ -47,10 +72,10 @@ export function ModelMenu({
           role="combobox"
           aria-expanded={open}
           aria-label={ariaLabel}
-          title={`${detail}: ${endpoint} · ${value}`}
+          title={`${detail}: ${endpoint}${vendor ? ` (${VENDORS[vendor].name})` : ""} · ${value}`}
           className="flex h-8 min-w-0 max-w-[18rem] items-center gap-1.5 rounded-full border bg-background px-2.5 text-xs text-foreground shadow-sm outline-none transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring/40 data-[state=open]:bg-muted"
         >
-          <Cpu className="h-3.5 w-3.5 shrink-0 text-primary" />
+          <LlmVendorLogo vendor={vendor} />
           <span className="shrink-0 text-muted-foreground">{endpoint}</span>
           <span className="shrink-0 text-muted-foreground/50">·</span>
           <span className="truncate font-mono text-[11px] font-medium">{value}</span>
