@@ -43,7 +43,8 @@ export function AdminLayout() {
         historyRef={setSidebarHistory}
         resizeHandle={<SidebarResizeHandle width={sidebarWidth} onResize={resizeSidebar} />}
       />
-      <SidebarInset>
+      {/* A wide table scrolls in its own box, instead of widening the page. */}
+      <SidebarInset className="min-w-0">
         <Header />
         <SuperAdminModeIndicator />
         <main className="flex-1 overflow-auto p-6">
