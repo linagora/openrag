@@ -8,7 +8,7 @@ from typing import Any
 
 from core.config.indexation_pipeline import IndexationPipelineConfig
 from core.indexing.file_fences import indexing_in_progress
-from core.models.catalog import QUEUE_CONTENT_CLAIM_TOKEN_PREFIX, FileFenceKind, IndexationJob
+from core.models.catalog import QUEUE_CONTENT_CLAIM_TOKEN_PREFIX, TERMINAL_TASK_STATES, FileFenceKind, IndexationJob
 from core.ports.job_repo import JobRepository
 from core.ports.partition_repo import PartitionRepository
 from core.utils.cancellation import wait_out
@@ -218,8 +218,14 @@ class QueueDispatcher(FileOperations):
 
     async def get_task_error(self, task_id: str) -> str | None:
         job = await self._jobs.get_job(task_id)
-        return job.error if job else None
+        # A QUEUED job can carry a previous attempt's error while it waits to
+        # retry: that's history, not a failure to report.
+        if job is None or job.status not in TERMINAL_TASK_STATES:
+            return None
+        return job.error
 
     async def get_task_error_reason(self, task_id: str) -> str | None:
         job = await self._jobs.get_job(task_id)
-        return (job.error_reason or extract_task_error_reason(job.error)) if job else None
+        if job is None or job.status not in TERMINAL_TASK_STATES:
+            return None
+        return job.error_reason or extract_task_error_reason(job.error)

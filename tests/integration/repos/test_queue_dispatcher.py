@@ -185,6 +185,26 @@ async def test_identical_replacement_keeps_the_unfinished_job(queue, postgres_st
     assert await postgres_store.pool.fetchval("SELECT claim_token FROM file_content_claims") == "job:one"
 
 
+async def test_a_queued_retry_reports_no_error_yet(queue, postgres_store):
+    """A job requeued after a dependency failure keeps its error on the row as history; the task error reads
+    must not report a job that is still waiting to retry as failed (#1647 review)."""
+    dispatcher, _, _ = queue
+    await submit(queue, task="waits", file="waits")
+    repo = postgres_store.job_repo
+    [job] = await repo.claim_jobs(lanes=["gpu-marker"], limit=1, owner="worker", lease_seconds=60)
+    await repo.fail_job(
+        job_id=job.id,
+        attempt=job.attempt,
+        owner="worker",
+        error="Traceback ... VDBUnavailableError: embedder unreachable",
+        error_reason="VDBUnavailableError: embedder unreachable",
+        failure=classify_failure(VDBUnavailableError("embedder unreachable")),
+    )
+    assert await dispatcher.get_task_state("waits") == "QUEUED"
+    assert await dispatcher.get_task_error("waits") is None
+    assert await dispatcher.get_task_error_reason("waits") is None
+
+
 async def test_a_replacement_with_a_different_processing_config_is_not_the_same_submission(queue, postgres_store):
     """Same file, same digest, but a different indexation config or embedder: the pipeline would run differently,
     so the replacement is queued instead of rejected as already indexing (#1647 review)."""
@@ -553,6 +573,33 @@ async def test_delete_keeps_the_fence_when_the_drain_read_fails(queue, postgres_
     )
     await repo.give_back_job(job_id=job.id, attempt=job.attempt, owner="worker")
     await dispatcher.delete_file("drain-read-fails", PARTITION)
+
+
+async def test_delete_raises_when_a_metadata_update_took_the_fence(queue, postgres_store, monkeypatch):
+    """The delete's own fence expired and a metadata update holds the file now: the delete must report the fence
+    loss (a retryable 409), not return 204 while the file remains (#1647 review)."""
+    from core.utils.exceptions import FileFenceUnavailableError
+
+    dispatcher, _, vectors = queue
+    await submit(queue, task="fence-taken", file="fence-taken")
+    cancel = postgres_store.job_repo.cancel_file_jobs
+
+    async def expire_and_hand_over(*args, **kwargs):
+        result = await cancel(*args, **kwargs)
+        await postgres_store.pool.execute("UPDATE file_fences SET expires_at = now() - interval '1 second'")
+        await postgres_store.file_fence_repo.acquire(
+            partition=PARTITION,
+            file_id="fence-taken",
+            kind=FileFenceKind.METADATA,
+            holder_id="metadata",
+            ttl_seconds=60,
+        )
+        return result
+
+    monkeypatch.setattr(postgres_store.job_repo, "cancel_file_jobs", expire_and_hand_over)
+    with pytest.raises(FileFenceUnavailableError):
+        await dispatcher.delete_file("fence-taken", PARTITION)
+    vectors.delete_by_filter.assert_not_awaited()
 
 
 async def test_delete_raises_when_own_fence_expired(queue, postgres_store, monkeypatch):
