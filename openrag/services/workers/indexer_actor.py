@@ -648,7 +648,10 @@ async def _write_catalog_record(
 
     ``queue_attempt`` and ``queue_owner``, a queue attempt's fencing token:
     the commit is refused unless that attempt still holds its job, and it
-    records the job as the file's ``indexed_by_job``.
+    records the job as the file's ``indexed_by_job``. A queue insert also
+    records the workspaces its attachment is for (``workspace_ids``), by the
+    rows they name now, so a later attempt finishes that attachment rather
+    than replaying it (#1645).
     """
     file_id = metadata.get("file_id", "")
     file_metadata = {key: value for key, value in metadata.items() if key != "page"}
@@ -674,6 +677,8 @@ async def _write_catalog_record(
             **config_kwargs,
         )
 
+    if queue_attempt is not None and workspace_ids:
+        config_kwargs["queue_workspace_ids"] = list(workspace_ids)
     return await doc_repo.add_file_to_partition(
         file_id=file_id,
         partition=partition,
