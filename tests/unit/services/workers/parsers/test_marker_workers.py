@@ -478,7 +478,11 @@ def _bare_marker_pool():
     pool_class = marker_workers.MarkerPool.__ray_metadata__.modified_class
     pool = pool_class.__new__(pool_class)
     pool.logger = _NullLogger()
-    pool.config = SimpleNamespace(loader=SimpleNamespace(marker_max_task_retry=0, marker_retry_base_delay=0.01))
+    pool.config = SimpleNamespace(
+        loader=SimpleNamespace(
+            marker_max_task_retry=0, marker_retry_base_delay=0.01, marker_max_image_mb_per_document=0
+        )
+    )
     pool._queue = FairSlotQueue()
     pool._queue.put_nowait("worker-1")
     return pool

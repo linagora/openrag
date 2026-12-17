@@ -73,6 +73,61 @@ def join_chunks(results: list[tuple[str, dict]]) -> tuple[str, dict]:
     return "\n\n".join(all_markdown), all_images
 
 
+def _image_size(image: object) -> int:
+    """Bytes an image holds: its PNG length, 0 for one passed on decoded (rare, see ``_encode_images``)."""
+    if isinstance(image, bytes):
+        return len(image)
+    return 0
+
+
+class ImageBudget:
+    """The image bytes one document keeps, counted as its page ranges complete (#1533).
+
+    Every range's images otherwise wait in memory until the document's last
+    range completes. ``admit`` runs on each range's result as it completes:
+    while the images fit under ``max_mb``, the range keeps them; a range whose
+    images would go over it keeps only its markdown, and its images are released
+    there and then. First come in completion order; ``join`` still puts the
+    markdown in page order. The dropped images' refs stay in the markdown:
+    ``MarkerLoader`` finds them there, takes them out and marks the file
+    degraded at caption, without anything else crossing the pool's return.
+    ``max_mb`` 0 keeps every image.
+    """
+
+    def __init__(self, max_mb: int, file_name: str) -> None:
+        self._max_bytes = max_mb * 1024 * 1024
+        self._max_mb = max_mb
+        self._file_name = file_name
+        self.kept_bytes = 0
+        self.dropped_images = 0
+        self.dropped_bytes = 0
+
+    def admit(self, chunk: tuple[str, dict]) -> tuple[str, dict]:
+        markdown, images = chunk
+        if self._max_bytes <= 0 or not images:
+            return chunk
+        size = sum(_image_size(image) for image in images.values())
+        if self.kept_bytes + size <= self._max_bytes:
+            self.kept_bytes += size
+            return chunk
+        self.dropped_images += len(images)
+        self.dropped_bytes += size
+        return markdown, {}
+
+    def join(self, chunks: list[tuple[str, dict]]) -> tuple[str, dict]:
+        """``join_chunks``, after one warning for the file when images were dropped."""
+        if self.dropped_images:
+            logger.warning(
+                "Marker images over MARKER_MAX_IMAGE_MB_PER_DOCUMENT dropped; they are not captioned",
+                file=self._file_name,
+                images_dropped=self.dropped_images,
+                bytes_dropped=self.dropped_bytes,
+                bytes_kept=self.kept_bytes,
+                budget_mb=self._max_mb,
+            )
+        return join_chunks(chunks)
+
+
 def _apply_parse_memory_limit(memory_limit_mb: int) -> int:
     """Cap what this child process may allocate, so one parse cannot take the pod.
 
@@ -383,6 +438,7 @@ def convert_in_child(file_path, config, max_page_megapixels: float = 0):
 
 __all__ = [
     "PAGE_SEP",
+    "ImageBudget",
     "convert_in_child",
     "converter_config",
     "init_child",

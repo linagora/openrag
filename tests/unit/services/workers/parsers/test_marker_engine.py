@@ -25,6 +25,7 @@ def _config(**loader) -> SimpleNamespace:
         "marker_max_tasks_per_child": 20,
         "marker_pdftext_workers": 1,
         "marker_max_page_megapixels": 16.0,
+        "marker_max_image_mb_per_document": 512,
         "file_loaders": SimpleNamespace(pdf="MarkerLoader"),
     }
     settings.update(loader)
@@ -68,7 +69,21 @@ def test_chunks_join_into_markdown_and_images():
     # The children send back (markdown, {key: PNG bytes}), as the Ray pool's do.
     chunks = [("first", {"a": b"png-a"}), ("second", {"b": b"png-b"})]
 
-    assert MarkerBackend(_config()).join(chunks) == ("first\n\nsecond", {"a": b"png-a", "b": b"png-b"})
+    joiner = MarkerBackend(_config()).joiner("doc.pdf")
+
+    assert joiner.join([joiner.admit(chunk) for chunk in chunks]) == (
+        "first\n\nsecond",
+        {"a": b"png-a", "b": b"png-b"},
+    )
+
+
+def test_chunks_join_under_the_image_budget_setting():
+    # 1 MiB: the second chunk's images would go over it, so it keeps its markdown only.
+    joiner = MarkerBackend(_config(marker_max_image_mb_per_document=1)).joiner("doc.pdf")
+    first = ("first", {"a": b"x" * (1024 * 1024)})
+    second = ("second ![](b)", {"b": b"y"})
+
+    assert joiner.join([joiner.admit(first), joiner.admit(second)]) == ("first\n\nsecond ![](b)", first[1])
 
 
 def test_the_models_are_loaded_by_the_backend(monkeypatch):

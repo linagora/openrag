@@ -448,12 +448,14 @@ class MarkerPool:
         if page_count < total_pages:
             self.logger.warning(f"PDF has {total_pages} pages; processing only the first {page_count} (max page cap)")
         chunks = pdf_runtime.plan_chunks(total_pages, chunk_size)
+        budget = marker_runtime.ImageBudget(self.config.loader.marker_max_image_mb_per_document, Path(file_path).name)
 
         if len(chunks) == 1:
             page_range, label = chunks[0]
-            return await self._process_chunk(
+            chunk = await self._process_chunk(
                 file_path, page_range=page_range, label=label, extract_images=extract_images, owner=owner
             )
+            return budget.join([budget.admit(chunk)])
 
         self.logger.info(
             f"Splitting {page_count}-page PDF into {len(chunks)} chunks of ~{chunk_size} pages for parallel processing"
@@ -461,7 +463,7 @@ class MarkerPool:
 
         tasks = [
             asyncio.create_task(
-                self._process_chunk(file_path, page_range, label, extract_images=extract_images, owner=owner)
+                self._admitted_chunk(budget, file_path, page_range, label, extract_images=extract_images, owner=owner)
             )
             for page_range, label in chunks
         ]
@@ -473,7 +475,21 @@ class MarkerPool:
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
 
-        return marker_runtime.join_chunks(results)
+        return budget.join(results)
+
+    async def _admitted_chunk(
+        self,
+        budget: marker_runtime.ImageBudget,
+        file_path: PooledFile | str,
+        page_range: list[int] | None,
+        label: str,
+        *,
+        extract_images: bool,
+        owner: Hashable,
+    ) -> tuple[str, dict]:
+        """A chunk through the document's image budget as soon as it completes (#1533)."""
+        chunk = await self._process_chunk(file_path, page_range, label, extract_images=extract_images, owner=owner)
+        return budget.admit(chunk)
 
 
 _MARKER_KEY_PAGE_RE = re.compile(r"_page_(\d+)_")
