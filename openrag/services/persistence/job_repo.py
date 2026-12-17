@@ -1276,6 +1276,14 @@ class PgJobRepository(JobRepository):
             located = await self._lock_queue_file(connection, job_id)
             if located is None:
                 return "stale"
+            object_key = None if completed else located["object_key"]
+            if object_key is not None:
+                # A cancelled settle records the job's upload below: its key's
+                # lock first, before the users, in an enqueue's and a cancel's
+                # order.
+                await connection.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"indexing-upload-key:{object_key}"
+                )
             await lock_job_users_on(connection, job_id)
             code = None if completed else await self._requested_cancel_code(connection, job_id)
             if completed and await self._deleted_under(connection, located, job_id, attempt, owner):
@@ -1329,6 +1337,21 @@ class PgJobRepository(JobRepository):
                 # even empty, replaces them.
                 degraded_stages=list(degraded_stages) if completed and degraded_stages is not None else None,
             )
+            if row is not None and object_key is not None:
+                # In the transaction that ends the job, as a cancel of a queued
+                # job does: the worker settles the upload once it hears the
+                # answer, but an answer lost after the commit (#1637) would
+                # leave it behind. The cleanup removes it once nothing uses it;
+                # a worker that removed it first leaves nothing to remove.
+                await connection.execute(
+                    """
+                    INSERT INTO queue_superseded_uploads (job_id, object_key)
+                    VALUES ($1, $2)
+                    ON CONFLICT (job_id) DO NOTHING
+                    """,
+                    job_id,
+                    object_key,
+                )
             return "settled" if row is not None else "stale"
 
     async def fail_job(
