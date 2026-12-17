@@ -12,6 +12,9 @@ class _Dispatcher:
     def __init__(self) -> None:
         self.calls: list = []
 
+    def allow_local_engines(self, backends):
+        self.calls.append(("allow", list(backends)))
+
     async def start_engines(self, backends):
         self.calls.append(("start", list(backends)))
 
@@ -44,7 +47,7 @@ async def test_start_starts_the_engines_of_the_gpu_lanes_only(lanes, backends):
 
     await runtime.start(lanes)
 
-    assert dispatcher.calls == [("start", backends)]
+    assert dispatcher.calls == [("allow", backends), ("start", backends)]
 
 
 async def test_close_closes_the_engines_with_the_grace():

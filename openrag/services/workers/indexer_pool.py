@@ -329,11 +329,14 @@ class IndexingRuntime:
         """Start what *lanes* parse with, before their first job.
 
         A GPU lane's engine loads its parser's models here; the other lanes
-        start nothing. On the Ray pools (``pdf_engines="ray"``) nothing starts.
+        start nothing, and no engine for another lane is built afterwards. On
+        the Ray pools (``pdf_engines="ray"``) nothing starts.
         """
         from services.workers.parsers.routing import backend_for_lane
 
         backends = [backend for backend in map(backend_for_lane, lanes) if backend is not None]
+        # Only these: a file whose parser runs on another lane fails here.
+        self._parser.allow_local_engines(backends)
         await self._parser.start_engines(backends)
 
     async def close(self, grace: float) -> None:

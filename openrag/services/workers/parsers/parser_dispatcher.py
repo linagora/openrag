@@ -25,8 +25,9 @@ from core.indexing.parsers.progress import report_parser_substage
 from core.models.document import Document, DocumentType, ProcessedDocument
 from core.observability.inference_metrics import DEFAULT_PROVIDER, set_provider_name
 from core.observability.ray_metrics import record_parse_completion, seed_parse_watchdog
+from core.utils.exceptions import ConfigError
 from core.utils.logging import get_logger
-from services.workers.parsers.routing import _PDF_BACKENDS, _configured_pdf_backend
+from services.workers.parsers.routing import _BACKEND_LANES, _PDF_BACKENDS, _configured_pdf_backend
 from services.workers.parsers.routing import lane_for as lane_for
 
 if TYPE_CHECKING:
@@ -108,9 +109,23 @@ class ParserDispatcher(DocumentParser):
         # engine_slots and close_engines reach. One per backend, as the
         # parsers are cached.
         self._local_engines: dict[str, LocalPdfEngine] = {}
+        # The backends this process may build a local engine for, once a
+        # worker says which lanes it serves; None: any (allow_local_engines).
+        self._allowed_local_engines: frozenset[str] | None = None
 
     def supported_types(self) -> list[str]:
         return [doc_type.value for doc_type in DocumentType]
+
+    def allow_local_engines(self, backends: Iterable[str]) -> None:
+        """Build a local engine for *backends* only: a file that needs another fails instead of loading it.
+
+        A queue worker serves some lanes; a GPU parser runs only on its own
+        lane, so a CPU-lane worker that meets a Marker or Docling file anyway
+        fails that file with the mismatch named, and never loads the models.
+        """
+        names = frozenset(backends)
+        _check_local_engine_backends(names)
+        self._allowed_local_engines = names
 
     async def start_engines(self, backends: Iterable[str]) -> None:
         """Build the parsers of *backends* and start their local engines, one after the other.
@@ -264,6 +279,7 @@ class ParserDispatcher(DocumentParser):
         if self._pdf_engines == "local":
             from services.workers.parsers.marker_engine import local_marker_engine
 
+            self._check_local_engine_allowed("marker")
             conversion = local_marker_engine(self._config)
             self._local_engines["marker"] = conversion
         else:
@@ -276,12 +292,22 @@ class ParserDispatcher(DocumentParser):
         if self._pdf_engines == "local":
             from services.workers.parsers.docling_engine import local_docling_engine
 
+            self._check_local_engine_allowed("docling")
             conversion = local_docling_engine(self._config)
             self._local_engines["docling"] = conversion
         else:
             conversion = RayDoclingConversion()
         loader = DoclingLoader(conversion, memory_limit_mb=self._config.loader.docling_parse_memory_limit_mb)
         return _create("core.indexing.parsers.pdf.docling", "docling", pool=loader)
+
+    def _check_local_engine_allowed(self, backend: str) -> None:
+        allowed = self._allowed_local_engines
+        if allowed is not None and backend not in allowed:
+            served = sorted(_BACKEND_LANES[name] for name in allowed) or ["no GPU lane"]
+            raise ConfigError(
+                f"This file needs {backend}, which runs on the {_BACKEND_LANES[backend]} lane; "
+                f"this worker serves {', '.join(served)}. Its lane and its parsing strategy disagree."
+            )
 
     def _build_local_whisper(self) -> DocumentParser:
         from services.workers.parsers.whisper_workers import LocalWhisperLoader

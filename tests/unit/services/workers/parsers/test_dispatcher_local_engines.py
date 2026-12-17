@@ -8,9 +8,13 @@ from types import SimpleNamespace
 import pytest
 from core.config.indexation_pipeline import IndexationPipelineConfig
 from core.models.catalog import QUEUE_LANES
+from core.models.document import Document, DocumentType
+from core.utils.exceptions import ConfigError
+from core.utils.failure_kind import classify_failure
 from loguru import logger
 from services.workers.parsers import docling_engine, marker_engine
 from services.workers.parsers.marker_engine import MarkerBackend
+from services.workers.parsers.marker_workers import RayMarkerConversion
 from services.workers.parsers.parser_dispatcher import LOCAL_ENGINE_BACKENDS, ParserDispatcher
 from services.workers.parsers.pdf_engine import LocalPdfEngine
 from services.workers.parsers.routing import backend_for_lane, lane_for
@@ -206,3 +210,62 @@ def test_lane_for_and_backend_for_lane_agree_on_every_local_engine(backend):
 
     assert lane != "cpu"
     assert backend_for_lane(lane) == backend
+
+
+def test_an_engine_for_a_lane_the_worker_does_not_serve_is_refused(engines):
+    dispatcher = ParserDispatcher(_config(), pdf_engines="local")
+    dispatcher.allow_local_engines(["docling"])
+
+    with pytest.raises(
+        ConfigError, match="needs marker, which runs on the gpu-marker lane; this worker serves gpu-docling"
+    ):
+        dispatcher._get("marker")
+
+    assert set(engines.built) == set()
+    dispatcher._get("docling")
+    assert set(engines.built) == {"docling"}
+
+
+async def test_a_cpu_lane_worker_fails_a_marker_pdf_without_loading_marker(engines):
+    """A CPU pod that meets a Marker file anyway (its lane and strategy disagree) never loads the models."""
+    dispatcher = ParserDispatcher(_config(), pdf_engines="local")
+    dispatcher.allow_local_engines([])
+
+    with pytest.raises(ConfigError, match="serves no GPU lane") as raised:
+        await dispatcher.parse(Document(filename="a.pdf", content_type=DocumentType.PDF, raw_bytes=b"%PDF-1.7"))
+
+    assert engines.built == {}
+    assert classify_failure(raised.value).retryable is False
+
+
+def test_without_an_allowance_every_local_engine_can_be_built(engines):
+    dispatcher = ParserDispatcher(_config(), pdf_engines="local")
+
+    dispatcher._get("marker")
+    dispatcher._get("docling")
+
+    assert set(engines.built) == {"marker", "docling"}
+
+
+def test_the_allowance_leaves_the_ray_pools_alone(engines):
+    dispatcher = ParserDispatcher(_config(), pdf_engines="ray")
+    dispatcher.allow_local_engines([])
+
+    assert isinstance(dispatcher._get("marker")._pool._conversion, RayMarkerConversion)
+
+
+def test_an_allowance_for_a_backend_without_a_local_engine_is_refused():
+    with pytest.raises(ValueError, match="No local engine for \\['pymupdf'\\]"):
+        ParserDispatcher(_config(), pdf_engines="local").allow_local_engines(["pymupdf"])
+
+
+def test_a_marker_lane_worker_refuses_to_build_docling(engines):
+    dispatcher = ParserDispatcher(_config(), pdf_engines="local")
+    dispatcher.allow_local_engines(["marker"])
+
+    with pytest.raises(
+        ConfigError, match="needs docling, which runs on the gpu-docling lane; this worker serves gpu-marker"
+    ):
+        dispatcher._get("docling")
+
+    assert engines.built == {}
