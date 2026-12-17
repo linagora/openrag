@@ -15,6 +15,7 @@ from api.dependencies.auth import (
 from core.models.user import FileSlotGrant
 from fastapi import HTTPException
 from services.orchestrators.auth_service import AuthService
+from services.persistence.errors import translate_postgres_error
 
 
 class _SlotRepo:
@@ -126,6 +127,25 @@ async def test_a_full_quota_is_refused_with_403_and_holds_nothing():
         await anext(_gate(repo))
 
     assert exc.value.status_code == 403
+    assert repo.released == []
+
+
+class _DownRepo(_SlotRepo):
+    async def try_reserve_file_slot(self, user_id, reservation_id, *, default_quota):
+        # As the repository raises it when Postgres drops the session.
+        raise translate_postgres_error(ConnectionResetError("connection reset by peer"))
+
+
+@pytest.mark.asyncio
+async def test_an_upload_whose_slot_cant_be_reserved_for_an_outage_gets_503_and_holds_nothing():
+    """A lost Postgres session is the service's, not the user's: the upload gets 503, not the quota's 403, and no
+    slot is left held."""
+    repo = _DownRepo()
+
+    with pytest.raises(HTTPException) as exc:
+        await anext(_gate(repo))
+
+    assert exc.value.status_code == 503
     assert repo.released == []
 
 

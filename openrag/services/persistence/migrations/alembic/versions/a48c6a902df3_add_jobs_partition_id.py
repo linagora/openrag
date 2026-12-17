@@ -1,8 +1,14 @@
 """Keep a queue job tied to the partition that accepted it.
 
 Recreating a partition reuses its name. Old jobs keep their original ID
-even after deletion. Existing jobs retain the legacy UTC timestamp check
-because their original partition cannot be inferred safely.
+even after deletion. A queue job without a partition id (one written
+before this migration; no release has shipped queue jobs, so only a stack
+that ran ``develop`` before it can hold one) matches no partition: no
+worker claims it, and the sweeper cancels it as an orphan (#1622). Its
+original partition can't be inferred safely, so it isn't backfilled. One
+whose catalog write had already committed is cancelled the same way: its
+file stays indexed, and ``files.indexed_by_job`` still names the
+cancelled job.
 
 Revision ID: a48c6a902df3
 Revises: 0de6450b70b9

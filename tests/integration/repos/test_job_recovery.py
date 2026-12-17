@@ -21,6 +21,7 @@ from core.utils.exceptions import (
     ObjectStoreError,
     ParseTimeoutError,
     PostgresError,
+    PostgresUnavailableError,
     VDBUnavailableError,
 )
 from core.utils.failure_kind import Failure, classify_failure
@@ -408,14 +409,19 @@ async def test_r14_a_settle_that_dies_before_its_commit_leaves_the_job_running(p
     [first] = await _claim(postgres_store)
     repository = postgres_store.job_repo
 
+    reset = ConnectionResetError("the process died")
+
     async def die(*args, **kwargs):
-        raise ConnectionResetError("the process died")
+        raise reset
 
     monkeypatch.setattr(repository, "_release_holds", die)
-    with pytest.raises(ConnectionResetError):
+    # The repository translates the dropped session (the adapter audit): a
+    # dependency outage, with the reset as its cause.
+    with pytest.raises(PostgresUnavailableError) as raised:
         await repository.settle_job(
             job_id=job.id, attempt=first.attempt, owner="worker-a", status=DocumentStatus.COMPLETED
         )
+    assert raised.value.__cause__ is reset
     monkeypatch.undo()
 
     row = await _row(postgres_store, job.id)

@@ -120,7 +120,13 @@ class JobRepository(ABC):
         replace: bool = False,
         callback_token: str | None = None,
     ) -> IndexationJob:
-        """Create a job and reserve its quota and fence atomically."""
+        """Create a job and reserve its quota and fence atomically.
+
+        Count a replacement after removing the queued jobs it supersedes.
+        If admission would exceed either unfinished job cap, the adapter
+        rejects the whole operation with HTTP 429 (``INDEXING_QUEUE_LIMIT_REACHED``).
+        ``extra.limit`` identifies the cap as ``partition`` or ``user``.
+        """
 
     @abstractmethod
     async def claim_jobs(

@@ -115,3 +115,16 @@ async def test_the_migrations_build_the_tables_schema_py_defines(migrated_db, ta
     await asyncio.to_thread(command.upgrade, cfg, AFTER)
     migrated = [tuple(row) for row in await conn.fetch(_COLUMNS_SQL, table)]
     assert migrated == await _create_all_columns(table)
+
+
+async def test_user_queue_limit_upgrade_and_rollback(migrated_db):
+    conn, cfg = migrated_db
+    await asyncio.to_thread(command.upgrade, cfg, AFTER)
+    uid = await conn.fetchval(
+        "INSERT INTO users (display_name, is_admin, file_count, created_at) VALUES ('old', false, 0, now()) RETURNING id"
+    )
+    for _ in range(2):
+        await asyncio.to_thread(command.upgrade, cfg, "b86d90f731ac")
+        assert await conn.fetchval("SELECT unfinished_jobs_limit IS NULL FROM users WHERE id=$1", uid)
+        await asyncio.to_thread(command.downgrade, cfg, AFTER)
+        assert "unfinished_jobs_limit" not in {r["column_name"] for r in await conn.fetch(_COLUMNS_SQL, "users")}

@@ -28,7 +28,9 @@ class FakeUserRepo:
         self.indexed_file_reads.append(user_id)
         return self.indexed_files.get(user_id)
 
-    async def create_legacy_user(self, *, display_name, external_user_id, email, is_admin, file_quota):
+    async def create_legacy_user(
+        self, *, display_name, external_user_id, email, is_admin, file_quota, unfinished_jobs_limit=None
+    ):
         rec = {
             "id": 42,
             "display_name": display_name,
@@ -37,6 +39,7 @@ class FakeUserRepo:
             "token": "or-deadbeef",
             "is_admin": is_admin,
             "file_quota": file_quota,
+            "unfinished_jobs_limit": unfinished_jobs_limit,
             "file_count": 0,
         }
         self.created.append(rec)
@@ -405,6 +408,7 @@ async def test_update_user_returns_legacy_dict_shape():
         "is_admin",
         "created_at",
         "file_quota",
+        "unfinished_jobs_limit",
         "file_count",
     }
     assert out["id"] == 2 and out["display_name"] == "New" and out["file_count"] == 4
@@ -676,3 +680,25 @@ async def test_current_user_info_negative_default_unlimited_without_override():
     svc = _svc(FakeUserRepo(), default_quota=-1, job_service=FakeJobService())
     out = await svc.get_current_user_info({"id": 2, "is_admin": False, "file_count": 0})
     assert out["file_quota"] == -1
+
+
+@pytest.mark.asyncio
+async def test_admin_can_set_and_clear_queue_limit_without_changing_quota():
+    repo = FakeUserRepo(existing={2})
+    repo._users[2] = User(id=2, file_quota=9)
+    service = _svc(repo)
+    created = await service.create_user(UserCreate(display_name="Shared", unfinished_jobs_limit=-1))
+    assert created["unfinished_jobs_limit"] == -1
+    updated = await service.update_user(2, UserUpdate(unfinished_jobs_limit=7))
+    assert updated["unfinished_jobs_limit"] == 7
+    assert (await service.update_user(2, UserUpdate(display_name="New")))["unfinished_jobs_limit"] == 7
+    cleared = await service.update_user(2, UserUpdate(unfinished_jobs_limit=None))
+    assert cleared["unfinished_jobs_limit"] is None
+    assert cleared["file_quota"] == 9
+
+
+@pytest.mark.parametrize("model", [UserCreate, UserUpdate])
+@pytest.mark.parametrize("value", [0, True, 2147483648])
+def test_reject_invalid_queue_limit(model, value):
+    with pytest.raises(ValueError, match="unfinished_jobs_limit"):
+        model(unfinished_jobs_limit=value)

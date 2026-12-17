@@ -55,6 +55,7 @@ from core.utils.failure_kind import CANCELLED as CANCELLED_CODE
 from core.utils.failure_kind import DELETED as DELETED_CODE
 from core.utils.failure_kind import POISON, UNEXPECTED, Failure, failure_for_code
 from cryptography.fernet import InvalidToken
+from services.persistence.errors import translates_postgres_errors
 from services.persistence.file_fence_repo import PgFileFenceRepository
 from services.persistence.queue_callback import queue_callback_cipher
 from services.persistence.queue_cancel import cancel_queue_jobs_on, lock_file_for_delete_on, lock_job_users_on
@@ -169,6 +170,7 @@ _UPLOAD_UNREFERENCED = """
 """
 
 
+@translates_postgres_errors
 class PgJobRepository(JobRepository):
     """Store one row per indexing task, keyed by task id."""
 
@@ -177,11 +179,13 @@ class PgJobRepository(JobRepository):
         pool_getter: Callable[[], asyncpg.Pool],
         *,
         max_unfinished_per_user: int | None = None,
+        max_unfinished_per_partition: int | None = None,
         dependency_retry_budget_seconds: float = 24 * 60 * 60,
     ) -> None:
         if dependency_retry_budget_seconds <= 0:
             raise ValueError("The dependency retry budget must be positive.")
         self._pool_getter = pool_getter
+        self._max_unfinished_per_partition = max_unfinished_per_partition
         self._max_unfinished_per_user = max_unfinished_per_user
         self._dependency_retry_budget_seconds = float(dependency_retry_budget_seconds)
         self._user_repo = PgUserRepository(pool_getter)
@@ -208,6 +212,54 @@ class PgJobRepository(JobRepository):
     @staticmethod
     def _row_to_job(row: asyncpg.Record) -> IndexationJob:
         return IndexationJob(**dict(row))
+
+    async def _lock_queue_limits(
+        self, conn: asyncpg.Connection, partition: str, user_id: int, default_user_limit: int | None
+    ) -> int | None:
+        # Count in a separate statement after each lock so READ COMMITTED
+        # sees the previous submitter's commit. Always lock partition first.
+        if self._max_unfinished_per_partition is not None:
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('openrag.indexing.enqueue.partition'), hashtext($1))", partition
+            )
+        override = await conn.fetchval("SELECT unfinished_jobs_limit FROM users WHERE id = $1", user_id)
+        user_limit = default_user_limit if override is None else override
+        if user_limit is None or user_limit < 0:
+            return None
+        await conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtext('openrag.indexing.enqueue.user'), $1::integer)", user_id
+        )
+        return user_limit
+
+    async def _check_queue_limits(
+        self, conn: asyncpg.Connection, partition: str, user_id: int, user_limit: int | None, *, incoming: int
+    ) -> None:
+        if self._max_unfinished_per_partition is not None:
+            count = await conn.fetchval(
+                "SELECT count(*) FROM jobs WHERE partition = $1 AND lane IS NOT NULL AND status IN ('QUEUED', 'SERIALIZING')",
+                partition,
+            )
+            if count + incoming > self._max_unfinished_per_partition:
+                raise self._queue_limit_error("partition")
+
+        if user_limit is None:
+            return
+        count = await conn.fetchval(
+            "SELECT count(*) FROM jobs WHERE user_id = $1 AND lane IS NOT NULL AND status IN ('QUEUED', 'SERIALIZING')",
+            user_id,
+        )
+        if count + incoming > user_limit:
+            raise self._queue_limit_error("user")
+
+    @staticmethod
+    def _queue_limit_error(scope: str) -> OpenRAGError:
+        return OpenRAGError(
+            f"The {scope} has reached its unfinished indexing job limit.",
+            code="INDEXING_QUEUE_LIMIT_REACHED",
+            status_code=429,
+            retry_after=60,
+            limit=scope,
+        )
 
     async def enqueue(
         self,
@@ -291,24 +343,9 @@ class PgJobRepository(JobRepository):
                     status_code=404,
                 )
 
-            if max_unfinished_per_user is not None:
-                # Hold the lock until commit so the next submission counts
-                # this job, including when quota admission takes no row lock.
-                await conn.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext('openrag.indexing.enqueue.user'), $1::integer)",
-                    job.user_id,
-                )
-                count = await conn.fetchval(
-                    "SELECT count(*) FROM jobs WHERE user_id = $1 AND lane IS NOT NULL AND status IN ('QUEUED', 'SERIALIZING')",
-                    job.user_id,
-                )
-                if count >= max_unfinished_per_user:
-                    raise OpenRAGError(
-                        "The user has reached their unfinished indexing job limit.",
-                        code="INDEXING_QUEUE_LIMIT_REACHED",
-                        status_code=429,
-                        retry_after=60,
-                    )
+            user_limit = await self._lock_queue_limits(conn, job.partition, job.user_id, max_unfinished_per_user)
+            if not replace:
+                await self._check_queue_limits(conn, job.partition, job.user_id, user_limit, incoming=1)
 
             fence = await self._file_fence_repo.acquire(
                 partition=job.partition,
@@ -451,6 +488,10 @@ class PgJobRepository(JobRepository):
                     job.file_id,
                     job.id,
                 )
+                # The new row is already counted. Only rows actually superseded
+                # free capacity, and only for their own uploader. A refusal
+                # rolls back both the insert and the supersession.
+                await self._check_queue_limits(conn, job.partition, job.user_id, user_limit, incoming=0)
                 superseded_ids = [old_job["id"] for old_job in superseded]
                 if superseded_ids:
                     # Superseding releases their content claims; slots and the fence
@@ -639,9 +680,7 @@ class PgJobRepository(JobRepository):
                               AND EXISTS (
                                   SELECT 1 FROM partitions p
                                    WHERE p.partition = j.partition
-                                     AND CASE WHEN j.partition_id IS NULL
-                                              THEN p.created_at AT TIME ZONE 'UTC' <= j.created_at
-                                              ELSE p.id = j.partition_id END
+                                     AND p.id = j.partition_id
                               )
                               AND NOT (j.id = ANY($4::text[]))
                               -- Claimable only (I7): not a job whose fence
@@ -701,9 +740,7 @@ class PgJobRepository(JobRepository):
                        AND EXISTS (
                            SELECT 1 FROM partitions p
                             WHERE p.partition = j.partition
-                              AND CASE WHEN j.partition_id IS NULL
-                                       THEN p.created_at AT TIME ZONE 'UTC' <= j.created_at
-                                       ELSE p.id = j.partition_id END
+                              AND p.id = j.partition_id
                        )
                        AND EXISTS (SELECT 1 FROM fence_lock)
                      FOR UPDATE OF j SKIP LOCKED
@@ -1846,9 +1883,7 @@ class PgJobRepository(JobRepository):
                    AND NOT EXISTS (
                        SELECT 1 FROM partitions p
                         WHERE p.partition = j.partition
-                          AND CASE WHEN j.partition_id IS NULL
-                                   THEN p.created_at AT TIME ZONE 'UTC' <= j.created_at
-                                   ELSE p.id = j.partition_id END
+                          AND p.id = j.partition_id
                    )
                  ORDER BY j.id
                  LIMIT $1
@@ -2033,9 +2068,7 @@ class PgJobRepository(JobRepository):
                AND NOT EXISTS (
                    SELECT 1 FROM partitions p
                     WHERE p.partition = j.partition
-                      AND CASE WHEN j.partition_id IS NULL
-                               THEN p.created_at AT TIME ZONE 'UTC' <= j.created_at
-                               ELSE p.id = j.partition_id END
+                      AND p.id = j.partition_id
                )
                FOR UPDATE OF j SKIP LOCKED
             """,
