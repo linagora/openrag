@@ -1,4 +1,4 @@
-"""ParserDispatcher: starting, sizing and closing the local PDF engines it builds."""
+"""ParserDispatcher: starting, sizing and closing the local PDF engines it builds, and the lane of each."""
 
 from __future__ import annotations
 
@@ -6,11 +6,14 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
+from core.config.indexation_pipeline import IndexationPipelineConfig
+from core.models.catalog import QUEUE_LANES
 from loguru import logger
 from services.workers.parsers import docling_engine, marker_engine
 from services.workers.parsers.marker_engine import MarkerBackend
-from services.workers.parsers.parser_dispatcher import ParserDispatcher
+from services.workers.parsers.parser_dispatcher import LOCAL_ENGINE_BACKENDS, ParserDispatcher
 from services.workers.parsers.pdf_engine import LocalPdfEngine
+from services.workers.parsers.routing import backend_for_lane, lane_for
 
 
 class _Engine:
@@ -174,3 +177,32 @@ async def test_a_failed_close_is_logged_and_the_other_engines_still_close(engine
 
     assert errors == ["Closing the marker engine failed"]
     assert ("closed", "docling") in engines.events
+
+
+@pytest.mark.parametrize(
+    ("lane", "backend"),
+    [("gpu-marker", "marker"), ("gpu-docling", "docling"), ("cpu", None), ("remote", None)],
+)
+def test_backend_for_lane(lane, backend):
+    assert backend_for_lane(lane) == backend
+
+
+def test_every_queue_lane_is_mapped():
+    assert {lane: backend_for_lane(lane) for lane in QUEUE_LANES} == {
+        "cpu": None,
+        "gpu-marker": "marker",
+        "gpu-docling": "docling",
+        "remote": None,
+    }
+
+
+@pytest.mark.parametrize("backend", sorted(LOCAL_ENGINE_BACKENDS))
+def test_lane_for_and_backend_for_lane_agree_on_every_local_engine(backend):
+    """A PDF routed to a GPU lane is parsed there by the backend that routed it."""
+    preset = IndexationPipelineConfig(parsing_strategy=backend)
+    settings = SimpleNamespace(loader=SimpleNamespace(file_loaders=SimpleNamespace(pdf="PyMuPDFLoader")))
+
+    lane = lane_for("a.pdf", "application/pdf", preset, settings)
+
+    assert lane != "cpu"
+    assert backend_for_lane(lane) == backend

@@ -1331,7 +1331,10 @@ class TestIndexingRuntimeFromTheContainer:
 
         c = ServiceContainer(_settings())
 
-        assert create_indexing_runtime(c)._pipeline.parser._pdf_engines == "local"
+        runtime = create_indexing_runtime(c)
+        assert runtime._pipeline.parser._pdf_engines == "local"
+        # start, close and capacity reach the engines the pipeline parses with.
+        assert runtime._parser is runtime._pipeline.parser
         assert (
             IndexingRuntime(
                 settings=c.config,
