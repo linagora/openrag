@@ -292,7 +292,7 @@ class PgWorkspaceRepository(WorkspaceRepository):
         ``workspace_id``, not to whatever row has that id now, and the entry is
         marked done in the same transaction. One already done is left alone,
         so a later attempt of the job doesn't add back a link removed since;
-        one whose recorded row is gone resolves nothing, so a workspace
+        a null primary key or a deleted row resolves nothing, so a workspace
         recreated with the same id doesn't get the file. The job's row is then
         taken ``FOR NO KEY UPDATE``: this updates it, and a job's attachments
         to several workspaces run at once.

@@ -1946,6 +1946,46 @@ async def test_a_queue_commit_records_the_rows_its_workspaces_name(postgres_stor
         "ws": {"pk": await _workspace_pk(postgres_store, "ws"), "done": False},
         "missing": {"pk": None, "done": False},
     }
+    await postgres_store.workspace_repo.create_workspace(Workspace(workspace_id="missing", partition=PARTITION))
+    assert await _attach(postgres_store, job, running, "missing") == [job.file_id]
+    assert await postgres_store.workspace_repo.list_workspace_files(PARTITION, "missing") == []
+
+
+async def test_a_file_claimed_for_cleanup_leaves_its_attachment_unfinished(postgres_store, submission):
+    from core.models.workspace import Workspace
+
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    await postgres_store.workspace_repo.create_workspace(Workspace(workspace_id="ws", partition=PARTITION))
+    assert await _commit(postgres_store, running, workspace_ids=["ws"])
+    await postgres_store.pool.execute(
+        """UPDATE files SET workspace_cleanup_state='CLAIMED', workspace_cleanup_claimed_at=now(),
+           workspace_cleanup_claimed=true WHERE file_id=$1""",
+        job.file_id,
+    )
+    assert await _attach(postgres_store, job, running) == [job.file_id]
+    assert (await _attachment(postgres_store, job.id))["ws"]["done"] is False
+
+
+@pytest.mark.parametrize("recorded", [True, False])
+async def test_attachment_locks_workspace_before_waiting_for_file(postgres_store, submission, recorded):
+    import asyncpg
+    from core.models.workspace import Workspace
+
+    from .test_file_fences import _wait_until_blocked_by
+
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    await postgres_store.workspace_repo.create_workspace(Workspace(workspace_id="ws", partition=PARTITION))
+    assert await _commit(postgres_store, running, workspace_ids=["ws"] if recorded else None)
+    async with postgres_store.pool.acquire() as conn, conn.transaction():
+        await conn.execute("SELECT id FROM files WHERE file_id=$1 FOR UPDATE", job.file_id)
+        attaching = asyncio.create_task(_attach(postgres_store, job, running))
+        await _wait_until_blocked_by(postgres_store, conn)
+        with pytest.raises(asyncpg.LockNotAvailableError):
+            async with conn.transaction():
+                await conn.execute("SELECT id FROM workspaces WHERE workspace_id='ws' FOR UPDATE NOWAIT")
+    assert await attaching == []
 
 
 async def test_a_recovering_attempt_does_not_add_back_a_link_removed_since(postgres_store, submission):
