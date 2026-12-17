@@ -38,9 +38,13 @@ async def _job(store, status: DocumentStatus) -> str:
 
 
 async def _queue_job(store, status: DocumentStatus) -> str:
+    """A queue job of the file, tied to its partition by id as enqueue records it."""
     job_id = uuid.uuid4().hex
     await store.pool.execute(
-        "INSERT INTO jobs (id, status, partition, file_id, lane) VALUES ($1, $2, $3, $4, 'cpu')",
+        """
+        INSERT INTO jobs (id, status, partition, partition_id, file_id, lane)
+        SELECT $1, $2, p.partition, p.id, $4, 'cpu' FROM partitions p WHERE p.partition = $3
+        """,
         job_id,
         status.value,
         PARTITION,
@@ -195,14 +199,7 @@ async def test_expired_ray_job_fence_is_taken(store):
 
 @pytest.mark.parametrize("status", [DocumentStatus.QUEUED, DocumentStatus.SERIALIZING])
 async def test_expired_queue_fence_stays_held_until_job_finishes(store, status):
-    holder = uuid.uuid4().hex
-    await store.pool.execute(
-        "INSERT INTO jobs (id, status, partition, file_id, lane) VALUES ($1, $2, $3, $4, 'cpu')",
-        holder,
-        status.value,
-        PARTITION,
-        FILE_ID,
-    )
+    holder = await _queue_job(store, status)
     await _acquire(store, holder, ttl=0)
 
     assert (await _acquire(store, "other", kind=FileFenceKind.METADATA)).holder_id == holder
