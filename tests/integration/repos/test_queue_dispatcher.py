@@ -39,14 +39,20 @@ async def queue(postgres_store):
     return dispatcher, user, vectors
 
 
-async def submit(queue, task="one", file="file", digest=None, **options):
+async def submit(queue, task="one", file="file", digest=None, *, extra_metadata=None, **options):
     dispatcher, user, _ = queue
     return await dispatcher.dispatch_indexing(
         task_id=task,
         partition=PARTITION,
         path=f"/data/{task}",
         user={"id": user, "password": "private"},
-        metadata={"file_id": file, "filename": "doc.pdf", "object_key": f"uploads/{task}", "content_sha256": digest},
+        metadata={
+            "file_id": file,
+            "filename": "doc.pdf",
+            "object_key": f"uploads/{task}",
+            "content_sha256": digest,
+            **(extra_metadata or {}),
+        },
         workspace_ids=["workspace"],
         replace=options.pop("replace", False),
         indexation_config={"parsing_strategy": "marker"},
@@ -102,11 +108,26 @@ async def test_conflicting_replace_rolls_back_supersession_and_claim(queue, post
     assert await dispatcher.get_task_state("one") == "QUEUED"
     assert await dispatcher.get_task_state("bad") is None
     assert await _reservations(postgres_store, user) == 2
-    await submit(queue, "new", digest="old", replace=True)
+    await submit(queue, "new", digest="old", replace=True, extra_metadata={"title": "Changed"})
     assert await dispatcher.get_task_error_reason("one") == "superseded"
     assert await dispatcher.cancel_task("new")
     assert not await dispatcher.cancel_task("new")
     assert await submit(queue, "again", digest="old") == "again"
+
+
+@pytest.mark.parametrize("running", [False, True])
+async def test_identical_replacement_keeps_the_unfinished_job(queue, postgres_store, running):
+    await submit(queue, digest="same", replace=True)
+    if running:
+        await postgres_store.job_repo.claim_jobs(lanes=["gpu-marker"], limit=1, owner="worker", lease_seconds=60)
+
+    with pytest.raises(ConflictError) as err:
+        await submit(queue, "retry", digest="same", replace=True)
+
+    assert err.value.code == "DOCUMENT_INDEXING_IN_PROGRESS"
+    assert err.value.extra["existing_task_id"] == "one"
+    assert await postgres_store.job_repo.get_job("retry") is None
+    assert await postgres_store.pool.fetchval("SELECT claim_token FROM file_content_claims") == "job:one"
 
 
 async def test_job_service_reads_without_actor_and_scopes_users(queue, postgres_store):

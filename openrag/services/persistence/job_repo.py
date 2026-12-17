@@ -20,7 +20,7 @@ from datetime import datetime, timedelta
 from typing import Any, Literal
 
 import asyncpg
-from core.indexing.file_fences import delete_in_progress, metadata_update_in_progress
+from core.indexing.file_fences import delete_in_progress, indexing_in_progress, metadata_update_in_progress
 from core.models.catalog import (
     FILE_FENCE_TTL_SECONDS,
     QUEUE_CONTENT_CLAIM_TOKEN_PREFIX,
@@ -365,6 +365,10 @@ class PgJobRepository(JobRepository):
                 extra = {"existing_task_id": fence.holder_id} if fence.kind is FileFenceKind.INDEX else {}
                 raise ConflictError("Another operation holds the file fence.", code=codes[fence.kind], **extra)
 
+            digest = (payload.get("metadata") or {}).get("content_sha256")
+            if replace and digest:
+                await self._reject_duplicate_replacement(conn, job, payload, digest, callback_token)
+
             # The cleanup sweep deletes a recorded key once no unfinished job
             # has it, and it can't see a job still being enqueued. So this
             # enqueue holds the key's lock until it commits, and the sweep skips
@@ -466,7 +470,6 @@ class PgJobRepository(JobRepository):
                 job.priority,
                 partition_id,
             )
-            digest = (payload.get("metadata") or {}).get("content_sha256")
             if replace:
                 # A replace supersedes the file's older queued jobs:
                 # ``superseded`` in ``error_code``, and in ``error_reason`` for
@@ -597,6 +600,46 @@ class PgJobRepository(JobRepository):
                     "Content is already claimed.", code="DOCUMENT_CONTENT_EXISTS", existing_file_id=job.file_id
                 )
             return self._row_to_job(row).model_copy(update={"payload": None})
+
+    async def _reject_duplicate_replacement(
+        self, conn: asyncpg.Connection, job: IndexationJob, payload: dict, digest: str, callback_token: str | None
+    ) -> None:
+        # The file fence serializes admissions. Ignore fields generated for
+        # this upload rather than supplied as document metadata.
+        rows = await conn.fetch(
+            """
+            SELECT id, payload FROM jobs
+            WHERE partition = $1 AND file_id = $2 AND lane IS NOT NULL
+              AND status IN ('QUEUED', 'SERIALIZING')
+              AND payload -> 'metadata' ->> 'content_sha256' = $3
+              AND (payload -> 'metadata') - 'source' - 'object_key' = $4::jsonb
+              AND COALESCE(payload -> 'workspace_ids', 'null'::jsonb) = COALESCE($5::jsonb, 'null'::jsonb)
+              AND COALESCE(payload -> 'callback_url', 'null'::jsonb) = COALESCE($6::jsonb, 'null'::jsonb)
+            ORDER BY created_at DESC, id DESC
+            """,
+            job.partition,
+            job.file_id,
+            digest,
+            {key: value for key, value in payload["metadata"].items() if key not in {"source", "object_key"}},
+            payload.get("workspace_ids"),
+            payload.get("callback_url"),
+        )
+        for candidate in rows:
+            previous = candidate["payload"]
+            encrypted = previous.get("callback_token_encrypted")
+            if previous.get("callback_done"):
+                continue
+            if encrypted is None:
+                same_token = callback_token is None
+            elif callback_token is None:
+                same_token = False
+            else:
+                try:
+                    same_token = queue_callback_cipher().decrypt(encrypted.encode()).decode() == callback_token
+                except InvalidToken:
+                    same_token = False
+            if same_token:
+                raise indexing_in_progress(job.file_id, job.partition, candidate["id"])
 
     async def claim_jobs(
         self, *, lanes: Sequence[str], limit: int, owner: str, lease_seconds: int
