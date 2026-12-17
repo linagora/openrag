@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 from core.chat.budget import fit_sources
 from core.chat.scope import Scope
+from core.prompts.attachment_summary_builder import SYSTEM_PROMPT_GROUP, SYSTEM_PROMPT_MERGE
 from core.utils.text import get_num_tokens
 from services.capabilities.attachment_summary import AttachmentSummarizer, _overhead, _truncate
 
@@ -257,16 +258,14 @@ def test_a_truncated_text_ends_under_its_target():
     [
         {"message": {"content": ""}, "finish_reason": "stop"},
         {"message": {"content": None}, "finish_reason": "length"},
-        {"message": {"content": "a half summ"}, "finish_reason": "length"},
     ],
 )
-async def test_an_empty_or_cut_short_reply_is_not_a_complete_summary(reply):
+async def test_an_empty_reply_is_not_a_summary(reply):
     reader = FakeReader({("p", "f"): [_chunk("f", 0)]})
 
     docs = await _summarizer(reader).summarize(FakeLLM(reply=reply), _scope("f"), room=None)
 
     assert "no passage could be summarised" in docs[0].page_content
-    assert "half summ" not in docs[0].page_content
 
 
 @pytest.mark.asyncio
@@ -374,3 +373,83 @@ async def test_the_cancellation_of_the_request_stops_every_call_and_frees_the_se
     with pytest.raises(asyncio.CancelledError):
         await task
     assert sem._value == 2
+
+
+class CutLLM:
+    """Every map call is cut by the output limit after two lines; *content* None gives an empty cut reply."""
+
+    def __init__(self, content: str | None = "Zc0 first line\nsecond line\nunfinis"):
+        self.calls: list[str] = []
+        self.kwargs: list[dict] = []
+        self._content = content
+
+    async def chat(self, messages, **kwargs):
+        body = messages[1]["content"]
+        self.calls.append(body)
+        self.kwargs.append(kwargs)
+        if "Part 1:" in body:
+            return {"choices": [{"message": {"content": "merged"}, "finish_reason": "stop"}]}
+        first = next(w for w in body.split() if re.fullmatch(r"c\d+", w))
+        content = None if self._content is None else self._content.replace("Zc0", f"Z{first}")
+        return {"choices": [{"message": {"content": content}, "finish_reason": "length"}]}
+
+
+@pytest.mark.asyncio
+async def test_a_map_reply_cut_by_the_limit_is_kept_without_its_last_line_and_flagged():
+    llm = CutLLM()
+
+    docs = await _summarizer(_three_groups(), group_tokens=70).summarize(llm, _scope("f"), room=10_000)
+
+    text = docs[0].page_content
+    assert all(f"Zc{n} first line\nsecond line" in text for n in (0, 2, 4))
+    assert "unfinis" not in text
+    assert "only partly summarised" in text
+    assert "no passage could be summarised" not in text
+
+
+@pytest.mark.asyncio
+async def test_a_single_line_cut_reply_is_kept_whole():
+    docs = await _summarizer(_three_groups(), group_tokens=70).summarize(
+        CutLLM("Zc0 one long line"), _scope("f"), room=10_000
+    )
+
+    assert "Zc0 one long line" in docs[0].page_content
+
+
+@pytest.mark.asyncio
+async def test_an_empty_reply_cut_by_the_limit_is_still_missing():
+    docs = await _summarizer(_three_groups(), group_tokens=70).summarize(CutLLM(None), _scope("f"), room=10_000)
+
+    assert "no passage could be summarised" in docs[0].page_content
+
+
+@pytest.mark.asyncio
+async def test_the_cap_is_three_times_the_length_asked_and_group_plus_cap_fit_the_window():
+    reader = FakeReader({("p", "f"): [_chunk("f", n, words=30) for n in range(12)]})
+    llm = FakeLLM()
+    count = get_num_tokens()
+
+    await _summarizer(reader, group_tokens=6000).summarize(llm, _scope("f"), room=60, window=700)
+
+    assert any("Part 1:" in c for c in llm.calls)
+    for body, kw in zip(llm.calls, llm.kwargs, strict=True):
+        (words,) = re.findall(r"at most (\d+) words", body)
+        assert kw["max_completion_tokens"] >= 3 * int(words) * 2
+        assert count(body) + kw["max_completion_tokens"] <= 700
+
+
+@pytest.mark.parametrize("prompt", [SYSTEM_PROMPT_GROUP, SYSTEM_PROMPT_MERGE])
+def test_the_prompts_ask_for_a_description_of_tables_not_their_rows(prompt):
+    assert "not every row" in prompt
+
+
+@pytest.mark.asyncio
+async def test_the_cap_of_a_large_group_call_is_three_times_the_length_asked():
+    reader = FakeReader({("p", "f"): [_chunk("f", n, words=300) for n in range(8)]})
+    llm = FakeLLM()
+
+    await _summarizer(reader, group_tokens=2000).summarize(llm, _scope("f"), room=10_000)
+
+    (words,) = re.findall(r"at most (\d+) words", llm.calls[0])
+    assert int(words) > 100
+    assert llm.kwargs[0]["max_completion_tokens"] >= 3 * int(words) * 2

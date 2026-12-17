@@ -18,10 +18,10 @@ Respond with a JSON object exactly matching this schema:
 {"intent": "<summary|question>"}"""
 
 SYSTEM_PROMPT_GROUP = """You summarise one part of a document, for a summary of the whole document that is built from the summaries of its parts.
-Keep every important fact, figure, date, name, decision and conclusion, and the order of the ideas. Write in the language of the text, in plain prose or short lists, with no preamble."""
+Keep every important fact, figure, date, name, decision and conclusion, and the order of the ideas. For a table or a list of records, give what it contains, its period, its main categories and the notable values, not every row. Write in the language of the text, in plain prose or short lists, with no preamble."""
 
 SYSTEM_PROMPT_MERGE = """You merge consecutive partial summaries of one document into a single summary.
-Keep every important fact, figure, date, name, decision and conclusion, in the order of the document, and drop the repetitions. Write in the language of the summaries, with no preamble."""
+Keep every important fact, figure, date, name, decision and conclusion, in the order of the document, and drop the repetitions. For a table or a list of records, give what it contains, its period, its main categories and the notable values, not every row. Write in the language of the summaries, with no preamble."""
 
 _INTENT_TURNS = 4
 _INTENT_TURN_CHARS = 600

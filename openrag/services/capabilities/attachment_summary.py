@@ -35,7 +35,8 @@ _DEFAULT_DIGEST_TOKENS = 4000
 _CALL_OVERHEAD_TOKENS = 400
 _WORST_REASONS = (
     "it is longer than the 000000 tokens read per file, the end was not read; "
-    "some passages could not be summarised; the summary ran out of time; the summary was cut to fit the answer"
+    "some passages could not be summarised; the summary ran out of time; some passages are only partly summarised; "
+    "the summary was cut to fit the answer"
 )
 # The share of the time limit the map calls may take; the merge keeps the rest.
 _MAP_TIME_SHARE = 0.7
@@ -56,12 +57,13 @@ class _File(NamedTuple):
 
 
 class _Run:
-    """The time left to one file's digest, and whether a call ran out of it."""
+    """The time left to one file's digest, and whether a call ran out of it or was cut short."""
 
     def __init__(self, start: float, deadline: float) -> None:
         self.deadline = deadline
         self.map_until = start + _MAP_TIME_SHARE * (deadline - start)
         self.timed_out = False
+        self.cut = False
 
 
 class AttachmentSummarizer:
@@ -157,13 +159,20 @@ class AttachmentSummarizer:
         partials = await asyncio.gather(
             *(
                 self._call(
-                    llm, build_group_messages(label, text, i, len(groups), _words(tokens)), tokens, run, run.map_until
+                    llm,
+                    build_group_messages(label, text, i, len(groups), _words(tokens)),
+                    tokens,
+                    run,
+                    run.map_until,
+                    keep_cut=True,
                 )
                 for i, text in enumerate(groups, 1)
             )
         )
         if any(p is None for p in partials):
             reasons.append("the summary ran out of time" if run.timed_out else "some passages could not be summarised")
+        if run.cut:
+            reasons.append("some passages are only partly summarised")
         summaries = [p for p in partials if p]
         if not summaries:
             reason = "the summary ran out of time" if run.timed_out else "no passage could be summarised"
@@ -207,8 +216,13 @@ class AttachmentSummarizer:
                 return _share(summaries, target, count), False
             summaries = merged
 
-    async def _call(self, llm: LLM, messages: list[dict], tokens: int, run: _Run, until: float) -> str | None:
+    async def _call(
+        self, llm: LLM, messages: list[dict], tokens: int, run: _Run, until: float, keep_cut: bool = False
+    ) -> str | None:
         """The reply, or ``None`` when the call failed, ran past *until*, or the reply is empty or cut short.
+
+        With *keep_cut*, a reply cut by the output limit is kept without its
+        unfinished last line, and the run is marked as cut.
 
         The wait for the semaphore counts towards *until*; a call cancelled
         there lets it go. The caller's own cancellation goes through.
@@ -227,7 +241,11 @@ class AttachmentSummarizer:
             return None
         if choice.get("finish_reason") == "length":
             logger.warning("Summary of an attached file cut short by the output limit")
-            return None
+            if not keep_cut or not text:
+                return None
+            run.cut = True
+            lines = text.splitlines()
+            return "\n".join(lines[:-1]).strip() or text if len(lines) > 1 else text
         return text or None
 
     async def _chat(self, llm: LLM, messages: list[dict], tokens: int) -> dict:
@@ -293,7 +311,7 @@ def _words(tokens: int) -> int:
 
 def _cap(tokens: int) -> int:
     """The output limit of a call asked for *tokens*."""
-    return max(tokens * 3 // 2, tokens + 256)
+    return max(tokens * 3, tokens + 256)
 
 
 def _overhead(metadata: dict, count) -> int:
@@ -305,4 +323,4 @@ def _overhead(metadata: dict, count) -> int:
 
 def _fit_group(window: int) -> int:
     """The largest group whose summary still fits in *window* with it and the instructions."""
-    return max((window - _CALL_OVERHEAD_TOKENS) * 2 // 3, 1)
+    return max((window - _CALL_OVERHEAD_TOKENS) * 2 // 5, 1)
