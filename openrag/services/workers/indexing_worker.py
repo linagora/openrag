@@ -382,8 +382,7 @@ class QueueWorker:
             return []
         if self._shutdown.is_set():
             # Asked to stop while the claim ran: these never started, so they
-            # go straight back, in the background: the drain starts now, and
-            # the wait for the held tasks bounds the give-back.
+            # go straight back; the drain is for the jobs already running.
             self._hold(asyncio.ensure_future(self._give_back_unstarted(claimed)))
             return []
         for job in claimed:

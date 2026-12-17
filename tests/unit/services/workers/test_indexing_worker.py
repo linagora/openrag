@@ -766,11 +766,13 @@ async def test_jobs_claimed_after_a_shutdown_are_given_back_without_starting() -
     jobs.claim_jobs = shutdown_during_the_claim
 
     assert await worker._claim() == []
+    await worker._finish_held()
     assert worker._runs == {}
     assert jobs.given_back == [
         {"job_id": "job-1", "attempt": 1, "owner": "me"},
         {"job_id": "job-2", "attempt": 3, "owner": "me"},
     ]
+
 
 @pytest.mark.asyncio
 async def test_a_stalled_give_back_at_shutdown_does_not_hold_up_the_drain() -> None:
@@ -795,7 +797,8 @@ async def test_a_stalled_give_back_at_shutdown_does_not_hold_up_the_drain() -> N
     assert worker._pending
     release.set()
     await worker._finish_held()
-    
+
+
 @pytest.mark.asyncio
 async def test_an_older_attempt_finishing_leaves_the_newer_one_registered() -> None:
     """The sweeper requeued attempt 1 while it ran here, and this worker claimed attempt 2."""
