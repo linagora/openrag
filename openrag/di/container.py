@@ -832,6 +832,7 @@ class ServiceContainer:
                     ),
                     originals_cleaner=self.originals_cleaner,
                     upload_store=self.upload_store,
+                    partition_repo=self.partition_repo,
                 ),
                 config=settings,
                 partition_service=self.partition_service,

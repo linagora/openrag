@@ -1251,6 +1251,11 @@ class TestOriginalsCleanerWiring:
         c = ServiceContainer(self._settings(tmp_path / "data"))
         assert self._dispatcher_kwargs(c, monkeypatch)["originals_cleaner"] is c.originals_cleaner
 
+    def test_the_dispatcher_gets_the_partition_repo(self, tmp_path, monkeypatch):
+        # A refused copy asks it whether its partition is still there (#1625).
+        c = ServiceContainer(self._settings(tmp_path / "data"))
+        assert self._dispatcher_kwargs(c, monkeypatch)["partition_repo"] is c.partition_repo
+
     def test_the_cleaner_needs_settings(self):
         with pytest.raises(RuntimeError, match="without a Settings instance"):
             _ = ServiceContainer().originals_cleaner
