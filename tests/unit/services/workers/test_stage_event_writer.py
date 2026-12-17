@@ -906,3 +906,67 @@ def test_failed_event_leaves_a_pending_successor_summary_clean() -> None:
     writer._put_latest_summary(successor)
     writer._drop_permanently_failed_tasks({"shared"}, [_transition("shared", 1)], [])
     assert writer.pending_summaries["shared"] == successor
+
+
+def test_finish_task_keeps_a_newer_attempts_terminal_tail() -> None:
+    """The later attempt finishing first leaves its tail; the earlier attempt
+    finishing last must not replace it, or a loss found afterwards has no tail
+    to build its marker from."""
+    writer = StageEventWriter(_Repo())
+    earlier = StageTracker("shared", attempt=1, deliver=writer.publish)
+    later = StageTracker("shared", attempt=2, deliver=writer.publish)
+    writer.register_tracker(earlier)
+    writer.register_tracker(later)
+    later.start_stage("parse", 0)
+    writer.finish_task(later)
+    earlier.start_stage("parse", 0)
+
+    writer.finish_task(earlier)
+
+    tail = writer._terminal["shared"][1]
+    assert tail.summary.attempt == 2
+    assert writer._snapshot_for_attempt("shared", 2) == tail
+    assert writer._snapshot_for_attempt("shared", 1) is None
+
+    writer._mark_snapshot_loss("shared", 2)
+    assert writer._terminal["shared"][1].summary.known_loss
+
+
+def test_finish_task_replaces_an_older_attempts_terminal_tail() -> None:
+    """The normal finish order: the later attempt finishing last wins the tail."""
+    writer = StageEventWriter(_Repo())
+    earlier = StageTracker("shared", attempt=1, deliver=writer.publish)
+    later = StageTracker("shared", attempt=2, deliver=writer.publish)
+    writer.register_tracker(earlier)
+    writer.register_tracker(later)
+    earlier.start_stage("parse", 0)
+    earlier.finish_stage()
+    writer.finish_task(earlier)
+    later.start_stage("parse", 0)
+    later.finish_stage()
+
+    writer.finish_task(later)
+
+    assert writer._terminal["shared"][1].summary.attempt == 2
+    # The replaced earlier tail's final write was never acknowledged.
+    assert writer.unacknowledged_terminal_evictions == 1
+
+
+def test_finish_task_records_eviction_for_the_displaced_tail() -> None:
+    """A finishing attempt whose tail is dropped (a newer attempt already left
+    its own) still counts in unacknowledged_terminal_evictions when its final
+    write was never acknowledged."""
+    writer = StageEventWriter(_Repo())
+    earlier = StageTracker("shared", attempt=1, deliver=writer.publish)
+    later = StageTracker("shared", attempt=2, deliver=writer.publish)
+    writer.register_tracker(earlier)
+    writer.register_tracker(later)
+    earlier.start_stage("parse", 0)
+    earlier.finish_stage()
+    writer.finish_task(earlier)
+    later.start_stage("parse", 0)
+    later.finish_stage()
+    writer.finish_task(later)
+
+    assert writer.unacknowledged_terminal_evictions == 1
+    assert writer._terminal["shared"][1].summary.attempt == 2

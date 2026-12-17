@@ -276,8 +276,17 @@ class StageEventWriter:
             del self._trackers[tracker.task_id]
         snapshot = tracker.snapshot()
         self._put_live(snapshot)
-        self._terminal[tracker.task_id] = (self._monotonic() + self._terminal_ttl, snapshot)
-        self._terminal.move_to_end(tracker.task_id)
+        previous = self._terminal.get(tracker.task_id)
+        if previous is not None and _summary_order(snapshot.summary) < _summary_order(previous[1].summary):
+            # A newer attempt already left its terminal tail: keep it (a loss
+            # found afterwards still has it to mark), and account for the
+            # older tail being dropped instead of silently replacing it.
+            self._record_terminal_eviction(tracker.task_id, snapshot)
+        else:
+            if previous is not None:
+                self._record_terminal_eviction(tracker.task_id, previous[1])
+            self._terminal[tracker.task_id] = (self._monotonic() + self._terminal_ttl, snapshot)
+            self._terminal.move_to_end(tracker.task_id)
         if (
             snapshot.summary.expected_final_sequence is not None
             and self._acknowledged.get((tracker.task_id, snapshot.summary.attempt), 0)
