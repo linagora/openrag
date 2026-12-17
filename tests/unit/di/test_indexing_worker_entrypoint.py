@@ -342,3 +342,17 @@ def test_the_default_vdb_timeout_fits_the_vector_write_cap():
     from services.workers.indexing_worker import MAX_VECTOR_WRITE_WAIT_SECONDS
 
     assert VectorDBConfig.model_fields["timeout"].default <= MAX_VECTOR_WRITE_WAIT_SECONDS
+
+
+def test_each_gpu_lane_runs_its_engine_s_slots_and_the_others_the_cli_concurrency():
+    from di.indexing_worker import lane_concurrency
+
+    class _Runtime:
+        def capacity(self, lane):
+            return {"gpu-marker": 2, "gpu-docling": 1}.get(lane)
+
+    assert lane_concurrency(_Runtime(), ["cpu", "gpu-marker", "gpu-docling", "remote"]) == {
+        "gpu-marker": 2,
+        "gpu-docling": 1,
+    }
+    assert lane_concurrency(_Runtime(), ["cpu"]) == {}

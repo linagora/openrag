@@ -128,6 +128,12 @@ class _Runtime:
         self.attached: list[dict[str, Any]] = []
         self.settled: list[tuple[str | None, bool]] = []
 
+    async def start(self, lanes) -> None:
+        """The cpu lane starts nothing."""
+
+    async def close(self, grace: float) -> None:
+        """Nothing was started."""
+
     def build_worker(self, task_state, *, max_active_tasks: int) -> IndexerWorker:
         pipeline = build_indexing_pipeline(
             parser=self.parser, chunker=_Chunker(), embedder=_Embedder(), vector_store=self.vectors
