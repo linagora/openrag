@@ -39,7 +39,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { Markdown, StreamingMarkdown } from "@/components/chat/markdown";
 import { AttachMenu, AttachmentChips } from "@/components/chat/attach-menu";
 import { ChatSidebar, type ChatSidebarSlots } from "@/components/chat/chat-sidebar";
-import { LlmVendorLogo, ModelMenu, type LlmVendor } from "@/components/chat/model-menu";
+import { LlmName, LlmVendorLogo, ModelMenu, type LlmVendor } from "@/components/chat/model-menu";
 import { ConnectMenu } from "@/components/chat/connect-menu";
 import { ScopeMenu } from "@/components/chat/scope-menu";
 import { ErrorNote, SourcePanel, errorMessage } from "@/components/chat/source-panel";
@@ -1453,6 +1453,7 @@ function Composer({
               onChange={onLlmModelChange}
               detail={llm.detail}
               vendor={llm.vendor}
+              taken={compareModel}
             />
             {compareModel ? (
               <span className="flex min-w-0 items-center gap-1">
@@ -1465,6 +1466,8 @@ function Composer({
                   onChange={onCompareModelChange}
                   detail="Compared with"
                   vendor={llm.vendor}
+                  taken={llmModel}
+                  hideEndpoint
                   aria-label="Model to compare"
                 />
                 <ActionButton label="Stop comparing" onClick={() => onCompareModelChange(null)}>
@@ -1489,13 +1492,7 @@ function Composer({
                 className="flex min-w-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-xs text-muted-foreground outline-none hover:bg-muted focus-visible:bg-muted"
               >
                 <LlmVendorLogo vendor={llm.vendor} className={llm.vendor ? undefined : "text-muted-foreground"} />
-                <span className="shrink-0">{llm.name}</span>
-                {llm.model && (
-                  <>
-                    <span className="text-muted-foreground/50">·</span>
-                    <span className="truncate font-mono text-[11px] text-foreground/70">{llm.model}</span>
-                  </>
-                )}
+                <LlmName endpoint={llm.name} model={llm.model} />
               </span>
             </TooltipTrigger>
             <TooltipContent>{llm.detail}</TooltipContent>

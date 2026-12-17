@@ -31,6 +31,19 @@ export function LlmVendorLogo({ vendor, className }: { vendor: LlmVendor | null 
   );
 }
 
+/** An endpoint and its model, the endpoint cut first: it is often named after its model, then shown once. */
+export function LlmName({ endpoint, model }: { endpoint: string | null; model: string | null }) {
+  return (
+    <>
+      {endpoint && endpoint !== model && (
+        <span className={cn("truncate text-muted-foreground", model && "max-w-[7rem] shrink-0")}>{endpoint}</span>
+      )}
+      {endpoint && model && endpoint !== model && <span className="shrink-0 text-muted-foreground/50">·</span>}
+      {model && <span className="min-w-0 truncate font-mono text-[11px] font-medium">{model}</span>}
+    </>
+  );
+}
+
 function filterByName(_value: string, search: string, keywords?: string[]): number {
   return (keywords ?? []).join(" ").toLowerCase().includes(search.trim().toLowerCase()) ? 1 : 0;
 }
@@ -48,6 +61,8 @@ export function ModelMenu({
   onChange,
   detail,
   vendor,
+  taken,
+  hideEndpoint = false,
   "aria-label": ariaLabel = "Answering model",
 }: {
   endpoint: string;
@@ -59,6 +74,10 @@ export function ModelMenu({
   value: string;
   onChange: (model: string) => void;
   detail: string;
+  /** The model on the other side of a comparison: listed, but can't be picked here too. */
+  taken?: string | null;
+  /** Leave the endpoint out of the pill, when the one beside it already names it. */
+  hideEndpoint?: boolean;
   "aria-label"?: string;
 }) {
   const [open, setOpen] = useState(false);
@@ -76,9 +95,8 @@ export function ModelMenu({
           className="flex h-8 min-w-0 max-w-[18rem] items-center gap-1.5 rounded-full border bg-background px-2.5 text-xs text-foreground shadow-sm outline-none transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring/40 data-[state=open]:bg-muted"
         >
           <LlmVendorLogo vendor={vendor} />
-          <span className="shrink-0 text-muted-foreground">{endpoint}</span>
-          <span className="shrink-0 text-muted-foreground/50">·</span>
-          <span className="truncate font-mono text-[11px] font-medium">{value}</span>
+          {/* Named after its own model, the endpoint would read as a second model beside another pick. */}
+          <LlmName endpoint={hideEndpoint || endpoint === defaultModel ? null : endpoint} model={value} />
           <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-60" />
         </button>
       </PopoverTrigger>
@@ -98,6 +116,7 @@ export function ModelMenu({
                   key={model}
                   value={model}
                   keywords={[model]}
+                  disabled={model === taken}
                   onSelect={() => {
                     if (model !== value) onChange(model);
                     setOpen(false);
@@ -107,6 +126,7 @@ export function ModelMenu({
                   <span className="min-w-0 break-all font-mono text-xs leading-5">
                     {model}
                     {model === defaultModel && <span className="ml-1.5 font-sans text-muted-foreground">(default)</span>}
+                    {model === taken && <span className="ml-1.5 font-sans text-muted-foreground">(already compared)</span>}
                   </span>
                   <Check className={cn("ml-auto mt-0.5 shrink-0", model === value ? "opacity-100" : "opacity-0")} />
                 </CommandItem>
