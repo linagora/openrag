@@ -281,3 +281,101 @@ async def test_startup_shuts_down_container_when_initialize_fails(monkeypatch):
 
     assert calls == ["bootstrap", "initialize", "shutdown"]
     assert server._container is None
+
+
+def _mcp_startup(monkeypatch, backend: str) -> list[str]:
+    """Run with *backend*; Ray and the worker bootstrap record a call, and fail if they are not expected."""
+    calls: list[str] = []
+
+    class Container:
+        async def initialize(self):
+            calls.append("container")
+
+        async def shutdown(self):
+            calls.append("shutdown")
+
+    # Ray Serve off, whatever the environment sets.
+    fences = "postgres" if backend == "queue" else server.config.loader.file_fences
+    loader = server.config.loader.model_copy(update={"indexing_backend": backend, "file_fences": fences})
+    ray_settings = server.config.ray.model_copy(
+        update={"serve": server.config.ray.serve.model_copy(update={"enable": False})}
+    )
+    monkeypatch.setattr(server, "config", server.config.model_copy(update={"loader": loader, "ray": ray_settings}))
+    monkeypatch.setattr(server.ray, "is_initialized", lambda: False)
+    monkeypatch.setattr(server.ray, "init", lambda *args, **kwargs: calls.append("ray.init"))
+    monkeypatch.setattr(server, "ensure_worker_bootstrap", lambda settings: calls.append("worker bootstrap"))
+    monkeypatch.setattr(server, "ServiceContainer", lambda _config: Container())
+    monkeypatch.setattr(server, "_container", None)
+    monkeypatch.delenv("RAY_ADDRESS", raising=False)
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_the_queue_backend_starts_the_mcp_server_without_ray(monkeypatch):
+    from core.config import indexing_backend
+
+    monkeypatch.setattr(indexing_backend, "QUEUE_DISPATCHER_AVAILABLE", True)
+    calls = _mcp_startup(monkeypatch, "queue")
+
+    await server._startup()
+
+    assert calls == ["container"]
+    assert server._container is not None
+
+
+@pytest.mark.asyncio
+async def test_the_ray_backend_starts_ray_for_the_mcp_server(monkeypatch):
+    calls = _mcp_startup(monkeypatch, "ray")
+
+    await server._startup()
+
+    assert calls == ["ray.init", "worker bootstrap", "container"]
+
+
+@pytest.mark.asyncio
+async def test_a_backend_refused_stops_the_mcp_server_before_anything_starts(monkeypatch):
+    from core.utils.exceptions import ConfigError
+
+    calls = _mcp_startup(monkeypatch, "queue")
+
+    with pytest.raises(ConfigError, match="INDEXING_BACKEND=queue"):
+        await server._startup()
+
+    assert calls == []
+
+
+def _ray_init_calls(monkeypatch, *, initialized: bool, address: str | None) -> list[dict]:
+    calls: list[dict] = []
+    monkeypatch.setattr(server.ray, "is_initialized", lambda: initialized)
+    monkeypatch.setattr(server.ray, "init", lambda **kwargs: calls.append(kwargs))
+    monkeypatch.delenv("RAY_DASHBOARD_HOST", raising=False)
+    if address is None:
+        monkeypatch.delenv("RAY_ADDRESS", raising=False)
+    else:
+        monkeypatch.setenv("RAY_ADDRESS", address)
+    return calls
+
+
+def test_the_mcp_server_starts_an_embedded_ray_on_loopback(monkeypatch):
+    calls = _ray_init_calls(monkeypatch, initialized=False, address=None)
+
+    server._start_ray()
+
+    assert calls == [{"dashboard_host": "127.0.0.1", "ignore_reinit_error": True, "_node_ip_address": "127.0.0.1"}]
+
+
+def test_the_mcp_server_joins_the_cluster_ray_address_names(monkeypatch):
+    calls = _ray_init_calls(monkeypatch, initialized=False, address="ray://head:10001")
+
+    server._start_ray()
+
+    assert calls == [{"address": "ray://head:10001", "ignore_reinit_error": True}]
+
+
+@pytest.mark.parametrize("address", [None, "ray://head:10001"], ids=["embedded", "cluster"])
+def test_the_mcp_server_leaves_a_running_ray_alone(monkeypatch, address):
+    calls = _ray_init_calls(monkeypatch, initialized=True, address=address)
+
+    server._start_ray()
+
+    assert calls == []
