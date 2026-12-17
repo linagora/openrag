@@ -72,11 +72,6 @@ class _Message:
 @pytest.mark.asyncio
 async def test_workspace_catalogue_keeps_successful_partitions_when_another_fails(monkeypatch):
     module = _load_app_front(monkeypatch, module_name="app_front_workspace_catalogue_test")
-    monkeypatch.setattr(
-        module,
-        "_load_openrag_model_ids",
-        lambda *_args: _resolved(["openrag-all", "openrag-finance", "openrag-legal"]),
-    )
     monkeypatch.setattr(module, "get_headers", lambda _api_key: {})
     monkeypatch.setattr(module, "t", lambda key: key)
 
@@ -91,7 +86,7 @@ async def test_workspace_catalogue_keeps_successful_partitions_when_another_fail
             return httpx.Response(503, request=httpx.Request("GET", url))
 
     items, failed_partitions, loaded_partitions = await module._load_workspace_setting_items(
-        Client(), "token", "openrag-all"
+        Client(), "token", "openrag-all", ["openrag-all", "openrag-finance", "openrag-legal"]
     )
 
     assert any(value == '["finance","budget"]' for value in items.values())
@@ -106,19 +101,13 @@ async def test_workspace_catalogue_skips_partitions_the_api_cannot_name(monkeypa
     # accents) are listed for chat, but /partition/{name}/workspaces rejects
     # them with a 400: they hold no workspace and are not a load failure.
     module = _load_app_front(monkeypatch, module_name="app_front_workspace_catalogue_legacy_name_test")
-    monkeypatch.setattr(
-        module,
-        "_load_openrag_model_ids",
-        lambda *_args: _resolved(
-            [
-                "openrag-all",
-                "openrag-finance",
-                "openrag-API Vehicules",
-                "openrag-Bienvenue !",
-                "openrag-Fonctionnalités",
-            ]
-        ),
-    )
+    model_ids = [
+        "openrag-all",
+        "openrag-finance",
+        "openrag-API Vehicules",
+        "openrag-Bienvenue !",
+        "openrag-Fonctionnalités",
+    ]
     monkeypatch.setattr(module, "get_headers", lambda _api_key: {})
     monkeypatch.setattr(module, "t", lambda key: key)
     requested: list[str] = []
@@ -134,7 +123,9 @@ async def test_workspace_catalogue_skips_partitions_the_api_cannot_name(monkeypa
                 )
             return httpx.Response(400, request=httpx.Request("GET", url))
 
-    items, failed_partitions, loaded_partitions = await module._load_workspace_setting_items(Client(), "token", profile)
+    items, failed_partitions, loaded_partitions = await module._load_workspace_setting_items(
+        Client(), "token", profile, model_ids
+    )
 
     assert failed_partitions == []
     assert all("/finance/" in url for url in requested)
@@ -149,11 +140,6 @@ async def test_workspace_catalogue_skips_partitions_the_api_cannot_name(monkeypa
 @pytest.mark.asyncio
 async def test_workspace_catalogue_order_is_deterministic_for_casefold_ties(monkeypatch):
     module = _load_app_front(monkeypatch, module_name="app_front_workspace_catalogue_order_test")
-    monkeypatch.setattr(
-        module,
-        "_load_openrag_model_ids",
-        lambda *_args: _resolved(["openrag-a", "openrag-A", "openrag-all"]),
-    )
     monkeypatch.setattr(module, "get_headers", lambda _api_key: {})
     monkeypatch.setattr(module, "t", lambda key: key)
 
@@ -166,7 +152,7 @@ async def test_workspace_catalogue_order_is_deterministic_for_casefold_ties(monk
             return httpx.Response(200, request=httpx.Request("GET", url), json={"workspaces": workspaces})
 
     items, failed_partitions, loaded_partitions = await module._load_workspace_setting_items(
-        Client(), "token", "openrag-all"
+        Client(), "token", "openrag-all", ["openrag-a", "openrag-A", "openrag-all"]
     )
 
     assert failed_partitions == []
@@ -480,6 +466,8 @@ async def test_message_during_chat_start_catalogue_load_does_not_lock_unscoped(m
     catalogue_started = asyncio.Event()
     finish_catalogue = asyncio.Event()
 
+    monkeypatch.setattr(module, "_load_openrag_model_ids", lambda *_args: _resolved(["openrag-all"]))
+
     async def load_items(*_args):
         catalogue_started.set()
         await finish_catalogue.wait()
@@ -691,11 +679,6 @@ async def test_workspace_catalogue_loads_partitions_concurrently(monkeypatch):
     """Several partitions must be fetched under a bounded concurrency, not one
     at a time, so a slow partition can't serialize the whole selector load."""
     module = _load_app_front(monkeypatch, module_name="app_front_workspace_concurrency_test")
-    monkeypatch.setattr(
-        module,
-        "_load_openrag_model_ids",
-        lambda *_args: _resolved([f"openrag-{name}" for name in ["a", "b", "c", "d", "e", "f", "g", "h"]]),
-    )
     monkeypatch.setattr(module, "get_headers", lambda _api_key: {})
     monkeypatch.setattr(module, "t", lambda key: key)
 
@@ -714,7 +697,7 @@ async def test_workspace_catalogue_loads_partitions_concurrently(monkeypatch):
             return httpx.Response(200, request=httpx.Request("GET", url), json={"workspaces": []})
 
     items, failed_partitions, loaded_partitions = await module._load_workspace_setting_items(
-        Client(), "token", "openrag-all"
+        Client(), "token", "openrag-all", [f"openrag-{name}" for name in "abcdefgh"]
     )
 
     assert failed_partitions == []
@@ -723,25 +706,42 @@ async def test_workspace_catalogue_loads_partitions_concurrently(monkeypatch):
     assert peak_in_flight <= 4  # bounded by the semaphore
 
 
+def _models(*names: str) -> httpx.Response:
+    return httpx.Response(200, json={"data": [{"id": name} for name in names]})
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("profile", "models", "expected"),
     [
-        pytest.param("openrag-all", ["openrag-all"], ["no_partition"], id="no partition"),
-        pytest.param(None, ["openrag-all"], ["no_partition"], id="no partition, no profile"),
-        pytest.param("openrag-all", ["openrag-legal", "openrag-all"], [], id="has a partition"),
-        pytest.param("openrag-all", None, [], id="unknown"),
-        pytest.param("openrag-legal", ["openrag-all"], [], id="a partition is picked"),
+        pytest.param("openrag-all", _models("openrag-all"), ["no_partition"], id="no partition"),
+        pytest.param(None, _models("openrag-all"), ["no_partition"], id="no partition, no profile"),
+        pytest.param("openrag-all", _models("openrag-legal", "openrag-all"), [], id="has a partition"),
+        pytest.param("openrag-legal", _models("openrag-all"), [], id="a partition is picked"),
+        pytest.param("openrag-all", httpx.Response(200, json={"data": []}), [], id="empty list"),
+        pytest.param("openrag-all", httpx.Response(200, json={}), [], id="no list"),
+        pytest.param("openrag-all", httpx.Response(200, json={"data": {}}), [], id="malformed list"),
+        pytest.param("openrag-all", httpx.Response(503), ["workspace_scope_load_error"], id="failed"),
+        pytest.param(None, httpx.Response(503), [], id="failed, no profile"),
     ],
 )
 async def test_chat_start_says_when_there_is_no_document_to_search(monkeypatch, profile, models, expected):
+    """Only when the API lists ``openrag-all`` and nothing else, and with one request for that list."""
     module = _load_app_front(monkeypatch, module_name="app_front_no_partition_test")
     _bind_user_session(monkeypatch, module, _UserSession({"chat_profile": profile}))
     _Message.sent = []
     monkeypatch.setattr(module.cl, "Message", _Message)
+    monkeypatch.setattr(module, "_current_openrag_api_key", lambda: "token")
+    monkeypatch.setattr(module, "_send_workspace_settings", lambda: _resolved(None))
     monkeypatch.setattr(module, "t", lambda key: key)
+    monkeypatch.setattr(
+        module.cl,
+        "context",
+        SimpleNamespace(emitter=SimpleNamespace(set_commands=lambda _commands: _resolved(None))),
+    )
+    requested = []
 
-    class ModelsClient:
+    class Client:
         def __init__(self, **_kwargs):
             pass
 
@@ -752,14 +752,19 @@ async def test_chat_start_says_when_there_is_no_document_to_search(monkeypatch, 
             return None
 
         async def get(self, url: str, **_kwargs):
-            request = httpx.Request("GET", url)
-            if models is None:
-                return httpx.Response(503, request=request)
-            return httpx.Response(200, json={"data": [{"id": model} for model in models]}, request=request)
+            requested.append(url.removeprefix(module.INTERNAL_BASE_URL))
+            response = httpx.Response(200, json={"workspaces": []})
+            if url.endswith("/v1/models"):
+                response = models
+            response.request = httpx.Request("GET", url)
+            return response
 
-    monkeypatch.setattr(module.httpx, "AsyncClient", ModelsClient)
-    await module._warn_when_no_partition("token")
+    monkeypatch.setattr(module.httpx, "AsyncClient", Client)
+    await module.on_chat_start()
+
     assert _Message.sent == expected
+    assert requested.count("/v1/models") == 1
+    assert module._workspace_runtime_ready()
 
 
 @pytest.mark.asyncio

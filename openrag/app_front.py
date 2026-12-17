@@ -346,13 +346,13 @@ async def _load_workspace_setting_items(
     client: httpx.AsyncClient,
     api_key: str,
     chat_profile: str | None,
+    model_ids: list[str],
 ) -> tuple[dict[str, str], list[str], int]:
     """Load workspace options visible through the selected partition profile."""
     if not isinstance(chat_profile, str) or not chat_profile.startswith(PARTITION_PREFIX):
         return {}, [], 0
 
     profile_partition = chat_profile.removeprefix(PARTITION_PREFIX)
-    model_ids = await _load_openrag_model_ids(client, api_key)
     available_partitions = sorted(
         {
             model_id.removeprefix(PARTITION_PREFIX)
@@ -1021,21 +1021,14 @@ async def chat_profile(current_user: cl.User):
         return []
 
 
-async def _warn_when_no_partition(api_key: str) -> None:
-    """Say that there is no document to search, when the user has no partition."""
+def _has_no_partition(chat_profile: str | None, model_ids: list[str]) -> bool:
+    """Whether a chat over every partition has none to search.
+
+    The API always lists ``openrag-all``: an empty list means that the partitions
+    are unknown, not that there are none.
+    """
     all_partitions = f"{PARTITION_PREFIX}all"
-    if cl.user_session.get("chat_profile") not in (None, all_partitions):
-        return
-    try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
-            model_ids = await _load_openrag_model_ids(client, api_key)
-    except Exception as e:
-        # Unknown, not "none".
-        logger.warning("Could not check the user's partitions for Chainlit", error=str(e))
-        return
-    # `openrag-all` is listed even with nothing behind it.
-    if all(model_id == all_partitions for model_id in model_ids):
-        await cl.Message(content=t("no_partition")).send()
+    return chat_profile in (None, all_partitions) and model_ids == [all_partitions]
 
 
 @cl.on_chat_start
@@ -1065,13 +1058,15 @@ async def on_chat_start():
             print(response.text)
         commands = t("commands")
         await cl.context.emitter.set_commands(commands if isinstance(commands, list) else [])
-        await _warn_when_no_partition(api_key)
         try:
+            profile = cl.user_session.get("chat_profile")
+            # With no profile there is no workspace to choose, so a list that can't be
+            # loaded is only logged.
+            load_model_ids = _load_openrag_model_ids if profile else _load_openrag_model_ids_for_metadata
             async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
+                model_ids = await load_model_ids(client, api_key)
                 items, failed_partitions, loaded_partitions = await _load_workspace_setting_items(
-                    client,
-                    api_key,
-                    cl.user_session.get("chat_profile"),
+                    client, api_key, profile, model_ids
                 )
             if not _workspace_runtime_state_is_current(runtime_state):
                 return
@@ -1080,6 +1075,8 @@ async def on_chat_start():
             cl.user_session.set(WORKSPACE_VALUES_SESSION_KEY, allowed_values or {WORKSPACE_NONE_VALUE})
             if items:
                 await _send_workspace_settings()
+            if _has_no_partition(profile, model_ids):
+                await cl.Message(content=t("no_partition")).send()
             if failed_partitions:
                 if loaded_partitions == 0:
                     await cl.Message(content=t("workspace_scope_load_error")).send()
