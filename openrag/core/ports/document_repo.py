@@ -196,6 +196,7 @@ class DocumentRepository(ABC):
         content_sha256: str,
         claim_token: str,
         replace: bool = False,
+        _connection: Any | None = None,
     ) -> str | None:
         """Reserve content and return the conflicting file ID when occupied."""
         ...
@@ -235,6 +236,7 @@ class DocumentRepository(ABC):
         partition: str,
         content_sha256: str,
         claim_token: str,
+        _connection: Any | None = None,
     ) -> None: ...
 
     @abstractmethod

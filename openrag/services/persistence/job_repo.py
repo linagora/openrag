@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import random
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime, timedelta
 from typing import Any, Literal
 
@@ -58,8 +58,13 @@ from cryptography.fernet import InvalidToken
 from services.persistence.errors import translates_postgres_errors
 from services.persistence.file_fence_repo import PgFileFenceRepository
 from services.persistence.queue_callback import queue_callback_cipher
-from services.persistence.queue_cancel import cancel_queue_jobs_on, lock_file_for_delete_on, lock_job_users_on
-from services.persistence.queue_locks import lock_enqueue_on
+from services.persistence.queue_cancel import (
+    cancel_queue_jobs_on,
+    lock_file_for_delete_on,
+    lock_job_users_on,
+    release_queue_content_claims_on,
+)
+from services.persistence.queue_locks import enqueue_session_lock, lock_enqueue_on
 from services.persistence.user_repo import PgUserRepository, SlotReleaseBusyError
 
 _COLUMNS = (
@@ -262,6 +267,11 @@ class PgJobRepository(JobRepository):
             limit=scope,
         )
 
+    @asynccontextmanager
+    async def queue_admission(self, job_id: str) -> AsyncIterator[asyncpg.Connection]:
+        async with self.pool.acquire() as conn, enqueue_session_lock(conn, job_id):
+            yield conn
+
     async def enqueue(
         self,
         job: IndexationJob,
@@ -270,6 +280,7 @@ class PgJobRepository(JobRepository):
         max_unfinished_per_user: int | None = None,
         replace: bool = False,
         callback_token: str | None = None,
+        _connection: asyncpg.Connection | None = None,
     ) -> IndexationJob:
         """Admit a prepared indexing submission in one Postgres transaction."""
         if job.status != DocumentStatus.QUEUED or not job.lane or not job.file_id or not job.object_key:
@@ -289,7 +300,10 @@ class PgJobRepository(JobRepository):
         payload = json.loads(json.dumps({**payload, "replace": replace}, allow_nan=False))
         cipher = queue_callback_cipher() if callback_token is not None else None
 
-        async with self.pool.acquire() as conn, conn.transaction(isolation="read_committed"):
+        async with (
+            nullcontext(_connection) if _connection is not None else self.pool.acquire() as conn,
+            conn.transaction(isolation="read_committed"),
+        ):
             # Serialize retries for this job ID, including unlimited users for
             # whom quota admission doesn't take a users-row lock.
             await lock_enqueue_on(conn, job.id)
@@ -509,28 +523,8 @@ class PgJobRepository(JobRepository):
                 # rolls back both the insert and the supersession.
                 await self._check_queue_limits(conn, job.partition, job.user_id, user_limit, incoming=0)
                 superseded_ids = [old_job["id"] for old_job in superseded]
-                # A same-file replacement can inherit its predecessor's
-                # existing claim. Never release it between the two jobs.
-                if digest and superseded_ids:
-                    await conn.execute(
-                        """
-                        UPDATE file_content_claims SET claim_token = $4
-                        WHERE partition_name = $1 AND file_id = $2 AND content_sha256 = $3
-                          AND claim_token = ANY($5::text[])
-                        """,
-                        job.partition,
-                        job.file_id,
-                        digest,
-                        f"{QUEUE_CONTENT_CLAIM_TOKEN_PREFIX}{job.id}",
-                        [f"{QUEUE_CONTENT_CLAIM_TOKEN_PREFIX}{old_id}" for old_id in superseded_ids],
-                    )
                 if superseded_ids:
-                    # Superseding releases their content claims; slots and the fence
-                    # pass to the new job below.
-                    await conn.execute(
-                        "DELETE FROM file_content_claims WHERE claim_token = ANY($1::text[])",
-                        [f"{QUEUE_CONTENT_CLAIM_TOKEN_PREFIX}{old_id}" for old_id in superseded_ids],
-                    )
+                    await release_queue_content_claims_on(conn, superseded_ids)
                     await conn.execute(
                         """
                         INSERT INTO queue_superseded_uploads (job_id, object_key)
@@ -583,18 +577,27 @@ class PgJobRepository(JobRepository):
                     )
                     if grant is FileSlotGrant.DENIED:
                         raise AuthError("The user has reached their file quota.", code="FILE_QUOTA_EXCEEDED")
-            # Admission must still own the pre-enqueue claim. A competing
-            # replace may have changed the holder since the dispatcher read it.
+            # A waiting replacement can share a running predecessor's
+            # same-file claim. Settlement transfers it before deleting it.
             if digest and not await conn.fetchval(
                 """
-                SELECT 1 FROM file_content_claims
-                 WHERE partition_name = $1 AND file_id = $2 AND content_sha256 = $3
-                   AND claim_token = $4 FOR UPDATE
+                SELECT 1 FROM file_content_claims AS claim
+                 WHERE claim.partition_name = $1 AND claim.file_id = $2 AND claim.content_sha256 = $3
+                   AND (claim.claim_token = $4 OR ($5 AND EXISTS (
+                       SELECT 1 FROM jobs AS holder
+                        WHERE claim.claim_token = $6 || holder.id AND holder.partition_id = $7
+                          AND holder.partition = $1 AND holder.file_id = $2 AND holder.lane IS NOT NULL
+                          AND holder.status IN ('QUEUED', 'SERIALIZING')
+                          AND holder.payload -> 'metadata' ->> 'content_sha256' = $3
+                   ))) FOR UPDATE OF claim
                 """,
                 job.partition,
                 job.file_id,
                 digest,
                 f"{QUEUE_CONTENT_CLAIM_TOKEN_PREFIX}{job.id}",
+                replace,
+                QUEUE_CONTENT_CLAIM_TOKEN_PREFIX,
+                partition_id,
             ):
                 raise ConflictError(
                     "Content is already claimed.", code="DOCUMENT_CONTENT_EXISTS", existing_file_id=job.file_id
@@ -1232,15 +1235,7 @@ class PgJobRepository(JobRepository):
         slot = await self._user_repo.release_file_slot_on(
             connection, job_id, skip_locked=skip_locked, file_locked=not skip_locked
         )
-        claims = await connection.fetchval(
-            """
-            WITH released AS (
-                DELETE FROM file_content_claims WHERE claim_token = $1 RETURNING 1
-            )
-            SELECT count(*)::integer FROM released
-            """,
-            f"{QUEUE_CONTENT_CLAIM_TOKEN_PREFIX}{job_id}",
-        )
+        claims = await release_queue_content_claims_on(connection, [job_id])
         return fence, slot, claims
 
     @staticmethod
@@ -2483,8 +2478,10 @@ class PgJobRepository(JobRepository):
             raise ValueError("Queue jobs must be written through enqueue")
         return self._row_to_job(row)
 
-    async def get_job(self, job_id: str) -> IndexationJob | None:
-        row = await self.pool.fetchrow(f"SELECT {_COLUMNS} FROM jobs WHERE id = $1", job_id)
+    async def get_job(self, job_id: str, *, _connection: asyncpg.Connection | None = None) -> IndexationJob | None:
+        row = await (_connection if _connection is not None else self.pool).fetchrow(
+            f"SELECT {_COLUMNS} FROM jobs WHERE id = $1", job_id
+        )
         return self._row_to_job(row) if row is not None else None
 
     async def get_jobs(self, job_ids: list[str]) -> list[IndexationJob]:

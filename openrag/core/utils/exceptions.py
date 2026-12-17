@@ -360,10 +360,13 @@ class FileFenceUnavailableError(ServiceUnavailableError):
     the answer once the database is reachable again.
     """
 
-    def __init__(self, file_id: str, partition: str, **kwargs):
+    def __init__(self, file_id: str, partition: str, *, message: str | None = None, **kwargs):
         super().__init__(
-            f"The operation on file '{file_id}' in partition '{partition}' stopped: the catalog database "
-            "did not answer while it ran. Please retry.",
+            message
+            or (
+                f"The operation on file '{file_id}' in partition '{partition}' stopped: the catalog database "
+                "did not answer while it ran. Please retry."
+            ),
             code="FILE_FENCE_UNAVAILABLE",
             **kwargs,
         )

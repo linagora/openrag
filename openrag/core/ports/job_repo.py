@@ -110,6 +110,10 @@ class QueueCallback:
 class JobRepository(ABC):
     """Durable records for indexing tasks."""
 
+    def queue_admission(self, job_id: str) -> AbstractAsyncContextManager[Any]:
+        """Hold one session across the claim, enqueue, and any cleanup."""
+        raise NotImplementedError
+
     @abstractmethod
     async def enqueue(
         self,
@@ -119,6 +123,7 @@ class JobRepository(ABC):
         max_unfinished_per_user: int | None = None,
         replace: bool = False,
         callback_token: str | None = None,
+        _connection: Any | None = None,
     ) -> IndexationJob:
         """Create a job and reserve its quota and fence atomically.
 
@@ -313,7 +318,7 @@ class JobRepository(ABC):
         """Create the record, or advance it. Terminal states never regress."""
 
     @abstractmethod
-    async def get_job(self, job_id: str) -> IndexationJob | None: ...
+    async def get_job(self, job_id: str, *, _connection: Any = None) -> IndexationJob | None: ...
 
     @abstractmethod
     async def count_unsettled_jobs(self, *, created_before: datetime) -> int:

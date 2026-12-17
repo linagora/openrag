@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 from collections.abc import Callable, Collection, Mapping, Sequence
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
 from core.config.model_endpoints import DEFAULT_ENDPOINT_ALIAS, embedder_fingerprint
@@ -688,9 +689,10 @@ class PgDocumentRepository(DocumentRepository):
         content_sha256: str,
         claim_token: str,
         replace: bool = False,
+        _connection: asyncpg.Connection | None = None,
     ) -> str | None:
         """Atomically reserve content while it is being indexed."""
-        async with self.pool.acquire() as conn:
+        async with nullcontext(_connection) if _connection is not None else self.pool.acquire() as conn:
             async with conn.transaction(isolation="read_committed"):
                 await conn.execute(
                     "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
@@ -861,8 +863,9 @@ class PgDocumentRepository(DocumentRepository):
         partition: str,
         content_sha256: str,
         claim_token: str,
+        _connection: asyncpg.Connection | None = None,
     ) -> None:
-        async with self.pool.acquire() as conn:
+        async with nullcontext(_connection) if _connection is not None else self.pool.acquire() as conn:
             async with conn.transaction(isolation="read_committed"):
                 if claim_token.startswith(QUEUE_CONTENT_CLAIM_TOKEN_PREFIX):
                     # Wait for an uncertain COMMIT before undoing admission.

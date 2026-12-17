@@ -17,7 +17,6 @@ from core.utils.exceptions import (
     ConflictError,
     FileFenceUnavailableError,
     OpenRAGError,
-    ServiceUnavailableError,
     mark_indexing_worker_may_be_running,
 )
 from services.workers.file_operations import FileOperations
@@ -115,22 +114,30 @@ class QueueDispatcher(FileOperations):
     async def _admit(
         self, job: IndexationJob, digest: str | None, replace: bool, callback_token: str | None
     ) -> IndexationJob:
+        async with self._jobs.queue_admission(job.id) as connection:
+            return await self._admit_locked(job, digest, replace, callback_token, connection)
+
+    async def _admit_locked(
+        self, job: IndexationJob, digest: str | None, replace: bool, callback_token: str | None, connection: Any
+    ) -> IndexationJob:
         claim = None
         # A retry must let enqueue compare the original submission, without
         # acquiring a second claim or releasing the first caller's claim.
-        if digest and await self._jobs.get_job(job.id) is None:
+        if digest and await self._jobs.get_job(job.id, _connection=connection) is None:
             args = {
                 "file_id": job.file_id,
                 "partition": job.partition,
                 "content_sha256": digest,
                 "claim_token": f"{QUEUE_CONTENT_CLAIM_TOKEN_PREFIX}{job.id}",
             }
-            holder = await self._document_repo.claim_content_sha256(**args, replace=replace)
+            holder = await self._document_repo.claim_content_sha256(**args, replace=replace, _connection=connection)
             if holder is None:
                 claim = args
             elif holder != job.file_id or not replace:
                 if holder == job.file_id:
-                    fence = await self._fences.get_live(partition=job.partition, file_id=job.file_id)
+                    fence = await self._fences.get_live(
+                        partition=job.partition, file_id=job.file_id, _connection=connection
+                    )
                     if fence and fence.kind == FileFenceKind.INDEX and fence.holder_id != job.id:
                         raise indexing_in_progress(job.file_id, job.partition, fence.holder_id)
                 raise ConflictError(
@@ -146,11 +153,12 @@ class QueueDispatcher(FileOperations):
                 default_quota=self._settings.rdb.default_file_quota,
                 replace=replace,
                 callback_token=callback_token,
+                _connection=connection,
             )
         except BaseException:
             # The repository checks for a committed job under the enqueue lock.
             if claim:
-                await self._document_repo.release_content_sha256_claim(**claim)
+                await self._document_repo.release_content_sha256_claim(**claim, _connection=connection)
             raise
 
     async def delete_file(self, file_id: str, partition: str) -> None:
@@ -178,8 +186,10 @@ class QueueDispatcher(FileOperations):
                 while await self._jobs.has_running_file_job(partition, file_id):
                     await asyncio.sleep(0.1)
         except TimeoutError as exc:
-            raise ServiceUnavailableError(
-                "Indexing is still stopping. Please retry deletion.", code="INDEXING_STOP_TIMEOUT"
+            # Keep the existing lease when the request stops waiting. A
+            # competing metadata update must not start immediately.
+            raise FileFenceUnavailableError(
+                file_id, partition, message="Indexing is still stopping. Please retry deletion."
             ) from exc
         await self._delete_storage(file_id=file_id, partition=partition)
 

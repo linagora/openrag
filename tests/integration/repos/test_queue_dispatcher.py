@@ -130,6 +130,21 @@ async def test_identical_replacement_keeps_the_unfinished_job(queue, postgres_st
     assert await postgres_store.pool.fetchval("SELECT claim_token FROM file_content_claims") == "job:one"
 
 
+async def test_changed_replacement_inherits_a_running_jobs_claim(queue, postgres_store):
+    repo = postgres_store.job_repo
+    await submit(queue, digest="same", replace=True)
+    [running] = await repo.claim_jobs(lanes=["gpu-marker"], limit=1, owner="worker", lease_seconds=60)
+
+    await submit(queue, "changed", digest="same", replace=True, extra_metadata={"title": "Changed"})
+    assert await postgres_store.pool.fetchval("SELECT claim_token FROM file_content_claims") == "job:one"
+
+    await repo.cancel_job("one")
+    await repo.give_back_job(job_id="one", attempt=running.attempt, owner="worker")
+    assert await postgres_store.pool.fetchval("SELECT claim_token FROM file_content_claims") == "job:changed"
+    [replacement] = await repo.claim_jobs(lanes=["gpu-marker"], limit=1, owner="worker", lease_seconds=60)
+    assert replacement.id == "changed"
+
+
 async def test_job_service_reads_without_actor_and_scopes_users(queue, postgres_store):
     dispatcher, user, _ = queue
     await submit(queue)
@@ -452,19 +467,56 @@ async def test_delete_raises_when_own_fence_expired(queue, postgres_store, monke
     vectors.delete_by_filter.assert_not_awaited()
 
 
-async def test_identical_retries_share_claim_before_enqueue(queue, postgres_store, monkeypatch):
+async def test_identical_retries_serialize_claim_and_enqueue(queue, postgres_store, monkeypatch):
     repo = postgres_store.job_repo
     enqueue = repo.enqueue
-    ready = asyncio.Barrier(2)
+    entered, resume = asyncio.Event(), asyncio.Event()
 
-    async def synchronized(*args, **kwargs):
-        await asyncio.wait_for(ready.wait(), 3)
+    async def pause_first(*args, **kwargs):
+        if not entered.is_set():
+            entered.set()
+            await resume.wait()
         return await enqueue(*args, **kwargs)
 
-    monkeypatch.setattr(repo, "enqueue", synchronized)
-    results = await asyncio.gather(submit(queue, digest="same"), submit(queue, digest="same"))
-    assert results == ["one", "one"]
+    monkeypatch.setattr(repo, "enqueue", pause_first)
+    first = asyncio.create_task(submit(queue, digest="same"))
+    second = None
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        second = asyncio.create_task(submit(queue, digest="same"))
+        resume.set()
+        assert await asyncio.wait_for(asyncio.gather(first, second), 3) == ["one", "one"]
+    finally:
+        resume.set()
+        await asyncio.gather(first, *([second] if second is not None else []), return_exceptions=True)
     assert await postgres_store.pool.fetchval("SELECT count(*) FROM jobs") == 1
+
+
+async def test_rejected_retry_cannot_release_another_admissions_claim(queue, postgres_store, monkeypatch):
+    repo = postgres_store.job_repo
+    enqueue = repo.enqueue
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def pause_valid(job, **kwargs):
+        if job.object_key:
+            entered.set()
+            await resume.wait()
+        return await enqueue(job, **kwargs)
+
+    monkeypatch.setattr(repo, "enqueue", pause_valid)
+    valid = asyncio.create_task(submit(queue, digest="same"))
+    rejected = None
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        rejected = asyncio.create_task(submit(queue, digest="same", extra_metadata={"object_key": None}))
+        resume.set()
+        assert await asyncio.wait_for(valid, 3) == "one"
+        with pytest.raises(ValueError, match="object key"):
+            await asyncio.wait_for(rejected, 3)
+    finally:
+        resume.set()
+        await asyncio.gather(valid, *([rejected] if rejected is not None else []), return_exceptions=True)
+    assert await postgres_store.pool.fetchval("SELECT claim_token FROM file_content_claims") == "job:one"
 
 
 async def test_delete_timeout_does_not_remove_storage(queue, postgres_store):
@@ -476,8 +528,10 @@ async def test_delete_timeout_does_not_remove_storage(queue, postgres_store):
     dispatcher._timeout = 0.05
     with pytest.raises(ServiceUnavailableError) as raised:
         await dispatcher.delete_file("file", PARTITION)
-    assert raised.value.code == "INDEXING_STOP_TIMEOUT"
+    assert raised.value.code == "FILE_FENCE_UNAVAILABLE"
     vectors.delete_by_filter.assert_not_awaited()
+    fence = await postgres_store.file_fence_repo.get_live(partition=PARTITION, file_id="file")
+    assert fence is not None and fence.kind is FileFenceKind.DELETE
 
 
 async def test_metadata_patch_refuses_a_catalog_row_without_chunks(queue, postgres_store):
