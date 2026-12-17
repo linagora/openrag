@@ -504,6 +504,30 @@ async def test_caption_stage_keeps_other_captions_when_one_image_fails():
 
 
 @pytest.mark.asyncio
+async def test_caption_stage_keeps_the_parsers_caption_degradation_beside_its_own():
+    """Images the parser dropped (#1533) stay in the reason when captioning fails too."""
+
+    class OneFailingVLM(VLM):
+        async def caption_image(self, image_bytes: bytes, prompt: str | None = None) -> str:
+            if image_bytes == b"fail":
+                raise RuntimeError("caption failed")
+            return "caption"
+
+        async def caption_images_batch(self, images: list[bytes], prompt: str | None = None) -> list[str]:
+            return [await self.caption_image(image, prompt=prompt) for image in images]
+
+    images = [ImageBlock(image_bytes=b"ok", page_number=1), ImageBlock(image_bytes=b"fail", page_number=1)]
+    row = {
+        "processed_document": ProcessedDocument(document_id="doc-1", images=images),
+        "degraded_stages": {"caption": "2 image(s) not captioned"},
+    }
+
+    await caption_stage(row, OneFailingVLM())
+
+    assert row["degraded_stages"]["caption"].startswith("2 image(s) not captioned; 1/2 image(s) failed captioning")
+
+
+@pytest.mark.asyncio
 async def test_caption_stage_encodes_deferred_images_off_the_event_loop(monkeypatch):
     """Encoding a figure-heavy PDF must not starve other coroutines (worker
     lease renewals) running on the same loop."""

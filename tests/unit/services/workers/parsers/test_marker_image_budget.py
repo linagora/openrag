@@ -6,10 +6,12 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
+from core.models.document import Document, DocumentType
 from loguru import logger
 from services.workers.parsers import marker_runtime, marker_workers
 from services.workers.parsers.marker_engine import MarkerBackend
 from services.workers.parsers.pdf_engine import LocalPdfEngine
+from services.workers.stages.parse import parse_stage
 
 MiB = 1024 * 1024
 
@@ -178,3 +180,54 @@ async def test_the_pool_budgets_a_pdf_of_one_range(monkeypatch):
 
     assert images == {}
     assert markdown == _chunk(0, 1)[0]
+
+
+# ----- the loader -----
+
+
+def _loader(converted: tuple[str, dict]):
+    loader = marker_workers.MarkerLoader.__new__(marker_workers.MarkerLoader)
+    loader.config = SimpleNamespace(loader=SimpleNamespace(marker_max_image_mb_per_document=1))
+
+    async def dispatch(path, *, extract_images=True):
+        return converted
+
+    loader._dispatch = dispatch
+    return loader
+
+
+def _document() -> Document:
+    return Document(id="d", filename="f.pdf", content_type=DocumentType.PDF, raw_bytes=b"%PDF")
+
+
+async def test_the_loader_takes_dropped_image_refs_out_and_marks_caption_degraded():
+    kept_key, dropped_key = "_page_0_Picture_0.jpeg", "_page_1_Figure_2.jpeg"
+    markdown = f"[PAGE_SEP]one ![]({kept_key}){{1}}[PAGE_SEP]two ![]({dropped_key}) end{{2}}[PAGE_SEP]"
+
+    parsed = await _loader((markdown, {kept_key: b"png"})).parse(_document())
+
+    assert [block.text for block in parsed.text_blocks] == [f"one ![]({kept_key})", "two  end"]
+    assert [image.metadata["marker_key"] for image in parsed.images] == [kept_key]
+    assert parsed.degraded_stages == {
+        "caption": "1 image(s) not captioned: over MARKER_MAX_IMAGE_MB_PER_DOCUMENT=1 MiB"
+    }
+
+
+async def test_the_loader_marks_nothing_when_every_image_came_back():
+    key = "_page_0_Picture_0.jpeg"
+
+    parsed = await _loader((f"[PAGE_SEP]one ![]({key}){{1}}[PAGE_SEP]", {key: b"png"})).parse(_document())
+
+    assert parsed.text_blocks[0].text == f"one ![]({key})"
+    assert parsed.degraded_stages == {}
+
+
+async def test_parse_records_the_parsers_caption_degradation_on_the_row():
+    markdown = "[PAGE_SEP]two ![](_page_1_Figure_2.jpeg){2}[PAGE_SEP]"
+    row = {"document": _document()}
+
+    await parse_stage(row, _loader((markdown, {})))
+
+    assert row["degraded_stages"] == {
+        "caption": "1 image(s) not captioned: over MARKER_MAX_IMAGE_MB_PER_DOCUMENT=1 MiB"
+    }

@@ -493,6 +493,8 @@ class MarkerPool:
 
 
 _MARKER_KEY_PAGE_RE = re.compile(r"_page_(\d+)_")
+#: A ref Marker writes for an image it extracted: ``![](_page_{N}_{block}.{ext})``.
+_MARKER_IMAGE_REF_RE = re.compile(r"!\[\]\((_page_\d+_[^)\s]+)\)")
 
 
 def _marker_key_to_page(key: str) -> int | None:
@@ -604,21 +606,30 @@ class MarkerLoader(BasePooledParser):
 
         # Splitting the markdown of a long PDF runs off the loop, which also
         # renews the leases of every other file on this worker.
-        pages, image_blocks = await asyncio.to_thread(self._postprocess, markdown, images)
+        pages, image_blocks, dropped = await asyncio.to_thread(self._postprocess, markdown, images)
         text_blocks = [TextBlock(text=text, page_number=page) for page, text in pages]
 
+        degraded_stages = {}
+        if dropped:
+            limit_mb = self.config.loader.marker_max_image_mb_per_document
+            degraded_stages["caption"] = (
+                f"{dropped} image(s) not captioned: over MARKER_MAX_IMAGE_MB_PER_DOCUMENT={limit_mb} MiB"
+            )
         return ProcessedDocument(
             document_id=document.id,
             text_blocks=text_blocks,
             images=image_blocks,
             metadata=dict(document.metadata),
             page_count=pages[-1][0] if pages else 0,
+            degraded_stages=degraded_stages,
         )
 
     # ----- helpers -----
 
-    def _postprocess(self, markdown: str, images: dict) -> tuple[list[tuple[int, str]], list[ImageBlock]]:
-        return self._split_pages(markdown), self._build_image_blocks(images)
+    def _postprocess(self, markdown: str, images: dict) -> tuple[list[tuple[int, str]], list[ImageBlock], int]:
+        """The pages, the image blocks, and how many images the conversion dropped."""
+        markdown, dropped = self._drop_missing_image_refs(markdown, images)
+        return self._split_pages(markdown), self._build_image_blocks(images), dropped
 
     async def _convert_pdf(self, file_path: PooledFile | str, *, extract_images: bool = True):
         try:
@@ -655,6 +666,25 @@ class MarkerLoader(BasePooledParser):
         except Exception:
             logger.exception("Error in MarkerLoader.parse", path=file_path)
             raise
+
+    @staticmethod
+    def _drop_missing_image_refs(markdown: str, images: dict) -> tuple[str, int]:
+        """The markdown without the refs of images the conversion dropped, and how many (#1533).
+
+        Marker writes a ref for each image it sends back, so a ref with no image
+        is one ``ImageBudget`` dropped. Left in, it would be chunked and embedded
+        as if it were text, and no caption would ever replace it.
+        """
+        dropped = 0
+
+        def replace(match: re.Match) -> str:
+            nonlocal dropped
+            if match.group(1) in images:
+                return match.group(0)
+            dropped += 1
+            return ""
+
+        return _MARKER_IMAGE_REF_RE.sub(replace, markdown), dropped
 
     @staticmethod
     def _build_image_blocks(images: dict) -> list[ImageBlock]:
