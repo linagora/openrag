@@ -132,7 +132,10 @@ def test_a_full_lease_without_a_renewal_fences_the_worker_once() -> None:
     heartbeat.stop()
 
     assert fenced == [90]  # a full lease after the start, the last time it held a lease
-    assert renewed == [([("job-1", 1)], {"job-1": False})]
+    # repo.done only says the last scripted reply was taken; the heartbeat may run
+    # one more round (its fake answers {}) before stop() lands, so assert the
+    # scripted renewal, not the exact list.
+    assert renewed[0] == ([("job-1", 1)], {"job-1": False})
 
 
 def test_failures_shorter_than_a_lease_do_not_fence() -> None:
@@ -1076,6 +1079,31 @@ async def test_a_drain_stops_a_report_that_outlasts_its_finish_window(monkeypatc
     await asyncio.wait_for(worker._drain(), timeout=2)
 
     assert run.stopped_by == "shutdown" and run.task.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_a_drain_abandons_a_stopped_run_whose_database_call_never_returns(monkeypatch) -> None:
+    """The drain's last wait is bounded too: a stopped run stuck on a database call (asyncpg's pool release waits
+    for the server's answer to its cancellation, which may never come) is abandoned so `run()` returns, the
+    bounded teardown runs, and the stop budget holds (#1614 review). Its lease expires and the sweeper reclaims."""
+    import services.workers.indexing_worker as indexing_worker
+
+    monkeypatch.setattr(indexing_worker, "DRAIN_ABANDON_TIMEOUT_SECONDS", 0.05)
+    worker = _queue_worker(shutdown_grace_seconds=0.01)
+    run = _register(worker, _run_of())
+
+    async def stuck_on_the_database() -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await asyncio.Event().wait()  # the server never answers the cancellation
+            raise
+
+    run.task = asyncio.create_task(stuck_on_the_database())
+
+    await asyncio.wait_for(worker._drain(), timeout=2)
+
+    assert run.stopped_by == "shutdown"
 
 
 @pytest.mark.asyncio

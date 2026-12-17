@@ -20,7 +20,12 @@ from core.observability.file_fence_metrics import record_file_fence_renewal_fail
 from core.observability.ray_metrics import initialize_stage_writer_counters
 from core.ports.task_state import TaskRef, TaskStatePort
 from core.utils.error_summary import failure_reason_from_exception
-from core.utils.exceptions import CatalogWriteNotStartedError, FileFenceLostError, NoIndexableContentError
+from core.utils.exceptions import (
+    CatalogWriteNotStartedError,
+    EmbedderChangedDuringIndexingError,
+    FileFenceLostError,
+    NoIndexableContentError,
+)
 from core.utils.failure_kind import classify_failure
 from core.utils.logging import get_logger
 from services.workers.failure_reporting import log_interrupted_failure, log_task_failure
@@ -373,7 +378,7 @@ class IndexerWorker:
                     wrote_catalog = await (
                         write if on_catalog_write is None else _catalog_write_outliving_a_stop(write, on_catalog_write)
                     )
-                except (FileFenceLostError, CatalogWriteNotStartedError):
+                except (FileFenceLostError, CatalogWriteNotStartedError, EmbedderChangedDuringIndexingError):
                     # Refused, or never begun (no connection, no transaction): nothing
                     # was written, so this run's chunks aren't the file's.
                     if on_catalog_write is not None:
@@ -607,9 +612,9 @@ async def _catalog_write_outliving_a_stop(
             on_catalog_write(None)
         elif task.cancelled():
             on_catalog_write(None)
-        elif isinstance(task.exception(), (FileFenceLostError, CatalogWriteNotStartedError)) or (
-            task.exception() is None and not task.result()
-        ):
+        elif isinstance(
+            task.exception(), (FileFenceLostError, CatalogWriteNotStartedError, EmbedderChangedDuringIndexingError)
+        ) or (task.exception() is None and not task.result()):
             on_catalog_write(False)
         elif task.exception() is not None:
             # Lost the connection, say, possibly after the commit.

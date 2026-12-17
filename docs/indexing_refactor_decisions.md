@@ -111,17 +111,20 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Rejected:** `UPDATE … RETURNING`, which changes that return type for no gain under Postgres fences.
 - **Impact:** under Ray fences nothing is deleted (D11), so the leak two concurrent replaces could cause there never happens. A delete checks references first, so it never takes an original a row references at that moment; a copy still running is the exception (D12).
 
-## D9. The last job using an upload deletes it when it settles, unless a row references it
+## D9. A settled upload's key prefix says whether it is deleted: `uploads/` always, `originals/` on failure without a row, `legacy/` per the setting
 
 **#1428**, `indexer_pool` (#1472). Status: taken.
 
-- **Decision:** at settle, with `SAVE_UPLOADED_FILES=true` and an unsuccessful task, the pool deletes the upload and its `.md` unless a catalog row references it.
+- **Decision:** at settle the worker reads the upload's key, not its own `SAVE_UPLOADED_FILES` (a worker reused by name keeps the value it was created with, and a `helm upgrade` doesn't restart it), and applies the rule the prefix carries:
+  - an `uploads/` key is deleted, whatever the outcome;
+  - an `originals/` key is kept after a successful job; after a failed one it is deleted only when no catalog row references it — the job may have written its row before it failed;
+  - a `legacy/` upload, stored before a key said which, follows `SAVE_UPLOADED_FILES`.
 - **Why:**
   - pre-flight failures and a lost worker lease never enter `process_file`'s failure path;
   - a job that fails after its catalog commit leaves an indexed file, whose original must stay;
   - no row references a failed upload, so deleting it after the fence is released is safe.
 - **Rejected:** deleting it in `process_file`'s failure path, which misses those failures.
-- **Impact:** a task cancelled while still queued never reaches the pool, so its upload stays until the orphan script removes it.
+- **Impact:** a task cancelled while still queued never reaches the pool. With `FILE_FENCES=postgres` (the v2.4.0 default), the queue records its staged upload in `queue_superseded_uploads` and the API's superseded-upload cleanup watcher deletes it (D20, #1640); without that watcher, it stays until the orphan script removes it.
 
 ## D10. Originals are deleted only under `data_dir`, after a reference check
 
@@ -363,7 +366,7 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 
 **#1431**, the path of `QueueWorker._run_attempt` for an attempt that finds its job's earlier commit (#1614 and its review). Status: taken.
 
-- **Decision:** an attempt that finds `files.indexed_by_job` naming its job (an earlier attempt committed, then stopped before settling: its worker died or lost its lease, or a shutdown gave the job back) first renews its lease, and stops there if it no longer holds the job. Otherwise it redoes the workspace attachment, for a new file sent with workspace ids (a replace has none to redo), and settles `COMPLETED` with the degraded stages that commit recorded on the job (#1613), without parsing the file again. It doesn't redo the rest of what follows a commit: writing the topic tags, for any file, and for a replace removing the replaced chunks and deleting the replaced original.
+- **Decision:** an attempt that finds `files.indexed_by_job` naming its job (an earlier attempt committed, then stopped before settling: its worker died or lost its lease, or a shutdown gave the job back) first renews its lease, and stops there if it no longer holds the job. Otherwise it redoes the workspace attachment, for a new file sent with workspace ids (a replace has none to redo), and settles `COMPLETED` with the degraded stages that commit recorded on the job (#1613), without parsing the file again — except when a delete holds the file's fence: the settle then ends the job `CANCELLED` with reason `deleted` instead (D20), the expected result of a delete racing the recovery, to be told apart from a failed one. It doesn't redo the rest of what follows a commit: writing the topic tags, for any file, and for a replace removing the replaced chunks and deleting the replaced original.
 - **Why:** each needs what the dead run held in memory: the replaced chunks' ids, the old original's key, the new topic tags. Finding the old chunks again takes a filter on the file's chunks not tagged with this job; the original and the tags would have to be recorded at the commit.
 - **Left for later:** the old chunks go with the orphan sweep, still to come, which removes the chunks a settled replace should have removed; the old original, which no row references any more, with `scripts/find_orphan_originals.py`. The topic tags stay as they were until the file is indexed again: a replace keeps its old ones, a new file has none. Nothing is planned for them yet.
 - **Impact:** only an attempt stopped between its commit and its settle: its worker died or lost its lease, or a shutdown gave the job back. A replace then has, until the orphan sweep runs, its old chunks returned by a search next to its new ones, and keeps its old topic tags; a new file is searchable but has no topic tags.

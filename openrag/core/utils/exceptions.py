@@ -353,6 +353,19 @@ class ServiceUnavailableError(OpenRAGError):
         super().__init__(message, code=code, status_code=status_code, **kwargs)
 
 
+class EmbedderChangedDuringIndexingError(ConflictError):
+    """A catalog write refused because the partition's embedder changed while the file indexed (#958).
+
+    Raised inside the write's transaction, before any insert: nothing was
+    written, so the caller's failure path removes the vectors it stored, as it
+    does for a lost file fence. A plain ``ConflictError`` with the same code
+    would land in the unknown-outcome branch and keep them.
+    """
+
+    def __init__(self, message: str, **kwargs):
+        super().__init__(message, code="EMBEDDER_CHANGED_DURING_INDEXING", **kwargs)
+
+
 class CatalogWriteNotStartedError(ServiceUnavailableError):
     """A catalog write that failed before its transaction began: no connection, or no BEGIN.
 

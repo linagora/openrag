@@ -39,7 +39,7 @@ from core.ports.document_repo import ContentClaimLease, DocumentRepository, Inde
 from core.utils.consts import is_reserved_partition_name
 from core.utils.exceptions import (
     CatalogWriteNotStartedError,
-    ConflictError,
+    EmbedderChangedDuringIndexingError,
     FileFenceLostError,
     OpenRAGError,
     ValidationError,
@@ -281,11 +281,10 @@ async def _refuse_if_embedder_changed(
     current = embedder_fingerprint(endpoint["endpoint"], endpoint["model_name"], endpoint["extra"])
     changed = [key for key, value in current.items() if fingerprint.get(key) != value]
     if changed:
-        raise ConflictError(
+        raise EmbedderChangedDuringIndexingError(
             f"Embedder '{endpoint['name']}' of partition '{partition}' changed ({', '.join(changed)}) while "
             "this file was being indexed, so its vectors came from the previous configuration and were not "
-            "kept. Index the file again.",
-            code="EMBEDDER_CHANGED_DURING_INDEXING",
+            "kept. Index the file again."
         )
 
 

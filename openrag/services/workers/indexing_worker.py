@@ -79,6 +79,14 @@ LOST_CHECK_TIMEOUT_SECONDS = 10.0
 #: On shutdown, how long the stage writer may take to write the stage history
 #: the runs left buffered, before the catalog pool closes.
 STAGE_WRITER_CLOSE_TIMEOUT_SECONDS = 10.0
+#: The drain's last wait for the stopped runs to unwind. A run stuck on a
+#: database call may never unwind (asyncpg's pool release waits for the
+#: server's answer to its cancellation): past this bound it is abandoned, so
+#: the worker's bounded teardown still runs. Its lease expires unreleased and
+#: the sweeper reclaims the job, as when the entrypoint hard-exits.
+DRAIN_ABANDON_TIMEOUT_SECONDS = (
+    CLEANUP_TIMEOUT_SECONDS + GIVE_BACK_TIMEOUT_SECONDS + CALLBACK_TIMEOUT_SECONDS + SETTLE_UPLOAD_TIMEOUT_SECONDS
+)
 
 #: Opens a job repository on a connection of the caller's thread's event loop,
 #: and returns it with the coroutine that closes it.
@@ -464,7 +472,12 @@ class QueueWorker:
                     logger.bind(task_id=run.job.id).warning("A job's report outlasted the shutdown; stopping it")
                     self._stop_run(run, "shutdown")
         if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
+            _, stuck = await asyncio.wait(pending, timeout=DRAIN_ABANDON_TIMEOUT_SECONDS)
+            for task in stuck:
+                logger.bind(task_id=task.get_name()).warning(
+                    "A stopped job's unwind outlasted the drain; abandoning it, its lease expires"
+                )
+                self._abandon(task)
 
     async def _close_stage_writer(self) -> None:
         """Write the stage history the runs left buffered, before the catalog pool closes.

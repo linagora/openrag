@@ -182,6 +182,10 @@ class FakeDocumentRepo:
         self.recorded: dict[tuple[str, str], Any] = {}
 
     async def catalog_write_landed(self, partition, file_id, holder_id, indexed_at):
+        # The Postgres contract: without a holder or a stamp the read can't prove
+        # the write, so it answers None ("cleanup cannot be proven safe").
+        if holder_id is None or indexed_at is None:
+            return None
         return (partition, file_id) in self.recorded and self.recorded[partition, file_id] == indexed_at
 
     async def add_file_to_partition(self, **kwargs: Any) -> bool:
@@ -1886,6 +1890,49 @@ async def test_process_file_drops_vectors_the_catalog_refuses_as_stale(tmp_path:
 
 
 @pytest.mark.asyncio
+async def test_process_file_drops_vectors_the_catalog_refuses_as_stale_without_a_fence_holder(tmp_path: Path) -> None:
+    """The same refusal on the Ray path, where there is no fence holder: the real
+    ``catalog_write_landed`` then answers ``None`` ("cannot prove the write"), which
+    must not turn a definite refusal into an unknown outcome that keeps the chunks
+    (#1614 review)."""
+    from core.utils.exceptions import ConflictError, EmbedderChangedDuringIndexingError
+
+    path = tmp_path / "doc.txt"
+    path.write_bytes(b"content")
+
+    class StoredPipeline:
+        async def run(self, row: dict[str, Any]) -> dict[str, Any]:
+            row["stored_count"] = 1
+            row["stage"] = "stored"
+            row["embedder_fingerprint"] = {"model_name": "jina-v3"}
+            return row
+
+    class EditedEmbedderRepo:
+        async def add_file_to_partition(self, **kwargs: Any) -> bool:
+            raise EmbedderChangedDuringIndexingError("changed")
+
+        async def catalog_write_landed(self, partition, file_id, holder_id, indexed_at):
+            # The Postgres contract: no holder means "cleanup cannot be proven safe".
+            return None if holder_id is None else False
+
+    tsm = _fake_tsm()
+    vector_store = FakeVectorStore()
+    worker = IndexerWorker(
+        pipeline=StoredPipeline(),
+        task_state=RayTaskState(tsm),
+        document_repo=EditedEmbedderRepo(),
+        vector_store=vector_store,
+        collection="vdb",
+    )
+
+    with pytest.raises(ConflictError):
+        await worker.process_file(task_id="t-stale", path=str(path), metadata={"file_id": "f1"}, partition="p")
+
+    assert vector_store.deleted_filters == [{"partition": "p", "file_id": "f1", "_openrag_indexing_task_id": "t-stale"}]
+    tsm.set_failed_if_not_cancelled.remote.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_process_file_cleans_task_marked_vectors_when_store_stage_fails(tmp_path: Path) -> None:
     path = tmp_path / "doc.txt"
     path.write_bytes(b"content")
@@ -3442,7 +3489,13 @@ async def test_a_ray_tasks_catalog_write_that_raises_keeps_its_chunks_when_the_r
 
     attach = AsyncMock()
     run = worker.process_file(
-        task_id="t-1", path=_queue_file(tmp_path), metadata={"file_id": "f1"}, partition="p", before_success=attach
+        task_id="t-1",
+        path=_queue_file(tmp_path),
+        metadata={"file_id": "f1"},
+        partition="p",
+        before_success=attach,
+        # The read-back needs the file's fence, as the Postgres contract requires a holder to prove the write.
+        fence_holder_id="t-1",
     )
     if landed == "committed":
         await run
@@ -3453,6 +3506,25 @@ async def test_a_ray_tasks_catalog_write_that_raises_keeps_its_chunks_when_the_r
         attach.assert_not_awaited()
 
     assert bool(pipeline.vector_store.deleted_filters) is cleaned
+
+
+@pytest.mark.asyncio
+async def test_a_ray_tasks_unprovable_catalog_read_keeps_its_chunks(tmp_path, callbacks) -> None:
+    """Without a fence holder (or a stamp), the read-back can't prove the write either way: the Postgres contract
+    answers None, and the chunks stay rather than risk removing an indexed file's."""
+    docs = FakeDocumentRepo()
+
+    async def lost(**kwargs: Any) -> bool:
+        raise ConnectionResetError("connection lost on release")
+
+    docs.add_file_to_partition = lost
+    pipeline = _indexing_pipeline()
+    worker = IndexerWorker(pipeline=pipeline, task_state=RayTaskState(_fake_tsm()), document_repo=docs)
+
+    with pytest.raises(ConnectionResetError):
+        await worker.process_file(task_id="t-1", path=_queue_file(tmp_path), metadata={"file_id": "f1"}, partition="p")
+
+    assert not pipeline.vector_store.deleted_filters
 
 
 @pytest.mark.asyncio
@@ -3481,7 +3553,14 @@ async def test_a_catalog_write_that_raises_after_a_possible_commit_keeps_a_queue
         run = _run_queue_attempt(worker, tmp_path, on_catalog_write=announced.append)
     else:
         worker = IndexerWorker(pipeline=pipeline, task_state=RayTaskState(_fake_tsm()), document_repo=docs)
-        run = worker.process_file(task_id="t-1", path=_queue_file(tmp_path), metadata={"file_id": "f1"}, partition="p")
+        run = worker.process_file(
+            task_id="t-1",
+            path=_queue_file(tmp_path),
+            metadata={"file_id": "f1"},
+            partition="p",
+            # A Ray task that holds the file's fence: the read-back can prove the write.
+            fence_holder_id="t-1",
+        )
 
     with pytest.raises(ConnectionResetError):
         await run
