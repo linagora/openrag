@@ -69,7 +69,7 @@ FINISH_TIMEOUT_SECONDS = 30.0
 #: How long a settled job's callback may take, its token's clearing included,
 #: before its upload is settled anyway. Within ``FINISH_TIMEOUT_SECONDS``.
 CALLBACK_TIMEOUT_SECONDS = 15.0
-#: How long a settled job's upload settlement may take (a pool connection,
+#: How long the run waits for settlement (a pool connection,
 #: then the object store): a run the drain already stopped can't be stopped
 #: again, so an unbounded one would keep the worker from exiting.
 SETTLE_UPLOAD_TIMEOUT_SECONDS = 15.0

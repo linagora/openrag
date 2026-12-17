@@ -372,7 +372,9 @@ class JobRepository(ABC):
         replacement admitted with it): that job reads it, and the last one
         using it deletes it. Holds the key's lock, which an enqueue of the key
         takes too, so no job can adopt the key between the check and the
-        deletion done inside the context. ``True`` with no key.
+        deletion done inside the context. The worker deadline limits the
+        caller's wait. A filesystem delete still draining after cancellation
+        keeps the lock and connection until it exits. ``True`` with no key.
         """
 
     @abstractmethod

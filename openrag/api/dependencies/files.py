@@ -95,7 +95,7 @@ async def store_upload(
 
     With ``keep_original`` (``SAVE_UPLOADED_FILES``) the key is
     ``originals/{partition}/{file_id}/{upload_id}{suffix}``, otherwise
-    ``uploads/{upload_id}{suffix}``, deleted once its job settles. A fresh
+    ``uploads/{upload_id}{suffix}``, deleted once the last job using it settles. A fresh
     upload id per call means a replace never overwrites the object a running
     job reads. The suffix is the one the file is parsed as (``report`` sent as
     ``application/pdf`` is stored as ``….pdf``), so a path-based parser opens

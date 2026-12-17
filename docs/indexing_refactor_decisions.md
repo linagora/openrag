@@ -111,7 +111,7 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Rejected:** `UPDATE … RETURNING`, which changes that return type for no gain under Postgres fences.
 - **Impact:** under Ray fences nothing is deleted (D11), so the leak two concurrent replaces could cause there never happens. A delete checks references first, so it never takes an original a row references at that moment; a copy still running is the exception (D12).
 
-## D9. A failed job's upload is deleted where the job settles, unless a row references it
+## D9. The last job using an upload deletes it when it settles, unless a row references it
 
 **#1428**, `indexer_pool` (#1472). Status: taken.
 
