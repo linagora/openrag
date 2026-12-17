@@ -99,6 +99,53 @@ async def test_workspace_catalogue_keeps_successful_partitions_when_another_fail
     assert loaded_partitions == 1
 
 
+@pytest.mark.parametrize("profile", ["openrag-all", "openrag-API Vehicules"])
+@pytest.mark.asyncio
+async def test_workspace_catalogue_skips_partitions_the_api_cannot_name(monkeypatch, profile):
+    # Legacy partitions named before the identifier allowlist (spaces, "!",
+    # accents) are listed for chat, but /partition/{name}/workspaces rejects
+    # them with a 400: they hold no workspace and are not a load failure.
+    module = _load_app_front(monkeypatch, module_name="app_front_workspace_catalogue_legacy_name_test")
+    monkeypatch.setattr(
+        module,
+        "_load_openrag_model_ids",
+        lambda *_args: _resolved(
+            [
+                "openrag-all",
+                "openrag-finance",
+                "openrag-API Vehicules",
+                "openrag-Bienvenue !",
+                "openrag-Fonctionnalités",
+            ]
+        ),
+    )
+    monkeypatch.setattr(module, "get_headers", lambda _api_key: {})
+    monkeypatch.setattr(module, "t", lambda key: key)
+    requested: list[str] = []
+
+    class Client:
+        async def get(self, url: str, **_kwargs):
+            requested.append(url)
+            if "/finance/" in url:
+                return httpx.Response(
+                    200,
+                    request=httpx.Request("GET", url),
+                    json={"workspaces": [{"workspace_id": "budget"}]},
+                )
+            return httpx.Response(400, request=httpx.Request("GET", url))
+
+    items, failed_partitions, loaded_partitions = await module._load_workspace_setting_items(Client(), "token", profile)
+
+    assert failed_partitions == []
+    assert all("/finance/" in url for url in requested)
+    if profile == "openrag-all":
+        assert loaded_partitions == 1
+        assert '["finance","budget"]' in items.values()
+    else:
+        assert loaded_partitions == 0
+        assert list(items.values()) == [module.WORKSPACE_NONE_VALUE]
+
+
 @pytest.mark.asyncio
 async def test_workspace_catalogue_order_is_deterministic_for_casefold_ties(monkeypatch):
     module = _load_app_front(monkeypatch, module_name="app_front_workspace_catalogue_order_test")

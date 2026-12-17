@@ -21,6 +21,7 @@ from urllib.parse import ParseResult, urlparse
 import httpx
 from core.config import load_config
 from core.utils.consts import UPLOAD_METADATA_SERVER_KEYS
+from core.utils.failure_kind import Failure
 from core.utils.logging import get_logger
 from core.utils.url_safety import is_safe_url
 
@@ -63,11 +64,15 @@ async def send_indexing_callback(
     status: str,
     metadata: dict[str, Any] | None = None,
     callback_token: str | None = None,
+    failure: Failure | None = None,
 ) -> None:
     """POST the indexing outcome to *callback_url*.
 
     Body: ``{"partition", "file_id", "status": "success"|"error",
-    "metadata": <upload metadata minus UPLOAD_METADATA_SERVER_KEYS>}``.
+    "metadata": <upload metadata minus UPLOAD_METADATA_SERVER_KEYS>}``, and
+    with ``"error"`` and a *failure*, its ``error_code`` and ``retryable``
+    (#1536, IDX_03B_SPEC "Error codes and the callback"): what failed, and
+    whether the same request, sent again later unchanged, can succeed.
 
     *callback_token* is sent as ``Authorization: Bearer <token>``. No-op when
     *callback_url* is ``None``. Any network or HTTP error is logged and
@@ -114,6 +119,9 @@ async def send_indexing_callback(
         "status": status,
         "metadata": echoed_metadata,
     }
+    if status == "error" and failure is not None:
+        payload["error_code"] = failure.error_code
+        payload["retryable"] = failure.retryable
 
     # Header only — a query-string token would land in the target's access logs.
     headers = {"Authorization": f"Bearer {callback_token}"} if callback_token else {}

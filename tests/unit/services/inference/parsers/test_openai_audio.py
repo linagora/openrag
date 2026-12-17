@@ -141,6 +141,68 @@ class TestParse:
         mock_openai_client.audio.transcriptions.create.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("raised", "code"),
+        [
+            ("connection", "dependency_unavailable"),
+            ("timeout", "dependency_unavailable"),
+            (503, "dependency_unavailable"),
+            (400, "unexpected"),
+        ],
+    )
+    async def test_sdk_transport_errors_are_translated(self, mock_openai_client, raised, code):
+        """The adapter audit (#1574): an STT server that is down or busy is an outage, not the file's fault."""
+        import httpx
+        import openai
+        from core.utils.exceptions import InferenceError
+        from core.utils.failure_kind import classify_failure
+
+        request = httpx.Request("POST", "http://stt/v1/audio/transcriptions")
+        errors = {
+            "connection": openai.APIConnectionError(request=request),
+            "timeout": openai.APITimeoutError(request=request),
+        }
+        error = errors.get(raised) or openai.APIStatusError(
+            "busy", response=httpx.Response(raised, request=request), body=None
+        )
+        mock_openai_client.audio.transcriptions.create.side_effect = error
+
+        with pytest.raises(InferenceError) as caught:
+            await _client(mock_openai_client).parse(_audio_doc())
+
+        assert caught.value.__cause__ is error
+        assert classify_failure(caught.value).error_code == code
+        from core.utils.exceptions import InferenceConnectionError, InferenceTimeoutError
+
+        expected = {"connection": InferenceConnectionError, "timeout": InferenceTimeoutError}.get(raised)
+        if expected is not None:
+            # A timeout is its own class, not the connection error it subclasses in the SDK.
+            assert type(caught.value) is expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cause", ["unsupported_protocol", "local_protocol"])
+    async def test_a_request_that_cannot_be_sent_is_not_an_outage(self, mock_openai_client, cause):
+        """Review of #1574: an ``ftp://`` endpoint is a configuration to fix, not a server to wait for."""
+        import httpx
+        import openai
+        from core.utils.failure_kind import classify_failure
+
+        request = httpx.Request("POST", "http://stt/v1/audio/transcriptions")
+        causes = {
+            "unsupported_protocol": httpx.UnsupportedProtocol("Request URL has an unsupported protocol 'ftp://'."),
+            "local_protocol": httpx.LocalProtocolError("Illegal header value"),
+        }
+        error = openai.APIConnectionError(request=request)
+        error.__cause__ = causes[cause]
+        mock_openai_client.audio.transcriptions.create.side_effect = error
+
+        with pytest.raises(openai.APIConnectionError) as caught:
+            await _client(mock_openai_client).parse(_audio_doc())
+
+        assert caught.value is error
+        assert classify_failure(caught.value).error_code == "unexpected"
+
+    @pytest.mark.asyncio
     async def test_returns_text_block_on_success(self, mock_openai_client):
         mock_openai_client.audio.transcriptions.create.return_value = MagicMock(text=" hello world ")
         result = await _client(mock_openai_client).parse(_audio_doc())
@@ -1062,3 +1124,41 @@ def test_supported_types(mock_openai_client):
     types_ = _client(mock_openai_client).supported_types()
     assert DocumentType.AUDIO.value in types_
     assert DocumentType.VIDEO.value in types_
+
+
+@pytest.mark.asyncio
+async def test_language_detection_reads_the_upload_by_its_key_even_when_it_is_converted(
+    mock_openai_client, tmp_path, monkeypatch
+):
+    """A format sent converted (``.wma`` → WAV) is detected from the upload itself.
+
+    Only the upload's own copy carries its key: the converted WAV exists on this
+    node alone, and a Whisper actor on another one would fall back to its default
+    language.
+    """
+    from core.models.document import PooledFile
+
+    mock_openai_client.audio.transcriptions.create.return_value = MagicMock(text="bonjour")
+    upload = tmp_path / "talk.wma"
+    upload.write_bytes(b"wma-bytes")
+    document = Document(
+        filename="talk.wma",
+        content_type=DocumentType.AUDIO,
+        raw_bytes=b"wma-bytes",
+        source_path=str(upload),
+        object_key="originals/p/f/u.wma",
+    )
+    detector = AsyncMock(return_value="fr")
+    client = _client(mock_openai_client, language_detector=detector)
+
+    async def converted(input_path):
+        wav = tmp_path / "talk.wav"
+        wav.write_bytes(b"wav")
+        return wav, True
+
+    monkeypatch.setattr(client, "_prepare_upload", converted)
+
+    await client.parse(document)
+
+    detector.assert_awaited_once_with(PooledFile(str(upload), "originals/p/f/u.wma"))
+    assert mock_openai_client.audio.transcriptions.create.await_args.kwargs["language"] == "fr"

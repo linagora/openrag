@@ -31,7 +31,10 @@ from typing import TYPE_CHECKING
 
 from core.models.workspace import Workspace
 from core.ports.workspace_repo import WorkspaceRepository
+from core.utils.exceptions import PostgresUnavailableError
+from services.persistence.errors import session_closed, translates_postgres_errors
 from services.persistence.file_count import decrement_file_counts
+from services.persistence.queue_cancel import cancel_queue_jobs_on, lock_delete_users_on, lock_file_for_delete_on
 
 CLEANUP_NONE = "NONE"
 CLEANUP_CLAIMED = "CLAIMED"
@@ -43,6 +46,7 @@ if TYPE_CHECKING:
     import asyncpg
 
 
+@translates_postgres_errors
 class PgWorkspaceRepository(WorkspaceRepository):
     """asyncpg-backed implementation of :class:`WorkspaceRepository`."""
 
@@ -71,12 +75,17 @@ class PgWorkspaceRepository(WorkspaceRepository):
                 owned._cleanup_target = None
                 # A disconnected owner cannot mutate state through a new
                 # connection. PostgreSQL releases its lock on disconnect.
-                if not conn.is_closed():
+                if not session_closed(conn):
                     await conn.execute("SELECT pg_advisory_unlock(hashtextextended($1, 0))", key)
 
     def _owned_connection(self, file_id: str, partition: str):
         if self._cleanup_conn is None or self._cleanup_target != (file_id, partition):
             raise RuntimeError("Cleanup requires an active owning session")
+        if session_closed(self._cleanup_conn):
+            # Lost while the cleanup waited on the vector store: asyncpg then
+            # raises a bare InterfaceError("connection is closed"), with no
+            # connection error behind it to translate.
+            raise PostgresUnavailableError("Postgres is unavailable (the cleanup session's connection is closed)")
         return self._cleanup_conn
 
     @property
@@ -367,9 +376,23 @@ class PgWorkspaceRepository(WorkspaceRepository):
         return missing
 
     async def finalize_claimed_file_cleanup(self, file_id: str, partition: str) -> bool:
-        """Delete one claimed orphan and account for its uploader quota."""
+        """Delete one claimed orphan and account for its uploader quota.
+
+        Cancels the file's queue jobs in the same transaction (#1604), and
+        only when it deletes the file: a cleanup that declines leaves them, and
+        what they hold, as they are.
+        """
         conn = self._owned_connection(file_id, partition)
         async with conn.transaction():
+            if not await lock_file_for_delete_on(conn, partition=partition, file_id=file_id):
+                # The partition is gone, and its files with it: nothing locked
+                # keeps a recreated partition's file of that id out of the
+                # writes below.
+                return False
+            # The uploader and the users of the file's jobs before its row:
+            # the decrement below and the cancel need them, and an account
+            # delete takes the user first.
+            await lock_delete_users_on(conn, partition=partition, file_id=file_id)
             row = await conn.fetchrow(
                 """
                     UPDATE files
@@ -390,6 +413,7 @@ class PgWorkspaceRepository(WorkspaceRepository):
                 CLEANUP_FAILED,
             )
             if row is not None:
+                await cancel_queue_jobs_on(conn, partition=partition, file_id=file_id)
                 await conn.execute(
                     "DELETE FROM files WHERE id = $1 AND workspace_cleanup_state = $2",
                     row["id"],

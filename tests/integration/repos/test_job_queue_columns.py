@@ -21,7 +21,19 @@ from .test_similarity_threshold_migration import _alembic_config
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")]
 
 PREVIOUS = "9ed228e7ea17"
-REVISION = "d9f1c27b5e40"
+REVISION = "a9e3b2c4d5f6"
+# 3b-2: the recovery columns and the per-partition claim indexes.
+RECOVERY_PREVIOUS = "591ae1b145c9"
+RECOVERY_REVISION = "293276cf64bc"
+RECOVERY_INDEXES = {
+    "ix_jobs_queue_partition_claim",
+    "ix_jobs_queue_partition_turn",
+    "ix_jobs_queue_running_partition",
+    "ix_jobs_queue_callback_token",
+    "ix_jobs_queue_vector_removal",
+    "ix_jobs_queue_unfinished_partition",
+}
+RECOVERY_COLUMNS = {"failures", "first_failed_at", "run_alone", "error_code", "claimed_at", "vector_removal_pending"}
 
 
 @pytest_asyncio.fixture(loop_scope="session")
@@ -75,6 +87,8 @@ async def test_upgrade_downgrade_upgrade_preserves_ray_jobs(migration_database):
         assert "QUEUED" in indexes["ix_jobs_queue_claim"]
         assert "lane IS NOT NULL" in indexes["ix_jobs_queue_claim"]
         assert "lane IS NOT NULL" in indexes["ix_jobs_queue_running_user"]
+        assert "(lane, user_id, priority DESC, created_at, id)" in indexes["ix_jobs_queue_user_claim"]
+        assert "QUEUED" in indexes["ix_jobs_queue_user_claim"]
         options = await conn.fetchval("SELECT reloptions FROM pg_class WHERE oid = 'jobs'::regclass")
         assert {"fillfactor=80", "autovacuum_vacuum_scale_factor=0.01"} <= set(options)
 
@@ -126,19 +140,100 @@ async def test_upgrade_after_metadata_created_columns_and_indexes(migration_data
             engine.dispose()
 
     await asyncio.to_thread(create_schema)
-    await asyncio.to_thread(command.stamp, cfg, PREVIOUS)
+    # create_all builds today's schema; the newest queue migration must then
+    # be a no-op (CLAUDE.md, "Alembic Migration Idempotency").
+    await asyncio.to_thread(command.stamp, cfg, RECOVERY_PREVIOUS)
     conn = await asyncpg.connect(dsn)
     try:
         indexes_before = await _queue_indexes(conn)
-        assert set(indexes_before) == {"ix_jobs_queue_claim", "ix_jobs_queue_running_user"}
+        assert set(indexes_before) == RECOVERY_INDEXES | {"ix_jobs_queue_claim", "ix_jobs_queue_running_user"}
         await conn.execute(
             "INSERT INTO jobs (id, partition, status, lane) VALUES ('existing', 'default', 'QUEUED', 'cpu')"
         )
         with pytest.raises(asyncpg.CheckViolationError, match="ck_jobs_lane"):
             await conn.execute("UPDATE jobs SET lane = 'unknown' WHERE id = 'existing'")
-        await asyncio.to_thread(command.upgrade, cfg, REVISION)
+        await asyncio.to_thread(command.upgrade, cfg, RECOVERY_REVISION)
         assert await _queue_indexes(conn) == indexes_before
         assert await conn.fetchval("SELECT lane FROM jobs WHERE id = 'existing'") == "cpu"
+    finally:
+        await conn.close()
+
+
+CLEANUP_REVISION = "ab304ea03541"
+CLEANUP_PARENT = "d9e2e59a7a4e"
+_OBJECT_KEY_INDEXES = {
+    "queue_superseded_uploads": "ix_queue_superseded_uploads_object_key",
+    "jobs": "ix_jobs_object_key",
+}
+
+
+async def _object_key_indexes(conn: asyncpg.Connection) -> dict[str, str]:
+    rows = await conn.fetch(
+        "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = 'public' AND indexname = ANY($1::text[])",
+        list(_OBJECT_KEY_INDEXES.values()),
+    )
+    return {row["indexname"]: row["indexdef"] for row in rows}
+
+
+def _assert_object_key_indexes(indexes: dict[str, str]) -> None:
+    assert set(indexes) == set(_OBJECT_KEY_INDEXES.values())
+    assert "(object_key)" in indexes["ix_queue_superseded_uploads_object_key"]
+    assert "(object_key) WHERE (lane IS NOT NULL)" in indexes["ix_jobs_object_key"]
+
+
+async def test_superseded_upload_cleanup_migration_backfills_pending_uploads(migration_database):
+    cfg, dsn = migration_database
+    await asyncio.to_thread(command.upgrade, cfg, CLEANUP_PARENT)
+    conn = await asyncpg.connect(dsn)
+    try:
+        # Only a queue job cancelled by a supersession, whose successor staged
+        # another key (or is gone), leaves an object nothing will read.
+        await conn.execute(
+            """
+            INSERT INTO jobs (id, partition, status, lane, object_key, superseded_by)
+            VALUES ('superseded', 'default', 'CANCELLED', 'cpu', 'uploads/old', 'pending'),
+                   ('pending', 'default', 'QUEUED', 'cpu', 'uploads/new', NULL),
+                   ('successor-purged', 'default', 'CANCELLED', 'cpu', 'uploads/purged', 'gone'),
+                   ('same-key', 'default', 'CANCELLED', 'cpu', 'uploads/shared', 'same-key-successor'),
+                   ('same-key-successor', 'default', 'QUEUED', 'cpu', 'uploads/shared', NULL),
+                   ('ray', 'default', 'CANCELLED', NULL, 'uploads/ray', 'pending'),
+                   ('not-cancelled', 'default', 'QUEUED', 'cpu', 'uploads/queued', 'pending'),
+                   ('no-key', 'default', 'CANCELLED', 'cpu', NULL, 'pending'),
+                   ('cancelled', 'default', 'CANCELLED', 'cpu', 'uploads/cancelled', NULL)
+            """
+        )
+        for _ in range(2):
+            await asyncio.to_thread(command.upgrade, cfg, "head")
+            records = await conn.fetch("SELECT job_id, object_key FROM queue_superseded_uploads ORDER BY job_id")
+            assert [tuple(record) for record in records] == [
+                ("successor-purged", "uploads/purged"),
+                ("superseded", "uploads/old"),
+            ]
+            _assert_object_key_indexes(await _object_key_indexes(conn))
+            await asyncio.to_thread(command.downgrade, cfg, CLEANUP_PARENT)
+            assert await conn.fetchval("SELECT to_regclass('queue_superseded_uploads')") is None
+            assert await _object_key_indexes(conn) == {}
+    finally:
+        await conn.close()
+
+
+async def test_object_key_indexes_on_a_database_created_from_the_models(migration_database):
+    # create_all builds the current models at startup, then alembic runs over
+    # them: the indexes must come out the same, and the upgrade must skip them.
+    cfg, dsn = migration_database
+    engine = create_engine(cfg.get_main_option("sqlalchemy.url"))
+    try:
+        await asyncio.to_thread(metadata.create_all, engine)
+    finally:
+        engine.dispose()
+    conn = await asyncpg.connect(dsn)
+    try:
+        created = await _object_key_indexes(conn)
+        _assert_object_key_indexes(created)
+        await asyncio.to_thread(command.stamp, cfg, CLEANUP_PARENT)
+        await asyncio.to_thread(command.upgrade, cfg, CLEANUP_REVISION)
+        assert await conn.fetchval("SELECT version_num FROM alembic_version") == CLEANUP_REVISION
+        assert await _object_key_indexes(conn) == created
     finally:
         await conn.close()
 
@@ -259,3 +354,41 @@ async def test_ray_reconciler_leaves_queued_and_running_queue_jobs_alone(postgre
         "queue-waiting": DocumentStatus.QUEUED,
         "queue-running": DocumentStatus.SERIALIZING,
     }
+
+
+async def _job_columns(conn: asyncpg.Connection) -> set[str]:
+    rows = await conn.fetch(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = 'jobs' AND column_name = ANY($1)",
+        list(RECOVERY_COLUMNS),
+    )
+    return {row["column_name"] for row in rows}
+
+
+async def test_recovery_migration_upgrades_downgrades_and_upgrades_again(migration_database):
+    cfg, dsn = migration_database
+    await asyncio.to_thread(command.upgrade, cfg, RECOVERY_PREVIOUS)
+    conn = await asyncpg.connect(dsn)
+    try:
+        await conn.execute(
+            "INSERT INTO jobs (id, partition, status, lane, attempt) VALUES ('kept', 'default', 'QUEUED', 'cpu', 2)"
+        )
+        assert "ix_jobs_queue_user_claim" in await _queue_indexes(conn)
+        for _ in range(2):
+            await asyncio.to_thread(command.upgrade, cfg, RECOVERY_REVISION)
+            assert await _job_columns(conn) == RECOVERY_COLUMNS
+            indexes = set(await _queue_indexes(conn))
+            assert RECOVERY_INDEXES <= indexes
+            # The claim walks partitions now (P7): the per-user index goes.
+            assert "ix_jobs_queue_user_claim" not in indexes
+            row = await conn.fetchrow("SELECT attempt, failures, run_alone, error_code FROM jobs WHERE id = 'kept'")
+            assert tuple(row) == (2, 0, False, None)
+            assert not await conn.fetchval("SELECT vector_removal_pending FROM jobs WHERE id = 'kept'")
+
+            await asyncio.to_thread(command.downgrade, cfg, RECOVERY_PREVIOUS)
+            assert await _job_columns(conn) == set()
+            indexes = set(await _queue_indexes(conn))
+            assert not RECOVERY_INDEXES & indexes
+            assert "ix_jobs_queue_user_claim" in indexes
+            assert await conn.fetchval("SELECT attempt FROM jobs WHERE id = 'kept'") == 2
+    finally:
+        await conn.close()

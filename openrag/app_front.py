@@ -20,14 +20,19 @@ from chainlit.input_widget import Select
 from chainlit.user_session import user_sessions
 from core.auth.chainlit import (
     CHAINLIT_AUTH_COOKIE_NAME,
+    CHAINLIT_IDP_LOGOUT_COOKIE_NAME,
+    CHAINLIT_IDP_LOGOUT_MAX_AGE_SECONDS,
     CHAINLIT_LOGOUT_COOKIE_MAX_AGE_SECONDS,
     CHAINLIT_LOGOUT_COOKIE_NAME,
     CHAINLIT_TOKEN_COOKIE_NAME,
     CHAINLIT_TOKEN_COOKIE_PATH,
 )
+from core.indexing.validators import validate_partition_name
 from core.utils.consts import PARTITION_PREFIX
+from core.utils.exceptions import ValidationError
 from core.utils.logging import get_logger, mask_email
 from core.utils.web_url import normalize_web_url
+from di.providers import get_auth_service
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
 
@@ -328,6 +333,15 @@ def _workspace_runtime_ready() -> bool:
     return state is not None and _workspace_runtime_state_is_current(state)
 
 
+def _partition_can_hold_workspaces(partition: str) -> bool:
+    """Whether the partition-scoped API accepts ``partition`` as a name."""
+    try:
+        validate_partition_name(partition)
+    except ValidationError:
+        return False
+    return True
+
+
 async def _load_workspace_setting_items(
     client: httpx.AsyncClient,
     api_key: str,
@@ -354,6 +368,12 @@ async def _load_workspace_setting_items(
         partitions = [profile_partition]
     else:
         return {}, [], 0
+
+    # A partition created before names were restricted (spaces, accents, ...)
+    # is still searchable through chat, but every ``/partition/{name}/...``
+    # route rejects its name, so it can never hold a workspace. Asking for its
+    # workspaces would only get a 400 reported as a load failure.
+    partitions = [partition for partition in partitions if _partition_can_hold_workspaces(partition)]
 
     items = {t("workspace_scope_none"): WORKSPACE_NONE_VALUE}
     failed_partitions: list[str] = []
@@ -910,9 +930,65 @@ elif AUTH_MODE == "oidc":
         return await _chainlit_user_from_browser_cookies(headers)
 
 
+async def _end_openrag_session(session_token: str) -> None:
+    """Revoke the OpenRAG session on the server: deleting the cookie alone leaves it valid.
+
+    Revoked in-process, so it doesn't depend on the API being reachable over
+    HTTP. A failure is logged and the logout goes on: the IdP logout that
+    follows (see ``on_logout``) revokes the session again.
+    """
+    try:
+        await get_auth_service().end_oidc_session(session_token)
+    except Exception as e:
+        logger.warning("Could not end the OpenRAG session on Chat logout", error=str(e))
+
+
+def _request_idp_logout(request, response, session_token: str) -> None:
+    """Have the page reload that follows Chat logout end the IdP session too.
+
+    Chainlit's logout is a request followed by a page reload. On that reload
+    the auth middleware sees this cookie and sends the browser to
+    ``/auth/logout``, which ends the IdP session as the admin UI's logout does.
+    The cookie carries the session's value, which ``/auth/logout`` needs for
+    the IdP hint (and to revoke the session if this logout couldn't); it is
+    never accepted as a login.
+    """
+    response.set_cookie(
+        key=CHAINLIT_IDP_LOGOUT_COOKIE_NAME,
+        value=session_token,
+        max_age=CHAINLIT_IDP_LOGOUT_MAX_AGE_SECONDS,
+        path="/",
+        secure=_is_request_secure(request),
+        httponly=True,
+        samesite="lax",
+    )
+
+
+def _is_same_origin_request(request) -> bool:
+    """Whether Chat's own page sent this logout, by its Fetch Metadata.
+
+    Chat logs out with a ``fetch`` from its own page: ``same-origin``. A page
+    on a sibling subdomain is ``same-site``, and the Lax session cookie still
+    reaches us. Stricter than ``/auth/logout``, which must still accept a
+    navigation from another site. A browser that sends no Fetch Metadata is
+    let through, as there.
+    """
+    headers = getattr(request, "headers", {}) or {}
+    return headers.get("sec-fetch-site") in (None, "same-origin")
+
+
 @cl.on_logout
 async def on_logout(request, response):
+    session_token = request.cookies.get(OPENRAG_SESSION_COOKIE_NAME)
+    # Browser cookies first, so a failure below can't skip them.
     _clear_chat_logout_cookies(request, response)
+    if not _is_same_origin_request(request):
+        # Another site can't silently end the server session or the IdP's.
+        logger.warning("Chat logout from another origin: only the browser cookies were cleared")
+        return {"success": True}
+    if AUTH_MODE == "oidc" and session_token:
+        _request_idp_logout(request, response, session_token)
+        await _end_openrag_session(session_token)
     return {"success": True}
 
 
@@ -1104,27 +1180,25 @@ async def _format_sources(metadata_sources, only_txt=False, api_key=None):
         filename_value = _chunk_field(s, "filename")
         file_url = s.get("file_url")
         page = _chunk_field(s, "page")
-        if (
-            not isinstance(filename_value, str)
-            or not filename_value.strip()
-            or not isinstance(file_url, str)
-            or not file_url.strip()
-        ):
+        if not isinstance(filename_value, str) or not filename_value.strip():
             continue
+        # No file_url when the original is not kept (SAVE_UPLOADED_FILES=false):
+        # the source then shows its passage, read through chunk_url.
+        file_url = file_url.strip() if isinstance(file_url, str) else ""
 
         filename = Path(filename_value.strip())
         suffix = filename.suffix.lower()
-        file_url = file_url.strip()
-        file_url = file_url.replace(INTERNAL_BASE_URL, external_url)  # put the correct base url
-        # Avoid leaking the credential in the URL (browser history, proxy logs,
-        # Referer headers). In OIDC mode the browser already sends the
-        # openrag_session cookie on same-origin file fetches, which the auth
-        # middleware accepts — so the token query param is unnecessary. In token
-        # mode, or for a token handoff inside an OIDC deployment, there is no
-        # cookie on /static, so it remains the only way for the browser to
-        # authenticate the fetch.
-        if api_key and (AUTH_MODE != "oidc" or _current_openrag_auth_provider() == "credentials"):
-            file_url = f"{file_url}?token={api_key}"
+        if file_url:
+            file_url = file_url.replace(INTERNAL_BASE_URL, external_url)  # put the correct base url
+            # Avoid leaking the credential in the URL (browser history, proxy logs,
+            # Referer headers). In OIDC mode the browser already sends the
+            # openrag_session cookie on same-origin file fetches, which the auth
+            # middleware accepts — so the token query param is unnecessary. In token
+            # mode, or for a token handoff inside an OIDC deployment, there is no
+            # cookie on /static, so it remains the only way for the browser to
+            # authenticate the fetch.
+            if api_key and (AUTH_MODE != "oidc" or _current_openrag_auth_provider() == "credentials"):
+                file_url = f"{file_url}?token={api_key}"
         page_label = str(page).strip() if page is not None else ""
         source_label = f"{filename}" + (
             f" (page: {page_label})"
@@ -1134,7 +1208,7 @@ async def _format_sources(metadata_sources, only_txt=False, api_key=None):
         source_name = _safe_source_name(source_label, d)
 
         try:
-            if only_txt:
+            if only_txt or not file_url:
                 chunk_url = s.get("chunk_url")
                 if not isinstance(chunk_url, str) or not chunk_url.strip():
                     continue

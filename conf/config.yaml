@@ -165,6 +165,13 @@ paths:
   data_dir: ../data
   db_dir: /app/db
 
+# --- Where uploaded files are kept ---
+# Env: UPLOAD_STORE (fs | s3), and for s3 S3_BUCKET, S3_ENDPOINT_URL, S3_REGION,
+#      S3_PRESIGN_DOWNLOADS, and the tuning in env_vars.md. Credentials come from
+#      AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY (or the node's role), never from here.
+upload_store:
+  type: fs
+
 # --- Prompt template filenames ---
 prompts:
   # Refresh saved defaults only when they still match an older bundled version.
@@ -174,14 +181,12 @@ prompts:
   chunk_contextualizer: chunk_contextualizer_tmpl.txt
   image_describer: image_captioning_tmpl.txt
   spoken_style_answer: spoken_style_answer_tmpl.txt
-  hyde: hyde.txt
-  multi_query: multi_query_pmpt_tmpl.txt
   asr_transcription: asr_transcription_tmpl.txt
 
 # --- Document loader ---
 loader:
   # Env: IMAGE_CAPTIONING, SAVE_MARKDOWN, SAVE_UPLOADED_FILES,
-  #      CONTENT_DEDUPLICATION_ENABLED, FILE_FENCES, CSV_BATCH_SIZE,
+  #      CONTENT_DEDUPLICATION_ENABLED, FILE_FENCES, INDEXING_BACKEND, CSV_BATCH_SIZE,
   #      CSV_DELIMITER, XLSX_BATCH_SIZE, XLSX_CHARTS
   csv_batch_size: 10000
   # Null enables delimiter sniffing. Set one character to force a delimiter.
@@ -201,6 +206,8 @@ loader:
   content_deduplication_enabled: true
   # ray | postgres. Where the per-file fences live; see FILE_FENCES.
   file_fences: ray
+  # ray | queue. Which runtime indexes files; see INDEXING_BACKEND.
+  indexing_backend: ray
 
   mimetypes:
     text/plain: .txt
@@ -275,8 +282,10 @@ loader:
   #      MARKER_NUM_GPUS, MARKER_TIMEOUT, MARKER_CHILD_TIMEOUT_RATIO,
   #      MARKER_CHUNK_SIZE,
   #      MARKER_PARSE_MEMORY_LIMIT_MB (0 = off; per-child RLIMIT_DATA ceiling,
-  #      must sit well above the child's baseline — see env_vars.md)
+  #      must sit well above the child's baseline — see env_vars.md),
+  #      MARKER_MAX_PAGE_MEGAPIXELS (0 = off; largest page rendered at full dpi)
   marker_max_tasks_per_child: 20
+  marker_max_page_megapixels: 16.0
   marker_pool_size: 1
   marker_max_processes: 2
   marker_num_gpus: 0.01
@@ -287,19 +296,33 @@ loader:
   marker_child_timeout_ratio: 0.9
   # Split large PDFs into chunks of this many pages for parallel processing across workers.
   # 0 = no chunking (process entire PDF in one worker).
+  # Under load a large PDF shares the Marker slots with the other files (#1534),
+  # so it takes longer than alone and uses more of its MARKER_TIMEOUT.
   marker_chunk_size: 10
   # Retry a failed chunk up to marker_max_task_retry times with exponential backoff
   # (delay = marker_retry_base_delay * 2**attempt).
   marker_max_task_retry: 3
   marker_retry_base_delay: 2.0
 
-  # Env: DOCLING_NUM_GPUS, DOCLING_POOL_SIZE, DOCLING_MAX_TASKS_PER_WORKER
+  # Env: DOCLING_NUM_GPUS, DOCLING_POOL_SIZE, DOCLING_MAX_TASKS_PER_WORKER,
+  #      DOCLING_DOCUMENT_TIMEOUT_RATIO
   docling_num_gpus: 0.01
   docling_pool_size: 1
   docling_max_tasks_per_worker: 2
   docling_timeout: 3600
+  # Share of the shortest wrapping bound (docling_timeout or parse_timeout) given
+  # to Docling's own document timeout, so a conversion stops itself before the
+  # bounds that wrap it cancel the await. Keep below 1.0.
+  docling_document_timeout_ratio: 0.9
   docling_max_task_retry: 3
   docling_retry_base_delay: 2.0
+  # Env: DOCLING_CHUNK_SIZE, DOCLING_PARSE_MEMORY_LIMIT_MB, DOCLING_MAX_TASKS_PER_CHILD
+  # Used where Docling converts in this process, in child processes like
+  # Marker's; the Ray pool ignores them. Chunking is off (0 = whole PDF in one
+  # child): a chunk boundary can cut a table. The memory ceiling is off (0).
+  docling_chunk_size: 0
+  docling_parse_memory_limit_mb: 0
+  docling_max_tasks_per_child: 20
 
   # Env: PARSE_TIMEOUT
   # Outer wall-clock bound (seconds) for a single file's parse stage. marker and
@@ -376,11 +399,10 @@ chunker:
   chunk_overlap_rate: 0.2
 
 # --- Retriever ---
-# Env: RETRIEVER_TYPE, RETRIEVER_TOP_K, SIMILARITY_THRESHOLD,
+# Env: RETRIEVER_TOP_K, SIMILARITY_THRESHOLD,
 #      WITH_SURROUNDING_CHUNKS, INCLUDE_RELATED, INCLUDE_ANCESTORS,
 #      RELATED_LIMIT, MAX_DEPTH, RETRIEVER_ALLOW_FILTERLESS_FALLBACK
 retriever:
-  type: single
   top_k: 50
   similarity_threshold: 0.2
   with_surrounding_chunks: false
@@ -388,8 +410,6 @@ retriever:
   include_ancestors: true
   related_limit: 10
   max_ancestor_depth: 10
-  k_queries: 3
-  combine: false
   # When a temporally-filtered retrieval returns no documents, re-query
   # without the filter. Set to false for strict temporal retrieval.
   allow_filterless_fallback: true

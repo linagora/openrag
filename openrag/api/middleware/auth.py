@@ -40,7 +40,7 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import Any, Literal
 from urllib.parse import quote
 
-from core.auth.chainlit import CHAINLIT_TOKEN_COOKIE_NAME
+from core.auth.chainlit import CHAINLIT_IDP_LOGOUT_COOKIE_NAME, CHAINLIT_TOKEN_COOKIE_NAME
 from core.config.auth import AuthBypassConfig
 from core.utils.consts import DEFAULT_ADMIN_USER_ID
 from core.utils.logging import get_logger
@@ -108,6 +108,37 @@ def _login_redirect(request: Request, path: str) -> RedirectResponse:
     query = request.scope.get("query_string", b"").decode()
     next_path = f"{path}?{query}" if query else path
     return RedirectResponse(url=f"/auth/login?next={quote(next_path, safe='')}", status_code=302)
+
+
+def _idp_logout_redirect() -> RedirectResponse:
+    """Finish a Chat logout at the IdP, as the admin UI's logout does.
+
+    Chat logout revokes the OpenRAG session and sets the cookie that leads
+    here on the page reload that follows. ``/auth/logout`` revokes the session
+    again if Chat logout couldn't, redirects to the IdP, and clears that
+    cookie: until it has, every Chat page load comes back here.
+    """
+    return RedirectResponse(url="/auth/logout", status_code=302)
+
+
+async def _is_chat_logout_pending(request: Request, auth_service_for) -> bool:
+    """Whether this page load follows a Chat logout and must go on to the IdP.
+
+    Only when the browser no longer holds a session cookie, which Chat logout
+    deletes, and the hand-off cookie names a session Chat logout just ended. A
+    page on a sibling subdomain can set the hand-off cookie for the parent
+    domain, where our deletions never reach it: followed as is, it would log
+    the user out on every Chat load. A lookup failure follows nothing, and
+    the browser is sent to log in as without the cookie.
+    """
+    handoff = request.cookies.get(CHAINLIT_IDP_LOGOUT_COOKIE_NAME)
+    if not handoff or request.cookies.get(SESSION_COOKIE_NAME):
+        return False
+    try:
+        return await auth_service_for(request).is_chat_logout_pending(handoff)
+    except Exception as e:
+        logger.bind(error=str(e)).warning("Chat logout hand-off check failed; not following it")
+        return False
 
 
 def _allow_no_auth() -> bool:
@@ -679,6 +710,8 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 and "text/html" in request.headers.get("accept", "").lower()
                 and not request.headers.get("authorization", "").lower().startswith("bearer ")
             ):
+                if await _is_chat_logout_pending(request, self._get_auth_service):
+                    return _idp_logout_redirect()
                 cookie_token = request.cookies.get(SESSION_COOKIE_NAME)
                 session_valid = False
                 if cookie_token:

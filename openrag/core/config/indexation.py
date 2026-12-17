@@ -211,6 +211,12 @@ class LoaderConfig(ConfigMixin):
     # fences only, as before. ``postgres``: a Postgres fence too, which also
     # covers a replace and refuses a catalog write whose fence was taken.
     file_fences: Literal["ray", "postgres"] = "ray"
+    # Which runtime indexes files (#1582, #1598). ``ray``: the Ray worker
+    # actors, as before. ``queue``: jobs in Postgres run by queue workers, and
+    # the startup neither starts nor joins Ray; refused until the API makes no
+    # Ray call either (#1602). Read once at startup: changing it
+    # is a full restart. Checked by ``core.config.indexing_backend``.
+    indexing_backend: Literal["ray", "queue"] = "ray"
     mimetypes: MimetypesConfig = Field(default_factory=MimetypesConfig)
     local_whisper: LocalWhisperConfig = Field(default_factory=LocalWhisperConfig)
     file_loaders: FileLoadersConfig = Field(default_factory=FileLoadersConfig)
@@ -226,6 +232,16 @@ class LoaderConfig(ConfigMixin):
     # documents and the GPU, so it has to be measured per deployment rather than
     # guessed here.
     marker_parse_memory_limit_mb: int = Field(default=0, ge=0)
+    # Largest page, in megapixels, a Marker child renders at its usual 192 dpi
+    # (#1533). A child renders every page of its chunk twice before parsing, at
+    # 96 and 192 dpi, at the size the page box declares: a scan declared at one
+    # point per pixel renders at ~180 MB a page, and the file sets that. A chunk
+    # whose largest page is over the cap is rendered at a lower dpi, both
+    # renders keeping their ratio, never below 72 dpi (a page larger than the
+    # cap even then renders above it). At 16, a chunk whose pages are all A2 or
+    # smaller is untouched.
+    # 0 disables it.
+    marker_max_page_megapixels: float = Field(default=16.0, ge=0)
     # PyMuPDF (the default PDF backend) is not thread-safe, so one shared thread
     # serializes every PDF in a worker. More than one worker, or a memory
     # ceiling, moves parsing into child processes, which lift that and take the
@@ -251,9 +267,21 @@ class LoaderConfig(ConfigMixin):
     docling_num_gpus: float = Field(default=0.01, ge=0)
     docling_pool_size: int = Field(default=1, ge=1)
     docling_max_tasks_per_worker: int = Field(default=2, ge=1)
-    docling_timeout: int = 3600
+    # Must be > 0: it bounds the Ray actor calls and sets the ceiling for
+    # docling_document_timeout, so 0/negative would fail every conversion.
+    docling_timeout: int = Field(default=3600, gt=0)
+    # Headroom keeping Docling's own document bound under the bounds that wrap
+    # it, so a conversion stops itself before they cancel its await.
+    docling_document_timeout_ratio: float = Field(default=0.9, gt=0, lt=1)
     docling_max_task_retry: int = 3
     docling_retry_base_delay: float = 2.0
+    # Used where Docling converts in this process, in child processes like
+    # Marker's (the Ray pool converts in threads and ignores them). Chunking is
+    # off by default: a chunk boundary can cut a table or change the reading
+    # order, so it stays opt-in until its output is compared with whole files.
+    docling_chunk_size: int = 0
+    docling_parse_memory_limit_mb: int = Field(default=0, ge=0)
+    docling_max_tasks_per_child: int = Field(default=20, ge=1)
 
     @field_validator("csv_delimiter")
     @classmethod
@@ -284,6 +312,32 @@ class LoaderConfig(ConfigMixin):
         ``parse_timeout`` (parse stage), so the shortest one sets the ceiling.
         """
         return min(self.marker_timeout, self.parse_timeout) * self.marker_child_timeout_ratio
+
+    @property
+    def docling_document_timeout(self) -> float:
+        """Bound for one Docling conversion, shorter than every bound wrapping it.
+
+        The wrapping bounds are ``docling_timeout`` (pool and loader) and
+        ``parse_timeout`` (parse stage). A cancelled await leaves the conversion
+        thread running, so Docling must stop itself first.
+
+        Counted from the conversion's start, while the wrapping bounds also count
+        the wait for a free worker: after a wait longer than the headroom they
+        can still expire first, and the thread runs on until this bound.
+        """
+        return min(self.docling_timeout, self.parse_timeout) * self.docling_document_timeout_ratio
+
+    @property
+    def docling_child_timeout(self) -> float:
+        """Bound for one Docling child of the local engine: after Docling's own bound, before the wrapping ones.
+
+        Halfway between ``docling_document_timeout`` and the shortest of
+        ``docling_timeout`` and ``parse_timeout``. Docling stops a conversion
+        only after the page batch that goes over its bound, so the child gets
+        that much longer before it is killed; a child that doesn't stop still
+        times out, and is killed, before the file's own bound fires.
+        """
+        return min(self.docling_timeout, self.parse_timeout) * (1 + self.docling_document_timeout_ratio) / 2
 
 
 class IndexingCallbackConfig(ConfigMixin):

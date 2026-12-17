@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -79,10 +79,21 @@ class DocumentRepository(ABC):
     async def update_document(self, document_id: str, **fields: Any) -> DocumentRecord | None: ...
 
     @abstractmethod
-    async def delete_document(self, document_id: str) -> bool: ...
+    async def delete_document(self, document_id: str) -> bool:
+        """Delete one file by ``file_id``, in whichever partition holds it first.
+
+        Cancels no queue job of the file: a deployment with the queue deletes
+        through ``remove_file_from_partition``, which cancels them in its
+        transaction, so none is left to index the deleted file (#1604).
+        """
 
     @abstractmethod
-    async def delete_documents_by_partition(self, partition: str) -> int: ...
+    async def delete_documents_by_partition(self, partition: str) -> int:
+        """Delete every file of a partition, keeping the partition.
+
+        Cancels no queue job, as ``delete_document``: the partition's delete
+        (``PartitionRepository.delete_partition``) is the one that does.
+        """
 
     @abstractmethod
     async def count_documents(self, partition: str | list[str] | None = None, status: str | None = None) -> int: ...
@@ -91,22 +102,45 @@ class DocumentRepository(ABC):
     async def file_exists_in_partition(self, file_id: str, partition: str) -> bool: ...
 
     @abstractmethod
+    async def get_indexed_by_job(self, file_id: str, partition: str) -> str | None:
+        """The queue job whose commit wrote the file's catalog row, if one did.
+
+        A queue attempt that finds its own job id here was preceded by one
+        that committed and died before settling: it settles ``COMPLETED``
+        without indexing again (IDX_03B_SPEC R8).
+        """
+
+    @abstractmethod
     async def get_file_metadata(self, file_id: str, partition: str) -> dict[str, Any] | None:
         """Return file metadata with authoritative partition and ISO indexed_at columns."""
         ...
 
     @abstractmethod
-    async def referenced_sources(self, sources: Iterable[str]) -> set[str]:
-        """The paths among ``sources`` that a catalog row still holds as its ``source``.
+    async def referenced_object_keys(self, sources_by_key: Mapping[str, Sequence[str]]) -> set[str]:
+        """The keys of ``sources_by_key`` that a catalog row still names.
 
-        A copy of a file keeps its source's ``source``, so an uploaded original
-        is only deleted once no row references it.
+        A row names a key by its ``object_key``; a row written before the key
+        was recorded, by its ``source``, any of the values ``sources_by_key``
+        maps the key to (``ObjectStore.sources_for``). A copy made before copies got their own object names its
+        source's, so an uploaded original is only deleted once no row names it.
         """
         ...
 
     @abstractmethod
-    async def list_partition_sources(self, partition: str) -> list[str]:
-        """The distinct ``source`` paths of a partition's files."""
+    async def list_partition_originals(self, partition: str) -> list[dict[str, str | None]]:
+        """The distinct ``object_key`` and ``source`` pairs of a partition's files."""
+        ...
+
+    @abstractmethod
+    async def list_file_locators(
+        self, *, after: tuple[str, str] | None = None, limit: int = 1000
+    ) -> list[dict[str, str | None]]:
+        """One page of every file's ``file_id``, ``partition``, ``object_key`` and ``source``.
+
+        Ordered by file id, then partition; ``after`` is the ``(file_id,
+        partition)`` of the last row of the previous page. An empty page ends
+        the listing.
+        """
         ...
 
     @abstractmethod

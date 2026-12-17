@@ -5,10 +5,12 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+from core.config.indexation_pipeline import IndexationPipelineConfig
 from core.models.document import Document, DocumentType, ProcessedDocument, TextBlock
 from services.workers.parsers.parser_dispatcher import (
     ParserDispatcher,
     build_caption_vlm,
+    lane_for,
 )
 
 
@@ -444,3 +446,28 @@ def test_configure_pymupdf_pool_pushes_the_loader_settings():
         )
     finally:
         pymupdf_mod.configure_pool(pymupdf_mod.PyMuPDFPoolSettings())
+
+
+@pytest.mark.parametrize(
+    ("filename", "mimetype", "pdf_loader", "strategy", "expected", "audio_loader"),
+    [
+        ("report.pdf", None, "MarkerLoader", None, "gpu-marker", "LocalWhisperLoader"),
+        ("report.pdf", None, "DoclingLoader", None, "gpu-docling", "LocalWhisperLoader"),
+        ("report.pdf", None, "PyMuPDFLoader", "docling", "gpu-docling", "LocalWhisperLoader"),
+        ("report.pdf", None, "MarkerLoader", "pymupdf", "cpu", "LocalWhisperLoader"),
+        ("report.pdf", None, "DotsOCRLoader", None, "cpu", "LocalWhisperLoader"),
+        ("report", "application/pdf", "OpenAILoader", "marker", "gpu-marker", "LocalWhisperLoader"),
+        ("mail.eml", None, "DoclingLoader", "pymupdf", "gpu-docling", "LocalWhisperLoader"),
+        ("mail.eml", None, "PyMuPDFLoader", "marker", "cpu", "LocalWhisperLoader"),
+        ("recording.mp3", None, "MarkerLoader", None, "cpu", "OtherAudioLoader"),
+        ("recording.mp3", None, "MarkerLoader", None, "cpu", "LocalWhisperLoader"),
+        ("recording.mp3", None, "MarkerLoader", None, "cpu", "OpenAIAudioLoader"),
+    ],
+)
+def test_lane_for_matches_parser_routing(filename, mimetype, pdf_loader, strategy, expected, audio_loader):
+    preset = IndexationPipelineConfig(parsing_strategy=strategy)
+    from core.models.catalog import QUEUE_LANES
+
+    lane = lane_for(filename, mimetype, preset, _config(pdf=pdf_loader, audio=audio_loader))
+    assert lane == expected
+    assert lane in QUEUE_LANES
