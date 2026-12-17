@@ -281,3 +281,59 @@ async def test_startup_shuts_down_container_when_initialize_fails(monkeypatch):
 
     assert calls == ["bootstrap", "initialize", "shutdown"]
     assert server._container is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ray_address", [None, "", "   "])
+async def test_startup_refuses_without_ray_address(monkeypatch, ray_address):
+    if ray_address is None:
+        monkeypatch.delenv("RAY_ADDRESS", raising=False)
+    else:
+        monkeypatch.setenv("RAY_ADDRESS", ray_address)
+
+    calls: list[str] = []
+    monkeypatch.setattr(server.ray, "is_initialized", lambda: False)
+    monkeypatch.setattr(server.ray, "init", lambda **_kwargs: calls.append("ray.init"))
+    monkeypatch.setattr(server, "ensure_worker_bootstrap", lambda _settings: calls.append("bootstrap"))
+    monkeypatch.setattr(server, "ServiceContainer", lambda _config: calls.append("container"))
+    monkeypatch.setattr(server, "_container", None)
+
+    with pytest.raises(RuntimeError, match="RAY_ADDRESS"):
+        await server._startup()
+
+    assert calls == []
+    assert server._container is None
+
+
+@pytest.mark.asyncio
+async def test_startup_attaches_to_configured_ray_address(monkeypatch):
+    monkeypatch.setenv("RAY_ADDRESS", "  ray://head:10001  ")
+
+    calls: list[object] = []
+
+    class ReadyContainer:
+        async def initialize(self):
+            calls.append("initialize")
+
+        async def shutdown(self):
+            calls.append("shutdown")
+
+    container = ReadyContainer()
+    monkeypatch.setattr(server.ray, "is_initialized", lambda: False)
+    monkeypatch.setattr(
+        server.ray,
+        "init",
+        lambda *, address, ignore_reinit_error=False: calls.append(("ray.init", address, ignore_reinit_error)),
+    )
+    monkeypatch.setattr(server, "ensure_worker_bootstrap", lambda settings: calls.append(("bootstrap", settings)))
+    monkeypatch.setattr(server, "ServiceContainer", lambda _config: container)
+    monkeypatch.setattr(server, "_container", None)
+
+    await server._startup()
+
+    assert calls == [
+        ("ray.init", "ray://head:10001", True),
+        ("bootstrap", server.config),
+        "initialize",
+    ]
+    assert server._container is container

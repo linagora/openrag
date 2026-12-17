@@ -844,6 +844,8 @@ OpenRAG ships a standalone [Model Context Protocol](https://modelcontextprotocol
 
 The `index_url` tool stores what it downloads in `DATA_DIR`, as an upload of the file is stored, and it is kept or deleted by the same `SAVE_UPLOADED_FILES` rule. Run the MCP server with the same `DATA_DIR` and data volume as the API.
 
+The MCP server **requires [`RAY_ADDRESS`](#general-ray-settings)** pointing to the same Ray cluster as the API (for example, `RAY_ADDRESS=ray://HEAD_IP:10001`), and refuses to start without it. Running the MCP server on its own embedded Ray against the same Postgres would start a second `TaskStateManager` and `TaskCompletionTracker`, causing the API and MCP trackers to mark each other's long-running indexing jobs `FAILED` and release each other's file-quota slots. See [Ray Cluster deployment](/openrag/documentation/deploy_ray_cluster/).
+
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
 | `OPENRAG_MCP_SERVER_NAME` | `str` | `OpenRAG MCP` | Display name advertised by the MCP server. |

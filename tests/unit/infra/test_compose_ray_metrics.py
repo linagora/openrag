@@ -165,16 +165,24 @@ def test_embedded_ray_listens_on_loopback_unless_its_metrics_are_scraped():
     assert keywords["_node_ip_address"] == "None if metrics_port else '127.0.0.1'"
 
 
-def test_the_mcp_servers_embedded_ray_listens_on_loopback():
+def test_the_mcp_server_does_not_start_an_embedded_ray():
+    """The standalone MCP server must attach to the API's Ray cluster via RAY_ADDRESS (#1664).
+
+    Starting an embedded cluster alongside the API creates a second
+    TaskStateManager and TaskCompletionTracker on the same Postgres.
+    """
     tree = ast.parse((REPO / "openrag/api/mcp/server.py").read_text(encoding="utf-8"))
-    embedded = [
+    ray_inits = [
         node
         for node in ast.walk(tree)
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
         and node.func.attr == "init"
-        and any(kw.arg == "dashboard_host" for kw in node.keywords)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "ray"
     ]
 
-    assert len(embedded) == 1
-    assert {kw.arg: ast.unparse(kw.value) for kw in embedded[0].keywords}["_node_ip_address"] == "'127.0.0.1'"
+    assert len(ray_inits) == 1
+    keywords = {kw.arg for kw in ray_inits[0].keywords}
+    assert "address" in keywords
+    assert "dashboard_host" not in keywords

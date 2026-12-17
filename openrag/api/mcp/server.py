@@ -20,6 +20,7 @@ and never imported here.
 
 Run it with ``uv run -m api.mcp.server`` (serves at ``http://host:port<path>``,
 defaults ``0.0.0.0:8081/mcp``; configure via the ``OPENRAG_MCP_*`` env vars).
+Requires ``RAY_ADDRESS`` pointing to the API's shared Ray cluster.
 """
 
 from __future__ import annotations
@@ -74,20 +75,19 @@ def _service():
 async def _startup() -> None:
     global _container
     if not ray.is_initialized():
-        _ray_address = os.environ.get("RAY_ADDRESS")
-        if _ray_address:
-            # Attach to an external Ray cluster; the head node owns the dashboard.
-            ray.init(address=_ray_address, ignore_reinit_error=True)
-        else:
-            # Bind the Ray dashboard to localhost by default; it is
-            # unauthenticated (CVE-2023-48022). Override via RAY_DASHBOARD_HOST
-            # behind an auth proxy. The cluster is this one node, so its other
-            # ports listen on loopback too.
-            ray.init(
-                dashboard_host=os.environ.get("RAY_DASHBOARD_HOST", "127.0.0.1"),
-                ignore_reinit_error=True,
-                _node_ip_address="127.0.0.1",
+        ray_address = os.environ.get("RAY_ADDRESS", "").strip()
+        if not ray_address:
+            raise RuntimeError(
+                "RAY_ADDRESS is required to start the standalone MCP server. "
+                "Starting an embedded Ray cluster in the MCP process creates a separate "
+                "TaskStateManager and TaskCompletionTracker against the shared Postgres "
+                "database, causing the API and MCP trackers to mark each other's "
+                "long-running indexing jobs FAILED and release each other's file-quota "
+                "slots. Set RAY_ADDRESS (for example, ray://<head-host>:10001) to attach "
+                "to the same Ray cluster as the API."
             )
+        # Attach to the shared Ray cluster; the head node owns the dashboard.
+        ray.init(address=ray_address, ignore_reinit_error=True)
     ensure_worker_bootstrap(config)
     container = ServiceContainer(config)
     try:
