@@ -693,3 +693,17 @@ async def test_catalog_recovery_waits_for_the_fenced_write(store, commit, replac
     assert await repo.catalog_write_landed(PARTITION, FILE_ID, "lost", stamp) is None
     assert await repo.catalog_write_landed(PARTITION, FILE_ID, None, stamp) is None
     assert await repo.catalog_write_landed(PARTITION, FILE_ID, "writer", None) is None
+
+
+async def test_catalog_recovery_limits_the_wait_for_a_stalled_writer(store):
+    from datetime import UTC, datetime
+
+    await _acquire(store, "writer")
+    async with store.pool.acquire() as writer, writer.transaction():
+        await _require_file_fence(writer, PARTITION, FILE_ID, "writer")
+        start = asyncio.get_running_loop().time()
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(
+                store.document_repo.catalog_write_landed(PARTITION, FILE_ID, "writer", datetime.now(UTC)), timeout=10
+            )
+        assert 4.5 <= asyncio.get_running_loop().time() - start < 9

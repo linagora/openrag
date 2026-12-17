@@ -275,10 +275,6 @@ class IndexerWorker:
         # commit). Its chunks then stay; the next attempt keeps them if the
         # catalog names the job, and removes them otherwise.
         catalog_outcome_unknown = False
-        # A Ray task's catalog write that raised for another reason than a
-        # refusal: its failure path reads the row back, under the file's fence,
-        # before it removes anything (#1638).
-        catalog_write_raised = False
         stage_tracker: StageTracker | None = None
         stage_tracker_finalization_attempted = False
         # Holds the upload's local copy from the load to the end of the
@@ -388,9 +384,21 @@ class IndexerWorker:
                         catalog_outcome_unknown = True
                         if on_catalog_write is not None:
                             on_catalog_write(None)
-                    else:
-                        catalog_write_raised = True
-                    raise
+                        raise
+                    # A lost response can follow a successful commit. Finish
+                    # the same workspace, tag and cleanup steps in that case.
+                    try:
+                        committed = await self._document_repo.catalog_write_landed(
+                            partition, file_id, fence_holder_id, indexed_at
+                        )
+                    except Exception:  # noqa: BLE001 - a failed read cannot justify deletion
+                        committed = None
+                    if committed is not True:
+                        catalog_outcome_unknown = committed is None
+                        if catalog_outcome_unknown:
+                            log.warning("Catalog outcome unknown, keeping this task's chunks")
+                        raise
+                    wrote_catalog = True
                 if not wrote_catalog:
                     if on_catalog_write is not None:
                         on_catalog_write(False)
@@ -442,25 +450,6 @@ class IndexerWorker:
                 should_cleanup_vectors = row is not None and (
                     row.get("stored_count", 0) > 0 or row.get("stage") == "store_failed"
                 )
-                if catalog_write_raised and should_cleanup_vectors:
-                    try:
-                        committed = await self._document_repo.catalog_write_landed(
-                            partition, file_id, fence_holder_id, row.get("indexed_at")
-                        )
-                    except Exception:  # noqa: BLE001 - a failed read cannot justify deletion
-                        committed = None
-                    if committed is True and replace:
-                        await _delete_replaced_chunks_after_catalog(
-                            vector_store=self._vector_store or getattr(self._pipeline, "vector_store", None),
-                            row=row,
-                            timeout=getattr(getattr(self._pipeline, "timeouts", None), "store", None),
-                        )
-                    if committed is not False:
-                        log.warning(
-                            "The catalog write raised but its row may have committed; keeping the file's chunks",
-                            committed=committed,
-                        )
-                        should_cleanup_vectors = False
                 if not catalog_written and not catalog_outcome_unknown and should_cleanup_vectors:
                     await _cleanup_indexed_vectors(
                         vector_store=self._vector_store or getattr(self._pipeline, "vector_store", None),

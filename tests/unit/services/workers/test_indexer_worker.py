@@ -1302,12 +1302,14 @@ async def test_process_file_deletes_replaced_chunks_after_catalog_update(tmp_pat
         fence_holder_id="t-replace",
     )
 
-    if outcome == "success":
+    if outcome in ("success", "committed"):
         await run
-        assert len(repo.update_calls) == 1
     else:
         with pytest.raises(ConnectionResetError, match="lost"):
             await run
+    if outcome == "success":
+        assert len(repo.update_calls) == 1
+    else:
         repo.catalog_write_landed.assert_awaited_once_with(
             "p", "f1", "t-replace", repo.update_file_in_partition.await_args.kwargs["indexed_at"]
         )
@@ -3438,8 +3440,17 @@ async def test_a_ray_tasks_catalog_write_that_raises_keeps_its_chunks_when_the_r
     pipeline = _indexing_pipeline()
     worker = IndexerWorker(pipeline=pipeline, task_state=RayTaskState(_fake_tsm()), document_repo=docs)
 
-    with pytest.raises(ConnectionResetError):
-        await worker.process_file(task_id="t-1", path=_queue_file(tmp_path), metadata={"file_id": "f1"}, partition="p")
+    attach = AsyncMock()
+    run = worker.process_file(
+        task_id="t-1", path=_queue_file(tmp_path), metadata={"file_id": "f1"}, partition="p", before_success=attach
+    )
+    if landed == "committed":
+        await run
+        attach.assert_awaited_once()
+    else:
+        with pytest.raises(ConnectionResetError):
+            await run
+        attach.assert_not_awaited()
 
     assert bool(pipeline.vector_store.deleted_filters) is cleaned
 
