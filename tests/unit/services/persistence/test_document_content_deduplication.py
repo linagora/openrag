@@ -23,7 +23,8 @@ class _ClaimConnection:
         self.executed: list[tuple[str, tuple]] = []
         self.execute_result = "DELETE 0"
 
-    def transaction(self):
+    def transaction(self, *, isolation=None):
+        assert isolation in (None, "read_committed")
         return _AsyncContext(self)
 
     async def fetchval(self, query: str, *params):
@@ -59,7 +60,7 @@ class _ClaimPool:
 async def test_claim_content_hash_reserves_new_content() -> None:
     from services.persistence.document_repo import PgDocumentRepository
 
-    pool = _ClaimPool([None, "new-file"])
+    pool = _ClaimPool([None, None, "new-file"])
     repo = PgDocumentRepository(pool_getter=lambda: pool)
 
     conflict = await repo.claim_content_sha256(
@@ -96,7 +97,7 @@ async def test_claim_content_hash_returns_completed_duplicate() -> None:
 async def test_claim_content_hash_returns_active_duplicate() -> None:
     from services.persistence.document_repo import PgDocumentRepository
 
-    pool = _ClaimPool([None, None, "active-file"])
+    pool = _ClaimPool([None, None, None, {"file_id": "active-file", "claim_token": "attempt-0"}])
     repo = PgDocumentRepository(pool_getter=lambda: pool)
 
     conflict = await repo.claim_content_sha256(
@@ -113,7 +114,7 @@ async def test_claim_content_hash_returns_active_duplicate() -> None:
 async def test_claim_content_hash_does_not_recover_nonexpired_claim_from_a_snapshot() -> None:
     from services.persistence.document_repo import PgDocumentRepository
 
-    pool = _ClaimPool([None, None, "abandoned-file"])
+    pool = _ClaimPool([None, None, None, {"file_id": "abandoned-file", "claim_token": "task:abandoned-task"}])
     repo = PgDocumentRepository(pool_getter=lambda: pool)
 
     conflict = await repo.claim_content_sha256(
@@ -124,7 +125,7 @@ async def test_claim_content_hash_does_not_recover_nonexpired_claim_from_a_snaps
     )
 
     assert conflict == "abandoned-file"
-    assert not any("23 hours 59 minutes" in query for query, _ in pool.conn.executed)
+    assert all(params[2] == "job:%" for query, params in pool.conn.executed if "23 hours 59 minutes" in query)
 
 
 @pytest.mark.asyncio
@@ -199,7 +200,7 @@ async def test_recoverable_claim_release_requires_the_same_lease_version() -> No
 async def test_replacement_can_claim_its_own_existing_content() -> None:
     from services.persistence.document_repo import PgDocumentRepository
 
-    pool = _ClaimPool(["same-file", "same-file"])
+    pool = _ClaimPool(["same-file", None, "same-file"])
     repo = PgDocumentRepository(pool_getter=lambda: pool)
 
     conflict = await repo.claim_content_sha256(

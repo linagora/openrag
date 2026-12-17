@@ -226,6 +226,10 @@ class JobRepository(ABC):
         happened is left to complete.
         """
 
+    async def has_running_file_job(self, partition: str, file_id: str) -> bool:
+        """Whether a queue attempt can still have vector writes in flight."""
+        raise NotImplementedError
+
     @abstractmethod
     async def cancel_file_jobs(
         self,

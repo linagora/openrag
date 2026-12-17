@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from core.indexing.dispatcher import IndexingDispatcher
-from core.indexing.file_fences import FileFences, target_exists
+from core.indexing.file_fences import FileFences, changed_during_copy, target_exists
 from core.models.catalog import (
     COPY_CONTENT_CLAIM_TOKEN_PREFIX,
     INDEXING_TASK_ID_METADATA_KEY,
@@ -148,7 +148,7 @@ class FileOperations(IndexingDispatcher):
             output_fields=["*"],
         )
         if not rows:
-            return
+            raise ConflictError("No indexed chunks remain for this file.", code="DOCUMENT_CHUNKS_MISSING")
 
         public_metadata = strip_internal_metadata(metadata)
         entities = []
@@ -161,8 +161,12 @@ class FileOperations(IndexingDispatcher):
 
         target_catalog_metadata = dict(catalog_metadata)
         target_catalog_metadata.update(public_metadata)
+        writing_catalog = False
         try:
             await self._upsert_entities(entities, protected_metadata=target_catalog_metadata)
+            writing_catalog = True
+            if await self._document_repo.update_file_metadata_in_db(file_id, partition, public_metadata) is False:
+                raise DocumentNotFoundError(f"File '{file_id}' no longer exists in partition '{partition}'.")
         except BaseException as error:
             # A large file is written in several requests: those before a failed
             # or cancelled one carry the new metadata while the catalog keeps the
@@ -174,6 +178,16 @@ class FileOperations(IndexingDispatcher):
                 # back after it could land once a delete has taken the file,
                 # bringing its chunks back. Sending the change again completes it.
                 raise
+            if writing_catalog:
+                # A lost commit response must not undo a successful update.
+                # Wait for the writer before deciding whether to compensate.
+                try:
+                    async with asyncio.timeout(self._timeout):
+                        current = await self._document_repo.get_file_metadata(file_id, partition, wait_for_writer=True)
+                except Exception as read_error:
+                    raise error from read_error
+                if current != catalog_metadata:
+                    raise
             try:
                 await self._upsert_entities(rows, protected_metadata=catalog_metadata)
             except Exception as exc:
@@ -182,8 +196,6 @@ class FileOperations(IndexingDispatcher):
                     error=str(exc),
                 )
             raise
-
-        await self._document_repo.update_file_metadata_in_db(file_id, partition, public_metadata)
 
     async def copy_file(
         self,
@@ -268,26 +280,34 @@ class FileOperations(IndexingDispatcher):
     ) -> None:
         content_sha256 = metadata.get("content_sha256")
         claimed_content = False
-        if content_sha256:
-            conflicting_file_id = await self._document_repo.claim_content_sha256(
-                file_id=target_file_id,
-                partition=target_partition,
-                content_sha256=content_sha256,
-                claim_token=claim_token,
-            )
-            if conflicting_file_id is not None:
-                raise ConflictError(
-                    f"This document already exists in partition '{target_partition}'.",
-                    code="DOCUMENT_CONTENT_EXISTS",
-                    existing_file_id=conflicting_file_id,
-                )
-            claimed_content = True
-
         # The copy's own object of the original, once made, and whether its
         # catalog row may exist: until then, a failure deletes the object.
         own_object: str | None = None
         row_may_exist = False
         try:
+            if content_sha256:
+                # Let the transaction finish before releasing this copy's unique
+                # token, even when cancellation races its commit.
+                claim = asyncio.create_task(
+                    self._document_repo.claim_content_sha256(
+                        file_id=target_file_id,
+                        partition=target_partition,
+                        content_sha256=content_sha256,
+                        claim_token=claim_token,
+                    )
+                )
+                claimed_content = True
+                cancelled = await wait_out(claim)
+                conflicting_file_id = claim.result()
+                if conflicting_file_id is not None:
+                    claimed_content = False
+                    raise ConflictError(
+                        f"This document already exists in partition '{target_partition}'.",
+                        code="DOCUMENT_CONTENT_EXISTS",
+                        existing_file_id=conflicting_file_id,
+                    )
+                if cancelled is not None:
+                    raise cancelled
             # Checked under the target's fence, which no upload can hold
             # meanwhile: the insert below would otherwise add these chunks to
             # the file already there, and its catalog write refuse the row.
@@ -295,6 +315,7 @@ class FileOperations(IndexingDispatcher):
                 raise target_exists(target_file_id, target_partition)
             # The source holds no fence, so copies of one file can run side by
             # side; it must be free before the read and unchanged after it.
+            revision = await self._document_repo.file_revision(file_id, partition) if fenced else None
             await self._file_fences.check_free(partition=partition, file_id=file_id, own_holder_id=claim_token)
             rows = await self._vector_store.query_chunks_by_filter(
                 self._collection,
@@ -312,6 +333,8 @@ class FileOperations(IndexingDispatcher):
                 read_again=lambda: self._document_repo.get_file_metadata(file_id, partition),
                 own_holder_id=claim_token,
             )
+            if fenced and revision != await self._document_repo.file_revision(file_id, partition):
+                raise changed_during_copy(file_id, partition)
             if not rows:
                 raise DocumentNotFoundError(f"No indexed chunks found for file '{file_id}' in partition '{partition}'.")
 
@@ -356,10 +379,9 @@ class FileOperations(IndexingDispatcher):
             if fenced:
                 catalog_kwargs["fence_holder_id"] = claim_token
             refused = False
-            # Until a failure shows the row isn't in, the copy's original stays.
-            row_may_exist = True
             try:
                 await self._insert_entities(entities, protected_metadata=file_metadata)
+                row_may_exist = True
                 inserted = await self._document_repo.add_file_to_partition(
                     file_id=target_file_id,
                     partition=target_partition,
@@ -401,7 +423,7 @@ class FileOperations(IndexingDispatcher):
                 # Shielded, as the cancel that stopped the copy would otherwise
                 # stop this too: an anyio cancel scope (an MCP tool call)
                 # cancels every await of the cancelled task.
-                nothing_written = refused or isinstance(exc, CatalogWriteNotStartedError)
+                nothing_written = not row_may_exist or refused or isinstance(exc, CatalogWriteNotStartedError)
 
                 async def settle() -> None:
                     nonlocal row_may_exist
@@ -424,12 +446,21 @@ class FileOperations(IndexingDispatcher):
             raise
         finally:
             if claimed_content:
-                await self._document_repo.release_content_sha256_claim(
-                    file_id=target_file_id,
-                    partition=target_partition,
-                    content_sha256=content_sha256,
-                    claim_token=claim_token,
+                release = asyncio.create_task(
+                    self._document_repo.release_content_sha256_claim(
+                        file_id=target_file_id,
+                        partition=target_partition,
+                        content_sha256=content_sha256,
+                        claim_token=claim_token,
+                    )
                 )
+                cancelled = await wait_out(release)
+                try:
+                    release.result()
+                except Exception as exc:
+                    logger.warning("Copy claim release failed", file_id=target_file_id, error_type=type(exc).__name__)
+                if cancelled is not None:
+                    raise cancelled
 
     async def _target_is_there(self, file_id: str, partition: str) -> bool:
         if self._partition_repo is not None:

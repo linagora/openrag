@@ -4136,12 +4136,19 @@ async def test_a_copy_that_fails_before_its_row_is_in_deletes_its_object_and_chu
 
 
 @pytest.mark.asyncio
-async def test_a_copy_whose_catalog_write_never_began_cleans_up_without_reading_its_row(memory_object_store) -> None:
+@pytest.mark.parametrize("where", ["chunks", "catalog"])
+async def test_a_copy_whose_catalog_write_never_began_cleans_up_without_reading_its_row(
+    memory_object_store, where
+) -> None:
     # The database is still down when the copy would read its row back: the
     # write that never began is known to have written nothing all the same.
     document_repo, vector_store = _document_repo(), _vector_store()
     source_key = await _source_row(memory_object_store, document_repo)
-    document_repo.add_file_to_partition.side_effect = CatalogWriteNotStartedError("no connection")
+    failure = ConnectionError("insert failed") if where == "chunks" else CatalogWriteNotStartedError("no connection")
+    if where == "chunks":
+        vector_store.insert_entities.side_effect = failure
+    else:
+        document_repo.add_file_to_partition.side_effect = failure
     source_row = document_repo.get_file_metadata.return_value
 
     async def read_back(file_id, _partition):
@@ -4151,7 +4158,7 @@ async def test_a_copy_whose_catalog_write_never_began_cleans_up_without_reading_
 
     document_repo.get_file_metadata.side_effect = read_back
 
-    with pytest.raises(CatalogWriteNotStartedError):
+    with pytest.raises(type(failure)):
         await _copy_into_tenant_b(
             _copying_dispatcher(memory_object_store, document_repo=document_repo, vector_store=vector_store)
         )

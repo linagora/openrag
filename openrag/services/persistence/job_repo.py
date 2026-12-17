@@ -1777,6 +1777,15 @@ class PgJobRepository(JobRepository):
                 )
             return "requested"
 
+    async def has_running_file_job(self, partition: str, file_id: str) -> bool:
+        """Whether a queue attempt can still have vector writes in flight."""
+        return await self.pool.fetchval(
+            """SELECT EXISTS (SELECT 1 FROM jobs WHERE partition = $1 AND file_id = $2
+                              AND lane IS NOT NULL AND status = 'SERIALIZING')""",
+            partition,
+            file_id,
+        )
+
     async def cancel_file_jobs(
         self,
         partition: str,

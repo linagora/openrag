@@ -49,7 +49,7 @@ from core.utils.object_keys import absolute_source
 from services.persistence.errors import translates_postgres_errors
 from services.persistence.file_count import decrement_file_counts
 from services.persistence.queue_cancel import cancel_queue_jobs_on, lock_file_for_delete_on, lock_job_users_on
-from services.persistence.queue_locks import lock_enqueue_on
+from services.persistence.queue_locks import lock_enqueue_on, try_lock_enqueue_on
 from services.persistence.schema import KEYLESS_RELATIVE_SOURCE
 
 if TYPE_CHECKING:
@@ -568,9 +568,20 @@ class PgDocumentRepository(DocumentRepository):
             partition,
         )
 
-    async def get_file_metadata(self, file_id: str, partition: str) -> dict[str, Any] | None:
+    async def file_revision(self, file_id: str, partition: str) -> str | None:
+        """Opaque catalog revision for detecting edits during a fenced copy."""
+        # Only compared within one copy. Each committed update creates a
+        # new tuple, even if it restores the original metadata.
+        return await self.pool.fetchval(
+            "SELECT xmin::text FROM files WHERE file_id = $1 AND partition_name = $2", file_id, partition
+        )
+
+    async def get_file_metadata(
+        self, file_id: str, partition: str, *, wait_for_writer: bool = False
+    ) -> dict[str, Any] | None:
         row = await self.pool.fetchrow(
-            "SELECT file_metadata, partition_name, indexed_at FROM files WHERE file_id = $1 AND partition_name = $2",
+            "SELECT file_metadata, partition_name, indexed_at FROM files WHERE file_id = $1 AND partition_name = $2"
+            + (" FOR UPDATE" if wait_for_writer else ""),
             file_id,
             partition,
         )
@@ -672,7 +683,7 @@ class PgDocumentRepository(DocumentRepository):
     ) -> str | None:
         """Atomically reserve content while it is being indexed."""
         async with self.pool.acquire() as conn:
-            async with conn.transaction():
+            async with conn.transaction(isolation="read_committed"):
                 await conn.execute(
                     "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
                     partition,
@@ -690,26 +701,38 @@ class PgDocumentRepository(DocumentRepository):
                 if existing_file_id is not None and not (replace and existing_file_id == file_id):
                     return existing_file_id
 
-                # A queue job's claim lives as long as the job is not terminal,
-                # whatever its 24-hour expiry says: a job can wait in the queue
-                # longer than that.
-                await conn.execute(
-                    """
-                    DELETE FROM file_content_claims c
-                    WHERE c.partition_name = $1 AND c.content_sha256 = $2 AND c.expires_at <= NOW()
-                      AND NOT (
-                          c.claim_token LIKE $3 || '%'
-                          AND EXISTS (
-                              SELECT 1 FROM jobs j
-                               WHERE j.id = substr(c.claim_token, length($3) + 1)
-                                 AND j.lane IS NOT NULL AND j.status IN ('QUEUED', 'SERIALIZING')
-                          )
-                      )
-                    """,
+                # Give admission the same one-minute grace as Ray. Never wait
+                # on an enqueue while holding the digest lock. A fresh snapshot
+                # after taking the lock sees a commit racing this read.
+                stale = await conn.fetchval(
+                    """SELECT claim_token FROM file_content_claims
+                       WHERE partition_name = $1 AND content_sha256 = $2
+                         AND claim_token LIKE $3 AND expires_at <= now() + interval '23 hours 59 minutes'""",
                     partition,
                     content_sha256,
-                    QUEUE_CONTENT_CLAIM_TOKEN_PREFIX,
+                    f"{QUEUE_CONTENT_CLAIM_TOKEN_PREFIX}%",
                 )
+                if stale:
+                    job_id = stale.removeprefix(QUEUE_CONTENT_CLAIM_TOKEN_PREFIX)
+                    if await try_lock_enqueue_on(conn, job_id):
+                        await conn.execute(
+                            """DELETE FROM file_content_claims
+                               WHERE partition_name = $1 AND content_sha256 = $2 AND claim_token = $3
+                                 AND NOT EXISTS (SELECT 1 FROM jobs WHERE id = $4
+                                                 AND status IN ('QUEUED', 'SERIALIZING'))""",
+                            partition,
+                            content_sha256,
+                            stale,
+                            job_id,
+                        )
+                else:
+                    await conn.execute(
+                        """DELETE FROM file_content_claims WHERE partition_name = $1 AND content_sha256 = $2
+                           AND expires_at <= now() AND claim_token NOT LIKE $3""",
+                        partition,
+                        content_sha256,
+                        f"{QUEUE_CONTENT_CLAIM_TOKEN_PREFIX}%",
+                    )
                 # A claim's release (a settle, a cancel, a supersede) doesn't
                 # take the advisory lock: the claim that refused the insert can
                 # be gone by the read after it. Insert again then, rather than
@@ -729,16 +752,23 @@ class PgDocumentRepository(DocumentRepository):
                     )
                     if claimed is not None:
                         return None
-                    holder = await conn.fetchval(
+                    holder = await conn.fetchrow(
                         """
-                        SELECT file_id FROM file_content_claims
+                        SELECT file_id, claim_token FROM file_content_claims
                         WHERE partition_name = $1 AND content_sha256 = $2
                         """,
                         partition,
                         content_sha256,
                     )
                     if holder is not None:
-                        return holder
+                        if (
+                            claim_token.startswith(QUEUE_CONTENT_CLAIM_TOKEN_PREFIX)
+                            and holder["claim_token"] == claim_token
+                            and holder["file_id"] == file_id
+                        ):
+                            # Enqueue compares the complete submission under its job lock.
+                            return None
+                        return holder["file_id"]
 
     async def get_recoverable_content_sha256_claim(
         self,
@@ -825,7 +855,7 @@ class PgDocumentRepository(DocumentRepository):
         claim_token: str,
     ) -> None:
         async with self.pool.acquire() as conn:
-            async with conn.transaction():
+            async with conn.transaction(isolation="read_committed"):
                 if claim_token.startswith(QUEUE_CONTENT_CLAIM_TOKEN_PREFIX):
                     # Wait for an uncertain COMMIT before undoing admission.
                     # A retry may also have accepted this same job meanwhile.

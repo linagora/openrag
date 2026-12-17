@@ -13,7 +13,13 @@ from core.ports.job_repo import JobRepository
 from core.ports.partition_repo import PartitionRepository
 from core.utils.cancellation import wait_out
 from core.utils.error_summary import extract_task_error_reason
-from core.utils.exceptions import ConflictError, OpenRAGError, mark_indexing_worker_may_be_running
+from core.utils.exceptions import (
+    ConflictError,
+    FileFenceUnavailableError,
+    OpenRAGError,
+    ServiceUnavailableError,
+    mark_indexing_worker_may_be_running,
+)
 from services.workers.file_operations import FileOperations
 from services.workers.parsers.routing import lane_for
 
@@ -153,15 +159,33 @@ class QueueDispatcher(FileOperations):
         # A missing partition takes no fence. Never delete storage belonging
         # to a partition recreated in the meantime.
         fence = await self._fences.get_live(partition=partition, file_id=file_id)
-        if fence is None or fence.kind != FileFenceKind.DELETE or fence.holder_id != holder:
+        if fence is None:
+            expired = await self._fences.get(partition=partition, file_id=file_id)
+            if expired and expired.kind == FileFenceKind.DELETE and expired.holder_id == holder:
+                raise FileFenceUnavailableError(file_id, partition)
+            return
+        if fence.kind != FileFenceKind.DELETE or fence.holder_id != holder:
             return
         await self._file_fences.hold(
             partition=partition,
             file_id=file_id,
             holder_id=holder,
             holder_kind=FileFenceKind.DELETE,
-            work=lambda: self._delete_storage(file_id=file_id, partition=partition),
+            work=lambda: self._drain_and_delete(partition, file_id),
         )
+
+    async def _drain_and_delete(self, partition: str, file_id: str) -> None:
+        # Cancellation prevents a catalog commit but cannot recall a vector
+        # batch already sent. Keep renewing the delete fence until settlement.
+        try:
+            async with asyncio.timeout(self._timeout):
+                while await self._jobs.has_running_file_job(partition, file_id):
+                    await asyncio.sleep(0.1)
+        except TimeoutError as exc:
+            raise ServiceUnavailableError(
+                "Indexing is still stopping. Please retry deletion.", code="INDEXING_STOP_TIMEOUT"
+            ) from exc
+        await self._delete_storage(file_id=file_id, partition=partition)
 
     async def cancel_task(self, task_id: str) -> bool:
         return await self._jobs.cancel_job(task_id) in {"cancelled", "requested"}

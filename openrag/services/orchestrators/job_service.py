@@ -24,6 +24,7 @@ from core.models.catalog import (
     TASK_CREATED_AT_METADATA_KEY,
     TASK_FINISHED_AT_METADATA_KEY,
     TERMINAL_TASK_STATES,
+    QueueTaskDetails,
     normalize_degraded_stages,
     reconcile_task_state,
 )
@@ -469,11 +470,12 @@ class JobService:
             except Exception as exc:
                 durable_read_failed = True
                 logger.warning("Failed to read durable job for task details", task_id=task_id, error=str(exc))
+        if self._tsm is None and durable_read_failed:
+            raise ServiceUnavailableError("Task details are temporarily unavailable.", code="TASK_DETAILS_UNAVAILABLE")
+        if job is not None and getattr(job, "lane", None) is not None:
+            info = _job_to_info(job)
+            return QueueTaskDetails(_task_details(info["details"])[0], info["state"])
         if self._tsm is None:
-            if durable_read_failed:
-                raise ServiceUnavailableError(
-                    "Task details are temporarily unavailable.", code="TASK_DETAILS_UNAVAILABLE"
-                )
             return _task_details(_job_to_info(job)["details"])[0] if job is not None else None
         if job is not None:
             durable_info = _job_to_info(job)
@@ -784,11 +786,16 @@ class JobService:
         if self._job_repo is None:
             return {}
         try:
-            jobs = await self._job_repo.list_jobs(
-                statuses=_durable_statuses(task_status),
-                user_id=None if is_admin else user_id,
-                limit=limit,
-            )
+            statuses = _durable_statuses(task_status)
+            owner = None if is_admin else user_id
+            if self._tsm is None and statuses is None:
+                # Read active first so a job finishing between reads cannot disappear.
+                jobs = await self._job_repo.list_jobs(statuses=list(_ACTIVE_STATES), user_id=owner, limit=None)
+                jobs += await self._job_repo.list_jobs(statuses=sorted(_TERMINAL_STATES), user_id=owner, limit=limit)
+            else:
+                if self._tsm is None and statuses and set(statuses).issubset(_ACTIVE_STATES):
+                    limit = None
+                jobs = await self._job_repo.list_jobs(statuses=statuses, user_id=owner, limit=limit)
         except Exception as exc:
             if self._tsm is None:
                 raise ServiceUnavailableError(
