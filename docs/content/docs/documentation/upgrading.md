@@ -93,9 +93,10 @@ the upgrade replaces that image with 18.7.0. If `PG_VERSION` prints anything oth
 than `18`, set `postgresql.image.repository` and `tag` to an image of that major and
 `postgresql.image.digest: ""`, or dump and restore into PostgreSQL 18. Bitnami
 publishes only `latest` under `bitnami/`, so that image comes from another
-repository, such as `bitnamilegacy/postgresql`, and the sub-chart renders it
-only with `global.security.allowInsecureImages: true`. Docker
-Compose is not affected.
+repository, such as `bitnamilegacy/postgresql`. The sub-chart accepts that
+legacy repository without the insecure-images flag; set
+`global.security.allowInsecureImages: true` only for an image from a registry
+or repository it rejects. Docker Compose is not affected.
 
 ## OpenRAG UNRELEASED on Kubernetes: `POSTGRES_AUTO_CREATE_DB` the chart refuses
 
