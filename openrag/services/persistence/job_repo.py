@@ -618,6 +618,8 @@ class PgJobRepository(JobRepository):
               AND (payload -> 'metadata') - 'source' - 'object_key' = $4::jsonb
               AND COALESCE(payload -> 'workspace_ids', 'null'::jsonb) = COALESCE($5::jsonb, 'null'::jsonb)
               AND COALESCE(payload -> 'callback_url', 'null'::jsonb) = COALESCE($6::jsonb, 'null'::jsonb)
+              AND COALESCE(payload -> 'indexation_config', 'null'::jsonb) = COALESCE($7::jsonb, 'null'::jsonb)
+              AND COALESCE(payload -> 'embedder_name', 'null'::jsonb) = COALESCE($8::jsonb, 'null'::jsonb)
             ORDER BY created_at DESC, id DESC
             """,
             job.partition,
@@ -626,6 +628,8 @@ class PgJobRepository(JobRepository):
             {key: value for key, value in payload["metadata"].items() if key not in {"source", "object_key"}},
             payload.get("workspace_ids"),
             payload.get("callback_url"),
+            payload.get("indexation_config"),
+            payload.get("embedder_name"),
         )
         for candidate in rows:
             previous = candidate["payload"]

@@ -694,6 +694,20 @@ class PgDocumentRepository(DocumentRepository):
         """Atomically reserve content while it is being indexed."""
         async with nullcontext(_connection) if _connection is not None else self.pool.acquire() as conn:
             async with conn.transaction(isolation="read_committed"):
+                # Same check and lock order as enqueue: the claim row's foreign
+                # key must not turn a missing partition into an ambiguous
+                # admission, and FOR KEY SHARE makes a concurrent delete wait
+                # for this transaction instead of racing the claim insert.
+                partition_id = await conn.fetchval(
+                    "SELECT id FROM partitions WHERE partition = $1 FOR KEY SHARE",
+                    partition,
+                )
+                if partition_id is None:
+                    raise OpenRAGError(
+                        "The requested partition does not exist.",
+                        code="PARTITION_NOT_FOUND",
+                        status_code=404,
+                    )
                 await conn.execute(
                     "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
                     partition,

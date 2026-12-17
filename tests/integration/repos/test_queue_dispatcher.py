@@ -1,13 +1,19 @@
 """Queue admission, file operations and task reads against PostgreSQL without actors."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
 from core.models.catalog import FileFenceKind
-from core.utils.exceptions import ConflictError, VDBUnavailableError, indexing_worker_may_be_running
+from core.utils.exceptions import (
+    ConflictError,
+    PostgresUnavailableError,
+    VDBUnavailableError,
+    indexing_worker_may_be_running,
+)
 from core.utils.failure_kind import classify_failure
 from cryptography.fernet import Fernet
 from services.orchestrators.job_service import JobService
@@ -55,7 +61,7 @@ async def submit(queue, task="one", file="file", digest=None, *, extra_metadata=
         },
         workspace_ids=["workspace"],
         replace=options.pop("replace", False),
-        indexation_config={"parsing_strategy": "marker"},
+        indexation_config=options.pop("indexation_config", {"parsing_strategy": "marker"}),
         embedder_name="model",
         require_existing_partition=True,
         **options,
@@ -81,6 +87,55 @@ async def test_worker_receives_snapshot_and_encrypted_callback(queue, postgres_s
     assert await postgres_store.job_repo.heartbeat_jobs(
         claims=[("one", job.attempt)], owner="worker", lease_seconds=60
     ) == {"one": True}
+
+
+async def test_a_digest_submission_to_a_missing_partition_gets_the_controlled_404(queue, postgres_store):
+    """A digest submission's content claim used to hit its partition foreign key first, surfacing an ambiguous
+    database error instead of PARTITION_NOT_FOUND, and marking the admission as maybe-committed (#1647 review)."""
+    dispatcher, user, _ = queue
+    from core.utils.exceptions import OpenRAGError
+
+    with pytest.raises(OpenRAGError) as err:
+        await dispatcher.dispatch_indexing(
+            task_id="no-partition",
+            partition="no-such-partition",
+            path="/data/no-partition",
+            user={"id": user, "password": "private"},
+            metadata={
+                "file_id": "no-partition",
+                "filename": "doc.pdf",
+                "object_key": "uploads/no-partition",
+                "content_sha256": "d" * 64,
+            },
+            workspace_ids=None,
+            replace=False,
+            indexation_config={"parsing_strategy": "marker"},
+        )
+    assert err.value.code == "PARTITION_NOT_FOUND" and err.value.status_code == 404
+    assert not indexing_worker_may_be_running(err.value)
+
+
+async def test_an_admission_exit_error_keeps_the_preservation_marker(queue, postgres_store, monkeypatch):
+    """A connection drop while leaving `queue_admission` (the session unlock) is translated to
+    `PostgresUnavailableError` — an OpenRAGError — after enqueue may have committed. It must keep the
+    preservation marker so the upload route doesn't delete an accepted job's staged object (#1647 review)."""
+    repo = postgres_store.job_repo
+    admission = repo.queue_admission
+
+    @asynccontextmanager
+    async def dropping_exit(job_id):
+        async with admission(job_id) as connection:
+            yield connection
+        # The decorator on the real context manager translates the drop like this.
+        raise PostgresUnavailableError("connection dropped during unlock") from OSError("dropped")
+
+    monkeypatch.setattr(repo, "queue_admission", dropping_exit)
+    from core.utils.exceptions import OpenRAGError
+
+    with pytest.raises(OpenRAGError) as err:
+        await submit(queue, task="admission-exit", file="admission-exit")
+    assert indexing_worker_may_be_running(err.value)
+    assert await queue[0].get_task_state("admission-exit") == "QUEUED"
 
 
 @pytest.mark.parametrize("replace", [False, True], ids=["another-users-slot", "replacement-with-own-slot"])
@@ -128,6 +183,26 @@ async def test_identical_replacement_keeps_the_unfinished_job(queue, postgres_st
     assert err.value.extra["existing_task_id"] == "one"
     assert await postgres_store.job_repo.get_job("retry") is None
     assert await postgres_store.pool.fetchval("SELECT claim_token FROM file_content_claims") == "job:one"
+
+
+async def test_a_replacement_with_a_different_processing_config_is_not_the_same_submission(queue, postgres_store):
+    """Same file, same digest, but a different indexation config or embedder: the pipeline would run differently,
+    so the replacement is queued instead of rejected as already indexing (#1647 review)."""
+    dispatcher, _, _ = queue
+    await submit(queue, digest="config", replace=True)
+
+    assert (
+        await submit(
+            queue,
+            "reconfigured",
+            digest="config",
+            replace=True,
+            indexation_config={"parsing_strategy": "marker", "max_topic_tags": 5},
+        )
+        == "reconfigured"
+    )
+    assert await dispatcher.get_task_state("one") == "CANCELLED"
+    assert await dispatcher.get_task_state("reconfigured") == "QUEUED"
 
 
 async def test_changed_replacement_inherits_a_running_jobs_claim(queue, postgres_store):
@@ -448,6 +523,36 @@ async def test_abandoned_claim_waits_for_grace_and_inflight_enqueue(queue, postg
             await asyncio.wait_for(submit(queue, digest="digest"), 3)
     await submit(queue, digest="digest")
     assert await pool.fetchval("SELECT claim_token FROM file_content_claims") == "job:one"
+
+
+async def test_delete_keeps_the_fence_when_the_drain_read_fails(queue, postgres_store, monkeypatch):
+    """A failed `has_running_file_job` means settlement is unconfirmed: the DELETE fence must be left in place
+    (as the drain timeout leaves it), not released while a worker's vector batch can still apply (#1647 review)."""
+    from core.utils.exceptions import FileFenceUnavailableError, PostgresUnavailableError
+
+    dispatcher, _, vectors = queue
+    await submit(queue, task="drain-read-fails", file="drain-read-fails")
+    repo = postgres_store.job_repo
+    [job] = await repo.claim_jobs(lanes=["gpu-marker"], limit=1, owner="worker", lease_seconds=60)
+
+    async def failing_read(partition, file_id):
+        raise PostgresUnavailableError("database unreachable")
+
+    monkeypatch.setattr(repo, "has_running_file_job", failing_read)
+    with pytest.raises(FileFenceUnavailableError, match="still stopping"):
+        await dispatcher.delete_file("drain-read-fails", PARTITION)
+
+    fence = await postgres_store.file_fence_repo.get_live(partition=PARTITION, file_id="drain-read-fails")
+    assert fence is not None and fence.kind == FileFenceKind.DELETE
+    vectors.delete_by_filter.assert_not_awaited()
+    # Cleanup for the session fixture: expire the retained fence, give the job
+    # back, then let a healthy read finish the delete.
+    monkeypatch.undo()
+    await postgres_store.pool.execute(
+        "UPDATE file_fences SET expires_at = now() - interval '1 second' WHERE file_id = 'drain-read-fails'"
+    )
+    await repo.give_back_job(job_id=job.id, attempt=job.attempt, owner="worker")
+    await dispatcher.delete_file("drain-read-fails", PARTITION)
 
 
 async def test_delete_raises_when_own_fence_expired(queue, postgres_store, monkeypatch):

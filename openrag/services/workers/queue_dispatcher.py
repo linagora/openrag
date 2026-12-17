@@ -17,6 +17,7 @@ from core.utils.exceptions import (
     ConflictError,
     FileFenceUnavailableError,
     OpenRAGError,
+    PostgresUnavailableError,
     mark_indexing_worker_may_be_running,
 )
 from services.workers.file_operations import FileOperations
@@ -100,7 +101,12 @@ class QueueDispatcher(FileOperations):
         cancelled = await wait_out(admission)
         try:
             accepted = admission.result()
-        except (OpenRAGError, ValueError):
+        except (OpenRAGError, ValueError) as exc:
+            if isinstance(exc, PostgresUnavailableError) or isinstance(exc.__cause__, OSError):
+                # Raised while leaving the admission context (its commit may
+                # already have landed): the same ambiguous outcome as a lost
+                # connection, so the staged upload is preserved too.
+                mark_indexing_worker_may_be_running(exc)
             raise
         except BaseException as exc:
             # A lost connection can leave the commit outcome unknown.
@@ -188,6 +194,13 @@ class QueueDispatcher(FileOperations):
         except TimeoutError as exc:
             # Keep the existing lease when the request stops waiting. A
             # competing metadata update must not start immediately.
+            raise FileFenceUnavailableError(
+                file_id, partition, message="Indexing is still stopping. Please retry deletion."
+            ) from exc
+        except Exception as exc:
+            # A failed drain read means settlement is unconfirmed, exactly like
+            # the timeout: keep the lease rather than release it while a
+            # worker's vector batch can still apply.
             raise FileFenceUnavailableError(
                 file_id, partition, message="Indexing is still stopping. Please retry deletion."
             ) from exc
