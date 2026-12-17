@@ -76,9 +76,9 @@ async def _startup() -> None:
     global _container
     if not ray.is_initialized():
         ray_address = os.environ.get("RAY_ADDRESS", "").strip()
-        if not ray_address:
+        if not ray_address or ray_address.lower() == "local":
             raise RuntimeError(
-                "RAY_ADDRESS is required to start the standalone MCP server. "
+                "RAY_ADDRESS must point to a shared Ray cluster (cannot be unset, blank, or 'local'). "
                 "Starting an embedded Ray cluster in the MCP process creates a separate "
                 "TaskStateManager and TaskCompletionTracker against the shared Postgres "
                 "database, causing the API and MCP trackers to mark each other's "

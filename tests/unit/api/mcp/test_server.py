@@ -284,8 +284,8 @@ async def test_startup_shuts_down_container_when_initialize_fails(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ray_address", [None, "", "   "])
-async def test_startup_refuses_without_ray_address(monkeypatch, ray_address):
+@pytest.mark.parametrize("ray_address", [None, "", "   ", "local", " local ", "LOCAL"])
+async def test_startup_refuses_without_shared_ray_address(monkeypatch, ray_address):
     if ray_address is None:
         monkeypatch.delenv("RAY_ADDRESS", raising=False)
     else:
@@ -306,8 +306,11 @@ async def test_startup_refuses_without_ray_address(monkeypatch, ray_address):
 
 
 @pytest.mark.asyncio
-async def test_startup_attaches_to_configured_ray_address(monkeypatch):
-    monkeypatch.setenv("RAY_ADDRESS", "  ray://head:10001  ")
+@pytest.mark.parametrize(
+    ("raw_address", "expected_address"), [("  ray://head:10001  ", "ray://head:10001"), ("auto", "auto")]
+)
+async def test_startup_attaches_to_configured_ray_address(monkeypatch, raw_address, expected_address):
+    monkeypatch.setenv("RAY_ADDRESS", raw_address)
 
     calls: list[object] = []
 
@@ -332,7 +335,7 @@ async def test_startup_attaches_to_configured_ray_address(monkeypatch):
     await server._startup()
 
     assert calls == [
-        ("ray.init", "ray://head:10001", True),
+        ("ray.init", expected_address, True),
         ("bootstrap", server.config),
         "initialize",
     ]
