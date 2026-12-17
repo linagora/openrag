@@ -268,17 +268,16 @@ sudo chmod 775 /app/model_weights
 
 ### Error with psycopg2
 
-After running `uv run pytest`, if you have this error:
+After running `uv run pytest` or `uv sync` or when `uv sync` syncs dependencies, if you have this error:
 
 ```
-Error: pg_config executable not found. pg_config is required to build psycopg2 from source
+Error: pg_config executable not found.
 ```
+
 To solve it, please run:
-```bash
-sudo apt-get install -y libpq-dev # on Debian/Ubuntu
-sudo dnf install -y postgresql-devel # on Fedora
-```
 
+- Debian/Ubuntu: ```sudo apt-get install -y libpq-dev gcc python3-dev```
+- Fedora with uv-managed Python 3.12: ```sudo dnf install -y libpq-devel gcc```
 
 </details>
 
