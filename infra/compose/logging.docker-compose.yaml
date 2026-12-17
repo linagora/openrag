@@ -32,6 +32,10 @@ services:
     environment:
       <<: *json_logs
 
+  indexing-worker-gpu:
+    environment:
+      <<: *json_logs
+
   alloy:
     image: grafana/alloy:v1.19.2
     container_name: openrag-alloy
