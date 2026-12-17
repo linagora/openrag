@@ -11,10 +11,11 @@ Notable shape vs the deleted legacy module:
 * ``@app.on_event("startup"/"shutdown")`` -> single ``@asynccontextmanager``
   lifespan (FastAPI deprecated ``on_event`` in 0.105+).
 * ``ray.init`` runs inside the lifespan rather than at module load, so
-  importing this module does not touch the Ray runtime. The worker
-  bootstrap (``services.workers.bootstrap``) is imported from the
-  lifespan immediately after ``ray.init`` to create the detached worker
-  actors before the container reads from them.
+  importing this module does not touch the Ray runtime, and only with
+  ``INDEXING_BACKEND=ray`` (``uses_ray``). The worker bootstrap
+  (``services.workers.bootstrap``) runs from the lifespan immediately
+  after ``ray.init`` to create the detached worker actors before the
+  container reads from them.
 """
 
 from __future__ import annotations
@@ -63,6 +64,7 @@ from api.routers.user.search import router as search_router
 from api.runtime_flags import WITH_CHAINLIT_UI, WITH_OPENAI_API
 from api.runtime_ui import get_grafana_url
 from core.config import load_config
+from core.config.indexing_backend import check_indexing_backend, uses_ray
 from core.utils.banner import print_startup_banner
 from core.utils.logging import get_logger
 from di.container import ServiceContainer
@@ -185,8 +187,11 @@ async def lifespan(app: FastAPI):
     Replaces the legacy ``@app.on_event("startup"/"shutdown")`` pair
     (deprecated since FastAPI 0.105). Order:
 
+    0. ``check_indexing_backend`` — a configuration that mixes the two
+       indexing backends stops the startup here.
     1. ``_init_ray`` (guarded by ``ray.is_initialized``) so test imports
-       can pre-initialise Ray with a custom ``runtime_env``.
+       can pre-initialise Ray with a custom ``runtime_env``. With
+       ``INDEXING_BACKEND=queue``, neither this step nor the next runs.
     2. ``services.workers.bootstrap`` — imported here (not at module
        load) so the detached worker actors are created with Ray live.
     3. ``ServiceContainer`` — best-effort, mirroring the legacy boot
@@ -199,19 +204,23 @@ async def lifespan(app: FastAPI):
        process-level singleton for callers that resolve it without a
        request; cleared on shutdown.
     """
-    if not ray.is_initialized():
-        logger.info("Startup: initializing Ray")
-        _init_ray()
-    logger.info("Startup: Ray is initialized")
+    check_indexing_backend(settings)
+    if uses_ray(settings):
+        if not ray.is_initialized():
+            logger.info("Startup: initializing Ray")
+            _init_ray()
+        logger.info("Startup: Ray is initialized")
 
-    # ``ensure_worker_bootstrap`` imports ``services.workers.bootstrap``
-    # for its side effect: creating the long-lived detached worker
-    # actors (TaskStateManager, MarkerPool, semaphores).
-    # The indirection through :mod:`di.workers` keeps API code free of
-    # direct ``services.workers`` imports.
-    logger.info("Startup: initializing worker bootstrap")
-    ensure_worker_bootstrap(settings)
-    logger.info("Startup: worker bootstrap initialized")
+        # ``ensure_worker_bootstrap`` imports ``services.workers.bootstrap``
+        # for its side effect: creating the long-lived detached worker
+        # actors (TaskStateManager, MarkerPool, semaphores).
+        # The indirection through :mod:`di.workers` keeps API code free of
+        # direct ``services.workers`` imports.
+        logger.info("Startup: initializing worker bootstrap")
+        ensure_worker_bootstrap(settings)
+        logger.info("Startup: worker bootstrap initialized")
+    else:
+        logger.info("Startup: the indexing backend is queue, Ray is not started")
 
     container: ServiceContainer | None
     try:
@@ -433,6 +442,8 @@ if WITH_CHAINLIT_UI:
 
 
 if __name__ == "__main__":
+    # Before Ray Serve starts Ray: Ray Serve on with the queue is refused.
+    check_indexing_backend(settings)
     if settings.ray.serve.enable:
         from ray import serve
 

@@ -689,6 +689,7 @@ users = Table(
     Column("is_admin", Boolean, default=False, nullable=False),
     Column("created_at", DateTime, default=datetime.now, nullable=False),
     Column("file_quota", Integer, nullable=True, default=None),
+    Column("unfinished_jobs_limit", Integer, nullable=True),
     Column("file_count", Integer, nullable=False, default=0),
     # Provisioned from ``auth.seed_users``: only these rows are updated or
     # revoked by startup seeding (see ``PgUserRepository.ensure_seed_users``).
