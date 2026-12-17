@@ -725,17 +725,17 @@ async def test_a_content_claim_released_between_the_insert_and_the_read_is_taken
     """A release takes no advisory lock: the holder can be gone by the read, and "reserved" needs a row."""
     holder = await _enqueue(postgres_store, submission)
     await _content_claim(postgres_store, holder.id, holder.file_id)
-    original = asyncpg.connection.Connection.fetchval
+    original = asyncpg.connection.Connection.fetchrow
     released = False
 
     async def release_before_the_read(self, query, *args, **kwargs):
         nonlocal released
-        if "SELECT file_id FROM file_content_claims" in query and not released:
+        if "SELECT file_id, claim_token FROM file_content_claims" in query and not released:
             released = True
             await postgres_store.pool.execute("DELETE FROM file_content_claims")
         return await original(self, query, *args, **kwargs)
 
-    monkeypatch.setattr(asyncpg.connection.Connection, "fetchval", release_before_the_read)
+    monkeypatch.setattr(asyncpg.connection.Connection, "fetchrow", release_before_the_read)
     claim = await postgres_store.document_repo.claim_content_sha256(
         file_id="other-file", partition=PARTITION, content_sha256="c" * 64, claim_token="indexing:other"
     )
@@ -1771,7 +1771,7 @@ async def test_a_file_cancel_of_a_missing_partition_cancels_nothing(postgres_sto
     job = await _enqueue(postgres_store, submission)
     await postgres_store.pool.execute("DELETE FROM partitions WHERE partition = $1", PARTITION)
 
-    assert await postgres_store.job_repo.cancel_file_jobs(PARTITION, job.file_id, delete_holder_id="delete-1") == 0
+    assert await postgres_store.job_repo.cancel_file_jobs(PARTITION, job.file_id, delete_holder_id="delete-1") is None
     assert not await postgres_store.document_repo.remove_file_from_partition(job.file_id, PARTITION)
 
     assert (await _row(postgres_store, job.id))["status"] == "QUEUED"

@@ -155,17 +155,13 @@ class QueueDispatcher(FileOperations):
 
     async def delete_file(self, file_id: str, partition: str) -> None:
         holder = uuid.uuid4().hex
-        await self._jobs.cancel_file_jobs(partition, file_id, delete_holder_id=holder)
-        # A missing partition takes no fence. Never delete storage belonging
-        # to a partition recreated in the meantime.
+        cancelled = await self._jobs.cancel_file_jobs(partition, file_id, delete_holder_id=holder)
+        if cancelled is None:
+            # The partition was absent when the transaction ran.
+            return
         fence = await self._fences.get_live(partition=partition, file_id=file_id)
-        if fence is None:
-            expired = await self._fences.get(partition=partition, file_id=file_id)
-            if expired and expired.kind == FileFenceKind.DELETE and expired.holder_id == holder:
-                raise FileFenceUnavailableError(file_id, partition)
-            return
-        if fence.kind != FileFenceKind.DELETE or fence.holder_id != holder:
-            return
+        if fence is None or fence.kind != FileFenceKind.DELETE or fence.holder_id != holder:
+            raise FileFenceUnavailableError(file_id, partition)
         await self._file_fences.hold(
             partition=partition,
             file_id=file_id,
@@ -188,7 +184,10 @@ class QueueDispatcher(FileOperations):
         await self._delete_storage(file_id=file_id, partition=partition)
 
     async def cancel_task(self, task_id: str) -> bool:
-        return await self._jobs.cancel_job(task_id) in {"cancelled", "requested"}
+        outcome = await self._jobs.cancel_job(task_id)
+        if outcome == "committed":
+            raise ConflictError("Indexing has committed and cannot be cancelled.", code="INDEXING_ALREADY_COMMITTED")
+        return outcome in {"cancelled", "requested"}
 
     async def get_task_state(self, task_id: str) -> str | None:
         job = await self._jobs.get_job(task_id)

@@ -788,12 +788,12 @@ class JobService:
         try:
             statuses = _durable_statuses(task_status)
             owner = None if is_admin else user_id
-            if self._tsm is None and statuses is None:
+            if statuses is None:
                 # Read active first so a job finishing between reads cannot disappear.
                 jobs = await self._job_repo.list_jobs(statuses=list(_ACTIVE_STATES), user_id=owner, limit=None)
                 jobs += await self._job_repo.list_jobs(statuses=sorted(_TERMINAL_STATES), user_id=owner, limit=limit)
             else:
-                if self._tsm is None and statuses and set(statuses).issubset(_ACTIVE_STATES):
+                if statuses and set(statuses).issubset(_ACTIVE_STATES):
                     limit = None
                 jobs = await self._job_repo.list_jobs(statuses=statuses, user_id=owner, limit=limit)
         except Exception as exc:

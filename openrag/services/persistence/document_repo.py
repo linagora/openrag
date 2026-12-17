@@ -579,12 +579,20 @@ class PgDocumentRepository(DocumentRepository):
     async def get_file_metadata(
         self, file_id: str, partition: str, *, wait_for_writer: bool = False
     ) -> dict[str, Any] | None:
-        row = await self.pool.fetchrow(
-            "SELECT file_metadata, partition_name, indexed_at FROM files WHERE file_id = $1 AND partition_name = $2"
-            + (" FOR UPDATE" if wait_for_writer else ""),
-            file_id,
-            partition,
-        )
+        sql = "SELECT file_metadata, partition_name, indexed_at FROM files WHERE file_id = $1 AND partition_name = $2"
+        if wait_for_writer:
+            async with self.pool.acquire() as conn, conn.transaction(isolation="read_committed"):
+                await conn.execute("SELECT id FROM partitions WHERE partition = $1 FOR KEY SHARE", partition)
+                # A pending insert has no visible file row to lock yet. The
+                # catalog writer holds the fence row until its transaction ends.
+                await conn.execute(
+                    "SELECT 1 FROM file_fences WHERE partition_name = $1 AND file_id = $2 FOR UPDATE",
+                    partition,
+                    file_id,
+                )
+                row = await conn.fetchrow(sql + " FOR UPDATE", file_id, partition)
+        else:
+            row = await self.pool.fetchrow(sql, file_id, partition)
         if row is None:
             return None
         indexed_at = row["indexed_at"]

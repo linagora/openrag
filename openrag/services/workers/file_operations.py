@@ -427,7 +427,9 @@ class FileOperations(IndexingDispatcher):
 
                 async def settle() -> None:
                     nonlocal row_may_exist
-                    if nothing_written or not await self._copy_committed(target_file_id, target_partition, indexed_at):
+                    if nothing_written or not await self._copy_committed(
+                        target_file_id, target_partition, indexed_at, fenced=fenced
+                    ):
                         row_may_exist = False
                         await self._cleanup_submitted_vectors(
                             claim_token, metadata={"file_id": target_file_id}, partition=target_partition
@@ -507,7 +509,7 @@ class FileOperations(IndexingDispatcher):
             raise
         return key
 
-    async def _copy_committed(self, file_id: str, partition: str, indexed_at: datetime) -> bool:
+    async def _copy_committed(self, file_id: str, partition: str, indexed_at: datetime, *, fenced: bool) -> bool:
         """Whether this copy's catalog row is in, told apart from any other by its ``indexed_at``.
 
         An answer the database can't give counts as committed: vectors left
@@ -515,7 +517,11 @@ class FileOperations(IndexingDispatcher):
         left without its vectors would show a file with nothing to search.
         """
         try:
-            row = await self._document_repo.get_file_metadata(file_id, partition)
+            async with asyncio.timeout(self._timeout):
+                if fenced:
+                    row = await self._document_repo.get_file_metadata(file_id, partition, wait_for_writer=True)
+                else:
+                    row = await self._document_repo.get_file_metadata(file_id, partition)
         except Exception as exc:  # noqa: BLE001 - kept vectors are the recoverable side
             logger.warning(
                 "Could not tell whether a failed copy committed; keeping its vectors",

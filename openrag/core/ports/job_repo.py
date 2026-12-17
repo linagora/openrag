@@ -238,13 +238,14 @@ class JobRepository(ABC):
         *,
         reason: str = "deleted",
         delete_holder_id: str | None = None,
-    ) -> int:
+    ) -> int | None:
         """Cancel every unfinished queue job of a file, for its delete.
 
         Queued ones end ``CANCELLED`` with ``error_code = reason``, running ones
         get ``cancel_requested``, all in one transaction; with
         ``delete_holder_id`` the delete takes the file's fence over in that
         transaction too, so no job of the file can commit after it.
+        Returns None if the partition was absent.
         Returns how many jobs this call cancelled or asked to stop: ``0``, with
         nothing changed, when the partition doesn't exist, as
         ``cancel_partition_jobs``. With ``delete_holder_id``, raises

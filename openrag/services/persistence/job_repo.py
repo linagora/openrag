@@ -427,6 +427,10 @@ class PgJobRepository(JobRepository):
                     conn, job.partition, job.file_id, job.user_id, default_quota, file_exists=file_exists
                 )
 
+            if not replace:
+                # Match account deletion: lock the user before its reservation.
+                await conn.execute("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE", job.user_id)
+
             # The upload route can already own this slot. Do not charge
             # twice or attach a different user's reservation to the job.
             slot_owner = await conn.fetchval(
@@ -1793,7 +1797,7 @@ class PgJobRepository(JobRepository):
         *,
         reason: str = DELETED_CODE,
         delete_holder_id: str | None = None,
-    ) -> int:
+    ) -> int | None:
         async with self.pool.acquire() as connection, connection.transaction():
             return await self._cancel_file_jobs_on(
                 connection, partition, file_id, reason=reason, delete_holder_id=delete_holder_id
@@ -1807,7 +1811,7 @@ class PgJobRepository(JobRepository):
         *,
         reason: str,
         delete_holder_id: str | None,
-    ) -> int:
+    ) -> int | None:
         # The partition, then the lock every fence acquire takes first: an
         # enqueue of this file in flight (a replace of an unfenced file)
         # commits before the jobs are read, and is cancelled with them; one
@@ -1817,7 +1821,7 @@ class PgJobRepository(JobRepository):
         # is gone: a recreated partition's upload isn't this cancel's, and
         # orphans are left to the sweeper, as for ``cancel_partition_jobs``.
         if not await lock_file_for_delete_on(connection, partition=partition, file_id=file_id):
-            return 0
+            return None
         if delete_holder_id is not None:
             # A delete takes over indexing only: another delete or a
             # metadata update keeps its fence while its lease runs, as

@@ -845,7 +845,24 @@ class WorkerDispatcher(FileOperations):
             task_description=f"get_object_ref({task_id})",
         )
         if obj_ref is None:
-            return False
+            # A PostgreSQL queue job left over after rollback has no Ray ref.
+            if self._job_repo is None:
+                return False
+            try:
+                job = await self._job_repo.get_job(task_id)
+            except Exception as exc:
+                raise ServiceUnavailableError(
+                    "Cannot check the indexing queue. Please retry cancellation.",
+                    code="INDEXING_QUEUE_UNAVAILABLE",
+                ) from exc
+            if job is None or job.lane is None:
+                return False
+            outcome = await self._job_repo.cancel_job(task_id)
+            if outcome == "committed":
+                raise ConflictError(
+                    "Indexing has committed and cannot be cancelled.", code="INDEXING_ALREADY_COMMITTED"
+                )
+            return outcome in {"cancelled", "requested"}
         # Fetching the ref made this process borrow it, and a task already
         # settled returns below without reading it.
         read_ref_when_settled(obj_ref)

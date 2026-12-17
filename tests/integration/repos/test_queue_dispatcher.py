@@ -161,7 +161,7 @@ async def test_delete_skips_a_new_partitions_fence(queue, postgres_store, monkey
     fences = postgres_store.file_fence_repo
 
     async def recreate_after_cancel(partition, file_id, *, delete_holder_id):
-        assert await cancel(partition, file_id, delete_holder_id=delete_holder_id) == 0
+        assert await cancel(partition, file_id, delete_holder_id=delete_holder_id) is None
         await postgres_store.partition_repo.create_partition(partition)
         # Match one half of the ownership check at a time.
         await fences.acquire(
@@ -171,7 +171,7 @@ async def test_delete_skips_a_new_partitions_fence(queue, postgres_store, monkey
             ttl_seconds=60,
             holder_id="other-delete" if kind == FileFenceKind.DELETE else delete_holder_id,
         )
-        return 0
+        return None
 
     monkeypatch.setattr(postgres_store.job_repo, "cancel_file_jobs", recreate_after_cancel)
     await dispatcher.delete_file("file", "recreated")
@@ -421,8 +421,9 @@ async def test_delete_raises_when_own_fence_expired(queue, postgres_store, monke
     cancel = postgres_store.job_repo.cancel_file_jobs
 
     async def expire(*args, **kwargs):
-        await cancel(*args, **kwargs)
+        result = await cancel(*args, **kwargs)
         await postgres_store.pool.execute("UPDATE file_fences SET expires_at = now() - interval '1 second'")
+        return result
 
     monkeypatch.setattr(postgres_store.job_repo, "cancel_file_jobs", expire)
     with pytest.raises(FileFenceUnavailableError):
