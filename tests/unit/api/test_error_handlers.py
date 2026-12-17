@@ -51,7 +51,13 @@ def app() -> FastAPI:
 
     @app.get("/raise/queue_limit")
     async def _raise_queue_limit() -> None:
-        raise OpenRAGError("Queue limit reached", code="INDEXING_QUEUE_LIMIT_REACHED", status_code=429, retry_after=60)
+        raise OpenRAGError(
+            "Queue limit reached",
+            code="INDEXING_QUEUE_LIMIT_REACHED",
+            status_code=429,
+            retry_after=60,
+            limit="partition",
+        )
 
     @app.get("/raise/validation")
     async def _raise_validation() -> None:
@@ -445,3 +451,4 @@ def test_queue_limit_includes_retry_after(app: FastAPI) -> None:
 
     assert response.status_code == 429
     assert response.headers["Retry-After"] == "60"
+    assert response.json()["extra"]["limit"] == "partition"
