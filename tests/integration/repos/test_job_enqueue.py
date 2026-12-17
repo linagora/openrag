@@ -331,17 +331,15 @@ async def test_a_replace_never_supersedes_a_ray_job_of_the_same_file(postgres_st
 
 async def test_a_freed_fence_goes_to_the_oldest_waiting_queue_job(postgres_store, submission):
     # The oldest is the one that must run first: a committed job back in
-    # QUEUED is older than the replace waiting behind it. Both are newer
-    # than their partition, as every job of a live partition is: an older one
-    # belongs to a deleted partition of the same name and is never handed it.
-    await postgres_store.pool.execute(
-        "UPDATE partitions SET created_at = now() - interval '1 hour' WHERE partition = $1", submission.partition
-    )
+    # QUEUED is older than the replace waiting behind it. Both carry their
+    # partition's id, as every job enqueue writes: one without it belongs to
+    # no partition and is never handed the fence (#1622).
     for job_id, age in (("newer-waiting", 60.0), ("oldest-waiting", 120.0)):
         await postgres_store.pool.execute(
             """
-            INSERT INTO jobs (id, status, partition, file_id, lane, object_key, created_at)
-            VALUES ($1, 'QUEUED', $2, $3, 'cpu', $4, now() - make_interval(secs => $5))
+            INSERT INTO jobs (id, status, partition, file_id, lane, object_key, created_at, partition_id)
+            VALUES ($1, 'QUEUED', $2::text, $3, 'cpu', $4, now() - make_interval(secs => $5),
+                    (SELECT id FROM partitions WHERE partition = $2::text))
             """,
             job_id,
             submission.partition,
@@ -381,11 +379,8 @@ async def test_a_settled_jobs_slot_goes_only_to_the_newest_replace_that_needs_on
     # T11 supersedes the rest.
     store = postgres_store
     user_id = submission.user_id
-    # The waiting jobs below are dated minutes back: their partition is older,
-    # or they'd be orphans of a partition recreated since, which get no slot.
-    await store.pool.execute(
-        "UPDATE partitions SET created_at = now() - interval '1 hour' WHERE partition = $1", submission.partition
-    )
+    # The waiting jobs below carry their partition's id, as every job enqueue
+    # writes: one without it is an orphan, which gets no slot (#1622).
     await store.pool.execute("UPDATE users SET file_quota = 5 WHERE id = $1", user_id)
     await store.user_repo.try_reserve_file_slot(user_id, "settled", default_quota=-1)
     await store.pool.execute(
@@ -399,8 +394,9 @@ async def test_a_settled_jobs_slot_goes_only_to_the_newest_replace_that_needs_on
     for job_id, age in (("older", 120.0), ("newer", 60.0)):
         await store.pool.execute(
             """
-            INSERT INTO jobs (id, status, partition, file_id, lane, user_id, payload, created_at)
-            VALUES ($1, 'QUEUED', $2, $3, 'cpu', $4, $5, now() - make_interval(secs => $6))
+            INSERT INTO jobs (id, status, partition, file_id, lane, user_id, payload, created_at, partition_id)
+            VALUES ($1, 'QUEUED', $2::text, $3, 'cpu', $4, $5, now() - make_interval(secs => $6),
+                    (SELECT id FROM partitions WHERE partition = $2::text))
             """,
             job_id,
             submission.partition,
@@ -1494,7 +1490,10 @@ async def test_claim_skips_expired_fence_held_by_a_queued_job(postgres_store, su
     await repository.enqueue(holder, default_quota=-1)
     # Model two persisted attempts for one file without exercising supersession.
     await postgres_store.pool.execute(
-        "INSERT INTO jobs (id, partition, file_id, user_id, lane, status) VALUES ($1, $2, $3, $4, 'cpu', 'QUEUED')",
+        """
+        INSERT INTO jobs (id, partition, partition_id, file_id, user_id, lane, status)
+        SELECT $1, p.partition, p.id, $3, $4, 'cpu', 'QUEUED' FROM partitions p WHERE p.partition = $2
+        """,
         submission.id,
         submission.partition,
         submission.file_id,
@@ -1516,8 +1515,9 @@ async def test_claim_skips_queued_jobs_whose_partition_was_deleted(postgres_stor
     repository = postgres_store.job_repo
     await postgres_store.pool.execute(
         """
-        INSERT INTO jobs (id, partition, file_id, user_id, lane, status, priority)
-        VALUES ('orphaned-partition-job', $1, 'orphaned-file', $2, 'cpu', 'QUEUED', 100)
+        INSERT INTO jobs (id, partition, partition_id, file_id, user_id, lane, status, priority)
+        SELECT 'orphaned-partition-job', p.partition, p.id, 'orphaned-file', $2, 'cpu', 'QUEUED', 100
+          FROM partitions p WHERE p.partition = $1
         """,
         submission.partition,
         submission.user_id,

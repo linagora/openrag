@@ -678,9 +678,7 @@ class PgJobRepository(JobRepository):
                               AND EXISTS (
                                   SELECT 1 FROM partitions p
                                    WHERE p.partition = j.partition
-                                     AND CASE WHEN j.partition_id IS NULL
-                                              THEN p.created_at AT TIME ZONE 'UTC' <= j.created_at
-                                              ELSE p.id = j.partition_id END
+                                     AND p.id = j.partition_id
                               )
                               AND NOT (j.id = ANY($4::text[]))
                               -- Claimable only (I7): not a job whose fence
@@ -740,9 +738,7 @@ class PgJobRepository(JobRepository):
                        AND EXISTS (
                            SELECT 1 FROM partitions p
                             WHERE p.partition = j.partition
-                              AND CASE WHEN j.partition_id IS NULL
-                                       THEN p.created_at AT TIME ZONE 'UTC' <= j.created_at
-                                       ELSE p.id = j.partition_id END
+                              AND p.id = j.partition_id
                        )
                        AND EXISTS (SELECT 1 FROM fence_lock)
                      FOR UPDATE OF j SKIP LOCKED
@@ -1885,9 +1881,7 @@ class PgJobRepository(JobRepository):
                    AND NOT EXISTS (
                        SELECT 1 FROM partitions p
                         WHERE p.partition = j.partition
-                          AND CASE WHEN j.partition_id IS NULL
-                                   THEN p.created_at AT TIME ZONE 'UTC' <= j.created_at
-                                   ELSE p.id = j.partition_id END
+                          AND p.id = j.partition_id
                    )
                  ORDER BY j.id
                  LIMIT $1
@@ -2072,9 +2066,7 @@ class PgJobRepository(JobRepository):
                AND NOT EXISTS (
                    SELECT 1 FROM partitions p
                     WHERE p.partition = j.partition
-                      AND CASE WHEN j.partition_id IS NULL
-                               THEN p.created_at AT TIME ZONE 'UTC' <= j.created_at
-                               ELSE p.id = j.partition_id END
+                      AND p.id = j.partition_id
                )
                FOR UPDATE OF j SKIP LOCKED
             """,
