@@ -182,3 +182,16 @@ def test_docling_timeout_rejects_zero_and_negative_values():
 def test_removed_image_captioning_url_key_is_ignored():
     # Removed in #1294: configs that still set it must keep loading.
     assert not hasattr(LoaderConfig(image_captioning_url=True), "image_captioning_url")
+
+
+def test_unfinished_job_limits_are_independent_and_opt_in(monkeypatch, tmp_path):
+    for scope in ("PARTITION", "USER"):
+        monkeypatch.setenv(f"INDEXING_MAX_UNFINISHED_JOBS_PER_{scope}", "")
+    config = load_config(config_path=tmp_path).rdb
+    assert config.indexing_max_unfinished_jobs_per_partition is None
+    assert config.indexing_max_unfinished_jobs_per_user is None
+    monkeypatch.setenv("INDEXING_MAX_UNFINISHED_JOBS_PER_PARTITION", "17")
+    monkeypatch.setenv("INDEXING_MAX_UNFINISHED_JOBS_PER_USER", "42")
+    config = load_config(config_path=tmp_path).rdb
+    assert config.indexing_max_unfinished_jobs_per_partition == 17
+    assert config.indexing_max_unfinished_jobs_per_user == 42

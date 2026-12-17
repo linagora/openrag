@@ -1300,11 +1300,17 @@ async def test_unfinished_job_cap_applies_to_admin_and_unlimited_users(postgres_
 
 
 @pytest.mark.parametrize("is_admin", [False, True])
-async def test_unfinished_job_cap_serializes_concurrent_submissions(postgres_store, submission, monkeypatch, is_admin):
+@pytest.mark.parametrize("scope", ["partition", "user"])
+async def test_unfinished_job_cap_serializes_concurrent_submissions(
+    postgres_store, submission, monkeypatch, is_admin, scope
+):
     user_id = await _create_user(postgres_store, is_admin=is_admin)
     first = submission.model_copy(update={"user_id": user_id})
     second = first.model_copy(update={"id": "second", "file_id": "other"})
     repository = postgres_store.job_repo
+    if scope == "partition":
+        monkeypatch.setattr(repository, "_max_unfinished_per_partition", 1)
+        second.user_id = await _create_user(postgres_store, is_admin=is_admin)
     acquire_fence = repository._file_fence_repo.acquire
     fence_reached = asyncio.get_running_loop().create_future()
     release_first = asyncio.Event()
@@ -1334,6 +1340,7 @@ async def test_unfinished_job_cap_serializes_concurrent_submissions(postgres_sto
     assert accepted.id == first.id
     assert isinstance(refused, OpenRAGError)
     assert refused.code == "INDEXING_QUEUE_LIMIT_REACHED"
+    assert refused.extra == {"limit": scope, "retry_after": 60}
     assert await repository.get_job(second.id) is None
     assert await postgres_store.file_fence_repo.get(partition=second.partition, file_id=second.file_id) is None
 
@@ -1912,8 +1919,134 @@ async def test_partition_delete_wait_does_not_block_same_user_in_other_partition
         assert (await asyncio.wait_for(pending, timeout=5)).id == blocked.id
 
 
-async def test_unfinished_queue_limit_ignores_ray_jobs(postgres_store, submission):
+@pytest.mark.parametrize("scope", ["user", "partition"])
+async def test_unfinished_queue_limit_ignores_ray_jobs(postgres_store, submission, monkeypatch, scope):
+    repo = postgres_store.job_repo
+    monkeypatch.setattr(repo, f"_max_unfinished_per_{scope}", 1)
     ray_job = submission.model_copy(update={"id": "ray-active", "lane": None, "file_id": "ray-file"})
-    await postgres_store.job_repo.upsert_job(ray_job)
-    admitted = await postgres_store.job_repo.enqueue(submission, default_quota=-1, max_unfinished_per_user=1)
+    await repo.upsert_job(ray_job)
+    admitted = await repo.enqueue(submission, default_quota=-1)
     assert admitted.id == submission.id
+
+
+async def test_user_limit_across_partitions_and_shared_account_exemption(postgres_store, submission, monkeypatch):
+    repo = postgres_store.job_repo
+    users = postgres_store.user_repo
+    account = await users.create_legacy_user(
+        display_name="shared",
+        external_user_id=None,
+        email=None,
+        is_admin=True,
+        file_quota=None,
+        unfinished_jobs_limit=1,
+    )
+    uid = account["id"]
+    assert account["unfinished_jobs_limit"] == 1
+    assert (await users.get_user_dict_by_id(uid))["unfinished_jobs_limit"] == 1
+    assert next(u for u in await users.list_users_dict() if u["id"] == uid)["unfinished_jobs_limit"] == 1
+    await postgres_store.partition_repo.create_partition("another")
+    first = submission.model_copy(update={"user_id": uid})
+    second = first.model_copy(update={"partition": "another", "id": "second", "object_key": _upload_key("second")})
+    monkeypatch.setattr(repo, "_max_unfinished_per_partition", 1)
+    await repo.enqueue(first, default_quota=-1)
+    assert (await repo.enqueue(first, default_quota=-1)).id == first.id
+    with pytest.raises(OpenRAGError) as err:
+        await repo.enqueue(second, default_quota=-1)
+    assert err.value.extra["limit"] == "user"
+    await users.update_user(uid, unfinished_jobs_limit=-1)
+    async with postgres_store.pool.acquire() as conn, conn.transaction():
+        await conn.execute("SELECT pg_advisory_xact_lock(hashtext('openrag.indexing.enqueue.user'), $1::integer)", uid)
+        await asyncio.wait_for(repo.enqueue(second, default_quota=-1, max_unfinished_per_user=1), timeout=3)
+    with pytest.raises(OpenRAGError) as err:
+        await repo.enqueue(first.model_copy(update={"id": "third", "file_id": "third"}), default_quota=-1)
+    assert err.value.extra["limit"] == "partition"
+    assert (await users.update_user(uid, unfinished_jobs_limit=None)).unfinished_jobs_limit is None
+    monkeypatch.setattr(repo, "_max_unfinished_per_partition", None)
+    with pytest.raises(OpenRAGError) as err:
+        await repo.enqueue(
+            first.model_copy(update={"id": "third", "file_id": "third"}), default_quota=-1, max_unfinished_per_user=1
+        )
+    assert err.value.extra["limit"] == "user"
+
+
+async def test_partition_cap_counts_running_jobs_across_lanes_until_settled(postgres_store, submission, monkeypatch):
+    repo = postgres_store.job_repo
+    monkeypatch.setattr(repo, "_max_unfinished_per_partition", 1)
+    await repo.enqueue(submission, default_quota=-1)
+    [running] = await repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=60)
+    other = submission.model_copy(
+        update={"id": "other", "file_id": "other", "lane": "gpu-marker", "object_key": _upload_key("other")}
+    )
+    with pytest.raises(OpenRAGError) as err:
+        await repo.enqueue(other, default_quota=-1, max_unfinished_per_user=1)
+    assert err.value.status_code == 429
+    assert err.value.extra == {"limit": "partition", "retry_after": 60}
+    assert await _reservations(postgres_store, submission.user_id) == 1
+    await repo.cancel_job(running.id)
+    await repo.settle_job(job_id=running.id, attempt=running.attempt, owner="worker", status=DocumentStatus.CANCELLED)
+    await repo.enqueue(other, default_quota=-1)
+
+
+async def test_concurrent_replacements_fit_both_caps_at_capacity(postgres_store, submission, monkeypatch):
+    repo = postgres_store.job_repo
+    monkeypatch.setattr(repo, "_max_unfinished_per_partition", 1)
+    monkeypatch.setattr(repo, "_max_unfinished_per_user", 1)
+    await repo.enqueue(submission, default_quota=-1)
+    replacements = [submission.model_copy(update={"id": key, "object_key": _upload_key(key)}) for key in ("a", "b")]
+    async with asyncio.timeout(10):
+        await asyncio.gather(*(repo.enqueue(job, default_quota=-1, replace=True) for job in replacements))
+    first = await repo.get_job(submission.id)
+    middle = await repo.get_job(first.superseded_by)
+    last = await repo.get_job(middle.superseded_by)
+    assert first.status == middle.status == DocumentStatus.CANCELLED
+    assert last.status == DocumentStatus.QUEUED
+    assert await _reservations(postgres_store, submission.user_id) == 1
+    fence = await postgres_store.file_fence_repo.get_live(partition=submission.partition, file_id=submission.file_id)
+    assert fence.holder_id == last.id
+
+
+async def test_replacing_another_users_job_does_not_free_personal_capacity(postgres_store, submission, monkeypatch):
+    repo = postgres_store.job_repo
+    monkeypatch.setattr(repo, "_max_unfinished_per_partition", 2)
+    monkeypatch.setattr(repo, "_max_unfinished_per_user", 1)
+    await repo.enqueue(submission, default_quota=-1)
+    other = await _create_user(postgres_store, file_quota=3)
+    busy = submission.model_copy(
+        update={"id": "busy", "file_id": "busy", "user_id": other, "object_key": _upload_key("busy")}
+    )
+    await repo.enqueue(busy, default_quota=-1)
+    replacement = submission.model_copy(update={"id": "new", "user_id": other, "object_key": _upload_key("new")})
+    with pytest.raises(OpenRAGError) as err:
+        await repo.enqueue(replacement, default_quota=-1, replace=True)
+    assert err.value.status_code == 429 and err.value.extra["limit"] == "user"
+    original = await repo.get_job(submission.id)
+    assert original.status == DocumentStatus.QUEUED and original.superseded_by is None
+    assert await repo.get_job("new") is None
+    assert await _reservations(postgres_store, submission.user_id) == 1
+    assert await _reservations(postgres_store, other) == 1
+    await repo.cancel_job(busy.id)
+    await repo.enqueue(replacement, default_quota=-1, replace=True)
+    assert (await repo.get_job(submission.id)).superseded_by == "new"
+
+
+@pytest.mark.parametrize("committed", [True, False])
+async def test_replacement_cannot_discount_a_job_that_must_finish(postgres_store, submission, monkeypatch, committed):
+    repo = postgres_store.job_repo
+    monkeypatch.setattr(repo, "_max_unfinished_per_partition", 1)
+    await repo.enqueue(submission, default_quota=-1)
+    if committed:
+        await postgres_store.pool.execute(
+            "INSERT INTO files (file_id, partition_name, file_metadata, indexed_by_job) VALUES ($1, $2, '{}'::json, $3)",
+            submission.file_id,
+            submission.partition,
+            submission.id,
+        )
+    else:
+        [running] = await repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=60)
+        assert running.id == submission.id
+    replacement = submission.model_copy(update={"id": "new", "object_key": _upload_key("new")})
+    with pytest.raises(OpenRAGError) as err:
+        await repo.enqueue(replacement, default_quota=-1, replace=True)
+    assert err.value.status_code == 429 and err.value.extra["limit"] == "partition"
+    assert (await repo.get_job(submission.id)).superseded_by is None
+    assert await repo.get_job("new") is None
