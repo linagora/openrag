@@ -190,6 +190,42 @@ async def test_delete_stops_waiting_replace_and_releases_fence(queue, postgres_s
     assert vectors.delete_by_filter.await_count == 2
 
 
+async def test_delete_waits_for_vector_write_after_the_job_is_reclaimed(queue, postgres_store):
+    from core.utils.exceptions import FileFenceLostError
+
+    dispatcher, _, vectors = queue
+    repo = postgres_store.job_repo
+    await submit(queue)
+    [job] = await repo.claim_jobs(lanes=["gpu-marker"], limit=1, owner="worker", lease_seconds=60)
+
+    guard = {"partition": PARTITION, "file_id": "file", "job_id": job.id, "attempt": job.attempt, "owner": "worker"}
+    deletion = None
+    try:
+        async with repo.vector_write_guard(**guard):
+            deletion = asyncio.create_task(dispatcher.delete_file("file", PARTITION))
+            async with asyncio.timeout(3):
+                while not (await repo.get_job(job.id)).cancel_requested:
+                    await asyncio.sleep(0.01)
+            await postgres_store.pool.execute(
+                "UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1", job.id
+            )
+            await repo.sweep_queue()
+            assert (await repo.get_job(job.id)).status.value == "CANCELLED"
+            assert await repo.has_running_file_job(PARTITION, "file")
+            vectors.delete_by_filter.assert_not_awaited()
+            assert not deletion.done()
+        await asyncio.wait_for(deletion, 3)
+    finally:
+        if deletion is not None and not deletion.done():
+            deletion.cancel()
+            await asyncio.gather(deletion, return_exceptions=True)
+
+    assert vectors.delete_by_filter.await_count == 2
+    with pytest.raises(FileFenceLostError):
+        async with repo.vector_write_guard(**guard):
+            pytest.fail("A reclaimed attempt must not start another vector write.")
+
+
 @pytest.mark.parametrize("kind", [FileFenceKind.DELETE, FileFenceKind.METADATA])
 async def test_delete_skips_a_new_partitions_fence(queue, postgres_store, monkeypatch, kind):
     dispatcher, _, vectors = queue

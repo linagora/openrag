@@ -221,6 +221,12 @@ class JobRepository(ABC):
         (D20). ``False``: the attempt is stale.
         """
 
+    def vector_write_guard(
+        self, *, partition: str, file_id: str, job_id: str, attempt: int, owner: str
+    ) -> AbstractAsyncContextManager[None]:
+        """Hold an attempt's vector write reservation independently of its lease."""
+        raise NotImplementedError
+
     @abstractmethod
     async def cancel_job(self, job_id: str) -> QueueCancelOutcome:
         """Cancel one queue job, queued or held by a worker.

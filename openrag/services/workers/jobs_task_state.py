@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import AbstractAsyncContextManager
+
 from core.models.catalog import DocumentStatus
 from core.ports.job_repo import JobRepository
 from core.ports.task_state import TaskCompletion, TaskRef, TaskStatePort
@@ -40,6 +42,14 @@ class JobsTaskState(TaskStatePort):
     def __init__(self, job_repo: JobRepository, *, lease_seconds: int) -> None:
         self._jobs = job_repo
         self._lease_seconds = lease_seconds
+
+    def vector_write_guard(self, task: TaskRef) -> AbstractAsyncContextManager[None]:
+        attempt, owner = _token(task)
+        if task.file_id is None:
+            raise ValueError("A queue vector write requires a file ID.")
+        return self._jobs.vector_write_guard(
+            partition=task.partition, file_id=task.file_id, job_id=task.task_id, attempt=attempt, owner=owner
+        )
 
     async def start(self, task: TaskRef) -> bool:
         attempt, owner = _token(task)
