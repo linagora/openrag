@@ -55,6 +55,7 @@ from core.utils.failure_kind import CANCELLED as CANCELLED_CODE
 from core.utils.failure_kind import DELETED as DELETED_CODE
 from core.utils.failure_kind import POISON, UNEXPECTED, Failure, failure_for_code
 from cryptography.fernet import InvalidToken
+from services.persistence.errors import translates_postgres_errors
 from services.persistence.file_fence_repo import PgFileFenceRepository
 from services.persistence.queue_callback import queue_callback_cipher
 from services.persistence.queue_cancel import cancel_queue_jobs_on, lock_file_for_delete_on, lock_job_users_on
@@ -169,6 +170,7 @@ _UPLOAD_UNREFERENCED = """
 """
 
 
+@translates_postgres_errors
 class PgJobRepository(JobRepository):
     """Store one row per indexing task, keyed by task id."""
 
