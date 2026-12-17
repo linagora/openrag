@@ -196,6 +196,7 @@ later, with a backoff. When it is `false`, don't resend it as it is.
 | `validation` | The request or the file was refused as invalid | `false` |
 | `quota_exceeded` | The user's file quota is reached: free some first | `false` |
 | `not_found` | The partition or the document is gone | `false` |
+| `transient` | The database rolled the work back for a conflict with another write (a serialization failure, a deadlock, a lock or statement timeout). Nothing is wrong with the file | `true` |
 | `unexpected` | Anything else, a parsing worker that died included (the file may be what killed it). Look at the task's error (`GET /indexer/task/{task_id}/error`) before deciding whether to resend | `false` |
 
 The list only grows: a code is never renamed or reused, and new ones can
