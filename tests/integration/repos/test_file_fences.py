@@ -8,7 +8,7 @@ import uuid
 import pytest
 import pytest_asyncio
 from core.models.catalog import DocumentStatus, FileFenceKind, IndexationJob
-from core.utils.exceptions import FileFenceLostError
+from core.utils.exceptions import FileFenceLostError, PostgresError
 from services.persistence.document_repo import _require_file_fence
 from services.storage.postgres_store import PostgresStore
 
@@ -699,8 +699,9 @@ async def test_catalog_recovery_limits_the_wait_for_a_stalled_writer(store):
     async with store.pool.acquire() as writer, writer.transaction():
         await _require_file_fence(writer, PARTITION, FILE_ID, "writer")
         start = asyncio.get_running_loop().time()
-        with pytest.raises(TimeoutError):
+        with pytest.raises(PostgresError) as error:
             await asyncio.wait_for(
                 store.document_repo.catalog_write_landed(PARTITION, FILE_ID, "writer", datetime.now(UTC)), timeout=10
             )
+        assert isinstance(error.value.__cause__, TimeoutError)
         assert 4.5 <= asyncio.get_running_loop().time() - start < 9
