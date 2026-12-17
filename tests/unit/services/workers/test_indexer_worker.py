@@ -178,6 +178,11 @@ class FakeDocumentRepo:
     def __init__(self) -> None:
         self.add_calls: list[dict[str, Any]] = []
         self.update_calls: list[dict[str, Any]] = []
+        #: ``indexed_at`` by ``(partition, file_id)``, for recovery after a failed write.
+        self.recorded: dict[tuple[str, str], Any] = {}
+
+    async def catalog_write_landed(self, partition, file_id, holder_id, indexed_at):
+        return (partition, file_id) in self.recorded and self.recorded[partition, file_id] == indexed_at
 
     async def add_file_to_partition(self, **kwargs: Any) -> bool:
         self._check_token(kwargs)
@@ -1260,7 +1265,8 @@ async def test_clean_reindex_clears_catalog_degradation(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_process_file_deletes_replaced_chunks_after_catalog_update(tmp_path: Path) -> None:
+@pytest.mark.parametrize("outcome", ["success", "committed", "unknown", "rollback"])
+async def test_process_file_deletes_replaced_chunks_after_catalog_update(tmp_path: Path, outcome) -> None:
     path = tmp_path / "doc.txt"
     path.write_bytes(b"content")
 
@@ -1269,6 +1275,7 @@ async def test_process_file_deletes_replaced_chunks_after_catalog_update(tmp_pat
             row["stored_count"] = 1
             row["stage"] = "stored"
             row[REPLACE_OLD_CHUNK_COLLECTION_ROW_KEY] = "default"
+            row["indexed_at"] = datetime.now().astimezone()
             row[REPLACE_OLD_CHUNK_IDS_ROW_KEY] = ["old-1", "old-2"]
             return row
 
@@ -1281,17 +1288,34 @@ async def test_process_file_deletes_replaced_chunks_after_catalog_update(tmp_pat
         vector_store=vector_store,
     )
 
-    await worker.process_file(
+    if outcome != "success":
+        repo.update_file_in_partition = AsyncMock(side_effect=ConnectionResetError("lost"))
+        repo.catalog_write_landed = AsyncMock(
+            return_value={"committed": True, "unknown": None, "rollback": False}[outcome]
+        )
+    run = worker.process_file(
         task_id="t-replace",
         path=str(path),
         metadata={"file_id": "f1"},
         partition="p",
         replace=True,
+        fence_holder_id="t-replace",
     )
 
-    assert len(repo.update_calls) == 1
-    assert vector_store.deleted_ids == [(["old-1", "old-2"], "default")]
-    assert vector_store.deleted_filters == []
+    if outcome in ("success", "committed"):
+        await run
+    else:
+        with pytest.raises(ConnectionResetError, match="lost"):
+            await run
+    if outcome == "success":
+        assert len(repo.update_calls) == 1
+    else:
+        repo.catalog_write_landed.assert_awaited_once_with(
+            "p", "f1", "t-replace", repo.update_file_in_partition.await_args.kwargs["indexed_at"]
+        )
+    expected = [(["old-1", "old-2"], "default")] if outcome in ("success", "committed") else []
+    assert vector_store.deleted_ids == expected
+    assert bool(vector_store.deleted_filters) is (outcome == "rollback")
 
 
 @pytest.mark.asyncio
@@ -1840,6 +1864,9 @@ async def test_process_file_drops_vectors_the_catalog_refuses_as_stale(tmp_path:
     class EditedEmbedderRepo:
         async def add_file_to_partition(self, **kwargs: Any) -> bool:
             raise ConflictError("changed", code="EMBEDDER_CHANGED_DURING_INDEXING")
+
+        async def catalog_write_landed(self, *args):
+            return False
 
     tsm = _fake_tsm()
     vector_store = FakeVectorStore()
@@ -3377,13 +3404,66 @@ async def test_a_catalog_write_that_never_began_removes_a_queue_attempts_chunks(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("landed", "cleaned"),
+    [
+        ("committed", False),  # the row carries this run's stamp: the chunks are the file's
+        ("nothing", True),  # no row: nothing landed
+        ("other-stamp", True),  # a row this write didn't stamp
+        ("unreadable", False),  # can't tell: the chunks stay
+    ],
+)
+async def test_a_ray_tasks_catalog_write_that_raises_keeps_its_chunks_when_the_row_landed(
+    tmp_path, callbacks, landed, cleaned
+) -> None:
+    """#1638: a Ray task's write can commit and then raise (a connection lost on its release). Its failure path
+    reads the row back under the file's fence before removing anything: a row stamped with this run's ``indexed_at``
+    means the write landed, and removing the chunks would leave an indexed file nothing can find."""
+    from datetime import UTC, datetime
+
+    docs = FakeDocumentRepo()
+
+    async def lost(**kwargs: Any) -> bool:
+        key = (kwargs["partition"], kwargs["file_id"])
+        if landed == "committed":
+            docs.recorded[key] = kwargs["indexed_at"]
+        elif landed == "other-stamp":
+            docs.recorded[key] = datetime(2020, 1, 1, tzinfo=UTC)
+        raise ConnectionResetError("connection lost on release")
+
+    async def unreadable(*args):
+        raise ConnectionResetError("still down")
+
+    docs.add_file_to_partition = lost
+    if landed == "unreadable":
+        docs.catalog_write_landed = unreadable
+    pipeline = _indexing_pipeline()
+    worker = IndexerWorker(pipeline=pipeline, task_state=RayTaskState(_fake_tsm()), document_repo=docs)
+
+    attach = AsyncMock()
+    run = worker.process_file(
+        task_id="t-1", path=_queue_file(tmp_path), metadata={"file_id": "f1"}, partition="p", before_success=attach
+    )
+    if landed == "committed":
+        await run
+        attach.assert_awaited_once()
+    else:
+        with pytest.raises(ConnectionResetError):
+            await run
+        attach.assert_not_awaited()
+
+    assert bool(pipeline.vector_store.deleted_filters) is cleaned
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("queue", "cleaned"), [(True, False), (False, True)], ids=["queue", "ray"])
 async def test_a_catalog_write_that_raises_after_a_possible_commit_keeps_a_queue_attempts_chunks(
     tmp_path, callbacks, queue, cleaned
 ) -> None:
     """CodeRabbit on #1614: a write can commit and then raise (a connection lost on its release). A queue attempt
-    then keeps its chunks: the next attempt keeps them if the catalog names the job, and removes them otherwise. The
-    Ray path is unchanged."""
+    then keeps its chunks: the next attempt keeps them if the catalog names the job, and removes them otherwise. A
+    Ray task reads the row back: here no row was written, so it removes them (the other cases:
+    test_a_ray_tasks_catalog_write_that_raises_keeps_its_chunks_when_the_row_landed)."""
     docs = FakeDocumentRepo()
 
     async def lost(**kwargs: Any) -> bool:

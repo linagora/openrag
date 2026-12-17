@@ -384,7 +384,21 @@ class IndexerWorker:
                         catalog_outcome_unknown = True
                         if on_catalog_write is not None:
                             on_catalog_write(None)
-                    raise
+                        raise
+                    # A lost response can follow a successful commit. Finish
+                    # the same workspace, tag and cleanup steps in that case.
+                    try:
+                        committed = await self._document_repo.catalog_write_landed(
+                            partition, file_id, fence_holder_id, indexed_at
+                        )
+                    except Exception:  # noqa: BLE001 - a failed read cannot justify deletion
+                        committed = None
+                    if committed is not True:
+                        catalog_outcome_unknown = committed is None
+                        if catalog_outcome_unknown:
+                            log.warning("Catalog outcome unknown, keeping this task's chunks")
+                        raise
+                    wrote_catalog = True
                 if not wrote_catalog:
                     if on_catalog_write is not None:
                         on_catalog_write(False)

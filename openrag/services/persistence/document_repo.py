@@ -276,6 +276,32 @@ class PgDocumentRepository(DocumentRepository):
 
     # ── DocumentRepository port methods ──────────────────────────────
 
+    async def catalog_write_landed(
+        self, partition: str, file_id: str, holder_id: str | None, indexed_at: datetime | None
+    ) -> bool | None:
+        if holder_id is None or indexed_at is None:
+            return None
+        async with self.pool.acquire() as conn, conn.transaction(isolation="read_committed"):
+            # The writer holds FOR SHARE until commit or rollback. Take a
+            # conflicting lock, then read the file in a fresh statement snapshot.
+            held = await conn.fetchval(
+                """SELECT 1 FROM file_fences
+                   WHERE partition_name = $1 AND file_id = $2 AND holder_id = $3
+                   FOR UPDATE""",
+                partition,
+                file_id,
+                holder_id,
+                timeout=5,
+            )
+            if not held:
+                return None
+            stamp = await conn.fetchval(
+                "SELECT indexed_at FROM files WHERE partition_name = $1 AND file_id = $2",
+                partition,
+                file_id,
+            )
+            return stamp == indexed_at
+
     async def get_indexed_documents(self, keys: Collection[tuple[str, str]]) -> dict[tuple[str, str], datetime]:
         if not keys:
             return {}

@@ -653,3 +653,54 @@ async def test_an_expired_fence_still_held_lets_its_holder_commit(store):
     )
 
     assert written is True
+
+
+@pytest.mark.parametrize("commit", [True, False])
+@pytest.mark.parametrize("replace", [True, False])
+async def test_catalog_recovery_waits_for_the_fenced_write(store, commit, replace):
+    from datetime import UTC, datetime
+
+    repo = store.document_repo
+    stamp = datetime.now(UTC)
+    if replace:
+        await repo.add_file_to_partition(file_id=FILE_ID, partition=PARTITION, file_metadata={})
+    await _acquire(store, "writer")
+    async with store.pool.acquire() as writer:
+        tx = writer.transaction()
+        await tx.start()
+        await _require_file_fence(writer, PARTITION, FILE_ID, "writer")
+        if replace:
+            await writer.execute(
+                "UPDATE files SET indexed_at=$3 WHERE partition_name=$1 AND file_id=$2", PARTITION, FILE_ID, stamp
+            )
+        else:
+            await writer.execute(
+                "INSERT INTO files(partition_name,file_id,indexed_at,file_metadata) VALUES ($1,$2,$3,'{}')",
+                PARTITION,
+                FILE_ID,
+                stamp,
+            )
+        reading = asyncio.create_task(repo.catalog_write_landed(PARTITION, FILE_ID, "writer", stamp))
+        await _wait_until_blocked_by(store, writer)
+        if commit:
+            await tx.commit()
+        else:
+            await tx.rollback()
+        assert await reading is commit
+    assert await repo.catalog_write_landed(PARTITION, FILE_ID, "lost", stamp) is None
+    assert await repo.catalog_write_landed(PARTITION, FILE_ID, None, stamp) is None
+    assert await repo.catalog_write_landed(PARTITION, FILE_ID, "writer", None) is None
+
+
+async def test_catalog_recovery_limits_the_wait_for_a_stalled_writer(store):
+    from datetime import UTC, datetime
+
+    await _acquire(store, "writer")
+    async with store.pool.acquire() as writer, writer.transaction():
+        await _require_file_fence(writer, PARTITION, FILE_ID, "writer")
+        start = asyncio.get_running_loop().time()
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(
+                store.document_repo.catalog_write_landed(PARTITION, FILE_ID, "writer", datetime.now(UTC)), timeout=10
+            )
+        assert 4.5 <= asyncio.get_running_loop().time() - start < 9
