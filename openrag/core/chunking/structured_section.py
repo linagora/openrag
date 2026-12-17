@@ -1111,21 +1111,28 @@ def _attribute_pages(unit: _Unit, pieces: list[str]) -> list[set[int]]:
     miss. Pieces are located by their opening line rather than by arithmetic:
     ``_greedy_split`` normalises whitespace, so offsets do not survive it.
     """
-    if not unit.page_marks:
+    marks = unit.page_marks
+    if not marks:
         return [set(unit.pages) for _ in pieces]
     text = unit.text
     out: list[set[int]] = []
     cursor = 0
+    first = 0
     for piece in pieces:
         probe = next((line for line in piece.splitlines() if line.strip()), "")[:60]
         start = text.find(probe, cursor) if probe else -1
         if start < 0:
             start = cursor
         end = start + len(piece)
-        pages = {page for offset, page in unit.page_marks if start <= offset < end}
-        opening = [page for offset, page in unit.page_marks if offset <= start]
-        if opening:
-            pages.add(opening[-1])
+        # Starts never move backwards, but repeated probes can overlap.
+        # Advance the shared cursor only to the start, not the end.
+        while first < len(marks) and marks[first][0] <= start:
+            first += 1
+        pages = {marks[first - 1][1]} if first else set()
+        i = first
+        while i < len(marks) and marks[i][0] < end:
+            pages.add(marks[i][1])
+            i += 1
         out.append(pages or set(unit.pages))
         cursor = max(cursor, start)
     return out

@@ -10,6 +10,7 @@ from core.chunking.registry import chunking_registry
 from core.chunking.structured_section import (
     _CLAUSE_RES,
     StructuredSectionChunker,
+    _attribute_pages,
     _greedy_split,
     _md_heading,
     _Unit,
@@ -842,6 +843,28 @@ def test_split_pieces_report_the_pages_they_actually_cover():
         opening_page = int(body.split()[1])  # "Page N sentence ..."
         assert chunk.page_number == opening_page, f"page={chunk.page_number} for text on page {opening_page}"
         assert chunk.metadata["page_range"] == str(opening_page)
+
+
+def test_page_attribution_keeps_the_opening_page_and_excludes_the_end_boundary():
+    unit = _Unit([], "abc\ndef\nghi", 3, pages={1, 2, 3}, page_marks=[(0, 1), (4, 2), (8, 3)])
+    assert _attribute_pages(unit, ["bc\ndef\n", "ghi"]) == [{1, 2}, {3}]
+
+
+def test_page_attribution_can_revisit_marks_when_piece_starts_repeat():
+    # The opening-line probe can locate two pieces at the same offset.
+    unit = _Unit([], "abc\ndef", 2, pages={1, 2}, page_marks=[(0, 1), (4, 2)])
+    assert _attribute_pages(unit, ["abc\ndef", "abc", "def"]) == [{1, 2}, {1}, {2}]
+
+
+def test_page_attribution_does_not_rescan_every_line_for_each_piece():
+    pieces = [f"Line {i:05d}" for i in range(15_000)]
+    stride = len(pieces[0]) + 1
+    marks = [(i * stride, 1) for i in range(len(pieces))]
+    unit = _Unit([], "\n".join(pieces), len(pieces), pages={1}, page_marks=marks)
+    start = time.perf_counter()
+    pages = _attribute_pages(unit, pieces)
+    assert time.perf_counter() - start < 1.0
+    assert pages == [{1}] * len(pieces)
 
 
 def test_paragraph_breaks_survive_into_the_body():
