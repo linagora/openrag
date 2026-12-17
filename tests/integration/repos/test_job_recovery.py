@@ -2095,3 +2095,58 @@ async def test_a_jobs_attachments_to_several_workspaces_at_once_never_deadlock(p
 
     assert results == [[], []]
     assert all(entry["done"] for entry in (await _attachment(postgres_store, job.id)).values())
+
+
+# --- An upload two unfinished jobs use ---------------------------
+
+
+async def test_a_job_may_delete_its_upload_only_once_no_other_unfinished_job_uses_it(postgres_store, submission):
+    """A replacement admitted with the same key reads it after this job ends: this job leaves it. Once the other job
+    has ended too, the key is free to delete."""
+    first = await _enqueue(postgres_store, submission, 1, object_key="uploads/shared")
+    second = await _enqueue(postgres_store, submission, 2, object_key="uploads/shared")
+    repo = postgres_store.job_repo
+
+    async with repo.upload_release(job_id=first.id, object_key="uploads/shared") as sole:
+        assert sole is False
+    await postgres_store.pool.execute("UPDATE jobs SET status = 'SERIALIZING' WHERE id = $1", second.id)
+    async with repo.upload_release(job_id=first.id, object_key="uploads/shared") as sole:
+        assert sole is False
+    await postgres_store.pool.execute("UPDATE jobs SET status = 'COMPLETED' WHERE id = $1", second.id)
+    async with repo.upload_release(job_id=first.id, object_key="uploads/shared") as sole:
+        assert sole is True
+    async with repo.upload_release(job_id=first.id, object_key=None) as sole:
+        assert sole is True
+
+
+async def test_an_upload_release_holds_the_keys_lock_until_it_exits(postgres_store, submission):
+    """The deletion runs inside the context: an enqueue of the key, which takes the same lock, can't adopt the key
+    between the check and the deletion."""
+    job = await _enqueue(postgres_store, submission, 1, object_key="uploads/held")
+    lock = "SELECT pg_try_advisory_lock(hashtextextended('indexing-upload-key:uploads/held', 0))"
+    unlock = "SELECT pg_advisory_unlock(hashtextextended('indexing-upload-key:uploads/held', 0))"
+
+    async with postgres_store.pool.acquire() as other:
+        async with postgres_store.job_repo.upload_release(job_id=job.id, object_key="uploads/held") as sole:
+            assert sole is True
+            assert await other.fetchval(lock) is False
+        assert await other.fetchval(lock) is True
+        await other.fetchval(unlock)
+
+
+async def test_upload_release_reads_after_an_inflight_enqueue_commits(postgres_store, submission):
+    from .test_file_fences import _wait_until_blocked_by
+
+    key = "uploads/held"
+    other = await _enqueue(postgres_store, submission, 2, object_key="uploads/other")
+
+    async def check():
+        async with postgres_store.job_repo.upload_release(job_id="finished", object_key=key) as sole:
+            return sole
+
+    async with postgres_store.pool.acquire() as conn, conn.transaction():
+        await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"indexing-upload-key:{key}")
+        await conn.execute("UPDATE jobs SET object_key=$1 WHERE id=$2", key, other.id)
+        checking = asyncio.create_task(check())
+        await _wait_until_blocked_by(postgres_store, conn)
+    assert await checking is False
