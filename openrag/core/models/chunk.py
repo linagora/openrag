@@ -7,9 +7,8 @@ from datetime import datetime
 from enum import Enum
 from typing import Any
 
+from core.models.catalog import INDEXING_TASK_ID_METADATA_KEY
 from pydantic import BaseModel, Field, PrivateAttr
-
-INDEXING_TASK_ID_METADATA_KEY = "_openrag_indexing_task_id"
 
 
 def chunk_generation(row: dict[str, Any]) -> datetime | None:

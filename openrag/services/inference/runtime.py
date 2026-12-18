@@ -5,6 +5,7 @@ import functools
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 from core.config import load_config
 from core.utils.logging import get_logger
@@ -128,17 +129,27 @@ async def detect_language_off_loop(text: str, *, min_confidence: float = 0.0):
 _process_local_semaphores: dict[str, asyncio.Semaphore] | None = None
 
 
-def use_process_local_semaphores() -> None:
+def use_process_local_semaphores(settings: Any = None) -> None:
     """Bound this process's inference calls itself, instead of through Ray actors.
 
     For a process that runs without a Ray cluster, such as a queue worker.
     Each semaphore then bounds this process's calls only: N such processes
     send up to N times the configured limit to an endpoint. Called before
     the first inference call; again is a no-op.
+
+    With ``settings``, the shared semaphores are created with its limits.
+    A semaphore keeps the limit it was created with, and the calls that take
+    it later (``get_vlm_semaphore()`` in the caption stage) read
+    ``load_config()``: without this, a runtime built from injected settings
+    would bound its VLM calls by another configuration's limit.
     """
     global _process_local_semaphores
     if _process_local_semaphores is None:
         _process_local_semaphores = {}
+    if settings is not None:
+        inference_semaphore("llmSemaphore", settings.semaphore.llm_semaphore)
+        inference_semaphore("vlmSemaphore", settings.semaphore.vlm_semaphore)
+        inference_semaphore("audioSemaphore", settings.loader.transcriber.max_concurrent_chunks)
 
 
 def inference_semaphore(name: str, max_concurrent_ops: int) -> DistributedSemaphore | asyncio.Semaphore:

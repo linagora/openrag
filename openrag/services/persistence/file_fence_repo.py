@@ -277,8 +277,12 @@ class PgFileFenceRepository(FileFenceRepository):
         )
         return _row_to_fence(row) if row is not None else None
 
-    async def get_live(self, *, partition: str, file_id: str) -> FileFence | None:
-        row = await self.pool.fetchrow(_LIVE_SQL, partition, file_id, _TERMINAL_JOB_STATUSES)
+    async def get_live(
+        self, *, partition: str, file_id: str, _connection: asyncpg.Connection | None = None
+    ) -> FileFence | None:
+        row = await (_connection if _connection is not None else self.pool).fetchrow(
+            _LIVE_SQL, partition, file_id, _TERMINAL_JOB_STATUSES
+        )
         return _row_to_fence(row) if row is not None else None
 
 
