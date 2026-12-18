@@ -508,11 +508,15 @@ class _LogSpy:
 
 @pytest.mark.parametrize(
     ("user_partitions", "logged"),
-    [([], True), ([{"partition": "default", "role": "owner"}], False)],
+    [
+        ([], True),
+        ([{"partition": "default", "role": "editor"}], True),
+        ([{"partition": "default", "role": "owner"}], False),
+    ],
 )
 @pytest.mark.asyncio
-async def test_a_member_change_by_a_non_member_is_logged(monkeypatch, async_client_factory, user_partitions, logged):
-    """#287: an admin outside the partition leaves a record of each change; an owner doesn't need one."""
+async def test_a_member_change_by_a_non_owner_is_logged(monkeypatch, async_client_factory, user_partitions, logged):
+    """#287: an admin who doesn't own the partition, member or not, leaves a record of each change; an owner doesn't."""
     spy = _LogSpy()
     monkeypatch.setattr(partitions, "logger", spy)
     mrepo = _MemberRouteMembershipRepo(owners={1, 2})
@@ -526,7 +530,7 @@ async def test_a_member_change_by_a_non_member_is_logged(monkeypatch, async_clie
         assert spy.records == [
             (
                 {"actor_user_id": "admin", "partition": "default", "change": "remove", "user_id": 2},
-                "Partition members changed by an admin who is not a member",
+                "Partition members changed by an admin who is not an owner",
             )
         ]
     else:

@@ -57,15 +57,15 @@ def _require_service_method(service, method_name: str):
     return method
 
 
-def _log_change_by_non_member(user, user_partitions, partition: str, change: str, **details) -> None:
-    """Record a member change made by someone outside the partition: an admin (#287).
+def _log_change_by_non_owner(user, user_partitions, partition: str, change: str, **details) -> None:
+    """Record a member change made by someone who doesn't own the partition: an admin (#287).
 
-    An owner's own changes need no record here; an admin's would otherwise leave none.
+    An owner's own changes need no record here; an admin's, member or not, would otherwise leave none.
     """
-    if any(p.get("partition") == partition for p in user_partitions):
+    if any(p.get("partition") == partition and p.get("role") == "owner" for p in user_partitions):
         return
     logger.bind(actor_user_id=user.get("id"), partition=partition, change=change, **details).info(
-        "Partition members changed by an admin who is not a member"
+        "Partition members changed by an admin who is not an owner"
     )
 
 
@@ -613,7 +613,7 @@ async def add_partition_user(
 ):
     """Add a user as a member of the given partition."""
     await service.add_member(partition=partition, user_id=user_id, role=role)
-    _log_change_by_non_member(member_manager, user_partitions, partition, "add", user_id=user_id, role=role)
+    _log_change_by_non_owner(member_manager, user_partitions, partition, "add", user_id=user_id, role=role)
     return Response(status_code=status.HTTP_201_CREATED)
 
 
@@ -647,7 +647,7 @@ async def remove_partition_user(
 ):
     """Remove a user from the given partition."""
     await service.remove_member(partition=partition, user_id=user_id)
-    _log_change_by_non_member(member_manager, user_partitions, partition, "remove", user_id=user_id)
+    _log_change_by_non_owner(member_manager, user_partitions, partition, "remove", user_id=user_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -683,7 +683,7 @@ async def update_partition_user_role(
 ):
     """Update a user's role in the given partition."""
     await service.update_role(partition=partition, user_id=user_id, new_role=role)
-    _log_change_by_non_member(member_manager, user_partitions, partition, "change_role", user_id=user_id, role=role)
+    _log_change_by_non_owner(member_manager, user_partitions, partition, "change_role", user_id=user_id, role=role)
     return Response(status_code=status.HTTP_200_OK)
 
 
