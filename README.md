@@ -265,6 +265,20 @@ While executing OpenRag, if you encounter a problem that prevents you from downl
 sudo mkdir /app/model_weights
 sudo chmod 775 /app/model_weights
 ```
+
+### Error with psycopg2
+
+After running `uv run pytest` or `uv sync` or when `uv sync` syncs dependencies, if you have this error:
+
+```
+Error: pg_config executable not found.
+```
+
+To solve it, please run:
+
+- Debian/Ubuntu: ```sudo apt-get install -y libpq-dev gcc python3-dev```
+- Fedora with uv-managed Python 3.12: ```sudo dnf install -y libpq-devel gcc```
+
 </details>
 
 
