@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from core.ports.job_repo import JobRepository, QueueSweepResult
@@ -31,6 +32,11 @@ logger = get_logger()
 
 #: Seconds between rounds (IDX_03B_SPEC section 7).
 SWEEP_INTERVAL_SECONDS = 15.0
+
+#: What a Ray task left behind by a switch to the queue fails with.
+ABANDONED_RAY_JOB_ERROR = (
+    "The indexing backend was switched from Ray to the queue while this task was running; it was never completed."
+)
 
 CallbackSender = Callable[..., Awaitable[None]]
 
@@ -77,6 +83,7 @@ class QueueSweeper:
         batch_size: int = 100,
         callback_sender: CallbackSender | None = None,
         vector_store: Any = None,
+        abandoned_ray_grace_seconds: float | None = None,
     ) -> None:
         if interval_seconds <= 0:
             raise ValueError("The sweeper interval must be positive.")
@@ -87,10 +94,21 @@ class QueueSweeper:
         self._sends: set[asyncio.Task[Any]] = set()
         self._vector_store = vector_store
         self._removal: asyncio.Task[int] | None = None
+        # Set only with ``INDEXING_BACKEND=queue``: no Ray tracker runs then, so
+        # a Ray task a switch left unfinished has no one to settle it.
+        self._abandoned_ray_grace = abandoned_ray_grace_seconds
 
     async def run_once(self) -> QueueSweepResult:
         """One round. Its callbacks are scheduled, not awaited."""
         result = await self._repository.sweep_queue(batch_size=self._batch_size)
+        if self._abandoned_ray_grace is not None:
+            abandoned = await self._repository.fail_abandoned_ray_jobs(
+                error=ABANDONED_RAY_JOB_ERROR,
+                before=datetime.now(UTC) - timedelta(seconds=self._abandoned_ray_grace),
+                limit=self._batch_size,
+            )
+            if abandoned:
+                logger.warning("Failed Ray tasks left unfinished by a switch to the queue", failed=abandoned)
         for job_id in result.poisoned:
             task = asyncio.create_task(self._send(job_id), name=f"queue-callback-{job_id}")
             self._sends.add(task)

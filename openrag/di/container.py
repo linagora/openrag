@@ -84,6 +84,9 @@ if TYPE_CHECKING:
 
 logger = get_logger()
 
+#: How long a Ray task untouched may stay unfinished before the queue sweeper fails it.
+_ABANDONED_RAY_GRACE_SECONDS = 300.0
+
 _NO_SETTINGS_MESSAGE = (
     "ServiceContainer was constructed without a Settings instance — "
     "pass Settings to ServiceContainer(...) to wire storage adapters."
@@ -275,7 +278,32 @@ class ServiceContainer:
                 )
             if seed_users and self._queue_sweeper_task is None:
                 self._start_queue_sweeper()
+            if seed_users:
+                await self._report_unserved_queue_jobs()
         self._initialized = True
+
+    async def _report_unserved_queue_jobs(self) -> None:
+        """Log queued jobs a Ray backend will never run (a rollback from the queue).
+
+        IDX_03, "Switching a deployment between backends": the API logs an error
+        with their count, and ``POST /queue/fail-unserved`` fails them. Never
+        blocks or fails startup.
+        """
+        try:
+            from core.config.indexing_backend import uses_ray
+
+            if self._settings is None or not uses_ray(self._settings):
+                return
+            queued = await self.job_repo.count_unserved_queue_jobs()
+        except Exception:
+            logger.exception("Could not count the queued jobs a Ray backend will not run")
+            return
+        if queued:
+            logger.error(
+                "INDEXING_BACKEND=ray, but queue jobs are still waiting and nothing will run them. "
+                "Fail them with POST /queue/fail-unserved, or set INDEXING_BACKEND=queue.",
+                queued_jobs=queued,
+            )
 
     def _start_queue_sweeper(self) -> None:
         """Run the queue's sweeper in this API process (IDX_03B_SPEC section 5).
@@ -286,11 +314,20 @@ class ServiceContainer:
         probes per round. Never blocks or fails startup.
         """
         try:
-            from services.workers.queue_sweeper import QueueSweeper
-
             # The vector store removes the chunks of jobs that ended with no
             # later run; without one the records wait for a process that has.
-            self._queue_sweeper = QueueSweeper(self.job_repo, vector_store=self._vector_store)
+            from core.config.indexing_backend import uses_ray
+            from services.workers.queue_sweeper import QueueSweeper
+
+            self._queue_sweeper = QueueSweeper(
+                self.job_repo,
+                vector_store=self._vector_store,
+                # With the queue no Ray tracker runs, so the sweeper settles the
+                # Ray tasks a switch left behind (IDX_03, "Switching ...").
+                abandoned_ray_grace_seconds=(
+                    None if self._settings is None or uses_ray(self._settings) else _ABANDONED_RAY_GRACE_SECONDS
+                ),
+            )
             self._queue_sweeper_task = asyncio.create_task(self._queue_sweeper.run_forever(), name="queue-sweeper")
         except Exception:
             logger.exception("Queue sweeper not started; expired queue leases wait for another process")
