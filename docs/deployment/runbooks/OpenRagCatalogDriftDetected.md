@@ -102,10 +102,14 @@ reconcile rather than chasing individual files.
 
 When the stale series is positive and you want to know whether chunks remain: run
 `scripts/reconcile_catalog.py` (documented in `catalog_reconciliation.md`) for the partition. It reports
-older versions as `indexing_timestamp_mismatch`; if it reports none, the drops were transient and there
-is nothing to do. That finding is diagnostic: `--repair` removes only aged orphans, so nothing deletes
-reported chunks for you. Search already hides them, so they cost storage, not wrong answers. Delete the
-reported chunks of the older version by hand, only once reconciliation has confirmed they remain.
+older versions as `indexing_timestamp_mismatch`. No mismatch is not enough to call the drops transient:
+a file none of whose chunks carry its catalog time is reported as `unverified_catalog_timestamp`
+instead, and search may be hiding all of it, and chunks younger than the grace period are skipped.
+Check the unverified findings and run the scan again once the grace period has passed before
+concluding there is nothing to do. The findings are diagnostic: `--repair` removes only aged orphans,
+so nothing deletes reported chunks for you. Search hides only the chunks an indexing task marked
+(`_openrag_indexing_task_id`); an unmarked chunk, from an older file, may be reported while search
+still serves it. Delete by hand only the reported chunks that carry that marker.
 
 ## Expect it to keep firing while you work
 
