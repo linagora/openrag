@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from core.config.auth import AuthConfig, SeedUserConfig
 from core.config.infrastructure import RDBConfig, VectorDBConfig
-from core.config.model_endpoints import ModelEndpointConfig, ModelsConfig
+from core.config.model_endpoints import ModelEndpointConfig, ModelEndpointRow, ModelsConfig
 from core.config.root import Settings
 from core.embeddings import embedder_registry
 from core.llm import llm_registry
@@ -909,6 +909,66 @@ class TestPhase14NamedComponentFactories:
         c = ServiceContainer(settings)
 
         assert c.embedder_factory("embed-a").kwargs["batch_size"] == 128
+
+    @pytest.mark.parametrize("setting", ["embed_concurrency", "batch_size"])
+    @pytest.mark.parametrize("legacy_value", [True, False, 0, -3, 1, 0.5, 1.0, 0.0, -0.5])
+    @pytest.mark.asyncio
+    async def test_api_factory_uses_legacy_batching_fallback(self, setting, legacy_value):
+        """API inference receives runtime normalization while the saved row remains unchanged."""
+        from datetime import UTC, datetime
+
+        import services.inference.vllm_client  # noqa: F401  register production embedder
+        from services.orchestrators.model_endpoint_service import _endpoint_config
+
+        now = datetime.now(UTC)
+        saved_extra = {"implementation": "vllm", setting: legacy_value}
+        row = ModelEndpointRow(
+            name="embed-a",
+            model_type="embedder",
+            endpoint="http://embedder:8000/v1",
+            model_name="embed-model",
+            batch_size=16,
+            timeout=12.5,
+            extra=saved_extra,
+            is_default=True,
+            created_at=now,
+            updated_at=now,
+        )
+        settings = _settings_with_named_models()
+        settings.models.embedder["embed-a"] = _endpoint_config(row)
+
+        client = ServiceContainer(settings).embedder_factory("embed-a")
+
+        actual_setting = "_embed_concurrency" if setting == "embed_concurrency" else "_batch_size"
+        assert getattr(client, actual_setting) == 1
+        assert type(getattr(client, actual_setting)) is int
+        assert row.extra[setting] is legacy_value
+        assert saved_extra[setting] is legacy_value
+        await client.aclose()
+
+    @pytest.mark.parametrize("setting", ["embed_concurrency", "batch_size_extra", "batch_size_column"])
+    @pytest.mark.parametrize(
+        "bad", [None, "4", 1.5, -1.5, float("nan"), float("inf"), float("-inf"), True, False, 0, -3]
+    )
+    def test_api_embedder_factory_rejects_invalid_saved_batching_settings(self, setting, bad):
+        """The API's named factory refuses legacy rows before a search embeds a query."""
+        import services.inference.vllm_client  # noqa: F401  register the production embedder
+
+        settings = _settings_with_named_models()
+        config = settings.models.embedder["embed-a"]
+        config.extra["implementation"] = "vllm"
+        if setting == "embed_concurrency":
+            config.extra[setting] = bad
+            match = setting
+        elif setting == "batch_size_extra":
+            config.extra["batch_size"] = bad
+            match = "batch_size"
+        else:
+            settings.models.embedder["embed-a"] = config.model_copy(update={"batch_size": bad})
+            match = "batch_size"
+
+        with pytest.raises(ValueError, match=match):
+            ServiceContainer(settings).embedder_factory("embed-a")
 
     @pytest.mark.asyncio
     async def test_a_partition_switched_elsewhere_resolves_its_endpoint_created_elsewhere(self):

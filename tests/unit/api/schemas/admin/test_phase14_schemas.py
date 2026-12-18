@@ -27,6 +27,40 @@ def test_create_model_endpoint_defaults_and_normalizes_endpoint():
     assert request.is_default is False
 
 
+@pytest.mark.parametrize("key", ["embed_concurrency", "batch_size"])
+@pytest.mark.parametrize("bad", ["4", 1.5, 1.0, float("nan"), float("inf"), float("-inf"), True, False, 0, -3])
+def test_create_embedder_rejects_invalid_batching_extras(key, bad):
+    with pytest.raises(ValidationError, match=f"extra.{key}"):
+        CreateModelEndpointRequest(
+            name="embed-a",
+            model_type="embedder",
+            endpoint="http://embedder:8000/v1",
+            extra={key: bad},
+        )
+
+
+def test_create_embedder_keeps_null_concurrency_as_inherit_default():
+    request = CreateModelEndpointRequest(
+        name="embed-a",
+        model_type="embedder",
+        endpoint="http://embedder:8000/v1",
+        extra={"embed_concurrency": None},
+    )
+
+    assert request.extra["embed_concurrency"] is None
+
+
+@pytest.mark.parametrize("bad", ["32", 1.5, 1.0, float("nan"), float("inf"), float("-inf"), True, False, 0, -3])
+def test_create_model_endpoint_requires_integer_batch_size(bad):
+    with pytest.raises(ValidationError, match="batch_size"):
+        CreateModelEndpointRequest(
+            name="embed-a",
+            model_type="embedder",
+            endpoint="http://embedder:8000/v1",
+            batch_size=bad,
+        )
+
+
 def test_create_stt_endpoint_requires_a_model_and_accepts_language_hint():
     request = CreateModelEndpointRequest(
         name="moss",
@@ -178,6 +212,19 @@ def test_update_model_endpoint_requires_at_least_one_field():
     """Endpoint updates must contain at least one field."""
     with pytest.raises(ValidationError):
         UpdateModelEndpointRequest()
+
+
+@pytest.mark.parametrize("key", ["embed_concurrency", "batch_size"])
+@pytest.mark.parametrize("bad", ["4", 1.5, 1.0, float("nan"), float("inf"), float("-inf"), True, False, 0, -3])
+def test_update_embedder_extra_defers_validation_to_the_route(key, bad):
+    """The update body has no model_type; the route scopes this check by path."""
+    assert UpdateModelEndpointRequest(extra={key: bad}).extra == {key: bad}
+
+
+@pytest.mark.parametrize("bad", ["32", 1.5, 1.0, float("nan"), float("inf"), float("-inf"), True, False, 0, -3])
+def test_update_model_endpoint_requires_integer_batch_size(bad):
+    with pytest.raises(ValidationError, match="batch_size"):
+        UpdateModelEndpointRequest(batch_size=bad)
 
 
 @pytest.mark.parametrize("key", ["max_llm_context_size", "max_output_tokens"])
