@@ -213,12 +213,15 @@ class JobRepository(ABC):
         """
 
     @abstractmethod
-    async def give_back_job(self, *, job_id: str, attempt: int, owner: str) -> bool:
-        """Return a live attempt to the queue on shutdown, uncharged (T7).
+    async def give_back_job(self, *, job_id: str, attempt: int, owner: str) -> DocumentStatus | None:
+        """Return a live attempt to the queue on shutdown, uncharged, and say what it did.
 
-        A job with a cancel requested ends ``CANCELLED`` instead, since nothing
-        else would settle it; so does a committed job whose file a delete holds
-        (D20). ``False``: the attempt is stale.
+        ``QUEUED``: requeued. ``CANCELLED``: ended instead, under this
+        attempt's token, since nothing else would settle it: a cancel asked
+        before the commit, or a committed file a delete holds. The caller then
+        settles the job's upload. ``None``: the attempt is stale, and nothing
+        changed. Told by the transaction that did it: a later read of the
+        job's row can fail after the commit.
         """
 
     @abstractmethod
@@ -380,6 +383,19 @@ class JobRepository(ABC):
         actor_task_ids: list[str],
     ) -> tuple[int, dict[str, int], dict[str, tuple[str, str | None]]]:
         """Read list counts and matching actor task states in one snapshot."""
+
+    @abstractmethod
+    def upload_release(self, *, job_id: str, object_key: str | None) -> AbstractAsyncContextManager[bool]:
+        """Whether a queue job that ended may delete its staged upload now, held until the context exits.
+
+        ``False`` while another unfinished queue job uses the same key (a
+        replacement admitted with it): that job reads it, and the last one
+        using it deletes it. Holds the key's lock, which an enqueue of the key
+        takes too, so no job can adopt the key between the check and the
+        deletion done inside the context. The worker deadline limits the
+        caller's wait. A filesystem delete still draining after cancellation
+        keeps the lock and connection until it exits. ``True`` with no key.
+        """
 
     @abstractmethod
     def task_list_snapshot(self) -> AbstractAsyncContextManager[JobListSnapshot]:
