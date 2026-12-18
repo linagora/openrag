@@ -34,13 +34,12 @@ def test_compose_waits_for_the_longest_stop_the_worker_can_take() -> None:
     """A job still running past --shutdown-grace is cleaned up and given back before Compose kills the worker (#1103).
 
     Every step of the stop is bounded, and the budget covers their sum (#1614 review): the grace; then the longest
-    of a stopped job's wait for its vector write (``vectordb.timeout``, so nothing lands after its give-back) or its
+    of a stopped job's wait for its vector write (``vectordb.timeout`` capped at MAX_VECTOR_WRITE_WAIT_SECONDS, so nothing lands after its give-back) or its
     catalog write, and a reporting job's finish window plus its wait for a report in flight and for its row after a
     lost answer; then the job's cleanup, give-back, callback and upload settlement; then the callbacks left to finish
     (and the 1 s their cancel gets), after the stage history's drain; the heartbeat's stop and the container's; and the
     exit watchdog's wait for threads left running. Raising any of these without the budget fails here.
     """
-    from core.config.infrastructure import VectorDBConfig
     from di.indexing_worker import CONTAINER_SHUTDOWN_TIMEOUT_SECONDS, EXIT_WATCHDOG_SECONDS
     from services.workers.indexer_actor import CATALOG_WRITE_WAIT_SECONDS
     from services.workers.indexing_worker import (
@@ -48,6 +47,7 @@ def test_compose_waits_for_the_longest_stop_the_worker_can_take() -> None:
         DRAIN_ABANDON_TIMEOUT_SECONDS,
         FINISH_TIMEOUT_SECONDS,
         HEARTBEAT_SECONDS,
+        MAX_VECTOR_WRITE_WAIT_SECONDS,
         STAGE_WRITER_CLOSE_TIMEOUT_SECONDS,
     )
     from services.workers.jobs_task_state import REPORT_WAIT_SECONDS
@@ -56,7 +56,7 @@ def test_compose_waits_for_the_longest_stop_the_worker_can_take() -> None:
     command = worker["command"]
     grace = float(command[command.index("--shutdown-grace") + 1])
     stopped = max(
-        VectorDBConfig.model_fields["timeout"].default,
+        MAX_VECTOR_WRITE_WAIT_SECONDS,
         CATALOG_WRITE_WAIT_SECONDS,
         # A stopped report waited for past its limit, then its row read to learn how it ended (``_ended_as_recorded``),
         # each bounded by REPORT_WAIT_SECONDS.

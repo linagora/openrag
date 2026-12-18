@@ -1590,6 +1590,14 @@ class PgJobRepository(JobRepository):
             located = await self._lock_queue_file(connection, job_id)
             if located is None:
                 return None
+            object_key = located["object_key"]
+            if object_key is not None:
+                # A give-back that ends the job CANCELLED records its upload
+                # below, as settle_job does: the key's lock first, before the
+                # users, in an enqueue's and a cancel's order.
+                await connection.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"indexing-upload-key:{object_key}"
+                )
             await lock_job_users_on(connection, job_id)
             row = await connection.fetchrow(
                 """
@@ -1611,7 +1619,7 @@ class PgJobRepository(JobRepository):
             if (row["cancel_requested"] and not committed) or deleted:
                 # A cancel before the commit, or a delete of the committed file:
                 # nothing else would settle the job.
-                await self._end_job(
+                ended = await self._end_job(
                     connection,
                     job_id=job_id,
                     status=DocumentStatus.CANCELLED,
@@ -1621,6 +1629,20 @@ class PgJobRepository(JobRepository):
                     charge=False,
                     token_guard=(attempt, owner),
                 )
+                if ended is not None and object_key is not None:
+                    # In the transaction that ends the job: the worker settles
+                    # the upload once it hears the answer, but an answer lost
+                    # or cut by the shutdown would leave it behind, and a
+                    # terminal job is never seen by the sweeper again.
+                    await connection.execute(
+                        """
+                        INSERT INTO queue_superseded_uploads (job_id, object_key)
+                        VALUES ($1, $2)
+                        ON CONFLICT (job_id) DO NOTHING
+                        """,
+                        job_id,
+                        object_key,
+                    )
                 return DocumentStatus.CANCELLED
             # A shutdown is never the file's fault: no charge, no delay, and
             # the last failure stays visible on the row. A cancel still set

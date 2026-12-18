@@ -2457,6 +2457,36 @@ async def test_the_reclaim_of_a_job_it_ends_records_its_upload_for_cleanup(postg
     assert await _upload_cleanups(postgres_store) == {job.id: job.object_key}
 
 
+@pytest.mark.parametrize("asked_by", ["cancel", "delete"])
+async def test_a_give_back_that_ends_the_job_records_its_upload_for_cleanup(postgres_store, submission, asked_by):
+    """An answer lost, or cut by the shutdown, must not leave the upload: a terminal job is never swept again (#1614)."""
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    if asked_by == "cancel":
+        assert await postgres_store.job_repo.cancel_job(job.id) == "requested"
+    else:
+        await postgres_store.job_repo.cancel_file_jobs(PARTITION, job.file_id)
+
+    assert (
+        await postgres_store.job_repo.give_back_job(job_id=job.id, attempt=running.attempt, owner="worker-a")
+        == DocumentStatus.CANCELLED
+    )
+
+    assert await _upload_cleanups(postgres_store) == {job.id: job.object_key}
+
+
+async def test_a_give_back_that_requeues_the_job_records_no_upload(postgres_store, submission):
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+
+    assert (
+        await postgres_store.job_repo.give_back_job(job_id=job.id, attempt=running.attempt, owner="worker-a")
+        == DocumentStatus.QUEUED
+    )
+
+    assert await _upload_cleanups(postgres_store) == {}
+
+
 async def test_the_reclaim_of_a_job_it_requeues_records_no_upload(postgres_store, submission):
     job = await _enqueue(postgres_store, submission)
     await _claim(postgres_store)
