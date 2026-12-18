@@ -56,7 +56,7 @@ assumed:
 The rules read two scrape targets, and each series lives on exactly one of them:
 
 - **API `/metrics`** (`prometheus_client`): `openrag_ingest_tasks`, the HTTP metrics,
-  `openrag_retrieval_orphan_chunks_dropped_total`, `openrag_retrieval_stale_chunks_dropped_total`, and — on the plain uvicorn API only —
+  `openrag_retrieval_orphan_chunks_dropped_total`, and — on the plain uvicorn API only —
   the API's own inference calls and breaker states.
 - **Ray's metrics agent** (`ray.util.metrics`, `core/observability/ray_metrics.py`):
   `openrag_ingest_documents_total`, `openrag_ingest_last_parse_completion_timestamp_seconds`,

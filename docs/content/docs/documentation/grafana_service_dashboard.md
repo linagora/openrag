@@ -65,7 +65,7 @@ Eight tiles, each mirroring an alert:
 | Failed documents · 5m | 25% of the documents finished in the last 5 minutes failed | `OpenRagIngestFailureRate` |
 | Inference errors · 10m | the worst endpoint fails half its calls | `OpenRagInferenceProviderDown` |
 | Open breakers | any circuit breaker is open or half-open | `OpenRagCircuitBreakerOpen` |
-| Catalog drift · 1h | any retrieval hit dropped for a missing file or an older version of a file | `OpenRagCatalogDriftDetected` |
+| Catalog drift · 1h | any retrieval hit dropped for a missing file | `OpenRagCatalogDriftDetected` |
 
 The colours use the alerts' default thresholds, and the two ratio tiles apply the alerts'
 volume floors. *Failed documents* needs 5 documents finished in 15 minutes, and *Inference
@@ -124,7 +124,9 @@ against an endpoint you run.
 ### Retrieval
 
 Catalog drift over the trailing hour, one series per cause: retrieval hits dropped because their
-file is gone from the catalog, and because they belong to an older version of a replaced file. A
+file is gone from the catalog, and because they belong to an older version of a replaced file. Only
+the first feeds `OpenRagCatalogDriftDetected`: an older version shows briefly after any replace, so
+it is not paged on, and a series that stays above zero means a replace whose cleanup failed. A
 hit is dropped per query, so this is not a document count. Only non-zero
 matters; see [catalog reconciliation](/openrag/documentation/catalog_reconciliation/).
 

@@ -13,24 +13,24 @@
 > ```
 
 ```
-(sum(increase(openrag_retrieval_orphan_chunks_dropped_total[1h])) or vector(0))
-  + (sum(increase(openrag_retrieval_stale_chunks_dropped_total[1h])) or vector(0)) > 0
+sum(increase(openrag_retrieval_orphan_chunks_dropped_total[1h])) > 0
 ```
 
 ## What it means
 
-Retrieval is returning chunks from the vector store that the catalog does not back, and
-dropping them. The two stores disagree, in one of two ways, each with its own counter:
+Retrieval is returning chunks from the vector store for files the **catalog does not know
+about**, and dropping them. The two stores disagree: Milvus still holds vectors for a
+file Postgres no longer lists. This alert reads `openrag_retrieval_orphan_chunks_dropped_total`.
 
-- **File missing** (`openrag_retrieval_orphan_chunks_dropped_total`): Milvus still holds
-  vectors for a file Postgres no longer lists.
-- **Older version** (`openrag_retrieval_stale_chunks_dropped_total`): the file is in the
-  catalog, but a chunk carries the stamp of an earlier version of it. A replace commits its
-  catalog write first and deletes the replaced chunks after, best-effort; when that delete
-  fails, both versions stay in Milvus and search hides the older one. Only chunks an
-  indexing task wrote carry the stamp, so older chunks are never counted here.
-
-Look at the two counters to tell which one is moving.
+A second counter, `openrag_retrieval_stale_chunks_dropped_total`, counts chunks of an **older
+version** of a file the catalog does know. It is not in this alert: a replace that succeeds still
+shows one for a moment (the new version is searchable before its catalog commit, the old one
+until its cleanup runs), and an hour-long `increase()` would keep a critical alert up after every
+replace. A replace commits its catalog write first and deletes the replaced chunks after,
+best-effort; when that delete fails, both versions stay in Milvus and search hides the older one.
+Watch the dashboard's "Older version" series: one that stays above zero, rather than a blip, is
+that failed cleanup. Only chunks an indexing task wrote carry the stamp, so older chunks are never
+counted there. See "Older versions" under Actions.
 
 Retrieval still answers, so nothing looks broken from outside — it is quietly returning
 fewer results than it should, and the dropped ones may have been the best matches.
@@ -50,9 +50,6 @@ a magnitude threshold on it.
 3. **A restore from a backup taken at a different moment for Postgres and Milvus.** These
    are two stores with independent backup timelines; a point-in-time mismatch shows up
    exactly like this.
-4. **A replace whose cleanup of the replaced chunks failed** (a Milvus timeout or error
-   after the catalog commit). This is the cause of the *older version* counter. The log says
-   "duplicates remain until reconciliation".
 
 ## How big is it? The metric cannot tell you — the logs can
 
@@ -81,7 +78,7 @@ partition is involved.
 
 A drop of an older version logs its own line, "Dropped chunks of an older version of a
 file", with the same `dropped_chunks` and `dropped_files` and a `stale_files_sample` of
-`{partition, file_id}` pairs, under the same once-per-minute limit.
+`{partition, file_id}` pairs, under the same once-per-minute limit. It does not fire this alert.
 
 With `LOG_FORMAT=json`, filter the collector for `dropped_files`.
 
@@ -95,15 +92,17 @@ and genuinely does not list those files.
 
 ## Actions
 
-Run `scripts/reconcile_catalog.py` (documented in `catalog_reconciliation.md`)
-for the partition. It reports older versions as `indexing_timestamp_mismatch`. That finding is
-diagnostic: `--repair` removes only aged orphans, so nothing deletes those chunks for you.
-Search already hides them, so they cost storage and the alert, not wrong answers. Delete the
-reported chunks of the older version by hand.
-
-For files missing from the catalog, re-run deletion for the orphaned file ids so the vector store matches the catalog. If the
+Re-run deletion for the orphaned file ids so the vector store matches the catalog. If the
 cause was a restore, expect drift proportional to the gap between the two backups, and
 reconcile rather than chasing individual files.
+
+### Older versions
+
+For a stale series that stays above zero: run `scripts/reconcile_catalog.py` (documented in
+`catalog_reconciliation.md`) for the partition. It reports older versions as
+`indexing_timestamp_mismatch`. That finding is diagnostic: `--repair` removes only aged orphans,
+so nothing deletes those chunks for you. Search already hides them, so they cost storage, not
+wrong answers. Delete the reported chunks of the older version by hand.
 
 ## Expect it to keep firing while you work
 

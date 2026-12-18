@@ -372,9 +372,9 @@ tests:
           - exp_labels:
               severity: critical
             exp_annotations:
-              description: "Retrieval dropped chunks in the last hour, either for files the catalog does not know about or from an older version of a file it does. Answers are quietly missing content, with no error to show for it."
+              description: "Retrieval dropped chunks in the last hour for files the catalog does not know about. Answers are quietly missing content, with no error to show for it."
               runbook_url: "https://github.com/linagora/openrag/blob/main/docs/deployment/runbooks/OpenRagCatalogDriftDetected.md"
-              summary: "Retrieval is dropping chunks that disagree with the catalog"
+              summary: "Retrieval is dropping chunks whose file is missing from the catalog"
 
   - interval: 1m
     name: "a single dropped chunk fires — the case rate[15m] + for 15m missed entirely"
@@ -399,31 +399,19 @@ tests:
           - exp_labels:
               severity: critical
             exp_annotations:
-              description: "Retrieval dropped chunks in the last hour, either for files the catalog does not know about or from an older version of a file it does. Answers are quietly missing content, with no error to show for it."
+              description: "Retrieval dropped chunks in the last hour for files the catalog does not know about. Answers are quietly missing content, with no error to show for it."
               runbook_url: "https://github.com/linagora/openrag/blob/main/docs/deployment/runbooks/OpenRagCatalogDriftDetected.md"
-              summary: "Retrieval is dropping chunks that disagree with the catalog"
+              summary: "Retrieval is dropping chunks whose file is missing from the catalog"
 
   - interval: 1m
-    name: a stale version dropped alone fires, with no orphan series at all
+    name: a stale version dropped alone does not fire (a replace that succeeds shows one briefly)
     input_series:
-      # A replace whose cleanup failed leaves the older version's chunks next to the
-      # catalog's. Only the stale counter moves; an API that predates the orphan
-      # counter, or a file that was never orphaned, has no such series.
       - series: "openrag_retrieval_stale_chunks_dropped_total"
         values: "0+0x5 3+0x80"
     alert_rule_test:
-      - eval_time: 3m
-        alertname: OpenRagCatalogDriftDetected
-        exp_alerts: []
       - eval_time: 20m
         alertname: OpenRagCatalogDriftDetected
-        exp_alerts:
-          - exp_labels:
-              severity: critical
-            exp_annotations:
-              description: "Retrieval dropped chunks in the last hour, either for files the catalog does not know about or from an older version of a file it does. Answers are quietly missing content, with no error to show for it."
-              runbook_url: "https://github.com/linagora/openrag/blob/main/docs/deployment/runbooks/OpenRagCatalogDriftDetected.md"
-              summary: "Retrieval is dropping chunks that disagree with the catalog"
+        exp_alerts: []
 
   - interval: 1m
     name: a flat counter is silence, not drift
