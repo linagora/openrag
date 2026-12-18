@@ -781,7 +781,8 @@ Limit values use the `<count>/<period>` format from the [`limits`](https://limit
 The `/auth/*` limits and failed-login budget use the client IP. If the API cannot
 trust a proxy's forwarding headers, requests share the proxy's IP and failure
 budget: one client's failures lock out every client behind that proxy. Generated
-tokens and OIDC sessions keep working through the lockout; hand-chosen token
+tokens and OIDC sessions keep working through the lockout until its failures reach
+five times the limit, which the shared clients spend together; hand-chosen token
 values that do not match the generated format get `429` until it ends. This applies to
 Helm's default loopback trust setting and traffic through an untrusted proxy
 such as NPM. The OIDC cookie's `Secure` flag reads `X-Forwarded-Proto` directly

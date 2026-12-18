@@ -430,7 +430,8 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 (value, kind) for value, kind in candidates if value is not None and (value or kind == "token")
             )
         )
-        if await limiter.is_limited(request):
+        locked_out = await limiter.is_limited(request)
+        if locked_out:
             # A locked-out address still has the credentials OpenRag generates
             # checked: guessing one is hopeless, so the answer tells an attacker
             # nothing, and a valid one keeps working. Anything else, a hand-set
@@ -455,6 +456,13 @@ class AuthMiddleware(BaseHTTPMiddleware):
             detail = "Invalid token" if token is not None else "Missing token"
             return await self._auth_failure(request, status_code=403, detail=detail)
         if oidc_gated or (auth_mode == "oidc" and is_ui_path(path, bypass_config=self._bypass_config)):
+            # A page asks for a login without counting a failure, except when
+            # the lockout let the check through: that one counts, or a page
+            # would be a way to keep checking past the lockout's bucket.
+            if locked_out:
+                limited = await limiter.record_failure(request)
+                if limited is not None:
+                    return limited
             return _login_redirect(request, path)
         return await self._auth_failure(request, status_code=401, detail="Unauthenticated")
 

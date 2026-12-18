@@ -900,8 +900,56 @@ async def test_lockout_checks_a_session_cookie(monkeypatch) -> None:
 
     assert valid.status_code == 200
     assert refused_api.status_code == 429
-    # A page asks for a login, as it does outside a lockout; a redirect counts no failure.
-    assert refused_page.status_code == 302
+    # A page checked through the lockout counts its failure like an API route does.
+    assert refused_page.status_code == 429
+    limiter = middleware._auth_failure_limiter
+    stats = await limiter._limiter.get_window_stats(limiter._lockout_limit, "auth-lockout", "ip:192.0.2.10")
+    assert stats.remaining == limiter._lockout_limit.amount - 2
+
+
+@pytest.mark.asyncio
+async def test_pages_stop_being_checked_once_the_lockout_bucket_is_spent(monkeypatch) -> None:
+    monkeypatch.setenv("AUTH_MODE", "oidc")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
+    svc = _lockout_service()
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    await _lock_out(middleware)
+    sprayed = [f"spray{index:038d}" for index in range(6)]
+
+    responses = [
+        await middleware.dispatch(
+            _request(path="/", headers={"cookie": f"{SESSION_COOKIE_NAME}={cookie}"}, client=("192.0.2.10", 1)),
+            _unused_call_next,
+        )
+        for cookie in sprayed
+    ]
+
+    assert [response.status_code for response in responses] == [429] * 6
+    assert [call.args[0] for call in svc.get_oidc_session_by_token_for_request.await_args_list] == sprayed[:5]
+
+
+@pytest.mark.asyncio
+async def test_a_page_checked_as_the_window_reopens_asks_for_a_login(monkeypatch) -> None:
+    monkeypatch.setenv("AUTH_MODE", "oidc")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
+    svc = _lockout_service()
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    await _lock_out(middleware)
+    limiter = middleware._auth_failure_limiter
+
+    async def window_reopens(_token):
+        await limiter._limiter.clear(limiter._limit, "auth-failure", "ip:192.0.2.10")
+        return None
+
+    svc.get_oidc_session_by_token_for_request.side_effect = window_reopens
+    response = await middleware.dispatch(
+        _request(path="/", headers={"cookie": f"{SESSION_COOKIE_NAME}={_SESSION_TOKEN}"}, client=("192.0.2.10", 1)),
+        _unused_call_next,
+    )
+
+    assert response.status_code == 302
 
 
 @pytest.mark.asyncio
