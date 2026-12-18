@@ -103,6 +103,9 @@ class OllamaClient(LLM):
             raise InferenceConnectionError(f"Cannot reach Ollama at {self._endpoint}") from exc
         except httpx.TimeoutException as exc:
             raise InferenceTimeoutError(f"Ollama request timed out at {self._endpoint}") from exc
+        except (httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+            # A connection dropped mid-response (a restart): an outage, as a refused one is.
+            raise InferenceConnectionError(f"Lost the connection to Ollama at {self._endpoint}") from exc
         except httpx.HTTPStatusError as exc:
             raise InferenceError(
                 f"Ollama error ({exc.response.status_code}): {exc.response.text[:500]}",
@@ -125,6 +128,9 @@ class OllamaClient(LLM):
             raise InferenceConnectionError(f"Cannot reach Ollama at {self._endpoint}") from exc
         except httpx.TimeoutException as exc:
             raise InferenceTimeoutError(f"Ollama request timed out at {self._endpoint}") from exc
+        except (httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+            # A connection dropped mid-response (a restart): an outage, as a refused one is.
+            raise InferenceConnectionError(f"Lost the connection to Ollama at {self._endpoint}") from exc
         except httpx.HTTPStatusError as exc:
             raise InferenceError(
                 f"Ollama error ({exc.response.status_code}): {exc.response.text[:500]}",

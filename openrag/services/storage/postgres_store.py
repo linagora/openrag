@@ -97,6 +97,7 @@ class PostgresStore(CatalogStore):
 
         self._job_repo = PgJobRepository(
             pool_getter,
+            max_unfinished_per_partition=config.indexing_max_unfinished_jobs_per_partition,
             max_unfinished_per_user=config.indexing_max_unfinished_jobs_per_user,
             dependency_retry_budget_seconds=config.indexing_dependency_retry_budget,
         )
