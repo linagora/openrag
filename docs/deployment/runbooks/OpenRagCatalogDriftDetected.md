@@ -28,9 +28,11 @@ shows one for a moment (the new version is searchable before its catalog commit,
 until its cleanup runs), and an hour-long `increase()` would keep a critical alert up after every
 replace. A replace commits its catalog write first and deletes the replaced chunks after,
 best-effort; when that delete fails, both versions stay in Milvus and search hides the older one.
-Watch the dashboard's "Older version" series: one that stays above zero, rather than a blip, is
-that failed cleanup. Only chunks an indexing task wrote carry the stamp, so older chunks are never
-counted there. See "Older versions" under Actions.
+The dashboard's "Older version" series is an hourly `increase()`, so it holds drops from replaces that
+cleaned up fine too, and replaces less than an hour apart can keep it positive: a positive value is not
+proof of a failed cleanup. Confirm with reconciliation (see "Older versions" under Actions) before
+touching anything. Only chunks an indexing task wrote carry the stamp, so older chunks are never
+counted there.
 
 Retrieval still answers, so nothing looks broken from outside — it is quietly returning
 fewer results than it should, and the dropped ones may have been the best matches.
@@ -98,11 +100,12 @@ reconcile rather than chasing individual files.
 
 ### Older versions
 
-For a stale series that stays above zero: run `scripts/reconcile_catalog.py` (documented in
-`catalog_reconciliation.md`) for the partition. It reports older versions as
-`indexing_timestamp_mismatch`. That finding is diagnostic: `--repair` removes only aged orphans,
-so nothing deletes those chunks for you. Search already hides them, so they cost storage, not
-wrong answers. Delete the reported chunks of the older version by hand.
+When the stale series is positive and you want to know whether chunks remain: run
+`scripts/reconcile_catalog.py` (documented in `catalog_reconciliation.md`) for the partition. It reports
+older versions as `indexing_timestamp_mismatch`; if it reports none, the drops were transient and there
+is nothing to do. That finding is diagnostic: `--repair` removes only aged orphans, so nothing deletes
+reported chunks for you. Search already hides them, so they cost storage, not wrong answers. Delete the
+reported chunks of the older version by hand, only once reconciliation has confirmed they remain.
 
 ## Expect it to keep firing while you work
 
