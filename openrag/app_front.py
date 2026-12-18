@@ -346,13 +346,13 @@ async def _load_workspace_setting_items(
     client: httpx.AsyncClient,
     api_key: str,
     chat_profile: str | None,
+    model_ids: list[str],
 ) -> tuple[dict[str, str], list[str], int]:
     """Load workspace options visible through the selected partition profile."""
     if not isinstance(chat_profile, str) or not chat_profile.startswith(PARTITION_PREFIX):
         return {}, [], 0
 
     profile_partition = chat_profile.removeprefix(PARTITION_PREFIX)
-    model_ids = await _load_openrag_model_ids(client, api_key)
     available_partitions = sorted(
         {
             model_id.removeprefix(PARTITION_PREFIX)
@@ -1021,6 +1021,16 @@ async def chat_profile(current_user: cl.User):
         return []
 
 
+def _has_no_partition(chat_profile: str | None, model_ids: list[str]) -> bool:
+    """Whether a chat over every partition has none to search.
+
+    The API always lists ``openrag-all``: an empty list means that the partitions
+    are unknown, not that there are none.
+    """
+    all_partitions = f"{PARTITION_PREFIX}all"
+    return chat_profile in (None, all_partitions) and model_ids == [all_partitions]
+
+
 @cl.on_chat_start
 async def on_chat_start():
     session = get_context().session
@@ -1049,11 +1059,14 @@ async def on_chat_start():
         commands = t("commands")
         await cl.context.emitter.set_commands(commands if isinstance(commands, list) else [])
         try:
+            profile = cl.user_session.get("chat_profile")
+            # With no profile there is no workspace to choose, so a list that can't be
+            # loaded is only logged.
+            load_model_ids = _load_openrag_model_ids if profile else _load_openrag_model_ids_for_metadata
             async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
+                model_ids = await load_model_ids(client, api_key)
                 items, failed_partitions, loaded_partitions = await _load_workspace_setting_items(
-                    client,
-                    api_key,
-                    cl.user_session.get("chat_profile"),
+                    client, api_key, profile, model_ids
                 )
             if not _workspace_runtime_state_is_current(runtime_state):
                 return
@@ -1062,6 +1075,8 @@ async def on_chat_start():
             cl.user_session.set(WORKSPACE_VALUES_SESSION_KEY, allowed_values or {WORKSPACE_NONE_VALUE})
             if items:
                 await _send_workspace_settings()
+            if _has_no_partition(profile, model_ids):
+                await cl.Message(content=t("no_partition")).send()
             if failed_partitions:
                 if loaded_partitions == 0:
                     await cl.Message(content=t("workspace_scope_load_error")).send()
@@ -1254,7 +1269,9 @@ async def _format_sources(metadata_sources, only_txt=False, api_key=None):
 @cl.on_message
 async def on_message(message: cl.Message):
     messages: list = cl.user_session.get("messages", [])
-    model: str = cl.user_session.get("chat_profile")
+    # No profile when the list couldn't be loaded at login. Without a model, the LLM
+    # would answer on its own, with no document and no OpenRAG instructions.
+    model: str = cl.user_session.get("chat_profile") or f"{PARTITION_PREFIX}all"
 
     workspace_value = cl.user_session.get(WORKSPACE_SCOPE_VALUE_SESSION_KEY, WORKSPACE_NONE_VALUE)
     allowed_values = cl.user_session.get(WORKSPACE_VALUES_SESSION_KEY, {WORKSPACE_NONE_VALUE})
