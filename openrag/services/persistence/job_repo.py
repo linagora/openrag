@@ -381,7 +381,7 @@ class PgJobRepository(JobRepository):
 
             digest = (payload.get("metadata") or {}).get("content_sha256")
             if replace and digest:
-                await self._reject_duplicate_replacement(conn, job, payload, digest, callback_token)
+                await self._reject_duplicate_replacement(conn, job, payload, digest, callback_token, partition_id)
 
             # The cleanup sweep deletes a recorded key once no unfinished job
             # has it, and it can't see a job still being enqueued. So this
@@ -605,7 +605,13 @@ class PgJobRepository(JobRepository):
             return self._row_to_job(row).model_copy(update={"payload": None})
 
     async def _reject_duplicate_replacement(
-        self, conn: asyncpg.Connection, job: IndexationJob, payload: dict, digest: str, callback_token: str | None
+        self,
+        conn: asyncpg.Connection,
+        job: IndexationJob,
+        payload: dict,
+        digest: str,
+        callback_token: str | None,
+        partition_id: int,
     ) -> None:
         # The file fence serializes admissions. Ignore fields generated for
         # this upload rather than supplied as document metadata.
@@ -613,6 +619,7 @@ class PgJobRepository(JobRepository):
             """
             SELECT id, payload FROM jobs
             WHERE partition = $1 AND file_id = $2 AND lane IS NOT NULL
+              AND partition_id = $9
               AND status IN ('QUEUED', 'SERIALIZING')
               AND payload -> 'metadata' ->> 'content_sha256' = $3
               AND (payload -> 'metadata') - 'source' - 'object_key' = $4::jsonb
@@ -630,6 +637,7 @@ class PgJobRepository(JobRepository):
             payload.get("callback_url"),
             payload.get("indexation_config"),
             payload.get("embedder_name"),
+            partition_id,
         )
         for candidate in rows:
             previous = candidate["payload"]
