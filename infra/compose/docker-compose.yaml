@@ -193,8 +193,9 @@ services:
   # indexing backend. Start it next to the API with
   # `docker compose --profile "" --profile queue up -d` (GPU) or
   # `--profile cpu --profile queue` (CPU): `--profile queue` alone leaves the
-  # API out. It refuses to start without FILE_FENCES=postgres and
-  # INDEXING_SECRETS_KEY in the env file.
+  # API out. It refuses to start without FILE_FENCES=postgres,
+  # INDEXING_SECRETS_KEY and AUDIOLOADER=OpenAIAudioLoader in the env file:
+  # the local Whisper loader runs on Ray.
   indexing-worker-cpu:
     <<: *openrag_template
     command: ["uv", "run", "--no-dev", "-m", "di.indexing_worker", "--lane", "cpu", "--shutdown-grace", "25"]

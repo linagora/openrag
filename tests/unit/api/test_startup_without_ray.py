@@ -75,11 +75,26 @@ def startup(main, monkeypatch):
     return calls
 
 
+def _audio_through_an_endpoint(settings, backend: str):
+    """The queue backend refuses the local Whisper loader, which transcribes on Ray."""
+    file_loaders = settings.loader.file_loaders
+    if backend != "queue":
+        return file_loaders
+    local = {ext for ext, loader in file_loaders.model_dump().items() if loader == "LocalWhisperLoader"}
+    return file_loaders.model_copy(update=dict.fromkeys(local, "OpenAIAudioLoader"))
+
+
 def _backend(main, monkeypatch, backend: str) -> None:
     """Run with *backend* and Ray Serve off, whatever the environment sets."""
     settings = main.settings
     fences = "postgres" if backend == "queue" else settings.loader.file_fences
-    loader = settings.loader.model_copy(update={"indexing_backend": backend, "file_fences": fences})
+    loader = settings.loader.model_copy(
+        update={
+            "indexing_backend": backend,
+            "file_fences": fences,
+            "file_loaders": _audio_through_an_endpoint(settings, backend),
+        }
+    )
     ray_settings = settings.ray.model_copy(update={"serve": settings.ray.serve.model_copy(update={"enable": False})})
     monkeypatch.setattr(main, "settings", settings.model_copy(update={"loader": loader, "ray": ray_settings}))
 
