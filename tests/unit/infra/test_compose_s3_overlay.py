@@ -23,6 +23,8 @@ OVERLAY = COMPOSE_DIR / "s3.docker-compose.yaml"
 # Found once and called by its path: the subprocess runs with a fixed PATH.
 DOCKER = shutil.which("docker")
 API_SERVICES = ("openrag", "openrag-cpu")
+# The queue worker reads the uploads the API stores, so it gets the same store.
+STORE_SERVICES = (*API_SERVICES, "indexing-worker-cpu")
 STORE_KEYS = ("UPLOAD_STORE", "S3_BUCKET", "S3_ENDPOINT_URL", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")
 
 
@@ -39,7 +41,7 @@ def test_the_base_stack_keeps_the_filesystem():
 def test_the_overlay_sets_the_store_on_both_api_variants_and_waits_for_the_bucket():
     services = _load(OVERLAY)["services"]
 
-    for name in API_SERVICES:
+    for name in STORE_SERVICES:
         environment = services[name]["environment"]
         # s3 unless .env says fs, as it does while the files are copied.
         assert environment["UPLOAD_STORE"] == "${UPLOAD_STORE:-s3}"
@@ -255,7 +257,9 @@ needs_compose = pytest.mark.skipif(not _has_compose(), reason="Docker Compose v2
 SILO_KEYS = "MINIO_ACCESS_KEY=uploads-test\nMINIO_SECRET_KEY=uploads-test-secret\n"
 
 
-def _config(tmp_path: Path, extra_env: str = "", *, keys: str = SILO_KEYS) -> dict:
+def _config(
+    tmp_path: Path, extra_env: str = "", *, keys: str = SILO_KEYS, service: str = "openrag", profiles: tuple = ()
+) -> dict:
     env_file = tmp_path / "test.env"
     env_file.write_text(f"POSTGRES_PASSWORD=uploads-test-pg\n{keys}{extra_env}", encoding="utf-8")
     command = [
@@ -269,6 +273,7 @@ def _config(tmp_path: Path, extra_env: str = "", *, keys: str = SILO_KEYS) -> di
         "docker-compose.yaml",
         "-f",
         OVERLAY.name,
+        *(arg for profile in profiles for arg in ("--profile", profile)),
         "config",
         "--format",
         "json",
@@ -287,7 +292,7 @@ def _config(tmp_path: Path, extra_env: str = "", *, keys: str = SILO_KEYS) -> di
         text=True,
     )
     assert result.returncode == 0, result.stderr
-    return json.loads(result.stdout)["services"]["openrag"]
+    return json.loads(result.stdout)["services"][service]
 
 
 @needs_compose
@@ -305,6 +310,17 @@ def test_compose_merges_the_overlay(tmp_path):
     # The base file's environment is merged, not replaced.
     assert environment["NVIDIA_VISIBLE_DEVICES"] == "all"
     assert any(volume["target"] == "/app/data" for volume in api["volumes"])
+
+
+@needs_compose
+def test_compose_gives_the_queue_worker_the_apis_store_and_keeps_its_own_dependencies(tmp_path):
+    """CodeRabbit on #1614: a worker left on the filesystem couldn't read an upload the API stored in the bucket."""
+    worker = _config(tmp_path, service="indexing-worker-cpu", profiles=("cpu", "queue"))
+
+    assert worker["environment"]["UPLOAD_STORE"] == "s3"
+    assert worker["environment"]["S3_BUCKET"] == "openrag-uploads"
+    assert set(worker["depends_on"]) >= {"rdb", "milvus", "s3-bucket"}
+    assert worker["depends_on"]["s3-bucket"]["condition"] == "service_completed_successfully"
 
 
 @needs_compose
