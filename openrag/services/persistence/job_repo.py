@@ -209,6 +209,30 @@ class PgJobRepository(JobRepository):
         return self._pool_getter()
 
     @asynccontextmanager
+    async def upload_release(self, *, job_id: str, object_key: str | None) -> AsyncIterator[bool]:
+        if object_key is None:
+            yield True
+            return
+        async with self.pool.acquire() as connection, connection.transaction():
+            # The key's lock, as an enqueue of the key takes it: held through
+            # the caller's deletion, so no job adopts the key meanwhile.
+            await connection.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"indexing-upload-key:{object_key}"
+            )
+            shared = await connection.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM jobs
+                     WHERE object_key = $1 AND id <> $2
+                       AND lane IS NOT NULL AND status IN ('QUEUED', 'SERIALIZING')
+                )
+                """,
+                object_key,
+                job_id,
+            )
+            yield not shared
+
+    @asynccontextmanager
     async def task_list_snapshot(self) -> AsyncIterator[JobListSnapshot]:
         """Keep task-list metadata and page reads on one repeatable-read snapshot."""
         async with self.pool.acquire() as connection:
@@ -1655,11 +1679,19 @@ class PgJobRepository(JobRepository):
             clear_cancel,
         )
 
-    async def give_back_job(self, *, job_id: str, attempt: int, owner: str) -> bool:
+    async def give_back_job(self, *, job_id: str, attempt: int, owner: str) -> DocumentStatus | None:
         async with self.pool.acquire() as connection, connection.transaction():
             located = await self._lock_queue_file(connection, job_id)
             if located is None:
-                return False
+                return None
+            object_key = located["object_key"]
+            if object_key is not None:
+                # A give-back that ends the job CANCELLED records its upload
+                # below, as settle_job does: the key's lock first, before the
+                # users, in an enqueue's and a cancel's order.
+                await connection.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"indexing-upload-key:{object_key}"
+                )
             await lock_job_users_on(connection, job_id)
             row = await connection.fetchrow(
                 """
@@ -1675,13 +1707,13 @@ class PgJobRepository(JobRepository):
                 owner,
             )
             if row is None:
-                return False
+                return None
             committed = await self._committed_by(connection, located["partition"], located["file_id"], job_id)
             deleted = committed and await self._deleting(connection, located["partition"], located["file_id"])
             if (row["cancel_requested"] and not committed) or deleted:
-                # A cancel before the commit, or a delete of the committed file
-                # (D20): nothing else would settle the job.
-                await self._end_job(
+                # A cancel before the commit, or a delete of the committed file:
+                # nothing else would settle the job.
+                ended = await self._end_job(
                     connection,
                     job_id=job_id,
                     status=DocumentStatus.CANCELLED,
@@ -1691,11 +1723,25 @@ class PgJobRepository(JobRepository):
                     charge=False,
                     token_guard=(attempt, owner),
                 )
-                return True
+                if ended is not None and object_key is not None:
+                    # In the transaction that ends the job: the worker settles
+                    # the upload once it hears the answer, but an answer lost
+                    # or cut by the shutdown would leave it behind, and a
+                    # terminal job is never seen by the sweeper again.
+                    await connection.execute(
+                        """
+                        INSERT INTO queue_superseded_uploads (job_id, object_key)
+                        VALUES ($1, $2)
+                        ON CONFLICT (job_id) DO NOTHING
+                        """,
+                        job_id,
+                        object_key,
+                    )
+                return DocumentStatus.CANCELLED
             # A shutdown is never the file's fault: no charge, no delay, and
             # the last failure stays visible on the row. A cancel still set
             # here came after the commit (an earlier one ended the job just
-            # above): a no-op (I6), so it is cleared.
+            # above): a no-op, so it is cleared.
             await self._requeue(
                 connection,
                 job_id=job_id,
@@ -1708,7 +1754,7 @@ class PgJobRepository(JobRepository):
                 available_at=row["now"],
                 clear_cancel=True,
             )
-            return True
+            return DocumentStatus.QUEUED
 
     async def _cancel_queued(
         self,

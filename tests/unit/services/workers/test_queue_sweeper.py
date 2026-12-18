@@ -112,6 +112,9 @@ class _RemovalRepository(_Repository):
 
 
 class _VectorStore:
+    async def collection_exists(self, name: str) -> bool:
+        return True
+
     async def delete_by_filter(self, filters: dict) -> int:
         return 0
 
@@ -147,3 +150,32 @@ async def test_a_ray_backend_sweeper_leaves_the_ray_tasks_to_the_ray_tracker():
     await QueueSweeper(repository).run_once()
 
     assert repository.abandoned_calls == []
+
+
+async def test_with_no_collection_yet_a_pending_removal_completes_without_a_delete():
+    """Otherwise it would fail every round, forever, on a deployment that never stored a chunk."""
+
+    class _Pending(_RemovalRepository):
+        def __init__(self) -> None:
+            super().__init__([QueueSweepResult(lock_acquired=True)])
+            self.completed: list[str] = []
+
+        async def pending_vector_removals(self, *, limit: int = 100) -> list[tuple[str, str, str]]:
+            return [("job-1", "p", "f1")]
+
+        async def complete_vector_removal(self, job_id: str) -> int:
+            self.completed.append(job_id)
+            return 1
+
+    class _NoCollection:
+        async def collection_exists(self, name: str) -> bool:
+            return False
+
+        async def delete_by_filter(self, filters: dict) -> int:
+            raise AssertionError("no delete against a missing collection")
+
+    repository = _Pending()
+    sweeper = QueueSweeper(repository, vector_store=_NoCollection())
+
+    assert await sweeper.remove_pending_vectors() == 1
+    assert repository.completed == ["job-1"]

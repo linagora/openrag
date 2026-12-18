@@ -26,7 +26,7 @@ from typing import Any
 
 from core.ports.job_repo import JobRepository, QueueSweepResult
 from core.utils.logging import get_logger
-from services.workers.stages.store import job_vector_filter
+from services.workers.stages.store import remove_job_vectors
 
 logger = get_logger()
 
@@ -130,16 +130,14 @@ class QueueSweeper:
 
         A removal that fails keeps its record for the next round. Every chunk
         of the job goes: it has ended, uncommitted, and no later run uses its
-        task id.
+        task id. With no collection yet, there is nothing to remove.
         """
         if self._vector_store is None:
             return 0
         done = 0
         for job_id, partition, file_id in await self._repository.pending_vector_removals(limit=self._batch_size):
             try:
-                await self._vector_store.delete_by_filter(
-                    job_vector_filter(partition=partition, file_id=file_id, job_id=job_id)
-                )
+                await remove_job_vectors(self._vector_store, partition=partition, file_id=file_id, job_id=job_id)
             except Exception as exc:  # noqa: BLE001 - kept for the next round
                 logger.warning(
                     "Queue job's chunks not removed yet; will retry", job_id=job_id, error_type=type(exc).__name__
