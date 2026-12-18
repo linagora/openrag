@@ -24,6 +24,12 @@ as before. A chunk of pages whose largest page would render above
 the default of 16, a chunk whose pages are all A2 or smaller is untouched. See
 `env_vars.md`.
 
+A PDF now keeps at most `MARKER_MAX_IMAGE_MB_PER_DOCUMENT` of images for
+captioning, 512 MiB by default. A PDF with more, whose images were all captioned
+until now when memory held, loses the captions of the page ranges past it and is
+marked degraded at `caption`; its text is indexed in full. Set it to `0` to keep
+every image; the chart lists it, commented out, beside `MARKER_MAX_PAGE_MEGAPIXELS`.
+
 This release moves the indexer actors to a new generation, `v26`: the pipeline
 now tells the parser whether to extract images, which an older worker never does,
 and workers read uploads from the store `UPLOAD_STORE` picks.
@@ -41,7 +47,10 @@ On an external cluster, retire the previous generation there (`v22` from 2.3.7,
 The `MarkerPool` actor is detached too, and is replaced by `MarkerPool-v2` in
 this release (see [where uploaded files are stored](#openrag-unreleased-where-uploaded-files-are-stored)):
 the new pool extracts images only when needed. On an external Ray cluster, kill
-the previous `MarkerPool` once no previous replica indexes.
+the previous `MarkerPool` once no previous replica indexes. From a build of
+`develop`, kill its `MarkerPool-v2` too: a pool from before
+`MARKER_MAX_IMAGE_MB_PER_DOCUMENT` returns a conversion this release's indexer
+workers can't read, and every PDF fails until it is replaced.
 
 ## OpenRAG UNRELEASED: query expansion removed
 

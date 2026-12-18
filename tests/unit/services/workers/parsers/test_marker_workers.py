@@ -1279,7 +1279,6 @@ async def test_parse_splits_the_pages_off_the_event_loop(monkeypatch):
     from core.models.document import Document, DocumentType
 
     loader = marker_workers.MarkerLoader.__new__(marker_workers.MarkerLoader)
-    loader.config = SimpleNamespace(loader=SimpleNamespace(marker_max_image_mb_per_document=0))
 
     ticks = 0
     # Ticks seen when the split starts and ends: only that span counts, not the
@@ -1287,7 +1286,7 @@ async def test_parse_splits_the_pages_off_the_event_loop(monkeypatch):
     window: list[int] = []
 
     async def _fake_dispatch(path, *, extract_images=True):
-        return "<page1>{1}[PAGE_SEP]text", {"_page_1_Picture_0.png": object()}
+        return "<page1>{1}[PAGE_SEP]text", {"_page_1_Picture_0.png": object()}, 0
 
     def _slow_split(markdown):
         window.append(ticks)
@@ -1322,12 +1321,11 @@ async def test_parse_takes_decoded_figures_from_an_older_pool(monkeypatch):
     from core.models.document import Document, DocumentType
 
     loader = marker_workers.MarkerLoader.__new__(marker_workers.MarkerLoader)
-    loader.config = SimpleNamespace(loader=SimpleNamespace(marker_max_image_mb_per_document=0))
     # Not images at all: encoding either of them would fail and drop its block.
     figures = {"_page_0_Picture_0.png": object(), "_page_2_Figure_1.jpeg": object()}
 
     async def _fake_dispatch(path, *, extract_images=True):
-        return "<page1>{1}[PAGE_SEP]text", figures
+        return "<page1>{1}[PAGE_SEP]text", figures, 0
 
     monkeypatch.setattr(loader, "_dispatch", _fake_dispatch)
 
@@ -1611,12 +1609,11 @@ async def test_parse_hands_the_documents_image_hint_to_the_pool(monkeypatch):
     from core.models.document import Document, DocumentType
 
     loader = marker_workers.MarkerLoader.__new__(marker_workers.MarkerLoader)
-    loader.config = SimpleNamespace(loader=SimpleNamespace(marker_max_image_mb_per_document=0))
     seen = []
 
     async def _fake_dispatch(path, *, extract_images=True):
         seen.append(extract_images)
-        return "<page1>{1}[PAGE_SEP]text", {}
+        return "<page1>{1}[PAGE_SEP]text", {}, 0
 
     monkeypatch.setattr(loader, "_dispatch", _fake_dispatch)
 
@@ -1631,11 +1628,10 @@ async def test_parse_hands_encoded_figures_over_as_bytes(monkeypatch):
     from core.models.document import Document, DocumentType
 
     loader = marker_workers.MarkerLoader.__new__(marker_workers.MarkerLoader)
-    loader.config = SimpleNamespace(loader=SimpleNamespace(marker_max_image_mb_per_document=0))
     figures = {"_page_0_Picture_0.jpeg": b"\x89PNG-one", "_page_2_Figure_1.jpeg": b"\x89PNG-two"}
 
     async def _fake_dispatch(path, *, extract_images=True):
-        return "<page1>{1}[PAGE_SEP]text", figures
+        return "<page1>{1}[PAGE_SEP]text", figures, 0
 
     monkeypatch.setattr(loader, "_dispatch", _fake_dispatch)
 

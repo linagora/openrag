@@ -6,8 +6,10 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
+from core.indexing import image_preprocessor
 from core.models.document import Document, DocumentType
 from loguru import logger
+from PIL import Image
 from services.workers.parsers import marker_runtime, marker_workers
 from services.workers.parsers.marker_engine import MarkerBackend
 from services.workers.parsers.pdf_engine import LocalPdfEngine
@@ -37,10 +39,10 @@ def test_images_under_the_budget_are_all_kept(warnings):
     budget = marker_runtime.ImageBudget(2, "doc.pdf")
     chunks = [budget.admit(_chunk(0, MiB)), budget.admit(_chunk(10, MiB))]
 
-    markdown, images = budget.join(chunks)
+    markdown, images, dropped = budget.join(chunks)
 
     assert len(images) == 2, "2 MiB of images fit a 2 MiB budget exactly"
-    assert budget.dropped_images == 0
+    assert dropped == 0
     assert warnings == []
 
 
@@ -52,8 +54,8 @@ def test_a_range_over_the_budget_keeps_its_markdown_and_drops_its_images(warning
     dropped = budget.admit(second)
 
     assert admitted is first
-    assert dropped == (second[0], {}), "one byte over the budget drops the whole range's images"
-    assert budget.join([admitted, dropped]) == (f"{first[0]}\n\n{second[0]}", first[1])
+    assert dropped == ("text10  {11}[PAGE_SEP]", {}), "one byte over the budget drops the range's images and refs"
+    assert budget.join([admitted, dropped]) == (f"{first[0]}\n\ntext10  {{11}}[PAGE_SEP]", first[1], 1)
     [warning] = warnings
     assert warning["extra"]["file"] == "doc.pdf"
     assert warning["extra"]["images_dropped"] == 1
@@ -78,11 +80,69 @@ def test_a_budget_of_zero_keeps_every_image(warnings):
     assert warnings == []
 
 
-def test_an_image_passed_on_decoded_counts_nothing():
+@pytest.mark.parametrize(("mode", "size", "kept"), [("RGB", (512, 512), True), ("F", (1024, 257), False)])
+def test_an_image_passed_on_decoded_counts_4_bytes_a_pixel(mode, size, kept):
+    """Whatever its mode: an ``F`` image has one band but 4 bytes a pixel."""
     budget = marker_runtime.ImageBudget(1, "doc.pdf")
 
-    assert len(budget.admit(("md", {"_page_0_Picture_0.jpeg": object()}))[1]) == 1
-    assert budget.kept_bytes == 0
+    admitted = budget.admit(("md", {"_page_0_Picture_0.jpeg": Image.new(mode, size)}))
+
+    assert bool(admitted[1]) is kept
+    assert budget.kept_bytes == (size[0] * size[1] * 4 if kept else 0)
+
+
+def test_an_image_whose_size_cant_be_told_counts_as_over_the_budget():
+    budget = marker_runtime.ImageBudget(1, "doc.pdf")
+
+    assert budget.admit(("md", {"_page_0_Picture_0.jpeg": object()}))[1] == {}
+    assert budget.dropped_images == 1
+
+
+def test_an_image_that_fails_to_encode_cant_get_past_a_small_budget(monkeypatch):
+    """``_encode_images`` passes it on decoded; the budget still counts its pixels."""
+
+    def fail(image, **kwargs):
+        raise ValueError("cannot encode")
+
+    monkeypatch.setattr(image_preprocessor, "pil_to_png_bytes", fail)
+    key = "_page_0_Picture_0.jpeg"
+    images = marker_runtime._encode_images({key: Image.new("RGB", (1024, 1024))})
+    assert isinstance(images[key], Image.Image), "guard: the image must have been passed on decoded"
+
+    budget = marker_runtime.ImageBudget(1, "doc.pdf")
+
+    assert budget.join([budget.admit((f"see ![]({key})", images))]) == ("see ", {}, 1)
+
+
+def test_a_dropped_range_keeps_the_ref_shaped_text_of_its_code():
+    """Only the refs Marker wrote for the images dropped go; the same text in code is the document's."""
+    key = "_page_0_Picture_0.jpeg"
+    markdown = f"inline `![]({key})` here\n```\n![]({key})\n```\n![]({key})\nafter"
+    budget = marker_runtime.ImageBudget(1, "doc.pdf")
+
+    admitted = budget.admit((markdown, {key: b"x" * (2 * MiB)}))
+
+    assert admitted == (f"inline `![]({key})` here\n```\n![]({key})\n```\n\nafter", {})
+
+
+def test_a_dropped_range_keeps_the_refs_of_images_it_did_not_send_back():
+    """A ref to an image the range never returned isn't one the budget dropped."""
+    other = "_page_3_Figure_1.jpeg"
+    markdown, images = _chunk(0, 2 * MiB)
+    budget = marker_runtime.ImageBudget(1, "doc.pdf")
+
+    admitted = budget.admit((f"{markdown} ![]({other})", images))
+
+    assert admitted == (f"text0  {{1}}[PAGE_SEP] ![]({other})", {})
+
+
+def test_a_ref_ends_where_marker_s_key_grammar_ends():
+    """A candidate can't run on into the next ``![](``: a run of unclosed refs is scanned once."""
+    key = "_page_0_Picture_1.jpeg"
+    unclosed = "![](_page_0_" * 3
+
+    assert [match.group(1) for match in marker_runtime._MARKER_IMAGE_REF_RE.finditer(f"{unclosed}![]({key})")] == [key]
+    assert marker_runtime._MARKER_IMAGE_REF_RE.search("![](_page_0_" * 50_000) is None
 
 
 # ----- the local engine -----
@@ -129,10 +189,11 @@ async def test_the_engine_drops_images_as_ranges_complete_and_joins_markdown_in_
     monkeypatch.setattr(engine, "_process_chunk", process_chunk)
     monkeypatch.setattr(engine, "_admitted_chunk", admitted_chunk)
 
-    markdown, images = await engine._convert("doc.pdf", {})
+    markdown, images, dropped = await engine._convert("doc.pdf", {})
 
     assert held == [1, 0, 0], "a range over the budget holds no image while the others convert"
     assert list(images) == ["_page_20_Picture_0.jpeg"]
+    assert dropped == 2
     assert markdown.index("text0") < markdown.index("text10") < markdown.index("text20")
 
 
@@ -160,9 +221,10 @@ async def test_the_pool_drops_images_as_ranges_complete_and_joins_markdown_in_pa
 
     monkeypatch.setattr(pool, "_process_chunk", process_chunk)
 
-    markdown, images = await pool.convert_pdf("doc.pdf")
+    markdown, images, dropped = await pool.convert_pdf("doc.pdf")
 
     assert list(images) == ["_page_20_Picture_0.jpeg"]
+    assert dropped == 2
     assert markdown.index("text0") < markdown.index("text10") < markdown.index("text20")
     assert [warning["extra"]["images_dropped"] for warning in warnings] == [2]
 
@@ -176,16 +238,13 @@ async def test_the_pool_budgets_a_pdf_of_one_range(monkeypatch):
 
     monkeypatch.setattr(pool, "_process_chunk", process_chunk)
 
-    markdown, images = await pool.convert_pdf("doc.pdf")
-
-    assert images == {}
-    assert markdown == _chunk(0, 1)[0]
+    assert await pool.convert_pdf("doc.pdf") == ("text0  {1}[PAGE_SEP]", {}, 1)
 
 
 # ----- the loader -----
 
 
-def _loader(converted: tuple[str, dict], max_image_mb: int = 1):
+def _loader(converted: tuple[str, dict, int], max_image_mb: int = 1):
     loader = marker_workers.MarkerLoader.__new__(marker_workers.MarkerLoader)
     loader.config = SimpleNamespace(loader=SimpleNamespace(marker_max_image_mb_per_document=max_image_mb))
 
@@ -200,54 +259,34 @@ def _document() -> Document:
     return Document(id="d", filename="f.pdf", content_type=DocumentType.PDF, raw_bytes=b"%PDF")
 
 
-async def test_the_loader_takes_dropped_image_refs_out_and_marks_caption_degraded():
-    kept_key, dropped_key = "_page_0_Picture_0.jpeg", "_page_1_Figure_2.jpeg"
-    markdown = f"[PAGE_SEP]one ![]({kept_key}){{1}}[PAGE_SEP]two ![]({dropped_key}) end{{2}}[PAGE_SEP]"
+async def test_the_loader_marks_caption_degraded_with_the_images_the_conversion_dropped():
+    key = "_page_0_Picture_0.jpeg"
+    markdown = f"[PAGE_SEP]one ![]({key}){{1}}[PAGE_SEP]two  end{{2}}[PAGE_SEP]"
 
-    parsed = await _loader((markdown, {kept_key: b"png"})).parse(_document())
+    parsed = await _loader((markdown, {key: b"png"}, 1)).parse(_document())
 
-    assert [block.text for block in parsed.text_blocks] == [f"one ![]({kept_key})", "two  end"]
-    assert [image.metadata["marker_key"] for image in parsed.images] == [kept_key]
+    assert [block.text for block in parsed.text_blocks] == [f"one ![]({key})", "two  end"]
+    assert [image.metadata["marker_key"] for image in parsed.images] == [key]
     assert parsed.degraded_stages == {
         "caption": "1 image(s) not captioned: over MARKER_MAX_IMAGE_MB_PER_DOCUMENT=1 MiB"
     }
 
 
-async def test_the_loader_marks_nothing_when_every_image_came_back():
-    key = "_page_0_Picture_0.jpeg"
+async def test_the_loader_keeps_ref_shaped_text_and_marks_nothing_when_nothing_was_dropped():
+    """A ref with no image is the document's own text unless the conversion says it dropped one."""
+    text = "see ![](_page_0_Picture_0.jpeg) in the text"
 
-    parsed = await _loader((f"[PAGE_SEP]one ![]({key}){{1}}[PAGE_SEP]", {key: b"png"})).parse(_document())
-
-    assert parsed.text_blocks[0].text == f"one ![]({key})"
-    assert parsed.degraded_stages == {}
-
-
-def test_a_ref_ends_where_marker_s_key_grammar_ends():
-    """A candidate can't run on into the next ``![](``: a run of unclosed refs is scanned once."""
-    key = "_page_0_Picture_1.jpeg"
-    unclosed = "![](_page_0_" * 3
-
-    assert [match.group(1) for match in marker_workers._MARKER_IMAGE_REF_RE.finditer(f"{unclosed}![]({key})")] == [key]
-    assert marker_workers._MARKER_IMAGE_REF_RE.search("![](_page_0_" * 50_000) is None
-
-
-@pytest.mark.parametrize(("max_image_mb", "extract_images"), [(0, True), (1, False)])
-async def test_the_loader_keeps_ref_shaped_text_when_no_budget_can_drop_an_image(max_image_mb, extract_images):
-    text = "see ![](_page_0_Picture_0.jpeg) in the code"
-    document = _document()
-    document.extract_images = extract_images
-
-    parsed = await _loader((f"[PAGE_SEP]{text}{{1}}[PAGE_SEP]", {}), max_image_mb).parse(document)
+    parsed = await _loader((f"[PAGE_SEP]{text}{{1}}[PAGE_SEP]", {}, 0)).parse(_document())
 
     assert parsed.text_blocks[0].text == text
     assert parsed.degraded_stages == {}
 
 
 async def test_parse_records_the_parsers_caption_degradation_on_the_row():
-    markdown = "[PAGE_SEP]two ![](_page_1_Figure_2.jpeg){2}[PAGE_SEP]"
+    markdown = "[PAGE_SEP]two {2}[PAGE_SEP]"
     row = {"document": _document()}
 
-    await parse_stage(row, _loader((markdown, {})))
+    await parse_stage(row, _loader((markdown, {}, 1)))
 
     assert row["degraded_stages"] == {
         "caption": "1 image(s) not captioned: over MARKER_MAX_IMAGE_MB_PER_DOCUMENT=1 MiB"

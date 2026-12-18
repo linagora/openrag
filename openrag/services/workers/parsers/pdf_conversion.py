@@ -18,8 +18,13 @@ if TYPE_CHECKING:
 
 
 class MarkerConversion(Protocol):
-    async def convert(self, file_path: PooledFile | str, *, extract_images: bool = True) -> tuple[str, dict[str, Any]]:
-        """Marker's markdown of the PDF at *file_path*, and its images by key.
+    async def convert(
+        self, file_path: PooledFile | str, *, extract_images: bool = True
+    ) -> tuple[str, dict[str, Any], int]:
+        """Marker's markdown of the PDF at *file_path*, its images by key, and how many it dropped.
+
+        ``MARKER_MAX_IMAGE_MB_PER_DOCUMENT`` drops the images past it, and their
+        refs with them (#1533).
 
         A ``PooledFile`` with a key is read from the store where the conversion
         runs, which may be another node.

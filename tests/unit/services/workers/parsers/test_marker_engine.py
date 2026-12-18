@@ -74,16 +74,17 @@ def test_chunks_join_into_markdown_and_images():
     assert joiner.join([joiner.admit(chunk) for chunk in chunks]) == (
         "first\n\nsecond",
         {"a": b"png-a", "b": b"png-b"},
+        0,
     )
 
 
 def test_chunks_join_under_the_image_budget_setting():
-    # 1 MiB: the second chunk's images would go over it, so it keeps its markdown only.
+    # 1 MiB: the second chunk's images would go over it, so it keeps its markdown only, without their refs.
     joiner = MarkerBackend(_config(marker_max_image_mb_per_document=1)).joiner("doc.pdf")
-    first = ("first", {"a": b"x" * (1024 * 1024)})
-    second = ("second ![](b)", {"b": b"y"})
+    first = ("first", {"_page_0_Picture_0.png": b"x" * (1024 * 1024)})
+    second = ("second ![](_page_1_Picture_0.png)", {"_page_1_Picture_0.png": b"y"})
 
-    assert joiner.join([joiner.admit(first), joiner.admit(second)]) == ("first\n\nsecond ![](b)", first[1])
+    assert joiner.join([joiner.admit(first), joiner.admit(second)]) == ("first\n\nsecond ", first[1], 1)
 
 
 def test_the_models_are_loaded_by_the_backend(monkeypatch):
@@ -142,7 +143,7 @@ async def test_the_loader_hands_the_engine_its_image_hint(monkeypatch):
 
     async def convert(file_path, **options):
         seen.append(options)
-        return "[PAGE_SEP]text{1}[PAGE_SEP]", {}
+        return "[PAGE_SEP]text{1}[PAGE_SEP]", {}, 0
 
     monkeypatch.setattr(engine, "convert", convert)
     loader = MarkerLoader(engine)

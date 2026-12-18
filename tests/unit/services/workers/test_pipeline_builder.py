@@ -1,4 +1,5 @@
 import asyncio
+import re
 from contextlib import asynccontextmanager
 
 import pytest
@@ -20,6 +21,7 @@ from core.utils.exceptions import (
 )
 from services.inference import runtime as runtime_module
 from services.storage.fs_object_store import FsObjectStore
+from services.workers import pipeline_builder as pipeline_builder_module
 from services.workers.pipeline_builder import build_indexing_pipeline
 from services.workers.stage_tracker import StageTracker
 from services.workers.stages import caption as caption_module
@@ -1398,6 +1400,55 @@ async def test_empty_chunks_after_a_failed_caption_name_the_caption_error():
     assert type(exc_info.value) is PipelineError
     assert embedder.calls == []
     assert vector_store.calls == []
+
+
+_BUDGET_REASON = "2 image(s) not captioned: over MARKER_MAX_IMAGE_MB_PER_DOCUMENT=1 MiB"
+
+
+@pytest.mark.asyncio
+async def test_empty_chunks_after_the_parser_dropped_every_image_name_the_budget_not_captioning():
+    """#1533: the images the budget dropped are the file's outcome; the captioner never failed."""
+    document = Document(filename="scan.pdf", text="", content_type=DocumentType.PDF, partition="tenant-a")
+    processed = ProcessedDocument(document_id=document.id, text_blocks=[], degraded_stages={"caption": _BUDGET_REASON})
+    pipeline = build_indexing_pipeline(
+        parser=FakeParser(processed),
+        chunker=FakeChunker([]),
+        embedder=FakeEmbedder([]),
+        vector_store=FakeVectorStore(),
+        vlm=FakeVLM(),
+    )
+
+    expected = f"No text was extracted and the document's images were not captioned: {_BUDGET_REASON}"
+    with pytest.raises(NoIndexableContentError, match=re.escape(expected)):
+        await pipeline.run({"document": document, "partition": "tenant-a", "filename": "scan.pdf"})
+
+
+@pytest.mark.asyncio
+async def test_a_caption_stage_that_raises_keeps_the_parsers_reason_beside_its_own(monkeypatch):
+    """#1533: the parser dropped images, then the caption stage failed: the row names both."""
+
+    async def failing_caption_stage(row, *args, **kwargs):
+        raise RuntimeError("vlm down")
+
+    monkeypatch.setattr(pipeline_builder_module, "caption_stage", failing_caption_stage)
+    document = Document(filename="figs.pdf", raw_bytes=b"z" * 512, content_type=DocumentType.PDF, partition="tenant-a")
+    processed = ProcessedDocument(
+        document_id=document.id,
+        text_blocks=[TextBlock(text="body")],
+        images=[ImageBlock(image_bytes=b"png")],
+        degraded_stages={"caption": _BUDGET_REASON},
+    )
+    pipeline = build_indexing_pipeline(
+        parser=FakeParser(processed),
+        chunker=FakeChunker([Chunk(id="c1", text="body", partition="tenant-a")]),
+        embedder=FakeEmbedder([[1.0]]),
+        vector_store=FakeVectorStore(),
+        vlm=FakeVLM(),
+    )
+
+    row = await pipeline.run({"document": document, "partition": "tenant-a", "filename": "figs.pdf"})
+
+    assert row["degraded_stages"] == {"caption": f"{_BUDGET_REASON}; vlm down"}
 
 
 @pytest.mark.asyncio

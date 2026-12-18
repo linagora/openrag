@@ -430,7 +430,10 @@ class MarkerPool:
         return await self.convert_pdf(file_path)
 
     async def convert_pdf(self, file_path: PooledFile | str, *, extract_images: bool = True):
-        """Convert a PDF: ``(markdown, {key: PNG bytes})``, in page order.
+        """Convert a PDF: ``(markdown, {key: PNG bytes}, images dropped)``, in page order.
+
+        The images past ``MARKER_MAX_IMAGE_MB_PER_DOCUMENT`` are dropped, with
+        their refs (``ImageBudget``).
 
         ``extract_images`` False skips Marker's image extraction for a file whose
         images nothing will caption (#1533).
@@ -493,10 +496,6 @@ class MarkerPool:
 
 
 _MARKER_KEY_PAGE_RE = re.compile(r"_page_(\d+)_")
-#: A ref Marker writes for an image it extracted: ``![](_page_{N}_{BlockType}_{id}.{ext})``.
-#: Only that grammar, so a candidate can't run into the next ``![](`` and a run of
-#: unclosed refs is scanned once, not once per ref.
-_MARKER_IMAGE_REF_RE = re.compile(r"!\[\]\((_page_\d+_[A-Za-z]+_\d+\.[A-Za-z0-9]+)\)")
 
 
 def _marker_key_to_page(key: str) -> int | None:
@@ -539,7 +538,7 @@ class RayMarkerConversion:
 
         return get_or_create_actor(pool_actor_name("MarkerPool"), MarkerPool, lifetime="detached")
 
-    async def convert(self, file_path: PooledFile | str, *, extract_images: bool = True) -> tuple[str, dict]:
+    async def convert(self, file_path: PooledFile | str, *, extract_images: bool = True) -> tuple[str, dict, int]:
         # Stored: Ray's actor method holds its handle weakly. The pool's name
         # carries its version (``pool_actor_name``), so a pool of an earlier
         # release, without ``convert_pdf``, is never reached.
@@ -604,19 +603,18 @@ class MarkerLoader(BasePooledParser):
 
         report_parser_substage("parse.convert", "Converting PDF with Marker")
         async with document.as_temporary_file() as path:
-            markdown, images = await self._dispatch(document.pooled_file(path), extract_images=document.extract_images)
+            markdown, images, dropped = await self._dispatch(
+                document.pooled_file(path), extract_images=document.extract_images
+            )
 
-        # Only a budget can drop an image: with no limit, or no images extracted,
-        # a ref-shaped text in the document stays as it is.
-        limit_mb = self.config.loader.marker_max_image_mb_per_document
-        budgeted = document.extract_images and limit_mb > 0
         # Splitting the markdown of a long PDF runs off the loop, which also
         # renews the leases of every other file on this worker.
-        pages, image_blocks, dropped = await asyncio.to_thread(self._postprocess, markdown, images, budgeted=budgeted)
+        pages, image_blocks = await asyncio.to_thread(self._postprocess, markdown, images)
         text_blocks = [TextBlock(text=text, page_number=page) for page, text in pages]
 
         degraded_stages = {}
         if dropped:
+            limit_mb = self.config.loader.marker_max_image_mb_per_document
             degraded_stages["caption"] = (
                 f"{dropped} image(s) not captioned: over MARKER_MAX_IMAGE_MB_PER_DOCUMENT={limit_mb} MiB"
             )
@@ -631,14 +629,8 @@ class MarkerLoader(BasePooledParser):
 
     # ----- helpers -----
 
-    def _postprocess(
-        self, markdown: str, images: dict, *, budgeted: bool
-    ) -> tuple[list[tuple[int, str]], list[ImageBlock], int]:
-        """The pages, the image blocks, and how many images the conversion dropped."""
-        dropped = 0
-        if budgeted:
-            markdown, dropped = self._drop_missing_image_refs(markdown, images)
-        return self._split_pages(markdown), self._build_image_blocks(images), dropped
+    def _postprocess(self, markdown: str, images: dict) -> tuple[list[tuple[int, str]], list[ImageBlock]]:
+        return self._split_pages(markdown), self._build_image_blocks(images)
 
     async def _convert_pdf(self, file_path: PooledFile | str, *, extract_images: bool = True):
         try:
@@ -659,15 +651,15 @@ class MarkerLoader(BasePooledParser):
             )
         return "Marker ran out of memory parsing this PDF."
 
-    async def _dispatch(self, file_path: PooledFile | str, *, extract_images: bool = True) -> tuple[str, dict]:
+    async def _dispatch(self, file_path: PooledFile | str, *, extract_images: bool = True) -> tuple[str, dict, int]:
         start = time.time()
         try:
-            markdown, images = await self._convert_pdf(file_path, extract_images=extract_images)
+            markdown, images, dropped = await self._convert_pdf(file_path, extract_images=extract_images)
             if not markdown:
                 raise RuntimeError("Marker returned no Markdown for this PDF.")
             duration = time.time() - start
             logger.info(f"Processed {file_path} in {duration:.2f}s")
-            return markdown, images or {}
+            return markdown, images or {}, dropped
         except InvalidDocumentError:
             # The file's outcome, not an error of the parser: the task's failure
             # report logs it, without a traceback.
@@ -675,25 +667,6 @@ class MarkerLoader(BasePooledParser):
         except Exception:
             logger.exception("Error in MarkerLoader.parse", path=file_path)
             raise
-
-    @staticmethod
-    def _drop_missing_image_refs(markdown: str, images: dict) -> tuple[str, int]:
-        """The markdown without the refs of images the conversion dropped, and how many (#1533).
-
-        Marker writes a ref for each image it sends back, so a ref with no image
-        is one ``ImageBudget`` dropped. Left in, it would be chunked and embedded
-        as if it were text, and no caption would ever replace it.
-        """
-        dropped = 0
-
-        def replace(match: re.Match) -> str:
-            nonlocal dropped
-            if match.group(1) in images:
-                return match.group(0)
-            dropped += 1
-            return ""
-
-        return _MARKER_IMAGE_REF_RE.sub(replace, markdown), dropped
 
     @staticmethod
     def _build_image_blocks(images: dict) -> list[ImageBlock]:

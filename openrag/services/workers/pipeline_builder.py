@@ -325,7 +325,11 @@ class IndexingPipeline:
             try:
                 await _timed(name, coro, degradable=True)
             except Exception as exc:  # noqa: BLE001 - enrichment must not fail the file
-                row.setdefault("degraded_stages", {})[name] = str(exc)
+                degraded = row.setdefault("degraded_stages", {})
+                # The parser may have degraded the stage already (images it
+                # dropped): keep its reason beside this one.
+                previous = degraded.get(name)
+                degraded[name] = f"{previous}; {exc}" if previous else str(exc)
                 logger.bind(
                     task_id=row.get("task_id"),
                     filename=row.get("filename", ""),
@@ -962,10 +966,18 @@ def _render_markdown(processed: ProcessedDocument) -> str:
 
 
 def _raise_nothing_to_index(row: MutableMapping[str, Any], *, caption_ran: bool) -> NoReturn:
+    processed = row.get("processed_document")
     caption_error = (row.get("degraded_stages") or {}).get("caption")
-    if caption_error is not None:
+    # What the parser degraded itself, such as images it dropped uncaptioned:
+    # the file's own outcome, not a captioning failure.
+    parser_reason = (getattr(processed, "degraded_stages", None) or {}).get("caption")
+    if caption_error is not None and caption_error != parser_reason:
         raise PipelineError(f"Nothing to index: image captioning failed: {caption_error}")
-    images = getattr(row.get("processed_document"), "images", None) or []
+    if parser_reason is not None:
+        raise NoIndexableContentError(
+            f"No text was extracted and the document's images were not captioned: {parser_reason}"
+        )
+    images = getattr(processed, "images", None) or []
     if images and not caption_ran:
         raise NoIndexableContentError(
             f"No text was extracted and the document's {len(images)} image(s) were not captioned."
