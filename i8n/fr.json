@@ -243,6 +243,7 @@
         "workspace_scope_initializing": "Les options d'espace de travail sont en cours de chargement. Patientez un instant, puis renvoyez votre message.",
         "profile_description_all": "Vous interagissez avec le LLM **{name}**.\nLes réponses du LLM seront basées sur **toutes** les partitions.",
         "profile_description_partition": "Vous interagissez avec le LLM **{name}**.\nLes réponses du LLM seront basées uniquement sur la partition nommée **{partition}**.",
+        "no_partition": "Vous n'avez pas encore de partition : il n'y a donc aucun document à interroger. Créez une partition, ou demandez l'accès à l'une d'elles, pour discuter avec des documents.",
         "error_health": "Impossible de joindre l'API : {}",
         "error_chat": "Une erreur est survenue : {}",
         "error_profiles": "Une erreur est survenue : {}"

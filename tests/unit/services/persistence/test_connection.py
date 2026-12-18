@@ -2,6 +2,7 @@ from unittest.mock import AsyncMock, Mock
 
 import asyncpg
 import pytest
+from core.utils.exceptions import PostgresUnavailableError
 from services.persistence.connection import ConnectionManager
 from sqlalchemy.exc import OperationalError
 
@@ -132,6 +133,53 @@ async def test_initialize_retries_database_check_until_postgres_is_up(monkeypatc
     assert connect.await_count == 3
     conn.close.assert_awaited_once()
     create_pool.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        ConnectionRefusedError(111, "Connect call failed ('10.0.0.5', 5432)"),
+        asyncpg.exceptions.CannotConnectNowError("the database system is starting up"),
+        asyncpg.exceptions.TooManyConnectionsError("sorry, too many clients already"),
+    ],
+    ids=["refused", "starting-up", "too-many-connections"],
+)
+async def test_initialize_raises_an_outage_when_postgres_stays_unreachable(monkeypatch, error):
+    """A queue job opening its catalog then waits for Postgres, as it does when a repository call fails."""
+    manager = ConnectionManager(RDBConfigStub())
+    monkeypatch.setattr(manager, "_ensure_database_exists", AsyncMock(side_effect=error))
+    monkeypatch.setattr("services.persistence.connection.asyncio.sleep", AsyncMock())
+
+    with pytest.raises(PostgresUnavailableError) as raised:
+        await manager.initialize()
+
+    assert raised.value.__cause__ is error
+    assert "10.0.0.5" not in str(raised.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        asyncpg.exceptions.InvalidPasswordError('password authentication failed for user "root"'),
+        # Transient to the repositories, not an outage: the start fails rather than waiting for Postgres.
+        asyncpg.exceptions.DeadlockDetectedError("deadlock detected"),
+    ],
+    ids=["wrong-password", "transient"],
+)
+async def test_initialize_keeps_a_runtime_error_for_a_failure_waiting_cannot_fix(monkeypatch, error):
+    """A wrong password is a configuration fault, not an outage. Nor is a failure the repositories call transient
+    (Andy on #1574): only an outage makes the start a ``PostgresUnavailableError``."""
+    manager = ConnectionManager(RDBConfigStub())
+    monkeypatch.setattr(manager, "_ensure_database_exists", AsyncMock(side_effect=error))
+    monkeypatch.setattr("services.persistence.connection.asyncio.sleep", AsyncMock())
+
+    with pytest.raises(RuntimeError) as raised:
+        await manager.initialize()
+
+    assert not isinstance(raised.value, PostgresUnavailableError)
+    assert raised.value.__cause__ is error
 
 
 @pytest.mark.asyncio
