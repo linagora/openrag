@@ -88,6 +88,61 @@ async def test_catalog_guard_and_reconciliation_with_real_stores(dense_only_stor
     assert await vectors.query_ids_by_filter("default", {"partition": "reconcile_b"})
 
 
+@pytest.mark.asyncio(loop_scope="session")
+async def test_orphan_sweep_with_real_stores(dense_only_store, postgres_store):
+    """Times round-trip exactly between Milvus and Postgres, so only stale chunks go."""
+    from core.models.catalog import DocumentRecord
+    from services.storage.orphan_sweep import sweep_partition
+
+    vectors = dense_only_store
+    await vectors.initialize(_EMBEDDING_DIM, _FIELD)
+    catalog = postgres_store.document_repo
+    partition = "sweep_a"
+    await postgres_store.partition_repo.create_partition(partition)
+    # Microseconds on purpose: a store that rounded them would make current chunks look older.
+    current = datetime.now(UTC).replace(microsecond=123456) - timedelta(days=1)
+    stale = current - timedelta(days=1)
+    for file_id in ("live", "replaced"):
+        await catalog.create_document(DocumentRecord(file_id=file_id, partition=partition))
+    await catalog.pool.execute("UPDATE files SET indexed_at = $1 WHERE partition_name = $2", current, partition)
+    await postgres_store.pool.execute(
+        "INSERT INTO jobs (id, status, partition, file_id, lane) VALUES ('running', 'SERIALIZING', $1, 'busy', 'cpu')",
+        partition,
+    )
+    await vectors.upsert(
+        [
+            _chunk("live", partition, 0.1, document_id="live"),
+            _chunk("replaced, current", partition, 0.2, document_id="replaced"),
+        ],
+        indexed_at=current,
+        vector_field=_FIELD,
+    )
+    await vectors.upsert(
+        [
+            _chunk("replaced, stale", partition, 0.3, document_id="replaced"),
+            _chunk("orphan", partition, 0.4, document_id="orphan"),
+            _chunk("busy", partition, 0.5, document_id="busy"),
+        ],
+        indexed_at=stale,
+        vector_field=_FIELD,
+    )
+
+    async def texts() -> list[str]:
+        rows = await vectors.query_chunks_by_filter("default", {"partition": partition}, output_fields=["text"])
+        return sorted(r["text"] for r in rows)
+
+    report = [e async for e in sweep_partition(catalog, vectors, "default", partition, page_size=2)]
+    assert report[-1]["orphan_chunks"] == 1
+    assert report[-1]["replaced_chunks"] == 1
+    assert report[-1]["busy_chunks_skipped"] == 1
+    assert report[-1]["deleted_chunks"] == 0
+    assert len(await texts()) == 5
+
+    swept = [e async for e in sweep_partition(catalog, vectors, "default", partition, page_size=2, delete=True)]
+    assert swept[-1]["deleted_chunks"] == 2
+    assert await texts() == ["busy", "live", "replaced, current"]
+
+
 # ---------------------------------------------------------------------------
 # Reachability gate — keeps the suite green when Milvus isn't running
 # ---------------------------------------------------------------------------
