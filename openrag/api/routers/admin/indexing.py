@@ -32,7 +32,7 @@ from api.dependencies.files import (
     validate_file_id,
     validate_metadata,
 )
-from core.models.catalog import TERMINAL_TASK_STATES
+from core.models.catalog import TERMINAL_TASK_STATES, QueueTaskDetails
 from core.models.stage_progress import StageProgressEventCursor
 from core.utils.error_summary import summarize_task_error
 from core.utils.exceptions import (
@@ -624,6 +624,9 @@ Returns task status information including:
 - `task_id`: The task identifier
 - `task_state`: Current state (QUEUED, RUNNING, SUCCESS, FAILED)
 - `details`: Additional task details
+  - For a queued job waiting to retry a dependency, `error_code` is `dependency_unavailable`
+    and `first_failed_at` is the ISO 8601 timestamp of the first failure.
+    Both fields are `null` for other queue jobs and absent for Ray tasks.
 - `error_url`: URL to get error details (if task failed)
 """,
 )
@@ -634,7 +637,7 @@ async def get_task_status(
     config=Depends(get_config),
     service=Depends(get_indexing_service),
 ):
-    state = await service.get_task_state(task_id)
+    state = task_details.state if isinstance(task_details, QueueTaskDetails) else await service.get_task_state(task_id)
     if state is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
