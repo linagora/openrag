@@ -33,10 +33,11 @@ from core.config.model_endpoints import DEFAULT_ENDPOINT_ALIAS, embedder_fingerp
 from core.models.catalog import (
     INDEXING_CONTENT_CLAIM_TOKEN_PREFIX,
     QUEUE_CONTENT_CLAIM_TOKEN_PREFIX,
+    TERMINAL_TASK_STATES,
     DocumentRecord,
     DocumentStatus,
 )
-from core.ports.document_repo import ContentClaimLease, DocumentRepository, IndexedCorpusState
+from core.ports.document_repo import ContentClaimLease, DocumentRepository, IndexedCorpusState, SweepFileState
 from core.utils.consts import is_reserved_partition_name
 from core.utils.exceptions import (
     CatalogWriteNotStartedError,
@@ -66,6 +67,58 @@ from core.observability.file_fence_metrics import record_file_fence_commit_refus
 # digest below uses ``json.dumps`` only for an unambiguous local hash payload.
 
 logger = get_logger()
+
+_TERMINAL_JOB_STATUSES = sorted(state.value for state in TERMINAL_TASK_STATES)
+
+# The fences of files with no unfinished job, expired for longer than the
+# grace: their holder (a copy, a delete or a metadata update that died) stopped
+# renewing long ago. Without its row, it can no longer commit (the catalog
+# commit checks the holder), so the sweep may judge the file's chunks. A commit
+# in flight holds the row ``FOR SHARE``: this waits for it, and the read that
+# follows sees its catalog row.
+_DROP_STALE_SWEEP_FENCES_SQL = """
+DELETE FROM file_fences AS fence
+ USING unnest($1::text[], $2::text[]) AS requested(partition_name, file_id)
+ WHERE fence.partition_name = requested.partition_name
+   AND fence.file_id = requested.file_id
+   AND fence.expires_at < now() - make_interval(secs => $3)
+   AND NOT EXISTS (
+       SELECT 1 FROM jobs
+        WHERE jobs.partition = fence.partition_name
+          AND jobs.file_id = fence.file_id
+          AND jobs.status <> ALL($4::text[])
+   )
+"""
+
+# One statement, so one snapshot: a job that commits its row and settles
+# between two reads can't look finished with no row. $5 false: a fence counts
+# only when not stale, since a stale one on a file with no unfinished job is
+# what _DROP_STALE_SWEEP_FENCES_SQL would remove, and the job keeps the file
+# busy otherwise. $5 true, once those rows are removed: every fence counts.
+# ``fenced`` is any fence row, so a file fenced but not busy is one whose stale
+# fence was counted as gone.
+_SWEEP_STATES_SQL = """
+SELECT requested.partition_name, requested.file_id, files.indexed_at,
+       EXISTS (
+           SELECT 1 FROM file_fences AS fence
+            WHERE fence.partition_name = requested.partition_name
+              AND fence.file_id = requested.file_id
+       ) AS fenced,
+       EXISTS (
+           SELECT 1 FROM file_fences AS fence
+            WHERE fence.partition_name = requested.partition_name
+              AND fence.file_id = requested.file_id
+              AND ($5 OR fence.expires_at >= now() - make_interval(secs => $4))
+       ) OR EXISTS (
+           SELECT 1 FROM jobs
+            WHERE jobs.partition = requested.partition_name
+              AND jobs.file_id = requested.file_id
+              AND jobs.status <> ALL($3::text[])
+       ) AS busy
+  FROM (SELECT DISTINCT * FROM unnest($1::text[], $2::text[])) AS requested(partition_name, file_id)
+  LEFT JOIN files
+    ON files.partition_name = requested.partition_name AND files.file_id = requested.file_id
+"""
 
 # The endpoint a partition's files are embedded with, as the catalog write
 # records a file against it (#958): the partition's own embedder, or the default
@@ -255,6 +308,32 @@ class PgDocumentRepository(DocumentRepository):
             list(file_ids),
         )
         return {(r["partition_name"], r["file_id"]): r["indexed_at"] for r in rows}
+
+    async def get_sweep_states(
+        self,
+        keys: Collection[tuple[str, str]],
+        *,
+        stale_fence_seconds: float,
+        drop_stale_fences: bool = False,
+    ) -> dict[tuple[str, str], SweepFileState]:
+        if not 0 <= stale_fence_seconds < float("inf"):
+            raise ValueError("The stale fence age must be finite and nonnegative")
+        if not keys:
+            return {}
+        partitions, file_ids = (list(column) for column in zip(*keys))
+        stale = float(stale_fence_seconds)
+        async with self.pool.acquire() as conn:
+            if drop_stale_fences:
+                await conn.execute(_DROP_STALE_SWEEP_FENCES_SQL, partitions, file_ids, stale, _TERMINAL_JOB_STATUSES)
+            rows = await conn.fetch(
+                _SWEEP_STATES_SQL, partitions, file_ids, _TERMINAL_JOB_STATUSES, stale, drop_stale_fences
+            )
+        return {
+            (row["partition_name"], row["file_id"]): SweepFileState(
+                indexed_at=row["indexed_at"], busy=row["busy"], stale_fence=row["fenced"] and not row["busy"]
+            )
+            for row in rows
+        }
 
     async def list_indexed_documents(
         self, partition: str, *, before: datetime, after: str | None = None, limit: int = 500
