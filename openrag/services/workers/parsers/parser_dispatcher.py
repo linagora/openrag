@@ -18,6 +18,7 @@ import importlib
 from collections.abc import Awaitable, Callable
 from typing import Any, Literal, get_args
 
+from core.config.indexing_backend import uses_ray
 from core.config.model_endpoints import ModelEndpointConfig
 from core.indexing.parsers.document_parser import DocumentParser
 from core.indexing.parsers.progress import report_parser_substage
@@ -258,7 +259,9 @@ class ParserDispatcher(DocumentParser):
 
         tcfg = self._config.loader.transcriber
         language_detector = None
-        if tcfg.use_whisper_lang_detector:
+        # The detector is a Ray actor. Without Ray, the language is the one set
+        # on the speech-to-text endpoint, or the endpoint detects it.
+        if tcfg.use_whisper_lang_detector and uses_ray(self._config):
             from services.workers.parsers.whisper_workers import detect_language_via_actor
 
             async def language_detector(path):  # noqa: E731 - small adapter to the (path) -> str|None contract

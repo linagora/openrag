@@ -60,8 +60,10 @@ def test_the_worker_leaves_the_migrations_to_the_api() -> None:
     assert create_catalog_store(worker)._run_migrations is False
 
 
-def _settings(file_fences: str = "postgres") -> SimpleNamespace:
-    return SimpleNamespace(loader=SimpleNamespace(file_fences=file_fences))
+def _settings(file_fences: str = "postgres", audio: str = "OpenAIAudioLoader") -> SimpleNamespace:
+    loaders = {"pdf": "MarkerLoader", "mp3": audio, "wav": audio}
+    file_loaders = SimpleNamespace(model_dump=lambda: dict(loaders))
+    return SimpleNamespace(loader=SimpleNamespace(file_fences=file_fences, file_loaders=file_loaders))
 
 
 def test_it_refuses_to_start_without_postgres_fences(monkeypatch) -> None:
@@ -82,6 +84,14 @@ def test_it_starts_with_both(monkeypatch) -> None:
     monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
 
     indexing_worker.check_settings(_settings())
+
+
+def test_it_refuses_the_local_whisper_loader(monkeypatch) -> None:
+    """It transcribes in a Ray actor, which a queue worker doesn't have."""
+    monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
+
+    with pytest.raises(ConfigError, match="AUDIOLOADER=OpenAIAudioLoader"):
+        indexing_worker.check_settings(_settings(audio="LocalWhisperLoader"))
 
 
 @pytest.mark.asyncio

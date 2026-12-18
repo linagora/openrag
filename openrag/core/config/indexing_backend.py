@@ -22,8 +22,7 @@ if TYPE_CHECKING:
 #: Ray, which takes at least: the queue dispatcher (#1582); the container
 #: (#1599) and the readiness check and admin actor routes (#1600) choosing by
 #: backend; the ConcurrencyLimiter port in place of the semaphore actor that
-#: chat's map-reduce summarizer uses (#1588); and ``extractText`` on an audio
-#: file, which still builds a Ray Whisper pool. The no-Ray acceptance test
+#: chat's map-reduce summarizer uses (#1588). The no-Ray acceptance test
 #: (#1602) passing is what removes this flag and its refusal. Lifted earlier,
 #: a request that reaches a Ray actor (``/users/info``, the metrics routes, an
 #: admin actor restart, any MCP tool call) would start a default Ray, without
@@ -43,6 +42,8 @@ def check_indexing_backend(settings: Settings, environ: Mapping[str, str] = os.e
     cluster, so either one set shows a deployment half-migrated, which ignoring
     it would hide. A queue job holds its file's fence in Postgres, so the fences
     must be there too (``FILE_FENCES=postgres``), as the queue worker requires.
+    The local Whisper loader transcribes in a Ray actor, which no queue worker
+    has: audio goes to a speech-to-text endpoint (``OpenAIAudioLoader``) instead.
     """
     if uses_ray(settings):
         return
@@ -72,6 +73,21 @@ def check_indexing_backend(settings: Settings, environ: Mapping[str, str] = os.e
             "Set FILE_FENCES=postgres, or set INDEXING_BACKEND=ray.",
             code="INDEXING_BACKEND_CONFLICT",
         )
+    check_audio_without_ray(settings)
 
 
-__all__ = ["QUEUE_DISPATCHER_AVAILABLE", "check_indexing_backend", "uses_ray"]
+def check_audio_without_ray(settings: Settings) -> None:
+    """Refuse the local Whisper loader, which transcribes in a Ray actor, for any format."""
+    local_whisper = sorted(
+        ext for ext, loader in settings.loader.file_loaders.model_dump().items() if loader == "LocalWhisperLoader"
+    )
+    if local_whisper:
+        raise ConfigError(
+            f"LocalWhisperLoader is the loader of {', '.join(local_whisper)} (AUDIOLOADER, or "
+            "loader.file_loaders in the config file) with INDEXING_BACKEND=queue: it transcribes on Ray. "
+            "Set AUDIOLOADER=OpenAIAudioLoader with a speech-to-text endpoint, or set INDEXING_BACKEND=ray.",
+            code="INDEXING_BACKEND_CONFLICT",
+        )
+
+
+__all__ = ["QUEUE_DISPATCHER_AVAILABLE", "check_audio_without_ray", "check_indexing_backend", "uses_ray"]
