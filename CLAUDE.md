@@ -296,6 +296,7 @@ ROLE_HIERARCHY = {"viewer": 1, "editor": 2, "owner": 3}
 - `require_admin` - User must have `is_admin=True`
 - `require_partition_viewer` / `require_partition_editor` / `require_partition_owner` - Check partition membership role
 - `SUPER_ADMIN_MODE=true` env var allows admin users (`is_admin=True`) to bypass partition checks; regular users remain restricted to their partition memberships
+- `require_partition_member_manager` - the partition's owner, or any admin even without `SUPER_ADMIN_MODE` (policy: `AuthService.authorize("partition:manage_members")`); guards the five member routes
 
 **User API Endpoints** (`/users/`):
 | Endpoint | Method | Auth | Description |
@@ -310,10 +311,10 @@ ROLE_HIERARCHY = {"viewer": 1, "editor": 2, "owner": 3}
 **Partition Membership Endpoints** (`/partition/{partition}/users`):
 | Endpoint | Method | Auth | Description |
 |----------|--------|------|-------------|
-| `/partition/{partition}/users` | GET | Owner | List partition members |
-| `/partition/{partition}/users` | POST | Owner | Add user with role |
-| `/partition/{partition}/users/{user_id}` | DELETE | Owner | Remove user |
-| `/partition/{partition}/users/{user_id}` | PATCH | Owner | Update user role |
+| `/partition/{partition}/users` | GET | Owner/Admin | List partition members |
+| `/partition/{partition}/users` | POST | Owner/Admin | Add user with role |
+| `/partition/{partition}/users/{user_id}` | DELETE | Owner/Admin | Remove user |
+| `/partition/{partition}/users/{user_id}` | PATCH | Owner/Admin | Update user role |
 
 **Core Implementation** (`PartitionFileManager` in `openrag/services/persistence/partition_repo.py`):
 ```python
