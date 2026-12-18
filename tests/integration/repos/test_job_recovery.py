@@ -1815,6 +1815,30 @@ async def _independently_indexed(store, file_id: str) -> bool:
     )
 
 
+async def test_finalizing_ownership_ignores_a_workspace_recreated_under_the_same_id(postgres_store, submission):
+    """CodeRabbit on #1614: a workspace deleted with ``keep_files`` and recreated under its id is another row. The
+    file stays independently indexed: the finalize matches the row the commit recorded, not the text id."""
+    from core.models.workspace import Workspace
+
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    await postgres_store.workspace_repo.create_workspace(Workspace(workspace_id="ws", partition=PARTITION))
+    assert await _commit(postgres_store, running, workspace_ids=["ws"])
+    live = (job.id, running.attempt, running.lease_owner)
+    assert (
+        await postgres_store.workspace_repo.add_files_to_workspace(PARTITION, "ws", [job.file_id], queue_attempt=live)
+        == []
+    )
+    await postgres_store.workspace_repo.delete_workspace(PARTITION, "ws", keep_files=True)
+    await postgres_store.workspace_repo.create_workspace(Workspace(workspace_id="ws", partition=PARTITION))
+    assert await postgres_store.workspace_repo.add_files_to_workspace(PARTITION, "ws", [job.file_id]) == []
+
+    assert not await postgres_store.document_repo.finalize_file_workspace_ownership(
+        job.file_id, PARTITION, ["ws"], queue_attempt=live
+    )
+    assert await _independently_indexed(postgres_store, job.file_id) is True
+
+
 async def test_an_attempt_that_lost_its_job_cannot_change_the_files_ownership(postgres_store, submission):
     """CodeRabbit on #1614: attempt A finishes its workspace inserts and stalls; B takes the job, an insert of B's
     fails and B protects the file (independently indexed); A resumes. Neither of A's ownership writes may land: its

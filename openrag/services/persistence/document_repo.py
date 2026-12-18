@@ -1205,7 +1205,13 @@ class PgDocumentRepository(DocumentRepository):
         *,
         queue_attempt: tuple[str, int, str] | None = None,
     ) -> bool:
-        """``queue_attempt``: as :meth:`mark_file_independently_indexed`."""
+        """``queue_attempt``: as :meth:`mark_file_independently_indexed`.
+
+        A queue job's workspaces are the rows its commit recorded
+        (``jobs.workspace_attachment``, #1645), not whatever row has that id
+        now: a workspace deleted with ``keep_files`` and recreated under the
+        same id must not hand the file back to workspace ownership.
+        """
         if not workspace_ids:
             return False
         async with self.pool.acquire() as conn:
@@ -1231,6 +1237,17 @@ class PgDocumentRepository(DocumentRepository):
                               WHERE wf.file_id = f.id
                                 AND w.workspace_id = requested.workspace_id
                                 AND w.partition_name = f.partition_name
+                                AND (
+                                    $4::text IS NULL
+                                    OR NOT EXISTS (
+                                        SELECT 1 FROM jobs j
+                                        WHERE j.id = $4 AND jsonb_exists(j.workspace_attachment, requested.workspace_id)
+                                    )
+                                    OR w.id = (
+                                        SELECT (j.workspace_attachment -> requested.workspace_id ->> 'pk')::int
+                                        FROM jobs j WHERE j.id = $4
+                                    )
+                                )
                           )
                       )
                     RETURNING f.id
@@ -1238,6 +1255,7 @@ class PgDocumentRepository(DocumentRepository):
                     file_id,
                     partition,
                     workspace_ids,
+                    queue_attempt[0] if queue_attempt is not None else None,
                 )
                 return row is not None
 
