@@ -20,7 +20,19 @@ sum(increase(openrag_retrieval_orphan_chunks_dropped_total[1h])) > 0
 
 Retrieval is returning chunks from the vector store for files the **catalog does not know
 about**, and dropping them. The two stores disagree: Milvus still holds vectors for a
-file Postgres no longer lists.
+file Postgres no longer lists. This alert reads `openrag_retrieval_orphan_chunks_dropped_total`.
+
+A second counter, `openrag_retrieval_stale_chunks_dropped_total`, counts chunks of an **older
+version** of a file the catalog does know. It is not in this alert: a replace that succeeds still
+shows one for a moment (the new version is searchable before its catalog commit, the old one
+until its cleanup runs), and an hour-long `increase()` would keep a critical alert up after every
+replace. A replace commits its catalog write first and deletes the replaced chunks after,
+best-effort; when that delete fails, both versions stay in Milvus and search hides the older one.
+The dashboard's "Older version" series is an hourly `increase()`, so it holds drops from replaces that
+cleaned up fine too, and replaces less than an hour apart can keep it positive: a positive value is not
+proof of a failed cleanup. Confirm with reconciliation (see "Older versions" under Actions) before
+touching anything. Only chunks an indexing task wrote carry the stamp, so older chunks are never
+counted there.
 
 Retrieval still answers, so nothing looks broken from outside — it is quietly returning
 fewer results than it should, and the dropped ones may have been the best matches.
@@ -66,6 +78,10 @@ problem and gives you a foothold, but it is not an inventory — do not try to e
 the affected files from the logs. Query the two stores directly once you know which
 partition is involved.
 
+A drop of an older version logs its own line, "Dropped chunks of an older version of a
+file", with the same `dropped_chunks` and `dropped_files` and a `stale_files_sample` of
+`{partition, file_id}` pairs, under the same once-per-minute limit. It does not fire this alert.
+
 With `LOG_FORMAT=json`, filter the collector for `dropped_files`.
 
 ## What this alert is not
@@ -81,6 +97,15 @@ and genuinely does not list those files.
 Re-run deletion for the orphaned file ids so the vector store matches the catalog. If the
 cause was a restore, expect drift proportional to the gap between the two backups, and
 reconcile rather than chasing individual files.
+
+### Older versions
+
+When the stale series is positive and you want to know whether chunks remain: run
+`scripts/reconcile_catalog.py` (documented in `catalog_reconciliation.md`) for the partition. It reports
+older versions as `indexing_timestamp_mismatch`; if it reports none, the drops were transient and there
+is nothing to do. That finding is diagnostic: `--repair` removes only aged orphans, so nothing deletes
+reported chunks for you. Search already hides them, so they cost storage, not wrong answers. Delete the
+reported chunks of the older version by hand, only once reconciliation has confirmed they remain.
 
 ## Expect it to keep firing while you work
 
