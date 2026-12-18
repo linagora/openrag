@@ -47,6 +47,7 @@ from core.ports.job_repo import (
     QueueCallback,
     QueueCancelOutcome,
     QueueFailOutcome,
+    QueueLaneStats,
     QueueSettleOutcome,
     QueueSweepResult,
 )
@@ -2687,6 +2688,31 @@ class PgJobRepository(JobRepository):
     async def count_jobs(self) -> dict[str, int]:
         rows = await self.pool.fetch("SELECT status, COUNT(*)::int AS count FROM jobs GROUP BY status")
         return {row["status"]: int(row["count"]) for row in rows}
+
+    async def queue_lane_stats(self) -> dict[str, QueueLaneStats]:
+        # One pass over the partial index of QUEUED queue jobs. ``clock_timestamp``,
+        # not ``now()``: the age is read at the moment of the scrape.
+        rows = await self.pool.fetch(
+            """
+            SELECT lane,
+                   COUNT(*)::int AS queued,
+                   EXTRACT(EPOCH FROM clock_timestamp() - MIN(available_at)
+                           FILTER (WHERE available_at <= clock_timestamp() AND NOT cancel_requested)
+                   )::float8 AS oldest_waiting_seconds
+              FROM jobs
+             WHERE status = 'QUEUED' AND lane IS NOT NULL
+             GROUP BY lane
+            """
+        )
+        return {
+            row["lane"]: QueueLaneStats(
+                queued=row["queued"],
+                oldest_waiting_seconds=None
+                if row["oldest_waiting_seconds"] is None
+                else max(0.0, row["oldest_waiting_seconds"]),
+            )
+            for row in rows
+        }
 
     async def get_job_states(
         self,
