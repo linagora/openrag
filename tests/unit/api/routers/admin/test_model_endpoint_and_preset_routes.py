@@ -238,18 +238,30 @@ async def test_create_model_endpoint_normalizes_payload(async_client_factory):
     [
         {"extra": {"embed_concurrency": "4"}},
         {"extra": {"embed_concurrency": 1.5}},
+        {"extra": {"embed_concurrency": 1.0}},
+        {"extra": {"embed_concurrency": float("nan")}},
+        {"extra": {"embed_concurrency": float("inf")}},
+        {"extra": {"embed_concurrency": float("-inf")}},
         {"extra": {"embed_concurrency": True}},
         {"extra": {"embed_concurrency": False}},
         {"extra": {"embed_concurrency": 0}},
         {"extra": {"embed_concurrency": -3}},
         {"extra": {"batch_size": "4"}},
         {"extra": {"batch_size": 1.5}},
+        {"extra": {"batch_size": 1.0}},
+        {"extra": {"batch_size": float("nan")}},
+        {"extra": {"batch_size": float("inf")}},
+        {"extra": {"batch_size": float("-inf")}},
         {"extra": {"batch_size": True}},
         {"extra": {"batch_size": False}},
         {"extra": {"batch_size": 0}},
         {"extra": {"batch_size": -3}},
         {"batch_size": "4"},
         {"batch_size": 1.5},
+        {"batch_size": 1.0},
+        {"batch_size": float("nan")},
+        {"batch_size": float("inf")},
+        {"batch_size": float("-inf")},
         {"batch_size": True},
         {"batch_size": False},
         {"batch_size": 0},
@@ -358,6 +370,31 @@ async def test_update_model_endpoint_forwards_only_provided_fields(async_client_
 )
 @pytest.mark.asyncio
 async def test_update_embedder_rejects_invalid_batching_settings(async_client_factory, bad_setting):
+    from api.error_handlers import register_error_handlers
+
+    model_service = FakeModelEndpointService()
+    app = _build_app(model_service=model_service)
+    register_error_handlers(app)
+
+    async with async_client_factory(app) as client:
+        response = await client.put("/model-endpoints/embedder/embed-a", json=bad_setting)
+
+    assert response.status_code == 422
+    assert model_service.calls == []
+
+
+@pytest.mark.parametrize(
+    "bad_setting",
+    [
+        {"extra": {key: value}}
+        for key in ("embed_concurrency", "batch_size")
+        for value in (1.0, float("nan"), float("inf"), float("-inf"))
+    ]
+    + [{"batch_size": value} for value in (1.0, float("nan"), float("inf"), float("-inf"))],
+)
+@pytest.mark.asyncio
+async def test_update_embedder_rejects_float_batching_values(async_client_factory, bad_setting):
+    """Even historically clamped float values remain invalid on new writes."""
     from api.error_handlers import register_error_handlers
 
     model_service = FakeModelEndpointService()
