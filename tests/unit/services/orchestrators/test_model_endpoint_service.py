@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -1465,6 +1466,46 @@ async def test_load_all_treats_legacy_null_embed_concurrency_as_inherit_default(
     await svc.load_all()
 
     assert "embed_concurrency" not in settings.models.embedder["default"].extra
+
+
+@pytest.mark.parametrize("setting", ["embed_concurrency", "batch_size"])
+@pytest.mark.parametrize(
+    "value",
+    [0, -3, True, False, 1, 0.5, 1.0, 0.0, -0.5, 1.5, -1.5, float("nan"), float("inf"), float("-inf"), "4", None],
+)
+@pytest.mark.asyncio
+async def test_load_all_normalizes_only_legacy_embedder_batching_values(setting, value):
+    """Normalize historically clamped values in runtime config without DB mutation."""
+    from core.config.root import Settings
+
+    legacy_extra = {setting: value}
+    legacy_row = _make_row(extra=legacy_extra)
+    repo = _FakeEndpointRepo(rows=[legacy_row])
+    settings = Settings()
+    svc = _make_service(repo, settings=settings)
+
+    await svc.load_all()
+
+    runtime_extra = settings.models.embedder["default"].extra
+    if setting == "embed_concurrency" and value is None:
+        # Null concurrency means inherit the deployment default.
+        assert setting not in runtime_extra
+    elif (
+        type(value) is bool
+        or (type(value) is int and value <= 0)
+        or (type(value) is float and math.isfinite(value) and value <= 1)
+    ):
+        assert runtime_extra[setting] == 1
+        assert type(runtime_extra[setting]) is int
+    else:
+        # Non-finite / >1 floats, strings, and batch_size:null are preserved
+        # for explicit constructor rejection; valid positive integers pass.
+        assert runtime_extra[setting] is value
+
+    # Hydration is runtime normalization only; the repository's saved row stays
+    # exactly as it was, including bool/int distinctions and nulls.
+    stored_value = repo._store[(legacy_row.name, legacy_row.model_type)].extra[setting]
+    assert stored_value is value or stored_value == value
 
 
 @pytest.mark.asyncio

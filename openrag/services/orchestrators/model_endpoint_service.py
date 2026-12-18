@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import functools
 import io
+import math
 import os
 import wave
 from collections.abc import Awaitable, Callable, Mapping
@@ -265,6 +266,26 @@ def _endpoint_config(row: ModelEndpointRow) -> ModelEndpointConfig:
         # on writes. Keep the historical meaning: null inherits deployment
         # defaults instead of reaching the embedder constructor as None.
         extra = normalize_embedder_extra(extra)
+        # Before batching values were validated on writes, VLLMEmbedder used
+        # max(1, value). Preserve that result for legacy booleans, non-positive
+        # integers, and finite floats <= 1 without changing the stored row. The
+        # API and worker both clamped embed_concurrency. For extra.batch_size,
+        # the API clamped it, while the old worker failed earlier on duplicate
+        # keywords; the worker fix now aligns its behavior with the API. Other
+        # malformed values remain untouched for strict constructor rejection.
+        # Exact type checks keep bool separate from int and float.
+        for key in ("embed_concurrency", "batch_size"):
+            value = extra.get(key)
+            legacy_clamped = (
+                type(value) is bool
+                or (type(value) is int and value <= 0)
+                or (type(value) is float and math.isfinite(value) and value <= 1)
+            )
+            if legacy_clamped:
+                logger.bind(endpoint=row.name, setting=key, value=value).warning(
+                    "Legacy embedder batching value was clamped by the previous runtime; using 1."
+                )
+                extra[key] = 1
     return ModelEndpointConfig(
         name=row.name,
         endpoint=row.endpoint,

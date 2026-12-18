@@ -273,10 +273,39 @@ async def test_indexing_uses_named_embedder_loaded_from_model_endpoint_registry(
     assert row["chunks"][0].embedding == [0.25]
 
 
+@pytest.mark.parametrize("setting", ["embed_concurrency", "batch_size"])
+@pytest.mark.parametrize("legacy_value", [True, False, 0, -3, 1, 0.5, 1.0, 0.0, -0.5])
+@pytest.mark.asyncio
+async def test_worker_uses_legacy_batching_fallback_without_mutating_row(setting, legacy_value):
+    """Worker hydration preserves the old clamp result for saved settings.
+
+    This is especially relevant to batch_size: the old worker failed earlier
+    with duplicate keywords, while the API historically clamped it to one.
+    The fixed worker now uses the same effective API behavior.
+    """
+    settings = _settings()
+    endpoint = _row(
+        name="legacy-embedder",
+        model_type="embedder",
+        endpoint="http://legacy-embedder/v1",
+        model_name="legacy-model",
+        implementation="e2e-recording-embedder",
+    )
+    endpoint.extra[setting] = legacy_value
+    repo = _FakeEndpointRepo([endpoint])
+
+    await _hydrate(settings, repo)
+    embedder = _build_embedder_factory(settings)("legacy-embedder")
+
+    assert embedder.kwargs[setting] == 1
+    assert type(embedder.kwargs[setting]) is int
+    assert repo._rows[0].extra[setting] is legacy_value
+
+
 @pytest.mark.parametrize("setting", ["embed_concurrency", "batch_size_extra", "batch_size_column"])
-@pytest.mark.parametrize("bad", ["4", 1.5, True, False, 0, -3])
+@pytest.mark.parametrize("bad", [None, "4", 1.5, -1.5, float("nan"), float("inf"), float("-inf"), True, False, 0, -3])
 def test_indexer_embedder_factory_rejects_invalid_saved_batching_settings(setting, bad):
-    """Bad legacy rows fail clearly before the indexing worker can embed a file."""
+    """Unnormalized malformed values fail; service hydration handles legacy fallbacks first."""
     import services.inference.vllm_client  # noqa: F401  register the production embedder
     from core.config.model_endpoints import ModelEndpointConfig
 

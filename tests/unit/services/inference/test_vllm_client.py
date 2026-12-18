@@ -1004,7 +1004,10 @@ class TestVLLMEmbedder:
         return embedder
 
     @pytest.mark.parametrize("field", ["batch_size", "embed_concurrency"])
-    @pytest.mark.parametrize("bad", ["4", 1.5, True, False, 0, -3])
+    @pytest.mark.parametrize(
+        "bad",
+        [None, "4", 0.5, 1.0, 1.5, -1.5, float("nan"), float("inf"), float("-inf"), True, False, 0, -3],
+    )
     def test_constructor_rejects_invalid_batching_settings(self, field, bad):
         with pytest.raises(ValueError, match=field):
             VLLMEmbedder(
