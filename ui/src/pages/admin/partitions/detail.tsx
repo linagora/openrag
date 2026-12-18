@@ -867,12 +867,9 @@ function UsersTab({ partitionName }: { partitionName: string }) {
       toast.error(`Failed to add users: ${error.message}`);
     },
     onSuccess: ({ addedCandidates, failures }) => {
-      queryClient.invalidateQueries({
-        queryKey: ["partition", partitionName, "users"],
-      });
-      queryClient.invalidateQueries({
-        queryKey: ["partition", partitionName, "member-candidates"],
-      });
+      // The whole partition, not only its members: an admin who added themselves can now read it.
+      queryClient.invalidateQueries({ queryKey: ["partition", partitionName] });
+      queryClient.invalidateQueries({ queryKey: ["partitions"] });
 
       if (failures.length > 0) {
         setSelectedCandidates(failures.map((failure) => failure.candidate));

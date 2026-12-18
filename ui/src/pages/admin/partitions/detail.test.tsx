@@ -4,7 +4,14 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@/lib/api/client";
-import { getPartitionConfig, listPartitions, listPartitionMembers, type PartitionConfig } from "@/lib/api/partitions";
+import {
+  addPartitionMember,
+  getPartitionConfig,
+  listPartitionMemberCandidates,
+  listPartitions,
+  listPartitionMembers,
+  type PartitionConfig,
+} from "@/lib/api/partitions";
 import { listPresets } from "@/lib/api/presets";
 import { listModelEndpoints } from "@/lib/api/models";
 import { listAllPrompts } from "@/lib/api/prompts";
@@ -14,7 +21,9 @@ vi.mock("@/lib/api/partitions", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api/partitions")>("@/lib/api/partitions");
   return {
     ...actual,
+    addPartitionMember: vi.fn(),
     getPartitionConfig: vi.fn(),
+    listPartitionMemberCandidates: vi.fn(),
     listPartitions: vi.fn(),
     listPartitionMembers: vi.fn(),
   };
@@ -31,13 +40,13 @@ vi.mock("@/lib/api/prompts", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api/prompts")>("@/lib/api/prompts");
   return { ...actual, listAllPrompts: vi.fn() };
 });
-const auth = vi.hoisted(() => ({ isAdmin: true }));
+const auth = vi.hoisted(() => ({ isAdmin: true, managesEveryPartition: false }));
 vi.mock("@/lib/permissions", () => ({
   usePermissions: () => ({
     isAdmin: auth.isAdmin,
     superAdmin: false,
     superAdminModeResolved: true,
-    canManageMembers: (role: string | null | undefined) => role === "owner",
+    canManageMembers: (role: string | null | undefined) => auth.managesEveryPartition || role === "owner",
     canConfigurePartition: (role: string | null | undefined) => role === "owner",
     canRead: (role: string | null | undefined) => !!role,
     canWrite: (role: string | null | undefined) => role === "editor" || role === "owner",
@@ -50,6 +59,8 @@ vi.mock("./use-embedder-swap", () => ({
 const getPartitionConfigMock = vi.mocked(getPartitionConfig);
 const listPartitionsMock = vi.mocked(listPartitions);
 const listPartitionMembersMock = vi.mocked(listPartitionMembers);
+const listPartitionMemberCandidatesMock = vi.mocked(listPartitionMemberCandidates);
+const addPartitionMemberMock = vi.mocked(addPartitionMember);
 const listPresetsMock = vi.mocked(listPresets);
 const listModelEndpointsMock = vi.mocked(listModelEndpoints);
 const listAllPromptsMock = vi.mocked(listAllPrompts);
@@ -87,6 +98,7 @@ describe("PartitionDetailPage read errors", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     auth.isAdmin = true;
+    auth.managesEveryPartition = false;
     getPartitionConfigMock.mockReset();
     listPartitionsMock.mockReset().mockResolvedValue({ partitions: [{ partition: "docs", role: "owner" }] } as never);
     listPartitionMembersMock.mockReset().mockResolvedValue({ members: [] } as never);
@@ -130,6 +142,32 @@ describe("PartitionDetailPage read errors", () => {
     expect(screen.queryByText("Partition is not available to your role")).toBeNull();
     expect(screen.queryByRole("tab", { name: "General" })).toBeNull();
     await waitFor(() => expect(listPartitionMembersMock).toHaveBeenCalledWith("docs"));
+  });
+
+  it("opens the partition once an admin who isn't a member adds themselves", async () => {
+    auth.managesEveryPartition = true;
+    getPartitionConfigMock
+      .mockRejectedValueOnce(new ApiError(403, { detail: "Forbidden" }))
+      .mockResolvedValue(makePartition());
+    listPartitionsMock.mockResolvedValue({ partitions: [] } as never);
+    listPartitionMemberCandidatesMock.mockResolvedValue({
+      candidates: [{ user_id: 1, display_name: "Admin", email: "admin@example.test" }],
+      limit: 25,
+      has_more: false,
+      next_cursor: null,
+    });
+    addPartitionMemberMock.mockResolvedValue(undefined);
+    const user = userEvent.setup();
+    renderPartitionDetail();
+
+    await user.click(await screen.findByRole("button", { name: "Add User" }));
+    await user.type(screen.getByRole("textbox", { name: "Users" }), "admin");
+    await user.click(await screen.findByRole("checkbox", { name: /select admin, admin@example.test/i }));
+    await user.click(screen.getByRole("button", { name: "Add 1 User" }));
+
+    expect(addPartitionMemberMock).toHaveBeenCalledWith("docs", 1, "viewer");
+    expect(await screen.findByRole("tab", { name: "General" })).not.toBeNull();
+    expect(screen.queryByText(/You aren't a member of this partition/)).toBeNull();
   });
 
   it("does not label a failed permission lookup as read-only", async () => {
