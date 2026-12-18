@@ -31,6 +31,11 @@ ORPHAN_CHUNKS_DROPPED = Counter(
     "Chunk-drop occurrences for files absent from the catalog; repeated retrievals can count the same chunk again",
 )
 
+STALE_CHUNKS_DROPPED = Counter(
+    "openrag_retrieval_stale_chunks_dropped_total",
+    "Chunk-drop occurrences where the chunk timestamp differs from the catalog version",
+)
+
 REQUEST_COUNT = Counter(
     "openrag_http_requests_total",
     "Total number of HTTP requests",

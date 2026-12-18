@@ -4361,3 +4361,20 @@ async def test_copy_excludes_stale_task_chunks_before_reembedding() -> None:
     store = await _copy(rows, embedder)
     assert embedder.calls == [["legacy", "live"]]
     assert [r["text"] for r in store.insert_entities.await_args.args[0]] == ["legacy", "live"]
+
+
+@pytest.mark.asyncio
+async def test_copy_keeps_marked_chunks_when_source_stamp_is_invalid() -> None:
+    repo = _document_repo()
+    repo.get_file_metadata.return_value["indexed_at"] = "bad date"
+    row = {
+        "file_id": "file-1",
+        "partition": "a",
+        "indexed_at": "1999-01-01T00:00:00Z",
+        "vector_e5": [0.1, 0.2],
+        "_openrag_indexing_task_id": "old",
+        "text": "legacy",
+        "_id": 1,
+    }
+    store = await _copy([row], _CopyEmbedder(), repo=repo)
+    assert [r["text"] for r in store.insert_entities.await_args.args[0]] == ["legacy"]

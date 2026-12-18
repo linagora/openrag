@@ -95,6 +95,12 @@ async def test_search_forwards_request_local_trace_to_inner_searcher():
 
 async def test_search_marks_catalog_orphans_in_recorded_stages_without_changing_live_hits():
     live_chunk = Chunk(id="live", document_id="live-file", partition="a", text="live")
+    from core.observability.monitoring import ORPHAN_CHUNKS_DROPPED, STALE_CHUNKS_DROPPED
+
+    before_orphan = ORPHAN_CHUNKS_DROPPED._value.get()
+    before_stale = STALE_CHUNKS_DROPPED._value.get()
+    stale_chunk = Chunk(id="stale", document_id="live-file", partition="a", text="old")
+    stale_chunk._generation = datetime(2000, 1, 1, tzinfo=UTC)
     orphan_chunk = Chunk(id="orphan", document_id="deleted-file", partition="a", text="orphan")
     inner = AsyncMock()
 
@@ -103,9 +109,9 @@ async def test_search_marks_catalog_orphans_in_recorded_stages_without_changing_
         trace.record_stage(
             "dense_before_threshold",
             status="complete",
-            candidates=trace.project_chunks("dense_before_threshold", [live_chunk, orphan_chunk]),
+            candidates=trace.project_chunks("dense_before_threshold", [live_chunk, orphan_chunk, stale_chunk]),
         )
-        return [live_chunk, orphan_chunk]
+        return [live_chunk, orphan_chunk, stale_chunk]
 
     inner.search.side_effect = _search
     repo = AsyncMock()
@@ -118,6 +124,9 @@ async def test_search_marks_catalog_orphans_in_recorded_stages_without_changing_
     assert result == [live_chunk]
     assert result[0] is live_chunk
     candidates = {candidate.id: candidate for candidate in trace.stages["dense_before_threshold"].candidates}
+    assert candidates["stale"].removal_reason.code == "stale_generation"
+    assert ORPHAN_CHUNKS_DROPPED._value.get() == before_orphan + 1
+    assert STALE_CHUNKS_DROPPED._value.get() == before_stale + 1
     assert candidates["orphan"].removal_reason.code == "catalog_filter"
     assert candidates["live"].removal_reason is None
 
@@ -225,7 +234,15 @@ async def test_only_task_marked_chunks_must_match_the_catalog_generation():
     live = _dict_to_chunk({**row, "indexed_at": "2026-01-01T01:00:00+01:00", "_openrag_indexing_task_id": "new"})
     # A stamp without a time zone can't be compared: the chunk is kept, as without a marker.
     naive = _dict_to_chunk({**row, "indexed_at": "2025-01-01T00:00:00", "_openrag_indexing_task_id": "old"})
-    assert await searcher._filter([stale]) == []
+    malformed = _dict_to_chunk({**row, "indexed_at": "bad date", "_openrag_indexing_task_id": "old"})
+    dynamic = _dict_to_chunk(
+        {
+            "file_id": "f",
+            "partition": "a",
+            "$meta": {"_openrag_indexing_task_id": "old", "indexed_at": row["indexed_at"]},
+        }
+    )
+    assert await searcher._filter([stale, dynamic, malformed]) == [malformed]
     assert await searcher._filter([legacy, stale, live, naive]) == [legacy, live, naive]
     assert "_generation" not in live.model_dump()
     assert "_openrag_indexing_task_id" not in live.metadata

@@ -660,3 +660,19 @@ class TestDropAndDelete:
         assert deleted >= 0
         remaining = await hybrid_store.query_ids_by_filter(hybrid_store._collection_name, {"partition": "p1"})
         assert remaining == []
+
+
+@pytest.mark.asyncio
+async def test_marked_generation_survives_search_and_query(dense_only_store):
+    from core.models.chunk import chunk_generation
+
+    store = dense_only_store
+    await store.initialize(_EMBEDDING_DIM, _FIELD)
+    stamp = datetime(2026, 1, 1, tzinfo=UTC)
+    chunk = _chunk("current", "p1", 0.1, document_id="file-1", _openrag_indexing_task_id="job")
+    await store.upsert([chunk], indexed_at=stamp, vector_field=_FIELD)
+    [hit] = await store.search(_embedding(0.1), top_k=1, vector_field=_FIELD)
+    [row] = await store.query_chunks_by_filter(
+        store._collection_name, {"partition": "p1", "file_id": "file-1"}, output_fields=["*"]
+    )
+    assert chunk_generation(hit) == chunk_generation(row) == stamp
