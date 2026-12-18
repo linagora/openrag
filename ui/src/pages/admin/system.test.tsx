@@ -9,6 +9,7 @@ const systemConfig = vi.hoisted(() => ({
   runtimeConfigPresent: true,
   metricsLoading: false,
   refetchOnMount: undefined as unknown,
+  backend: undefined as "ray" | "queue" | undefined,
 }));
 
 vi.mock("@tanstack/react-query", () => ({
@@ -45,7 +46,7 @@ vi.mock("@tanstack/react-query", () => ({
     }
     if (key === "system-actors") {
       return {
-        data: { actors: [] },
+        data: { actors: [], backend: systemConfig.backend },
         isLoading: false,
       };
     }
@@ -75,6 +76,24 @@ describe("SystemPage Grafana action", () => {
     systemConfig.metricsLoading = false;
     systemConfig.refetchOnMount = undefined;
     systemConfig.runtimeConfigPresent = true;
+    systemConfig.backend = undefined;
+  });
+
+  it.each([["ray" as const], [undefined]])("shows the Actors tab with backend %s", (backend) => {
+    systemConfig.backend = backend;
+
+    render(<SystemPage />);
+
+    expect(screen.getByRole("tab", { name: "Actors" })).not.toBeNull();
+  });
+
+  it("hides the Actors tab with the queue backend, which runs no Ray actors", () => {
+    systemConfig.backend = "queue";
+
+    render(<SystemPage />);
+
+    expect(screen.queryByRole("tab", { name: "Actors" })).toBeNull();
+    expect(screen.getByText("Status, metrics and configuration")).not.toBeNull();
   });
 
   it("refetches runtime configuration whenever the page mounts", () => {
