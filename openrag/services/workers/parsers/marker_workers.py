@@ -493,8 +493,10 @@ class MarkerPool:
 
 
 _MARKER_KEY_PAGE_RE = re.compile(r"_page_(\d+)_")
-#: A ref Marker writes for an image it extracted: ``![](_page_{N}_{block}.{ext})``.
-_MARKER_IMAGE_REF_RE = re.compile(r"!\[\]\((_page_\d+_[^)\s]+)\)")
+#: A ref Marker writes for an image it extracted: ``![](_page_{N}_{BlockType}_{id}.{ext})``.
+#: Only that grammar, so a candidate can't run into the next ``![](`` and a run of
+#: unclosed refs is scanned once, not once per ref.
+_MARKER_IMAGE_REF_RE = re.compile(r"!\[\]\((_page_\d+_[A-Za-z]+_\d+\.[A-Za-z0-9]+)\)")
 
 
 def _marker_key_to_page(key: str) -> int | None:

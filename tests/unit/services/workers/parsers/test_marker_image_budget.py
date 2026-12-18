@@ -222,6 +222,15 @@ async def test_the_loader_marks_nothing_when_every_image_came_back():
     assert parsed.degraded_stages == {}
 
 
+def test_a_ref_ends_where_marker_s_key_grammar_ends():
+    """A candidate can't run on into the next ``![](``: a run of unclosed refs is scanned once."""
+    key = "_page_0_Picture_1.jpeg"
+    unclosed = "![](_page_0_" * 3
+
+    assert [match.group(1) for match in marker_workers._MARKER_IMAGE_REF_RE.finditer(f"{unclosed}![]({key})")] == [key]
+    assert marker_workers._MARKER_IMAGE_REF_RE.search("![](_page_0_" * 50_000) is None
+
+
 async def test_parse_records_the_parsers_caption_degradation_on_the_row():
     markdown = "[PAGE_SEP]two ![](_page_1_Figure_2.jpeg){2}[PAGE_SEP]"
     row = {"document": _document()}
