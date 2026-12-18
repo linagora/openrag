@@ -84,8 +84,9 @@ Returns a list of partitions you have access to, including:
 **Parameters:**
 - `include_non_member`: admins only; also list the partitions the caller is not a
   member of, without a `role`, so an admin can find a partition whose members they
-  manage. Without `SUPER_ADMIN_MODE` they still can't read those partitions. Ignored
-  for other users.
+  manage. Those entries carry the partition's stored settings and document count.
+  Without `SUPER_ADMIN_MODE`, reading such a partition still takes a membership,
+  which an admin can give themselves. Ignored for other users.
 """,
 )
 async def list_existant_partitions(
