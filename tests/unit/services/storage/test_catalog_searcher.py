@@ -156,6 +156,7 @@ def orphan_logs(monkeypatch):
     now = [100.0]
     monkeypatch.setattr(catalog_searcher, "monotonic", lambda: now[0], raising=False)
     monkeypatch.setattr(catalog_searcher, "_next_orphan_warning_at", 0.0, raising=False)
+    monkeypatch.setattr(catalog_searcher, "_next_stale_warning_at", 0.0, raising=False)
     sink = logger.add(
         lambda message: records.append(message.record), filter=lambda r: r["name"] == catalog_searcher.__name__
     )
@@ -187,6 +188,34 @@ async def test_orphan_warning_deduplicates_keys_and_bounds_payload(orphan_logs):
     assert len({(k["partition"], k["file_id"]) for k in keys}) == 10
     assert all(len(k["partition"]) <= 128 and len(k["file_id"]) <= 128 for k in keys)
     assert "private content" not in str(record)
+
+
+async def test_a_stale_version_logs_its_own_bounded_warning_apart_from_the_orphan_one(orphan_logs):
+    """The stale counter feeds an alert: without a line saying which files, nobody knows to reconcile (#1656 review)."""
+    records, now = orphan_logs
+    stale = Chunk(id="stale", partition="p" * 1000, document_id="f" * 1000, text="private content")
+    stale._generation = datetime(2000, 1, 1, tzinfo=UTC)
+    orphan = Chunk(id="orphan", partition="a", document_id="gone", text="orphan")
+    inner = AsyncMock()
+    inner.search.return_value = [stale, orphan]
+    repo = AsyncMock()
+    repo.get_indexed_documents.return_value = {("p" * 1000, "f" * 1000): datetime(2026, 1, 1, tzinfo=UTC)}
+    searcher = CatalogSearcher(inner, repo)
+
+    assert await searcher.search("q", ["p"], 5) == []
+    by_message = {record["message"].split(";")[0]: record["extra"] for record in records}
+    stale_extra = by_message["Dropped chunks of an older version of a file"]
+    assert (stale_extra["dropped_chunks"], stale_extra["dropped_files"]) == (1, 1)
+    [key] = stale_extra["stale_files_sample"]
+    assert len(key["partition"]) <= 128 and len(key["file_id"]) <= 128
+    assert "private content" not in str(records)
+    assert len(records) == 2, "the orphan warning is not spent by the stale one, nor the other way round"
+
+    assert await searcher.search("q", ["p"], 5) == []
+    assert len(records) == 2, "each kind is limited to once per minute"
+    now[0] += 61
+    assert await searcher.search("q", ["p"], 5) == []
+    assert len(records) == 4
 
 
 async def test_log_throttle_is_shared_without_suppressing_checks_or_metric(orphan_logs):

@@ -190,15 +190,22 @@ groups:
         # last query is reporting "nobody looked recently", not "it is fixed".
         # A longer window keeps it up between sporadic hits. It still cannot
         # distinguish the two — see the runbook.
-        expr: sum(increase(openrag_retrieval_orphan_chunks_dropped_total[1h])) > 0
+        # Two counters: chunks of a file the catalog does not know (orphans) and
+        # chunks of an older version of a file it does (stale, left by a replace
+        # whose cleanup failed). `or vector(0)` keeps the alert alive while one of
+        # them has no series yet, as on an API that predates the stale counter.
+        expr: >-
+          (sum(increase(openrag_retrieval_orphan_chunks_dropped_total[1h])) or vector(0))
+          + (sum(increase(openrag_retrieval_stale_chunks_dropped_total[1h])) or vector(0)) > 0
         for: 5m
         labels:
           severity: critical
         annotations:
-          summary: "Retrieval is dropping chunks whose file is missing from the catalog"
+          summary: "Retrieval is dropping chunks that disagree with the catalog"
           description: >-
-            Retrieval dropped chunks in the last hour for files the catalog does not know
-            about. Answers are quietly missing content, with no error to show for it.
+            Retrieval dropped chunks in the last hour, either for files the catalog does not
+            know about or from an older version of a file it does. Answers are quietly missing
+            content, with no error to show for it.
           runbook_url: "https://github.com/linagora/openrag/blob/main/docs/deployment/runbooks/OpenRagCatalogDriftDetected.md"
 
   # ── Inference ────────────────────────────────────────────────────────────

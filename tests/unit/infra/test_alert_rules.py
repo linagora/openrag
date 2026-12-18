@@ -52,6 +52,7 @@ KNOWN_METRICS: frozenset[str] = frozenset(
         "openrag_llm_tokens_total",
         # Already on develop, in core/observability/monitoring.py.
         "openrag_retrieval_orphan_chunks_dropped_total",
+        "openrag_retrieval_stale_chunks_dropped_total",
         "openrag_http_requests_total",
         "openrag_http_request_failures_total",
         "openrag_http_request_duration_seconds",

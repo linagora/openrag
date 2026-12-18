@@ -23,6 +23,26 @@ if TYPE_CHECKING:
 # warning budget. This stores no document identities or catalog decisions.
 _orphan_warning_lock = Lock()
 _next_orphan_warning_at = 0.0
+_next_stale_warning_at = 0.0
+
+
+def _warn_stale(keys: set[tuple[str, str]], dropped_chunks: int) -> None:
+    global _next_stale_warning_at
+    with _orphan_warning_lock:
+        now = monotonic()
+        if now < _next_stale_warning_at:
+            return
+        _next_stale_warning_at = now + 60.0
+    logger.bind(
+        dropped_chunks=dropped_chunks,
+        dropped_files=len(keys),
+        stale_files_sample=[
+            {"partition": partition[:128], "file_id": file_id[:128]} for partition, file_id in islice(keys, 10)
+        ],
+    ).warning(
+        "Dropped chunks of an older version of a file; file keys are sampled and truncated, "
+        "warnings limited to once per minute"
+    )
 
 
 def _warn_orphans(keys: set[tuple[str, str]], dropped_chunks: int) -> None:
@@ -97,6 +117,7 @@ class CatalogSearcher(RetrievalSearcher):
             _warn_orphans({(chunk.partition, chunk.document_id) for chunk in orphaned_chunks}, len(orphaned_chunks))
         if stale_chunks:
             STALE_CHUNKS_DROPPED.inc(len(stale_chunks))
+            _warn_stale({(chunk.partition, chunk.document_id) for chunk in stale_chunks}, len(stale_chunks))
         if trace is not None and (orphaned_chunks or stale_chunks):
             orphan = TraceRemovalReason(
                 code="catalog_filter",

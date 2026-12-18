@@ -647,7 +647,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Retrieval hits dropped in the last hour because their file is missing from the catalog: the vector store and Postgres disagree. Any non-zero value needs a reconciliation run.",
+      "description": "Retrieval hits dropped in the last hour because their file is missing from the catalog, or because they belong to an older version of a file that was replaced: the vector store and Postgres disagree. Any non-zero value needs a reconciliation run.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -713,7 +713,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum(increase(openrag_retrieval_orphan_chunks_dropped_total[1h]))",
+          "expr": "(sum(increase(openrag_retrieval_orphan_chunks_dropped_total[1h])) or vector(0)) + (sum(increase(openrag_retrieval_stale_chunks_dropped_total[1h])) or vector(0))",
           "legendFormat": "Dropped",
           "refId": "A",
           "instant": true,
@@ -2019,7 +2019,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Retrieval hits dropped over the trailing hour because their file is gone from the catalog, the window OpenRagCatalogDriftDetected reads. A hit is dropped per query, so this is not a document count: only non-zero matters.",
+      "description": "Retrieval hits dropped over the trailing hour, the window OpenRagCatalogDriftDetected reads: file missing from the catalog, or a chunk of an older version of a replaced file whose cleanup failed. A hit is dropped per query, so this is not a document count: only non-zero matters.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -2061,13 +2061,28 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "Dropped hits, trailing hour"
+              "options": "File missing, trailing hour"
             },
             "properties": [
               {
                 "id": "color",
                 "value": {
                   "fixedColor": "orange",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Older version, trailing hour"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "yellow",
                   "mode": "fixed"
                 }
               }
@@ -2105,8 +2120,19 @@
           },
           "editorMode": "code",
           "expr": "sum(increase(openrag_retrieval_orphan_chunks_dropped_total[1h]))",
-          "legendFormat": "Dropped hits, trailing hour",
+          "legendFormat": "File missing, trailing hour",
           "refId": "A",
+          "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum(increase(openrag_retrieval_stale_chunks_dropped_total[1h]))",
+          "legendFormat": "Older version, trailing hour",
+          "refId": "B",
           "range": true
         }
       ],
