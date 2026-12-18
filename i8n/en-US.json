@@ -243,6 +243,7 @@
         "workspace_scope_initializing": "Workspace options are still loading. Please wait a moment, then send your message again.",
         "profile_description_all": "You are interacting with the **{name}** LLM.\nThe LLM's answers will be grounded on **all** partitions.",
         "profile_description_partition": "You are interacting with the **{name}** LLM.\nThe LLM's answers will be grounded only on the partition named **{partition}**.",
+        "no_partition": "You don't have any partition yet, so there are no documents to search. Create a partition, or ask for access to one, to chat with documents.",
         "error_health": "An error occurred while checking the API health: {}",
         "error_chat": "An error occurred: {}",
         "error_profiles": "An error occurred: {}"
