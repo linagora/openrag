@@ -1718,3 +1718,43 @@ async def test_r8_reclaim_preserves_degraded_stages_from_the_catalog_commit(post
         == "settled"
     )
     assert await postgres_store.pool.fetchval("SELECT degraded_stages FROM jobs WHERE id=$1", job.id) == ["captioning"]
+
+
+async def test_queue_lane_stats_count_every_queued_job_and_age_only_the_claimable_ones(postgres_store, submission):
+    """The depth counts a job in its retry delay; the age does not: it is not waiting for a worker (the gauges)."""
+    repo = postgres_store.job_repo
+    assert await repo.queue_lane_stats() == {}
+
+    waiting, delayed, cancelled, running = [await _enqueue(postgres_store, submission, i) for i in range(1, 5)]
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET available_at = clock_timestamp() - interval '100 seconds' WHERE id = $1", waiting.id
+    )
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET available_at = clock_timestamp() + interval '1 hour' WHERE id = $1", delayed.id
+    )
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET available_at = clock_timestamp() - interval '500 seconds', cancel_requested = true "
+        "WHERE id = $1",
+        cancelled.id,
+    )
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET status = 'SERIALIZING', lease_owner = 'w' WHERE id = $1", running.id
+    )
+
+    stats = await repo.queue_lane_stats()
+
+    assert set(stats) == {"cpu"}
+    assert stats["cpu"].queued == 3
+    assert 99 <= stats["cpu"].oldest_waiting_seconds < 130
+
+
+async def test_queue_lane_stats_have_no_age_when_nothing_is_claimable(postgres_store, submission):
+    repo = postgres_store.job_repo
+    delayed = await _enqueue(postgres_store, submission)
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET available_at = clock_timestamp() + interval '1 hour' WHERE id = $1", delayed.id
+    )
+
+    stats = await repo.queue_lane_stats()
+
+    assert (stats["cpu"].queued, stats["cpu"].oldest_waiting_seconds) == (1, None)
