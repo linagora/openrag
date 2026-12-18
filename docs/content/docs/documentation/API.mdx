@@ -330,8 +330,9 @@ bytes is not kept: the file name, size and content hash come from the new file, 
 `language`, it is detected from the new text). The indexing callback echoes only the
 metadata the request sent.
 
-The kept metadata is read when the task is queued. A metadata update made after that, while
-the replace runs, is lost; with `FILE_FENCES=postgres` it is refused instead (see
+The kept metadata is read when the task is queued. A metadata update still running then, or
+made after that while the replace runs, is lost; with `FILE_FENCES=postgres` it is refused
+instead (see
 [Concurrent operations on one file](#concurrent-operations-on-one-file)). So is a value
 written by another replace of the same file still running: a second replace reads the
 metadata as it was before the first one's write, and puts back a value the first one changed

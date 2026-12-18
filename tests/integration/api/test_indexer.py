@@ -132,7 +132,8 @@ class TestFileIndexing:
         metadata = stored.json()["metadata"]
         assert datetime.fromisoformat(metadata["created_at"]) == created_at
         assert metadata["title"] == "Annual report"
-        assert metadata["filename"] == second.name
+        # Uploads store the sanitized name: report-v2.txt becomes report_v2.txt.
+        assert metadata["filename"] == "report_v2.txt"
 
         listed = api_client.get(
             f"/partition/{created_partition}/chunks", params={"file_id": file_id, "include_embedding": False}
