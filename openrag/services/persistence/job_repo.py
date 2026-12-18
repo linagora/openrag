@@ -53,7 +53,7 @@ from core.ports.job_repo import (
 from core.utils.exceptions import AuthError, ConflictError, OpenRAGError
 from core.utils.failure_kind import CANCELLED as CANCELLED_CODE
 from core.utils.failure_kind import DELETED as DELETED_CODE
-from core.utils.failure_kind import POISON, UNEXPECTED, Failure, failure_for_code
+from core.utils.failure_kind import DEPENDENCY_UNAVAILABLE, POISON, UNEXPECTED, Failure, failure_for_code
 from cryptography.fernet import InvalidToken
 from services.persistence.errors import translates_postgres_errors
 from services.persistence.file_fence_repo import PgFileFenceRepository
@@ -1711,7 +1711,13 @@ class PgJobRepository(JobRepository):
             return True
 
     async def _cancel_queued(
-        self, connection: asyncpg.Connection, job_id: str, code: str, *, skip_locked: bool = False
+        self,
+        connection: asyncpg.Connection,
+        job_id: str,
+        code: str,
+        *,
+        skip_locked: bool = False,
+        fail_with: str | None = None,
     ) -> bool:
         """Cancel a queued job whose file locks and row lock the caller holds.
 
@@ -1725,20 +1731,30 @@ class PgJobRepository(JobRepository):
         The upload is recorded under its key's lock: ``cancel_job`` holds it
         already, taken before the users; a sweep repair (``skip_locked``)
         tries it here and skips the job if it is held.
+
+        ``fail_with`` ends it ``FAILED`` with that message instead, keeping the
+        callback token: a failed job owes its callback, which the caller sends.
         """
+        failed = fail_with is not None
         row = await connection.fetchrow(
             """
             UPDATE jobs
-               SET status = 'CANCELLED', error_code = $2::text, error_reason = $2::text, error = NULL,
+               SET status = CASE WHEN $3::boolean THEN 'FAILED' ELSE 'CANCELLED' END,
+                   error_code = $2::text,
+                   error_reason = COALESCE($4::text, $2::text),
+                   error = $4::text,
                    run_alone = false,
                    vector_removal_pending = attempt > 0,
-                   payload = (payload - 'callback_token_encrypted') || '{"callback_done": true}',
+                   payload = CASE WHEN $3::boolean THEN payload
+                       ELSE (payload - 'callback_token_encrypted') || '{"callback_done": true}' END,
                    completed_at = clock_timestamp(), updated_at = clock_timestamp()
              WHERE id = $1 AND status = 'QUEUED' AND lane IS NOT NULL
             RETURNING id, partition, file_id, object_key
             """,
             job_id,
             code,
+            failed,
+            fail_with[:_MAX_ERROR_CHARS] if failed else None,
         )
         if row is None:
             return False
@@ -3073,6 +3089,86 @@ class PgJobRepository(JobRepository):
             _TERMINAL_STATUSES,
             list(active_ids),
             before,
+        )
+
+    async def fail_abandoned_ray_jobs(self, *, error: str, before: datetime, limit: int = 100) -> int:
+        if limit <= 0:
+            raise ValueError("limit must be positive.")
+        failed = 0
+        async with self.pool.acquire() as connection, connection.transaction():
+            if not await connection.fetchval("SELECT pg_try_advisory_xact_lock($1)", _SWEEPER_LOCK_KEY):
+                return 0
+            candidates = await connection.fetch(
+                """
+                SELECT id, partition, file_id FROM jobs
+                 WHERE lane IS NULL AND status <> ALL($1::text[]) AND updated_at < $2
+                 ORDER BY id LIMIT $3
+                """,
+                _TERMINAL_STATUSES,
+                before,
+                limit,
+            )
+            for job in candidates:
+                failed += bool(
+                    await self._sweep_repair(
+                        connection, lambda job=job: self._fail_ray_job(connection, job, error, before)
+                    )
+                )
+        return failed
+
+    async def _fail_ray_job(
+        self, connection: asyncpg.Connection, job: asyncpg.Record, error: str, before: datetime
+    ) -> bool:
+        if not await self._try_lock_queue_file(connection, job["partition"], job["file_id"]):
+            return False
+        row = await connection.fetchval(
+            """
+            UPDATE jobs
+               SET status = 'FAILED', error = $2, error_reason = $2, completed_at = now(), updated_at = now()
+             WHERE id = $1 AND lane IS NULL AND status <> ALL($3::text[]) AND updated_at < $4
+               AND id IN (SELECT id FROM jobs WHERE id = $1 FOR UPDATE SKIP LOCKED)
+            RETURNING 1
+            """,
+            job["id"],
+            error[:_MAX_ERROR_CHARS],
+            _TERMINAL_STATUSES,
+            before,
+        )
+        if row is None:
+            return False
+        await self._release_holds(connection, job["id"], job["partition"], job["file_id"], skip_locked=True)
+        return True
+
+    async def count_unserved_queue_jobs(self) -> int:
+        return await self.pool.fetchval("SELECT COUNT(*)::int FROM jobs WHERE lane IS NOT NULL AND status = 'QUEUED'")
+
+    async def fail_unserved_queue_jobs(self, *, error: str, limit: int = 100) -> list[str]:
+        if limit <= 0:
+            raise ValueError("limit must be positive.")
+        failed: list[str] = []
+        async with self.pool.acquire() as connection, connection.transaction():
+            if not await connection.fetchval("SELECT pg_try_advisory_xact_lock($1)", _SWEEPER_LOCK_KEY):
+                return []
+            candidates = await connection.fetch(
+                "SELECT id, partition, file_id FROM jobs WHERE lane IS NOT NULL AND status = 'QUEUED' ORDER BY id LIMIT $1",
+                limit,
+            )
+            for job in candidates:
+                done = await self._sweep_repair(connection, lambda job=job: self._fail_unserved(connection, job, error))
+                if done:
+                    failed.append(job["id"])
+        return failed
+
+    async def _fail_unserved(self, connection: asyncpg.Connection, job: asyncpg.Record, error: str) -> bool:
+        if not await self._try_lock_queue_file(connection, job["partition"], job["file_id"]):
+            return False
+        if not await connection.fetchval(
+            "SELECT 1 FROM jobs WHERE id = $1 AND status = 'QUEUED' AND lane IS NOT NULL FOR UPDATE SKIP LOCKED",
+            job["id"],
+        ):
+            return False
+        return await self._cancel_queued(
+            connection, job["id"], DEPENDENCY_UNAVAILABLE, skip_locked=True, fail_with=error
         )
 
     async def count_unsettled_jobs(self, *, created_before: datetime) -> int:

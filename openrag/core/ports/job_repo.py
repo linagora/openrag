@@ -294,6 +294,30 @@ class JobRepository(ABC):
         """
 
     @abstractmethod
+    async def fail_abandoned_ray_jobs(self, *, error: str, before: datetime, limit: int = 100) -> int:
+        """Fail the Ray tasks a switch to the queue left unfinished; returns how many.
+
+        With ``INDEXING_BACKEND=queue`` no Ray tracker runs, so a Ray row
+        (``lane IS NULL``) still unfinished and untouched since ``before`` has
+        no one left to settle it (IDX_03, "Switching a deployment between
+        backends"). Each ends ``FAILED`` and gives back its fence and quota slot.
+        """
+
+    @abstractmethod
+    async def count_unserved_queue_jobs(self) -> int:
+        """Queue jobs waiting in a lane (``QUEUED``), which a Ray backend never claims."""
+
+    @abstractmethod
+    async def fail_unserved_queue_jobs(self, *, error: str, limit: int = 100) -> list[str]:
+        """Fail the ``QUEUED`` queue jobs, for a deployment that went back to Ray.
+
+        Ends each ``FAILED`` with ``dependency_unavailable`` (a retryable code),
+        releases its fence, slot and content claim, and records its upload for
+        cleanup. Returns the ids failed, whose callbacks the caller sends. A job
+        whose locks are busy is left for the next call.
+        """
+
+    @abstractmethod
     async def pending_vector_removals(self, *, limit: int = 100) -> list[tuple[str, str, str]]:
         """``(job_id, partition, file_id)`` of ended jobs whose chunks are still to remove (section 4)."""
 

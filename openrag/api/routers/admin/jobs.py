@@ -9,11 +9,42 @@ and the ``request.url_for`` link building.
 from typing import Annotated
 
 from api.dependencies.auth import current_user, require_admin
-from di.providers import get_job_service
+from core.config.indexing_backend import uses_ray
+from core.utils.exceptions import OpenRAGError
+from di.providers import get_config, get_job_service
 from fastapi import APIRouter, Depends, Query, Request, status
 from fastapi.responses import JSONResponse
 
 router = APIRouter()
+
+
+@router.post(
+    "/fail-unserved",
+    description="""Fail the queue jobs a Ray backend will never run.
+
+For a deployment that went back from `INDEXING_BACKEND=queue` to `ray`: jobs still
+waiting in a lane have no worker, so they would stay `QUEUED` forever. Each ends
+`FAILED` with the retryable code `dependency_unavailable`, gives back its file
+fence, quota slot and content claim, and sends its failure callback.
+
+**Permissions:**
+- Requires admin role
+
+**Response:** `{"failed": <count>}`. Refused with 409 while the backend is `queue`.
+""",
+)
+async def fail_unserved_queue_jobs(
+    admin=Depends(require_admin),
+    service=Depends(get_job_service),
+    config=Depends(get_config),
+):
+    if not uses_ray(config):
+        raise OpenRAGError(
+            "The indexing backend is the queue: its jobs are served by the queue workers.",
+            code="INDEXING_BACKEND_IS_QUEUE",
+            status_code=409,
+        )
+    return {"failed": await service.fail_unserved_queue_jobs()}
 
 
 @router.get(

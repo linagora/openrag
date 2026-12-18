@@ -2196,3 +2196,23 @@ async def test_get_task_details_uses_available_actor_details_when_database_is_un
     service = JobService(FakeTSM(info=info), job_repo=FakeJobRepo(broken=True))
 
     assert await service.get_task_details("t-live") == {"user_id": 7}
+
+
+@pytest.mark.asyncio
+async def test_failing_the_unserved_queue_jobs_sends_each_callback_and_counts_them(monkeypatch):
+    sent: list[str] = []
+    batches = [["a", "b"], ["c"]]
+
+    class _Repo:
+        async def fail_unserved_queue_jobs(self, *, error, limit):
+            assert "Upload the file again" in error
+            return batches.pop(0)
+
+    async def fake_send(repo, job_id, sender):
+        sent.append(job_id)
+
+    monkeypatch.setattr("services.workers.queue_sweeper.send_queue_callback", fake_send)
+    service = JobService(None, job_repo=_Repo())
+
+    assert await service.fail_unserved_queue_jobs(batch_size=2) == 3
+    assert sent == ["a", "b", "c"]
