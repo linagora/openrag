@@ -1065,7 +1065,7 @@ List all available RAG models (partitions).
 
 **Model Naming Convention:**
 - Pattern: `openrag-{partition_name}` => This model allows to chat specifically with the partition `{partition_name}`
-- Special model: `openrag-all` (queries all partitions the caller can access)
+- Special model: `openrag-all` (queries all partitions the caller can access). It is always listed. With no accessible partition, no partition document is searched and the model answers that it has no document. A web search still runs when the request asks for it (`metadata.websearch: true`) and a web search provider is configured
 
 * Chat Completions
 ```http
