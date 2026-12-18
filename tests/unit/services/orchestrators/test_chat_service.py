@@ -36,6 +36,7 @@ from core.utils.exceptions import (
     WorkspaceNotFoundError,
 )
 from di.chat import create_chat_service
+from di.retrieval import create_retrieval_service
 from services.orchestrators.chat_service import ChatService
 
 # Real prompt-template config (dir + key->filename mapping) so ChatService
@@ -556,6 +557,44 @@ async def test_chat_direct_mode_preserves_literal_terminal_sources_marker():
 
     assert out["choices"][0]["message"]["content"] == answer
     assert out["extra"]["sources"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["chat", "complete"])
+async def test_a_user_with_no_partition_is_told_there_is_no_document(operation):
+    """``openrag-all`` with no partition (``[]``) keeps OpenRAG's instructions, unlike the LLM itself (``None``)."""
+
+    class Searcher:
+        async def search(self, **kwargs):
+            raise AssertionError(f"searched {kwargs}")
+
+    retrieval = create_retrieval_service(
+        searcher=Searcher(),
+        reranker=None,
+        config=SimpleNamespace(
+            retriever=SimpleNamespace(max_partition_concurrency=16),
+            reranker=SimpleNamespace(enabled=False, top_k=5),
+            partitions={"of-another-user": _partition_cfg()},
+            models=SimpleNamespace(reranker={}),
+        ),
+    )
+    llm = FakeLLM(chat_responses=["answer [Sources: none]"], gen_text="answer [Sources: none]")
+    svc = _svc(llm=llm, retrieval=retrieval)
+
+    if operation == "chat":
+        payload = {"messages": [{"role": "user", "content": "What is my notice period?"}], "metadata": {}}
+        response = await svc.chat(
+            partitions=[], payload=payload, prepare_sources=_sources(lambda docs, _web: docs), model_name="openrag-all"
+        )
+        prompt = llm.chat_calls[-1][0][0]["content"]
+    else:
+        payload = {"prompt": "What is my notice period?", "metadata": {}}
+        response = await svc.complete(partitions=[], payload=payload, prepare_sources=_sources(lambda docs, _web: docs))
+        prompt = llm.generate_calls[-1][0]
+
+    assert "You are **OpenRAG**" in prompt
+    assert EMPTY_CONTEXT_MESSAGE in prompt
+    assert response["extra"]["presented_sources"] == []
 
 
 @pytest.mark.asyncio

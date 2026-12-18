@@ -20,7 +20,8 @@ class ScopeResolver:
 
     async def resolve(self, partitions: list[str] | None, *, workspace: str | None, attachment_ids: list[str]) -> Scope:
         """The scope searched; raises ``WorkspaceNotFoundError`` for a workspace the caller can't search."""
-        if workspace and partitions:
+        # An empty list (a user with no partition) is refused like any workspace out of reach.
+        if workspace and partitions is not None:
             resolved = await self._workspaces.resolve_scope(workspace, partitions)
             if resolved is None:
                 raise WorkspaceNotFoundError(f"Workspace '{workspace}' not found.")
