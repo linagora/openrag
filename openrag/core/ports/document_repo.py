@@ -32,6 +32,27 @@ class IndexedCorpusState:
     document_ids_truncated: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class SweepFileState:
+    """One file as the orphan sweep sees it, read in a single statement.
+
+    ``indexed_at`` is the catalog row's, ``None`` when the file has no row.
+    ``busy`` says something may still write the file's chunks or commit its
+    row: an unfinished job of the file, of any backend, or a fence row,
+    expired or not, since a catalog commit checks who holds the fence, not
+    whether it has expired.
+
+    ``stale_fence`` marks a file not busy only because a stale fence was
+    counted as gone, which a read that removes nothing does. Its holder may be
+    committing: the removal would wait for that commit and then see its row.
+    Never set once the stale fences are removed.
+    """
+
+    indexed_at: datetime | None
+    busy: bool
+    stale_fence: bool = False
+
+
 class DocumentRepository(ABC):
     """CRUD operations for documents."""
 
@@ -54,6 +75,30 @@ class DocumentRepository(ABC):
         self, partition: str, *, before: datetime, after: str | None = None, limit: int = 500
     ) -> list[str]:
         """Keyset page of file IDs indexed before a cutoff, ordered by file ID."""
+        raise NotImplementedError
+
+    @abstractmethod
+    async def get_sweep_states(
+        self,
+        keys: Collection[tuple[str, str]],
+        *,
+        stale_fence_seconds: float,
+        drop_stale_fences: bool = False,
+    ) -> dict[tuple[str, str], SweepFileState]:
+        """Return the state of every requested (partition, file_id), for the orphan sweep.
+
+        A fence expired more than ``stale_fence_seconds`` ago, on a file with
+        no unfinished job, is stale: its holder stopped renewing long ago. With
+        ``drop_stale_fences`` those rows are removed first, and their holders
+        can no longer commit. Without it nothing is written, and a stale fence
+        doesn't make its file busy but sets ``stale_fence``: the answer is what
+        a removal would see, unless that fence's holder commits first.
+        Every state is then read in one statement, so a job that commits and
+        settles meanwhile is seen either running or committed, never finished
+        without its row. A file not ``busy`` there, once its stale fences are
+        removed, can't have its current chunks committed later by whoever
+        wrote them.
+        """
         raise NotImplementedError
 
     @abstractmethod
