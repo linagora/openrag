@@ -489,7 +489,17 @@ export default function DocumentListPage() {
     {
       accessorKey: "mimetype",
       header: "Type",
-      cell: ({ row }) => (row.original.mimetype as string) || "—",
+      // Office types are long enough to push the other columns out of the window.
+      cell: ({ row }) => {
+        const mimetype = row.original.mimetype as string;
+        return mimetype ? (
+          <span className="block max-w-[200px] truncate" title={mimetype}>
+            {mimetype}
+          </span>
+        ) : (
+          "—"
+        );
+      },
     },
     {
       id: "embedder",

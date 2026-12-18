@@ -32,6 +32,7 @@ export function listWorkspaceFiles(
   partition: string,
   workspaceId: string,
   expectedCreatedAt?: string | null,
+  signal?: AbortSignal,
 ): Promise<{ file_ids: string[] }> {
   const params = new URLSearchParams();
   if (expectedCreatedAt === null) params.set("expected_created_at_is_null", "true");
@@ -40,6 +41,7 @@ export function listWorkspaceFiles(
   const query = serializedParams ? `?${serializedParams}` : "";
   return request<{ file_ids: string[] }>(
     `${P}/${enc(partition)}/workspaces/${enc(workspaceId)}/files${query}`,
+    { signal },
   );
 }
 

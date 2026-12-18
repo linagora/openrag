@@ -113,6 +113,44 @@ describe("useAuth (token model)", () => {
     expect(result.current.isAuthenticated).toBe(false);
   });
 
+  it("logout clears the saved chats", async () => {
+    localStorage.setItem("openrag_chat_v2.history:1", "[]");
+    mockInfo.mockResolvedValue(user(true));
+    const { result } = renderHook(() => useAuth(), { wrapper });
+    await waitFor(() => expect(result.current.isAuthenticated).toBe(true));
+
+    act(() => result.current.logout());
+    expect(localStorage.getItem("openrag_chat_v2.history:1")).toBeNull();
+  });
+
+  it("signs out when another tab signs out, and only then", async () => {
+    mockInfo.mockResolvedValue(user(true));
+    const { result } = renderHook(() => useAuth(), { wrapper });
+    await waitFor(() => expect(result.current.isAuthenticated).toBe(true));
+
+    act(() => {
+      window.dispatchEvent(new StorageEvent("storage", { key: "openrag_chat_v2.settings", newValue: "{}" }));
+    });
+    expect(result.current.isAuthenticated).toBe(true);
+    act(() => {
+      window.dispatchEvent(new StorageEvent("storage", { key: "openrag_chat_v2.cleared", newValue: "x" }));
+    });
+    expect(result.current.isAuthenticated).toBe(false);
+  });
+
+  it("resolves the user again when another tab stores another token", async () => {
+    mockInfo.mockResolvedValue(user(true));
+    const { result } = renderHook(() => useAuth(), { wrapper });
+    await waitFor(() => expect(result.current.isAdmin).toBe(true));
+
+    mockInfo.mockResolvedValue({ ...user(false), id: 2 });
+    act(() => {
+      window.dispatchEvent(new StorageEvent("storage", { key: "openrag_token", newValue: "or-other" }));
+    });
+    await waitFor(() => expect(result.current.user?.id).toBe(2));
+    expect(result.current.isAdmin).toBe(false);
+  });
+
   it("logout returns false in token mode (a bearer token is stored)", async () => {
     localStorage.setItem("openrag_token", "or-abc123");
     mockInfo.mockResolvedValue(user(true));
@@ -173,6 +211,21 @@ describe("useAuth (token model)", () => {
     expect(localStorage.getItem("openrag_token")).toBeNull();
     expect(result.current.isAuthenticated).toBe(false);
     expect(document.cookie).not.toContain("openrag_chainlit_logout=1");
+  });
+
+  it("a Chainlit logout clears the saved chats too", async () => {
+    localStorage.setItem("openrag_token", "or-abc123");
+    localStorage.setItem("openrag_chat_v2.history:1", "[]");
+    mockInfo.mockResolvedValue(user(true));
+    const { result } = renderHook(() => useAuth(), { wrapper });
+    await waitFor(() => expect(result.current.isAuthenticated).toBe(true));
+
+    document.cookie = "openrag_chainlit_logout=1; path=/";
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+
+    await waitFor(() => expect(localStorage.getItem("openrag_chat_v2.history:1")).toBeNull());
   });
 
   it("clears token auth when the API reports a Chainlit logout signal", async () => {

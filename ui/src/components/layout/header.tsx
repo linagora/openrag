@@ -78,14 +78,15 @@ export function Header() {
       <div className="h-5 w-px bg-border" />
       <div className="flex-1" />
       {user && (
-        <div className="flex items-center gap-5">
+        // Narrow screens: icons only, so Log out stays in view.
+        <div className="flex min-w-0 items-center gap-2 sm:gap-5">
           {user.chainlit_enabled === true && (
             <TooltipProvider>
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button variant="outline" size="sm" onClick={handleOpenChat} aria-label="Open Chat in a new tab">
                     <MessageSquare className="h-4 w-4" />
-                    Chat
+                    <span className="hidden sm:inline">Chat</span>
                   </Button>
                 </TooltipTrigger>
                 <TooltipContent>Open Chat in a new tab</TooltipContent>
@@ -93,7 +94,7 @@ export function Header() {
             </TooltipProvider>
           )}
           <div className="flex items-center gap-3">
-            <span className="text-sm text-muted-foreground">
+            <span className="hidden text-sm text-muted-foreground sm:inline">
               {user.display_name || user.email || `User #${user.id}`}
             </span>
             <Badge className="bg-primary/10 text-primary border-primary/20 hover:bg-primary/15">
