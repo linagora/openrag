@@ -326,12 +326,17 @@ The new version keeps the metadata of the previous one (`created_at`, `title`,
 and a key left out is kept, as with the metadata PATCH: a kept key such as a revision
 marker then describes the new bytes too, unless the request sends it again. What described the previous
 bytes is not kept: the file name, size and content hash come from the new file, and
-`mimetype` and `source_url` only if the request sends them. The indexing callback
-echoes only the metadata the request sent.
+`mimetype`, `language` and `source_url` only if the request sends them (without
+`language`, it is detected from the new text). The indexing callback echoes only the
+metadata the request sent.
 
 The kept metadata is read when the task is queued. A metadata update made after that, while
 the replace runs, is lost; with `FILE_FENCES=postgres` it is refused instead (see
-[Concurrent operations on one file](#concurrent-operations-on-one-file)).
+[Concurrent operations on one file](#concurrent-operations-on-one-file)). So is a value
+written by another replace of the same file still running: a second replace reads the
+metadata as it was before the first one's write, and puts back a value the first one changed
+unless it sends that key itself. With `FILE_FENCES=postgres` the second replace is refused
+with `409 DOCUMENT_INDEXING_IN_PROGRESS` instead.
 
 **Parameters:** Same as POST endpoint
 **Request Body:** Same as POST endpoint

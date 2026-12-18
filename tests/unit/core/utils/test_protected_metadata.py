@@ -23,7 +23,7 @@ def test_a_replace_keeps_what_the_caller_gave_the_file_and_nothing_that_describe
         "relationship_id": "thread-7",
         "doc_rev": "3-abc",
         # The previous bytes: the server's upload keys, the parser's mimetype,
-        # where index_url fetched them.
+        # the language that skips detection, where index_url fetched them.
         "source": "/data/abc_report-v1.pdf",
         "object_key": "originals/p1/f1/old-upload.pdf",
         "filename": "report-v1.pdf",
@@ -32,6 +32,7 @@ def test_a_replace_keeps_what_the_caller_gave_the_file_and_nothing_that_describe
         "file_id": "f1",
         "content_sha256": "old-hash",
         "mimetype": "application/pdf",
+        "language": "fr",
         "source_url": "https://example.com/report-v1.pdf",
         # Catalog columns, protected and internal keys.
         "partition": "p1",

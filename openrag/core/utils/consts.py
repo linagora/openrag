@@ -116,10 +116,17 @@ UPLOAD_METADATA_SERVER_KEYS: frozenset[str] = frozenset(
 
 # Stored keys a replace does not carry over to the new version. They describe
 # the previous bytes: the server's upload keys, ``mimetype`` (which picks the
-# parser) and ``source_url`` (where the MCP ``index_url`` tool fetched them).
-# Or they come from a catalog column (``partition``). The new version sets them
-# again, or goes without.
-NOT_KEPT_ON_REPLACE_KEYS: frozenset[str] = UPLOAD_METADATA_SERVER_KEYS | {"mimetype", "source_url", "partition"}
+# parser), ``language`` (which skips the new text's detection, so a French
+# file replaced by an English one would get French contexts and topic tags)
+# and ``source_url`` (where the MCP ``index_url`` tool fetched them). Or they
+# come from a catalog column (``partition``). The new version sets them again,
+# or goes without.
+NOT_KEPT_ON_REPLACE_KEYS: frozenset[str] = UPLOAD_METADATA_SERVER_KEYS | {
+    "mimetype",
+    "language",
+    "source_url",
+    "partition",
+}
 
 
 def metadata_kept_on_replace(stored: dict | None) -> dict:
