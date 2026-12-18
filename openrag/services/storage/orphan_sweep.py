@@ -227,9 +227,10 @@ class OrphanSweeper:
     """One round of the orphan sweep over every partition, live or deleted.
 
     Report-only for now: each partition is swept without deleting, and the
-    round logs what it would remove. Removal is turned on by the setting that
-    comes with the choice of the queue backend, and the queue's sweeper runs
-    the round on its own interval; neither exists yet.
+    round logs what it would remove. Nothing calls it yet, and no setting
+    turns removal on. Whatever calls it needs an interval and a lock of its
+    own: ``QueueSweeper`` runs every few seconds, too often for a scan of every
+    partition, and its lock covers only its own transaction.
     """
 
     def __init__(
