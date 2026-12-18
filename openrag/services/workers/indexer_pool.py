@@ -9,7 +9,12 @@ from types import SimpleNamespace
 from typing import Any
 
 import ray
-from core.config.model_endpoints import CONTROL_EXTRA_KEYS, DEFAULT_ENDPOINT_ALIAS, embedder_fingerprint
+from core.config.model_endpoints import (
+    CONTROL_EXTRA_KEYS,
+    DEFAULT_ENDPOINT_ALIAS,
+    embedder_constructor_kwargs,
+    embedder_fingerprint,
+)
 from core.config.root import Settings
 from core.models.catalog import (
     CONTENT_CLAIM_TOKEN_METADATA_KEY,
@@ -1652,28 +1657,15 @@ def _build_embedder_factory(cfg: Settings) -> Any:
             entry = cache.get(name)
             if entry is not None and entry[0] == identity:
                 return entry[1]
-            impl_kwargs = {key: value for key, value in model_cfg.extra.items() if key not in CONTROL_EXTRA_KEYS}
             impl = model_cfg.extra.get("implementation", "vllm")
-            # Backfill max_model_len/embed_concurrency from static settings when the
-            # endpoint's `extra` omits them — otherwise truncate_prompt_tokens is off
-            # and pooling models hang/400 on boundary inputs (vllm#29496). Explicit
-            # `extra` wins. Mirrors the API container's _embedder_extra_kwargs.
-            embed_defaults = getattr(cfg, "embedder", None)
-            for default_key in ("max_model_len", "embed_concurrency"):
-                default = getattr(embed_defaults, default_key, None)
-                if default is not None:
-                    impl_kwargs.setdefault(default_key, default)
-            instance = set_provider_name(
-                embedder_registry.create(
-                    impl,
-                    endpoint=model_cfg.endpoint,
-                    model_name=model_cfg.model_name,
-                    batch_size=model_cfg.batch_size,
-                    timeout=model_cfg.timeout,
-                    **impl_kwargs,
-                ),
-                name,
-            )
+            # The same kwargs the API container's _embedder_extra_kwargs builds:
+            # max_model_len/embed_concurrency backfilled from static settings
+            # (without max_model_len, truncate_prompt_tokens is off and pooling
+            # models hang/400 on boundary inputs, vllm#29496), each key given once
+            # so a batch_size or timeout in `extra` cannot collide with the
+            # endpoint's own.
+            kwargs = embedder_constructor_kwargs(model_cfg, getattr(cfg, "embedder", None))
+            instance = set_provider_name(embedder_registry.create(impl, **kwargs), name)
             # From the config this client was built with, not the registry at
             # catalog-write time: a background reload can land mid-file.
             instance.vector_fingerprint = embedder_fingerprint(

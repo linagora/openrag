@@ -274,6 +274,51 @@ def normalize_embedder_extra(extra: Mapping[str, Any]) -> dict[str, Any]:
     return normalized
 
 
+# Embedder ``extra`` keys whose saved null means "use the default", as
+# ``normalize_embedder_extra`` does on write. ``max_model_len`` is not one of
+# them: a saved null there turns truncation off and is passed through.
+_NULL_MEANS_DEFAULT_EMBEDDER_KEYS = frozenset({"batch_size", "embed_concurrency"})
+
+
+def embedder_constructor_kwargs(cfg: ModelEndpointConfig, defaults: Any = None) -> dict[str, Any]:
+    """The keyword arguments an embedder endpoint is constructed with.
+
+    The API container (``di/container.py``) and the indexer worker
+    (``services/workers/indexer_pool.py``) both build embedders from the same
+    registry entry, and must build them alike: an endpoint that searches but
+    fails every indexing job is the failure this prevents. Each key is given
+    once, so the result can be splatted into ``registry.create``.
+
+    Precedence, last wins:
+
+    1. ``defaults`` (the static ``embedder`` settings): ``max_model_len``,
+       ``embed_concurrency``;
+    2. the endpoint's fields: ``endpoint``, ``model_name``, ``batch_size``,
+       ``timeout``;
+    3. the endpoint's ``extra``, minus ``CONTROL_EXTRA_KEYS``. A null
+       ``batch_size`` or ``embed_concurrency`` there is read as missing, which
+       also covers rows saved before ``normalize_embedder_extra`` existed.
+    """
+    kwargs: dict[str, Any] = {}
+    for key in ("max_model_len", "embed_concurrency"):
+        value = getattr(defaults, key, None)
+        if value is not None:
+            kwargs[key] = value
+    kwargs.update(
+        endpoint=cfg.endpoint,
+        model_name=cfg.model_name,
+        batch_size=cfg.batch_size,
+        timeout=cfg.timeout,
+    )
+    for key, value in cfg.extra.items():
+        if key in CONTROL_EXTRA_KEYS:
+            continue
+        if value is None and key in _NULL_MEANS_DEFAULT_EMBEDDER_KEYS:
+            continue
+        kwargs[key] = value
+    return kwargs
+
+
 __all__ = [
     "LLM_CONTEXT_SIZE_KEY",
     "LLM_OUTPUT_TOKENS_KEY",
@@ -286,6 +331,7 @@ __all__ = [
     "ModelsConfig",
     "ModelEndpointRow",
     "ModelEndpointType",
+    "embedder_constructor_kwargs",
     "embedder_fingerprint",
     "is_placeholder_api_key",
     "material_embedder_changes",
