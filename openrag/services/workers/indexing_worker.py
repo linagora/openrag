@@ -66,11 +66,6 @@ GIVE_BACK_TIMEOUT_SECONDS = 10.0
 #: stopped too. It runs alongside a stopped job's write, within Compose's
 #: ``stop_grace_period``.
 FINISH_TIMEOUT_SECONDS = 30.0
-#: The longest the drain waits for a stopped run's vector write, whatever
-#: ``VDB_TIMEOUT`` says: the compose stop budget sums this constant, so a larger
-#: setting must not stretch the stop past it (the run is abandoned, and the
-#: sweeper reclaims its job). The default of ``VectorDBConfig.timeout``.
-MAX_VECTOR_WRITE_WAIT_SECONDS = 120.0
 #: How long a settled job's callback may take, its token's clearing included,
 #: before its upload is settled anyway. Within ``FINISH_TIMEOUT_SECONDS``.
 CALLBACK_TIMEOUT_SECONDS = 15.0

@@ -327,18 +327,3 @@ async def test_worker_drain_uses_the_configured_vector_write_timeout(monkeypatch
     await indexing_worker.main(["--lane", "cpu"])
 
     assert worker.call_args.kwargs["vector_write_timeout"] == 73
-
-
-def test_the_vector_write_wait_is_capped_for_the_stop_budget():
-    from di.indexing_worker import _vector_write_wait
-    from services.workers.indexing_worker import MAX_VECTOR_WRITE_WAIT_SECONDS
-
-    assert _vector_write_wait(73) == 73
-    assert _vector_write_wait(MAX_VECTOR_WRITE_WAIT_SECONDS * 5) == MAX_VECTOR_WRITE_WAIT_SECONDS
-
-
-def test_the_default_vdb_timeout_fits_the_vector_write_cap():
-    from core.config.infrastructure import VectorDBConfig
-    from services.workers.indexing_worker import MAX_VECTOR_WRITE_WAIT_SECONDS
-
-    assert VectorDBConfig.model_fields["timeout"].default <= MAX_VECTOR_WRITE_WAIT_SECONDS
