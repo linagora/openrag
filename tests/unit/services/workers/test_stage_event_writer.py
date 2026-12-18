@@ -913,8 +913,8 @@ def test_finish_task_keeps_a_newer_attempts_terminal_tail() -> None:
     finishing last must not replace it, or a loss found afterwards has no tail
     to build its marker from."""
     writer = StageEventWriter(_Repo())
-    earlier = StageTracker("shared", attempt=1, deliver=writer.publish)
-    later = StageTracker("shared", attempt=2, deliver=writer.publish)
+    earlier = StageTracker("shared", attempt=1, deliver=lambda *_: True)
+    later = StageTracker("shared", attempt=2, deliver=lambda *_: True)
     writer.register_tracker(earlier)
     writer.register_tracker(later)
     later.start_stage("parse", 0)
@@ -924,6 +924,9 @@ def test_finish_task_keeps_a_newer_attempts_terminal_tail() -> None:
     writer.finish_task(earlier)
 
     tail = writer._terminal["shared"][1]
+    assert ("shared", 1) not in writer._pending_ack
+    assert ("shared", 2) in writer._pending_ack
+    assert not tail.summary.known_loss
     assert tail.summary.attempt == 2
     assert writer._snapshot_for_attempt("shared", 2) == tail
     assert writer._snapshot_for_attempt("shared", 1) is None

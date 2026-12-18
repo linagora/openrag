@@ -287,12 +287,12 @@ class StageEventWriter:
                 self._record_terminal_eviction(tracker.task_id, previous[1])
             self._terminal[tracker.task_id] = (self._monotonic() + self._terminal_ttl, snapshot)
             self._terminal.move_to_end(tracker.task_id)
-        if (
-            snapshot.summary.expected_final_sequence is not None
-            and self._acknowledged.get((tracker.task_id, snapshot.summary.attempt), 0)
-            < snapshot.summary.expected_final_sequence
-        ):
-            self._track_pending_ack((tracker.task_id, snapshot.summary.attempt))
+            if (
+                snapshot.summary.expected_final_sequence is not None
+                and self._acknowledged.get((tracker.task_id, snapshot.summary.attempt), 0)
+                < snapshot.summary.expected_final_sequence
+            ):
+                self._track_pending_ack((tracker.task_id, snapshot.summary.attempt))
         self._expire_terminal()
         self._refresh_metrics()
 
