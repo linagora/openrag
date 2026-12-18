@@ -347,6 +347,18 @@ the bucket was used are still under `DATA_DIR`:
 see [Uploaded files no catalog row uses](/openrag/documentation/catalog_reconciliation/#uploaded-files-no-catalog-row-uses)
 for that case.
 
+## OpenRAG UNRELEASED: a failed-auth lockout
+
+A locked-out client address still has the credentials OpenRAG generates checked:
+user tokens (`or-` plus 32 lowercase hex digits) and OIDC session cookies. A valid
+one works even if it wasn't used recently from that address; until now, only one
+validated in the last two minutes did. A hand-chosen `AUTH_TOKEN` still gets `429`
+during the lockout, as before. Failures during a lockout now count too, up to five
+times `RATE_LIMIT_AUTH_FAILURE`: past that, every credential from the address gets
+`429` until the window passes.
+
+Nothing to change on upgrade.
+
 ## OpenRAG 2.3.7: the reranker model revision
 
 On 2026-11-21, `Alibaba-NLP/gte-multilingual-reranker-base`, the default reranker

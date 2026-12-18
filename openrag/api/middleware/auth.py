@@ -34,9 +34,8 @@ import hashlib
 import os
 import re
 import time
-from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import asynccontextmanager
 from typing import Any, Literal
 from urllib.parse import quote
 
@@ -156,15 +155,30 @@ def _env_flag(name: str, default: bool) -> bool:
     return val.strip().lower() in ("1", "true", "yes", "on")
 
 
-_RECENT_AUTHENTICATED_TOKEN_CACHE_MAX_ENTRIES = 1024
 _CredentialKind = Literal["session", "token"]
 _Credential = tuple[str, _CredentialKind]
 _Authenticated = tuple[Any, Any]
+# The credentials OpenRag generates: a user token (``or-`` and 128 random bits)
+# and an OIDC session token (``secrets.token_urlsafe(32)``, 256 bits).
 _GENERATED_USER_TOKEN_PATTERN = re.compile(r"or-[0-9a-f]{32}")
+_SESSION_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}")
+#: During a lockout, failures past the limit still count, up to this many times
+#: the limit; from there, no credential is checked until the window passes.
+_LOCKOUT_CHECKS_FACTOR = 5
+
+
+def _is_unguessable(credential: str) -> bool:
+    """Whether a credential has the shape of one OpenRag generates.
+
+    Guessing one is hopeless, so checking it while its client is locked out
+    tells an attacker nothing. The shape is all that is known: a hand-set
+    ``AUTH_TOKEN`` that happens to match it counts too.
+    """
+    return bool(_GENERATED_USER_TOKEN_PATTERN.fullmatch(credential) or _SESSION_TOKEN_PATTERN.fullmatch(credential))
 
 
 class AuthFailureRateLimiter:
-    """Track failed authentication attempts and pre-check their client IP bucket."""
+    """Count failed authentication attempts per client IP, and tell when it is locked out."""
 
     def __init__(self) -> None:
         self.enabled = _env_flag("RATE_LIMIT_ENABLED", True)
@@ -174,11 +188,11 @@ class AuthFailureRateLimiter:
             if self.enabled
             else None
         )
-
-    @property
-    def window_seconds(self) -> int:
-        """Return the configured failure window for successful-token cache expiry."""
-        return self._limit.get_expiry() if self._limit is not None else 60
+        self._lockout_limit = (
+            type(self._limit)(self._limit.amount * _LOCKOUT_CHECKS_FACTOR, self._limit.multiples, self._limit.namespace)
+            if self._limit is not None
+            else None
+        )
 
     @staticmethod
     def _identity(request: Request) -> str:
@@ -196,23 +210,35 @@ class AuthFailureRateLimiter:
         tier = "auth-failure"
         return not await self._limiter.test(self._limit, tier, identity)
 
+    async def checks_exhausted(self, request: Request) -> bool:
+        """Whether the failures past the limit have piled up too, so nothing is checked any more."""
+        if not self.enabled or self._lockout_limit is None:
+            return False
+        return not await self._limiter.test(self._lockout_limit, "auth-lockout", self._identity(request))
+
     async def limited_response(self, request: Request) -> JSONResponse:
         identity = self._identity(request)
         return await self._limited_response(request, identity)
 
     async def record_failure(self, request: Request) -> JSONResponse | None:
-        if not self.enabled or self._limit is None:
+        if not self.enabled or self._limit is None or self._lockout_limit is None:
             return None
         identity = self._identity(request)
         tier = "auth-failure"
         allowed = await self._limiter.hit(self._limit, tier, identity)
         if allowed:
             return None
+        # Past the limit, a failure counts towards the lockout's own bucket:
+        # an address that keeps failing with generated-looking credentials
+        # ends up with nothing checked at all.
+        await self._limiter.hit(self._lockout_limit, "auth-lockout", identity)
         return await self._limited_response(request, identity)
 
     async def _limited_response(self, request: Request, identity: str) -> JSONResponse:
         assert self._limit is not None
         tier = "auth-failure"
+        # The failure window alone: once it reopens, credentials are checked
+        # again whatever the lockout's own bucket holds.
         stats = await self._limiter.get_window_stats(self._limit, tier, identity)
         retry_after = max(1, int(stats.reset_time - time.time()))
         logger.bind(
@@ -246,12 +272,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
         self._get_auth_service = get_auth_service
         self._bypass_config = bypass_config or AuthBypassConfig()
         self._auth_failure_limiter = AuthFailureRateLimiter()
-        self._recently_authenticated_tokens: OrderedDict[tuple[str, bytes, _CredentialKind], float] = OrderedDict()
-        self._recently_rejected_sessions: OrderedDict[tuple[str, bytes], float] = OrderedDict()
         self._credential_locks: dict[tuple[str, bytes], tuple[asyncio.Lock, int]] = {}
-        # A bucket can fill near the end of one window; retain the last
-        # successful token through the remaining lockout window too.
-        self._recently_authenticated_token_ttl = 2 * self._auth_failure_limiter.window_seconds
 
     async def _auth_failure(self, request: Request, *, status_code: int, detail: str) -> JSONResponse:
         limited = await self._auth_failure_limiter.record_failure(request)
@@ -271,70 +292,6 @@ class AuthMiddleware(BaseHTTPMiddleware):
     @staticmethod
     def _token_fingerprint(token: str) -> bytes:
         return hashlib.sha256(token.encode("utf-8")).digest()
-
-    def _has_recently_authenticated_token(self, identity: str, token: str, kind: _CredentialKind) -> bool:
-        cache_key = (identity, self._token_fingerprint(token), kind)
-        now = time.monotonic()
-        expires_at = self._recently_authenticated_tokens.get(cache_key)
-        if expires_at is None:
-            return False
-        if expires_at <= now:
-            self._recently_authenticated_tokens.pop(cache_key, None)
-            return False
-        return True
-
-    def _remember_authenticated_token(self, identity: str, token: str, kind: _CredentialKind) -> None:
-        if kind == "token" and _GENERATED_USER_TOKEN_PATTERN.fullmatch(token) is None:
-            return
-
-        cache_key = (identity, self._token_fingerprint(token), kind)
-        now = time.monotonic()
-        cache = self._recently_authenticated_tokens
-
-        # Every entry has the same TTL. Only successful validation changes
-        # its position, so the oldest entries are also the first to expire.
-        while cache and next(iter(cache.values())) <= now:
-            cache.popitem(last=False)
-
-        cache[cache_key] = now + self._recently_authenticated_token_ttl
-        cache.move_to_end(cache_key)
-        while len(cache) > _RECENT_AUTHENTICATED_TOKEN_CACHE_MAX_ENTRIES:
-            cache.popitem(last=False)
-
-    def _forget_authenticated_token(self, identity: str, token: str, kind: _CredentialKind) -> None:
-        self._recently_authenticated_tokens.pop((identity, self._token_fingerprint(token), kind), None)
-
-    def _has_recently_rejected_session(self, identity: str, token: str) -> bool:
-        cache_key = (identity, self._token_fingerprint(token))
-        expires_at = self._recently_rejected_sessions.get(cache_key)
-        if expires_at is None:
-            return False
-        if expires_at <= time.monotonic():
-            self._recently_rejected_sessions.pop(cache_key, None)
-            return False
-        return True
-
-    def _remember_rejected_session(self, identity: str, token: str) -> None:
-        cache_key = (identity, self._token_fingerprint(token))
-        now = time.monotonic()
-        cache = self._recently_rejected_sessions
-
-        while cache and next(iter(cache.values())) <= now:
-            cache.popitem(last=False)
-
-        cache[cache_key] = now + self._recently_authenticated_token_ttl
-        cache.move_to_end(cache_key)
-        while len(cache) > _RECENT_AUTHENTICATED_TOKEN_CACHE_MAX_ENTRIES:
-            cache.popitem(last=False)
-
-    def _forget_rejected_session(self, identity: str, token: str) -> None:
-        self._recently_rejected_sessions.pop((identity, self._token_fingerprint(token)), None)
-
-    def _lock_recently_authenticated_tokens(
-        self, identity: str, credentials: tuple[str, ...]
-    ) -> AbstractAsyncContextManager[None]:
-        keys = sorted({(identity, self._token_fingerprint(token)) for token in credentials})
-        return self._lock_credentials(keys)
 
     @asynccontextmanager
     async def _lock_credentials(self, keys: list[tuple[str, bytes]]) -> AsyncIterator[None]:
@@ -393,46 +350,27 @@ class AuthMiddleware(BaseHTTPMiddleware):
             logger.warning("Auth service unavailable", reason="service_unavailable", status=503, path=path)
             return None, JSONResponse(status_code=503, content={"detail": "Service unavailable"})
 
-    async def _authenticate_oidc_session(
-        self,
-        auth_service: Any,
-        identity: str,
-        token: str,
-        enc_key: str,
-        *,
-        limited: bool,
-        remember_rejection: bool,
-    ) -> _Authenticated | None:
-        if limited and not self._has_recently_authenticated_token(identity, token, "session"):
-            return None
+    async def _authenticate_oidc_session(self, auth_service: Any, token: str, enc_key: str) -> _Authenticated | None:
+        """``(user, session)``, ``(None, None)`` when refused, or ``None`` when its outcome is unknown.
+
+        ``None`` means the session couldn't be revoked after a failed refresh,
+        so it may still be active: the caller goes on to the next credential.
+        """
         session = await auth_service.get_oidc_session_by_token_for_request(token)
         needs_refresh = session is not None and auth_service.oidc_session_needs_refresh(session)
         if session is not None and not needs_refresh:
-            if limited and not self._has_recently_authenticated_token(identity, token, "session"):
-                return None
             user = await auth_service.get_user_for_request(session["user_id"])
             # A session with no refresh token can expire while the user lookup runs.
             if not session.get("refresh_token_encrypted"):
                 needs_refresh = auth_service.oidc_session_needs_refresh(session)
             if user is not None and not needs_refresh:
-                if limited and not self._has_recently_authenticated_token(identity, token, "session"):
-                    return None
-                self._forget_rejected_session(identity, token)
-                self._remember_authenticated_token(identity, token, "session")
                 return user, session
 
         if session is not None and needs_refresh:
             observed_session = session
-            revocation_failed = False
             # Rotation is per session, independent of IP or transport. Read
             # again under the lock so we act on the latest stored tokens.
-            # The lock is held through the user lookup and the cache renewal:
-            # a same-identity waiter whose cached entry expired while it
-            # waited must see the renewed entry, not a 429 after the refresh
-            # succeeded.
             async with self._lock_credentials([("oidc-session", self._token_fingerprint(token))]):
-                if limited and not self._has_recently_authenticated_token(identity, token, "session"):
-                    return None
                 session = await auth_service.get_oidc_session_by_token_for_request(token)
                 if session is not None:
                     if not auth_service.oidc_session_was_refreshed_since(observed_session, session):
@@ -442,75 +380,33 @@ class AuthMiddleware(BaseHTTPMiddleware):
                             try:
                                 await auth_service.revoke_oidc_session_by_id_for_request(session_id)
                             except Exception as exc:
-                                revocation_failed = True
                                 logger.bind(error=str(exc)).warning("Failed to revoke invalid OIDC session")
+                                return None
                 if session is None:
-                    self._forget_authenticated_token(identity, token, "session")
-                    if remember_rejection and not revocation_failed:
-                        self._remember_rejected_session(identity, token)
-                    if revocation_failed:
-                        # The session may still be active; preserve its
-                        # precedence rather than treating it as rejected.
-                        return None
                     return None, None
                 user = await auth_service.get_user_for_request(session["user_id"])
                 if user is not None:
-                    self._forget_rejected_session(identity, token)
-                    self._remember_authenticated_token(identity, token, "session")
                     return user, session
-                self._forget_authenticated_token(identity, token, "session")
-                if remember_rejection:
-                    self._remember_rejected_session(identity, token)
                 return None, None
 
-        self._forget_authenticated_token(identity, token, "session")
-        if remember_rejection:
-            self._remember_rejected_session(identity, token)
         return None, None
 
     async def _validate_credentials(
-        self,
-        auth_service: Any,
-        credentials: tuple[_Credential, ...],
-        *,
-        enc_key: str,
-        identity: str,
-        cookie_token: str | None,
-        eligible: set[_Credential] | None = None,
-    ) -> tuple[_Authenticated | None, tuple[_Credential, ...], _Credential | None]:
-        skipped: list[_Credential] = []
-        for credential in credentials:
-            token, kind = credential
-            if eligible is not None and (
-                credential not in eligible or not self._has_recently_authenticated_token(identity, token, kind)
-            ):
-                skipped.append(credential)
-                continue
-
+        self, auth_service: Any, credentials: tuple[_Credential, ...], *, enc_key: str
+    ) -> _Authenticated | None:
+        """The first credential, in order, that authenticates: ``(user, session)``, or ``None``."""
+        for token, kind in credentials:
             if kind == "session":
-                result = await self._authenticate_oidc_session(
-                    auth_service,
-                    identity,
-                    token,
-                    enc_key,
-                    limited=eligible is not None,
-                    remember_rejection=kind == "session" and bool(cookie_token) and token == cookie_token,
-                )
+                result = await self._authenticate_oidc_session(auth_service, token, enc_key)
                 if result is None:
-                    skipped.append(credential)
                     continue
                 user, session = result
             else:
                 session = None
                 user = await auth_service.get_user_by_token_for_request(token)
-                if user is not None:
-                    self._remember_authenticated_token(identity, token, kind)
-                else:
-                    self._forget_authenticated_token(identity, token, kind)
-
             if user is not None:
-                return (user, session), tuple(skipped), credential
-        return None, tuple(skipped), None
+                return user, session
+        return None
 
     async def _authenticate_request(
         self,
@@ -524,7 +420,6 @@ class AuthMiddleware(BaseHTTPMiddleware):
         cookie_token: str | None,
     ) -> tuple[Any, Any, Any] | Response:
         limiter = self._auth_failure_limiter
-        identity = limiter._identity(request)
         candidates: tuple[tuple[str | None, _CredentialKind], ...] = (
             (cookie_token, "session"),
             (token if auth_mode == "oidc" else None, "session"),
@@ -535,112 +430,23 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 (value, kind) for value, kind in candidates if value is not None and (value or kind == "token")
             )
         )
-        limited = await limiter.is_limited(request)
-        if limited:
-            recent = tuple(
-                credential
-                for credential in credentials
-                if self._has_recently_authenticated_token(identity, *credential)
-            )
-            if not recent:
+        if await limiter.is_limited(request):
+            # A locked-out address still has the credentials OpenRag generates
+            # checked: guessing one is hopeless, so the answer tells an attacker
+            # nothing, and a valid one keeps working. Anything else, a hand-set
+            # AUTH_TOKEN above all, waits for the window, and so does a request
+            # that also carries one: checking only the others would skip the
+            # credential that comes first. Once the failures past the limit pile
+            # up too, nothing is checked until the window passes.
+            if not credentials or not all(_is_unguessable(value) for value, _kind in credentials):
+                return await limiter.limited_response(request)
+            if await limiter.checks_exhausted(request):
                 return await limiter.limited_response(request)
 
-            # Serialize limited revalidation so waiters observe cache eviction
-            # before repeating a failed lookup.
-            # Token checks share a client-scoped cache entry, so serialize them
-            # to avoid duplicate validation after eviction. OIDC sessions use
-            # their own lock only when refresh is needed; fresh session reads
-            # must remain concurrent under lockout.
-            recent_tokens = tuple(value for value, kind in recent if kind == "token")
-            async with self._lock_recently_authenticated_tokens(identity, recent_tokens):
-                limited = await limiter.is_limited(request)
-                if limited:
-                    eligible = {
-                        credential
-                        for credential in recent
-                        if self._has_recently_authenticated_token(identity, *credential)
-                    }
-                    if not eligible:
-                        return await limiter.limited_response(request)
-                    first_eligible_index = next(
-                        index for index, credential in enumerate(credentials) if credential in eligible
-                    )
-                    eligible_values = {value for value, _kind in eligible}
-                    blocked_by_earlier_credential = False
-                    for value, kind in credentials[:first_eligible_index]:
-                        if value in eligible_values:
-                            continue
-                        if (
-                            kind == "session"
-                            and bool(cookie_token)
-                            and value == cookie_token
-                            and self._has_recently_rejected_session(identity, value)
-                        ):
-                            # A rejected cookie has no identity precedence to
-                            # preserve. Renew it while skipped so a long
-                            # lockout does not eventually block a valid token.
-                            self._remember_rejected_session(identity, value)
-                            continue
-                        blocked_by_earlier_credential = True
-                        break
-                    if blocked_by_earlier_credential:
-                        limited = await limiter.is_limited(request)
-                        # Do not let a lower-priority credential replace an
-                        # earlier, distinct credential that cannot be checked
-                        # during lockout. If the bucket reopened, normal auth
-                        # below can safely check credentials in their usual order.
-                        if limited:
-                            return await limiter.limited_response(request)
-                    if limited:
-                        auth_service, unavailable = self._resolve_auth_service(request)
-                        if unavailable is not None:
-                            return unavailable
-                        result, skipped, selected = await self._validate_credentials(
-                            auth_service,
-                            credentials,
-                            enc_key=enc_key,
-                            identity=identity,
-                            cookie_token=cookie_token,
-                            eligible=eligible,
-                        )
-
-        if not limited:
-            auth_service, unavailable = self._resolve_auth_service(request)
-            if unavailable is not None:
-                return unavailable
-            result, _, _ = await self._validate_credentials(
-                auth_service, credentials, enc_key=enc_key, identity=identity, cookie_token=cookie_token
-            )
-        elif skipped or result is None:
-            if await limiter.is_limited(request):
-                if result is None:
-                    return await limiter.limited_response(request)
-                blocked_by_skipped_credential = False
-                if selected is not None:
-                    for skipped_token, kind in skipped:
-                        if skipped_token == selected[0]:
-                            continue
-                        if (
-                            kind == "session"
-                            and bool(cookie_token)
-                            and skipped_token == cookie_token
-                            and self._has_recently_rejected_session(identity, skipped_token)
-                        ):
-                            self._remember_rejected_session(identity, skipped_token)
-                            continue
-                        blocked_by_skipped_credential = True
-                        break
-                if blocked_by_skipped_credential:
-                    return await limiter.limited_response(request)
-            elif skipped:
-                # Earlier skipped candidates can take precedence after the
-                # bucket reopens. Keep a successful result if none validate.
-                retry, _, _ = await self._validate_credentials(
-                    auth_service, skipped, enc_key=enc_key, identity=identity, cookie_token=cookie_token
-                )
-                if retry is not None:
-                    result = retry
-
+        auth_service, unavailable = self._resolve_auth_service(request)
+        if unavailable is not None:
+            return unavailable
+        result = await self._validate_credentials(auth_service, credentials, enc_key=enc_key)
         if result is not None:
             user, session = result
             return user, session, auth_service
