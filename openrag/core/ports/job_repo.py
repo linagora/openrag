@@ -120,7 +120,13 @@ class JobRepository(ABC):
         replace: bool = False,
         callback_token: str | None = None,
     ) -> IndexationJob:
-        """Create a job and reserve its quota and fence atomically."""
+        """Create a job and reserve its quota and fence atomically.
+
+        Count a replacement after removing the queued jobs it supersedes.
+        If admission would exceed either unfinished job cap, the adapter
+        rejects the whole operation with HTTP 429 (``INDEXING_QUEUE_LIMIT_REACHED``).
+        ``extra.limit`` identifies the cap as ``partition`` or ``user``.
+        """
 
     @abstractmethod
     async def claim_jobs(
@@ -171,6 +177,10 @@ class JobRepository(ABC):
         with the row the commit wrote gone, a delete removed the file. A stop
         request alone doesn't: while the catalog row still names the job, the
         completion settles ``settled``.
+
+        A ``CANCELLED`` settle that ends the job also records its staged
+        upload for cleanup in the same transaction, as a cancel of a queued
+        job does, so an answer lost after the commit can't leave it behind.
         """
 
     @abstractmethod

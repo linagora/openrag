@@ -1700,14 +1700,15 @@ def _reuse_before_the_file_locks(store, job_id: str, *, object_key: str, monkeyp
             await store.pool.execute("DELETE FROM jobs WHERE id = $1", job_id)
             await store.pool.execute(
                 """
-                INSERT INTO jobs (id, status, partition, file_id, lane, user_id, object_key, created_at)
-                VALUES ($1, 'QUEUED', $2, $3, 'cpu', $4, $5, clock_timestamp())
+                INSERT INTO jobs (id, status, partition, partition_id, file_id, lane, user_id, object_key, created_at)
+                VALUES ($1, 'QUEUED', $2, $6, $3, 'cpu', $4, $5, clock_timestamp())
                 """,
                 job_id,
                 old["partition"],
                 old["file_id"],
                 old["user_id"],
                 object_key,
+                old["partition_id"],
             )
         return await execute(self, query, *args, **kwargs)
 
@@ -2272,6 +2273,31 @@ async def test_an_orphans_slot_is_not_handed_to_another_orphan(postgres_store, s
     assert await _reservations(postgres_store, user_id) == 0
 
 
+async def test_a_released_slot_is_not_handed_to_a_job_without_a_partition_id(postgres_store, submission):
+    """#1622: a first upload's slot goes to its waiting replace only if that replace belongs to the partition by id.
+    One without an id is an orphan the claim never takes, so the slot is given back, even with the partition's
+    clock behind."""
+    first = await _enqueue(postgres_store, submission)
+    await postgres_store.pool.execute(
+        """
+        INSERT INTO jobs (id, status, partition, file_id, lane, user_id, payload, object_key, created_at)
+        VALUES ('replace-no-id', 'QUEUED', $1, $2, 'cpu', $3, $4, 'uploads/replace-no-id', clock_timestamp())
+        """,
+        PARTITION,
+        first.file_id,
+        submission.user_id,
+        {"replace": True},
+    )
+    await postgres_store.pool.execute(
+        "UPDATE partitions SET created_at = clock_timestamp() - interval '1 hour' WHERE partition = $1", PARTITION
+    )
+    assert await _reservations(postgres_store, submission.user_id) == 1
+
+    assert await postgres_store.job_repo.cancel_job(first.id) == "cancelled"
+
+    assert await _reservations(postgres_store, submission.user_id) == 0
+
+
 async def test_the_upload_cleanup_moves_past_records_whose_key_is_busy(postgres_store):
     """The oldest due record's key is held: it goes back a little, and the next pass takes the record behind it."""
     for job_id, minutes_ago in (("busy", 10), ("free", 5)):
@@ -2470,24 +2496,87 @@ async def test_recreated_partition_with_earlier_clock_cannot_claim_old_job(postg
     assert (await _sweep(postgres_store)).cancelled == 1
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-async def test_sweeper_in_another_time_zone_keeps_live_job(postgres_store, submission, legacy):
+def _session_in(store, time_zone: str):
+    """A pool whose sessions run in ``time_zone``: a worker or a writer configured away from UTC."""
     from contextlib import asynccontextmanager
 
-    class WorkerPool:
+    class Pool:
         @asynccontextmanager
         async def acquire(self):
-            async with postgres_store.pool.acquire() as conn:
-                await conn.execute("SET TIME ZONE 'America/New_York'")
+            async with store.pool.acquire() as conn:
+                await conn.execute(f"SET TIME ZONE '{time_zone}'")
                 yield conn
 
+    return Pool
+
+
+@pytest.mark.parametrize("time_zone", ["UTC", "America/New_York", "Asia/Tokyo"])
+async def test_a_job_keeps_its_partition_whatever_the_sessions_time_zone(postgres_store, submission, time_zone):
+    """#1622: which jobs belong to a partition never depends on a clock. A live job is claimed and not swept from
+    any session's time zone."""
     job = await _enqueue(postgres_store, submission)
-    if legacy:
-        await postgres_store.pool.execute("UPDATE jobs SET partition_id = NULL WHERE id = $1", job.id)
-    worker = PgJobRepository(WorkerPool)
+    worker = PgJobRepository(_session_in(postgres_store, time_zone))
+
     assert (await worker.sweep_queue()).cancelled == 0
     [claimed] = await worker.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
     assert claimed.id == job.id
+
+
+@pytest.mark.parametrize("time_zone", ["UTC", "America/New_York", "Asia/Tokyo"])
+async def test_a_job_without_a_partition_id_is_an_orphan_whatever_the_time_zone(postgres_store, submission, time_zone):
+    """#1622: no queue job is written without its partition's id (only ``enqueue`` writes them, and it always
+    records it), so a job without one is never matched by time, which a session's time zone could shift by hours.
+    It is never claimed, handed the file's fence or a quota slot, and the sweeper cancels it."""
+    orphan = await _enqueue(postgres_store, submission)
+    await postgres_store.pool.execute("UPDATE jobs SET partition_id = NULL WHERE id = $1", orphan.id)
+    worker = PgJobRepository(_session_in(postgres_store, time_zone))
+
+    assert await worker.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90) == []
+    assert (await worker.sweep_queue()).cancelled == 1
+    assert (await _row(postgres_store, orphan.id))["status"] == "CANCELLED"
+
+
+async def test_sweeping_a_committed_legacy_job_keeps_its_catalog_row(postgres_store, submission, callback_key):
+    """A missing partition ID prevents recovery even if the original partition still exists."""
+    job = await _enqueue(postgres_store, submission, callback=True)
+    [running] = await _claim(postgres_store)
+    assert await _commit(postgres_store, running)
+
+    # The worker died after commit. Its retry predates the partition ID migration.
+    await _expire(postgres_store, job.id)
+    await _sweep(postgres_store)
+    before = await _row(postgres_store, job.id)
+    assert (before["status"], before["has_token"]) == ("QUEUED", True)
+    await _make_due(postgres_store, job.id)
+    await postgres_store.pool.execute("UPDATE jobs SET partition_id = NULL WHERE id = $1", job.id)
+
+    assert await _claim(postgres_store) == []
+    assert (await _sweep(postgres_store)).cancelled == 1
+    row = await _row(postgres_store, job.id)
+    assert (row["status"], row["error_code"], row["has_token"]) == ("CANCELLED", "deleted", False)
+    assert await postgres_store.pool.fetchval(
+        "SELECT (payload ->> 'callback_done')::boolean FROM jobs WHERE id = $1", job.id
+    )
+    assert await postgres_store.job_repo.get_queue_callback(job.id) is None
+    assert await postgres_store.document_repo.get_indexed_by_job(job.file_id, PARTITION) == job.id
+    assert await postgres_store.job_repo.pending_vector_removals() == []
+
+
+async def test_a_job_without_a_partition_id_takes_no_fence_from_a_new_upload(postgres_store, submission):
+    """#1622: the fence handoff skips it as it skips a deleted partition's job, even with the partition's clock
+    behind."""
+    stale = await _enqueue(postgres_store, submission)
+    await postgres_store.pool.execute("UPDATE jobs SET partition_id = NULL WHERE id = $1", stale.id)
+    # Its fence gone (a crash, a manual cleanup): the next upload's enqueue hands the fence to the file's oldest
+    # queued job of the partition, which this one must not be.
+    await postgres_store.pool.execute("DELETE FROM file_fences WHERE holder_id = $1", stale.id)
+    await postgres_store.pool.execute(
+        "UPDATE partitions SET created_at = clock_timestamp() - interval '1 hour' WHERE partition = $1", PARTITION
+    )
+    fresh = await _enqueue(postgres_store, submission, "new", file_id=stale.file_id)
+
+    assert await _fence_holder(postgres_store, stale.file_id) == fresh.id
+    assert [job.id for job in await _claim(postgres_store)] == [fresh.id]
 
 
 async def test_the_purge_keeps_a_queue_job_that_holds_only_its_slot(postgres_store, submission):
@@ -2598,6 +2687,62 @@ async def test_an_end_whose_partition_came_back_meanwhile_does_not_deadlock_with
     row = await _row(postgres_store, job.id)
     assert row["status"] == "CANCELLED"
     assert await postgres_store.pool.fetchval("SELECT count(*) FROM file_quota_reservations WHERE id = $1", job.id) == 0
+
+
+async def test_a_cancelled_settle_records_its_upload_in_its_own_transaction(postgres_store, submission):
+    """#1637: a job ended at its start (cancelled while it waited) records its upload for cleanup as it ends, so an
+    answer lost after the commit can't leave the upload behind; the worker's own removal of it is then a no-op."""
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    await postgres_store.pool.execute("UPDATE jobs SET cancel_requested = true WHERE id = $1", job.id)
+
+    outcome = await postgres_store.job_repo.settle_job(
+        job_id=job.id, attempt=running.attempt, owner="worker-a", status=DocumentStatus.CANCELLED
+    )
+
+    assert outcome == "settled"
+    assert (await _row(postgres_store, job.id))["status"] == "CANCELLED"
+    assert (await _upload_cleanups(postgres_store)) == {job.id: job.object_key}
+
+
+@pytest.mark.parametrize("ending", ["completed", "stale", "committed"])
+async def test_a_settle_that_doesnt_cancel_records_no_upload(postgres_store, submission, ending):
+    """A completion's upload is the worker's to settle (it may become the file's original), and a settle that ends
+    nothing (another attempt's, or a committed job's cancel) records nothing."""
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    if ending == "committed":
+        assert await _commit(postgres_store, running)
+    status = DocumentStatus.COMPLETED if ending == "completed" else DocumentStatus.CANCELLED
+    owner = "another-worker" if ending == "stale" else "worker-a"
+
+    outcome = await postgres_store.job_repo.settle_job(
+        job_id=job.id, attempt=running.attempt, owner=owner, status=status
+    )
+
+    assert outcome == {"completed": "settled", "stale": "stale", "committed": "committed"}[ending]
+    assert await _upload_cleanups(postgres_store) == {}
+
+
+async def test_a_cancelled_settle_takes_its_upload_key_before_its_users(postgres_store, submission):
+    """Recording the upload takes its key's lock, before the users, in an enqueue's and a cancel's order: an
+    enqueue of the same key, holding it while it reserves a slot of that user, doesn't deadlock with it."""
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+
+    async def reserve_a_slot_of_that_user(enqueue) -> None:
+        await enqueue.execute("UPDATE users SET file_count = file_count WHERE id = $1", job.user_id)
+
+    outcome = await _holding(
+        postgres_store,
+        _key_lock(job.object_key),
+        lambda: postgres_store.job_repo.settle_job(
+            job_id=job.id, attempt=running.attempt, owner="worker-a", status=DocumentStatus.CANCELLED
+        ),
+        reserve_a_slot_of_that_user,
+    )
+
+    assert outcome == "settled"
 
 
 async def test_a_replace_commit_and_an_account_delete_of_its_user_never_deadlock(
