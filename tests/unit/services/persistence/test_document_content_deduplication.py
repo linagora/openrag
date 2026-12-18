@@ -29,6 +29,8 @@ class _ClaimConnection:
 
     async def fetchval(self, query: str, *params):
         self.executed.append((query, params))
+        if "SELECT id FROM partitions" in query and "FOR KEY SHARE" in query:
+            return 1
         return self.fetch_values.popleft()
 
     async def fetchrow(self, query: str, *params):

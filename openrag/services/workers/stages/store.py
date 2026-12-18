@@ -49,12 +49,43 @@ def job_vector_filter(*, partition: str, file_id: str, job_id: str) -> dict[str,
     return {"partition": partition, "file_id": file_id, INDEXING_TASK_ID_METADATA_KEY: str(job_id)}
 
 
+async def _delete_stored(vector_store: VectorStore, filters: dict[str, Any], collection: str) -> int:
+    """Delete the chunks ``filters`` names, if the store has a collection to hold any.
+
+    A deployment that hasn't stored a chunk yet has no collection, and a delete
+    against it raises: a retry's cleanup would fail the job for good, and the
+    sweeper's removal would fail every round. With no collection, no attempt
+    stored anything, so there is nothing to remove. ``collection`` is the
+    store's own (``"default"`` names it, as elsewhere in the port).
+    """
+    if not await vector_store.collection_exists(collection):
+        return 0
+    return await vector_store.delete_by_filter(filters)
+
+
 async def remove_attempt_vectors(
-    vector_store: VectorStore, *, partition: str, file_id: str, job_id: str, attempt: int
+    vector_store: VectorStore,
+    *,
+    partition: str,
+    file_id: str,
+    job_id: str,
+    attempt: int,
+    collection: str = "default",
 ) -> int:
     """Remove one queue attempt's chunks, never another attempt's (I3)."""
-    return await vector_store.delete_by_filter(
-        attempt_vector_filter(partition=partition, file_id=file_id, job_id=job_id, attempt=attempt)
+    return await _delete_stored(
+        vector_store,
+        attempt_vector_filter(partition=partition, file_id=file_id, job_id=job_id, attempt=attempt),
+        collection,
+    )
+
+
+async def remove_job_vectors(
+    vector_store: VectorStore, *, partition: str, file_id: str, job_id: str, collection: str = "default"
+) -> int:
+    """Remove every chunk of a job that ended with no later run (the sweeper's recorded removal)."""
+    return await _delete_stored(
+        vector_store, job_vector_filter(partition=partition, file_id=file_id, job_id=job_id), collection
     )
 
 
@@ -66,6 +97,7 @@ async def remove_earlier_attempt_vectors(
     job_id: str,
     attempt: int,
     indexed_by_job: str | None,
+    collection: str = "default",
 ) -> int:
     """Remove what earlier attempts of a job left, before this attempt writes (section 4).
 
@@ -77,8 +109,10 @@ async def remove_earlier_attempt_vectors(
     """
     if indexed_by_job == str(job_id):
         return 0
-    return await vector_store.delete_by_filter(
-        earlier_attempts_vector_filter(partition=partition, file_id=file_id, job_id=job_id, attempt=attempt)
+    return await _delete_stored(
+        vector_store,
+        earlier_attempts_vector_filter(partition=partition, file_id=file_id, job_id=job_id, attempt=attempt),
+        collection,
     )
 
 

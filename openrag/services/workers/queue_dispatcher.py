@@ -8,7 +8,7 @@ from typing import Any
 
 from core.config.indexation_pipeline import IndexationPipelineConfig
 from core.indexing.file_fences import indexing_in_progress
-from core.models.catalog import QUEUE_CONTENT_CLAIM_TOKEN_PREFIX, FileFenceKind, IndexationJob
+from core.models.catalog import QUEUE_CONTENT_CLAIM_TOKEN_PREFIX, TERMINAL_TASK_STATES, FileFenceKind, IndexationJob
 from core.ports.job_repo import JobRepository
 from core.ports.partition_repo import PartitionRepository
 from core.utils.cancellation import wait_out
@@ -17,6 +17,7 @@ from core.utils.exceptions import (
     ConflictError,
     FileFenceUnavailableError,
     OpenRAGError,
+    PostgresUnavailableError,
     mark_indexing_worker_may_be_running,
 )
 from services.workers.file_operations import FileOperations
@@ -100,7 +101,12 @@ class QueueDispatcher(FileOperations):
         cancelled = await wait_out(admission)
         try:
             accepted = admission.result()
-        except (OpenRAGError, ValueError):
+        except (OpenRAGError, ValueError) as exc:
+            if isinstance(exc, PostgresUnavailableError) or isinstance(exc.__cause__, OSError):
+                # Raised while leaving the admission context (its commit may
+                # already have landed): the same ambiguous outcome as a lost
+                # connection, so the staged upload is preserved too.
+                mark_indexing_worker_may_be_running(exc)
             raise
         except BaseException as exc:
             # A lost connection can leave the commit outcome unknown.
@@ -175,10 +181,10 @@ class QueueDispatcher(FileOperations):
             file_id=file_id,
             holder_id=holder,
             holder_kind=FileFenceKind.DELETE,
-            work=lambda: self._drain_and_delete(partition, file_id),
+            work=lambda: self._drain_and_delete(partition, file_id, holder),
         )
 
-    async def _drain_and_delete(self, partition: str, file_id: str) -> None:
+    async def _drain_and_delete(self, partition: str, file_id: str, holder: str) -> None:
         # Cancellation prevents a catalog commit but cannot recall a vector
         # batch already sent. Keep renewing the delete fence until settlement.
         try:
@@ -191,6 +197,17 @@ class QueueDispatcher(FileOperations):
             raise FileFenceUnavailableError(
                 file_id, partition, message="Indexing is still stopping. Please retry deletion."
             ) from exc
+        except Exception as exc:
+            # A failed drain read means settlement is unconfirmed, exactly like
+            # the timeout: keep the lease rather than release it while a
+            # worker's vector batch can still apply.
+            raise FileFenceUnavailableError(
+                file_id, partition, message="Indexing is still stopping. Please retry deletion."
+            ) from exc
+        # A long drain can outlive the lease checked before we started waiting.
+        # Confirm ownership again before touching the successor's storage.
+        if not await self._file_fences.renew(partition=partition, file_id=file_id, holder_id=holder):
+            raise FileFenceUnavailableError(file_id, partition)
         await self._delete_storage(file_id=file_id, partition=partition)
 
     async def cancel_task(self, task_id: str) -> bool:
@@ -205,8 +222,14 @@ class QueueDispatcher(FileOperations):
 
     async def get_task_error(self, task_id: str) -> str | None:
         job = await self._jobs.get_job(task_id)
-        return job.error if job else None
+        # A QUEUED job can carry a previous attempt's error while it waits to
+        # retry: that's history, not a failure to report.
+        if job is None or job.status not in TERMINAL_TASK_STATES:
+            return None
+        return job.error
 
     async def get_task_error_reason(self, task_id: str) -> str | None:
         job = await self._jobs.get_job(task_id)
-        return (job.error_reason or extract_task_error_reason(job.error)) if job else None
+        if job is None or job.status not in TERMINAL_TASK_STATES:
+            return None
+        return job.error_reason or extract_task_error_reason(job.error)

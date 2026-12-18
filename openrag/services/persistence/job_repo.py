@@ -211,6 +211,30 @@ class PgJobRepository(JobRepository):
         return self._pool_getter()
 
     @asynccontextmanager
+    async def upload_release(self, *, job_id: str, object_key: str | None) -> AsyncIterator[bool]:
+        if object_key is None:
+            yield True
+            return
+        async with self.pool.acquire() as connection, connection.transaction():
+            # The key's lock, as an enqueue of the key takes it: held through
+            # the caller's deletion, so no job adopts the key meanwhile.
+            await connection.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"indexing-upload-key:{object_key}"
+            )
+            shared = await connection.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM jobs
+                     WHERE object_key = $1 AND id <> $2
+                       AND lane IS NOT NULL AND status IN ('QUEUED', 'SERIALIZING')
+                )
+                """,
+                object_key,
+                job_id,
+            )
+            yield not shared
+
+    @asynccontextmanager
     async def task_list_snapshot(self) -> AsyncIterator[JobListSnapshot]:
         """Keep task-list metadata and page reads on one repeatable-read snapshot."""
         async with self.pool.acquire() as connection:
@@ -383,7 +407,7 @@ class PgJobRepository(JobRepository):
 
             digest = (payload.get("metadata") or {}).get("content_sha256")
             if replace and digest:
-                await self._reject_duplicate_replacement(conn, job, payload, digest, callback_token)
+                await self._reject_duplicate_replacement(conn, job, payload, digest, callback_token, partition_id)
 
             # The cleanup sweep deletes a recorded key once no unfinished job
             # has it, and it can't see a job still being enqueued. So this
@@ -607,7 +631,13 @@ class PgJobRepository(JobRepository):
             return self._row_to_job(row).model_copy(update={"payload": None})
 
     async def _reject_duplicate_replacement(
-        self, conn: asyncpg.Connection, job: IndexationJob, payload: dict, digest: str, callback_token: str | None
+        self,
+        conn: asyncpg.Connection,
+        job: IndexationJob,
+        payload: dict,
+        digest: str,
+        callback_token: str | None,
+        partition_id: int,
     ) -> None:
         # The file fence serializes admissions. Ignore fields generated for
         # this upload rather than supplied as document metadata.
@@ -615,11 +645,14 @@ class PgJobRepository(JobRepository):
             """
             SELECT id, payload FROM jobs
             WHERE partition = $1 AND file_id = $2 AND lane IS NOT NULL
+              AND partition_id = $9
               AND status IN ('QUEUED', 'SERIALIZING')
               AND payload -> 'metadata' ->> 'content_sha256' = $3
               AND (payload -> 'metadata') - 'source' - 'object_key' = $4::jsonb
               AND COALESCE(payload -> 'workspace_ids', 'null'::jsonb) = COALESCE($5::jsonb, 'null'::jsonb)
               AND COALESCE(payload -> 'callback_url', 'null'::jsonb) = COALESCE($6::jsonb, 'null'::jsonb)
+              AND COALESCE(payload -> 'indexation_config', 'null'::jsonb) = COALESCE($7::jsonb, 'null'::jsonb)
+              AND COALESCE(payload -> 'embedder_name', 'null'::jsonb) = COALESCE($8::jsonb, 'null'::jsonb)
             ORDER BY created_at DESC, id DESC
             """,
             job.partition,
@@ -628,6 +661,9 @@ class PgJobRepository(JobRepository):
             {key: value for key, value in payload["metadata"].items() if key not in {"source", "object_key"}},
             payload.get("workspace_ids"),
             payload.get("callback_url"),
+            payload.get("indexation_config"),
+            payload.get("embedder_name"),
+            partition_id,
         )
         for candidate in rows:
             previous = candidate["payload"]
@@ -1645,11 +1681,19 @@ class PgJobRepository(JobRepository):
             clear_cancel,
         )
 
-    async def give_back_job(self, *, job_id: str, attempt: int, owner: str) -> bool:
+    async def give_back_job(self, *, job_id: str, attempt: int, owner: str) -> DocumentStatus | None:
         async with self.pool.acquire() as connection, connection.transaction():
             located = await self._lock_queue_file(connection, job_id)
             if located is None:
-                return False
+                return None
+            object_key = located["object_key"]
+            if object_key is not None:
+                # A give-back that ends the job CANCELLED records its upload
+                # below, as settle_job does: the key's lock first, before the
+                # users, in an enqueue's and a cancel's order.
+                await connection.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"indexing-upload-key:{object_key}"
+                )
             await lock_job_users_on(connection, job_id)
             row = await connection.fetchrow(
                 """
@@ -1665,13 +1709,13 @@ class PgJobRepository(JobRepository):
                 owner,
             )
             if row is None:
-                return False
+                return None
             committed = await self._committed_by(connection, located["partition"], located["file_id"], job_id)
             deleted = committed and await self._deleting(connection, located["partition"], located["file_id"])
             if (row["cancel_requested"] and not committed) or deleted:
-                # A cancel before the commit, or a delete of the committed file
-                # (D20): nothing else would settle the job.
-                await self._end_job(
+                # A cancel before the commit, or a delete of the committed file:
+                # nothing else would settle the job.
+                ended = await self._end_job(
                     connection,
                     job_id=job_id,
                     status=DocumentStatus.CANCELLED,
@@ -1681,11 +1725,25 @@ class PgJobRepository(JobRepository):
                     charge=False,
                     token_guard=(attempt, owner),
                 )
-                return True
+                if ended is not None and object_key is not None:
+                    # In the transaction that ends the job: the worker settles
+                    # the upload once it hears the answer, but an answer lost
+                    # or cut by the shutdown would leave it behind, and a
+                    # terminal job is never seen by the sweeper again.
+                    await connection.execute(
+                        """
+                        INSERT INTO queue_superseded_uploads (job_id, object_key)
+                        VALUES ($1, $2)
+                        ON CONFLICT (job_id) DO NOTHING
+                        """,
+                        job_id,
+                        object_key,
+                    )
+                return DocumentStatus.CANCELLED
             # A shutdown is never the file's fault: no charge, no delay, and
             # the last failure stays visible on the row. A cancel still set
             # here came after the commit (an earlier one ended the job just
-            # above): a no-op (I6), so it is cleared.
+            # above): a no-op, so it is cleared.
             await self._requeue(
                 connection,
                 job_id=job_id,
@@ -1698,7 +1756,7 @@ class PgJobRepository(JobRepository):
                 available_at=row["now"],
                 clear_cancel=True,
             )
-            return True
+            return DocumentStatus.QUEUED
 
     async def _cancel_queued(
         self, connection: asyncpg.Connection, job_id: str, code: str, *, skip_locked: bool = False
@@ -3249,6 +3307,32 @@ class PgJobRepository(JobRepository):
             older_than,
             QUEUE_CONTENT_CLAIM_TOKEN_PREFIX,
         )
+
+    async def list_deleted_partitions(self, *, after: str | None = None, limit: int = 1000) -> list[str]:
+        if not 1 <= limit <= 10_000:
+            raise ValueError("The page size must be between 1 and 10000")
+        rows = await self.pool.fetch(
+            """
+            -- One index probe per distinct name after $1 (ix_jobs_partition_file_id),
+            -- not a read of every job row. The ORDER BY is what makes the pages
+            -- keyset pages: the anti-join may be hashed, and return names in any order.
+            WITH RECURSIVE names(name) AS (
+                SELECT min(partition) FROM jobs WHERE $1::text IS NULL OR partition > $1
+                UNION ALL
+                SELECT (SELECT min(partition) FROM jobs WHERE partition > names.name)
+                  FROM names
+                 WHERE names.name IS NOT NULL
+            )
+            SELECT name FROM names
+             WHERE name IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM partitions WHERE partitions.partition = names.name)
+             ORDER BY name
+             LIMIT $2
+            """,
+            after,
+            limit,
+        )
+        return [row["name"] for row in rows]
 
 
 def _summary_order(summary: StageProgressSummary) -> tuple[int, int, int]:

@@ -1,5 +1,7 @@
 import asyncio
+import inspect
 from contextlib import asynccontextmanager
+from typing import Any
 
 import pytest
 from core.config.indexation_pipeline import IndexationPipelineConfig
@@ -2363,3 +2365,180 @@ async def test_a_window_that_shrinks_during_the_embed_measures_chunks_with_no_st
             await pipeline.run(row)
         assert exc_info.value.code == "EMBEDDER_WINDOW_SHRANK"
         assert pipeline.vector_store.calls == []
+
+
+# --- Stopping at a stage boundary (a queue job's cancel) ------------------------
+
+
+class _StopAfter:
+    """Answers True once ``calls`` stages have been allowed to start."""
+
+    def __init__(self, calls: int) -> None:
+        self.allowed = calls
+        self.asked = 0
+
+    def __call__(self) -> bool:
+        self.asked += 1
+        return self.asked > self.allowed
+
+
+def _stoppable_pipeline():
+    document = Document(filename="note.txt", text="hello", partition="tenant-a")
+    processed = ProcessedDocument(document_id=document.id, text_blocks=[TextBlock(text="hello")])
+    parser = FakeParser(processed)
+    chunker = FakeChunker([Chunk(id="c1", text="hello", partition="tenant-a")])
+    embedder = FakeEmbedder([[1.0, 0.0]])
+    vector_store = FakeVectorStore()
+    pipeline = build_indexing_pipeline(parser=parser, chunker=chunker, embedder=embedder, vector_store=vector_store)
+    return pipeline, {"document": document, "partition": "tenant-a"}, parser, embedder, vector_store
+
+
+@pytest.mark.asyncio
+async def test_a_stop_requested_before_the_first_stage_runs_nothing():
+    from core.utils.exceptions import IndexingCancelledError
+
+    pipeline, row, parser, embedder, vector_store = _stoppable_pipeline()
+
+    with pytest.raises(IndexingCancelledError, match="before its parse stage"):
+        await pipeline.run(row, stop_requested=lambda: True)
+
+    assert parser.calls == [] and embedder.calls == [] and vector_store.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_stop_requested_mid_run_lets_the_started_stage_finish_and_starts_no_other():
+    from core.utils.exceptions import IndexingCancelledError
+
+    pipeline, row, parser, embedder, vector_store = _stoppable_pipeline()
+    stop = _StopAfter(calls=2)  # parse and chunk start; embed doesn't
+
+    with pytest.raises(IndexingCancelledError, match="before its embed stage"):
+        await pipeline.run(row, stop_requested=stop)
+
+    assert len(parser.calls) == 1
+    assert embedder.calls == [] and vector_store.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("vectors", [[], [[]], [[1.0], [1.0]]], ids=["no-vector", "empty-vector", "two-vectors"])
+async def test_the_embedder_check_refuses_an_answer_without_one_vector(vectors):
+    """A 200 with ``{"data": []}`` is no healthy embedder: the check fails, as a dependency, before any parse
+    (#1614 review)."""
+    from core.utils.exceptions import EmbeddingAPIError
+    from core.utils.failure_kind import classify_failure
+
+    parser = FakeParser(ProcessedDocument(text_blocks=[TextBlock(text="hello")]))
+    pipeline = build_indexing_pipeline(
+        parser=parser,
+        chunker=FakeChunker([Chunk(id="c1", text="hello", partition="tenant-a")]),
+        embedder=FakeEmbedder(vectors),
+        vector_store=FakeVectorStore(),
+    )
+
+    with pytest.raises(EmbeddingAPIError) as raised:
+        await pipeline.check_embedder(None)
+
+    assert classify_failure(raised.value).kind == "dependency"
+    assert parser.calls == []
+
+
+@pytest.mark.asyncio
+async def test_the_embedder_check_passes_with_one_vector():
+    pipeline, _, _, embedder, _ = _stoppable_pipeline()
+
+    await pipeline.check_embedder(None)
+
+    assert embedder.calls == [["health check"]]
+
+
+class _StopOnceCalled:
+    """A component that asks the run to stop once it has run: the next stage's guard sees it."""
+
+    def __init__(self, inner: Any, method: str, stop: list[bool]) -> None:
+        self._inner = inner
+        self._method = method
+        self._stop = stop
+
+    def __getattr__(self, name: str) -> Any:
+        attribute = getattr(self._inner, name)
+        if name != self._method:
+            return attribute
+
+        if not inspect.iscoroutinefunction(attribute):
+
+            def stop_after_sync(*args: Any, **kwargs: Any) -> Any:
+                result = attribute(*args, **kwargs)
+                self._stop.append(True)
+                return result
+
+            return stop_after_sync
+
+        async def stop_after(*args: Any, **kwargs: Any) -> Any:
+            result = await attribute(*args, **kwargs)
+            self._stop.append(True)
+            return result
+
+        return stop_after
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["caption", "contextualize", "topic_tag"])
+async def test_a_stop_requested_before_an_enrichment_stage_stops_the_run(tmp_path, stage):
+    """The enrichment stages degrade on failure; a stop before one is not a failure (#1614 review).
+
+    Before caption, with ``save_markdown``, a degraded caption went on to write the markdown copy of a stopped file.
+    """
+    from core.utils.exceptions import IndexingCancelledError
+
+    stop: list[bool] = []
+    upload = tmp_path / "note.pdf"
+    upload.write_bytes(b"%PDF-1.4")
+    document = _stored_document(upload)
+    processed = ProcessedDocument(
+        document_id=document.id, text_blocks=[TextBlock(text="hello")], images=[ImageBlock(image_bytes=b"png")]
+    )
+    vlm, contextualizer, tagger = FakeVLM(), FakeContextualizer(), FakeTopicTagger()
+    parser = FakeParser(processed)
+    chunker = FakeChunker([Chunk(id="c1", text="hello", partition="tenant-a")])
+    if stage == "caption":
+        parser = _StopOnceCalled(parser, "parse", stop)
+    elif stage == "contextualize":
+        chunker = _StopOnceCalled(chunker, "chunk", stop)
+    else:
+        contextualizer = _StopOnceCalled(contextualizer, "contextualize", stop)
+    embedder, vector_store = FakeEmbedder([[1.0]]), FakeVectorStore()
+    pipeline = build_indexing_pipeline(
+        parser=parser,
+        chunker=chunker,
+        embedder=embedder,
+        vector_store=vector_store,
+        vlm=vlm,
+        contextualizer=contextualizer,
+        topic_tagger=tagger,
+        save_markdown=True,
+        upload_store=FsObjectStore(tmp_path),
+    )
+    row = {
+        "document": document,
+        "partition": "tenant-a",
+        "filename": "note.pdf",
+        "indexation_config": {"enable_contextualization": True, "enable_topic_tagging": True},
+    }
+
+    with pytest.raises(IndexingCancelledError, match=f"before its {stage} stage"):
+        await pipeline.run(row, stop_requested=lambda: bool(stop))
+
+    assert "degraded_stages" not in row or stage not in row["degraded_stages"]
+    assert embedder.calls == [] and vector_store.calls == []
+    assert (vlm.calls == []) is (stage == "caption")
+    assert not (tmp_path / "note.pdf.md").exists() if stage == "caption" else True
+    assert (tagger.calls == []) is True
+
+
+@pytest.mark.asyncio
+async def test_without_a_stop_request_the_run_is_unchanged():
+    pipeline, row, _, embedder, vector_store = _stoppable_pipeline()
+
+    await pipeline.run(row, stop_requested=lambda: False)
+
+    assert row["stage"] == "stored" and len(vector_store.calls) == 1 and len(embedder.calls) == 1

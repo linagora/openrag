@@ -116,7 +116,7 @@ async def _fence_holder(store, file_id: str) -> str | None:
     )
 
 
-async def _commit(store, job: IndexationJob) -> bool:
+async def _commit(store, job: IndexationJob, *, workspace_ids: list[str] | None = None) -> bool:
     return await store.document_repo.add_file_to_partition(
         job.file_id,
         job.partition,
@@ -126,6 +126,7 @@ async def _commit(store, job: IndexationJob) -> bool:
         fence_holder_id=job.id,
         queue_attempt=job.attempt,
         queue_owner=job.lease_owner,
+        queue_workspace_ids=workspace_ids,
     )
 
 
@@ -207,7 +208,7 @@ async def test_settle_with_a_stale_token_changes_nothing(postgres_store, submiss
             )
             == "stale"
         )
-        assert not await postgres_store.job_repo.give_back_job(job_id=job.id, attempt=attempt, owner=owner)
+        assert await postgres_store.job_repo.give_back_job(job_id=job.id, attempt=attempt, owner=owner) is None
     row = await _row(postgres_store, job.id)
     assert row["status"] == "SERIALIZING" and row["lease_owner"] == "worker-a"
     assert await _fence_holder(postgres_store, job.file_id) == job.id
@@ -649,7 +650,10 @@ async def test_r13_three_shutdowns_charge_nothing(postgres_store, submission):
     job = await _enqueue(postgres_store, submission)
     for _ in range(3):
         [running] = await _claim(postgres_store)
-        assert await postgres_store.job_repo.give_back_job(job_id=job.id, attempt=running.attempt, owner="worker-a")
+        assert (
+            await postgres_store.job_repo.give_back_job(job_id=job.id, attempt=running.attempt, owner="worker-a")
+            == DocumentStatus.QUEUED
+        )
     row = await _row(postgres_store, job.id)
     assert (row["status"], row["failures"], row["attempt"], row["lease_owner"]) == ("QUEUED", 0, 3, None)
     assert row["available_at"] <= row["now"]
@@ -661,7 +665,10 @@ async def test_give_back_with_a_cancel_requested_ends_cancelled(postgres_store, 
     [running] = await _claim(postgres_store)
     await postgres_store.pool.execute("UPDATE jobs SET cancel_requested = true WHERE id = $1", job.id)
 
-    assert await postgres_store.job_repo.give_back_job(job_id=job.id, attempt=running.attempt, owner="worker-a")
+    assert (
+        await postgres_store.job_repo.give_back_job(job_id=job.id, attempt=running.attempt, owner="worker-a")
+        == DocumentStatus.CANCELLED
+    )
     assert (await _row(postgres_store, job.id))["status"] == "CANCELLED"
 
 
@@ -1420,7 +1427,10 @@ async def test_a_committed_job_is_not_cancelled(postgres_store, submission):
     assert again.id == job.id
 
     await cancel_after_the_commit()
-    assert await postgres_store.job_repo.give_back_job(job_id=job.id, attempt=again.attempt, owner="worker-a")
+    assert (
+        await postgres_store.job_repo.give_back_job(job_id=job.id, attempt=again.attempt, owner="worker-a")
+        == DocumentStatus.QUEUED
+    )
     row = await _row(postgres_store, job.id)
     assert (row["status"], row["cancel_requested"]) == ("QUEUED", False)
     [again] = await _claim(postgres_store)
@@ -1475,7 +1485,10 @@ async def test_a_committed_job_whose_file_is_being_deleted_ends_cancelled(postgr
     if path == "fail":
         assert await _fail(postgres_store, running, ConnectionResetError("post-commit step")) == "cancelled"
     elif path == "give_back":
-        assert await postgres_store.job_repo.give_back_job(job_id=job.id, attempt=running.attempt, owner="worker-a")
+        assert (
+            await postgres_store.job_repo.give_back_job(job_id=job.id, attempt=running.attempt, owner="worker-a")
+            == DocumentStatus.CANCELLED
+        )
     elif path == "sweep":
         await _expire(postgres_store, job.id)
         result = await _sweep(postgres_store)
@@ -1555,6 +1568,11 @@ class _VectorStore:
     def __init__(self, *, fail: bool = False) -> None:
         self.fail = fail
         self.removed: list[dict] = []
+
+    async def collection_exists(self, name: str) -> bool:
+        if self.fail:
+            raise ConnectionResetError("milvus went away")
+        return True
 
     async def delete_by_filter(self, filters: dict) -> int:
         if self.fail:
@@ -1718,3 +1736,441 @@ async def test_r8_reclaim_preserves_degraded_stages_from_the_catalog_commit(post
         == "settled"
     )
     assert await postgres_store.pool.fetchval("SELECT degraded_stages FROM jobs WHERE id=$1", job.id) == ["captioning"]
+
+
+async def _attached_workspace(store, job: IndexationJob, attempt: IndexationJob) -> None:
+    from core.models.workspace import Workspace
+
+    await store.workspace_repo.create_workspace(Workspace(workspace_id="ws", partition=PARTITION))
+    assert (
+        await store.workspace_repo.add_files_to_workspace(
+            PARTITION, "ws", [job.file_id], queue_attempt=(job.id, attempt.attempt, attempt.lease_owner)
+        )
+        == []
+    )
+    assert await store.workspace_repo.list_workspace_files(PARTITION, "ws") == [job.file_id]
+
+
+async def test_an_attempt_that_lost_its_job_cannot_add_back_a_workspace_membership(postgres_store, submission):
+    """CodeRabbit on #1614: an attempt's lease lapses after its check, a newer attempt takes the job, the user removes
+    a membership; the older attempt's insert must not add it back. The token is checked in the insert's own
+    transaction, as the catalog commit checks it."""
+    from core.utils.exceptions import FileFenceLostError
+
+    job = await _enqueue(postgres_store, submission)
+    [first] = await _claim(postgres_store)
+    assert await _commit(postgres_store, first)
+    await _attached_workspace(postgres_store, job, first)
+    assert await postgres_store.workspace_repo.remove_file_from_workspace(PARTITION, "ws", job.file_id)
+    # The first attempt loses the job: its lease runs out, the sweeper requeues it (committed), another worker
+    # claims the next attempt.
+    await _expire(postgres_store, job.id)
+    await _sweep(postgres_store)
+    await _make_due(postgres_store, job.id)
+    [second] = await _claim(postgres_store, owner="worker-b")
+    assert second.attempt == first.attempt + 1
+
+    with pytest.raises(FileFenceLostError):
+        await postgres_store.workspace_repo.add_files_to_workspace(
+            PARTITION, "ws", [job.file_id], queue_attempt=(job.id, first.attempt, first.lease_owner)
+        )
+
+    assert await postgres_store.workspace_repo.list_workspace_files(PARTITION, "ws") == []
+
+
+async def test_a_cancel_after_the_commit_does_not_refuse_the_attachment(postgres_store, submission):
+    """A cancel after the commit is a no-op: the attachment, which follows the commit, goes on."""
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    assert await _commit(postgres_store, running)
+    await postgres_store.pool.execute("UPDATE jobs SET cancel_requested = true WHERE id = $1", job.id)
+
+    await _attached_workspace(postgres_store, job, running)
+
+
+async def test_a_delete_holding_the_fence_refuses_the_attachment(postgres_store, submission):
+    """The fence is checked too: a delete that took the file over gets no membership added under it."""
+    from core.models.workspace import Workspace
+    from core.utils.exceptions import FileFenceLostError
+
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    assert await _commit(postgres_store, running)
+    await postgres_store.workspace_repo.create_workspace(Workspace(workspace_id="ws", partition=PARTITION))
+    await postgres_store.pool.execute(
+        "UPDATE file_fences SET holder_kind = 'delete', holder_id = 'delete-1' WHERE file_id = $1", job.file_id
+    )
+
+    with pytest.raises(FileFenceLostError):
+        await postgres_store.workspace_repo.add_files_to_workspace(
+            PARTITION, "ws", [job.file_id], queue_attempt=(job.id, running.attempt, running.lease_owner)
+        )
+
+    assert await postgres_store.workspace_repo.list_workspace_files(PARTITION, "ws") == []
+
+
+async def _independently_indexed(store, file_id: str) -> bool:
+    return await store.pool.fetchval(
+        "SELECT independently_indexed FROM files WHERE file_id = $1 AND partition_name = $2", file_id, PARTITION
+    )
+
+
+async def test_finalizing_ownership_ignores_a_workspace_recreated_under_the_same_id(postgres_store, submission):
+    """CodeRabbit on #1614: a workspace deleted with ``keep_files`` and recreated under its id is another row. The
+    file stays independently indexed: the finalize matches the row the commit recorded, not the text id."""
+    from core.models.workspace import Workspace
+
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    await postgres_store.workspace_repo.create_workspace(Workspace(workspace_id="ws", partition=PARTITION))
+    assert await _commit(postgres_store, running, workspace_ids=["ws"])
+    live = (job.id, running.attempt, running.lease_owner)
+    assert (
+        await postgres_store.workspace_repo.add_files_to_workspace(PARTITION, "ws", [job.file_id], queue_attempt=live)
+        == []
+    )
+    await postgres_store.workspace_repo.delete_workspace(PARTITION, "ws", keep_files=True)
+    await postgres_store.workspace_repo.create_workspace(Workspace(workspace_id="ws", partition=PARTITION))
+    assert await postgres_store.workspace_repo.add_files_to_workspace(PARTITION, "ws", [job.file_id]) == []
+
+    assert not await postgres_store.document_repo.finalize_file_workspace_ownership(
+        job.file_id, PARTITION, ["ws"], queue_attempt=live
+    )
+    assert await _independently_indexed(postgres_store, job.file_id) is True
+
+
+async def test_an_attempt_that_lost_its_job_cannot_change_the_files_ownership(postgres_store, submission):
+    """CodeRabbit on #1614: attempt A finishes its workspace inserts and stalls; B takes the job, an insert of B's
+    fails and B protects the file (independently indexed); A resumes. Neither of A's ownership writes may land: its
+    finalize would clear B's protection, its own protection would undo B's finalize."""
+    from core.models.workspace import Workspace
+    from core.utils.exceptions import FileFenceLostError
+
+    job = await _enqueue(postgres_store, submission)
+    [first] = await _claim(postgres_store)
+    assert await _commit(postgres_store, first)
+    await postgres_store.workspace_repo.create_workspace(Workspace(workspace_id="ws", partition=PARTITION))
+    await _expire(postgres_store, job.id)
+    await _sweep(postgres_store)
+    await _make_due(postgres_store, job.id)
+    [second] = await _claim(postgres_store, owner="worker-b")
+    live = (job.id, second.attempt, second.lease_owner)
+    stale = (job.id, first.attempt, first.lease_owner)
+    assert (
+        await postgres_store.workspace_repo.add_files_to_workspace(PARTITION, "ws", [job.file_id], queue_attempt=live)
+        == []
+    )
+    documents = postgres_store.document_repo
+
+    assert await documents.mark_file_independently_indexed(job.file_id, PARTITION, queue_attempt=live)
+    with pytest.raises(FileFenceLostError):
+        await documents.finalize_file_workspace_ownership(job.file_id, PARTITION, ["ws"], queue_attempt=stale)
+    assert await _independently_indexed(postgres_store, job.file_id) is True
+
+    assert await documents.finalize_file_workspace_ownership(job.file_id, PARTITION, ["ws"], queue_attempt=live)
+    with pytest.raises(FileFenceLostError):
+        await documents.mark_file_independently_indexed(job.file_id, PARTITION, queue_attempt=stale)
+    assert await _independently_indexed(postgres_store, job.file_id) is False
+
+
+@pytest.mark.parametrize("write", ["attachment", "protection", "finalize"])
+async def test_an_ownership_write_and_an_account_delete_of_its_user_never_deadlock(
+    postgres_store, submission, monkeypatch, write
+):
+    """The writes that follow the commit (the workspace attachment, and the file's ownership either way) take the
+    job's users before its row, as the commit does. Paused right after their check of the job's row, an account delete
+    of the file's uploader then waits on the users instead of locking the file's row first, and both go through."""
+    import services.persistence.document_repo as document_repo_module
+    from core.models.workspace import Workspace
+
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    assert await _commit(postgres_store, running)
+    await postgres_store.workspace_repo.create_workspace(Workspace(workspace_id="ws", partition=PARTITION))
+    token = (job.id, running.attempt, running.lease_owner)
+    if write == "finalize":
+        assert (
+            await postgres_store.workspace_repo.add_files_to_workspace(
+                PARTITION, "ws", [job.file_id], queue_attempt=token
+            )
+            == []
+        )
+    checked, release = asyncio.Event(), asyncio.Event()
+    require = document_repo_module._require_live_queue_attempt
+
+    async def require_then_pause(*args, **kwargs):
+        await require(*args, **kwargs)
+        checked.set()
+        await release.wait()
+
+    monkeypatch.setattr(document_repo_module, "_require_live_queue_attempt", require_then_pause)
+    documents = postgres_store.document_repo
+    calls = {
+        "attachment": lambda: postgres_store.workspace_repo.add_files_to_workspace(
+            PARTITION, "ws", [job.file_id], queue_attempt=token
+        ),
+        "protection": lambda: documents.mark_file_independently_indexed(job.file_id, PARTITION, queue_attempt=token),
+        "finalize": lambda: documents.finalize_file_workspace_ownership(
+            job.file_id, PARTITION, ["ws"], queue_attempt=token
+        ),
+    }
+    writing = asyncio.create_task(calls[write]())
+    account_delete = None
+    try:
+        await asyncio.wait_for(checked.wait(), timeout=5)
+        account_delete = asyncio.create_task(
+            postgres_store.pool.execute("DELETE FROM users WHERE id = $1", job.user_id)
+        )
+        await asyncio.sleep(0.3)  # the delete gets as far as it can
+        release.set()
+        await asyncio.wait_for(writing, timeout=10)
+        await asyncio.wait_for(account_delete, timeout=10)
+    finally:
+        release.set()
+        for task in (writing, account_delete):
+            if task is not None and not task.done():
+                task.cancel()
+
+    assert await postgres_store.pool.fetchval("SELECT count(*) FROM users WHERE id = $1", job.user_id) == 0
+
+
+# --- A recorded workspace attachment (#1645) -------------------------------------------
+
+
+async def _attachment(store, job_id: str) -> dict | None:
+    return await store.pool.fetchval("SELECT workspace_attachment FROM jobs WHERE id = $1", job_id)
+
+
+async def _workspace_pk(store, workspace_id: str) -> int | None:
+    return await store.pool.fetchval(
+        "SELECT id FROM workspaces WHERE partition_name = $1 AND workspace_id = $2", PARTITION, workspace_id
+    )
+
+
+async def _attach(store, job: IndexationJob, attempt: IndexationJob, workspace_id: str = "ws") -> list[str] | None:
+    return await store.workspace_repo.add_files_to_workspace(
+        PARTITION, workspace_id, [job.file_id], queue_attempt=(job.id, attempt.attempt, attempt.lease_owner)
+    )
+
+
+async def _recovered(store, job: IndexationJob) -> IndexationJob:
+    """The job's next attempt, after its first one committed and died before settling."""
+    await _expire(store, job.id)
+    await _sweep(store)
+    await _make_due(store, job.id)
+    [second] = await _claim(store, owner="worker-b")
+    return second
+
+
+async def test_a_queue_commit_records_the_rows_its_workspaces_name(postgres_store, submission):
+    """The commit records each requested workspace with the row it names now, or none, and nothing done yet."""
+    from core.models.workspace import Workspace
+
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    await postgres_store.workspace_repo.create_workspace(Workspace(workspace_id="ws", partition=PARTITION))
+
+    assert await _commit(postgres_store, running, workspace_ids=["ws", "missing", "ws"])
+
+    assert await _attachment(postgres_store, job.id) == {
+        "ws": {"pk": await _workspace_pk(postgres_store, "ws"), "done": False},
+        "missing": {"pk": None, "done": False},
+    }
+    await postgres_store.workspace_repo.create_workspace(Workspace(workspace_id="missing", partition=PARTITION))
+    assert await _attach(postgres_store, job, running, "missing") == [job.file_id]
+    assert await postgres_store.workspace_repo.list_workspace_files(PARTITION, "missing") == []
+
+
+async def test_a_file_claimed_for_cleanup_leaves_its_attachment_unfinished(postgres_store, submission):
+    from core.models.workspace import Workspace
+
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    await postgres_store.workspace_repo.create_workspace(Workspace(workspace_id="ws", partition=PARTITION))
+    assert await _commit(postgres_store, running, workspace_ids=["ws"])
+    await postgres_store.pool.execute(
+        """UPDATE files SET workspace_cleanup_state='CLAIMED', workspace_cleanup_claimed_at=now(),
+           workspace_cleanup_claimed=true WHERE file_id=$1""",
+        job.file_id,
+    )
+    assert await _attach(postgres_store, job, running) == [job.file_id]
+    assert (await _attachment(postgres_store, job.id))["ws"]["done"] is False
+
+
+@pytest.mark.parametrize("recorded", [True, False])
+async def test_attachment_locks_workspace_before_waiting_for_file(postgres_store, submission, recorded):
+    import asyncpg
+    from core.models.workspace import Workspace
+
+    from .test_file_fences import _wait_until_blocked_by
+
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    await postgres_store.workspace_repo.create_workspace(Workspace(workspace_id="ws", partition=PARTITION))
+    assert await _commit(postgres_store, running, workspace_ids=["ws"] if recorded else None)
+    async with postgres_store.pool.acquire() as conn, conn.transaction():
+        await conn.execute("SELECT id FROM files WHERE file_id=$1 FOR UPDATE", job.file_id)
+        attaching = asyncio.create_task(_attach(postgres_store, job, running))
+        await _wait_until_blocked_by(postgres_store, conn)
+        with pytest.raises(asyncpg.LockNotAvailableError):
+            async with conn.transaction():
+                await conn.execute("SELECT id FROM workspaces WHERE workspace_id='ws' FOR UPDATE NOWAIT")
+    assert await attaching == []
+
+
+async def test_a_recovering_attempt_does_not_add_back_a_link_removed_since(postgres_store, submission):
+    """CodeRabbit on #1614 (#1645): the first attempt attached the file and died before settling; an admin removed
+    the link meanwhile. The next attempt finds the attachment done and leaves the removal standing."""
+    from core.models.workspace import Workspace
+
+    job = await _enqueue(postgres_store, submission)
+    [first] = await _claim(postgres_store)
+    await postgres_store.workspace_repo.create_workspace(Workspace(workspace_id="ws", partition=PARTITION))
+    assert await _commit(postgres_store, first, workspace_ids=["ws"])
+    assert await _attach(postgres_store, job, first) == []
+    assert (await _attachment(postgres_store, job.id))["ws"]["done"] is True
+    assert await postgres_store.workspace_repo.remove_file_from_workspace(PARTITION, "ws", job.file_id)
+
+    second = await _recovered(postgres_store, job)
+    assert await _attach(postgres_store, job, second) == []
+
+    assert await postgres_store.workspace_repo.list_workspace_files(PARTITION, "ws") == []
+
+
+async def test_a_recovering_attempt_does_not_attach_to_a_workspace_recreated_with_the_same_id(
+    postgres_store, submission
+):
+    """#1645: the workspace the commit recorded was deleted and created again under the same id before the
+    attachment ran. The file isn't attached to the new one: the recorded row is gone, so nothing resolves."""
+    from core.models.workspace import Workspace
+
+    job = await _enqueue(postgres_store, submission)
+    [first] = await _claim(postgres_store)
+    await postgres_store.workspace_repo.create_workspace(Workspace(workspace_id="ws", partition=PARTITION))
+    assert await _commit(postgres_store, first, workspace_ids=["ws"])
+    assert await postgres_store.workspace_repo.delete_workspace(PARTITION, "ws") == []
+    await postgres_store.workspace_repo.create_workspace(Workspace(workspace_id="ws", partition=PARTITION))
+
+    second = await _recovered(postgres_store, job)
+    assert await _attach(postgres_store, job, second) == [job.file_id]
+
+    assert await postgres_store.workspace_repo.list_workspace_files(PARTITION, "ws") == []
+    assert (await _attachment(postgres_store, job.id))["ws"]["done"] is False
+
+
+async def test_a_recovering_attempt_finishes_an_attachment_the_first_never_made(postgres_store, submission):
+    """The first attempt committed and died before attaching: the next one attaches to the recorded row."""
+    from core.models.workspace import Workspace
+
+    job = await _enqueue(postgres_store, submission)
+    [first] = await _claim(postgres_store)
+    await postgres_store.workspace_repo.create_workspace(Workspace(workspace_id="ws", partition=PARTITION))
+    assert await _commit(postgres_store, first, workspace_ids=["ws"])
+
+    second = await _recovered(postgres_store, job)
+    assert await _attach(postgres_store, job, second) == []
+
+    assert await postgres_store.workspace_repo.list_workspace_files(PARTITION, "ws") == [job.file_id]
+    assert (await _attachment(postgres_store, job.id))["ws"]["done"] is True
+
+
+async def test_a_jobs_attachments_to_several_workspaces_at_once_never_deadlock(postgres_store, submission, monkeypatch):
+    """Each attachment marks the job's row: they take it FOR NO KEY UPDATE up front, so two running at once, as the
+    worker runs them, wait for each other. Held FOR SHARE, the first, paused after its check, would wait to update the
+    row the second shares, while the second waits for the file row the first then locks: a deadlock. The job has no
+    user here (its user deleted since, say): a user's lock, taken first, would otherwise serialize them already."""
+    import services.persistence.document_repo as document_repo_module
+    from core.models.workspace import Workspace
+
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    names = ["ws-a", "ws-b"]
+    for name in names:
+        await postgres_store.workspace_repo.create_workspace(Workspace(workspace_id=name, partition=PARTITION))
+    assert await _commit(postgres_store, running, workspace_ids=names)
+    await postgres_store.pool.execute("UPDATE jobs SET user_id = NULL WHERE id = $1", job.id)
+    checked, release = asyncio.Event(), asyncio.Event()
+    require = document_repo_module._require_live_queue_attempt
+    calls = 0
+
+    async def first_pauses_after_its_check(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        first = calls == 1
+        await require(*args, **kwargs)
+        if first:
+            checked.set()
+            await release.wait()
+
+    monkeypatch.setattr(document_repo_module, "_require_live_queue_attempt", first_pauses_after_its_check)
+    first = asyncio.create_task(_attach(postgres_store, job, running, names[0]))
+    second = None
+    try:
+        await asyncio.wait_for(checked.wait(), timeout=5)
+        second = asyncio.create_task(_attach(postgres_store, job, running, names[1]))
+        await asyncio.sleep(0.3)  # the second gets as far as it can
+        release.set()
+        results = await asyncio.wait_for(asyncio.gather(first, second), timeout=10)
+    finally:
+        release.set()
+        for task in (first, second):
+            if task is not None and not task.done():
+                task.cancel()
+
+    assert results == [[], []]
+    assert all(entry["done"] for entry in (await _attachment(postgres_store, job.id)).values())
+
+
+# --- An upload two unfinished jobs use ---------------------------
+
+
+async def test_a_job_may_delete_its_upload_only_once_no_other_unfinished_job_uses_it(postgres_store, submission):
+    """A replacement admitted with the same key reads it after this job ends: this job leaves it. Once the other job
+    has ended too, the key is free to delete."""
+    first = await _enqueue(postgres_store, submission, 1, object_key="uploads/shared")
+    second = await _enqueue(postgres_store, submission, 2, object_key="uploads/shared")
+    repo = postgres_store.job_repo
+
+    async with repo.upload_release(job_id=first.id, object_key="uploads/shared") as sole:
+        assert sole is False
+    await postgres_store.pool.execute("UPDATE jobs SET status = 'SERIALIZING' WHERE id = $1", second.id)
+    async with repo.upload_release(job_id=first.id, object_key="uploads/shared") as sole:
+        assert sole is False
+    await postgres_store.pool.execute("UPDATE jobs SET status = 'COMPLETED' WHERE id = $1", second.id)
+    async with repo.upload_release(job_id=first.id, object_key="uploads/shared") as sole:
+        assert sole is True
+    async with repo.upload_release(job_id=first.id, object_key=None) as sole:
+        assert sole is True
+
+
+async def test_an_upload_release_holds_the_keys_lock_until_it_exits(postgres_store, submission):
+    """The deletion runs inside the context: an enqueue of the key, which takes the same lock, can't adopt the key
+    between the check and the deletion."""
+    job = await _enqueue(postgres_store, submission, 1, object_key="uploads/held")
+    lock = "SELECT pg_try_advisory_lock(hashtextextended('indexing-upload-key:uploads/held', 0))"
+    unlock = "SELECT pg_advisory_unlock(hashtextextended('indexing-upload-key:uploads/held', 0))"
+
+    async with postgres_store.pool.acquire() as other:
+        async with postgres_store.job_repo.upload_release(job_id=job.id, object_key="uploads/held") as sole:
+            assert sole is True
+            assert await other.fetchval(lock) is False
+        assert await other.fetchval(lock) is True
+        await other.fetchval(unlock)
+
+
+async def test_upload_release_reads_after_an_inflight_enqueue_commits(postgres_store, submission):
+    from .test_file_fences import _wait_until_blocked_by
+
+    key = "uploads/held"
+    other = await _enqueue(postgres_store, submission, 2, object_key="uploads/other")
+
+    async def check():
+        async with postgres_store.job_repo.upload_release(job_id="finished", object_key=key) as sole:
+            return sole
+
+    async with postgres_store.pool.acquire() as conn, conn.transaction():
+        await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"indexing-upload-key:{key}")
+        await conn.execute("UPDATE jobs SET object_key=$1 WHERE id=$2", key, other.id)
+        checking = asyncio.create_task(check())
+        await _wait_until_blocked_by(postgres_store, conn)
+    assert await checking is False
