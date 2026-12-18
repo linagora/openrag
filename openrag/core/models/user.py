@@ -20,6 +20,20 @@ class UserBase(BaseModel):
     email: str | None = Field(default=None, examples=[None])
     is_admin: bool = False
     file_quota: int | None = Field(default=None)
+    unfinished_jobs_limit: int | None = Field(
+        default=None,
+        strict=True,
+        ge=-2147483648,
+        le=2147483647,
+        description="Maximum unfinished indexing jobs across partitions. Null inherits the default. Negative disables the user limit.",
+    )
+
+    @field_validator("unfinished_jobs_limit")
+    @classmethod
+    def _nonzero_queue_limit(cls, value: int | None) -> int | None:
+        if value == 0:
+            raise ValueError("Use a positive limit, a negative value for unlimited, or null to inherit.")
+        return value
 
     @field_validator("external_user_id", mode="before")
     @classmethod
@@ -87,6 +101,7 @@ class User(BaseModel):
     is_admin: bool = False
     is_active: bool = True
     file_quota: int | None = None
+    unfinished_jobs_limit: int | None = None
     file_count: int = 0
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
