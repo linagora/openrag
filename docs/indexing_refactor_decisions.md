@@ -111,14 +111,14 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Rejected:** `UPDATE … RETURNING`, which changes that return type for no gain under Postgres fences.
 - **Impact:** under Ray fences nothing is deleted (D11), so the leak two concurrent replaces could cause there never happens. A delete checks references first, so it never takes an original a row references at that moment; a copy still running is the exception (D12).
 
-## D9. A settled upload's key prefix says whether it is deleted: `uploads/` always, `originals/` on failure without a row, `legacy/` per the setting
+## D9. Upload retention depends on the key prefix and whether indexing succeeded
 
 **#1428**, `indexer_pool` (#1472). Status: taken.
 
 - **Decision:** at settle the worker reads the upload's key, not its own `SAVE_UPLOADED_FILES` (a worker reused by name keeps the value it was created with, and a `helm upgrade` doesn't restart it), and applies the rule the prefix carries:
   - an `uploads/` key is deleted, whatever the outcome;
   - an `originals/` key is kept after a successful job; after a failed one it is deleted only when no catalog row references it — the job may have written its row before it failed;
-  - a `legacy/` upload, stored before a key said which, follows `SAVE_UPLOADED_FILES`.
+  - a `legacy/` upload is deleted when `SAVE_UPLOADED_FILES=false`. When saving is enabled, successful jobs keep it. After a failure, the originals cleaner (`FILE_FENCES=postgres`) deletes it only if no catalog row references it.
 - **Why:**
   - pre-flight failures and a lost worker lease never enter `process_file`'s failure path;
   - a job that fails after its catalog commit leaves an indexed file, whose original must stay;

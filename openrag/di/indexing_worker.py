@@ -132,6 +132,7 @@ async def main(argv: Sequence[str] | None = None) -> None:
             concurrency=args.concurrency,
             open_heartbeat_repository=heartbeat_repository_opener(settings),
             shutdown_grace_seconds=args.shutdown_grace,
+            vector_write_timeout=settings.vectordb.timeout,
         )
         loop = asyncio.get_running_loop()
         for signum in (signal.SIGTERM, signal.SIGINT):

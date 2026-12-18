@@ -279,6 +279,7 @@ class QueueWorker:
         lease_seconds: int = LEASE_SECONDS,
         heartbeat_seconds: float = HEARTBEAT_SECONDS,
         shutdown_grace_seconds: float = 25.0,
+        vector_write_timeout: float = 0.0,
         poll_min_seconds: float = CLAIM_POLL_MIN_SECONDS,
         poll_max_seconds: float = CLAIM_POLL_MAX_SECONDS,
         callback_sender: Any = None,
@@ -296,6 +297,7 @@ class QueueWorker:
         self._concurrency = concurrency
         self._lease_seconds = lease_seconds
         self._grace = shutdown_grace_seconds
+        self._vector_write_timeout = vector_write_timeout
         self._poll_min = poll_min_seconds
         self._poll_max = poll_max_seconds
         self._callback_sender = callback_sender
@@ -458,6 +460,7 @@ class QueueWorker:
             return
         logger.info("Queue worker draining", jobs=len(tasks), grace_seconds=self._grace)
         _, pending = await asyncio.wait(tasks, timeout=self._grace)
+        write_deadline = time.monotonic() + self._vector_write_timeout
         finishing: list[_Run] = []
         for run in list(self._runs.values()):
             if run.task in pending:
@@ -472,7 +475,9 @@ class QueueWorker:
                     logger.bind(task_id=run.job.id).warning("A job's report outlasted the shutdown; stopping it")
                     self._stop_run(run, "shutdown")
         if pending:
-            _, stuck = await asyncio.wait(pending, timeout=DRAIN_ABANDON_TIMEOUT_SECONDS)
+            # A stopped run finishes its outstanding vector write before cleanup and lease return.
+            write_remaining = max(0.0, write_deadline - time.monotonic())
+            _, stuck = await asyncio.wait(pending, timeout=write_remaining + DRAIN_ABANDON_TIMEOUT_SECONDS)
             for task in stuck:
                 logger.bind(task_id=task.get_name()).warning(
                     "A stopped job's unwind outlasted the drain; abandoning it, its lease expires"

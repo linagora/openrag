@@ -1082,6 +1082,29 @@ async def test_a_drain_stops_a_report_that_outlasts_its_finish_window(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_drain_allows_an_outstanding_write_before_giving_back_the_lease(monkeypatch):
+    import services.workers.indexing_worker as indexing_worker
+
+    monkeypatch.setattr(indexing_worker, "DRAIN_ABANDON_TIMEOUT_SECONDS", 0.02)
+    jobs = _Jobs(_row("QUEUED", owner=None))
+    worker, _ = _decider(jobs)
+    worker._grace = 0.01
+    worker._vector_write_timeout = 0.5
+    run = _register(worker, _run_of())
+
+    async def writing():
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.06)
+            await worker._after_stop(run, MagicMock())
+
+    run.task = asyncio.create_task(writing())
+    await worker._drain()
+    assert jobs.given_back == [{"job_id": "job-1", "attempt": 2, "owner": "me"}]
+
+
+@pytest.mark.asyncio
 async def test_a_drain_abandons_a_stopped_run_whose_database_call_never_returns(monkeypatch) -> None:
     """The drain's last wait is bounded too: a stopped run stuck on a database call (asyncpg's pool release waits
     for the server's answer to its cancellation, which may never come) is abandoned so `run()` returns, the
