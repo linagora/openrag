@@ -29,7 +29,7 @@ from di.container import ServiceContainer
 from di.indexing_runtime import create_indexing_runtime
 from services.persistence.queue_callback import queue_callback_cipher
 from services.storage.milvus_store import MilvusVectorStore
-from services.workers.indexing_worker import QueueWorker
+from services.workers.indexing_worker import MAX_VECTOR_WRITE_WAIT_SECONDS, QueueWorker
 
 if TYPE_CHECKING:
     from core.config.root import Settings
@@ -94,6 +94,18 @@ def check_settings(settings: Settings) -> None:
     queue_callback_cipher()
 
 
+def _vector_write_wait(timeout: float) -> float:
+    """The drain's wait for a stopped run's vector write: ``VDB_TIMEOUT``, capped for the stop budget."""
+    if timeout > MAX_VECTOR_WRITE_WAIT_SECONDS:
+        logger.warning(
+            "VDB_TIMEOUT is above what a stop waits for a vector write; a write still running then is abandoned",
+            vdb_timeout=timeout,
+            stop_waits_seconds=MAX_VECTOR_WRITE_WAIT_SECONDS,
+        )
+        return MAX_VECTOR_WRITE_WAIT_SECONDS
+    return timeout
+
+
 def heartbeat_repository_opener(
     settings: Settings,
 ) -> Callable[[], Awaitable[tuple[JobRepository, Callable[[], Awaitable[None]]]]]:
@@ -132,7 +144,7 @@ async def main(argv: Sequence[str] | None = None) -> None:
             concurrency=args.concurrency,
             open_heartbeat_repository=heartbeat_repository_opener(settings),
             shutdown_grace_seconds=args.shutdown_grace,
-            vector_write_timeout=settings.vectordb.timeout,
+            vector_write_timeout=_vector_write_wait(settings.vectordb.timeout),
         )
         loop = asyncio.get_running_loop()
         for signum in (signal.SIGTERM, signal.SIGINT):
