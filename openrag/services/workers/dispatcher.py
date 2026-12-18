@@ -417,15 +417,6 @@ class WorkerDispatcher(IndexingDispatcher):
                 await self._file_fences.release(partition=partition, file_id=file_id, holder_id=task_id)
 
         try:
-            # A replace keeps what the caller gave the previous version. Read
-            # once the fence is held: a metadata update that ended before is
-            # kept, and with FILE_FENCES=postgres none can start until the task
-            # settles. Without fences, one made meanwhile is still overwritten.
-            kept_metadata = (
-                metadata_kept_on_replace(await self._document_repo.get_file_metadata(file_id, partition))
-                if replace
-                else {}
-            )
             claimed_content = await self._claim_content(
                 partition=partition,
                 file_id=file_id,
@@ -510,6 +501,19 @@ class WorkerDispatcher(IndexingDispatcher):
                 file_id=file_id,
                 filename=task_details["metadata"].get("filename"),
                 user_id=task_details["user_id"],
+            )
+            # A replace keeps what the caller gave the previous version. Read
+            # only once the task is admitted, so no delete fits between the read
+            # and the write: one that ended before leaves no row, or the
+            # recreated one, to read; one that starts after sees the task and
+            # stops it before its catalog write. Under the fence too: a metadata
+            # update that ended before is kept, and with FILE_FENCES=postgres
+            # none can start until the task settles; without fences, one made
+            # meanwhile is still overwritten.
+            kept_metadata = (
+                metadata_kept_on_replace(await self._document_repo.get_file_metadata(file_id, partition))
+                if replace
+                else {}
             )
             # The request's keys win. The task's details above and the callback
             # keep only those: the callback echoes what the caller sent.

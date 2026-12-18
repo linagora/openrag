@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -4370,11 +4371,11 @@ def _replaced_file_repo() -> MagicMock:
     return repo
 
 
-async def _dispatch_replace(repo: MagicMock, metadata: dict[str, Any], *, replace: bool = True):
+async def _dispatch_replace(repo: MagicMock, metadata: dict[str, Any], *, replace: bool = True, tsm=None):
     from services.workers.dispatcher import WorkerDispatcher
 
     pool = _pool_with_ref(object())
-    tsm = _task_state_manager()
+    tsm = tsm or _task_state_manager()
     dispatcher = WorkerDispatcher(
         pool=pool,
         task_state_manager=tsm,
@@ -4448,3 +4449,148 @@ async def test_an_upload_does_not_read_the_catalog_for_metadata_to_keep() -> Non
     repo.get_file_metadata.assert_not_awaited()
     assert submitted["metadata"] == {"file_id": "file-1"}
     assert "callback_metadata" not in submitted
+
+
+@pytest.mark.asyncio
+async def test_a_replace_reads_the_metadata_it_keeps_only_once_admitted() -> None:
+    """Read before admission, the row could be deleted and its file_id reused unseen by the delete."""
+    repo = _replaced_file_repo()
+    tsm = _task_state_manager()
+    steps = MagicMock()
+    steps.attach_mock(tsm.set_queued_details_v2.remote, "admit")
+    steps.attach_mock(repo.get_file_metadata, "read")
+    steps.attach_mock(tsm.begin_worker_submission.remote, "submit")
+
+    await _dispatch_replace(repo, {"file_id": "file-1"}, tsm=tsm)
+
+    assert [name for name, _, _ in steps.mock_calls] == ["admit", "read", "submit"]
+
+
+@pytest.mark.asyncio
+async def test_a_replace_refused_at_admission_reads_nothing() -> None:
+    from services.workers.task_state import QUEUE_REFUSED_FILE_DELETING
+
+    repo = _replaced_file_repo()
+    tsm = _task_state_manager()
+    tsm.set_queued_details_v2.remote.return_value = _queue_refused(QUEUE_REFUSED_FILE_DELETING)
+
+    with pytest.raises(ConflictError) as caught:
+        await _dispatch_replace(repo, {"file_id": "file-1"}, tsm=tsm)
+
+    assert caught.value.code == "DOCUMENT_DELETE_IN_PROGRESS"
+    repo.get_file_metadata.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_replace_whose_read_fails_settles_its_admitted_task() -> None:
+    from core.models.catalog import DocumentStatus
+    from core.utils.exceptions import indexing_worker_may_be_running
+    from services.workers.dispatcher import WorkerDispatcher
+
+    repo = _document_repo()
+    repo.get_file_metadata = AsyncMock(side_effect=OSError("catalog down"))
+    tsm = _task_state_manager()
+    jobs = _JobRepoSpy()
+    pool = _pool_with_ref(object())
+    dispatcher = WorkerDispatcher(
+        pool=pool,
+        task_state_manager=tsm,
+        completion_tracker=_completion_tracker(),
+        vector_store=_vector_store(),
+        document_repo=repo,
+        workspace_repo=_workspace_repo(),
+        collection="default",
+        job_repo=jobs,
+    )
+
+    with pytest.raises(OSError, match="catalog down") as caught:
+        await dispatcher.dispatch_indexing(
+            path="/data/report.txt",
+            metadata={"file_id": "file-1", "content_sha256": "abc123"},
+            partition="tenant-a",
+            user={"id": 42},
+            workspace_ids=None,
+            replace=True,
+            task_id="task-1",
+        )
+
+    pool.submit.remote.assert_not_awaited()
+    # Nothing else settles the admitted task: the completion tracker never saw it.
+    assert tsm.set_failed_if_not_cancelled.remote.await_args.args[0] == "task-1"
+    assert [job.status for job in jobs.saved] == [DocumentStatus.QUEUED, DocumentStatus.FAILED]
+    repo.release_content_sha256_claim.assert_awaited_once_with(
+        file_id="file-1",
+        partition="tenant-a",
+        content_sha256="abc123",
+        claim_token="task:task-1",
+    )
+    # No worker can run: the router may discard the upload.
+    assert indexing_worker_may_be_running(caught.value) is False
+
+
+class _InProcessActor:
+    """A Ray actor class run in this process, behind a handle's ``method.remote(...)``."""
+
+    def __init__(self, instance: Any) -> None:
+        self.instance = instance
+        self._ray_actor_method_names = frozenset(
+            name for name in dir(type(instance)) if not name.startswith("_") and callable(getattr(instance, name))
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        method = getattr(self.instance, name)
+
+        async def remote(*args: Any, **kwargs: Any) -> Any:
+            result = method(*args, **kwargs)
+            return await result if inspect.isawaitable(result) else result
+
+        return MagicMock(remote=remote)
+
+
+@pytest.mark.asyncio
+async def test_a_replace_whose_file_is_deleted_once_admitted_never_reaches_the_catalog() -> None:
+    """Without Postgres fences, a delete stops the admitted replace before its worker runs.
+
+    The replace read the row before the delete removed it. Had it read before
+    admission, the delete would not have seen it, and its worker would have
+    written that row's metadata (``relationship_id`` among it) onto whatever file
+    took the ``file_id`` next.
+    """
+    from services.workers.dispatcher import WorkerDispatcher
+    from services.workers.task_state import TaskStateManager
+
+    manager = TaskStateManager.__ray_metadata__.modified_class()
+    repo = _replaced_file_repo()
+    stored = await repo.get_file_metadata("file-1", "tenant-a")
+    pool = _pool_with_ref(object())
+    dispatcher = WorkerDispatcher(
+        pool=pool,
+        task_state_manager=_InProcessActor(manager),
+        completion_tracker=_completion_tracker(),
+        vector_store=_vector_store(),
+        document_repo=repo,
+        workspace_repo=_workspace_repo(),
+        collection="default",
+        timeout=_DELETE_BUDGET,
+    )
+
+    async def read_then_delete(file_id: str, partition: str) -> dict[str, Any]:
+        await dispatcher.delete_file(file_id, partition)
+        return stored
+
+    repo.get_file_metadata = AsyncMock(side_effect=read_then_delete)
+
+    with _straight_to_final_check(), pytest.raises(RuntimeError, match="rejected before worker submission"):
+        await dispatcher.dispatch_indexing(
+            path="/data/report-v2.docx",
+            metadata={"file_id": "file-1", "filename": "report-v2.docx"},
+            partition="tenant-a",
+            user={"id": 42},
+            workspace_ids=None,
+            replace=True,
+            task_id="task-1",
+        )
+
+    repo.remove_file_from_partition.assert_awaited_once_with(file_id="file-1", partition="tenant-a")
+    pool.submit.remote.assert_not_awaited()
+    assert await manager.get_state("task-1") == "FAILED"

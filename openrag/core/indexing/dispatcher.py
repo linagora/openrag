@@ -57,10 +57,11 @@ class IndexingDispatcher(ABC):
 
         A ``replace`` indexes the previous version's metadata too
         (:func:`core.utils.consts.metadata_kept_on_replace`), under the keys of
-        ``metadata``. It is read once the file's fence is held, when there is one
-        (``FILE_FENCES=postgres``). The task's details
-        and the callback keep ``metadata`` alone: the callback echoes what the
-        caller sent.
+        ``metadata``. It is read once the task is admitted, so a delete of the
+        file either ends before the read or stops the task, and under the
+        file's fence when there is one (``FILE_FENCES=postgres``). The task's
+        details and the callback keep ``metadata`` alone: the callback echoes
+        what the caller sent.
         """
         ...
 
