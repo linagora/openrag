@@ -3365,6 +3365,7 @@ async def test_invalid_queue_holder_is_rejected_before_start(tmp_path, holder):
         ("not-written", [True, False]),
         ("refused", [True, False]),
         ("not-started", [True, False]),
+        ("embedder-changed", [True, False]),
         # Failed for another reason (a connection lost on release, after the commit): unknown, not "nothing written".
         ("failed", [True, None]),
         ("still-going", [True, None]),
@@ -3379,7 +3380,11 @@ async def test_a_stop_during_the_catalog_write_lets_it_finish_and_tells_its_outc
     is unknown (still going, or failed in a way that can follow the commit) says so: removing the chunks could
     remove the file's."""
     import services.workers.indexer_actor as indexer_actor
-    from core.utils.exceptions import CatalogWriteNotStartedError, FileFenceLostError
+    from core.utils.exceptions import (
+        CatalogWriteNotStartedError,
+        EmbedderChangedDuringIndexingError,
+        FileFenceLostError,
+    )
 
     monkeypatch.setattr(indexer_actor, "CATALOG_WRITE_WAIT_SECONDS", 0.2 if outcome != "still-going" else 0.05)
     docs = FakeDocumentRepo()
@@ -3390,6 +3395,8 @@ async def test_a_stop_during_the_catalog_write_lets_it_finish_and_tells_its_outc
         await release.wait()
         if outcome == "refused":
             raise FileFenceLostError("f1", "p")
+        if outcome == "embedder-changed":
+            raise EmbedderChangedDuringIndexingError("Embedder changed")
         if outcome == "not-started":
             raise CatalogWriteNotStartedError("The catalog could not be reached to begin the write.")
         if outcome == "failed":

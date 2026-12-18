@@ -1126,6 +1126,8 @@ async def test_a_drain_abandons_a_stopped_run_whose_database_call_never_returns(
 
     await asyncio.wait_for(worker._drain(), timeout=2)
 
+    await asyncio.sleep(0)  # Deliver the second cancellation to the stalled unwind.
+    assert run.task.cancelled()
     assert run.stopped_by == "shutdown"
 
 
@@ -1724,3 +1726,28 @@ async def test_an_upload_another_unfinished_job_uses_is_left_to_that_job(shared,
 
     assert jobs.upload_releases == [{"job_id": "job-1", "object_key": "k"}]
     assert runtime.settled == settled
+
+
+@pytest.mark.asyncio
+async def test_time_spent_finishing_reports_counts_towards_the_write_deadline(monkeypatch):
+    from types import SimpleNamespace
+
+    import services.workers.indexing_worker as module
+
+    worker = _queue_worker(shutdown_grace_seconds=1, vector_write_timeout=73)
+    run = _register(worker, _run_of())
+    run.reporting = True
+    run.task = asyncio.create_task(asyncio.sleep(0))
+    clock = iter([100, 120])
+    waits = []
+
+    async def wait(tasks, *, timeout):
+        waits.append(timeout)
+        return (set(), set(tasks)) if len(waits) == 1 else (set(tasks), set())
+
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    monkeypatch.setattr(module, "asyncio", SimpleNamespace(wait=wait))
+    await worker._drain()
+    await run.task
+
+    assert waits == [1, module.FINISH_TIMEOUT_SECONDS, 53 + module.DRAIN_ABANDON_TIMEOUT_SECONDS]

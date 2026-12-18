@@ -305,3 +305,25 @@ def test_the_exit_watchdog_exits_a_process_still_alive_after_its_deadline_watchd
 
     assert fired.wait(5)
     assert exited == [0]
+
+
+@pytest.mark.asyncio
+async def test_worker_drain_uses_the_configured_vector_write_timeout(monkeypatch):
+    from core.config.infrastructure import VectorDBConfig
+    from core.config.root import Settings
+
+    settings = Settings(vectordb=VectorDBConfig(collection_name="c", timeout=73))
+    monkeypatch.setattr(indexing_worker, "load_config", lambda: settings)
+    monkeypatch.setattr(indexing_worker, "check_settings", lambda _: None)
+    monkeypatch.setattr(indexing_worker, "MilvusVectorStore", MagicMock())
+    container = MagicMock(initialize_indexing_worker=AsyncMock(), shutdown=AsyncMock())
+    monkeypatch.setattr(indexing_worker, "ServiceContainer", lambda *args, **kwargs: container)
+    monkeypatch.setattr(indexing_worker, "create_indexing_runtime", MagicMock())
+    worker = MagicMock()
+    worker.return_value.run = AsyncMock()
+    monkeypatch.setattr(indexing_worker, "QueueWorker", worker)
+    monkeypatch.setattr(asyncio.get_running_loop(), "add_signal_handler", MagicMock())
+
+    await indexing_worker.main(["--lane", "cpu"])
+
+    assert worker.call_args.kwargs["vector_write_timeout"] == 73
