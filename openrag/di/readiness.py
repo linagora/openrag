@@ -8,6 +8,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, cast
 
 import ray
+from core.config.indexing_backend import uses_ray
 from core.config.model_endpoints import ModelEndpointType
 from core.observability.monitoring import MODEL_ENDPOINT_READINESS_METRICS
 from services.orchestrators.readiness_service import ReadinessService
@@ -69,8 +70,13 @@ def create_readiness_service(container: ServiceContainer) -> ReadinessService:
     checks = {
         "postgres": cast(PostgresStore, container.catalog_store).check_health,
         "milvus": cast(MilvusVectorStore, container.vector_store).check_health,
-        "ray": _check_ray,
     }
+    if uses_ray(settings):
+        checks["ray"] = _check_ray
+    else:
+        # No task-state actor with the queue backend: indexing depends on the
+        # jobs table being readable instead (#1600).
+        checks["queue"] = container.job_repo.check_queue_readable
     summary_model_kinds: list[ModelEndpointType] = ["embedder", "llm"]
     default_model_kinds: list[ModelEndpointType] = ["embedder", "llm", "vlm"]
     if settings.reranker.enabled:

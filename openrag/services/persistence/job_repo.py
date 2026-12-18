@@ -2730,6 +2730,10 @@ class PgJobRepository(JobRepository):
                 actor_rows[row["id"]] = (row["status"], row["partition"])
         return sum(partition_counts.values()), partition_counts, actor_rows
 
+    async def check_queue_readable(self) -> None:
+        # Through the queue's partial index: cheap however many jobs there are.
+        await self.pool.fetchval("SELECT 1 FROM jobs WHERE lane IS NOT NULL AND status = 'QUEUED' LIMIT 1")
+
     async def count_jobs(self) -> dict[str, int]:
         rows = await self.pool.fetch("SELECT status, COUNT(*)::int AS count FROM jobs GROUP BY status")
         return {row["status"]: int(row["count"]) for row in rows}
