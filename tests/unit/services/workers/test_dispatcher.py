@@ -3181,6 +3181,86 @@ def _dispatcher_with_job_repo(tsm, job_repo):
     )
 
 
+class _QueueCancelJobs:
+    """A job repository holding one job, answering ``cancel_job`` with a canned outcome."""
+
+    def __init__(self, job, outcome="requested", read_error: Exception | None = None) -> None:
+        self._job, self._outcome, self._read_error = job, outcome, read_error
+        self.cancelled: list[str] = []
+
+    async def get_job(self, job_id):
+        if self._read_error is not None:
+            raise self._read_error
+        return self._job
+
+    async def cancel_job(self, job_id):
+        self.cancelled.append(job_id)
+        return self._outcome
+
+
+def _queue_job(lane="cpu"):
+    from core.models.catalog import DocumentStatus, IndexationJob
+
+    return IndexationJob(id="task-1", status=DocumentStatus.QUEUED, partition="tenant-a", lane=lane)
+
+
+def _tsm_without_ref():
+    tsm = _task_state_manager()
+    tsm.get_object_ref.remote = AsyncMock(return_value=None)
+    return tsm
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["cancelled", "requested"])
+async def test_cancel_task_cancels_a_queue_job_that_has_no_ray_ref(outcome) -> None:
+    """The default Ray path still serves a job left in the queue after a rollback: with no ref, the repository's
+    ``cancel_job`` is what cancels it (returning False here would leave it running)."""
+    jobs = _QueueCancelJobs(_queue_job(), outcome)
+
+    assert await _dispatcher_with_job_repo(_tsm_without_ref(), jobs).cancel_task("task-1") is True
+    assert jobs.cancelled == ["task-1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["already_terminal", "unknown"])
+async def test_cancel_task_reports_nothing_cancelled_for_a_settled_queue_job(outcome) -> None:
+    jobs = _QueueCancelJobs(_queue_job(), outcome)
+
+    assert await _dispatcher_with_job_repo(_tsm_without_ref(), jobs).cancel_task("task-1") is False
+
+
+@pytest.mark.asyncio
+async def test_cancel_task_refuses_to_cancel_a_committed_queue_job() -> None:
+    from core.utils.exceptions import ConflictError
+
+    jobs = _QueueCancelJobs(_queue_job(), "committed")
+
+    with pytest.raises(ConflictError) as raised:
+        await _dispatcher_with_job_repo(_tsm_without_ref(), jobs).cancel_task("task-1")
+    assert raised.value.code == "INDEXING_ALREADY_COMMITTED"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("job", [None, _queue_job(lane=None)])
+async def test_cancel_task_leaves_a_ray_or_unknown_job_with_no_ref_alone(job) -> None:
+    """No ref and no queue lane: nothing here to cancel, and ``cancel_job`` must not be called."""
+    jobs = _QueueCancelJobs(job)
+
+    assert await _dispatcher_with_job_repo(_tsm_without_ref(), jobs).cancel_task("task-1") is False
+    assert jobs.cancelled == []
+
+
+@pytest.mark.asyncio
+async def test_cancel_task_asks_for_a_retry_when_the_queue_cannot_be_read() -> None:
+    from core.utils.exceptions import ServiceUnavailableError
+
+    jobs = _QueueCancelJobs(None, read_error=RuntimeError("postgres down"))
+
+    with pytest.raises(ServiceUnavailableError) as raised:
+        await _dispatcher_with_job_repo(_tsm_without_ref(), jobs).cancel_task("task-1")
+    assert raised.value.code == "INDEXING_QUEUE_UNAVAILABLE"
+
+
 @pytest.mark.asyncio
 async def test_task_state_falls_back_to_the_durable_job() -> None:
     from core.models.catalog import DocumentStatus, IndexationJob

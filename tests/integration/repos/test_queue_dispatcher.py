@@ -548,6 +548,106 @@ async def test_abandoned_claim_waits_for_grace_and_inflight_enqueue(queue, postg
     assert await pool.fetchval("SELECT claim_token FROM file_content_claims") == "job:one"
 
 
+async def test_admission_holds_the_enqueue_lock_until_it_ends(postgres_store):
+    """The claim commits in its own transaction before the enqueue. The admission's session lock is what stops
+    another upload's recovery from deleting that claim meanwhile (#1647 review)."""
+    from services.persistence.queue_locks import try_lock_enqueue_on
+
+    pool = postgres_store.pool
+    async with postgres_store.job_repo.queue_admission("locked"):
+        async with pool.acquire() as other, other.transaction():
+            assert not await try_lock_enqueue_on(other, "locked")
+    async with pool.acquire() as other, other.transaction():
+        assert await try_lock_enqueue_on(other, "locked")
+
+
+async def test_a_claim_in_flight_survives_another_uploads_recovery(queue, postgres_store):
+    """The same, end to end: with an admission open for ``job:lost`` the claim is past the grace window, and a
+    second upload of the same content must not take it over (it would double-admit the content)."""
+    pool = postgres_store.pool
+    await pool.execute("""INSERT INTO file_content_claims (partition_name, content_sha256, file_id, claim_token)
+                          VALUES ('dispatch','inflight','lost','job:lost')""")
+    await pool.execute("UPDATE file_content_claims SET expires_at = now() + interval '23 hours' WHERE file_id = 'lost'")
+    async with postgres_store.job_repo.queue_admission("lost"):
+        with pytest.raises(ConflictError):
+            await asyncio.wait_for(submit(queue, task="other", file="other", digest="inflight"), 3)
+    assert await pool.fetchval("SELECT claim_token FROM file_content_claims WHERE content_sha256 = 'inflight'") == (
+        "job:lost"
+    )
+    await pool.execute("DELETE FROM file_content_claims WHERE content_sha256 = 'inflight'")
+
+
+async def test_fenced_copy_waits_for_the_catalog_writer(queue, postgres_store):
+    """A fenced copy's insert has no visible row to lock yet: the read has to wait on the fence row the writer
+    holds, or it reports the copy as not committed and the vectors it wrote are removed (#1647 review)."""
+    from core.models.catalog import FileFenceKind
+
+    dispatcher, _, _ = queue
+    pool = postgres_store.pool
+    await postgres_store.file_fence_repo.acquire(
+        partition=PARTITION, file_id="fenced-copy", kind=FileFenceKind.INDEX, holder_id="writer", ttl_seconds=60
+    )
+    try:
+        async with pool.acquire() as writer, writer.transaction():
+            await writer.execute(
+                "SELECT 1 FROM file_fences WHERE partition_name = $1 AND file_id = 'fenced-copy' FOR UPDATE", PARTITION
+            )
+            indexed_at = await writer.fetchval(
+                "INSERT INTO files (partition_name, file_id) VALUES ($1, 'fenced-copy') RETURNING indexed_at",
+                PARTITION,
+            )
+            recovery = asyncio.create_task(
+                dispatcher._copy_committed("fenced-copy", PARTITION, indexed_at, fenced=True)
+            )
+            async with asyncio.timeout(3):
+                while not await pool.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+                    writer.get_server_pid(),
+                ):
+                    assert not recovery.done(), "the fenced read did not wait for the writer"
+                    await asyncio.sleep(0.01)
+        assert await asyncio.wait_for(recovery, 3)
+    finally:
+        await pool.execute("DELETE FROM files WHERE file_id = 'fenced-copy'")
+        await pool.execute("DELETE FROM file_fences WHERE file_id = 'fenced-copy'")
+
+
+async def test_enqueue_refuses_content_whose_claim_is_not_held(postgres_store):
+    """The admission claims the digest before the enqueue, but the enqueue re-checks under its own locks: a job
+    whose digest has no claim of its own (or a predecessor's it can inherit) must not be admitted."""
+    from core.models.catalog import IndexationJob
+
+    await postgres_store.partition_repo.create_partition(PARTITION)
+    user = await _create_user(postgres_store, file_quota=5)
+    job = IndexationJob(
+        id="unclaimed",
+        partition=PARTITION,
+        file_id="unclaimed",
+        user_id=user,
+        lane="gpu-marker",
+        object_key="uploads/unclaimed",
+        payload={"metadata": {"content_sha256": "no-claim"}},
+    )
+
+    with pytest.raises(ConflictError) as raised:
+        await postgres_store.job_repo.enqueue(job, default_quota=5)
+    assert raised.value.code == "DOCUMENT_CONTENT_EXISTS"
+    assert await postgres_store.pool.fetchval("SELECT count(*) FROM jobs WHERE id = 'unclaimed'") == 0
+
+
+async def test_a_retry_reuses_the_claim_its_first_attempt_committed(queue, postgres_store):
+    """The first attempt committed its claim and died before the enqueue. Its retry carries the same job id, so
+    the claim is its own: it must be admitted, not refused as a duplicate of itself."""
+    pool = postgres_store.pool
+    await pool.execute("""INSERT INTO file_content_claims (partition_name, content_sha256, file_id, claim_token)
+                          VALUES ('dispatch','retry','retried','job:retried')""")
+
+    assert await submit(queue, task="retried", file="retried", digest="retry") == "retried"
+    assert await pool.fetchval("SELECT claim_token FROM file_content_claims WHERE content_sha256 = 'retry'") == (
+        "job:retried"
+    )
+
+
 async def test_delete_keeps_the_fence_when_the_drain_read_fails(queue, postgres_store, monkeypatch):
     """A failed `has_running_file_job` means settlement is unconfirmed: the DELETE fence must be left in place
     (as the drain timeout leaves it), not released while a worker's vector batch can still apply (#1647 review)."""
