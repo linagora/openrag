@@ -181,10 +181,10 @@ class QueueDispatcher(FileOperations):
             file_id=file_id,
             holder_id=holder,
             holder_kind=FileFenceKind.DELETE,
-            work=lambda: self._drain_and_delete(partition, file_id),
+            work=lambda: self._drain_and_delete(partition, file_id, holder),
         )
 
-    async def _drain_and_delete(self, partition: str, file_id: str) -> None:
+    async def _drain_and_delete(self, partition: str, file_id: str, holder: str) -> None:
         # Cancellation prevents a catalog commit but cannot recall a vector
         # batch already sent. Keep renewing the delete fence until settlement.
         try:
@@ -204,6 +204,10 @@ class QueueDispatcher(FileOperations):
             raise FileFenceUnavailableError(
                 file_id, partition, message="Indexing is still stopping. Please retry deletion."
             ) from exc
+        # A long drain can outlive the lease checked before we started waiting.
+        # Confirm ownership again before touching the successor's storage.
+        if not await self._file_fences.renew(partition=partition, file_id=file_id, holder_id=holder):
+            raise FileFenceUnavailableError(file_id, partition)
         await self._delete_storage(file_id=file_id, partition=partition)
 
     async def cancel_task(self, task_id: str) -> bool:

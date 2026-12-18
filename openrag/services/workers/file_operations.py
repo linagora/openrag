@@ -186,7 +186,7 @@ class FileOperations(IndexingDispatcher):
                         current = await self._document_repo.get_file_metadata(file_id, partition, wait_for_writer=True)
                 except Exception as read_error:
                     raise error from read_error
-                if current != catalog_metadata:
+                if current == target_catalog_metadata or current != catalog_metadata:
                     raise
             try:
                 await self._upsert_entities(rows, protected_metadata=catalog_metadata)
@@ -521,7 +521,7 @@ class FileOperations(IndexingDispatcher):
                 if fenced:
                     row = await self._document_repo.get_file_metadata(file_id, partition, wait_for_writer=True)
                 else:
-                    row = await self._document_repo.get_file_metadata(file_id, partition)
+                    row = await self._document_repo.get_file_metadata(file_id, partition, wait_for_insert=True)
         except Exception as exc:  # noqa: BLE001 - kept vectors are the recoverable side
             logger.warning(
                 "Could not tell whether a failed copy committed; keeping its vectors",

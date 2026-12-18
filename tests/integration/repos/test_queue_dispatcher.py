@@ -517,13 +517,16 @@ async def test_lost_claim_rolls_back_replacement_and_preserves_original(queue, p
     assert fence.holder_id == "one"
 
 
-async def test_active_jobs_are_never_truncated_by_history_limit(queue, postgres_store):
+@pytest.mark.parametrize("with_actor", [False, True])
+async def test_active_jobs_are_never_truncated_by_history_limit(queue, postgres_store, with_actor, monkeypatch):
     await postgres_store.pool.execute("""
         INSERT INTO jobs (id, partition, status, lane, file_id)
         SELECT i::text, 'dispatch', CASE WHEN i <= 501 THEN 'QUEUED' ELSE 'FAILED' END,
                'gpu-marker', i::text FROM generate_series(1, 1002) i
     """)
-    service = JobService(None, job_repo=postgres_store.job_repo)
+    service = JobService(object() if with_actor else None, job_repo=postgres_store.job_repo)
+    if with_actor:
+        monkeypatch.setattr(service, "_call", AsyncMock(return_value={}))
     for status, expected in [("active", 501), ("queued", 501), (None, 1001), ("failed", 500)]:
         assert len(await service.list_tasks(is_admin=True, user_id=None, task_status=status)) == expected
 
@@ -600,6 +603,25 @@ async def test_delete_raises_when_a_metadata_update_took_the_fence(queue, postgr
     with pytest.raises(FileFenceUnavailableError):
         await dispatcher.delete_file("fence-taken", PARTITION)
     vectors.delete_by_filter.assert_not_awaited()
+
+
+async def test_delete_losing_ownership_during_drain_leaves_storage_alone(queue, postgres_store, monkeypatch):
+    from core.utils.exceptions import FileFenceUnavailableError
+
+    dispatcher, _, vectors = queue
+
+    async def hand_over(partition, file_id):
+        await postgres_store.pool.execute("UPDATE file_fences SET expires_at = now() - interval '1 second'")
+        await postgres_store.file_fence_repo.acquire(
+            partition=partition, file_id=file_id, kind=FileFenceKind.METADATA, holder_id="successor", ttl_seconds=60
+        )
+        return False
+
+    monkeypatch.setattr(postgres_store.job_repo, "has_running_file_job", hand_over)
+    with pytest.raises(FileFenceUnavailableError):
+        await dispatcher.delete_file("file", PARTITION)
+    vectors.delete_by_filter.assert_not_awaited()
+    assert (await postgres_store.file_fence_repo.get_live(partition=PARTITION, file_id="file")).holder_id == "successor"
 
 
 async def test_delete_raises_when_own_fence_expired(queue, postgres_store, monkeypatch):
@@ -716,6 +738,42 @@ async def test_catalog_failure_only_restores_uncommitted_metadata(queue, postgre
     expected = "new" if commit else "old"
     assert vectors.upsert_entities.await_args.args[0][0]["title"] == expected
     assert (await repo.get_file_metadata("file", PARTITION))["title"] == expected
+
+
+async def test_lost_reply_keeps_repaired_chunks_when_catalog_already_matches(queue, postgres_store, monkeypatch):
+    dispatcher, _, vectors = queue
+    repo = postgres_store.document_repo
+    await repo.add_file_to_partition("file", PARTITION, file_metadata={"title": "current"})
+    vectors.query_chunks_by_filter.return_value = [{"file_id": "file", "title": "stale"}]
+    update = repo.update_file_metadata_in_db
+
+    async def lose_reply(*args):
+        await update(*args)
+        raise ConnectionError("lost reply")
+
+    monkeypatch.setattr(repo, "update_file_metadata_in_db", lose_reply)
+    with pytest.raises(ConnectionError, match="lost reply"):
+        await dispatcher.update_file_metadata("file", {"title": "current"}, PARTITION, None)
+    vectors.upsert_entities.assert_awaited_once()
+    assert vectors.upsert_entities.await_args.args[0][0]["title"] == "current"
+
+
+async def test_unfenced_copy_waits_for_an_unconfirmed_insert(queue, postgres_store):
+    dispatcher, _, _ = queue
+    pool = postgres_store.pool
+    async with pool.acquire() as writer, writer.transaction():
+        indexed_at = await writer.fetchval(
+            "INSERT INTO files (partition_name, file_id) VALUES ($1, 'copy') RETURNING indexed_at", PARTITION
+        )
+        recovery = asyncio.create_task(dispatcher._copy_committed("copy", PARTITION, indexed_at, fenced=False))
+        async with asyncio.timeout(3):
+            while not await pool.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+                writer.get_server_pid(),
+            ):
+                assert not recovery.done()
+                await asyncio.sleep(0.01)
+    assert await asyncio.wait_for(recovery, 3)
 
 
 async def test_copy_detects_reverted_edit_during_vector_read(queue, postgres_store):

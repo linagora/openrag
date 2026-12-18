@@ -4242,7 +4242,8 @@ async def test_a_copy_cancelled_by_an_anyio_scope_still_removes_what_it_wrote(me
     source_key = await _source_row(memory_object_store, document_repo)
     source_row = document_repo.get_file_metadata.return_value
 
-    async def read_row(file_id: str, _partition: str) -> dict | None:
+    async def read_row(file_id: str, _partition: str, *, wait_for_insert: bool = False) -> dict | None:
+        assert wait_for_insert == (file_id == "copy-1")
         await asyncio.sleep(0)
         return None if file_id == "copy-1" else source_row
 
@@ -4286,7 +4287,8 @@ async def test_a_copy_whose_row_is_in_despite_the_error_keeps_its_object_and_chu
         committed.update(row)
         raise lost
 
-    async def read_row(file_id: str, _partition: str) -> dict | None:
+    async def read_row(file_id: str, _partition: str, *, wait_for_insert: bool = False) -> dict | None:
+        assert wait_for_insert == (file_id == "copy-1")
         if file_id == "copy-1":
             return {"file_id": "copy-1", "indexed_at": committed["indexed_at"].isoformat()} if committed else None
         return source_row

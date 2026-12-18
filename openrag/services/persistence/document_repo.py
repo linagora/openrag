@@ -578,10 +578,16 @@ class PgDocumentRepository(DocumentRepository):
         )
 
     async def get_file_metadata(
-        self, file_id: str, partition: str, *, wait_for_writer: bool = False
+        self, file_id: str, partition: str, *, wait_for_writer: bool = False, wait_for_insert: bool = False
     ) -> dict[str, Any] | None:
         sql = "SELECT file_metadata, partition_name, indexed_at FROM files WHERE file_id = $1 AND partition_name = $2"
-        if wait_for_writer:
+        if wait_for_insert:
+            # An unfenced insert holds a foreign-key lock on the partition until
+            # commit. Wait for it before taking a fresh snapshot of the file.
+            async with self.pool.acquire() as conn, conn.transaction(isolation="read_committed"):
+                await conn.execute("SELECT id FROM partitions WHERE partition = $1 FOR UPDATE", partition)
+                row = await conn.fetchrow(sql, file_id, partition)
+        elif wait_for_writer:
             async with self.pool.acquire() as conn, conn.transaction(isolation="read_committed"):
                 await conn.execute("SELECT id FROM partitions WHERE partition = $1 FOR KEY SHARE", partition)
                 # A pending insert has no visible file row to lock yet. The
