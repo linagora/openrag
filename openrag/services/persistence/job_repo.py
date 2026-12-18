@@ -1886,6 +1886,13 @@ class PgJobRepository(JobRepository):
             file_id,
         )
 
+    async def count_unfinished_partition_jobs(self, partition: str) -> int:
+        return await self.pool.fetchval(
+            """SELECT count(*) FROM jobs
+                WHERE partition = $1 AND lane IS NOT NULL AND status IN ('QUEUED', 'SERIALIZING')""",
+            partition,
+        )
+
     async def cancel_file_jobs(
         self,
         partition: str,
