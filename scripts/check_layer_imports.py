@@ -24,6 +24,13 @@ Two third-party rules apply inside openrag/ as well:
     langgraph.pregel.remote,
     langchain_openai        -> nowhere in openrag/
 
+Ray is confined to the modules listed in RAY_MODULES (#1602): only they may
+import ray. A listed module that no longer imports Ray fails the guard too, so
+the list stays exact; a unit test pins it, so every change to it is seen in
+review. The guard sees import statements, not calls: a module
+that reaches Ray through an actor handle (``.remote()``) without importing it
+is the no-Ray acceptance test's to catch (#1602).
+
 LangGraph only wires the chat workflows; the nodes call OpenRag's own LLM
 port with OpenAI-style message dicts, never LangChain's model layer.
 langgraph-sdk, the LangGraph Platform client, is loaded with langgraph
@@ -71,9 +78,50 @@ CONFINED_SERVICES: dict[str, tuple[str, ...]] = {
 }
 
 
-#: Third-party modules importable only under these openrag/ sub-paths.
+#: The modules that may import ``ray`` (#1602), grouped by what they are. The
+#: list is exact: a module that stops importing Ray leaves it (the guard fails
+#: while it is listed), and a new module that imports Ray is added in review,
+#: with its reason. tests/unit/test_layer_imports.py pins it, so every change
+#: to it changes the test too; keeping it shrinking is review's. Importing Ray
+#: is not starting it: whether a process on ``INDEXING_BACKEND=queue`` calls
+#: Ray is the no-Ray acceptance test's to show (#1602).
+RAY_MODULES: tuple[str, ...] = (
+    # Ray's startup, which the backend switch gates (#1631).
+    "api/main.py",  # the API's Ray startup and the Ray Serve launcher
+    "api/mcp/server.py",  # the MCP server's Ray startup
+    # Readiness and the admin actor routes, which reach Ray with either backend until #1600.
+    "di/readiness.py",  # looks up the TaskStateManager
+    "di/workers.py",  # the admin actor routes (api/routers/admin/cluster.py); its worker bootstrap imports no Ray
+    # Metrics, imported with either backend by the modules that record them. The
+    # four below record through Prometheus or Ray, whichever runs.
+    "core/observability/ray_metrics.py",  # the ingestion pipeline's, imported by its modules at load
+    "core/observability/_dual_backend.py",
+    "core/observability/file_fence_metrics.py",
+    "core/observability/inference_metrics.py",
+    "core/observability/object_store_metrics.py",
+    # The Ray backend: its actors, their clients and its bootstrap. Each note
+    # names what loads the module from outside this list, or from a listed
+    # module that is itself loaded with either backend.
+    "services/inference/distributed_semaphore.py",  # by services/inference/__init__.py and runtime.py; the ConcurrencyLimiter port replaces it (#1588)
+    "services/workers/indexer_pool.py",  # by di/indexing_runtime.py when the queue worker builds IndexingRuntime, which it holds
+    "services/workers/stage_progress_manager.py",  # by indexer_pool.py
+    "services/workers/ray_utils.py",  # by di/readiness.py, and services/orchestrators/job_service.py in a function
+    "services/workers/task_cancellation.py",  # by the partition service and the embedder swap service
+    "services/workers/task_state.py",  # by task_cancellation.py
+    "services/workers/bootstrap.py",  # by di/container.py's partition, embedder swap and job services, in functions (#1599)
+    "services/workers/dispatcher.py",  # by di/container.py's indexing service, in a function (#1599)
+    "services/workers/parsers/docling_workers.py",  # by parser_dispatcher.py's Docling builder, before it checks pdf_engines
+    "services/workers/parsers/marker_workers.py",  # by parser_dispatcher.py's Marker builder, before it checks pdf_engines
+    "services/workers/parsers/whisper_workers.py",  # by parser_dispatcher.py's local Whisper builder
+    "services/workers/task_completion.py",  # by bootstrap.py
+    "services/workers/retire_indexer_generation.py",  # an operator script that retires a Ray actor generation
+)
+
+#: Third-party modules importable only under these openrag/ sub-paths: a
+#: directory, or a single .py file.
 CONFINED_THIRD_PARTY: dict[str, tuple[str, ...]] = {
     "langgraph": ("services/chat/graphs",),
+    "ray": RAY_MODULES,
 }
 
 #: Third-party modules a layer must not import.
@@ -91,6 +139,43 @@ UNUSED_THIRD_PARTY: tuple[str, ...] = ("langgraph_sdk", "langgraph.pregel.remote
 
 def _is_module_or_submodule(module: str, prefix: str) -> bool:
     return module == prefix or module.startswith(prefix + ".")
+
+
+def _within(path: str, sub_path: str) -> bool:
+    """Whether *path* (relative to openrag/) is the file *sub_path* or under the directory *sub_path*."""
+    if sub_path.endswith(".py"):
+        return path == sub_path
+    return path.startswith(sub_path + "/")
+
+
+def _place(sub_path: str) -> str:
+    return f"openrag/{sub_path}" if sub_path.endswith(".py") else f"openrag/{sub_path}/"
+
+
+def stale_confinements() -> list[str]:
+    """Files CONFINED_THIRD_PARTY lists for a module that no longer import it, or no longer exist.
+
+    A stale entry would let that module import it again unnoticed: the lists stay exact.
+    """
+    stale: list[str] = []
+    for prefix, allowed in CONFINED_THIRD_PARTY.items():
+        for sub_path in allowed:
+            if not sub_path.endswith(".py"):
+                continue
+            path = OPENRAG / sub_path
+            if not path.is_file():
+                stale.append(f"{_place(sub_path)}  listed for {prefix} but missing: remove it from the list")
+                continue
+            try:
+                tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            except SyntaxError:
+                # check_file reports it, with the line.
+                continue
+            if not any(_is_module_or_submodule(dotted, prefix) for _, dotted in iter_absolute_imports(tree)):
+                stale.append(
+                    f"{_place(sub_path)}  listed for {prefix} but no longer imports it: remove it from the list"
+                )
+    return stale
 
 
 def layer_of(module: str) -> str | None:
@@ -155,12 +240,14 @@ def check_third_party(path: Path, tree: ast.AST) -> list[str]:
     seen: set[tuple[int, str]] = set()
     for lineno, dotted in iter_absolute_imports(tree):
         for prefix, allowed in CONFINED_THIRD_PARTY.items():
-            if _is_module_or_submodule(dotted, prefix) and not any(
-                within.startswith(sub_path + "/") for sub_path in allowed
-            ):
+            if _is_module_or_submodule(dotted, prefix) and not any(_within(within, sub_path) for sub_path in allowed):
                 if (lineno, prefix) not in seen:
                     seen.add((lineno, prefix))
-                    places = ", ".join(f"openrag/{sub_path}/" for sub_path in allowed)
+                    places = (
+                        ", ".join(_place(sub_path) for sub_path in allowed)
+                        if len(allowed) <= 3
+                        else f"the {len(allowed)} modules listed for it in scripts/check_layer_imports.py"
+                    )
                     violations.append(f"{rel}:{lineno}  {prefix} is only allowed in {places}  ({dotted})")
         for prefix in BANNED_THIRD_PARTY.get(src_layer, ()):
             if _is_module_or_submodule(dotted, prefix) and (lineno, prefix) not in seen:
@@ -242,6 +329,7 @@ def main() -> int:
     for root in (OPENRAG, REPO_ROOT / "tests", REPO_ROOT / "scripts"):
         for path in sorted(root.rglob("*.py")):
             all_violations.extend(check_file(path))
+    all_violations.extend(stale_confinements())
 
     if all_violations:
         print("layer import violations:")
