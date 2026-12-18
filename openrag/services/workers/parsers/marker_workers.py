@@ -606,14 +606,17 @@ class MarkerLoader(BasePooledParser):
         async with document.as_temporary_file() as path:
             markdown, images = await self._dispatch(document.pooled_file(path), extract_images=document.extract_images)
 
+        # Only a budget can drop an image: with no limit, or no images extracted,
+        # a ref-shaped text in the document stays as it is.
+        limit_mb = self.config.loader.marker_max_image_mb_per_document
+        budgeted = document.extract_images and limit_mb > 0
         # Splitting the markdown of a long PDF runs off the loop, which also
         # renews the leases of every other file on this worker.
-        pages, image_blocks, dropped = await asyncio.to_thread(self._postprocess, markdown, images)
+        pages, image_blocks, dropped = await asyncio.to_thread(self._postprocess, markdown, images, budgeted=budgeted)
         text_blocks = [TextBlock(text=text, page_number=page) for page, text in pages]
 
         degraded_stages = {}
         if dropped:
-            limit_mb = self.config.loader.marker_max_image_mb_per_document
             degraded_stages["caption"] = (
                 f"{dropped} image(s) not captioned: over MARKER_MAX_IMAGE_MB_PER_DOCUMENT={limit_mb} MiB"
             )
@@ -628,9 +631,13 @@ class MarkerLoader(BasePooledParser):
 
     # ----- helpers -----
 
-    def _postprocess(self, markdown: str, images: dict) -> tuple[list[tuple[int, str]], list[ImageBlock], int]:
+    def _postprocess(
+        self, markdown: str, images: dict, *, budgeted: bool
+    ) -> tuple[list[tuple[int, str]], list[ImageBlock], int]:
         """The pages, the image blocks, and how many images the conversion dropped."""
-        markdown, dropped = self._drop_missing_image_refs(markdown, images)
+        dropped = 0
+        if budgeted:
+            markdown, dropped = self._drop_missing_image_refs(markdown, images)
         return self._split_pages(markdown), self._build_image_blocks(images), dropped
 
     async def _convert_pdf(self, file_path: PooledFile | str, *, extract_images: bool = True):

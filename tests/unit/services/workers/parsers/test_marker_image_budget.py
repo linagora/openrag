@@ -185,9 +185,9 @@ async def test_the_pool_budgets_a_pdf_of_one_range(monkeypatch):
 # ----- the loader -----
 
 
-def _loader(converted: tuple[str, dict]):
+def _loader(converted: tuple[str, dict], max_image_mb: int = 1):
     loader = marker_workers.MarkerLoader.__new__(marker_workers.MarkerLoader)
-    loader.config = SimpleNamespace(loader=SimpleNamespace(marker_max_image_mb_per_document=1))
+    loader.config = SimpleNamespace(loader=SimpleNamespace(marker_max_image_mb_per_document=max_image_mb))
 
     async def dispatch(path, *, extract_images=True):
         return converted
@@ -229,6 +229,18 @@ def test_a_ref_ends_where_marker_s_key_grammar_ends():
 
     assert [match.group(1) for match in marker_workers._MARKER_IMAGE_REF_RE.finditer(f"{unclosed}![]({key})")] == [key]
     assert marker_workers._MARKER_IMAGE_REF_RE.search("![](_page_0_" * 50_000) is None
+
+
+@pytest.mark.parametrize(("max_image_mb", "extract_images"), [(0, True), (1, False)])
+async def test_the_loader_keeps_ref_shaped_text_when_no_budget_can_drop_an_image(max_image_mb, extract_images):
+    text = "see ![](_page_0_Picture_0.jpeg) in the code"
+    document = _document()
+    document.extract_images = extract_images
+
+    parsed = await _loader((f"[PAGE_SEP]{text}{{1}}[PAGE_SEP]", {}), max_image_mb).parse(document)
+
+    assert parsed.text_blocks[0].text == text
+    assert parsed.degraded_stages == {}
 
 
 async def test_parse_records_the_parsers_caption_degradation_on_the_row():
