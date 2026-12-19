@@ -480,6 +480,13 @@ jobs:
           uv run pytest tests/integration/repos/test_workspace_repo.py
           tests/integration/repos/test_workspace_deletion.py
           tests/integration/repos/test_document_repo.py -v --tb=short
+      # The repo suite runs on PostgreSQL 15, which keeps the names in order
+      # without an ORDER BY; from 16 the anti-join can hash them.
+      - name: Verify the deleted partitions are listed in order on PostgreSQL 16
+        if: ${{ !cancelled() }}
+        env:
+          POSTGRES_TEST_ADMIN_DSN: postgresql://root:root_password@localhost:5432/postgres
+        run: uv run pytest tests/integration/repos/test_deleted_partitions.py -v --tb=short
       # Its own pytest process, so the test starts Ray itself instead of
       # inheriting a session another test began.
       - name: Verify worker metrics reach Ray's metrics endpoint
