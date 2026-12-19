@@ -197,7 +197,9 @@ def _marker_pool(chunk_size: int):
     pool_class = marker_workers.MarkerPool.__ray_metadata__.modified_class
     pool = pool_class.__new__(pool_class)
     pool.logger = _Logger()
-    pool.config = SimpleNamespace(loader=SimpleNamespace(marker_chunk_size=chunk_size))
+    pool.config = SimpleNamespace(
+        loader=SimpleNamespace(marker_chunk_size=chunk_size, marker_max_image_mb_per_document=0)
+    )
     pool.converted: list[int] = []
 
     async def process_chunk(file_path, page_range, label, owner=None, extract_images=True):

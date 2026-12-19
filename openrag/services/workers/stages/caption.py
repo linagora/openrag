@@ -187,10 +187,16 @@ async def caption_stage(
             effective_timeout,
         )
         if failures:
-            row.setdefault("degraded_stages", {})["caption"] = (
+            reason = (
                 f"{len(failures)}/{_captionable_count(processed_document.images)} image(s) failed captioning: "
                 f"{failures[0]}"
             )
+            degraded = row.setdefault("degraded_stages", {})
+            # The parser may have degraded captioning already (images it dropped):
+            # keep its reason beside this one.
+            if "caption" in degraded:
+                reason = f"{degraded['caption']}; {reason}"
+            degraded["caption"] = reason
         row["stage"] = "captioned"
         row.pop("error", None)
         return row

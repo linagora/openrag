@@ -238,7 +238,7 @@ async def test_the_marker_pool_counts_pages_on_its_own_copy_and_hands_on_the_key
     await store.put_bytes(key, b"%PDF pool")
     pool_class = marker_workers.MarkerPool.__ray_metadata__.modified_class
     pool = pool_class.__new__(pool_class)
-    pool.config = SimpleNamespace(loader=SimpleNamespace(marker_chunk_size=0))
+    pool.config = SimpleNamespace(loader=SimpleNamespace(marker_chunk_size=0, marker_max_image_mb_per_document=0))
     counted, chunks = [], []
     pool._get_page_count = lambda path: counted.append(Path(path).read_bytes()) or 3
 
