@@ -177,13 +177,14 @@ _LOCKOUT_CHECKS_FACTOR = 5
 #: bounded, so it can't drive lookups without limit.
 _SHARED_LOOPBACK_CHECKS_FACTOR = 50
 _SHARED_LOOPBACK_IDENTITIES = frozenset({"ip:127.0.0.1", "ip:::1"})
-#: Generated credentials that authenticated lately, per address, kept through a
-#: spent lockout budget so a spray doesn't cut off the users working there. Past
-#: this many in the process, the address quiet longest gives way first.
-_RECENT_AUTHENTICATED_CACHE_MAX_ENTRIES = 16384
-#: Credentials that failed lately, per address: no identity to put first, so
-#: they don't stop a later one that authenticated. Losing one only refuses.
-_RECENT_REJECTED_CACHE_MAX_ENTRIES = 1024
+#: Per address, the generated credentials that authenticated from it lately,
+#: kept through a spent lockout budget so a spray doesn't cut off the users
+#: working there, and those that failed from it lately: they hold no identity to
+#: put first, so they don't stop a later one that authenticated. Failures are
+#: noted only for an address with a success kept, so other addresses can't push
+#: them out. Past this many entries in the process, the address quiet longest
+#: gives way first.
+_RECENT_CHECKS_CACHE_MAX_ENTRIES = 16384
 
 
 def _is_unguessable(credential: str) -> bool:
@@ -195,20 +196,6 @@ def _is_unguessable(credential: str) -> bool:
     offered as.
     """
     return bool(_GENERATED_USER_TOKEN_PATTERN.fullmatch(credential) or _SESSION_TOKEN_PATTERN.fullmatch(credential))
-
-
-def _checkable_prefix(credentials: tuple[_Credential, ...]) -> tuple[_Credential, ...]:
-    """The credentials a lockout still checks: those before the first one without a generated shape.
-
-    The order is the order of precedence, so a later credential that can't be
-    checked only matters if every one before it fails.
-    """
-    prefix: list[_Credential] = []
-    for credential in credentials:
-        if not _is_unguessable(credential[0]):
-            break
-        prefix.append(credential)
-    return tuple(prefix)
 
 
 class _Gate(NamedTuple):
@@ -373,8 +360,11 @@ class AuthMiddleware(BaseHTTPMiddleware):
         self._recently_authenticated: OrderedDict[str, OrderedDict[tuple[bytes, _CredentialKind], float]] = (
             OrderedDict()
         )
-        self._recently_authenticated_count = 0
-        self._recently_rejected: OrderedDict[tuple[str, bytes, _CredentialKind], float] = OrderedDict()
+        # Address → credential → expiry, in order of their last failure: only
+        # for an address in _recently_authenticated.
+        self._recently_rejected: dict[str, OrderedDict[tuple[bytes, _CredentialKind], float]] = {}
+        # Entries in both, which the cap bounds together.
+        self._recent_checks_count = 0
         # A bucket can fill near the end of one window: keep the last success
         # through the rest of the lockout too.
         self._recently_authenticated_ttl = 2 * self._auth_failure_limiter.window_seconds
@@ -405,19 +395,39 @@ class AuthMiddleware(BaseHTTPMiddleware):
         entries = self._recently_authenticated.get(identity)
         if entries is None or entries.pop(key, None) is None:
             return
-        self._recently_authenticated_count -= 1
+        self._recent_checks_count -= 1
         if not entries:
-            del self._recently_authenticated[identity]
+            self._forget_address(identity)
+
+    def _forget_address(self, identity: str) -> None:
+        """Drop an address with nothing kept, and the failures noted for it."""
+        del self._recently_authenticated[identity]
+        self._recent_checks_count -= len(self._recently_rejected.pop(identity, ()))
 
     def _has_recently_failed(self, identity: str, credential: _Credential) -> bool:
+        rejected = self._recently_rejected.get(identity)
+        if rejected is None:
+            return False
         value, kind = credential
-        key = (identity, self._token_fingerprint(value), kind)
-        expires_at = self._recently_rejected.get(key)
+        key = (self._token_fingerprint(value), kind)
+        expires_at = rejected.get(key)
         if expires_at is None:
             return False
         if expires_at <= time.monotonic():
-            self._recently_rejected.pop(key, None)
+            del rejected[key]
+            self._recent_checks_count -= 1
             return False
+        return True
+
+    def _passes_over_failed(self, identity: str, credential: _Credential) -> bool:
+        """Whether a credential that failed from the address lately is passed over, unchecked.
+
+        It holds no identity to put first. Its mark is renewed, or a long spray
+        would let it expire and block the credential behind it.
+        """
+        if not self._has_recently_failed(identity, credential):
+            return False
+        self._note_check(identity, credential, authenticated=False)
         return True
 
     def _note_check(self, identity: str, credential: _Credential, *, authenticated: bool) -> None:
@@ -427,40 +437,77 @@ class AuthMiddleware(BaseHTTPMiddleware):
         value, kind = credential
         key = (self._token_fingerprint(value), kind)
         now = time.monotonic()
-        rejected = self._recently_rejected
+        expires_at = now + self._recently_authenticated_ttl
         if not authenticated:
             self._forget_authenticated(identity, key)
-            while rejected and next(iter(rejected.values())) <= now:
-                rejected.popitem(last=False)
-            rejected[(identity, *key)] = now + self._recently_authenticated_ttl
-            rejected.move_to_end((identity, *key))
-            while len(rejected) > _RECENT_REJECTED_CACHE_MAX_ENTRIES:
-                rejected.popitem(last=False)
+            if identity not in self._recently_authenticated:
+                return  # Nothing kept that it could stand in front of.
+            rejected = self._recently_rejected.setdefault(identity, OrderedDict())
+            self._drop_expired(rejected, now)
+            if key not in rejected:
+                self._recent_checks_count += 1
+            rejected[key] = expires_at
+            rejected.move_to_end(key)
+            self._evict_past_cap()
             return
-        rejected.pop((identity, *key), None)
+        rejected = self._recently_rejected.get(identity)
+        if rejected is not None and rejected.pop(key, None) is not None:
+            self._recent_checks_count -= 1
         if not _is_unguessable(value):
             self._forget_authenticated(identity, key)
             return
         cache = self._recently_authenticated
         entries = cache.setdefault(identity, OrderedDict())
-        # Within an address every entry has the same lifetime and a success
+        self._drop_expired(entries, now)
+        if key not in entries:
+            self._recent_checks_count += 1
+        entries[key] = expires_at
+        entries.move_to_end(key)
+        cache.move_to_end(identity)
+        self._evict_past_cap()
+
+    def _note_success(self, identity: str, credential: _Credential, failed_before: list[_Credential]) -> None:
+        """Keep a credential that authenticated, and note again those that failed before it.
+
+        They may have been checked before the address had a success kept: noted
+        now, the next request passes over them to reach this one.
+        """
+        self._note_check(identity, credential, authenticated=True)
+        for failed in failed_before:
+            self._note_check(identity, failed, authenticated=False)
+
+    def _drop_expired(self, entries: OrderedDict[tuple[bytes, _CredentialKind], float], now: float) -> None:
+        # Within an address every entry has the same lifetime and each note
         # moves it to the end, so the oldest entries are the first to expire.
         while entries and next(iter(entries.values())) <= now:
             entries.popitem(last=False)
-            self._recently_authenticated_count -= 1
-        if key not in entries:
-            self._recently_authenticated_count += 1
-        entries[key] = now + self._recently_authenticated_ttl
-        entries.move_to_end(key)
-        cache.move_to_end(identity)
-        # Past the cap, the address quiet longest gives way first: one whose
-        # users are active keeps moving to the end.
-        while self._recently_authenticated_count > _RECENT_AUTHENTICATED_CACHE_MAX_ENTRIES:
+            self._recent_checks_count -= 1
+
+    def _evict_past_cap(self) -> None:
+        # The address quiet longest gives way first: one whose users are
+        # active keeps moving to the end.
+        cache = self._recently_authenticated
+        while self._recent_checks_count > _RECENT_CHECKS_CACHE_MAX_ENTRIES:
             quiet_identity, quiet = next(iter(cache.items()))
             quiet.popitem(last=False)
-            self._recently_authenticated_count -= 1
+            self._recent_checks_count -= 1
             if not quiet:
-                del cache[quiet_identity]
+                self._forget_address(quiet_identity)
+
+    def _lockout_checkable(self, identity: str, credentials: tuple[_Credential, ...]) -> tuple[_Credential, ...]:
+        """The credentials a lockout still checks: the generated ones, up to the first that isn't.
+
+        The order is the order of precedence, so a later credential that can't be
+        checked only matters if every one before it fails. One that failed from
+        the address lately is passed over instead.
+        """
+        prefix: list[_Credential] = []
+        for credential in credentials:
+            if _is_unguessable(credential[0]):
+                prefix.append(credential)
+            elif not self._passes_over_failed(identity, credential):
+                break
+        return tuple(prefix)
 
     async def _gate(
         self,
@@ -483,7 +530,8 @@ class AuthMiddleware(BaseHTTPMiddleware):
         nothing, and a valid one keeps working. They are checked in order up to
         the first one that isn't generated, a hand-set AUTH_TOKEN above all:
         that one waits for the window, and the request fails if all those
-        before it do. Once failures past the limit pile up anyway, from
+        before it do, unless it failed from the address lately while one that
+        authenticated there is kept: it is passed over. Once failures past the limit pile up anyway, from
         many different credentials, only the leading ones that authenticated
         from the address lately are checked until they expire, so the users
         working there carry on. A page asks for a login when there is nothing to check
@@ -493,12 +541,12 @@ class AuthMiddleware(BaseHTTPMiddleware):
         limiter = self._auth_failure_limiter
         if not credentials and locked_out:
             return _login_redirect(request, path) if page else await limiter.limited_response(request)
-        checked = _checkable_prefix(credentials) if locked_out else credentials
+        identity = limiter.identity(request)
+        checked = self._lockout_checkable(identity, credentials) if locked_out else credentials
         gate = _Gate(checked, _credentials_fingerprint(checked), repeated=False)
         if (checked or not credentials) and await limiter.credential_failed(request, gate.fingerprint):
             return gate._replace(repeated=True)
         if locked_out and await limiter.checks_exhausted(request):
-            identity = limiter.identity(request)
             # In order of precedence: one that can't be checked stops the run,
             # or a later credential could authenticate past it. Unless it holds
             # no identity to put first: the same secret as one kept, tried as
@@ -511,17 +559,14 @@ class AuthMiddleware(BaseHTTPMiddleware):
                     leading.append(credential)
                 elif credential[0] in kept_values:
                     continue
-                elif self._has_recently_failed(identity, credential):
-                    # Renewed while it is skipped, or a long spray would let
-                    # it expire and block the kept credential behind it.
-                    self._note_check(identity, credential, authenticated=False)
-                else:
+                elif not self._passes_over_failed(identity, credential):
                     break
             recent = tuple(leading)
             if not recent:
                 return await limiter.limited_response(request)
-            # Named as the next request looks it up, so a failure here isn't
-            # checked again within the window.
+            # Named as the lockout's check names it, so the next request finds
+            # a failure here when that check isn't empty; when it is, the
+            # dropped pass and the failure mark refuse it.
             fingerprint = gate.fingerprint if checked else _credentials_fingerprint(recent)
             return _Gate(recent, fingerprint, repeated=False)
         if credentials and not checked:
@@ -672,15 +717,18 @@ class AuthMiddleware(BaseHTTPMiddleware):
         self, auth_service: Any, credentials: tuple[_Credential, ...], *, enc_key: str, identity: str
     ) -> _Authenticated | None:
         """The first credential, in order, that authenticates: ``(user, session)``, or ``None``."""
+        failed: list[_Credential] = []
         for token, kind in credentials:
             if kind == "session":
                 result = await self._authenticate_oidc_session(auth_service, token, enc_key)
             else:
                 user = await auth_service.get_user_by_token_for_request(token)
                 result = (user, None) if user is not None else None
-            self._note_check(identity, (token, kind), authenticated=result is not None)
             if result is not None:
+                self._note_success(identity, (token, kind), failed)
                 return result
+            self._note_check(identity, (token, kind), authenticated=False)
+            failed.append((token, kind))
         return None
 
     async def _check_chainlit_page(self, request: Request, path: str) -> Response | None:
@@ -725,9 +773,10 @@ class AuthMiddleware(BaseHTTPMiddleware):
                     )
                     logger.bind(error=str(e)).warning(message)
                     continue
-                self._note_check(identity, (value, kind), authenticated=valid)
                 if valid:
+                    self._note_success(identity, (value, kind), refused)
                     return None
+                self._note_check(identity, (value, kind), authenticated=False)
                 refused.append((value, kind))
             if len(refused) < len(gate.credentials):
                 # A lookup failed: count only the credentials it refused, and

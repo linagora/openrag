@@ -365,7 +365,9 @@ refresh: it isn't checked again until the window passes.
 
 A hand-chosen `AUTH_TOKEN` still gets `429` during the lockout, as before, unless it
 has the shape of a generated token or session, or a generated credential that comes
-before it authenticates the request. Failures of different credentials during a
+before it authenticates the request. One that failed from the address in the last two
+failure windows, while a generated credential that authenticated there was remembered,
+is now passed over, and the credentials after it are checked. Failures of different credentials during a
 lockout now count too, up to five times `RATE_LIMIT_AUTH_FAILURE` over a moving
 window: past that, only generated credentials that authenticated from the address
 in the last two failure windows keep working, as they did through any lockout until
