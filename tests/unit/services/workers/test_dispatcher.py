@@ -1024,7 +1024,7 @@ async def test_copy_file_uses_non_task_content_claim_token() -> None:
         collection="default",
     )
 
-    with patch("services.workers.dispatcher.uuid") as mock_uuid:
+    with patch("services.workers.file_operations.uuid") as mock_uuid:
         mock_uuid.uuid4.return_value.hex = "copy-attempt"
         await dispatcher.copy_file(
             "file-1",
@@ -3185,6 +3185,86 @@ def _dispatcher_with_job_repo(tsm, job_repo):
     )
 
 
+class _QueueCancelJobs:
+    """A job repository holding one job, answering ``cancel_job`` with a canned outcome."""
+
+    def __init__(self, job, outcome="requested", read_error: Exception | None = None) -> None:
+        self._job, self._outcome, self._read_error = job, outcome, read_error
+        self.cancelled: list[str] = []
+
+    async def get_job(self, job_id):
+        if self._read_error is not None:
+            raise self._read_error
+        return self._job
+
+    async def cancel_job(self, job_id):
+        self.cancelled.append(job_id)
+        return self._outcome
+
+
+def _queue_job(lane="cpu"):
+    from core.models.catalog import DocumentStatus, IndexationJob
+
+    return IndexationJob(id="task-1", status=DocumentStatus.QUEUED, partition="tenant-a", lane=lane)
+
+
+def _tsm_without_ref():
+    tsm = _task_state_manager()
+    tsm.get_object_ref.remote = AsyncMock(return_value=None)
+    return tsm
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["cancelled", "requested"])
+async def test_cancel_task_cancels_a_queue_job_that_has_no_ray_ref(outcome) -> None:
+    """The default Ray path still serves a job left in the queue after a rollback: with no ref, the repository's
+    ``cancel_job`` is what cancels it (returning False here would leave it running)."""
+    jobs = _QueueCancelJobs(_queue_job(), outcome)
+
+    assert await _dispatcher_with_job_repo(_tsm_without_ref(), jobs).cancel_task("task-1") is True
+    assert jobs.cancelled == ["task-1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["already_terminal", "unknown"])
+async def test_cancel_task_reports_nothing_cancelled_for_a_settled_queue_job(outcome) -> None:
+    jobs = _QueueCancelJobs(_queue_job(), outcome)
+
+    assert await _dispatcher_with_job_repo(_tsm_without_ref(), jobs).cancel_task("task-1") is False
+
+
+@pytest.mark.asyncio
+async def test_cancel_task_refuses_to_cancel_a_committed_queue_job() -> None:
+    from core.utils.exceptions import ConflictError
+
+    jobs = _QueueCancelJobs(_queue_job(), "committed")
+
+    with pytest.raises(ConflictError) as raised:
+        await _dispatcher_with_job_repo(_tsm_without_ref(), jobs).cancel_task("task-1")
+    assert raised.value.code == "INDEXING_ALREADY_COMMITTED"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("job", [None, _queue_job(lane=None)])
+async def test_cancel_task_leaves_a_ray_or_unknown_job_with_no_ref_alone(job) -> None:
+    """No ref and no queue lane: nothing here to cancel, and ``cancel_job`` must not be called."""
+    jobs = _QueueCancelJobs(job)
+
+    assert await _dispatcher_with_job_repo(_tsm_without_ref(), jobs).cancel_task("task-1") is False
+    assert jobs.cancelled == []
+
+
+@pytest.mark.asyncio
+async def test_cancel_task_asks_for_a_retry_when_the_queue_cannot_be_read() -> None:
+    from core.utils.exceptions import ServiceUnavailableError
+
+    jobs = _QueueCancelJobs(None, read_error=RuntimeError("postgres down"))
+
+    with pytest.raises(ServiceUnavailableError) as raised:
+        await _dispatcher_with_job_repo(_tsm_without_ref(), jobs).cancel_task("task-1")
+    assert raised.value.code == "INDEXING_QUEUE_UNAVAILABLE"
+
+
 @pytest.mark.asyncio
 async def test_task_state_falls_back_to_the_durable_job() -> None:
     from core.models.catalog import DocumentStatus, IndexationJob
@@ -4140,12 +4220,19 @@ async def test_a_copy_that_fails_before_its_row_is_in_deletes_its_object_and_chu
 
 
 @pytest.mark.asyncio
-async def test_a_copy_whose_catalog_write_never_began_cleans_up_without_reading_its_row(memory_object_store) -> None:
+@pytest.mark.parametrize("where", ["chunks", "catalog"])
+async def test_a_copy_whose_catalog_write_never_began_cleans_up_without_reading_its_row(
+    memory_object_store, where
+) -> None:
     # The database is still down when the copy would read its row back: the
     # write that never began is known to have written nothing all the same.
     document_repo, vector_store = _document_repo(), _vector_store()
     source_key = await _source_row(memory_object_store, document_repo)
-    document_repo.add_file_to_partition.side_effect = CatalogWriteNotStartedError("no connection")
+    failure = ConnectionError("insert failed") if where == "chunks" else CatalogWriteNotStartedError("no connection")
+    if where == "chunks":
+        vector_store.insert_entities.side_effect = failure
+    else:
+        document_repo.add_file_to_partition.side_effect = failure
     source_row = document_repo.get_file_metadata.return_value
 
     async def read_back(file_id, _partition):
@@ -4155,7 +4242,7 @@ async def test_a_copy_whose_catalog_write_never_began_cleans_up_without_reading_
 
     document_repo.get_file_metadata.side_effect = read_back
 
-    with pytest.raises(CatalogWriteNotStartedError):
+    with pytest.raises(type(failure)):
         await _copy_into_tenant_b(
             _copying_dispatcher(memory_object_store, document_repo=document_repo, vector_store=vector_store)
         )
@@ -4239,7 +4326,8 @@ async def test_a_copy_cancelled_by_an_anyio_scope_still_removes_what_it_wrote(me
     source_key = await _source_row(memory_object_store, document_repo)
     source_row = document_repo.get_file_metadata.return_value
 
-    async def read_row(file_id: str, _partition: str) -> dict | None:
+    async def read_row(file_id: str, _partition: str, *, wait_for_insert: bool = False) -> dict | None:
+        assert wait_for_insert == (file_id == "copy-1")
         await asyncio.sleep(0)
         return None if file_id == "copy-1" else source_row
 
@@ -4283,7 +4371,8 @@ async def test_a_copy_whose_row_is_in_despite_the_error_keeps_its_object_and_chu
         committed.update(row)
         raise lost
 
-    async def read_row(file_id: str, _partition: str) -> dict | None:
+    async def read_row(file_id: str, _partition: str, *, wait_for_insert: bool = False) -> dict | None:
+        assert wait_for_insert == (file_id == "copy-1")
         if file_id == "copy-1":
             return {"file_id": "copy-1", "indexed_at": committed["indexed_at"].isoformat()} if committed else None
         return source_row

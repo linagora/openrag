@@ -1746,7 +1746,10 @@ async def test_a_status_query_is_filtered_before_the_row_limit(task_status, expe
 
     await service.list_tasks(is_admin=True, user_id=7, task_status=task_status)
 
-    assert repo.listed_statuses == [expected]
+    if task_status is None:
+        assert repo.listed_statuses == [["QUEUED", "SERIALIZING"], ["CANCELLED", "COMPLETED", "FAILED"]]
+    else:
+        assert repo.listed_statuses == [expected]
 
 
 @pytest.mark.asyncio
