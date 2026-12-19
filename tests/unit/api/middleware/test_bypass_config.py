@@ -9,6 +9,7 @@ requirement.
 
 from __future__ import annotations
 
+import api.middleware.auth as auth_module
 import pytest
 from api.middleware.auth import (
     SESSION_COOKIE_NAME,
@@ -455,23 +456,25 @@ async def test_oidc_redirected_chat_logout_reaches_the_logout_route(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_failed_token_auth_is_rate_limited_by_ip(monkeypatch) -> None:
+async def test_a_missing_token_counts_once_per_window(monkeypatch) -> None:
+    """A client sending no token isn't guessing: it can't lock its address out on its own."""
     monkeypatch.setenv("AUTH_MODE", "token")
     monkeypatch.setenv("AUTH_TOKEN", "secret")
     monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
-    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "2/minute")
 
     async def call_next(req):
         return Response("ok")
 
     middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: None)
 
-    first = await middleware.dispatch(_request(), call_next)
-    second = await middleware.dispatch(_request(), call_next)
+    missing = [await middleware.dispatch(_request(), call_next) for _ in range(5)]
 
-    assert first.status_code == 403
-    assert second.status_code == 429
-    assert second.headers.get("Retry-After")
+    assert [response.status_code for response in missing] == [403] * 5
+    stats = await middleware._auth_failure_limiter._limiter.get_window_stats(
+        middleware._auth_failure_limiter._limit, "auth-failure", "ip:unknown"
+    )
+    assert stats.remaining == 1
 
 
 @pytest.mark.asyncio
@@ -500,7 +503,7 @@ async def test_failed_bearer_limit_blocks_before_token_lookup(monkeypatch) -> No
 
 
 @pytest.mark.asyncio
-async def test_only_generated_recent_tokens_pass_exhausted_failure_bucket(monkeypatch) -> None:
+async def test_only_generated_tokens_are_checked_during_a_lockout(monkeypatch) -> None:
     from unittest.mock import AsyncMock
 
     monkeypatch.setenv("AUTH_MODE", "token")
@@ -639,7 +642,7 @@ async def test_oidc_session_without_refresh_token_expires_during_user_lookup(mon
 
 
 @pytest.mark.asyncio
-async def test_expired_oidc_ui_credentials_redirect_without_exhausting_the_bucket(monkeypatch) -> None:
+async def test_expired_session_cookies_count_once_and_still_reach_the_login_page(monkeypatch) -> None:
     from unittest.mock import AsyncMock
 
     monkeypatch.setenv("AUTH_MODE", "oidc")
@@ -647,25 +650,37 @@ async def test_expired_oidc_ui_credentials_redirect_without_exhausting_the_bucke
     monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "2/minute")
 
     session = {"id": 3, "user_id": 7}
+    valid_session = "valid" + "0123456789" * 3 + "abcdefgh"
     svc = type("S", (), {})()
     svc.get_oidc_session_by_token_for_request = AsyncMock(
-        side_effect=lambda token: session if token == "valid-session" else None
+        side_effect=lambda token: session if token == valid_session else None
     )
     svc.oidc_session_needs_refresh = lambda _session: False
     svc.get_user_for_request = AsyncMock(return_value={"id": 7})
     svc.list_user_partitions_for_request = AsyncMock(return_value=[])
     middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
 
-    for token in ("expired-session-1", "expired-session-2"):
+    for index in range(3):  # The third is past the limit: still a login, the cookie was generated.
+        token = "expired" + "0123456789" * 3 + f"abcde{index}"
         response = await middleware.dispatch(
             _request(path="/", headers={"cookie": f"{SESSION_COOKIE_NAME}={token}"}), _unused_call_next
         )
         assert response.status_code == 302
 
     valid = await middleware.dispatch(
-        _request(path="/", headers={"cookie": f"{SESSION_COOKIE_NAME}=valid-session"}), _unused_call_next
+        _request(path="/", headers={"cookie": f"{SESSION_COOKIE_NAME}={valid_session}"}), _unused_call_next
     )
     assert valid.status_code == 200
+    limiter = middleware._auth_failure_limiter
+    assert await limiter.is_limited(_request())
+    # A reload with an expired cookie isn't looked up again within the window.
+    checks = svc.get_oidc_session_by_token_for_request.await_count
+    reload = await middleware.dispatch(
+        _request(path="/", headers={"cookie": f"{SESSION_COOKIE_NAME}=expired" + "0123456789" * 3 + "abcde1"}),
+        _unused_call_next,
+    )
+    assert reload.status_code == 302
+    assert svc.get_oidc_session_by_token_for_request.await_count == checks
 
 
 _SESSION_TOKEN = "session" + "0123456789" * 3 + "abcdef"  # The shape of secrets.token_urlsafe(32).
@@ -696,26 +711,28 @@ async def _lock_out(middleware, client=("192.0.2.10", 1)):
 
 
 @pytest.mark.parametrize(
-    ("credential", "unguessable"),
+    ("credential", "kind", "unguessable"),
     [
-        (_GENERATED_TOKEN, True),
-        ("or-" + "a" * 31, False),
-        ("or-" + "a" * 33, False),
-        ("or-" + "a" * 31 + "A", False),
-        (_GENERATED_TOKEN + "suffix", False),
-        ("prefix" + _GENERATED_TOKEN, False),
-        (_SESSION_TOKEN, True),
-        ("-_" + "Az09" * 10 + "x", True),
-        (_SESSION_TOKEN[:-1], False),
-        (_SESSION_TOKEN + "x", False),
-        (_SESSION_TOKEN[:-1] + ".", False),
-        ("configured-admin-token", False),
-        ("", False),
+        (_GENERATED_TOKEN, "token", True),
+        ("or-" + "a" * 31, "token", False),
+        ("or-" + "a" * 33, "token", False),
+        ("or-" + "a" * 31 + "A", "token", False),
+        (_GENERATED_TOKEN + "suffix", "token", False),
+        ("prefix" + _GENERATED_TOKEN, "token", False),
+        (_SESSION_TOKEN, "session", True),
+        ("-_" + "Az09" * 10 + "x", "session", True),
+        (_SESSION_TOKEN[:-1], "session", False),
+        (_SESSION_TOKEN + "x", "session", False),
+        (_SESSION_TOKEN[:-1] + ".", "session", False),
+        ("configured-admin-token", "token", False),
+        ("", "token", False),
     ],
 )
-def test_only_generated_credential_shapes_count_as_unguessable(credential, unguessable) -> None:
+def test_only_generated_credential_shapes_count_as_unguessable(credential, kind, unguessable) -> None:
     from api.middleware.auth import _is_unguessable
 
+    # The shape decides, whatever kind the credential is offered as.
+    del kind
     assert _is_unguessable(credential) is unguessable
 
 
@@ -883,6 +900,7 @@ async def test_lockout_checks_a_session_cookie(monkeypatch) -> None:
     monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
     monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
     expired = "expired" + "0123456789" * 3 + "abcdef"
+    expired_page = "expiredpage" + "0123456789" * 3 + "ab"
     svc = _lockout_service(sessions={_SESSION_TOKEN: {"id": 7}})
     middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
     await _lock_out(middleware)
@@ -895,13 +913,16 @@ async def test_lockout_checks_a_session_cookie(monkeypatch) -> None:
         _request(headers={"cookie": f"{SESSION_COOKIE_NAME}={expired}"}, client=client), _unused_call_next
     )
     refused_page = await middleware.dispatch(
-        _request(path="/", headers={"cookie": f"{SESSION_COOKIE_NAME}={expired}"}, client=client), _unused_call_next
+        _request(path="/", headers={"cookie": f"{SESSION_COOKIE_NAME}={expired_page}"}, client=client),
+        _unused_call_next,
     )
 
     assert valid.status_code == 200
     assert refused_api.status_code == 429
-    # A page checked through the lockout counts its failure like an API route does.
-    assert refused_page.status_code == 429
+    # A page checked through the lockout counts its failure like an API route
+    # does, and asks for a login: that is how the user gets a new session.
+    assert refused_page.status_code == 302
+    assert refused_page.headers["location"].startswith("/auth/login")
     limiter = middleware._auth_failure_limiter
     stats = await limiter._limiter.get_window_stats(limiter._lockout_limit, "auth-lockout", "ip:192.0.2.10")
     assert stats.remaining == limiter._lockout_limit.amount - 2
@@ -925,31 +946,952 @@ async def test_pages_stop_being_checked_once_the_lockout_bucket_is_spent(monkeyp
         for cookie in sprayed
     ]
 
-    assert [response.status_code for response in responses] == [429] * 6
+    assert [response.status_code for response in responses] == [302] * 5 + [429]
     assert [call.args[0] for call in svc.get_oidc_session_by_token_for_request.await_args_list] == sprayed[:5]
 
 
 @pytest.mark.asyncio
-async def test_a_page_checked_as_the_window_reopens_asks_for_a_login(monkeypatch) -> None:
+async def test_lockout_checks_a_failed_credential_once(monkeypatch) -> None:
+    """The #1079 repro: a script retrying one stale token doesn't lock the others out."""
+    monkeypatch.setenv("AUTH_MODE", "token")
+    monkeypatch.setenv("AUTH_TOKEN", "configured-admin-token")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
+    stale = "or-" + "e" * 32
+    valid = "or-" + "f" * 32
+    svc = _lockout_service(tokens={valid: {"id": 7}})
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    await _lock_out(middleware)
+    client = ("192.0.2.10", 1)
+
+    retries = [
+        await middleware.dispatch(
+            _request(headers={"authorization": f"Bearer {stale}"}, client=client), _unused_call_next
+        )
+        for _ in range(20)
+    ]
+    after = await middleware.dispatch(
+        _request(headers={"authorization": f"Bearer {valid}"}, client=client), _unused_call_next
+    )
+
+    assert [response.status_code for response in retries] == [429] * 20
+    assert all(int(response.headers["Retry-After"]) >= 1 for response in retries)
+    assert after.status_code == 200
+    assert [call.args[0] for call in svc.get_user_by_token_for_request.await_args_list] == [stale, valid]
+    limiter = middleware._auth_failure_limiter
+    stats = await limiter._limiter.get_window_stats(limiter._lockout_limit, "auth-lockout", "ip:192.0.2.10")
+    assert stats.remaining == limiter._lockout_limit.amount - 1
+
+
+@pytest.mark.asyncio
+async def test_a_failed_credential_is_checked_again_once_its_window_passes(monkeypatch) -> None:
+    import time
+
+    now = [1000.0]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    monkeypatch.setenv("AUTH_MODE", "token")
+    monkeypatch.setenv("AUTH_TOKEN", "configured-admin-token")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
+    stale = "or-" + "e" * 32
+    svc = _lockout_service()
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    client = ("192.0.2.10", 1)
+    await _lock_out(middleware, client=client)
+
+    async def retry():
+        return await middleware.dispatch(
+            _request(headers={"authorization": f"Bearer {stale}"}, client=client), _unused_call_next
+        )
+
+    now[0] = 1030.0
+    first = await retry()
+    # The answer waits for the failure window, which opened at 1000, not for
+    # the lockout's own entry made at 1030.
+    assert first.status_code == 429
+    assert first.headers["Retry-After"] == "30"
+    now[0] = 1061.0
+    reopened = await retry()  # Failed at 1030, within the window: not checked, not counted.
+    now[0] = 1089.0
+    still_failed = await retry()
+    assert not await middleware._auth_failure_limiter.is_limited(_request(client=client))
+    now[0] = 1091.0
+    checked_again = await retry()
+
+    assert reopened.status_code == still_failed.status_code == checked_again.status_code == 403
+    assert [call.args[0] for call in svc.get_user_by_token_for_request.await_args_list] == [stale] * 2
+
+
+@pytest.mark.asyncio
+async def test_a_page_with_nothing_to_check_asks_for_a_login_during_the_lockout(monkeypatch) -> None:
     monkeypatch.setenv("AUTH_MODE", "oidc")
     monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
     monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
     svc = _lockout_service()
     middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
     await _lock_out(middleware)
-    limiter = middleware._auth_failure_limiter
+    client = ("192.0.2.10", 1)
 
-    async def window_reopens(_token):
-        await limiter._limiter.clear(limiter._limit, "auth-failure", "ip:192.0.2.10")
-        return None
+    page = await middleware.dispatch(_request(path="/", client=client), _unused_call_next)
+    api = await middleware.dispatch(_request(client=client), _unused_call_next)
 
-    svc.get_oidc_session_by_token_for_request.side_effect = window_reopens
+    assert page.status_code == 302
+    assert page.headers["location"].startswith("/auth/login")
+    assert api.status_code == 429
+    # Token mode has no login page to send a browser to.
+    monkeypatch.setenv("AUTH_MODE", "token")
+    monkeypatch.setenv("AUTH_TOKEN", "configured-admin-token")
+    token_mode_page = await middleware.dispatch(_request(path="/", client=client), _unused_call_next)
+    assert token_mode_page.status_code == 429
+
+
+@pytest.mark.asyncio
+async def test_a_page_with_a_failed_cookie_asks_for_a_login_without_a_second_check(monkeypatch) -> None:
+    monkeypatch.setenv("AUTH_MODE", "oidc")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
+    svc = _lockout_service()
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    await _lock_out(middleware)
+    request = {
+        "path": "/",
+        "headers": {"cookie": f"{SESSION_COOKIE_NAME}={_SESSION_TOKEN}"},
+        "client": ("192.0.2.10", 1),
+    }
+
+    first = await middleware.dispatch(_request(**request), _unused_call_next)
+    second = await middleware.dispatch(_request(**request), _unused_call_next)
+    api = await middleware.dispatch(_request(headers=request["headers"], client=request["client"]), _unused_call_next)
+
+    assert first.status_code == second.status_code == 302
+    assert api.status_code == 429
+    svc.get_oidc_session_by_token_for_request.assert_awaited_once_with(_SESSION_TOKEN)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auth_mode", ["token", "oidc"])
+async def test_lockout_checks_a_hand_set_token_with_a_generated_shape(monkeypatch, auth_mode) -> None:
+    """The shape decides: a session-shaped AUTH_TOKEN is as hard to guess as a session."""
+    monkeypatch.setenv("AUTH_MODE", auth_mode)
+    monkeypatch.setenv("AUTH_TOKEN", "configured-admin-token")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
+    svc = _lockout_service(tokens={_SESSION_TOKEN: {"id": 1}})
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    await _lock_out(middleware)
+
     response = await middleware.dispatch(
-        _request(path="/", headers={"cookie": f"{SESSION_COOKIE_NAME}={_SESSION_TOKEN}"}, client=("192.0.2.10", 1)),
+        _request(headers={"authorization": f"Bearer {_SESSION_TOKEN}"}, client=("192.0.2.10", 1)), _unused_call_next
+    )
+
+    assert response.status_code == 200
+    svc.get_user_by_token_for_request.assert_awaited_once_with(_SESSION_TOKEN)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cookie_valid", [True, False])
+async def test_lockout_checks_a_session_cookie_that_comes_before_a_hand_set_bearer(monkeypatch, cookie_valid) -> None:
+    """The admin UI sends a token left in the browser along with the session cookie."""
+    monkeypatch.setenv("AUTH_MODE", "oidc")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
+    sessions = {_SESSION_TOKEN: {"id": 7}} if cookie_valid else {}
+    svc = _lockout_service(tokens={"configured-admin-token": {"id": 1}}, sessions=sessions)
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    await _lock_out(middleware)
+    request = {
+        "headers": {
+            "cookie": f"{SESSION_COOKIE_NAME}={_SESSION_TOKEN}",
+            "authorization": "Bearer configured-admin-token",
+        },
+        "client": ("192.0.2.10", 1),
+    }
+
+    responses = [await middleware.dispatch(_request(**request), _unused_call_next) for _ in range(2)]
+
+    assert [response.status_code for response in responses] == ([200, 200] if cookie_valid else [429, 429])
+    svc.get_user_by_token_for_request.assert_not_awaited()
+    expected_session_checks = 2 if cookie_valid else 1
+    assert svc.get_oidc_session_by_token_for_request.await_count == expected_session_checks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auth_mode", ["token", "oidc"])
+async def test_a_client_retrying_a_stale_token_doesnt_lock_its_address_out(monkeypatch, auth_mode) -> None:
+    """#1079: one script retrying a stale or mistyped token, hand-set tokens behind the same address."""
+    monkeypatch.setenv("AUTH_MODE", auth_mode)
+    monkeypatch.setenv("AUTH_TOKEN", "configured-admin-token")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "2/minute")
+    svc = _lockout_service(tokens={"configured-admin-token": {"id": 1}})
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    client = ("192.0.2.10", 1)
+
+    retries = [
+        await middleware.dispatch(
+            _request(headers={"authorization": "Bearer configured-admin-tokne"}, client=client), _unused_call_next
+        )
+        for _ in range(10)
+    ]
+    hand_set = await middleware.dispatch(
+        _request(headers={"authorization": "Bearer configured-admin-token"}, client=client), _unused_call_next
+    )
+
+    assert {response.status_code for response in retries} == {403 if auth_mode == "token" else 401}
+    assert hand_set.status_code == 200
+    looked_up = [call.args[0] for call in svc.get_user_by_token_for_request.await_args_list]
+    assert looked_up == ["configured-admin-tokne", "configured-admin-token"]
+
+
+@pytest.mark.asyncio
+async def test_chat_s_shared_loopback_address_has_a_larger_lockout_budget(monkeypatch) -> None:
+    """Chat calls the API from loopback for every user: new sign-ins go on longer during a spray."""
+    monkeypatch.setenv("AUTH_MODE", "oidc")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
+    newcomer = "fresh" + "0123456789" * 3 + "abcdefgh"
+    svc = _lockout_service(sessions={_SESSION_TOKEN: {"id": 7}, newcomer: {"id": 8}})
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    sprayed = [f"spray{index:038d}" for index in range(8)]
+    answers = {}
+
+    for host in ("127.0.0.1", "::1", "192.0.2.10"):
+        client = (host, 1)
+        await _lock_out(middleware, client=client)
+        for token in sprayed:
+            await middleware.dispatch(
+                _request(headers={"authorization": f"Bearer {token}"}, client=client), _unused_call_next
+            )
+        valid = await middleware.dispatch(
+            _request(headers={"authorization": f"Bearer {_SESSION_TOKEN}"}, client=client), _unused_call_next
+        )
+        answers[host] = valid.status_code
+
+    assert answers == {"127.0.0.1": 200, "::1": 200, "192.0.2.10": 429}
+    # Still bounded: past fifty times the limit, loopback stops checking too.
+    for index in range(len(sprayed), 50):
+        await middleware.dispatch(
+            _request(headers={"authorization": f"Bearer spray{index:038d}"}, client=("127.0.0.1", 1)),
+            _unused_call_next,
+        )
+    spent = await middleware.dispatch(
+        _request(headers={"authorization": f"Bearer {newcomer}"}, client=("127.0.0.1", 1)), _unused_call_next
+    )
+    assert spent.status_code == 429
+    # The session that signed in from loopback before the budget ran out keeps working.
+    active = await middleware.dispatch(
+        _request(headers={"authorization": f"Bearer {_SESSION_TOKEN}"}, client=("127.0.0.1", 1)), _unused_call_next
+    )
+    assert active.status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/docs", "/"])
+async def test_a_page_counts_a_guessable_bearer_that_fails(monkeypatch, path) -> None:
+    """Otherwise the login redirect would answer guesses of a hand-set token without limit."""
+    monkeypatch.setenv("AUTH_MODE", "oidc")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "2/minute")
+    svc = _lockout_service(tokens={"configured-admin-token": {"id": 1}})
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    client = ("192.0.2.10", 1)
+
+    guesses = [
+        await middleware.dispatch(
+            _request(path=path, headers={"authorization": f"Bearer guess-{index}"}, client=client), _unused_call_next
+        )
+        for index in range(3)
+    ]
+    right = await middleware.dispatch(
+        _request(path=path, headers={"authorization": "Bearer configured-admin-token"}, client=client),
         _unused_call_next,
     )
 
-    assert response.status_code == 302
+    assert [response.status_code for response in guesses] == [302, 302, 429]
+    assert right.status_code == 429
+    assert "configured-admin-token" not in [call.args[0] for call in svc.get_user_by_token_for_request.await_args_list]
+
+
+def _chainlit_lockout_request(cookies: dict[str, str]):
+    cookie = "; ".join(f"{name}={value}" for name, value in cookies.items())
+    return _request(path="/chainlit/", headers={"accept": "text/html", "cookie": cookie}, client=("192.0.2.10", 1))
+
+
+async def _chainlit_page_reached(_request):
+    return Response("chainlit")
+
+
+@pytest.mark.asyncio
+async def test_chainlit_page_doesnt_check_a_hand_set_handoff_token_during_the_lockout(monkeypatch) -> None:
+    monkeypatch.setenv("AUTH_MODE", "oidc")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
+    svc = _lockout_service(tokens={"configured-admin-token": {"id": 1}, _GENERATED_TOKEN: {"id": 7}})
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    await _lock_out(middleware)
+
+    hand_set = await middleware.dispatch(
+        _chainlit_lockout_request({CHAINLIT_TOKEN_COOKIE_NAME: "configured-admin-token"}), _chainlit_page_reached
+    )
+    generated = await middleware.dispatch(
+        _chainlit_lockout_request({CHAINLIT_TOKEN_COOKIE_NAME: _GENERATED_TOKEN}), _chainlit_page_reached
+    )
+    nothing = await middleware.dispatch(_chainlit_lockout_request({}), _chainlit_page_reached)
+
+    assert hand_set.status_code == 429
+    assert generated.status_code == 200
+    assert nothing.status_code == 302
+    assert [call.args[0] for call in svc.get_user_by_token_for_request.await_args_list] == [_GENERATED_TOKEN]
+
+
+@pytest.mark.asyncio
+async def test_chainlit_page_counts_a_failed_session_cookie_during_the_lockout(monkeypatch) -> None:
+    monkeypatch.setenv("AUTH_MODE", "oidc")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
+    svc = _lockout_service()
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    await _lock_out(middleware)
+
+    responses = [
+        await middleware.dispatch(
+            _chainlit_lockout_request({SESSION_COOKIE_NAME: _SESSION_TOKEN}), _chainlit_page_reached
+        )
+        for _ in range(3)
+    ]
+
+    assert [response.status_code for response in responses] == [302] * 3
+    svc.get_oidc_session_by_token_for_request.assert_awaited_once_with(_SESSION_TOKEN)
+    limiter = middleware._auth_failure_limiter
+    stats = await limiter._limiter.get_window_stats(limiter._lockout_limit, "auth-lockout", "ip:192.0.2.10")
+    assert stats.remaining == limiter._lockout_limit.amount - 1
+
+
+@pytest.mark.asyncio
+async def test_chainlit_page_counts_a_guessable_handoff_token_that_fails(monkeypatch) -> None:
+    monkeypatch.setenv("AUTH_MODE", "oidc")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "2/minute")
+    svc = _lockout_service(tokens={"configured-admin-token": {"id": 1}})
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+
+    guesses = [
+        await middleware.dispatch(
+            _chainlit_lockout_request({CHAINLIT_TOKEN_COOKIE_NAME: f"guess-{index}"}), _chainlit_page_reached
+        )
+        for index in range(3)
+    ]
+
+    assert [response.status_code for response in guesses] == [302, 302, 429]
+
+
+@pytest.mark.asyncio
+async def test_chainlit_page_doesnt_count_a_failed_lookup(monkeypatch) -> None:
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setenv("AUTH_MODE", "oidc")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
+    svc = _lockout_service()
+    svc.get_user_by_token_for_request = AsyncMock(side_effect=RuntimeError("pool closed"))
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+
+    responses = [
+        await middleware.dispatch(
+            _chainlit_lockout_request({CHAINLIT_TOKEN_COOKIE_NAME: "configured-admin-token"}), _chainlit_page_reached
+        )
+        for _ in range(3)
+    ]
+
+    assert [response.status_code for response in responses] == [302] * 3
+    assert not await middleware._auth_failure_limiter.is_limited(_request(client=("192.0.2.10", 1)))
+
+
+@pytest.mark.asyncio
+async def test_chainlit_page_counts_a_refused_guess_when_another_lookup_fails(monkeypatch) -> None:
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setenv("AUTH_MODE", "oidc")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "2/minute")
+    svc = _lockout_service(tokens={"configured-admin-token": {"id": 1}})
+    svc.get_oidc_session_by_token_for_request = AsyncMock(side_effect=RuntimeError("pool timeout"))
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+
+    guesses = [
+        await middleware.dispatch(
+            _chainlit_lockout_request(
+                {SESSION_COOKIE_NAME: _SESSION_TOKEN, CHAINLIT_TOKEN_COOKIE_NAME: f"guess-{index}"}
+            ),
+            _chainlit_page_reached,
+        )
+        for index in range(3)
+    ]
+
+    assert [response.status_code for response in guesses] == [302, 302, 302]
+    # The two refused guesses were counted: the third is never looked up.
+    assert await middleware._auth_failure_limiter.is_limited(_request(client=("192.0.2.10", 1)))
+    assert [call.args[0] for call in svc.get_user_by_token_for_request.await_args_list] == ["guess-0", "guess-1"]
+
+
+@pytest.mark.asyncio
+async def test_chainlit_page_retries_credentials_whose_lookup_failed(monkeypatch) -> None:
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setenv("AUTH_MODE", "oidc")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "5/minute")
+    svc = _lockout_service(sessions={_SESSION_TOKEN: {"id": 7}})
+    svc.get_oidc_session_by_token_for_request = AsyncMock(side_effect=[RuntimeError("pool timeout"), {"id": 3}])
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    cookies = {SESSION_COOKIE_NAME: _SESSION_TOKEN, CHAINLIT_TOKEN_COOKIE_NAME: "configured-admin-tokne"}
+
+    first = await middleware.dispatch(_chainlit_lockout_request(cookies), _chainlit_page_reached)
+    second = await middleware.dispatch(_chainlit_lockout_request(cookies), _chainlit_page_reached)
+
+    assert first.status_code == 302
+    assert second.status_code == 200
+    assert svc.get_oidc_session_by_token_for_request.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_page_counts_a_guessable_bearer_sent_with_a_generated_cookie(monkeypatch) -> None:
+    monkeypatch.setenv("AUTH_MODE", "oidc")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "2/minute")
+    svc = _lockout_service(tokens={"configured-admin-token": {"id": 1}})
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    client = ("192.0.2.10", 1)
+
+    guesses = [
+        await middleware.dispatch(
+            _request(
+                path="/",
+                headers={
+                    "cookie": f"{SESSION_COOKIE_NAME}=random" + f"{index:037d}",
+                    "authorization": f"Bearer guess-{index}",
+                },
+                client=client,
+            ),
+            _unused_call_next,
+        )
+        for index in range(3)
+    ]
+
+    assert [response.status_code for response in guesses] == [302, 302, 302]
+    # Both guesses counted: locked out, the third is never looked up.
+    assert await middleware._auth_failure_limiter.is_limited(_request(client=client))
+    assert [call.args[0] for call in svc.get_user_by_token_for_request.await_args_list] == ["guess-0", "guess-1"]
+
+
+@pytest.mark.asyncio
+async def test_credentials_are_checked_again_once_the_window_reopens_with_the_lockout_budget_spent(
+    monkeypatch,
+) -> None:
+    import time
+
+    now = [1000.0]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    monkeypatch.setenv("AUTH_MODE", "token")
+    monkeypatch.setenv("AUTH_TOKEN", "configured-admin-token")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
+    svc = _lockout_service(tokens={"configured-admin-token": {"id": 1}})
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    client = ("192.0.2.10", 1)
+    await _lock_out(middleware, client=client)
+
+    now[0] = 1010.0
+    for index in range(5):  # Spends the lockout's budget, which lasts until 1070.
+        await middleware.dispatch(
+            _request(headers={"authorization": f"Bearer or-{index:032x}"}, client=client), _unused_call_next
+        )
+    assert await middleware._auth_failure_limiter.checks_exhausted(_request(client=client))
+    now[0] = 1061.0
+    reopened = await middleware.dispatch(
+        _request(headers={"authorization": "Bearer configured-admin-token"}, client=client), _unused_call_next
+    )
+
+    assert reopened.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_a_failed_page_cookie_asks_for_a_login_once_the_lockout_budget_is_spent(monkeypatch) -> None:
+    monkeypatch.setenv("AUTH_MODE", "oidc")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
+    svc = _lockout_service()
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    client = ("192.0.2.10", 1)
+    await _lock_out(middleware, client=client)
+    cookies = [f"spray{index:038d}" for index in range(5)]
+
+    for cookie in cookies:
+        await middleware.dispatch(
+            _request(path="/", headers={"cookie": f"{SESSION_COOKIE_NAME}={cookie}"}, client=client), _unused_call_next
+        )
+    assert await middleware._auth_failure_limiter.checks_exhausted(_request(client=client))
+    again = await middleware.dispatch(
+        _request(path="/", headers={"cookie": f"{SESSION_COOKIE_NAME}={cookies[0]}"}, client=client),
+        _unused_call_next,
+    )
+
+    assert again.status_code == 302
+
+
+async def _spend_lockout_budget(middleware, client=("192.0.2.10", 1)):
+    """Lock the client out, then fail five generated tokens: five times the limit of 1."""
+    await _lock_out(middleware, client=client)
+    for index in range(5):
+        await middleware.dispatch(
+            _request(headers={"authorization": f"Bearer or-{index:032x}"}, client=client), _unused_call_next
+        )
+    assert await middleware._auth_failure_limiter.checks_exhausted(_request(client=client))
+
+
+@pytest.mark.asyncio
+async def test_users_already_working_keep_going_once_the_lockout_budget_is_spent(monkeypatch) -> None:
+    """A spray from a shared address can't cut off the users already working behind it."""
+    monkeypatch.setenv("AUTH_MODE", "token")
+    monkeypatch.setenv("AUTH_TOKEN", "configured-admin-token")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
+    active = "or-" + "a" * 32
+    newcomer = "or-" + "b" * 32
+    svc = _lockout_service(tokens={active: {"id": 7}, newcomer: {"id": 8}, "configured-admin-token": {"id": 1}})
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    client = ("192.0.2.10", 1)
+    for token in (active, "configured-admin-token"):
+        signed_in = await middleware.dispatch(
+            _request(headers={"authorization": f"Bearer {token}"}, client=client), _unused_call_next
+        )
+        assert signed_in.status_code == 200
+
+    await _spend_lockout_budget(middleware, client=client)
+    answers = {
+        token: (
+            await middleware.dispatch(
+                _request(headers={"authorization": f"Bearer {token}"}, client=client), _unused_call_next
+            )
+        ).status_code
+        for token in (active, newcomer, "configured-admin-token")
+    }
+
+    # Only generated credentials are kept: a hand-set token waits for the window.
+    assert answers == {active: 200, newcomer: 429, "configured-admin-token": 429}
+    other_address = await middleware.dispatch(
+        _request(headers={"authorization": f"Bearer {active}"}, client=("192.0.2.11", 1)), _unused_call_next
+    )
+    assert other_address.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_a_revoked_token_loses_its_pass_through_a_spent_lockout_budget(monkeypatch) -> None:
+    monkeypatch.setenv("AUTH_MODE", "token")
+    monkeypatch.setenv("AUTH_TOKEN", "configured-admin-token")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
+    active = "or-" + "a" * 32
+    tokens = {active: {"id": 7}}
+    svc = _lockout_service(tokens=tokens)
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    client = ("192.0.2.10", 1)
+    await middleware.dispatch(_request(headers={"authorization": f"Bearer {active}"}, client=client), _unused_call_next)
+    await _spend_lockout_budget(middleware, client=client)
+
+    del tokens[active]
+    revoked = await middleware.dispatch(
+        _request(headers={"authorization": f"Bearer {active}"}, client=client), _unused_call_next
+    )
+    tokens[active] = {"id": 7}
+    lookups = svc.get_user_by_token_for_request.await_count
+    again = await middleware.dispatch(
+        _request(headers={"authorization": f"Bearer {active}"}, client=client), _unused_call_next
+    )
+
+    assert revoked.status_code == 429
+    assert again.status_code == 429
+    assert svc.get_user_by_token_for_request.await_count == lookups
+    assert not middleware._has_recently_authenticated("ip:192.0.2.10", (active, "token"))
+    assert "ip:192.0.2.10" not in middleware._recently_authenticated
+    assert middleware._recently_authenticated_count == 0
+
+
+@pytest.mark.asyncio
+async def test_a_chat_page_load_keeps_its_session_through_a_spent_lockout_budget(monkeypatch) -> None:
+    monkeypatch.setenv("AUTH_MODE", "oidc")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
+    svc = _lockout_service(sessions={_SESSION_TOKEN: {"id": 7}})
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    first = await middleware.dispatch(
+        _chainlit_lockout_request({SESSION_COOKIE_NAME: _SESSION_TOKEN}), _chainlit_page_reached
+    )
+    await _spend_lockout_budget(middleware)
+
+    again = await middleware.dispatch(
+        _chainlit_lockout_request({SESSION_COOKIE_NAME: _SESSION_TOKEN}), _chainlit_page_reached
+    )
+
+    assert [first.status_code, again.status_code] == [200, 200]
+
+
+@pytest.mark.asyncio
+async def test_the_lockout_pass_lasts_two_windows_from_the_last_success(monkeypatch) -> None:
+    monkeypatch.setenv("AUTH_MODE", "token")
+    monkeypatch.setenv("AUTH_TOKEN", "configured-admin-token")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
+    active = "or-" + "a" * 32
+    svc = _lockout_service(tokens={active: {"id": 7}})
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    client = ("192.0.2.10", 1)
+    now = [5000.0]
+    monkeypatch.setattr(auth_module.time, "monotonic", lambda: now[0])
+    await middleware.dispatch(_request(headers={"authorization": f"Bearer {active}"}, client=client), _unused_call_next)
+    await _spend_lockout_budget(middleware, client=client)
+
+    now[0] = 5100.0  # A success refreshes the pass: it now lasts until 5220.
+    refreshed = await middleware.dispatch(
+        _request(headers={"authorization": f"Bearer {active}"}, client=client), _unused_call_next
+    )
+    now[0] = 5200.0
+    still = await middleware.dispatch(
+        _request(headers={"authorization": f"Bearer {active}"}, client=client), _unused_call_next
+    )
+    now[0] = 5321.0
+    expired = await middleware.dispatch(
+        _request(headers={"authorization": f"Bearer {active}"}, client=client), _unused_call_next
+    )
+
+    assert [refreshed.status_code, still.status_code, expired.status_code] == [200, 200, 429]
+
+
+def _pass_middleware(monkeypatch, cap: int, tokens):
+    monkeypatch.setenv("AUTH_MODE", "token")
+    monkeypatch.setenv("AUTH_TOKEN", "configured-admin-token")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    assert auth_module._RECENT_AUTHENTICATED_CACHE_MAX_ENTRIES == 16384
+    assert auth_module._RECENT_REJECTED_CACHE_MAX_ENTRIES == 1024
+    monkeypatch.setattr(auth_module, "_RECENT_AUTHENTICATED_CACHE_MAX_ENTRIES", cap)
+    svc = _lockout_service(tokens={token: {"id": index} for index, token in enumerate(tokens)})
+    return AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+
+
+async def _succeed(middleware, token: str, host: str) -> None:
+    response = await middleware.dispatch(
+        _request(headers={"authorization": f"Bearer {token}"}, client=(host, 1)), _unused_call_next
+    )
+    assert response.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_the_lockout_pass_keeps_an_address_s_most_recent_successes(monkeypatch) -> None:
+    a, b, c = (f"or-{index:032x}" for index in (101, 102, 103))
+    middleware = _pass_middleware(monkeypatch, 2, (a, b, c))
+
+    for token in (a, b, a, c):  # The second success moves a past b.
+        await _succeed(middleware, token, "192.0.2.10")
+
+    kept = [middleware._has_recently_authenticated("ip:192.0.2.10", (token, "token")) for token in (a, b, c)]
+    assert kept == [True, False, True]
+
+
+@pytest.mark.asyncio
+async def test_the_lockout_pass_gives_way_at_the_address_quiet_longest(monkeypatch) -> None:
+    """Successes elsewhere can't push out an address whose users are active."""
+    a, b, c, d = (f"or-{index:032x}" for index in (101, 102, 103, 104))
+    middleware = _pass_middleware(monkeypatch, 3, (a, b, c, d))
+
+    await _succeed(middleware, a, "192.0.2.10")
+    await _succeed(middleware, b, "192.0.2.11")
+    await _succeed(middleware, a, "192.0.2.10")
+    await _succeed(middleware, c, "192.0.2.12")
+    await _succeed(middleware, d, "192.0.2.12")
+
+    assert middleware._has_recently_authenticated("ip:192.0.2.10", (a, "token"))
+    assert not middleware._has_recently_authenticated("ip:192.0.2.11", (b, "token"))
+    assert middleware._recently_authenticated_count == 3
+    assert list(middleware._recently_authenticated) == ["ip:192.0.2.10", "ip:192.0.2.12"]
+
+
+@pytest.mark.asyncio
+async def test_a_spent_lockout_budget_checks_only_the_leading_credentials_that_authenticated(monkeypatch) -> None:
+    """A later credential can't authenticate past an earlier one that isn't checked."""
+    monkeypatch.setenv("AUTH_MODE", "oidc")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
+    fresh = "fresh" + "0123456789" * 3 + "abcdefgh"
+    svc = _lockout_service(sessions={_SESSION_TOKEN: {"id": 7}, fresh: {"id": 8}})
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    client = ("192.0.2.10", 1)
+    await middleware.dispatch(
+        _request(headers={"authorization": f"Bearer {_SESSION_TOKEN}"}, client=client), _unused_call_next
+    )
+    await _spend_lockout_budget(middleware, client=client)
+
+    behind_fresh_cookie = await middleware.dispatch(
+        _request(
+            headers={"cookie": f"{SESSION_COOKIE_NAME}={fresh}", "authorization": f"Bearer {_SESSION_TOKEN}"},
+            client=client,
+        ),
+        _unused_call_next,
+    )
+    alone = await middleware.dispatch(
+        _request(headers={"authorization": f"Bearer {_SESSION_TOKEN}"}, client=client), _unused_call_next
+    )
+
+    assert behind_fresh_cookie.status_code == 429
+    assert alone.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_a_kept_cookie_that_fails_on_a_page_asks_for_a_login_on_reload_too(monkeypatch) -> None:
+    monkeypatch.setenv("AUTH_MODE", "oidc")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
+    sessions = {_SESSION_TOKEN: {"id": 7}}
+    svc = _lockout_service(sessions=sessions)
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    client = ("192.0.2.10", 1)
+    page = _request(path="/", headers={"cookie": f"{SESSION_COOKIE_NAME}={_SESSION_TOKEN}"}, client=client)
+    assert (await middleware.dispatch(page, _unused_call_next)).status_code == 200
+    await _spend_lockout_budget(middleware, client=client)
+
+    del sessions[_SESSION_TOKEN]  # The session expires during the spray.
+    answers = [
+        (
+            await middleware.dispatch(
+                _request(path="/", headers={"cookie": f"{SESSION_COOKIE_NAME}={_SESSION_TOKEN}"}, client=client),
+                _unused_call_next,
+            )
+        ).status_code
+        for _ in range(2)
+    ]
+
+    assert answers == [302, 302]
+
+
+@pytest.mark.asyncio
+async def test_nothing_to_check_during_the_lockout_isnt_counted_and_a_page_still_asks_for_a_login(monkeypatch) -> None:
+    monkeypatch.setenv("AUTH_MODE", "oidc")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
+    svc = _lockout_service()
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    client = ("192.0.2.10", 1)
+    limiter = middleware._auth_failure_limiter
+    await _lock_out(middleware, client=client)
+
+    missing = await middleware.dispatch(_request(client=client), _unused_call_next)
+    stats = await limiter._limiter.get_window_stats(limiter._lockout_limit, "auth-lockout", "ip:192.0.2.10")
+    assert missing.status_code == 429
+    assert stats.remaining == limiter._lockout_limit.amount
+
+    for index in range(5):
+        await middleware.dispatch(
+            _request(headers={"authorization": f"Bearer or-{index:032x}"}, client=client), _unused_call_next
+        )
+    assert await limiter.checks_exhausted(_request(client=client))
+    page = await middleware.dispatch(_request(path="/", client=client), _unused_call_next)
+    assert page.status_code == 302
+
+
+@pytest.mark.asyncio
+async def test_a_failed_credential_isnt_taken_for_the_same_value_sent_as_another_kind(monkeypatch) -> None:
+    monkeypatch.setenv("AUTH_MODE", "oidc")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "2/minute")
+    svc = _lockout_service(tokens={_GENERATED_TOKEN: {"id": 7}})
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+
+    as_session = await middleware.dispatch(
+        _chainlit_lockout_request({SESSION_COOKIE_NAME: _GENERATED_TOKEN}), _chainlit_page_reached
+    )
+    as_token = await middleware.dispatch(
+        _chainlit_lockout_request({CHAINLIT_TOKEN_COOKIE_NAME: _GENERATED_TOKEN}), _chainlit_page_reached
+    )
+
+    assert as_session.status_code == 302
+    assert as_token.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_an_oidc_bearer_user_token_keeps_its_pass_through_a_spent_lockout_budget(monkeypatch) -> None:
+    """In OIDC mode a Bearer is tried as a session first: the same secret doesn't stop its own pass."""
+    monkeypatch.setenv("AUTH_MODE", "oidc")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
+    active = "or-" + "a" * 32
+    svc = _lockout_service(tokens={active: {"id": 7}})
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    client = ("192.0.2.10", 1)
+    first = await middleware.dispatch(
+        _request(headers={"authorization": f"Bearer {active}"}, client=client), _unused_call_next
+    )
+    await _spend_lockout_budget(middleware, client=client)
+    # A large spray can push out the mark that the session attempt failed.
+    middleware._recently_rejected.clear()
+
+    again = await middleware.dispatch(
+        _request(headers={"authorization": f"Bearer {active}"}, client=client), _unused_call_next
+    )
+
+    assert [first.status_code, again.status_code] == [200, 200]
+
+
+@pytest.mark.asyncio
+async def test_a_cookie_that_failed_lately_doesnt_stop_a_kept_bearer_once_the_budget_is_spent(monkeypatch) -> None:
+    monkeypatch.setenv("AUTH_MODE", "oidc")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
+    stale = "stale" + "0123456789" * 3 + "abcdefgh"
+    svc = _lockout_service(sessions={_SESSION_TOKEN: {"id": 7}})
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    client = ("192.0.2.10", 1)
+    both = {"cookie": f"{SESSION_COOKIE_NAME}={stale}", "authorization": f"Bearer {_SESSION_TOKEN}"}
+    # The stale cookie fails, then the Bearer authenticates: both are noted.
+    assert (await middleware.dispatch(_request(headers=both, client=client), _unused_call_next)).status_code == 200
+    await _spend_lockout_budget(middleware, client=client)
+
+    again = await middleware.dispatch(_request(headers=both, client=client), _unused_call_next)
+
+    assert again.status_code == 200
+    assert middleware._has_recently_failed("ip:192.0.2.10", (stale, "session"))
+
+
+@pytest.mark.asyncio
+async def test_nothing_is_kept_for_a_lockout_while_rate_limiting_is_off(monkeypatch) -> None:
+    monkeypatch.setenv("AUTH_MODE", "token")
+    monkeypatch.setenv("AUTH_TOKEN", "configured-admin-token")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "false")
+    active = "or-" + "a" * 32
+    svc = _lockout_service(tokens={active: {"id": 7}})
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+
+    for token in (active, "or-" + "b" * 32):
+        await middleware.dispatch(
+            _request(headers={"authorization": f"Bearer {token}"}, client=("192.0.2.10", 1)), _unused_call_next
+        )
+
+    assert middleware._recently_authenticated_count == 0
+    assert not middleware._recently_authenticated
+    assert not middleware._recently_rejected
+
+
+@pytest.mark.asyncio
+async def test_expired_passes_are_cleared_from_the_count(monkeypatch) -> None:
+    monkeypatch.setenv("AUTH_MODE", "token")
+    monkeypatch.setenv("AUTH_TOKEN", "configured-admin-token")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
+    a, b, c = (f"or-{index:032x}" for index in (101, 102, 103))
+    svc = _lockout_service(tokens={a: {"id": 1}, b: {"id": 2}, c: {"id": 3}})
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    now = [5000.0]
+    monkeypatch.setattr(auth_module.time, "monotonic", lambda: now[0])
+    await _succeed(middleware, a, "192.0.2.10")
+    await _succeed(middleware, c, "192.0.2.11")
+
+    now[0] = 5121.0  # Both have expired: a success at the same address clears a.
+    await _succeed(middleware, b, "192.0.2.10")
+    assert middleware._recently_authenticated_count == 2
+    assert list(middleware._recently_authenticated["ip:192.0.2.10"]) == [(middleware._token_fingerprint(b), "token")]
+
+    # Looking up an expired pass clears it, and its address with it.
+    assert not middleware._has_recently_authenticated("ip:192.0.2.11", (c, "token"))
+    assert middleware._recently_authenticated_count == 1
+    assert "ip:192.0.2.11" not in middleware._recently_authenticated
+
+
+def test_failure_marks_expire_clear_on_success_and_stay_capped(monkeypatch) -> None:
+    monkeypatch.setenv("AUTH_MODE", "token")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: None)
+    now = [5000.0]
+    monkeypatch.setattr(auth_module.time, "monotonic", lambda: now[0])
+    identity = "ip:192.0.2.10"
+    a, b, c = (f"or-{index:032x}" for index in (101, 102, 103))
+
+    middleware._note_check(identity, (a, "token"), authenticated=False)
+    middleware._note_check(identity, (a, "token"), authenticated=True)
+    assert not middleware._has_recently_failed(identity, (a, "token"))
+
+    middleware._note_check(identity, (b, "token"), authenticated=False)
+    now[0] = 5121.0  # Two windows later.
+    assert not middleware._has_recently_failed(identity, (b, "token"))
+
+    monkeypatch.setattr(auth_module, "_RECENT_REJECTED_CACHE_MAX_ENTRIES", 2)
+    for token in (a, b, a, c):  # Failing again moves a past b.
+        middleware._note_check(identity, (token, "token"), authenticated=False)
+    failed = [middleware._has_recently_failed(identity, (token, "token")) for token in (a, b, c)]
+    assert failed == [True, False, True]
+
+
+@pytest.mark.asyncio
+async def test_a_skipped_stale_cookie_doesnt_block_a_kept_bearer_however_long_the_spray(monkeypatch) -> None:
+    monkeypatch.setenv("AUTH_MODE", "oidc")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
+    stale = "stale" + "0123456789" * 3 + "abcdefgh"
+    svc = _lockout_service(sessions={_SESSION_TOKEN: {"id": 7}})
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    client = ("192.0.2.10", 1)
+    both = {"cookie": f"{SESSION_COOKIE_NAME}={stale}", "authorization": f"Bearer {_SESSION_TOKEN}"}
+    assert (await middleware.dispatch(_request(headers=both, client=client), _unused_call_next)).status_code == 200
+    await _spend_lockout_budget(middleware, client=client)
+    # The limiter's buckets stay full (the spray goes on); the caches' clock moves.
+    now = [auth_module.time.monotonic()]
+    monkeypatch.setattr(auth_module.time, "monotonic", lambda: now[0])
+
+    answers = []
+    for _ in range(4):
+        now[0] += 50
+        answers.append(
+            (await middleware.dispatch(_request(headers=both, client=client), _unused_call_next)).status_code
+        )
+
+    assert answers == [200, 200, 200, 200]
+
+
+@pytest.mark.asyncio
+async def test_a_kept_bearer_session_that_fails_on_a_page_asks_for_a_login_on_reload_too(monkeypatch) -> None:
+    """The Bearer is tried as two kinds: the failure is noted as the next request looks it up."""
+    monkeypatch.setenv("AUTH_MODE", "oidc")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
+    sessions = {_SESSION_TOKEN: {"id": 7}}
+    svc = _lockout_service(sessions=sessions)
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    client = ("192.0.2.10", 1)
+    page = {"authorization": f"Bearer {_SESSION_TOKEN}"}
+    assert (
+        await middleware.dispatch(_request(path="/", headers=page, client=client), _unused_call_next)
+    ).status_code == 200
+    await _spend_lockout_budget(middleware, client=client)
+
+    del sessions[_SESSION_TOKEN]
+    answers = [
+        (await middleware.dispatch(_request(path="/", headers=page, client=client), _unused_call_next)).status_code
+        for _ in range(2)
+    ]
+
+    assert answers == [302, 302]
+
+
+@pytest.mark.parametrize("limit", ["7/30 seconds", "20/minute", "20/2 hours"])
+def test_lockout_buckets_share_the_failure_window(monkeypatch, limit) -> None:
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", limit)
+    limiter = AuthFailureRateLimiter()
+
+    assert limiter._lockout_limit.get_expiry() == limiter._limit.get_expiry()
+    assert limiter._failed_credential_limit.get_expiry() == limiter._limit.get_expiry()
+    assert limiter._lockout_limit.amount == 5 * limiter._limit.amount
+    assert limiter._failed_credential_limit.amount == 1
+    assert limiter._loopback_lockout_limit.get_expiry() == limiter._limit.get_expiry()
+    assert limiter._loopback_lockout_limit.amount == 50 * limiter._limit.amount
 
 
 @pytest.mark.asyncio

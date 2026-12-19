@@ -350,12 +350,33 @@ for that case.
 ## OpenRAG UNRELEASED: a failed-auth lockout
 
 A locked-out client address still has the credentials OpenRAG generates checked:
-user tokens (`or-` plus 32 lowercase hex digits) and OIDC session cookies. A valid
+user tokens (`or-` plus 32 lowercase hex digits) and OIDC session tokens. A valid
 one works even if it wasn't used recently from that address; until now, only one
-validated in the last two failure windows did. A hand-chosen `AUTH_TOKEN` still gets `429`
-during the lockout, as before. Failures during a lockout now count too, up to five
-times `RATE_LIMIT_AUTH_FAILURE`: past that, every credential from the address gets
-`429` until the window passes.
+validated in the last two failure windows did. An invalid one gets `429`. In OIDC
+mode, a browser page with no credential, or with a generated one that failed, asks
+for a login instead of answering `429`, so users behind the address can sign in again.
+
+Credentials that failed from an address, or a request with none, are no longer
+checked or counted again within the window, lockout or not: a script retrying a
+stale or mistyped token counts one failure per window, and with a limit above 1 can
+no longer keep its address locked out on its own. This holds for a credential refused
+for a passing reason too, such as an identity provider outage during a session
+refresh: it isn't checked again until the window passes.
+
+A hand-chosen `AUTH_TOKEN` still gets `429` during the lockout, as before, unless it
+has the shape of a generated token or session, or a generated credential that comes
+before it authenticates the request. Failures of different credentials during a
+lockout now count too, up to five times `RATE_LIMIT_AUTH_FAILURE` over a moving
+window: past that, only generated credentials that authenticated from the address
+in the last two failure windows keep working, as they did through any lockout until
+now, and any other gets `429`, on pages too.
+The loopback
+address, which Chat's calls to the API share for every user, gets fifty times the
+limit instead.
+
+In OIDC mode, a page or a Chat page load whose credentials fail now counts the
+failure, as an API route always did, and Chat page loads go through the lockout
+like other pages.
 
 Nothing to change on upgrade.
 
@@ -584,7 +605,7 @@ Then, before starting OpenRAG, or recreating it if 2.3.6 is running:
   lasts 15 days, restarts included.
 
 Generate each new value with `printf 'or-%s\n' "$(openssl rand -hex 16)"`: an
-`AUTH_TOKEN` in that format keeps working during a failed-auth lockout (see
+`AUTH_TOKEN` in that format is still checked during a failed-auth lockout (see
 [OpenRAG 2.3.6](#openrag-236)), and each value must be at least 12 characters.
 With Compose, put these values in the environment file 2.3.6 reads, the one
 `OPENRAG_ENV_FILE` names (`infra/compose/.env` by default): 2.3.6 ignores
