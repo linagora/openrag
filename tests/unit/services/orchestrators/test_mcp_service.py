@@ -1321,3 +1321,14 @@ async def test_get_file_chunks_caps_page_size():
     out = await svc.get_file_chunks(partition="a", file_id="f1", allowed_partitions=["a"], offset=0, limit=-1)
     assert len(out["chunks"]) == _MAX_CHUNKS_PER_CALL
     assert out["has_more"] is True
+
+
+@pytest.mark.asyncio
+async def test_task_status_uses_authorized_queue_snapshot():
+    from core.models.catalog import QueueTaskDetails
+
+    details = QueueTaskDetails({"user_id": 1, "error_code": "dependency_unavailable"}, "QUEUED")
+    service = _service(jobs=FakeJobs(details=details), indexing=FakeIndexing(state="SERIALIZING"))
+    result = await service.get_task_status(task_id="t1", user_id=1, is_admin=False)
+    assert result["task_state"] == "QUEUED"
+    assert result["details"] == details

@@ -115,6 +115,7 @@ def _task_state_manager() -> MagicMock:
 
 def _document_repo() -> MagicMock:
     repo = MagicMock()
+    repo.file_revision = AsyncMock(return_value="1")
     repo.claim_content_sha256 = AsyncMock(return_value=None)
     repo.get_recoverable_content_sha256_claim = AsyncMock(return_value=None)
     repo.renew_content_sha256_claim = AsyncMock(return_value=True)
