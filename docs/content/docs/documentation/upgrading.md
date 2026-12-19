@@ -13,6 +13,19 @@ The commands are written for bash. In zsh, run `setopt interactive_comments sh_w
 first. Without it, zsh does not treat `#` as the start of a comment and does not
 split `$DC` into `docker compose`, so the commands below fail.
 
+## OpenRAG UNRELEASED: a replace keeps the file's metadata
+
+Replacing a file (`PUT /indexer/partition/{partition}/file/{file_id}`) now keeps the
+metadata the previous version had: `created_at`, `title`, `relationship_id`,
+`parent_id` and any custom key. Keys the request sends replace those values; until now,
+a key left out was dropped. What described the previous bytes is not kept: the file
+name, size and content hash come from the new file, and `mimetype`, `language` and
+`source_url` only if the request sends them.
+
+A client that relied on a replace to drop a key now keeps it. To change a kept value,
+send the key again in the replace's `metadata`; this includes
+`relationship_id` and `parent_id`, which a replace without them no longer clears.
+
 ## OpenRAG UNRELEASED: Marker memory on large PDFs
 
 Marker no longer extracts the images of a PDF whose partition does not caption
