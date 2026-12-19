@@ -33,6 +33,7 @@ from services.workers.indexing_worker import MAX_VECTOR_WRITE_WAIT_SECONDS, Queu
 
 if TYPE_CHECKING:
     from core.config.root import Settings
+    from services.workers.indexer_pool import IndexingRuntime
 
 logger = get_logger()
 
@@ -58,7 +59,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         required=True,
         help="A lane to claim jobs from; repeat it for several.",
     )
-    parser.add_argument("--concurrency", type=int, default=4, help="How many jobs run at once (default 4).")
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=4,
+        help=(
+            "How many jobs of each lane without an engine of its own (cpu, remote) run at once (default 4). "
+            "A GPU lane runs as many as its engine has slots (MARKER_MAX_PROCESSES, DOCLING_MAX_TASKS_PER_WORKER)."
+        ),
+    )
     parser.add_argument(
         "--shutdown-grace",
         type=float,
@@ -106,6 +115,16 @@ def _vector_write_wait(timeout: float) -> float:
     return timeout
 
 
+def lane_concurrency(runtime: IndexingRuntime, lanes: Sequence[str]) -> dict[str, int]:
+    """How many jobs each lane with an engine of its own runs at once: its engine's slots."""
+    limits: dict[str, int] = {}
+    for lane in lanes:
+        capacity = runtime.capacity(lane)
+        if capacity is not None:
+            limits[lane] = capacity
+    return limits
+
+
 def heartbeat_repository_opener(
     settings: Settings,
 ) -> Callable[[], Awaitable[tuple[JobRepository, Callable[[], Awaitable[None]]]]]:
@@ -135,13 +154,15 @@ async def main(argv: Sequence[str] | None = None) -> None:
     failure: BaseException | None = None
     try:
         await container.initialize_indexing_worker()
+        runtime = create_indexing_runtime(container)
         worker = QueueWorker(
-            runtime=create_indexing_runtime(container),
+            runtime=runtime,
             job_repo=container.job_repo,
             document_repo=container.document_repo,
             vector_store=container.vector_store,
             lanes=args.lane,
             concurrency=args.concurrency,
+            lane_concurrency=lane_concurrency(runtime, args.lane),
             open_heartbeat_repository=heartbeat_repository_opener(settings),
             shutdown_grace_seconds=args.shutdown_grace,
             vector_write_timeout=_vector_write_wait(settings.vectordb.timeout),

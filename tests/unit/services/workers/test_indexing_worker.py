@@ -14,7 +14,13 @@ from unittest.mock import MagicMock
 import pytest
 from core.models.catalog import DocumentStatus, IndexationJob
 from core.ports.task_state import TaskRef
-from services.workers.indexing_worker import Heartbeat, QueueWorker, _Run, new_lease_owner
+from services.workers.indexing_worker import (
+    ENGINE_CLOSE_GRACE_SECONDS,
+    Heartbeat,
+    QueueWorker,
+    _Run,
+    new_lease_owner,
+)
 
 
 class _Clock:
@@ -286,8 +292,18 @@ class _IndexingWorker:
 
 
 class _Runtime:
+    def __init__(self) -> None:
+        self.lifecycle: list = []
+
     def build_worker(self, task_state, *, max_active_tasks: int) -> object:
+        self.max_active_tasks = max_active_tasks
         return _IndexingWorker()
+
+    async def start(self, lanes) -> None:
+        self.lifecycle.append(("start", list(lanes)))
+
+    async def close(self, grace: float) -> None:
+        self.lifecycle.append(("close", grace))
 
 
 def _queue_worker(**kwargs: Any) -> QueueWorker:
@@ -496,6 +512,7 @@ class _Vectors:
 
 class _Uploads(_Runtime):
     def __init__(self) -> None:
+        super().__init__()
         self.settled: list[tuple[Any, bool]] = []
 
     async def settle_upload(self, object_key, path, *, succeeded: bool) -> None:
@@ -773,7 +790,7 @@ async def test_jobs_claimed_after_a_shutdown_are_given_back_without_starting() -
     jobs = _Jobs()
     jobs.claimed = [_job(1, "job-1"), _job(3, "job-2")]
     worker, _ = _decider(jobs)
-    worker._concurrency = 2
+    worker._lane_limits = {"cpu": 2}
     worker._shutdown = asyncio.Event()
     claim = jobs.claim_jobs
 
@@ -1751,3 +1768,221 @@ async def test_time_spent_finishing_reports_counts_towards_the_write_deadline(mo
     await run.task
 
     assert waits == [1, module.FINISH_TIMEOUT_SECONDS, 53 + module.DRAIN_ABANDON_TIMEOUT_SECONDS]
+
+
+# --- The lanes' engines: started before the first claim, closed on the way out (#1585) ---
+
+
+def _quiet_heartbeat(worker: QueueWorker, monkeypatch, started: list | None = None) -> None:
+    monkeypatch.setattr(worker._heartbeat, "start", lambda: started.append(True) if started is not None else None)
+    monkeypatch.setattr(worker._heartbeat, "stop", lambda: None)
+
+
+def _lane_job(lane: str, job_id: str, attempt: int = 1) -> IndexationJob:
+    return IndexationJob(id=job_id, partition="p", file_id=job_id, attempt=attempt, lane=lane, object_key="k")
+
+
+@pytest.mark.asyncio
+async def test_the_lanes_start_before_the_first_claim_and_close_after_the_drain(monkeypatch) -> None:
+    worker = _queue_worker(lanes=["gpu-marker"], lane_concurrency={"gpu-marker": 2})
+    runtime = worker._runtime
+    _quiet_heartbeat(worker, monkeypatch)
+    seen_at_claim: list = []
+
+    async def claim() -> list:
+        seen_at_claim.append((list(runtime.lifecycle), worker.ready))
+        worker.request_shutdown()
+        seen_at_claim.append(worker.ready)  # a probe stops routing here before the drain ends
+        return []
+
+    worker._claim = claim
+
+    await asyncio.wait_for(worker.run(), 5)
+
+    assert seen_at_claim == [([("start", ["gpu-marker"])], True), False]
+    assert runtime.lifecycle == [("start", ["gpu-marker"]), ("close", ENGINE_CLOSE_GRACE_SECONDS)]
+    assert not worker.ready
+
+
+@pytest.mark.asyncio
+async def test_a_failed_start_claims_nothing_closes_what_it_started_and_raises(monkeypatch) -> None:
+    worker = _queue_worker(lanes=["gpu-docling"])
+    runtime = worker._runtime
+    started: list = []
+    _quiet_heartbeat(worker, monkeypatch, started)
+
+    async def start(lanes) -> None:
+        runtime.lifecycle.append(("start", list(lanes)))
+        raise RuntimeError("CUDA out of memory")
+
+    async def claim() -> list:
+        raise AssertionError("claimed before the lanes started")
+
+    runtime.start = start
+    worker._claim = claim
+
+    with pytest.raises(RuntimeError, match="CUDA out of memory"):
+        await asyncio.wait_for(worker.run(), 5)
+
+    assert runtime.lifecycle == [("start", ["gpu-docling"]), ("close", ENGINE_CLOSE_GRACE_SECONDS)]
+    assert started == []  # no heartbeat: there is no lease to renew
+    assert not worker.ready
+
+
+@pytest.mark.asyncio
+async def test_a_shutdown_while_the_lanes_start_closes_them_and_claims_nothing(monkeypatch) -> None:
+    worker = _queue_worker(lanes=["gpu-marker"])
+    runtime = worker._runtime
+    started: list = []
+    _quiet_heartbeat(worker, monkeypatch, started)
+    loading = asyncio.Event()
+    ready_while_loading: list[bool] = []
+
+    async def start(lanes) -> None:
+        loading.set()
+        await asyncio.Event().wait()  # Marker's models, still loading
+
+    async def claim() -> list:
+        raise AssertionError("claimed before the lanes started")
+
+    runtime.start = start
+    worker._claim = claim
+    running = asyncio.create_task(worker.run())
+    await asyncio.wait_for(loading.wait(), 5)
+    ready_while_loading.append(worker.ready)
+    worker.request_shutdown()
+
+    await asyncio.wait_for(running, 5)
+
+    assert ready_while_loading == [False]
+    assert runtime.lifecycle == [("close", ENGINE_CLOSE_GRACE_SECONDS)]
+    assert started == []
+
+
+@pytest.mark.asyncio
+async def test_a_heartbeat_that_cannot_start_closes_the_lanes(monkeypatch) -> None:
+    worker = _queue_worker(lanes=["gpu-marker"])
+    runtime = worker._runtime
+
+    def no_connection() -> None:
+        raise TimeoutError("The heartbeat could not open its database connection in time.")
+
+    monkeypatch.setattr(worker._heartbeat, "start", no_connection)
+    monkeypatch.setattr(worker._heartbeat, "stop", lambda: None)
+
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(worker.run(), 5)
+
+    assert runtime.lifecycle == [("start", ["gpu-marker"]), ("close", ENGINE_CLOSE_GRACE_SECONDS)]
+
+
+@pytest.mark.asyncio
+async def test_a_loop_that_fails_still_closes_the_lanes(monkeypatch) -> None:
+    worker = _queue_worker(lanes=["gpu-marker"])
+    runtime = worker._runtime
+    stopped: list = []
+    monkeypatch.setattr(worker._heartbeat, "start", lambda: None)
+    monkeypatch.setattr(worker._heartbeat, "stop", lambda: stopped.append(True))
+
+    async def claim() -> list:
+        raise LookupError("unexpected")
+
+    worker._claim = claim
+
+    with pytest.raises(LookupError):
+        await asyncio.wait_for(worker.run(), 5)
+
+    assert runtime.lifecycle[-1] == ("close", ENGINE_CLOSE_GRACE_SECONDS)
+    assert stopped == [True]
+
+
+class _LaneJobs(_Jobs):
+    def __init__(self) -> None:
+        super().__init__()
+        self.claims: list[dict[str, Any]] = []
+        self.by_lane: dict[str, list[IndexationJob]] = {}
+
+    async def claim_jobs(self, **kwargs: Any) -> list[IndexationJob]:
+        self.claims.append({"lanes": kwargs["lanes"], "limit": kwargs["limit"]})
+        [lane] = kwargs["lanes"]
+        return self.by_lane.get(lane, [])[: kwargs["limit"]]
+
+
+def _lane_worker(jobs: _LaneJobs, **kwargs: Any) -> QueueWorker:
+    async def open_repository():
+        raise AssertionError("not started")
+
+    worker = QueueWorker(
+        runtime=_Runtime(),
+        job_repo=jobs,
+        document_repo=object(),
+        vector_store=object(),
+        open_heartbeat_repository=open_repository,
+        owner="me",
+        **kwargs,
+    )
+    worker._shutdown = asyncio.Event()
+    return worker
+
+
+@pytest.mark.asyncio
+async def test_each_lane_claims_up_to_its_own_free_concurrency() -> None:
+    """Two GPU lanes on one host: a single limit of 4 could take 4 Marker jobs for 2 Marker slots."""
+    jobs = _LaneJobs()
+    worker = _lane_worker(
+        jobs, lanes=["gpu-marker", "gpu-docling"], concurrency=4, lane_concurrency={"gpu-marker": 2, "gpu-docling": 1}
+    )
+    _register(worker, _Run(job=_lane_job("gpu-marker", "running")))
+
+    assert await worker._claim() == []
+    assert jobs.claims == [{"lanes": ["gpu-marker"], "limit": 1}, {"lanes": ["gpu-docling"], "limit": 1}]
+
+
+@pytest.mark.asyncio
+async def test_a_full_lane_is_not_claimed_and_the_others_still_are() -> None:
+    jobs = _LaneJobs()
+    worker = _lane_worker(jobs, lanes=["gpu-marker", "cpu"], concurrency=3, lane_concurrency={"gpu-marker": 1})
+    _register(worker, _Run(job=_lane_job("gpu-marker", "running")))
+    _register(worker, _Run(job=_lane_job("cpu", "text")))
+
+    await worker._claim()
+
+    assert jobs.claims == [{"lanes": ["cpu"], "limit": 2}]
+
+
+@pytest.mark.asyncio
+async def test_a_shutdown_during_one_lane_s_claim_skips_the_next_lanes() -> None:
+    jobs = _LaneJobs()
+    worker = _lane_worker(jobs, lanes=["gpu-marker", "gpu-docling"], concurrency=2)
+    claim = jobs.claim_jobs
+
+    async def shutdown_during_the_claim(**kwargs: Any) -> list[IndexationJob]:
+        worker.request_shutdown()
+        return await claim(**kwargs)
+
+    jobs.claim_jobs = shutdown_during_the_claim
+
+    assert await worker._claim() == []
+    assert jobs.claims == [{"lanes": ["gpu-marker"], "limit": 2}]
+
+
+def test_the_lane_limits_size_the_indexing_worker() -> None:
+    worker = _queue_worker(lanes=["cpu", "gpu-marker"], concurrency=4, lane_concurrency={"gpu-marker": 2})
+
+    assert worker._runtime.max_active_tasks == 6
+
+
+def test_a_lane_without_a_limit_of_its_own_runs_the_worker_s_concurrency() -> None:
+    worker = _queue_worker(lanes=["cpu"], concurrency=3)
+
+    assert worker._lane_limits == {"cpu": 3}
+    assert worker._runtime.max_active_tasks == 3
+
+
+@pytest.mark.parametrize(
+    ("lane_concurrency", "message"),
+    [({"gpu-docling": 1}, "doesn't serve: \\['gpu-docling'\\]"), ({"gpu-marker": 0}, "each lane")],
+)
+def test_lane_concurrency_must_name_served_lanes_and_allow_a_job(lane_concurrency, message) -> None:
+    with pytest.raises(ValueError, match=message):
+        _queue_worker(lanes=["gpu-marker"], lane_concurrency=lane_concurrency)

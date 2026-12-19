@@ -1,7 +1,9 @@
 """The queue's indexing worker: claim the jobs of its lanes, run them, settle them.
 
-One process is one worker, with one ``lease_owner`` made when it starts. Its
-loop claims up to its free concurrency and runs each job through the shared
+One process is one worker, with one ``lease_owner`` made when it starts. It
+first starts what its lanes parse with (a GPU lane's engine loads its models),
+then its loop claims, lane by lane, up to each lane's free concurrency and
+runs each job through the shared
 :class:`~services.workers.indexer_pool.IndexingRuntime`, reporting through
 :class:`~services.workers.jobs_task_state.JobsTaskState`. A heartbeat renews
 every lease it holds from a thread of its own, on a connection of its own, so
@@ -16,7 +18,8 @@ a stage that holds the event loop for minutes doesn't lose its lease.
   that deadline: the sweeper may already have handed them to another worker.
   The worker then exits with an error, as when the heartbeat thread dies.
 - On shutdown the worker stops claiming, gives its jobs the grace period to
-  finish, then stops the rest and gives their leases back, uncharged.
+  finish, then stops the rest and gives their leases back, uncharged. Then it
+  closes its lanes' engines, which kills their child processes.
 
 A job ends with its writes, then the settle (which releases its fence, slot
 and content claim under the attempt's token), then its callback, then its
@@ -33,7 +36,7 @@ import socket
 import threading
 import time
 import traceback
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -92,6 +95,11 @@ STAGE_WRITER_CLOSE_TIMEOUT_SECONDS = 10.0
 DRAIN_ABANDON_TIMEOUT_SECONDS = (
     CLEANUP_TIMEOUT_SECONDS + GIVE_BACK_TIMEOUT_SECONDS + CALLBACK_TIMEOUT_SECONDS + SETTLE_UPLOAD_TIMEOUT_SECONDS
 )
+
+#: On shutdown, after the drain, how long an engine's chunks still running may
+#: take before its children are killed. The drain has stopped every job, and
+#: a stopped conversion kills its slot's child, so none should be left.
+ENGINE_CLOSE_GRACE_SECONDS = 5.0
 
 #: Opens a job repository on a connection of the caller's thread's event loop,
 #: and returns it with the coroutine that closes it.
@@ -268,7 +276,12 @@ class _Run:
 
 
 class QueueWorker:
-    """Claims the jobs of ``lanes`` and runs up to ``concurrency`` of them at once."""
+    """Claims the jobs of ``lanes`` and runs up to each lane's concurrency of them at once.
+
+    A lane in ``lane_concurrency`` runs up to that many jobs (a GPU lane: its
+    engine's slots, so a claimed job never waits behind its own pod while
+    another pod is idle); every other lane up to ``concurrency``.
+    """
 
     def __init__(
         self,
@@ -280,6 +293,7 @@ class QueueWorker:
         lanes: Sequence[str],
         concurrency: int,
         open_heartbeat_repository: OpenRepository,
+        lane_concurrency: Mapping[str, int] | None = None,
         owner: str | None = None,
         lease_seconds: int = LEASE_SECONDS,
         heartbeat_seconds: float = HEARTBEAT_SECONDS,
@@ -293,13 +307,21 @@ class QueueWorker:
             raise ValueError("A queue worker needs at least one lane.")
         if concurrency < 1:
             raise ValueError("A queue worker runs at least one job at a time.")
+        lane_concurrency = dict(lane_concurrency or {})
+        unserved = sorted(set(lane_concurrency) - set(lanes))
+        if unserved:
+            raise ValueError(f"Concurrency given for lanes the worker doesn't serve: {unserved}")
+        if any(limit < 1 for limit in lane_concurrency.values()):
+            raise ValueError("A queue worker runs at least one job of each lane at a time.")
         self.owner = owner or new_lease_owner()
         self._runtime = runtime
         self._jobs = job_repo
         self._documents = document_repo
         self._vectors = vector_store
         self._lanes = list(lanes)
-        self._concurrency = concurrency
+        self._lane_limits = {lane: lane_concurrency.get(lane, concurrency) for lane in self._lanes}
+        # Whether the lanes have started and the loop claims: what a probe reads.
+        self._ready = False
         self._lease_seconds = lease_seconds
         self._grace = shutdown_grace_seconds
         self._vector_write_timeout = vector_write_timeout
@@ -309,7 +331,7 @@ class QueueWorker:
         self._task_state = JobsTaskState(
             job_repo, lease_seconds=lease_seconds, on_report=self._on_report, on_end=self._on_end
         )
-        self._worker = runtime.build_worker(self._task_state, max_active_tasks=concurrency)
+        self._worker = runtime.build_worker(self._task_state, max_active_tasks=sum(self._lane_limits.values()))
         # By job and attempt: an attempt the sweeper requeued can still be
         # cleaning up here when this worker claims the job's next one.
         self._runs: dict[tuple[str, int], _Run] = {}
@@ -336,20 +358,32 @@ class QueueWorker:
 
     # --- Lifecycle -----------------------------------------------------------------
 
+    @property
+    def ready(self) -> bool:
+        """True once the lanes have started and the loop claims, until shutdown is requested."""
+        return self._ready and self._shutdown is not None and not self._shutdown.is_set()
+
     def request_shutdown(self) -> None:
         """Stop claiming and drain; safe from a signal handler on the worker's loop."""
         if self._shutdown is not None:
             self._shutdown.set()
 
     async def run(self) -> None:
-        """Claim and run jobs until :meth:`request_shutdown`, then drain."""
+        """Start the lanes, claim and run jobs until :meth:`request_shutdown`, then drain."""
         self._loop = asyncio.get_running_loop()
         self._shutdown = asyncio.Event()
         self._wake = asyncio.Event()
-        await asyncio.to_thread(self._heartbeat.start)
         log = logger.bind(owner=self.owner, lanes=self._lanes)
-        log.info("Queue worker started", concurrency=self._concurrency)
+        if not await self._start_lanes(log):
+            return
         try:
+            await asyncio.to_thread(self._heartbeat.start)
+        except BaseException:
+            await self._runtime.close(ENGINE_CLOSE_GRACE_SECONDS)
+            raise
+        log.info("Queue worker started", concurrency=self._lane_limits)
+        try:
+            self._ready = True
             delay = self._poll_min
             while not self._shutdown.is_set():
                 claimed = await self._claim()
@@ -358,25 +392,70 @@ class QueueWorker:
                     continue
                 await self._wait(delay)
                 delay = min(delay * 2, self._poll_max)
+            self._ready = False
             await self._drain()
             await self._close_stage_writer()
             await self._finish_held()
         finally:
-            await asyncio.to_thread(self._heartbeat.stop)
-            log.info("Queue worker stopped")
+            self._ready = False
+            try:
+                # After the drain, which stopped every job; on an error, at once.
+                await self._runtime.close(ENGINE_CLOSE_GRACE_SECONDS)
+            finally:
+                await asyncio.to_thread(self._heartbeat.stop)
+                log.info("Queue worker stopped")
         if self._heartbeat_error is not None:
             # Exit with an error: a worker that can't keep a lease must not run.
             raise RuntimeError("The queue heartbeat stopped or fenced: this worker can't keep its leases") from (
                 self._heartbeat_error
             )
 
-    async def _claim(self) -> list[IndexationJob]:
+    async def _start_lanes(self, log: Any) -> bool:
+        """Start what the lanes parse with, before the first claim; False when asked to stop first.
+
+        A start that fails closes what it started and raises: the worker
+        exits with an error, having claimed nothing, and its deployment
+        restarts it. One stopped by a shutdown closes what it started too.
+        """
         assert self._shutdown is not None
-        free = self._concurrency - len(self._runs)
+        start = asyncio.ensure_future(self._runtime.start(self._lanes))
+        stop = asyncio.ensure_future(self._shutdown.wait())
+        try:
+            await asyncio.wait({start, stop}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            stop.cancel()
+        if not start.done():
+            log.info("Queue worker asked to stop while its lanes started")
+            start.cancel()
+            await asyncio.gather(start, return_exceptions=True)
+            await self._runtime.close(ENGINE_CLOSE_GRACE_SECONDS)
+            return False
+        try:
+            start.result()
+        except BaseException:
+            log.exception("Starting the queue worker's lanes failed")
+            await self._runtime.close(ENGINE_CLOSE_GRACE_SECONDS)
+            raise
+        return True
+
+    async def _claim(self) -> list[IndexationJob]:
+        """Claim, lane by lane, up to each lane's free concurrency."""
+        assert self._shutdown is not None
+        claimed: list[IndexationJob] = []
+        for lane in self._lanes:
+            if self._shutdown.is_set():
+                break
+            claimed.extend(await self._claim_lane(lane))
+        return claimed
+
+    async def _claim_lane(self, lane: str) -> list[IndexationJob]:
+        assert self._shutdown is not None
+        running = sum(1 for run in self._runs.values() if run.job.lane == lane)
+        free = self._lane_limits[lane] - running
         if free <= 0:
             return []
         claim = asyncio.ensure_future(
-            self._jobs.claim_jobs(lanes=self._lanes, limit=free, owner=self.owner, lease_seconds=self._lease_seconds)
+            self._jobs.claim_jobs(lanes=[lane], limit=free, owner=self.owner, lease_seconds=self._lease_seconds)
         )
         stop = asyncio.ensure_future(self._shutdown.wait())
         try:

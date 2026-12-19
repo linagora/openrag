@@ -497,10 +497,14 @@ async def test_r12a_a_solo_job_whose_worker_dies_three_times_is_poisoned(postgre
     assert await postgres_store.job_repo.get_queue_callback(job.id) is None
 
 
-async def test_r12b_r12c_a_shared_crash_sends_every_job_back_solo(postgres_store, submission):
-    """R12b and R12c: one bad file reaches poison; the three others lose nothing."""
-    jobs = [await _enqueue(postgres_store, submission, index) for index in range(4)]
-    running = await _claim(postgres_store, limit=4)
+@pytest.mark.parametrize("lane", ["cpu", "gpu-marker"])
+async def test_r12b_r12c_a_shared_crash_sends_every_job_back_solo(postgres_store, submission, lane):
+    """R12b and R12c: one bad file reaches poison; the three others lose nothing.
+
+    On a GPU lane too: a worker holding its engine's slots worth of jobs dies with one file.
+    """
+    jobs = [await _enqueue(postgres_store, submission, index, lane=lane) for index in range(4)]
+    running = await _claim(postgres_store, limit=4, lanes=(lane,))
     assert len(running) == 4
     await _expire(postgres_store, *(job.id for job in jobs))
     result = await _sweep(postgres_store)
@@ -512,10 +516,10 @@ async def test_r12b_r12c_a_shared_crash_sends_every_job_back_solo(postgres_store
     bad = jobs[0].id
     settled: set[str] = set()
     while True:
-        claimed = await _claim(postgres_store, owner="solo-worker", limit=4)
+        claimed = await _claim(postgres_store, owner="solo-worker", limit=4, lanes=(lane,))
         if not claimed:
             await _make_due(postgres_store, bad)
-            claimed = await _claim(postgres_store, owner="solo-worker", limit=4)
+            claimed = await _claim(postgres_store, owner="solo-worker", limit=4, lanes=(lane,))
             if not claimed:
                 break
         [one] = claimed  # each is claimed alone, with a new attempt number

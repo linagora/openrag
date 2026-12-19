@@ -178,6 +178,11 @@ class LocalPdfEngine:
         self._closed_signal: asyncio.Future | None = None
 
     @property
+    def slots(self) -> int:
+        """How many chunks this engine converts at once."""
+        return self._settings.slots
+
+    @property
     def healthy(self) -> bool:
         """False once closed, or while a slot's last child failed to be built or initialized."""
         return not self._closed and not self._failed_rebuilds

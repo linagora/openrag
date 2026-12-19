@@ -48,6 +48,9 @@ services:
   indexing-worker-cpu:
     <<: *s3_api
 
+  indexing-worker-gpu:
+    <<: *s3_api
+
   # One-shot: checks that the bucket answers, and creates it when it doesn't
   # exist, with a rule that expires tmp/ after three days (files read once,
   # left by a process that died before deleting them). uploads/ is not

@@ -225,6 +225,56 @@ services:
       milvus:
         condition: service_healthy
 
+  # The indexing queue's GPU worker: claims the `gpu-marker` and `gpu-docling`
+  # lanes' jobs, both in one service for a host with one GPU. It loads Marker's
+  # and Docling's models before its first claim and runs as many jobs of each
+  # lane as that engine has slots (MARKER_MAX_PROCESSES,
+  # DOCLING_MAX_TASKS_PER_WORKER); a lane's PDF never waits behind this pod's
+  # own queue. A host with a GPU per parser runs one service per lane instead
+  # (`--lane gpu-marker`, `--lane gpu-docling`). Off until the queue is the
+  # default backend, like the CPU worker, and under the same profile; a model
+  # that can't load exits with an error, and Compose restarts it.
+  indexing-worker-gpu:
+    <<: *openrag_template
+    command:
+      - uv
+      - run
+      - --no-dev
+      - -m
+      - di.indexing_worker
+      - --lane
+      - gpu-marker
+      - --lane
+      - gpu-docling
+      - --shutdown-grace
+      - "25"
+    runtime: nvidia
+    environment:
+      <<: *openrag_env
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+    ports: []
+    networks:
+      default: {}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    # The CPU worker's stop budget, plus the engines' close after the drain
+    # (5 s, then their children are killed).
+    stop_grace_period: 300s
+    restart: on-failure
+    profiles:
+      - "queue"
+    depends_on:
+      rdb:
+        condition: service_started
+      milvus:
+        condition: service_healthy
+
   compose-postgres-secret-check:
     image: python:3.12-slim
     user: "${OPENRAG_PREFLIGHT_UID:-1000}:${OPENRAG_PREFLIGHT_GID:-1000}"

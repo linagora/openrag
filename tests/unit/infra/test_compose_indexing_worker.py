@@ -3,6 +3,7 @@
 import re
 from pathlib import Path
 
+import pytest
 import yaml
 
 COMPOSE_DIR = Path(__file__).resolve().parents[3] / "infra/compose"
@@ -13,24 +14,46 @@ def _services() -> dict:
     return yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))["services"]
 
 
-def test_the_worker_runs_only_under_the_queue_profile() -> None:
-    worker = _services()["indexing-worker-cpu"]
+WORKERS = ["indexing-worker-cpu", "indexing-worker-gpu"]
+
+
+@pytest.mark.parametrize(
+    ("name", "lanes"),
+    [
+        ("indexing-worker-cpu", ["--lane", "cpu"]),
+        ("indexing-worker-gpu", ["--lane", "gpu-marker", "--lane", "gpu-docling"]),
+    ],
+)
+def test_the_worker_runs_only_under_the_queue_profile(name, lanes) -> None:
+    worker = _services()[name]
 
     assert worker["profiles"] == ["queue"]
     assert worker["restart"] == "on-failure"
     assert worker["command"][:5] == ["uv", "run", "--no-dev", "-m", "di.indexing_worker"]
-    assert worker["command"][5:7] == ["--lane", "cpu"]
+    assert worker["command"][5 : 5 + len(lanes)] == lanes
 
 
-def test_the_worker_publishes_nothing_and_does_not_answer_for_the_api() -> None:
+def test_the_gpu_worker_gets_the_gpu_and_keeps_the_api_s_settings() -> None:
+    services = _services()
+    worker, api = services["indexing-worker-gpu"], services["openrag"]
+
+    assert worker["runtime"] == "nvidia"
+    assert worker["deploy"] == api["deploy"]
+    assert worker["environment"] == api["environment"]
+    assert worker["shm_size"] == api["shm_size"]  # Marker's and Docling's children share tensors through /dev/shm
+
+
+@pytest.mark.parametrize("name", WORKERS)
+def test_the_worker_publishes_nothing_and_does_not_answer_for_the_api(name) -> None:
     """The template's ports and its `openrag` alias are the API's: a worker that kept them would take its traffic."""
-    worker = _services()["indexing-worker-cpu"]
+    worker = _services()[name]
 
     assert worker["ports"] == []
     assert worker["networks"] == {"default": {}}
 
 
-def test_compose_waits_for_the_longest_stop_the_worker_can_take() -> None:
+@pytest.mark.parametrize("name", WORKERS)
+def test_compose_waits_for_the_longest_stop_the_worker_can_take(name) -> None:
     """A job still running past --shutdown-grace is cleaned up and given back before Compose kills the worker (#1103).
 
     Every step of the stop is bounded, and the budget covers their sum (#1614 review): the grace; then the longest
@@ -45,6 +68,7 @@ def test_compose_waits_for_the_longest_stop_the_worker_can_take() -> None:
     from services.workers.indexing_worker import (
         CALLBACK_TIMEOUT_SECONDS,
         DRAIN_ABANDON_TIMEOUT_SECONDS,
+        ENGINE_CLOSE_GRACE_SECONDS,
         FINISH_TIMEOUT_SECONDS,
         HEARTBEAT_SECONDS,
         MAX_VECTOR_WRITE_WAIT_SECONDS,
@@ -52,7 +76,7 @@ def test_compose_waits_for_the_longest_stop_the_worker_can_take() -> None:
     )
     from services.workers.jobs_task_state import REPORT_WAIT_SECONDS
 
-    worker = _services()["indexing-worker-cpu"]
+    worker = _services()[name]
     command = worker["command"]
     grace = float(command[command.index("--shutdown-grace") + 1])
     stopped = max(
@@ -65,6 +89,8 @@ def test_compose_waits_for_the_longest_stop_the_worker_can_take() -> None:
     # The drain's bounded wait for the stopped runs to unwind (``DRAIN_ABANDON_TIMEOUT_SECONDS`` is exactly this
     # sum); a run stuck on the database is abandoned instead of holding the stop past the budget.
     after = DRAIN_ABANDON_TIMEOUT_SECONDS
+    # The engines' close after the drain (a CPU lane has none), and 1 s to kill their children.
+    engines = ENGINE_CLOSE_GRACE_SECONDS + 1.0
     stage_history = STAGE_WRITER_CLOSE_TIMEOUT_SECONDS  # QueueWorker._close_stage_writer
     held_callbacks = CALLBACK_TIMEOUT_SECONDS  # QueueWorker._finish_held
     heartbeat_stop = HEARTBEAT_SECONDS + 5.0  # Heartbeat.stop's default join
@@ -75,7 +101,16 @@ def test_compose_waits_for_the_longest_stop_the_worker_can_take() -> None:
 
     assert worker["stop_grace_period"].endswith("s")
     assert float(worker["stop_grace_period"][:-1]) > (
-        grace + stopped + after + stage_history + held_callbacks + 1.0 + heartbeat_stop + container_stop + threads_left
+        grace
+        + stopped
+        + after
+        + engines
+        + stage_history
+        + held_callbacks
+        + 1.0
+        + heartbeat_stop
+        + container_stop
+        + threads_left
     )
 
 
@@ -89,7 +124,7 @@ def test_every_queue_worker_is_in_the_s3_and_logging_overlays() -> None:
     alloy = (COMPOSE_DIR / "alloy" / "config.alloy").read_text(encoding="utf-8")
     [kept] = re.findall(r'regex\s*=\s*"([^"]*openrag[^"]*)"', alloy)
 
-    assert workers == {"indexing-worker-cpu"}
+    assert workers == set(WORKERS)
     for name in workers:
         assert s3[name]["environment"]["UPLOAD_STORE"] == "${UPLOAD_STORE:-s3}"
         assert "s3-bucket" in s3[name]["depends_on"]
