@@ -125,6 +125,39 @@ def test_a_dropped_range_keeps_the_ref_shaped_text_of_its_code():
     assert admitted == (f"inline `![]({key})` here\n```\n![]({key})\n```\n\nafter", {})
 
 
+def test_a_fence_line_with_text_after_it_leaves_the_code_open():
+    """A fence closes only on a line with nothing after it: a block showing Markdown keeps its code.
+
+    And the block still ends at its real closing line, so the ref Marker wrote after it goes.
+    """
+    key = "_page_0_Picture_0.jpeg"
+    code = ["```", "```python", f"![]({key})", "```"]
+    budget = marker_runtime.ImageBudget(1, "doc.pdf")
+
+    admitted = budget.admit(("\n".join([*code, f"![]({key})", "after"]), {key: b"x" * (2 * MiB)}))
+
+    assert admitted == ("\n".join([*code, "", "after"]), {})
+
+
+def test_a_backtick_line_with_another_backtick_opens_no_fence():
+    """A backtick fence's info string can't hold a backtick: such a line is text, and the refs after it go."""
+    key = "_page_0_Picture_0.jpeg"
+    budget = marker_runtime.ImageBudget(1, "doc.pdf")
+
+    admitted = budget.admit((f"``` and ``` mark a block\n![]({key})\nafter", {key: b"x" * (2 * MiB)}))
+
+    assert admitted == ("``` and ``` mark a block\n\nafter", {})
+
+
+def test_an_inline_code_span_ends_at_the_next_run_of_as_many_backticks():
+    """A run with no later run of its length is plain text; the runs after it can still open a span."""
+    line = "a ``` b `` c ` d `` e"
+
+    assert [line[start:end] for start, end in marker_runtime._inline_code_spans(line)] == ["`` c ` d ``"]
+    unmatched = "text " + " ".join("`" * length for length in range(1, 801))
+    assert marker_runtime._inline_code_spans(unmatched) == []
+
+
 def test_a_dropped_range_keeps_the_refs_of_images_it_did_not_send_back():
     """A ref to an image the range never returned isn't one the budget dropped."""
     other = "_page_3_Figure_1.jpeg"

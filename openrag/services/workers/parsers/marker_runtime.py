@@ -14,6 +14,7 @@ import math
 import os
 import re
 import threading
+from collections import deque
 from typing import Any
 
 import pypdfium2
@@ -80,10 +81,11 @@ _MAX_BYTES_PER_PIXEL = 4
 #: Only that grammar, so a candidate can't run into the next ``![](`` and a run of
 #: unclosed refs is scanned once, not once per ref.
 _MARKER_IMAGE_REF_RE = re.compile(r"!\[\]\((_page_\d+_[A-Za-z]+_\d+\.[A-Za-z0-9]+)\)")
-#: A Markdown code fence's opening or closing line.
-_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
-#: An inline code span on one line: a run of backticks, then the first run of as many.
-_INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)")
+#: A line that opens a Markdown code fence: a backtick fence's info string has no backtick.
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}(?=[^`]*$)|~{3,})")
+#: A line that can close one: the fence, then only spaces or tabs.
+_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
+_BACKTICK_RUN_RE = re.compile(r"`+")
 
 
 def _image_size(image: object) -> int | None:
@@ -101,6 +103,33 @@ def _image_size(image: object) -> int | None:
     return None
 
 
+def _inline_code_spans(line: str) -> list[tuple[int, int]]:
+    """The inline code spans of *line*, as ``(start, end)``.
+
+    A span is a run of backticks, then the next run of as many; a run with no
+    such match is plain text. Each run is looked at once, so a line of many
+    unmatched runs isn't scanned again from each of them.
+    """
+    runs = [(match.start(), match.end()) for match in _BACKTICK_RUN_RE.finditer(line)]
+    later: dict[int, deque[int]] = {}
+    for index, (start, end) in enumerate(runs):
+        later.setdefault(end - start, deque()).append(index)
+    spans = []
+    index = 0
+    while index < len(runs):
+        start, end = runs[index]
+        candidates = later[end - start]
+        while candidates and candidates[0] <= index:
+            candidates.popleft()
+        if not candidates:
+            index += 1
+            continue
+        closer = candidates.popleft()
+        spans.append((start, runs[closer][1]))
+        index = closer + 1
+    return spans
+
+
 def _strip_image_refs(markdown: str, keys: set[str]) -> str:
     """*markdown* without Marker's refs to *keys*, except inside code (#1533).
 
@@ -116,20 +145,21 @@ def _strip_image_refs(markdown: str, keys: set[str]) -> str:
     lines = markdown.split("\n")
     fence = None
     for index, line in enumerate(lines):
-        marker = _FENCE_RE.match(line)
         if fence is not None:
-            if marker and marker.group(1)[0] == fence[0] and len(marker.group(1)) >= len(fence):
+            closing = _FENCE_CLOSE_RE.match(line)
+            if closing and closing.group(1)[0] == fence[0] and len(closing.group(1)) >= len(fence):
                 fence = None
             continue
-        if marker:
-            fence = marker.group(1)
+        opening = _FENCE_OPEN_RE.match(line)
+        if opening:
+            fence = opening.group(1)
             continue
         rebuilt = []
         position = 0
-        for span in _INLINE_CODE_RE.finditer(line):
-            rebuilt.append(_MARKER_IMAGE_REF_RE.sub(drop, line[position : span.start()]))
-            rebuilt.append(span.group(0))
-            position = span.end()
+        for start, end in _inline_code_spans(line):
+            rebuilt.append(_MARKER_IMAGE_REF_RE.sub(drop, line[position:start]))
+            rebuilt.append(line[start:end])
+            position = end
         rebuilt.append(_MARKER_IMAGE_REF_RE.sub(drop, line[position:]))
         lines[index] = "".join(rebuilt)
     return "\n".join(lines)
