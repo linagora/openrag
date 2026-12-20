@@ -356,10 +356,12 @@ validated in the last two failure windows did. An invalid one gets `429`. In OID
 mode, a browser page with no credential, or with a generated one that failed, asks
 for a login instead of answering `429`, so users behind the address can sign in again.
 
-Credentials that failed from an address, or a request with none, are no longer
-checked or counted again within the window, lockout or not: a script retrying a
-stale or mistyped token counts one failure per window, and with a limit above 1 can
-no longer keep its address locked out on its own. This holds for a credential refused
+Credentials that failed together from an address, or a request with none, are no
+longer checked or counted again within the window, lockout or not: a script retrying
+a stale or mistyped token counts one failure per window, and with a limit above 1 can
+no longer keep its address locked out on its own. Only the whole set is remembered: a
+credential that failed, sent with a different one, is checked again and can count
+again. This holds for a credential refused
 for a passing reason too, such as an identity provider outage during a session
 refresh: it isn't checked again until the window passes, unless the session couldn't
 be revoked either: that one is checked again, and during the lockout no credential
@@ -368,8 +370,10 @@ after it is.
 A hand-chosen `AUTH_TOKEN` still gets `429` during the lockout, as before, unless it
 has the shape of a generated token or session, or a generated credential that comes
 before it authenticates the request. A session value that failed before a generated
-credential, in a request that credential authenticated, is now passed over for as
-long as that credential is remembered, and the credentials after it are checked.
+credential, in a request that credential authenticated, no longer keeps the
+credentials after it from being checked, for as long as that credential is
+remembered. A generated one is still checked first until the lockout's extra checks
+are spent, and stops the request if it can't be settled; after that, it is passed over.
 Failures of different credentials during a lockout now count too, up to five times
 `RATE_LIMIT_AUTH_FAILURE` over a moving window: past that, only generated
 credentials that authenticated from the address in the last two failure windows

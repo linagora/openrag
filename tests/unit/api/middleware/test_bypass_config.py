@@ -2344,6 +2344,58 @@ async def test_a_lockout_passes_over_a_hand_set_cookie_that_failed_to_reach_a_ke
 
 
 @pytest.mark.asyncio
+async def test_a_failed_credential_sent_with_another_is_checked_and_counted_again(monkeypatch) -> None:
+    """The failed set is remembered, not each credential in it."""
+    monkeypatch.setenv("AUTH_MODE", "oidc")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "5/minute")
+    stale = "stale" + "0123456789" * 3 + "abcdefgh"
+    svc = _lockout_service()
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    client = ("192.0.2.10", 1)
+    limiter = middleware._auth_failure_limiter
+    cookie = {"cookie": f"{SESSION_COOKIE_NAME}={stale}"}
+    with_bearer = {**cookie, "authorization": "Bearer hand-chosen-guess"}
+
+    for headers in (cookie, cookie, with_bearer):
+        assert (
+            await middleware.dispatch(_request(headers=headers, client=client), _unused_call_next)
+        ).status_code == 401
+
+    looked_up = [call.args[0] for call in svc.get_oidc_session_by_token_for_request.await_args_list]
+    assert looked_up.count(stale) == 2
+    stats = await limiter._limiter.get_window_stats(limiter._limit, "auth-failure", "ip:192.0.2.10")
+    assert stats.remaining == 3
+
+
+@pytest.mark.parametrize("spent", [False, True])
+@pytest.mark.asyncio
+async def test_a_generated_cookie_that_failed_before_a_kept_bearer_is_passed_over_once_the_budget_is_spent(
+    monkeypatch, spent
+) -> None:
+    """Until then, the lockout checks it again, as any generated credential."""
+    monkeypatch.setenv("AUTH_MODE", "oidc")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
+    stale = "stale" + "0123456789" * 3 + "abcdefgh"
+    svc = _lockout_service(sessions={_SESSION_TOKEN: {"id": 7}})
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    client = ("192.0.2.10", 1)
+    both = {"cookie": f"{SESSION_COOKIE_NAME}={stale}", "authorization": f"Bearer {_SESSION_TOKEN}"}
+    assert (await middleware.dispatch(_request(headers=both, client=client), _unused_call_next)).status_code == 200
+    if spent:
+        await _spend_lockout_budget(middleware, client=client)
+    else:
+        await _lock_out(middleware, client=client)
+
+    again = await middleware.dispatch(_request(headers=both, client=client), _unused_call_next)
+
+    assert again.status_code == 200
+    looked_up = [call.args[0] for call in svc.get_oidc_session_by_token_for_request.await_args_list]
+    assert looked_up.count(stale) == (1 if spent else 2)
+
+
+@pytest.mark.asyncio
 async def test_a_skipped_stale_cookie_doesnt_block_a_kept_bearer_however_long_the_spray(monkeypatch) -> None:
     monkeypatch.setenv("AUTH_MODE", "oidc")
     monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")

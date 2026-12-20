@@ -388,7 +388,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
         return len(self._passes_by_age)
 
     async def _auth_failure(
-        self, request: Request, *, status_code: int, detail: str, fingerprint: str | None = None
+        self, request: Request, *, status_code: int, detail: str, fingerprint: bytes | None = None
     ) -> JSONResponse:
         limited = await self._auth_failure_limiter.record_failure(request, fingerprint)
         if limited is not None:
@@ -447,8 +447,9 @@ class AuthMiddleware(BaseHTTPMiddleware):
     def _note_success(self, identity: str, credential: _Credential, failed_before: list[_Credential]) -> None:
         """Keep a generated credential that authenticated, refreshing it, with those that failed before it.
 
-        Those failed in the same request, from the same client: during a lockout
-        they are passed over to reach this one, for as long as it is kept.
+        Those failed in the same request, from the same client: for as long as it
+        is kept, a lockout passes over those it would not check, and, once its
+        budget is spent, the generated ones too.
         """
         if self._recently_authenticated_ttl <= 0:
             return  # The limiter is off: there is no lockout to get through.
@@ -506,8 +507,9 @@ class AuthMiddleware(BaseHTTPMiddleware):
     ) -> _Gate | Response:
         """Which credentials to check, or the answer to send without checking any.
 
-        Credentials that already failed from the address within the window are
-        answered without another check, and without counting again: a client
+        Credentials that already failed together from the address within the
+        window are answered without another check, and without counting again
+        (the set is remembered, not each credential in it): a client
         retrying a stale token spends one failure per window, and can't keep
         its address locked out on its own.
 
