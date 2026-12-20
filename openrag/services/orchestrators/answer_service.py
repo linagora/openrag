@@ -29,6 +29,7 @@ from core.utils.source_filtering import extract_and_strip_sources_block, stream_
 if TYPE_CHECKING:
     from core.chat.workflow import PreparedAnswer
     from core.llm.llm import LLM
+    from services.capabilities.citation_support import CitationSupportVerifier
 
 logger = get_logger()
 
@@ -36,9 +37,45 @@ logger = get_logger()
 class AnswerService:
     """Calls the model with a prepared prompt and shapes its answer into the response."""
 
-    def __init__(self, *, detect_language: Callable[[str], str | None]) -> None:
+    def __init__(
+        self,
+        *,
+        detect_language: Callable[[str], str | None],
+        citation_support_verifier: CitationSupportVerifier | None = None,
+    ) -> None:
         # For the language of the short message sent when the model answers nothing.
         self._detect_language = detect_language
+        self._citation_support_verifier = citation_support_verifier
+
+    async def _verify_citation_support(
+        self,
+        *,
+        prepared: PreparedAnswer,
+        answer: str,
+        citations: set[int] | None,
+        llm: LLM,
+        structured_output: bool,
+    ) -> dict:
+        """Return citation-support metadata when verification is enabled."""
+        if (
+            self._citation_support_verifier is None
+            or not prepared.verify_citation_support
+            or not prepared.citation_protocol_active
+            or structured_output
+        ):
+            return {}
+
+        results = await self._citation_support_verifier.verify(
+            answer=answer,
+            evidence=prepared.evidence,
+            citations=citations,
+            llm=llm,
+        )
+
+        if results is None:
+            return {}
+
+        return {"citation_support": results}
 
     async def chat(self, prepared: PreparedAnswer, *, llm: LLM, model_name: str) -> dict:
         """Non-streaming chat completion → finalized OpenAI dict."""
@@ -111,6 +148,15 @@ class AnswerService:
         if retry_failed or response_truncated:
             extra["truncated"] = True
         extra.update(prepared.extra_fields)
+        extra.update(
+            await self._verify_citation_support(
+                prepared=prepared,
+                answer=clean,
+                citations=citations,
+                llm=llm,
+                structured_output=structured_output,
+            )
+        )
         if prepared.finish_trace is not None:
             extra.update(prepared.finish_trace())
         chunk["extra"] = extra
@@ -123,6 +169,19 @@ class AnswerService:
         payload["messages"] = sanitize_messages(payload["messages"])
         caller_endpoint = _targets_caller_endpoint(llm, payload)
 
+        async def verify_streamed_answer(answer: str, citations: set[int] | None,) -> dict:
+            """Verify the completed streaming answer against its cited evidence."""
+            if not answer.strip():
+                return {}
+
+            return await self._verify_citation_support(
+                prepared=prepared,
+                answer=answer,
+                citations=citations,
+                llm=llm,
+                structured_output=structured_output,
+            )
+
         def filtered_stream(messages):
             return stream_with_source_filtering(
                 llm.stream_chat(messages, **sampling_params(payload)),
@@ -133,6 +192,7 @@ class AnswerService:
                 citation_protocol_active=prepared.citation_protocol_active and not structured_output,
                 extra_fields=prepared.extra_fields or None,
                 terminal_extra_fields=prepared.finish_trace,
+                async_terminal_extra_fields=(verify_streamed_answer if prepared.verify_citation_support else None),
                 caller_endpoint=caller_endpoint,
             )
 
@@ -172,6 +232,15 @@ class AnswerService:
             prepared.sources, citations, prepared.all_sources, include_all_retrieved=prepared.include_all_retrieved
         )
         extra.update(prepared.extra_fields)
+        extra.update(
+            await self._verify_citation_support(
+                prepared=prepared,
+                answer=clean,
+                citations=citations,
+                llm=llm,
+                structured_output=structured_output,
+            )
+        )
         if prepared.finish_trace is not None:
             extra.update(prepared.finish_trace())
         resp["extra"] = extra

@@ -61,6 +61,48 @@ async def test_chat_strips_the_citation_tag_and_keeps_the_cited_sources():
 
 
 @pytest.mark.asyncio
+async def test_chat_verifies_answer_and_adds_citation_support():
+    class FakeCitationSupportVerifier:
+        def __init__(self):
+            self.calls = []
+
+        async def verify(self, *, answer, evidence, citations, llm):
+            self.calls.append((answer, evidence, citations, llm))
+            return [
+                {
+                    "sentence": "Three months.",
+                    "status": "supported",
+                    "source_numbers": [1],
+                }
+            ]
+
+    verifier = FakeCitationSupportVerifier()
+    service = AnswerService(detect_language=lambda _text: "en", citation_support_verifier=verifier,)
+    llm = FakeLLM(chat_contents=["Three months. [Sources: 1]"])
+    prepared = _prepared(
+        verify_citation_support=True,
+        evidence=[{"number": 1, "text": "The policy lasts three months."}],
+    )
+    chunk = await service.chat(prepared, llm=llm, model_name="m")
+
+    assert len(verifier.calls) == 1
+
+    answer, evidence, citations, used_llm = verifier.calls[0]
+    assert answer == "Three months."
+    assert evidence == prepared.evidence
+    assert citations == {1}
+    assert used_llm is llm
+
+    assert chunk["extra"]["citation_support"] == [
+        {
+            "sentence": "Three months.",
+            "status": "supported",
+            "source_numbers": [1],
+        }
+    ]
+
+
+@pytest.mark.asyncio
 async def test_chat_puts_the_extra_fields_then_the_trace_after_the_sources():
     prepared = _prepared(
         extra_fields={"attachments": ["f1"]},
@@ -123,6 +165,69 @@ async def test_chat_stream_ends_with_the_extra_and_the_trace():
 
 
 @pytest.mark.asyncio
+async def test_chat_stream_verifies_answer_and_adds_result_to_final_event():
+    class FakeCitationSupportVerifier:
+        def __init__(self):
+            self.calls = []
+
+        async def verify(self, *, answer, evidence, citations, llm):
+            self.calls.append(
+                {
+                    "answer": answer,
+                    "evidence": evidence,
+                    "citations": citations,
+                    "llm": llm,
+                }
+            )
+            return [
+                {
+                    "sentence": "Three months.",
+                    "status": "supported",
+                    "source_numbers": [1],
+                }
+            ]
+
+    verifier = FakeCitationSupportVerifier()
+    service = AnswerService(detect_language=lambda _text: "en", citation_support_verifier=verifier,)
+    llm = FakeLLM(
+        stream_lines=[
+            'data: {"choices":[{"delta":{"content":"Three months. [Sources: 1]"}}]}\n\n',
+            'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+            "data: [DONE]\n\n",
+        ]
+    )
+    prepared = _prepared(
+        verify_citation_support=True,
+        evidence=[{"number": 1, "text": "The policy lasts three months."}],
+    )
+    lines = [
+        line
+        async for line in service.chat_stream(prepared, llm=llm, model_name="m")
+    ]
+    events = [
+        json.loads(line[len("data: ") :])
+        for line in lines
+        if line.startswith("data: ") and line.strip() != "data: [DONE]"
+    ]
+
+    assert len(verifier.calls) == 1
+
+    call = verifier.calls[0]
+    assert call["answer"] == "Three months."
+    assert call["citations"] == {1}
+    assert call["evidence"] == prepared.evidence
+    assert call["llm"] is llm
+
+    assert events[-1]["extra"]["citation_support"] == [
+        {
+            "sentence": "Three months.",
+            "status": "supported",
+            "source_numbers": [1],
+        }
+    ]
+
+
+@pytest.mark.asyncio
 async def test_complete_strips_the_citation_tag():
     llm = FakeLLM(gen_text="Three months. [Sources: 1]")
     prepared = _prepared(payload={"prompt": "q", "model": "openrag-p", "max_tokens": 10})
@@ -132,3 +237,46 @@ async def test_complete_strips_the_citation_tag():
     assert resp["choices"][0]["text"] == "Three months."
     assert resp["extra"]["cited_sources"] == [{"n": 1}]
     assert llm.generate_calls == [("q", {"max_tokens": 10})]
+
+
+@pytest.mark.asyncio
+async def test_complete_verifies_answer_and_adds_citation_support():
+    class FakeCitationSupportVerifier:
+        def __init__(self):
+            self.calls = []
+
+        async def verify(self, *, answer, evidence, citations, llm):
+            self.calls.append((answer, evidence, citations, llm))
+            return [
+                {
+                    "sentence": "Three months.",
+                    "status": "supported",
+                    "source_numbers": [1],
+                }
+            ]
+
+    verifier = FakeCitationSupportVerifier()
+    service = AnswerService(detect_language=lambda _text: "en", citation_support_verifier=verifier,)
+    llm = FakeLLM(gen_text="Three months. [Sources: 1]")
+    prepared = _prepared(
+        payload={"prompt": "q", "model": "openrag-p", "max_tokens": 10},
+        verify_citation_support=True,
+        evidence=[{"number": 1, "text": "The policy lasts three months."}],
+    )
+    resp = await service.complete(prepared, llm=llm)
+
+    assert len(verifier.calls) == 1
+
+    answer, evidence, citations, used_llm = verifier.calls[0]
+    assert answer == "Three months."
+    assert evidence == prepared.evidence
+    assert citations == {1}
+    assert used_llm is llm
+
+    assert resp["extra"]["citation_support"] == [
+        {
+            "sentence": "Three months.",
+            "status": "supported",
+            "source_numbers": [1],
+        }
+    ]

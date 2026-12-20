@@ -20,6 +20,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 from core.chat.budget import fit_prompt
+from core.chat.evidence import build_prompt_evidence
 from core.chat.history import history_window, latest_user_query, sanitize_messages, split_leading_system_prompt
 from core.chat.routing import resolve_route
 from core.chat.smalltalk import CasualMessagePolicy, acknowledgement_language, classify_latest_message
@@ -620,6 +621,12 @@ class ClassicWorkflow:
         return PreparedAnswer(
             payload=run.payload,
             sources=sources,
+            evidence=(
+                build_prompt_evidence(run.docs, run.web_results)
+                if options.verify_citation_support
+                else []
+            ),
+            verify_citation_support=options.verify_citation_support,
             all_sources=all_sources,
             include_all_retrieved=include_all_retrieved,
             citation_protocol_active=run.citation_protocol_active,
