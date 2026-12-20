@@ -385,6 +385,15 @@ In OIDC mode, a page or a Chat page load whose credentials fail now counts the
 failure, as an API route always did, and Chat page loads go through the lockout
 like other pages.
 
+Requests sent at once from an address no longer all find the window open: a
+credential other than a generated one is checked by no more requests at a time than
+there are failures left in the window. The others wait for one of those checks to
+finish, and past 64 waiting are answered as during a lockout; a `429` then says
+`Retry-After: 1`.
+A script that sends a hand-chosen `AUTH_TOKEN` on more requests at once than the
+limit sees the extra ones wait for the first checks; a request whose credentials are
+all generated doesn't wait.
+
 Nothing to change on upgrade.
 
 ## OpenRAG 2.3.7: the reranker model revision

@@ -202,6 +202,9 @@ _FAILED_CREDENTIALS_MAX_ENTRIES = 65536
 #: authenticated, up to this many: they hold no identity to put first, so they
 #: don't stop it during a lockout. A request carries at most three credentials.
 _FAILED_BEFORE_MAX_ENTRIES = 4
+#: Checks of a credential the lockout wouldn't check that wait, per address, for
+#: one in flight to settle. Past this many, a request is answered as locked out.
+_MAX_WAITING_CHECKS = 64
 
 
 def _is_unguessable(credential: str) -> bool:
@@ -224,6 +227,26 @@ class _Gate(NamedTuple):
     #: Answered without counting: they already failed within the window, or
     #: none was refused for certain.
     repeated: bool
+
+
+class _CheckSlot:
+    """Whether a request holds one of the failures left in its address's window."""
+
+    __slots__ = ("held",)
+
+    def __init__(self) -> None:
+        self.held = False
+
+
+class _ChecksInFlight:
+    """An address's checks that hold a failure left in its window, and those waiting for one."""
+
+    __slots__ = ("running", "settled", "waiting")
+
+    def __init__(self) -> None:
+        self.running = 0
+        self.waiting = 0
+        self.settled = asyncio.Condition()
 
 
 def _credentials_fingerprint(credentials: tuple[_Credential, ...]) -> bytes:
@@ -258,6 +281,8 @@ class AuthFailureRateLimiter:
         # check, and without counting again. Each lasts one window from when it
         # was added, so they expire in that order.
         self._failed_credentials: OrderedDict[tuple[str, bytes], float] = OrderedDict()
+        # Checks the lockout guards that are running or waiting, per address.
+        self._checks: dict[str, _ChecksInFlight] = {}
 
     @property
     def window_seconds(self) -> int:
@@ -283,6 +308,58 @@ class AuthFailureRateLimiter:
         if identity in _SHARED_LOOPBACK_IDENTITIES:
             return self._loopback_lockout_limit
         return self._lockout_limit
+
+    async def hold_check(self, request: Request, slot: _CheckSlot, *, wait: bool) -> bool:
+        """Hold one of the failures left in the window for a check about to run.
+
+        ``False`` when none is left: the address is locked out. Requests
+        checked at once all find the window open before any of them fails, so
+        each check holds a failure until it settles: no more run at once than
+        could fail before the lockout. With ``wait``, one finding them all
+        held waits for one to settle, unless too many wait already.
+        """
+        if slot.held or not self.enabled or self._limit is None:
+            return True
+        identity = self.identity(request)
+        checks = self._checks.get(identity)
+        if checks is None:
+            checks = self._checks[identity] = _ChecksInFlight()
+        checks.waiting += 1
+        try:
+            async with checks.settled:
+                while True:
+                    stats = await self._limiter.get_window_stats(self._limit, "auth-failure", identity)
+                    if checks.running < stats.remaining:
+                        checks.running += 1
+                        slot.held = True
+                        return True
+                    if stats.remaining <= 0 or not wait or checks.waiting > _MAX_WAITING_CHECKS:
+                        return False
+                    await checks.settled.wait()
+        finally:
+            checks.waiting -= 1
+            self._forget_idle_checks(identity, checks)
+
+    async def release_check(self, request: Request, slot: _CheckSlot) -> None:
+        """Give back the failure a check held, once its failure, if any, is counted."""
+        if not slot.held:
+            return
+        slot.held = False
+        identity = self.identity(request)
+        checks = self._checks[identity]
+        # Given back before anything can interrupt it; the waiters are woken
+        # even if this request is cancelled meanwhile.
+        checks.running -= 1
+        await asyncio.shield(self._wake_waiting_checks(identity, checks))
+
+    async def _wake_waiting_checks(self, identity: str, checks: _ChecksInFlight) -> None:
+        async with checks.settled:
+            checks.settled.notify_all()
+        self._forget_idle_checks(identity, checks)
+
+    def _forget_idle_checks(self, identity: str, checks: _ChecksInFlight) -> None:
+        if checks.running == 0 and checks.waiting == 0 and self._checks.get(identity) is checks:
+            del self._checks[identity]
 
     async def checks_exhausted(self, request: Request) -> bool:
         """Whether the failures past the limit have piled up too, so nothing is checked any more."""
@@ -341,11 +418,18 @@ class AuthFailureRateLimiter:
         # The failure window alone: once it reopens, credentials are checked
         # again whatever the lockout's own bucket holds.
         stats = await self._limiter.get_window_stats(self._limit, tier, identity)
-        retry_after = max(1, int(stats.reset_time - time.time()))
-        logger.bind(
+        log = logger.bind(
             path=self._safe_log_value(str(request.scope["path"])),
             identity=self._safe_log_value(identity),
-        ).warning("Auth failure rate limit exceeded")
+        )
+        if stats.remaining > 0:
+            # Not locked out: the failures left are all held by checks running,
+            # and too many wait for them. One settles in moments.
+            retry_after = 1
+            log.warning("Auth failure checks all held, too many waiting")
+        else:
+            retry_after = max(1, int(stats.reset_time - time.time()))
+            log.warning("Auth failure rate limit exceeded")
         return JSONResponse(
             status_code=429,
             content={"detail": "Rate limit exceeded. Please retry later.", "extra": {}},
@@ -764,6 +848,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
         *,
         locked_out: bool,
         check: Callable[[_Credential], Awaitable[tuple[Any, bool]]],
+        slot: _CheckSlot,
     ) -> tuple[Any, _Gate, bool]:
         """Check the gate's credentials in order, for the first result that authenticates.
 
@@ -777,7 +862,8 @@ class AuthMiddleware(BaseHTTPMiddleware):
         still be valid, so nothing after it authenticates the request.
 
         When the window reopens while the lockout narrowed the request, the
-        credentials it left out are checked too, as they would be now.
+        credentials it left out are checked too, as they would be now, if one
+        of the failures left can be held for them without waiting.
         """
         limiter = self._auth_failure_limiter
         identity = limiter.identity(request)
@@ -798,7 +884,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
                     if locked_out:
                         break
             pending = tuple(credential for credential in credentials if credential not in gate.credentials)
-            if locked_out and not unsettled and pending and not await limiter.is_limited(request):
+            if locked_out and not unsettled and pending and await limiter.hold_check(request, slot, wait=False):
                 locked_out = False
                 gate = _Gate(credentials, _credentials_fingerprint(credentials), repeated=False)
             else:
@@ -808,6 +894,22 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 return None, gate._replace(credentials=(), repeated=True), locked_out
             gate = _Gate(tuple(refused), _credentials_fingerprint(tuple(refused)), repeated=False)
         return None, gate, locked_out
+
+    async def _locked_out(self, request: Request, credentials: tuple[_Credential, ...], slot: _CheckSlot) -> bool:
+        """Whether the address is locked out for this request.
+
+        A request with a credential the lockout wouldn't check holds one of the
+        failures left in the window, waiting for one if all are held: requests
+        sent at once don't all find the window open. Generated credentials are
+        checked during the lockout anyway, so those alone hold nothing, and
+        credentials that failed together are answered without a check.
+        """
+        limiter = self._auth_failure_limiter
+        if all(_is_unguessable(value) for value, _kind in credentials) or limiter.credential_failed(
+            request, _credentials_fingerprint(credentials)
+        ):
+            return await limiter.is_limited(request)
+        return not await limiter.hold_check(request, slot, wait=True)
 
     async def _check_chainlit_page(self, request: Request, path: str) -> Response | None:
         """``None`` when a Chainlit page load may go through, else the answer to send.
@@ -824,24 +926,29 @@ class AuthMiddleware(BaseHTTPMiddleware):
             )
             if value
         )
-        locked_out = await limiter.is_limited(request)
-        gate = await self._gate(request, credentials, locked_out=locked_out, page=True, path=path)
-        if isinstance(gate, Response):
-            return gate
+        slot = _CheckSlot()
+        try:
+            locked_out = await self._locked_out(request, credentials, slot)
+            gate = await self._gate(request, credentials, locked_out=locked_out, page=True, path=path)
+            if isinstance(gate, Response):
+                return gate
 
-        if not gate.repeated:
-            valid, gate, locked_out = await self._check(
-                request,
-                credentials,
-                gate,
-                locked_out=locked_out,
-                check=partial(self._check_page_credential, request),
+            if not gate.repeated:
+                valid, gate, locked_out = await self._check(
+                    request,
+                    credentials,
+                    gate,
+                    locked_out=locked_out,
+                    check=partial(self._check_page_credential, request),
+                    slot=slot,
+                )
+                if valid is not None:
+                    return None
+            return await self._failure(
+                request, path, gate, locked_out=locked_out, page=True, status_code=401, detail="Unauthenticated"
             )
-            if valid is not None:
-                return None
-        return await self._failure(
-            request, path, gate, locked_out=locked_out, page=True, status_code=401, detail="Unauthenticated"
-        )
+        finally:
+            await limiter.release_check(request, slot)
 
     async def _authenticate_request(
         self,
@@ -866,33 +973,38 @@ class AuthMiddleware(BaseHTTPMiddleware):
             )
         )
         page = oidc_gated or (auth_mode == "oidc" and is_ui_path(path, bypass_config=self._bypass_config))
-        locked_out = await limiter.is_limited(request)
-        gate = await self._gate(request, credentials, locked_out=locked_out, page=page, path=path)
-        if isinstance(gate, Response):
-            return gate
+        slot = _CheckSlot()
+        try:
+            locked_out = await self._locked_out(request, credentials, slot)
+            gate = await self._gate(request, credentials, locked_out=locked_out, page=page, path=path)
+            if isinstance(gate, Response):
+                return gate
 
-        if not gate.repeated:
-            auth_service, unavailable = self._resolve_auth_service(request)
-            if unavailable is not None:
-                return unavailable
-            result, gate, locked_out = await self._check(
-                request,
-                credentials,
-                gate,
-                locked_out=locked_out,
-                check=partial(self._check_api_credential, auth_service, enc_key),
+            if not gate.repeated:
+                auth_service, unavailable = self._resolve_auth_service(request)
+                if unavailable is not None:
+                    return unavailable
+                result, gate, locked_out = await self._check(
+                    request,
+                    credentials,
+                    gate,
+                    locked_out=locked_out,
+                    check=partial(self._check_api_credential, auth_service, enc_key),
+                    slot=slot,
+                )
+                if result is not None:
+                    user, session = result
+                    return user, session, auth_service
+            if auth_mode == "token":
+                # The API's existing token-mode contract is a 403 with this detail.
+                status_code, detail = 403, "Invalid token" if token is not None else "Missing token"
+            else:
+                status_code, detail = 401, "Unauthenticated"
+            return await self._failure(
+                request, path, gate, locked_out=locked_out, page=page, status_code=status_code, detail=detail
             )
-            if result is not None:
-                user, session = result
-                return user, session, auth_service
-        if auth_mode == "token":
-            # The API's existing token-mode contract is a 403 with this detail.
-            status_code, detail = 403, "Invalid token" if token is not None else "Missing token"
-        else:
-            status_code, detail = 401, "Unauthenticated"
-        return await self._failure(
-            request, path, gate, locked_out=locked_out, page=page, status_code=status_code, detail=detail
-        )
+        finally:
+            await limiter.release_check(request, slot)
 
     async def dispatch(self, request: Request, call_next):
         # Read env lazily so tests can flip AUTH_MODE per-test.

@@ -9,6 +9,8 @@ requirement.
 
 from __future__ import annotations
 
+import asyncio
+
 import api.middleware.auth as auth_module
 import pytest
 from api.middleware.auth import (
@@ -2512,6 +2514,258 @@ async def test_lockout_refreshes_a_session_once_for_concurrent_requests(monkeypa
     svc.refresh_session_if_needed.assert_awaited_once()
     svc.revoke_oidc_session_by_id_for_request.assert_not_awaited()
     assert middleware._credential_locks == {}
+
+
+def _held_lookup_service(valid=()):
+    """A service whose token lookups wait for ``release`` to be set."""
+    from unittest.mock import AsyncMock
+
+    svc = _lockout_service()
+    release = asyncio.Event()
+    looked_up = []
+
+    async def lookup(token):
+        looked_up.append(token)
+        await release.wait()
+        return {"id": 1} if token in valid else None
+
+    svc.get_user_by_token_for_request = AsyncMock(side_effect=lookup)
+    return svc, release, looked_up
+
+
+def _token_request(token, client=("192.0.2.10", 1)):
+    return _request(headers={"authorization": f"Bearer {token}"}, client=client)
+
+
+@pytest.mark.asyncio
+async def test_requests_sent_at_once_dont_check_more_hand_chosen_tokens_than_the_limit(monkeypatch) -> None:
+    monkeypatch.setenv("AUTH_MODE", "token")
+    monkeypatch.setenv("AUTH_TOKEN", "x")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "2/minute")
+    svc, release, looked_up = _held_lookup_service()
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    storage = middleware._auth_failure_limiter._limiter
+    count = storage.hit
+
+    async def yielding_hit(*args, **kwargs):
+        await asyncio.sleep(0)  # As a networked storage does: the checks waiting run meanwhile.
+        return await count(*args, **kwargs)
+
+    monkeypatch.setattr(storage, "hit", yielding_hit)
+
+    requests = [
+        asyncio.ensure_future(middleware.dispatch(_token_request(f"guess-{index}"), _unused_call_next))
+        for index in range(50)
+    ]
+    await asyncio.sleep(0)
+    release.set()
+    statuses = [response.status_code for response in await asyncio.gather(*requests)]
+
+    assert len(looked_up) == 2
+    assert sorted(statuses) == [403, 403] + [429] * 48
+    assert middleware._auth_failure_limiter._checks == {}
+
+
+@pytest.mark.asyncio
+async def test_a_valid_hand_chosen_token_sent_many_times_at_once_waits_its_turn(monkeypatch) -> None:
+    monkeypatch.setenv("AUTH_MODE", "token")
+    monkeypatch.setenv("AUTH_TOKEN", "x")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "2/minute")
+    svc, release, looked_up = _held_lookup_service(valid={"hand-chosen-admin"})
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+
+    requests = [
+        asyncio.ensure_future(middleware.dispatch(_token_request("hand-chosen-admin"), _unused_call_next))
+        for _ in range(30)
+    ]
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert len(looked_up) == 2  # As many at once as failures are left.
+    release.set()
+    statuses = [response.status_code for response in await asyncio.gather(*requests)]
+
+    assert statuses == [200] * 30
+    assert len(looked_up) == 30
+    assert middleware._auth_failure_limiter._checks == {}
+
+
+@pytest.mark.asyncio
+async def test_past_the_waiting_cap_a_hand_chosen_token_is_answered_as_locked_out(monkeypatch) -> None:
+    from api.middleware.auth import _MAX_WAITING_CHECKS
+
+    monkeypatch.setenv("AUTH_MODE", "token")
+    monkeypatch.setenv("AUTH_TOKEN", "x")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
+    svc, release, looked_up = _held_lookup_service(valid={"hand-chosen-admin"})
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+
+    running = asyncio.ensure_future(middleware.dispatch(_token_request("hand-chosen-admin"), _unused_call_next))
+    await asyncio.sleep(0)
+    waiting = [
+        asyncio.ensure_future(middleware.dispatch(_token_request("hand-chosen-admin"), _unused_call_next))
+        for _ in range(_MAX_WAITING_CHECKS)
+    ]
+    await asyncio.sleep(0)
+    beyond = await middleware.dispatch(_token_request("hand-chosen-admin"), _unused_call_next)
+
+    assert beyond.status_code == 429
+    assert beyond.headers["Retry-After"] == "1"  # Not locked out: a check settles in moments.
+    assert len(looked_up) == 1
+    release.set()
+    statuses = [response.status_code for response in await asyncio.gather(running, *waiting)]
+    assert statuses == [200] * (_MAX_WAITING_CHECKS + 1)
+    assert middleware._auth_failure_limiter._checks == {}
+
+
+@pytest.mark.asyncio
+async def test_generated_tokens_dont_wait_behind_a_hand_chosen_check(monkeypatch) -> None:
+    monkeypatch.setenv("AUTH_MODE", "token")
+    monkeypatch.setenv("AUTH_TOKEN", "x")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
+    svc, release, looked_up = _held_lookup_service(valid={_GENERATED_TOKEN})
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+
+    hand_chosen = asyncio.ensure_future(middleware.dispatch(_token_request("guess"), _unused_call_next))
+    await asyncio.sleep(0)
+    generated = asyncio.ensure_future(middleware.dispatch(_token_request(_GENERATED_TOKEN), _unused_call_next))
+    for _ in range(3):
+        await asyncio.sleep(0)
+
+    assert looked_up == ["guess", _GENERATED_TOKEN]
+    release.set()
+    assert [(await hand_chosen).status_code, (await generated).status_code] == [403, 200]
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_check_gives_its_failure_back(monkeypatch) -> None:
+    monkeypatch.setenv("AUTH_MODE", "token")
+    monkeypatch.setenv("AUTH_TOKEN", "x")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
+    svc, release, looked_up = _held_lookup_service(valid={"hand-chosen-admin"})
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+
+    running = asyncio.ensure_future(middleware.dispatch(_token_request("guess"), _unused_call_next))
+    await asyncio.sleep(0)
+    queued = asyncio.ensure_future(middleware.dispatch(_token_request("hand-chosen-admin"), _unused_call_next))
+    await asyncio.sleep(0)
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    for _ in range(3):
+        await asyncio.sleep(0)
+
+    assert looked_up == ["guess", "hand-chosen-admin"]
+    release.set()
+    assert (await queued).status_code == 200
+    assert middleware._auth_failure_limiter._checks == {}
+
+
+@pytest.mark.asyncio
+async def test_chat_pages_sent_at_once_dont_check_more_hand_chosen_handoffs_than_the_limit(monkeypatch) -> None:
+    monkeypatch.setenv("AUTH_MODE", "oidc")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "2/minute")
+    svc, release, looked_up = _held_lookup_service()
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+
+    def page(token):
+        headers = {"cookie": f"{CHAINLIT_TOKEN_COOKIE_NAME}={token}", "accept": "text/html"}
+        return _request(headers=headers, path="/chainlit/", client=("192.0.2.10", 1))
+
+    requests = [
+        asyncio.ensure_future(middleware.dispatch(page(f"guess-{index}"), _unused_call_next)) for index in range(20)
+    ]
+    await asyncio.sleep(0)
+    release.set()
+    await asyncio.gather(*requests)
+
+    assert len(looked_up) == 2
+    assert middleware._auth_failure_limiter._checks == {}
+
+
+@pytest.mark.asyncio
+async def test_a_request_resumed_as_the_window_reopens_waits_for_no_failure_another_holds(monkeypatch) -> None:
+    """The credentials the lockout left out are checked only with a failure held for them."""
+    import time
+    from unittest.mock import AsyncMock
+
+    now = [1000.0]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    monkeypatch.setenv("AUTH_MODE", "oidc")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
+    svc, release_tokens, looked_up = _held_lookup_service()
+    release_session = asyncio.Event()
+
+    stale = "stale" + "0123456789" * 3 + "abcdefgh"
+
+    async def session_lookup(token):
+        if token == stale:
+            await release_session.wait()
+        return None
+
+    svc.get_oidc_session_by_token_for_request = AsyncMock(side_effect=session_lookup)
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    client = ("192.0.2.10", 1)
+    await _lock_out(middleware, client=client)
+    resumed = asyncio.ensure_future(
+        middleware.dispatch(
+            _request(
+                headers={"cookie": f"{SESSION_COOKIE_NAME}={stale}", "authorization": "Bearer hand-chosen-left-out"},
+                client=client,
+            ),
+            _unused_call_next,
+        )
+    )
+    await asyncio.sleep(0)
+    now[0] += 61  # The window reopens while the cookie is checked...
+    holder = asyncio.ensure_future(middleware.dispatch(_token_request("hand-chosen-holder"), _unused_call_next))
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert looked_up == ["hand-chosen-holder"]  # ...and another request holds its one failure.
+
+    release_session.set()
+    for _ in range(3):
+        await asyncio.sleep(0)
+    release_tokens.set()
+    await asyncio.gather(resumed, holder)
+
+    assert "hand-chosen-left-out" not in looked_up
+    assert middleware._auth_failure_limiter._checks == {}
+
+
+@pytest.mark.asyncio
+async def test_credentials_that_failed_together_dont_wait_behind_checks_running(monkeypatch) -> None:
+    """They are answered without a check, so they hold no failure."""
+    monkeypatch.setenv("AUTH_MODE", "token")
+    monkeypatch.setenv("AUTH_TOKEN", "x")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "3/minute")
+    svc, release, looked_up = _held_lookup_service()
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    stale = asyncio.ensure_future(middleware.dispatch(_token_request("stale"), _unused_call_next))
+    await asyncio.sleep(0)
+    release.set()
+    assert (await stale).status_code == 403
+    release.clear()
+    running = [
+        asyncio.ensure_future(middleware.dispatch(_token_request(f"guess-{index}"), _unused_call_next))
+        for index in range(2)
+    ]
+    await asyncio.sleep(0)
+
+    again = await asyncio.wait_for(middleware.dispatch(_token_request("stale"), _unused_call_next), timeout=1)
+
+    assert again.status_code == 403
+    assert looked_up == ["stale", "guess-0", "guess-1"]
+    release.set()
+    await asyncio.gather(*running)
+    assert middleware._auth_failure_limiter._checks == {}
 
 
 @pytest.mark.asyncio
