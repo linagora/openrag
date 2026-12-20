@@ -10,20 +10,45 @@ from services.orchestrators.answer_service import AnswerService
 
 
 class FakeLLM:
-    def __init__(self, *, chat_contents=(), gen_text="", stream_lines=()):
+    def __init__(
+        self,
+        *,
+        chat_contents=(),
+        gen_text="",
+        stream_lines=(),
+        chat_finish_reason="stop",
+        generate_finish_reason="stop",
+    ):
         self._chat_contents = list(chat_contents)
         self._gen_text = gen_text
         self._stream_lines = list(stream_lines)
+        self._chat_finish_reason = chat_finish_reason
+        self._generate_finish_reason = generate_finish_reason
+
         self.chat_calls: list = []
         self.generate_calls: list = []
 
     async def chat(self, messages, **kwargs):
         self.chat_calls.append((messages, kwargs))
-        return {"choices": [{"message": {"content": self._chat_contents.pop(0)}, "finish_reason": "stop"}]}
+        return {
+            "choices": [
+                {
+                    "message": {"content": self._chat_contents.pop(0)},
+                    "finish_reason": self._chat_finish_reason,
+                }
+            ]
+        }
 
     async def generate(self, prompt, **kwargs):
         self.generate_calls.append((prompt, kwargs))
-        return {"choices": [{"text": self._gen_text}]}
+        return {
+            "choices": [
+                {
+                    "text": self._gen_text,
+                    "finish_reason": self._generate_finish_reason,
+                }
+            ]
+        }
 
     async def stream_chat(self, messages, **kwargs):
         for line in self._stream_lines:
@@ -66,8 +91,8 @@ async def test_chat_verifies_answer_and_adds_citation_support():
         def __init__(self):
             self.calls = []
 
-        async def verify(self, *, answer, evidence, citations, llm):
-            self.calls.append((answer, evidence, citations, llm))
+        async def verify(self, *, answer, evidence, citations, llm, metadata=None):
+            self.calls.append((answer, evidence, citations, llm, metadata))
             return [
                 {
                     "sentence": "Three months.",
@@ -79,19 +104,27 @@ async def test_chat_verifies_answer_and_adds_citation_support():
     verifier = FakeCitationSupportVerifier()
     service = AnswerService(detect_language=lambda _text: "en", citation_support_verifier=verifier,)
     llm = FakeLLM(chat_contents=["Three months. [Sources: 1]"])
+    request_metadata = {
+        "llm_override": {"model": "custom-model",}
+    }
     prepared = _prepared(
         verify_citation_support=True,
         evidence=[{"number": 1, "text": "The policy lasts three months."}],
+        payload={
+            **_prepared().payload,
+            "metadata": request_metadata,
+        },
     )
     chunk = await service.chat(prepared, llm=llm, model_name="m")
 
     assert len(verifier.calls) == 1
 
-    answer, evidence, citations, used_llm = verifier.calls[0]
+    answer, evidence, citations, used_llm, used_metadata = verifier.calls[0]
     assert answer == "Three months."
     assert evidence == prepared.evidence
     assert citations == {1}
     assert used_llm is llm
+    assert used_metadata == request_metadata
 
     assert chunk["extra"]["citation_support"] == [
         {
@@ -170,7 +203,7 @@ async def test_chat_stream_verifies_answer_and_adds_result_to_final_event():
         def __init__(self):
             self.calls = []
 
-        async def verify(self, *, answer, evidence, citations, llm):
+        async def verify(self, *, answer, evidence, citations, llm, metadata=None):
             self.calls.append(
                 {
                     "answer": answer,
@@ -245,7 +278,7 @@ async def test_complete_verifies_answer_and_adds_citation_support():
         def __init__(self):
             self.calls = []
 
-        async def verify(self, *, answer, evidence, citations, llm):
+        async def verify(self, *, answer, evidence, citations, llm, metadata=None):
             self.calls.append((answer, evidence, citations, llm))
             return [
                 {
@@ -280,3 +313,76 @@ async def test_complete_verifies_answer_and_adds_citation_support():
             "source_numbers": [1],
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_chat_skips_citation_verification_when_response_is_truncated():
+    class FakeCitationSupportVerifier:
+        def __init__(self):
+            self.calls = []
+
+        async def verify(self, *, answer, evidence, citations, llm, metadata=None):
+            self.calls.append(answer)
+            return []
+
+    verifier = FakeCitationSupportVerifier()
+
+    service = AnswerService(
+        detect_language=lambda _text: "en",
+        citation_support_verifier=verifier,
+    )
+
+    llm = FakeLLM(
+        chat_contents=["The policy lasts three months. [Sources: 1]"],
+        chat_finish_reason="length",
+    )
+
+    prepared = _prepared(
+        verify_citation_support=True,
+        evidence=[{"number": 1, "text": "The policy lasts three months."}],
+    )
+
+    result = await service.chat(prepared, llm=llm, model_name="m")
+
+    assert result["extra"]["truncated"] is True
+    assert verifier.calls == []
+    assert "citation_support" not in result["extra"]
+
+
+@pytest.mark.asyncio
+async def test_complete_skips_citation_verification_when_response_is_truncated():
+    class FakeCitationSupportVerifier:
+        def __init__(self):
+            self.calls = []
+
+        async def verify(self, *, answer, evidence, citations, llm, metadata=None):
+            self.calls.append(answer)
+            return []
+
+    verifier = FakeCitationSupportVerifier()
+
+    service = AnswerService(
+        detect_language=lambda _text: "en",
+        citation_support_verifier=verifier,
+    )
+
+    llm = FakeLLM(
+        gen_text="The policy lasts three months. [Sources: 1]",
+        generate_finish_reason="length",
+    )
+
+    prepared = _prepared(
+        payload={
+            "prompt": "Explain the policy.",
+            "model": "openrag-p",
+            "max_tokens": 10,
+        },
+        verify_citation_support=True,
+        evidence=[{"number": 1, "text": "The policy lasts three months."}],
+    )
+
+    result = await service.complete(prepared, llm=llm)
+
+    assert result["choices"][0]["finish_reason"] == "length"
+    assert verifier.calls == []
+    assert "citation_support" not in result["extra"]

@@ -1003,6 +1003,47 @@ class TestStreamClosedWithoutDone:
         assert extra["citation_support"] == [{"sentence": "Here is the answer.", "status": "supported"}]
 
     @pytest.mark.asyncio
+    async def test_async_terminal_fields_skipped_after_upstream_error_event(self):
+        calls = []
+
+        async def terminal_fields(answer, citations):
+            calls.append((answer, citations))
+            return {"citation_support": []}
+
+        error_event = {
+            "error": {
+                "message": "engine died",
+                "type": "BadRequestError",
+                "code": 400,
+            }
+        }
+
+        lines = [
+            _make_chunk("Partial answer."),
+            _make_chunk("\n[Sources: 1]"),
+            "data: " + json.dumps(error_event),
+            DONE_LINE,
+        ]
+
+        result = await _collect(
+            stream_with_source_filtering(
+                _fake_stream(lines),
+                self.SOURCES,
+                "test-model",
+                async_terminal_extra_fields=terminal_fields,
+            )
+        )
+
+        # Verification must not run after an upstream error.
+        assert calls == []
+
+        extra = _parse_finish_extra(result)
+        assert "citation_support" not in extra
+
+        # The stream must still terminate normally.
+        assert result[-1].strip() == "data: [DONE]"
+
+    @pytest.mark.asyncio
     async def test_async_terminal_fields_skipped_without_done(self):
         calls = []
 

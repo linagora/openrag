@@ -659,6 +659,7 @@ async def stream_with_source_filtering(
         if (
             async_terminal_extra_fields
             and saw_done
+            and not saw_error_event
             and last_finish_reason != "length"
         ):
             try:

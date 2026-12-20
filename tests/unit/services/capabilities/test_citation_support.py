@@ -188,3 +188,67 @@ async def test_judge_receives_only_cited_evidence():
 )
 def test_split_sentences_handles_common_boundaries(text, expected):
     assert _split_sentences(text) == expected
+
+
+@pytest.mark.asyncio
+async def test_judge_receives_request_llm_override_metadata():
+    metadata = {
+        "llm_override": {
+            "model": "custom-model",
+        }
+    }
+
+    llm = FakeLLM(
+        response=json.dumps({
+            "results": [
+                {"sentence_index": 0, "status": "supported"},
+            ]
+        })
+    )
+
+    await _verifier().verify(
+        answer="Paris is the capital of France.",
+        evidence=[
+            {"number": 1, "text": "Paris is the capital of France."}
+        ],
+        citations={1},
+        llm=llm,
+        metadata=metadata,
+    )
+
+    assert llm.calls[0][1]["metadata"] == metadata
+
+
+def test_split_sentences_handles_long_unspaced_punctuation_run():
+    text = "!" * 16_000 + "x"
+
+    assert _split_sentences(text) == [text]
+
+
+def test_split_sentences_preserves_literal_u_e000():
+    text = "The marker \uE000 is literal. Another sentence."
+
+    assert _split_sentences(text) == [
+        "The marker \uE000 is literal.",
+        "Another sentence.",
+    ]
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "第一句。第二句。",
+            ["第一句。", "第二句。"],
+        ),
+        (
+            "これは最初の文です。これは二番目の文です。",
+            ["これは最初の文です。", "これは二番目の文です。"],
+        ),
+        (
+            "これは質問ですか？これは別の文です！",
+            ["これは質問ですか？", "これは別の文です！"],
+        ),
+    ],
+)
+def test_split_sentences_handles_full_width_terminators(text, expected):
+    assert _split_sentences(text) == expected

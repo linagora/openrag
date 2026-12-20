@@ -70,6 +70,7 @@ class AnswerService:
             evidence=prepared.evidence,
             citations=citations,
             llm=llm,
+            metadata=prepared.payload.get("metadata"),
         )
 
         if results is None:
@@ -148,15 +149,16 @@ class AnswerService:
         if retry_failed or response_truncated:
             extra["truncated"] = True
         extra.update(prepared.extra_fields)
-        extra.update(
-            await self._verify_citation_support(
-                prepared=prepared,
-                answer=clean,
-                citations=citations,
-                llm=llm,
-                structured_output=structured_output,
+        if not response_truncated:
+            extra.update(
+                await self._verify_citation_support(
+                    prepared=prepared,
+                    answer=clean,
+                    citations=citations,
+                    llm=llm,
+                    structured_output=structured_output,
+                )
             )
-        )
         if prepared.finish_trace is not None:
             extra.update(prepared.finish_trace())
         chunk["extra"] = extra
@@ -219,6 +221,7 @@ class AnswerService:
         structured_output = is_structured_output(payload)
 
         resp = await llm.generate(payload["prompt"], **sampling_params(payload, key="prompt"))
+        response_truncated = resp.get("choices", [{}])[0].get("finish_reason") == "length"
         text = resp.get("choices", [{}])[0].get("text", "") or ""
         if prepared.citation_protocol_active and not structured_output:
             clean, citations = extract_and_strip_sources_block(
@@ -232,15 +235,16 @@ class AnswerService:
             prepared.sources, citations, prepared.all_sources, include_all_retrieved=prepared.include_all_retrieved
         )
         extra.update(prepared.extra_fields)
-        extra.update(
-            await self._verify_citation_support(
-                prepared=prepared,
-                answer=clean,
-                citations=citations,
-                llm=llm,
-                structured_output=structured_output,
+        if not response_truncated:
+            extra.update(
+                await self._verify_citation_support(
+                    prepared=prepared,
+                    answer=clean,
+                    citations=citations,
+                    llm=llm,
+                    structured_output=structured_output,
+                )
             )
-        )
         if prepared.finish_trace is not None:
             extra.update(prepared.finish_trace())
         resp["extra"] = extra

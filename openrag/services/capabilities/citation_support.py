@@ -36,6 +36,7 @@ class CitationSupportVerifier:
         evidence: list[dict],
         citations: set[int] | None,
         llm: LLM,
+        metadata: dict | None = None
     ) -> list[dict] | None:
         """Verify each answer sentence against all cited evidence.
 
@@ -106,6 +107,7 @@ class CitationSupportVerifier:
             async with self._semaphore():
                 response = await llm.chat(
                     messages,
+                    metadata=metadata,
                     temperature=0,
                     response_format={"type": "json_object"},
                 )
@@ -162,7 +164,8 @@ _SENTENCE_ABBREVIATIONS = re.compile(
 )
 
 _CLOSING_SENTENCE_MARKS = "\"'”’»)]}"
-_ABBREVIATION_DOT = "\uE000"
+_SENTENCE_TERMINATORS = ".!?。？！"
+_NON_ASCII_SENTENCE_TERMINATORS = "。？！"
 
 
 def _split_sentences(text: str) -> list[str]:
@@ -171,53 +174,79 @@ def _split_sentences(text: str) -> list[str]:
     if not text:
         return []
 
-    masked = _SENTENCE_ABBREVIATIONS.sub(lambda match: match.group().replace(".", _ABBREVIATION_DOT), text,)
+    # Record abbreviation-period positions instead of replacing characters.
+    abbreviation_periods = {
+        index
+        for match in _SENTENCE_ABBREVIATIONS.finditer(text)
+        for index in range(match.start(), match.end())
+        if text[index] == "."
+    }
+
     sentences = []
     start = 0
     index = 0
 
-    while index < len(masked):
-        if masked[index] in "\r\n":
-            sentence = masked[start:index].replace(_ABBREVIATION_DOT, ".").strip()
+    while index < len(text):
+        if text[index] in "\r\n":
+            sentence = text[start:index].strip()
             if sentence:
                 sentences.append(sentence)
 
-            while index < len(masked) and masked[index] in "\r\n":
+            while index < len(text) and text[index] in "\r\n":
                 index += 1
-            start = index
 
+            start = index
             continue
 
-        if masked[index] in ".!?":
+        # Do not interpret abbreviation periods as sentence boundaries.
+        if index in abbreviation_periods:
+            index += 1
+            continue
+
+        if text[index] in _SENTENCE_TERMINATORS:
             end = index + 1
-            while end < len(masked) and masked[end] in ".!?":
+
+            # Scan the complete punctuation sequence.
+            while end < len(text) and text[end] in _SENTENCE_TERMINATORS:
                 end += 1
 
-            while end < len(masked) and masked[end] in _CLOSING_SENTENCE_MARKS:
+            # Include closing quotes and brackets.
+            while end < len(text) and text[end] in _CLOSING_SENTENCE_MARKS:
                 end += 1
 
             is_decimal = (
-                masked[index] == "."
+                text[index] == "."
                 and index > 0
-                and end < len(masked)
-                and masked[index - 1].isdigit()
-                and masked[end].isdigit()
+                and end < len(text)
+                and text[index - 1].isdigit()
+                and text[end].isdigit()
+            )
+            is_non_ascii_terminator = any(
+                char in _NON_ASCII_SENTENCE_TERMINATORS
+                for char in text[index:end]
             )
 
-            if not is_decimal and (end == len(masked) or masked[end].isspace()):
-                sentence = masked[start:end].replace(_ABBREVIATION_DOT, ".").strip()
+            if not is_decimal and (end == len(text) or text[end].isspace() or is_non_ascii_terminator):
+                sentence = text[start:end].strip()
+
                 if sentence:
                     sentences.append(sentence)
+
                 start = end
 
-                while start < len(masked) and masked[start].isspace():
+                while start < len(text) and text[start].isspace():
                     start += 1
+
                 index = start
                 continue
 
+            # Skip punctuation already scanned.
+            index = end
+            continue
+
         index += 1
 
-    remaining = masked[start:].replace(_ABBREVIATION_DOT, ".").strip()
+    remaining = text[start:].strip()
     if remaining:
         sentences.append(remaining)
 
