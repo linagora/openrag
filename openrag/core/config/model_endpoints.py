@@ -274,6 +274,27 @@ def normalize_embedder_extra(extra: Mapping[str, Any]) -> dict[str, Any]:
     return normalized
 
 
+def validate_embedder_extra_update(extra: Mapping[str, Any], persisted: Mapping[str, Any]) -> None:
+    """Validate new batching values while allowing an unchanged legacy value.
+
+    Equality is type-sensitive because Python considers ``True == 1`` and
+    ``False == 0``. The persisted value is allowed only when the update sends
+    the same JSON value with the same Python type; corrections and removals
+    remain possible.
+    """
+    for key in ("embed_concurrency", "batch_size"):
+        if key not in extra:
+            continue
+        value = extra[key]
+        if key == "embed_concurrency" and value is None:
+            continue
+        if type(value) is int and value > 0:
+            continue
+        if key in persisted and type(value) is type(persisted[key]) and value == persisted[key]:
+            continue
+        raise ValueError(f"extra.{key} must be a positive integer")
+
+
 __all__ = [
     "LLM_CONTEXT_SIZE_KEY",
     "LLM_OUTPUT_TOKENS_KEY",
@@ -290,4 +311,5 @@ __all__ = [
     "is_placeholder_api_key",
     "material_embedder_changes",
     "normalize_embedder_extra",
+    "validate_embedder_extra_update",
 ]

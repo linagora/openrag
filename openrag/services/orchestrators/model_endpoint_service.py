@@ -8,7 +8,6 @@ so the system works without any admin interaction.
 
 from __future__ import annotations
 
-import functools
 import io
 import math
 import os
@@ -29,6 +28,7 @@ from core.config.model_endpoints import (
     is_placeholder_api_key,
     material_embedder_changes,
     normalize_embedder_extra,
+    validate_embedder_extra_update,
 )
 from core.utils.exceptions import ConflictError, NotFoundError, ValidationError
 from core.utils.logging import get_logger
@@ -273,7 +273,10 @@ def _endpoint_config(row: ModelEndpointRow) -> ModelEndpointConfig:
         # the API clamped it, while the old worker failed earlier on duplicate
         # keywords; the worker fix now aligns its behavior with the API. Other
         # malformed values remain untouched for strict constructor rejection.
-        # Exact type checks keep bool separate from int and float.
+        # Integer-valued legacy concurrency floats above one are also converted
+        # to ints: asyncio.Semaphore uses an exact zero check, so 2.0 behaves as
+        # a capacity of two. Fractional values above one are deliberately not
+        # converted. Exact type checks keep bool separate from int and float.
         for key in ("embed_concurrency", "batch_size"):
             value = extra.get(key)
             legacy_clamped = (
@@ -286,6 +289,17 @@ def _endpoint_config(row: ModelEndpointRow) -> ModelEndpointConfig:
                     "Legacy embedder batching value was clamped by the previous runtime; using 1."
                 )
                 extra[key] = 1
+            elif (
+                key == "embed_concurrency"
+                and type(value) is float
+                and math.isfinite(value)
+                and value > 1
+                and value.is_integer()
+            ):
+                logger.bind(endpoint=row.name, setting=key, value=value).warning(
+                    "Legacy integer-valued embed concurrency float is being converted to int."
+                )
+                extra[key] = int(value)
     return ModelEndpointConfig(
         name=row.name,
         endpoint=row.endpoint,
@@ -927,11 +941,23 @@ class ModelEndpointService:
             fields["extra"] = normalize_embedder_extra(fields["extra"])
 
         guard = None
-        if model_type == "embedder" and not acknowledge_indexed_data:
-            guard = functools.partial(
-                _refuse_unacknowledged_repoint,
-                fields=fields,
-            )
+        if model_type == "embedder" and (not acknowledge_indexed_data or "extra" in fields):
+
+            async def guard(locked: ModelEndpointRow, indexed_file_usage) -> None:
+                # Repeat the route check against the row locked by the update
+                # transaction. This closes the read/update race: only an
+                # unchanged legacy value may bypass strict validation.
+                if isinstance(fields.get("extra"), Mapping):
+                    try:
+                        validate_embedder_extra_update(fields["extra"], locked.extra)
+                    except ValueError as exc:
+                        raise ValidationError(str(exc)) from exc
+                if not acknowledge_indexed_data:
+                    await _refuse_unacknowledged_repoint(
+                        locked,
+                        indexed_file_usage,
+                        fields=fields,
+                    )
 
         if fields:
             updated = await self._repo.update(name, model_type, guard=guard, **fields)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -1471,7 +1472,7 @@ async def test_load_all_treats_legacy_null_embed_concurrency_as_inherit_default(
 @pytest.mark.parametrize("setting", ["embed_concurrency", "batch_size"])
 @pytest.mark.parametrize(
     "value",
-    [0, -3, True, False, 1, 0.5, 1.0, 0.0, -0.5, 1.5, -1.5, float("nan"), float("inf"), float("-inf"), "4", None],
+    [0, -3, True, False, 1, 0.5, 1.0, 0.0, -0.5, 1.5, 2.0, -1.5, float("nan"), float("inf"), float("-inf"), "4", None],
 )
 @pytest.mark.asyncio
 async def test_load_all_normalizes_only_legacy_embedder_batching_values(setting, value):
@@ -1497,15 +1498,53 @@ async def test_load_all_normalizes_only_legacy_embedder_batching_values(setting,
     ):
         assert runtime_extra[setting] == 1
         assert type(runtime_extra[setting]) is int
+    elif setting == "embed_concurrency" and value == 2.0:
+        assert runtime_extra[setting] == 2
+        assert type(runtime_extra[setting]) is int
     else:
-        # Non-finite / >1 floats, strings, and batch_size:null are preserved
-        # for explicit constructor rejection; valid positive integers pass.
+        # Fractional / non-finite floats, strings, and batch_size:null are
+        # preserved for explicit constructor rejection; valid ints pass.
         assert runtime_extra[setting] is value
 
     # Hydration is runtime normalization only; the repository's saved row stays
     # exactly as it was, including bool/int distinctions and nulls.
     stored_value = repo._store[(legacy_row.name, legacy_row.model_type)].extra[setting]
     assert stored_value is value or stored_value == value
+
+
+@pytest.mark.asyncio
+async def test_legacy_integer_float_embed_concurrency_limits_parallel_batches():
+    """Legacy 2.0 hydrates as int 2 and bounds real batched embed calls."""
+    from services.inference.vllm_client import VLLMEmbedder
+    from services.orchestrators.model_endpoint_service import _endpoint_config
+
+    row = _make_row(batch_size=1, extra={"embed_concurrency": 2.0})
+    endpoint = _endpoint_config(row)
+    embedder = VLLMEmbedder(
+        endpoint=endpoint.endpoint,
+        model_name=endpoint.model_name or "model",
+        batch_size=endpoint.batch_size,
+        **endpoint.extra,
+    )
+    active = peak = 0
+
+    async def fake_embed_batch(texts: list[str], *, offset: int = 0) -> list[list[float]]:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.01)
+        active -= 1
+        return [[float(offset)] for _ in texts]
+
+    embedder._embed_batch = fake_embed_batch
+    try:
+        vectors = await embedder.embed(["a", "b", "c", "d", "e"])
+    finally:
+        await embedder.aclose()
+
+    assert len(vectors) == 5
+    assert peak == 2
+    assert row.extra["embed_concurrency"] == 2.0
 
 
 @pytest.mark.asyncio
@@ -1642,6 +1681,70 @@ async def test_update_model_endpoint_raises_404_when_missing():
     svc = _make_service()
     with pytest.raises(NotFoundError):
         await svc.update_model_endpoint("ghost", "embedder", endpoint="http://new:8000/v1")
+
+
+@pytest.mark.asyncio
+async def test_update_preserves_unchanged_legacy_batching_value_in_persisted_row():
+    original = _make_row(extra={"embed_concurrency": 0, "api_key": "old-key"})
+    repo = _FakeEndpointRepo(rows=[original])
+    svc = _make_service(repo)
+
+    await svc.update_model_endpoint(
+        original.name,
+        "embedder",
+        timeout=60.0,
+        extra={"embed_concurrency": 0, "api_key": "rotated-key"},
+    )
+
+    saved = repo._store[(original.name, original.model_type)]
+    assert saved.extra["embed_concurrency"] == 0
+    assert saved.extra["api_key"] == "rotated-key"
+    assert original.extra["embed_concurrency"] == 0
+    assert original.extra["api_key"] == "old-key"
+
+
+@pytest.mark.asyncio
+async def test_update_transaction_guard_rejects_changed_legacy_batching_value():
+    from core.utils.exceptions import ValidationError
+
+    original = _make_row(extra={"embed_concurrency": 0})
+    repo = _FakeEndpointRepo(rows=[original])
+    svc = _make_service(repo)
+
+    with pytest.raises(ValidationError, match="extra.embed_concurrency"):
+        await svc.update_model_endpoint(
+            original.name,
+            "embedder",
+            extra={"embed_concurrency": -1},
+        )
+
+    assert repo._store[(original.name, original.model_type)].extra["embed_concurrency"] == 0
+
+
+@pytest.mark.asyncio
+async def test_update_transaction_guard_rechecks_legacy_value_after_concurrent_change():
+    from core.utils.exceptions import ValidationError
+
+    original = _make_row(extra={"embed_concurrency": 0})
+    repo = _FakeEndpointRepo(rows=[original])
+    original_update = repo.update
+
+    async def update_after_concurrent_change(name, model_type, *, guard=None, extra_patch=None, **fields):
+        current = repo._store[(name, model_type)]
+        repo._store[(name, model_type)] = current.model_copy(update={"extra": {"embed_concurrency": -3}})
+        return await original_update(name, model_type, guard=guard, extra_patch=extra_patch, **fields)
+
+    repo.update = update_after_concurrent_change
+    svc = _make_service(repo)
+
+    with pytest.raises(ValidationError, match="extra.embed_concurrency"):
+        await svc.update_model_endpoint(
+            original.name,
+            "embedder",
+            extra={"embed_concurrency": 0},
+        )
+
+    assert repo._store[(original.name, original.model_type)].extra["embed_concurrency"] == -3
 
 
 @pytest.mark.asyncio
