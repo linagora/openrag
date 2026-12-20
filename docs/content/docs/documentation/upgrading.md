@@ -361,20 +361,21 @@ checked or counted again within the window, lockout or not: a script retrying a
 stale or mistyped token counts one failure per window, and with a limit above 1 can
 no longer keep its address locked out on its own. This holds for a credential refused
 for a passing reason too, such as an identity provider outage during a session
-refresh: it isn't checked again until the window passes.
+refresh: it isn't checked again until the window passes, unless the session couldn't
+be revoked either: that one is checked again, and during the lockout no credential
+after it is.
 
 A hand-chosen `AUTH_TOKEN` still gets `429` during the lockout, as before, unless it
 has the shape of a generated token or session, or a generated credential that comes
-before it authenticates the request. One that failed from the address in the last two
-failure windows, while a generated credential that authenticated there was remembered,
-is now passed over, and the credentials after it are checked. Failures of different credentials during a
-lockout now count too, up to five times `RATE_LIMIT_AUTH_FAILURE` over a moving
-window: past that, only generated credentials that authenticated from the address
-in the last two failure windows keep working, as they did through any lockout until
-now, and any other gets `429`, on pages too.
-The loopback
-address, which Chat's calls to the API share for every user, gets fifty times the
-limit instead.
+before it authenticates the request. A session value that failed before a generated
+credential, in a request that credential authenticated, is now passed over for as
+long as that credential is remembered, and the credentials after it are checked.
+Failures of different credentials during a lockout now count too, up to five times
+`RATE_LIMIT_AUTH_FAILURE` over a moving window: past that, only generated
+credentials that authenticated from the address in the last two failure windows
+keep working, as they did through any lockout until now, and any other gets `429`,
+on pages too. The loopback address, which Chat's calls to the API share for every
+user, gets fifty times the limit instead.
 
 In OIDC mode, a page or a Chat page load whose credentials fail now counts the
 failure, as an API route always did, and Chat page loads go through the lockout
