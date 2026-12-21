@@ -8,7 +8,8 @@ faked. Each test asserts behaviour the legacy router used to own.
 
 from __future__ import annotations
 
-from datetime import timedelta
+import time
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from core.auth.chainlit import CHAINLIT_IDP_LOGOUT_MAX_AGE_SECONDS
@@ -321,6 +322,35 @@ async def test_callback_happy_path_creates_session():
     assert sess.session_token_hash == hash_session_token(result.session_cookie_value)
     # IdP tokens are stored encrypted, not in the clear.
     assert sess.access_token_encrypted not in (None, b"acctok")
+
+
+@pytest.fixture(params=["UTC", "Asia/Tokyo", "America/New_York"])
+def process_timezone(request, monkeypatch):
+    with monkeypatch.context() as env:
+        env.setenv("TZ", request.param)
+        time.tzset()
+        yield request.param
+    time.tzset()
+
+
+@pytest.mark.asyncio
+async def test_session_expiry_is_utc_whatever_the_process_timezone(process_timezone):
+    """The database compares the stored expiry with its own UTC clock."""
+    srepo = FakeSessionRepo()
+    svc = _service(
+        user_repo=FakeUserRepo({"kc-alice": User(id=7, external_user_id="kc-alice")}),
+        session_repo=srepo,
+        client=FakeOIDCClient(bundle=_bundle(refresh_token=None, expires_in=3600)),
+    )
+    state, cookie = await _login_and_get_state(svc)
+    await svc.handle_oidc_callback(code="abc", state=state, state_cookie_raw=cookie)
+
+    utc_now = datetime.now(UTC).replace(tzinfo=None)
+    [session] = srepo.created
+    assert abs(session.session_expires_at - utc_now - timedelta(hours=1)) < timedelta(minutes=1)
+
+    assert not svc.oidc_session_needs_refresh({"access_token_expires_at": utc_now + timedelta(minutes=10)})
+    assert svc.oidc_session_needs_refresh({"access_token_expires_at": utc_now - timedelta(minutes=10)})
 
 
 @pytest.mark.asyncio
