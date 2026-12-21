@@ -25,9 +25,10 @@ file Postgres no longer lists. This alert reads `openrag_retrieval_orphan_chunks
 A second counter, `openrag_retrieval_stale_chunks_dropped_total`, counts chunks of a **different
 version** of a file the catalog does know. It is not in this alert: a replace that succeeds still
 shows one for a moment (until its catalog commit, the new version's chunks are hidden and the old
-ones stay searchable; after it, the old ones are hidden until its cleanup runs), and an hour-long `increase()` would keep a critical alert up after every
+ones stay searchable; after it, the old ones are hidden until its cleanup runs, when an indexing
+task marked them), and an hour-long `increase()` would keep a critical alert up after every
 replace. A replace commits its catalog write first and deletes the replaced chunks after,
-best-effort; when that delete fails, both versions stay in Milvus and search hides the older one.
+best-effort; when that delete fails, both versions stay in Milvus and search hides the older one if an indexing task marked it.
 The dashboard's "Older version" series is an hourly `increase()`, so it holds drops from replaces that
 cleaned up fine too, and replaces less than an hour apart can keep it positive: a positive value is not
 proof of a failed cleanup. Confirm with reconciliation (see "Older versions" under Actions) before
@@ -109,7 +110,8 @@ Check the unverified findings and run the scan again once the grace period has p
 concluding there is nothing to do. The findings are diagnostic: `--repair` removes only aged orphans,
 so nothing deletes reported chunks for you. Search hides only the chunks an indexing task marked
 (`_openrag_indexing_task_id`); an unmarked chunk, from an older file, may be reported while search
-still serves it. Delete by hand only the reported chunks that carry that marker, and only once no
+still serves it. Delete by hand only the reported chunks that carry that marker (query them by id in Milvus and
+keep those with a non-empty `_openrag_indexing_task_id`), and only once no
 upload or replace of that file is still running: a marker and an older time don't prove a replace
 has finished, and one still running can commit after the scan and point the catalog at the chunks
 you deleted. Wait until the partition has no unfinished indexing jobs, scan again, and delete only
