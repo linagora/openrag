@@ -66,6 +66,22 @@ class EngineSettings:
             raise ValueError(f"max_tasks_per_child must be at least 1, or None: {self.max_tasks_per_child}")
 
 
+class ChunkJoiner(Protocol):
+    """Joins the chunks of one PDF."""
+
+    def admit(self, chunk: Any) -> Any:
+        """A chunk's result as soon as it completes, in completion order; what it returns is held for ``join``.
+
+        Runs before the chunk waits for the others, so what it drops is
+        released there and then rather than at the file's last chunk (#1533).
+        """
+        ...
+
+    def join(self, chunks: list[Any]) -> Any:
+        """The conversion of the PDF, from its chunks' admitted results in page order."""
+        ...
+
+
 class PdfBackend(Protocol):
     """What a parser gives ``LocalPdfEngine``.
 
@@ -98,8 +114,8 @@ class PdfBackend(Protocol):
         """The arguments after the file path of ``child_convert`` for *page_range* (``None``: every page)."""
         ...
 
-    def join(self, chunks: list[Any]) -> Any:
-        """The conversion of the PDF, from its chunks' results in page order."""
+    def joiner(self, file_name: str) -> ChunkJoiner:
+        """What joins the chunks of one PDF, called once per conversion."""
         ...
 
     def log_start(self) -> None:
@@ -339,13 +355,18 @@ class LocalPdfEngine:
         # at once is two files to share slots between.
         owner = object()
 
+        joiner = self._backend.joiner(Path(file_path).name)
+
         if len(chunks) == 1:
             page_range, label = chunks[0]
-            return self._backend.join([await self._process_chunk(file_path, page_range, label, pages, options, owner)])
+            chunk = await self._process_chunk(file_path, page_range, label, pages, options, owner)
+            return joiner.join([joiner.admit(chunk)])
 
         logger.info(f"Splitting {pages}-page PDF into {len(chunks)} chunks of ~{self._settings.chunk_size} pages")
         tasks = [
-            asyncio.create_task(self._process_chunk(file_path, page_range, label, len(page_range), options, owner))
+            asyncio.create_task(
+                self._admitted_chunk(joiner, file_path, page_range, label, len(page_range), options, owner)
+            )
             for page_range, label in chunks
         ]
         try:
@@ -355,7 +376,19 @@ class LocalPdfEngine:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
-        return self._backend.join(results)
+        return joiner.join(results)
+
+    async def _admitted_chunk(
+        self,
+        joiner: ChunkJoiner,
+        file_path: str,
+        page_range: list[int] | None,
+        label: str,
+        pages: int,
+        options: dict[str, Any],
+        owner: Hashable,
+    ) -> Any:
+        return joiner.admit(await self._process_chunk(file_path, page_range, label, pages, options, owner))
 
     async def _count_pages(self, file_path: str) -> int:
         """The PDF's page count, on the counting thread; ``PdfEngineClosed`` as soon as the engine closes.

@@ -1204,7 +1204,7 @@ class PartitionService:
     @staticmethod
     def _raise_if_last_owner(status: str, partition: str, user_id: int) -> None:
         # A partition without an owner has nobody left to manage its members
-        # (only admins under SUPER_ADMIN_MODE bypass the owner check).
+        # but an admin.
         if status == "last_owner":
             raise ConflictError(
                 f"User {user_id} is the last owner of partition '{partition}'. Make another member owner first.",
