@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 
 import pytest
@@ -275,3 +275,54 @@ async def test_only_task_marked_chunks_must_match_the_catalog_generation():
     assert await searcher._filter([legacy, stale, live, naive]) == [legacy, live, naive]
     assert "_generation" not in live.model_dump()
     assert "_openrag_indexing_task_id" not in live.metadata
+
+
+@pytest.mark.parametrize(
+    "stamp",
+    [
+        datetime(2026, 12, 1, 10, 52, 56, 123456, tzinfo=UTC),
+        # isoformat() leaves the fraction out when it is zero.
+        datetime(2026, 12, 1, 10, 52, 56, tzinfo=UTC),
+        # The catalog hands back UTC whatever offset the run wrote.
+        datetime(2026, 12, 1, 12, 52, 56, 987654, tzinfo=timezone(timedelta(hours=2))),
+    ],
+)
+@pytest.mark.parametrize("in_dynamic_field", [False, True])
+async def test_a_stamp_written_to_milvus_reads_back_as_the_catalog_instant(stamp, in_dynamic_field):
+    """Visibility rests on the stamp a run writes to Milvus equalling, once read back, the one the catalog holds.
+
+    A drift in format or precision between the two would hide every chunk of a file from search,
+    so the round trip is pinned here: the entity as the store builds it, the row as a read returns
+    it (declared field or ``$meta``), and the catalog's value as asyncpg returns it (UTC).
+    """
+    from core.models.catalog import INDEXING_TASK_ID_METADATA_KEY
+    from services.storage.milvus_store import MilvusVectorStore
+    from services.storage.vector_store_searcher import _dict_to_chunk
+
+    chunk = Chunk(
+        document_id="f",
+        partition="a",
+        text="t",
+        embedding=[0.1],
+        metadata={INDEXING_TASK_ID_METADATA_KEY: "task"},
+    )
+    row = MilvusVectorStore._chunk_to_entity(chunk, indexed_at=stamp.isoformat(), order={}, vector_field="vector")
+    if in_dynamic_field:
+        row = {
+            "file_id": row["file_id"],
+            "partition": row["partition"],
+            "text": row["text"],
+            "$meta": {INDEXING_TASK_ID_METADATA_KEY: "task", "indexed_at": row["indexed_at"]},
+        }
+    catalog_stamp = stamp.astimezone(UTC)
+
+    repo = AsyncMock()
+    searcher = CatalogSearcher(AsyncMock(), repo)
+    repo.get_indexed_documents.return_value = {("a", "f"): catalog_stamp}
+    read_back = _dict_to_chunk(row)
+    assert read_back._generation == catalog_stamp
+    assert await searcher._filter([read_back]) == [read_back]
+
+    # The same read must fail against a catalog one microsecond away: the comparison is exact.
+    repo.get_indexed_documents.return_value = {("a", "f"): catalog_stamp + timedelta(microseconds=1)}
+    assert await searcher._filter([read_back]) == []
