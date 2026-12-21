@@ -23,7 +23,7 @@ from services.workers.parsers.routing import backend_for_lane, lane_for
 class _Engine:
     """Stands in for a LocalPdfEngine: records what the dispatcher asks of it."""
 
-    def __init__(self, name: str, events: list, *, slots: int = 2, close_error: Exception | None = None) -> None:
+    def __init__(self, name: str, events: list, *, slots: int = 2, close_error: BaseException | None = None) -> None:
         self.name = name
         self.slots = slots
         self._events = events
@@ -181,6 +181,18 @@ async def test_a_failed_close_is_logged_and_the_other_engines_still_close(engine
         logger.remove(sink)
 
     assert errors == ["Closing the marker engine failed"]
+    assert ("closed", "docling") in engines.events
+
+
+async def test_a_close_that_ends_cancelled_is_raised_once_the_others_closed(engines):
+    """A cancel is not a failed close to log and pass over: the caller asked to stop, and must hear it."""
+    engines.install(marker={"close_error": asyncio.CancelledError()})
+    dispatcher = ParserDispatcher(_config(), pdf_engines="local")
+    await dispatcher.start_engines(["marker", "docling"])
+
+    with pytest.raises(asyncio.CancelledError):
+        await dispatcher.close_engines(1.0)
+
     assert ("closed", "docling") in engines.events
 
 
