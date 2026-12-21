@@ -6,6 +6,7 @@ queue -> ray: the jobs still waiting in a lane are counted, then failed on reque
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -15,7 +16,7 @@ from cryptography.fernet import Fernet
 
 from .test_file_quota_reservations import _create_user, _reservations
 from .test_job_cancellation import _upload_cleanups
-from .test_job_recovery import PARTITION, _claim, _enqueue, _fence_holder, _row
+from .test_job_recovery import PARTITION, _claim, _commit, _enqueue, _expire, _fence_holder, _row
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")]
 
@@ -67,6 +68,34 @@ async def test_a_recent_or_finished_ray_task_and_every_queue_job_are_left_alone(
     assert (await _row(postgres_store, queued.id))["status"] == "QUEUED"
 
 
+async def _content_claims(store) -> list[str]:
+    rows = await store.pool.fetch("SELECT claim_token FROM file_content_claims ORDER BY claim_token")
+    return [row["claim_token"] for row in rows]
+
+
+async def test_an_abandoned_ray_tasks_content_claim_is_released_so_its_content_can_be_uploaded_again(postgres_store):
+    """A Ray claim is ``task:<id>`` with a day's lease: a queue release only knows ``job:``."""
+    await postgres_store.partition_repo.create_partition(PARTITION)
+    await _ray_job(postgres_store, "ray-1")
+    await _ray_job(postgres_store, "ray-recent", age=timedelta(seconds=10))
+    for task, digest in (("ray-1", "digest-1"), ("ray-recent", "digest-2")):
+        assert (
+            await postgres_store.document_repo.claim_content_sha256(
+                file_id=f"file-{task}", partition=PARTITION, content_sha256=digest, claim_token=f"task:{task}"
+            )
+            is None
+        )
+
+    await postgres_store.job_repo.fail_abandoned_ray_jobs(error="switched", before=JUST_NOW)
+
+    # Only the abandoned task's claim goes; a task still inside the grace keeps its own.
+    assert await _content_claims(postgres_store) == ["task:ray-recent"]
+    again = await postgres_store.document_repo.claim_content_sha256(
+        file_id="file-again", partition=PARTITION, content_sha256="digest-1", claim_token="job:new"
+    )
+    assert again is None  # not refused as a duplicate of a file that never indexed
+
+
 @pytest_asyncio.fixture(loop_scope="session")
 async def waiting(postgres_store, callback_key):
     await postgres_store.partition_repo.create_partition(PARTITION)
@@ -81,7 +110,7 @@ async def test_waiting_queue_jobs_are_counted_and_failed_releasing_everything(po
     first, second = waiting
     assert await postgres_store.job_repo.count_unserved_queue_jobs() == 2
 
-    failed = await postgres_store.job_repo.fail_unserved_queue_jobs(error="back to ray")
+    failed = (await postgres_store.job_repo.fail_unserved_queue_jobs(error="back to ray")).failed
 
     assert sorted(failed) == [first.id, second.id]
     row = await _row(postgres_store, first.id)
@@ -115,7 +144,83 @@ async def test_a_running_queue_job_is_not_failed(postgres_store, waiting):
     claimed = await _claim(postgres_store)
     assert len(claimed) == 1
 
-    failed = await postgres_store.job_repo.fail_unserved_queue_jobs(error="back to ray")
+    failed = (await postgres_store.job_repo.fail_unserved_queue_jobs(error="back to ray")).failed
 
     assert claimed[0].id not in failed
     assert (await _row(postgres_store, claimed[0].id))["status"] == "SERIALIZING"
+
+
+async def _committed_and_requeued(store, owner: str = "worker-a"):
+    """A job whose catalog commit happened, then went back to QUEUED (an expired lease, I8)."""
+    [job] = await _claim(store, owner=owner)
+    assert await _commit(store, job)
+    await _expire(store, job.id)
+    await store.job_repo.sweep_queue()
+    row = await _row(store, job.id)
+    assert (row["status"], await store.document_repo.get_indexed_by_job(job.file_id, PARTITION)) == ("QUEUED", job.id)
+    return job
+
+
+async def test_a_committed_job_is_left_queued_not_failed_as_never_run(postgres_store, waiting):
+    committed = await _committed_and_requeued(postgres_store)
+    other = next(job for job in waiting if job.id != committed.id)
+
+    result = await postgres_store.job_repo.fail_unserved_queue_jobs(error="back to ray")
+
+    assert result.failed == (other.id,)
+    row = await _row(postgres_store, committed.id)
+    assert (row["status"], row["error_code"]) == ("QUEUED", None)
+    # Its file stays indexed and is still tied to the job, and its fence is untouched.
+    assert await postgres_store.document_repo.get_indexed_by_job(committed.file_id, PARTITION) == committed.id
+    assert await _fence_holder(postgres_store, committed.file_id) == committed.id
+    assert await postgres_store.job_repo.count_unserved_queue_jobs() == 1
+
+
+@pytest.fixture
+def callbacks(monkeypatch):
+    sent: list[str] = []
+
+    async def fake_send(repo, job_id, sender):
+        sent.append(job_id)
+
+    monkeypatch.setattr("services.workers.queue_sweeper.send_queue_callback", fake_send)
+    return sent
+
+
+async def test_the_command_pages_past_a_skipped_first_job_and_reports_what_remains(postgres_store, waiting, callbacks):
+    from services.orchestrators.job_service import JobService
+
+    committed = await _committed_and_requeued(postgres_store)
+    assert committed.id == "job-1"  # the head of the id order: a page of one is all skipped
+
+    outcome = await JobService(None, job_repo=postgres_store.job_repo).fail_unserved_queue_jobs(batch_size=1)
+
+    assert (outcome.failed, outcome.remaining) == (1, 1)
+    assert callbacks == ["job-2"]
+    assert (await _row(postgres_store, "job-2"))["status"] == "FAILED"
+    assert (await _row(postgres_store, "job-1"))["status"] == "QUEUED"
+
+
+async def test_a_busy_sweeper_lock_is_not_an_answer_of_zero(postgres_store, waiting, callbacks):
+    from services.orchestrators.job_service import JobService
+    from services.persistence.job_repo import _SWEEPER_LOCK_KEY
+
+    async with postgres_store.pool.acquire() as holder:
+        await holder.execute("SELECT pg_advisory_lock($1)", _SWEEPER_LOCK_KEY)
+        try:
+            result = await postgres_store.job_repo.fail_unserved_queue_jobs(error="back to ray")
+            assert (result.lock_acquired, result.failed) == (False, ())
+
+            async def release_soon():
+                await asyncio.sleep(0.5)
+                await holder.execute("SELECT pg_advisory_unlock($1)", _SWEEPER_LOCK_KEY)
+
+            release = asyncio.create_task(release_soon())
+            outcome = await JobService(None, job_repo=postgres_store.job_repo).fail_unserved_queue_jobs()
+            await release
+        finally:
+            await holder.execute("SELECT pg_advisory_unlock_all()")
+
+    # The command waited for the lock rather than answering "0 failed" with 2 queued.
+    assert (outcome.failed, outcome.remaining) == (2, 0)
+    assert sorted(callbacks) == ["job-1", "job-2"]
