@@ -55,6 +55,7 @@ RemovalReasonCode = Literal[
     "temporal_filter",
     "partition_top_k",
     "catalog_filter",
+    "stale_generation",
 ]
 
 
