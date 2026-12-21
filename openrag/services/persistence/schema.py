@@ -442,6 +442,11 @@ jobs = Table(
     Column("cancel_reason", Text),
     # No foreign key: orphan recovery must see the original ID after deletion.
     Column("partition_id", Integer),
+    # A queue job's workspace attachment, recorded by its commit (#1645): each
+    # requested workspace id with the workspace row it named then (``pk``, null
+    # when none did) and whether this job attached the file to it (``done``).
+    # A later attempt finishes what isn't done, against the same rows.
+    Column("workspace_attachment", JSONB),
     Column("available_at", DateTime(timezone=True), server_default=text("now()"), nullable=False),
     Column("priority", SmallInteger, server_default=text("0"), nullable=False),
     Column("superseded_by", Text),
@@ -689,6 +694,7 @@ users = Table(
     Column("is_admin", Boolean, default=False, nullable=False),
     Column("created_at", DateTime, default=datetime.now, nullable=False),
     Column("file_quota", Integer, nullable=True, default=None),
+    Column("unfinished_jobs_limit", Integer, nullable=True),
     Column("file_count", Integer, nullable=False, default=0),
     # Provisioned from ``auth.seed_users``: only these rows are updated or
     # revoked by startup seeding (see ``PgUserRepository.ensure_seed_users``).

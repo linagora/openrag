@@ -8,6 +8,7 @@ from typing import Any
 import asyncpg
 from core.models.catalog import TERMINAL_TASK_STATES, FileFence, FileFenceKind
 from core.ports.file_fence_repo import FileFenceRepository
+from services.persistence.errors import translates_postgres_errors
 
 _TERMINAL_JOB_STATUSES = sorted(state.value for state in TERMINAL_TASK_STATES)
 
@@ -53,7 +54,7 @@ SELECT partition_name, file_id, holder_kind, holder_id, acquired_at, expires_at
 # so none is left to take it. ``jobs`` has no foreign key to
 # ``partitions``, though: a job of a partition deleted by a path that doesn't
 # cancel (a crash, a manual delete) outlives it. The partition id survives on the job to prevent
-# handing it the new partition's fence. Only legacy jobs use timestamps.
+# handing it the new partition's fence. A job without one matches no partition.
 _HANDOFF_SQL = """
 UPDATE file_fences AS fence
    SET holder_kind = 'index', holder_id = pending.id
@@ -63,9 +64,7 @@ UPDATE file_fences AS fence
          AND EXISTS (
              SELECT 1 FROM partitions p
               WHERE p.partition = jobs.partition
-                AND CASE WHEN jobs.partition_id IS NULL
-                         THEN p.created_at AT TIME ZONE 'UTC' <= jobs.created_at
-                         ELSE p.id = jobs.partition_id END
+                AND p.id = jobs.partition_id
          )
        ORDER BY created_at, id
        LIMIT 1
@@ -106,6 +105,7 @@ _ACQUIRE_ATTEMPTS = 5
 _CREATION_LOCK_KEY = "hashtextextended(json_build_array($1::text, $2::text)::text, 876326915)"
 
 
+@translates_postgres_errors
 class PgFileFenceRepository(FileFenceRepository):
     def __init__(self, pool_getter: Callable[[], asyncpg.Pool]) -> None:
         self._pool_getter = pool_getter
@@ -277,8 +277,12 @@ class PgFileFenceRepository(FileFenceRepository):
         )
         return _row_to_fence(row) if row is not None else None
 
-    async def get_live(self, *, partition: str, file_id: str) -> FileFence | None:
-        row = await self.pool.fetchrow(_LIVE_SQL, partition, file_id, _TERMINAL_JOB_STATUSES)
+    async def get_live(
+        self, *, partition: str, file_id: str, _connection: asyncpg.Connection | None = None
+    ) -> FileFence | None:
+        row = await (_connection if _connection is not None else self.pool).fetchrow(
+            _LIVE_SQL, partition, file_id, _TERMINAL_JOB_STATUSES
+        )
         return _row_to_fence(row) if row is not None else None
 
 

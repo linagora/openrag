@@ -46,6 +46,7 @@ from core.models.user import ApiKey, FileSlotGrant, PartitionRole, User, UserPar
 from core.ports.user_repo import UserRepository
 from core.utils.exceptions import ConflictError
 from core.utils.logging import get_logger
+from services.persistence.errors import translates_postgres_errors
 
 logger = get_logger()
 
@@ -165,6 +166,7 @@ async def _raise_if_present(conn: asyncpg.Connection, table: str, where: str, *a
         raise SlotReleaseBusyError(f"{table} row held by another transaction")
 
 
+@translates_postgres_errors
 class PgUserRepository(UserRepository):
     """asyncpg-backed implementation of :class:`UserRepository`."""
 
@@ -194,8 +196,8 @@ class PgUserRepository(UserRepository):
             row = await self.pool.fetchrow(
                 """
                 INSERT INTO users (display_name, external_user_id, email,
-                                   is_admin, file_quota, file_count, created_at)
-                VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7, NOW()))
+                                   is_admin, file_quota, file_count, created_at, unfinished_jobs_limit)
+                VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7, NOW()), $8)
                 RETURNING *
                 """,
                 user.display_name,
@@ -205,6 +207,7 @@ class PgUserRepository(UserRepository):
                 user.file_quota,
                 user.file_count,
                 user.created_at,
+                user.unfinished_jobs_limit,
             )
         except asyncpg.UniqueViolationError as exc:
             raise _as_user_conflict(exc) from None
@@ -282,6 +285,7 @@ class PgUserRepository(UserRepository):
             "email",
             "is_admin",
             "file_quota",
+            "unfinished_jobs_limit",
             "file_count",
             "token",
         }
@@ -579,9 +583,7 @@ class PgUserRepository(UserRepository):
                       AND EXISTS (
                           SELECT 1 FROM partitions p
                            WHERE p.partition = j.partition
-                             AND CASE WHEN j.partition_id IS NULL
-                                      THEN p.created_at AT TIME ZONE 'UTC' <= j.created_at
-                                      ELSE p.id = j.partition_id END
+                             AND p.id = j.partition_id
                       )
                     ORDER BY j.created_at DESC, j.id DESC LIMIT 1 FOR UPDATE OF j{" NOWAIT" if skip_locked else ""}
                     """,
@@ -725,6 +727,7 @@ class PgUserRepository(UserRepository):
         email: str | None,
         is_admin: bool,
         file_quota: int | None,
+        unfinished_jobs_limit: int | None = None,
     ) -> dict:
         """TODO(phase-9): remove. Mirror of legacy ``create_user``.
 
@@ -737,8 +740,8 @@ class PgUserRepository(UserRepository):
             row = await self.pool.fetchrow(
                 """
                 INSERT INTO users (display_name, external_user_id, email,
-                                   token, is_admin, file_quota, file_count, created_at)
-                VALUES ($1, $2, $3, $4, $5, $6, 0, NOW())
+                                   token, is_admin, file_quota, file_count, created_at, unfinished_jobs_limit)
+                VALUES ($1, $2, $3, $4, $5, $6, 0, NOW(), $7)
                 RETURNING *
                 """,
                 display_name,
@@ -747,6 +750,7 @@ class PgUserRepository(UserRepository):
                 token_hash,
                 is_admin,
                 file_quota,
+                unfinished_jobs_limit,
             )
         except asyncpg.UniqueViolationError as exc:
             raise _as_user_conflict(exc) from None
@@ -758,6 +762,7 @@ class PgUserRepository(UserRepository):
             "token": plaintext,
             "is_admin": row["is_admin"],
             "file_quota": row["file_quota"],
+            "unfinished_jobs_limit": row["unfinished_jobs_limit"],
             "file_count": row["file_count"],
         }
 
@@ -783,6 +788,7 @@ class PgUserRepository(UserRepository):
             "token": plaintext,
             "is_admin": row["is_admin"],
             "file_quota": row["file_quota"],
+            "unfinished_jobs_limit": row["unfinished_jobs_limit"],
             "file_count": row["file_count"],
         }
 
@@ -813,6 +819,7 @@ class PgUserRepository(UserRepository):
             "email": row["email"],
             "is_admin": row["is_admin"],
             "file_quota": row["file_quota"],
+            "unfinished_jobs_limit": row["unfinished_jobs_limit"],
             "file_count": row["file_count"],
             "memberships": [
                 {
@@ -843,6 +850,7 @@ class PgUserRepository(UserRepository):
                 "email": r["email"],
                 "is_admin": r["is_admin"],
                 "file_quota": r["file_quota"],
+                "unfinished_jobs_limit": r["unfinished_jobs_limit"],
                 "file_count": r["file_count"],
                 "created_at": r["created_at"].isoformat() if r["created_at"] else None,
             }
@@ -1263,6 +1271,7 @@ class PgUserRepository(UserRepository):
             is_admin=row["is_admin"],
             is_active=True,
             file_quota=row["file_quota"],
+            unfinished_jobs_limit=row["unfinished_jobs_limit"],
             file_count=row["file_count"],
             created_at=created,
             updated_at=created,

@@ -18,6 +18,7 @@ Every time is the database's ``now()``, never the caller's clock.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from typing import Any
 
 from core.models.catalog import FileFence, FileFenceKind
 
@@ -86,7 +87,7 @@ class FileFenceRepository(ABC):
         """The current fence, expired or not, or ``None``."""
 
     @abstractmethod
-    async def get_live(self, *, partition: str, file_id: str) -> FileFence | None:
+    async def get_live(self, *, partition: str, file_id: str, _connection: Any | None = None) -> FileFence | None:
         """The fence an operation may still be writing under, or ``None``.
 
         That is a fence whose lease still runs, since the lease is what a

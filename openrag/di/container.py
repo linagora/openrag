@@ -99,7 +99,7 @@ class ServiceContainer:
 
         return create_readiness_service(self)
 
-    def __init__(self, settings: Settings | None = None) -> None:
+    def __init__(self, settings: Settings | None = None, *, vector_store: VectorStore | None = None) -> None:
         register_embedders()
         register_llms()
         register_rerankers()
@@ -130,7 +130,9 @@ class ServiceContainer:
         self.llm_factory = self._missing_named_factory("llm")
         self.vlm_factory = self._missing_named_factory("vlm")
         self._catalog_store: CatalogStore | None = create_catalog_store(settings) if settings is not None else None
-        self._vector_store: VectorStore | None = create_vector_store(settings) if settings is not None else None
+        self._vector_store = vector_store
+        if self._vector_store is None and settings is not None:
+            self._vector_store = create_vector_store(settings)
         self._upload_store: ObjectStore | None = create_upload_store(settings) if settings is not None else None
         self._auth_service: AuthService | None = None
         self._user_service: UserService | None = None
@@ -275,6 +277,24 @@ class ServiceContainer:
                 )
             if seed_users and self._queue_sweeper_task is None:
                 self._start_queue_sweeper()
+        self._initialized = True
+
+    async def initialize_indexing_worker(self) -> None:
+        """Open what a queue worker process needs, and start the queue's sweeper in it.
+
+        Not :meth:`initialize`: the API seeds the accounts, endpoints, presets,
+        prompts and the default partition, and resumes embedder swaps; a
+        worker only reads them. It opens the catalog store, loads the model
+        endpoints into the settings the indexing factories read, and runs the
+        sweeper (in every worker and API process, one round at a time across
+        the cluster). The store runs the migrations unless its settings say
+        not to: the worker's entrypoint leaves them to the API
+        (``di.indexing_worker.worker_settings``).
+        """
+        await self._initialize_step("initializing catalog store", self.catalog_store.initialize)
+        await self._initialize_step("loading model endpoints", self.model_endpoint_service.load_all)
+        if self._queue_sweeper_task is None:
+            self._start_queue_sweeper()
         self._initialized = True
 
     def _start_queue_sweeper(self) -> None:
@@ -812,6 +832,7 @@ class ServiceContainer:
                     ),
                     originals_cleaner=self.originals_cleaner,
                     upload_store=self.upload_store,
+                    partition_repo=self.partition_repo,
                 ),
                 config=settings,
                 partition_service=self.partition_service,

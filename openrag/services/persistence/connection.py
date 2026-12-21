@@ -24,7 +24,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import asyncpg
+from core.utils.exceptions import PostgresUnavailableError
 from core.utils.logging import InterceptHandler, get_logger
+from services.persistence.errors import translate_postgres_error
 
 if TYPE_CHECKING:
     from core.config.infrastructure import RDBConfig
@@ -106,7 +108,12 @@ class ConnectionManager:
         """Open the pool with bounded exponential-backoff retry.
 
         Retries up to ``_RETRY_ATTEMPTS`` times with delays of 1, 2, 4, 8, 16
-        seconds. Re-raises the final exception if every attempt fails.
+        seconds. If every attempt fails, raises ``PostgresUnavailableError``
+        when the last one failed for an outage (refused, starting up, too many
+        connections: what the repositories translate the same way), so a queue
+        job opening its catalog waits for Postgres instead of failing;
+        ``RuntimeError`` otherwise (a wrong password, a missing role), which
+        needs a fix, not a wait. Both carry the last error as ``__cause__``.
         """
         if self._pool is not None:
             return
@@ -143,6 +150,13 @@ class ConnectionManager:
                 await asyncio.sleep(delay)
 
         assert last_exc is not None
+        if isinstance(translate_postgres_error(last_exc), PostgresUnavailableError):
+            # The message names the error's class only, as the repositories' do: it
+            # can reach an API body, and the driver's text can carry the address.
+            logger.error(f"Postgres at {self._dsn_log} unreachable after {_RETRY_ATTEMPTS} attempts: {last_exc}")
+            raise PostgresUnavailableError(
+                f"Postgres is unavailable ({type(last_exc).__name__}) after {_RETRY_ATTEMPTS} connection attempts"
+            ) from last_exc
         raise RuntimeError(
             f"Failed to connect to Postgres at {self._dsn_log} after {_RETRY_ATTEMPTS} attempts: {last_exc}",
         ) from last_exc

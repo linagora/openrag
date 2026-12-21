@@ -439,3 +439,18 @@ async def test_a_content_hash_another_file_holds_still_raises(postgres_store):
         await repo.add_file_to_partition(file_id="f2", partition=partition, file_metadata={}, content_sha256=sha)
 
     assert raised.value.constraint_name == "uix_files_partition_content_sha256"
+
+
+async def test_a_commits_indexed_at_reads_back_exactly_as_written(postgres_store):
+    """#1638: a Ray task whose catalog write raised tells a commit apart by reading the row's ``indexed_at`` back and
+    comparing it with its own. That only works if the value comes back exactly, microseconds and time zone included,
+    after an insert and after a replace."""
+    partition = await _seed_partition(postgres_store, "stamps")
+    repo = postgres_store.document_repo
+    inserted = datetime(2026, 12, 16, 9, 30, 12, 345678, tzinfo=UTC)
+    assert await repo.add_file_to_partition(file_id="f1", partition=partition, file_metadata={}, indexed_at=inserted)
+    assert await repo.get_indexed_documents([(partition, "f1")]) == {(partition, "f1"): inserted}
+
+    replaced = inserted + timedelta(microseconds=1)
+    assert await repo.update_file_in_partition("f1", partition, file_metadata={}, indexed_at=replaced)
+    assert await repo.get_indexed_documents([(partition, "f1")]) == {(partition, "f1"): replaced}

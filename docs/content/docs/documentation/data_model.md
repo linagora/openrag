@@ -225,6 +225,7 @@ UNRELEASED: the columns of the Postgres queue (IDX_03). A Ray job has `lane = NU
 | `attempt`        | Integer | Incremented by each claim, never decremented: it names one run, in the fencing token and on every chunk |
 | `failures`       | Integer | Runs charged to the job; it fails as `poison` when they reach `max_attempts`. A shutdown, a service outage or a crash shared with other jobs is not charged |
 | `max_attempts`   | Integer | Default 3 |
+| `workspace_attachment` | JSONB (nullable) | The catalog commit records `{"<workspace id>": {"pk": 42, "done": false}}`. Recovery skips completed links and workspaces missing at commit (`pk: null`) or deleted since. |
 | `first_failed_at` | DateTime (tz, nullable) | The first failure on a service that was down; the retry budget (`INDEXING_DEPENDENCY_RETRY_BUDGET`) counts from it |
 | `run_alone`      | Boolean | The next run is solo: after a worker it shared died, or a whole-file timeout in a shared run. Cleared when the job settles |
 | `error_code`     | String (nullable) | The public failure code the callback carries (`dependency_unavailable`, `poison`, `parse_timeout`, ...); also `cancelled`, `superseded`, `deleted` |

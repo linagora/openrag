@@ -30,6 +30,8 @@ from core.utils.exceptions import (
     OpenRAGError,
     ParseTimeoutError,
     PartitionNotFoundError,
+    PostgresError,
+    PostgresUnavailableError,
     QuotaExceededError,
     RemoteInvalidResultError,
     RemoteParseCancelledError,
@@ -38,6 +40,7 @@ from core.utils.exceptions import (
     ServiceUnavailableError,
     ValidationError,
     VDBConnectionError,
+    VDBDeleteUnavailableError,
     VDBUnavailableError,
     WorkerUnavailableError,
 )
@@ -69,6 +72,9 @@ UNEXPECTED = "unexpected"
 REMOTE_TIMEOUT = "remote_timeout"
 # A remote parser's result that breaks a rule indexing depends on.
 REMOTE_INVALID_RESULT = "remote_invalid_result"
+# A transient failure that is not a known outage (``retryable``): a Postgres
+# transaction rolled back for a conflict (the adapter audit, #1574).
+TRANSIENT = "transient"
 # Set by the queue itself, never by an exception (IDX_03B_SPEC section 6):
 # ``poison`` when charged failures reach ``max_attempts``; the cancel codes stay
 # on the row (a cancelled job sends no callback).
@@ -85,11 +91,13 @@ _DEPENDENCY_ERRORS: tuple[type[BaseException], ...] = (
     EmbeddingTimeoutError,
     VDBConnectionError,
     VDBUnavailableError,
+    VDBDeleteUnavailableError,
+    PostgresUnavailableError,
 )
 
 # An OSError on a socket that says the other end could not be reached. Only
 # these numbers: a FileNotFoundError is an OSError too, and is the file's fault.
-_NETWORK_ERRNOS = frozenset(
+NETWORK_ERRNOS = frozenset(
     {
         errno.ECONNREFUSED,
         errno.ECONNRESET,
@@ -135,16 +143,21 @@ def classify_failure(exc: BaseException) -> Failure:
     go differently.
     """
     chain = _cause_chain(exc)
-    for error in chain:
+    for index, error in enumerate(chain):
         failure = _classify_one(error)
-        if failure is not None:
-            return failure
+        if failure is None:
+            continue
+        if failure.error_code == TRANSIENT and any(_is_network_error(cause) for cause in chain[index + 1 :]):
+            # A Postgres error over a lost connection is an outage, whatever
+            # wrapped it: the driver's cause decides.
+            return _DEPENDENCY
+        return failure
     return _UNEXPECTED
 
 
 # Codes a resend of the same request can heal without anyone acting: the
 # client callback's ``retryable`` for a job settled under that code.
-_RETRYABLE_CODES = frozenset({DEPENDENCY_UNAVAILABLE, "transient", "interrupted", REMOTE_TIMEOUT})
+_RETRYABLE_CODES = frozenset({DEPENDENCY_UNAVAILABLE, TRANSIENT, "interrupted", REMOTE_TIMEOUT})
 
 
 def failure_for_code(error_code: str) -> Failure:
@@ -191,6 +204,10 @@ def _classify_one(error: BaseException) -> Failure | None:
         return _DEPENDENCY
     if _is_network_error(error):  # a lost connection to Postgres or Milvus
         return _DEPENDENCY
+    if isinstance(error, PostgresError):
+        # The repositories raise it for a transaction Postgres rolled back
+        # (serialization, deadlock, lock or statement timeout): try again.
+        return Failure("retryable", TRANSIENT, retryable=True)
     return None
 
 
@@ -213,7 +230,7 @@ def _is_network_error(error: BaseException) -> bool:
     does not resolve (``socket.gaierror``, a stopped Compose service)."""
     if isinstance(error, (ConnectionError, socket.gaierror)):
         return True
-    return isinstance(error, OSError) and error.errno in _NETWORK_ERRNOS
+    return isinstance(error, OSError) and error.errno in NETWORK_ERRNOS
 
 
 def _cause_chain(exc: BaseException) -> list[BaseException]:

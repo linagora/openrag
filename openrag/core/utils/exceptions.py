@@ -316,6 +316,19 @@ class FileFenceLostError(ConflictError):
         )
 
 
+class IndexingCancelledError(ConflictError):
+    """The run of an indexing task stopped before a stage because its task was cancelled.
+
+    A queue worker asks the pipeline to stop when its job's cancel is
+    requested; the pipeline raises this before its next stage, and the run's
+    failure path removes what it stored. The task state ends the job
+    ``CANCELLED``, without a callback.
+    """
+
+    def __init__(self, stage: str, **kwargs):
+        super().__init__(f"Indexing was cancelled before its {stage} stage.", code="INDEXING_CANCELLED", **kwargs)
+
+
 # ---------------------------------------------------------------------------
 # Quota
 # ---------------------------------------------------------------------------
@@ -340,6 +353,19 @@ class ServiceUnavailableError(OpenRAGError):
         super().__init__(message, code=code, status_code=status_code, **kwargs)
 
 
+class EmbedderChangedDuringIndexingError(ConflictError):
+    """A catalog write refused because the partition's embedder changed while the file indexed (#958).
+
+    Raised inside the write's transaction, before any insert: nothing was
+    written, so the caller's failure path removes the vectors it stored, as it
+    does for a lost file fence. A plain ``ConflictError`` with the same code
+    would land in the unknown-outcome branch and keep them.
+    """
+
+    def __init__(self, message: str, **kwargs):
+        super().__init__(message, code="EMBEDDER_CHANGED_DURING_INDEXING", **kwargs)
+
+
 class CatalogWriteNotStartedError(ServiceUnavailableError):
     """A catalog write that failed before its transaction began: no connection, or no BEGIN.
 
@@ -360,10 +386,13 @@ class FileFenceUnavailableError(ServiceUnavailableError):
     the answer once the database is reachable again.
     """
 
-    def __init__(self, file_id: str, partition: str, **kwargs):
+    def __init__(self, file_id: str, partition: str, *, message: str | None = None, **kwargs):
         super().__init__(
-            f"The operation on file '{file_id}' in partition '{partition}' stopped: the catalog database "
-            "did not answer while it ran. Please retry.",
+            message
+            or (
+                f"The operation on file '{file_id}' in partition '{partition}' stopped: the catalog database "
+                "did not answer while it ran. Please retry."
+            ),
             code="FILE_FENCE_UNAVAILABLE",
             **kwargs,
         )
@@ -526,7 +555,23 @@ class PostgresError(StorageError):
     """Postgres-specific failures."""
 
     def __init__(self, message: str, **kwargs):
-        super().__init__(message, code="POSTGRES_ERROR", **kwargs)
+        kwargs.setdefault("code", "POSTGRES_ERROR")
+        super().__init__(message, **kwargs)
+
+
+class PostgresUnavailableError(PostgresError):
+    """Postgres can't be reached, or dropped the session.
+
+    A dependency outage, not the request's fault: a 503, so every handler of a
+    Postgres error still catches it and the status rule classifies it. Raised
+    by the repositories' translation of the driver's connection errors
+    (``services/persistence/errors.py``).
+    """
+
+    def __init__(self, message: str, **kwargs):
+        kwargs.setdefault("status_code", 503)
+        kwargs.setdefault("code", "POSTGRES_UNAVAILABLE")
+        super().__init__(message, **kwargs)
 
 
 class ObjectStoreError(StorageError):
@@ -669,6 +714,20 @@ class VDBFileIDAlreadyExistsError(VDBError):
 class VDBDeleteError(VDBError):
     def __init__(self, message: str, status_code: int = 422, **kwargs):
         super().__init__(message, code="VDB_DELETE_ERROR", status_code=status_code, **kwargs)
+
+
+class VDBDeleteUnavailableError(VDBDeleteError):
+    """A Milvus delete that is itself fine, refused or timed out.
+
+    As :class:`VDBUnavailableError` is for a write: the rate limit, writes
+    denied for Milvus's quota (``FORCE_DENY``), pymilvus running out of time
+    retrying, or the server not answering within the call's deadline. A ``VDBDeleteError``, so every handler of a failed delete still
+    catches it; ``classify_failure`` sees a dependency outage.
+    """
+
+    def __init__(self, message: str, **kwargs):
+        kwargs.pop("status_code", None)
+        VDBError.__init__(self, message, code="VDB_UNAVAILABLE", status_code=503, **kwargs)
 
 
 class VDBSearchError(VDBError):
