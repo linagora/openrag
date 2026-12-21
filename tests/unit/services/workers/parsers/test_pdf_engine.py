@@ -1117,3 +1117,23 @@ def test_building_the_engine_starts_no_child():
 
     assert engine.healthy
     assert all(executor is None for executor in engine._executors)
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_a_conversion_the_engine_s_close_cut_short_is_requeued_uncharged(wrapped):
+    """A worker that exits on an error closes its engines while jobs convert (#1585): those jobs are the
+    stop's, not their files' fault, and go back to the queue as on a lost lease, with no failure charged."""
+    from core.utils.failure_kind import classify_failure
+
+    error: Exception = PdfEngineClosed("The marker engine was closed during the conversion")
+    if wrapped:
+        try:
+            raise RuntimeError("Marker conversion failed") from error
+        except RuntimeError as outer:
+            error = outer
+
+    failure = classify_failure(error)
+
+    assert failure.kind == "dependency"
+    assert failure.retryable
+    assert isinstance(PdfEngineClosed("closed"), RuntimeError)

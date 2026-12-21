@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import torch.multiprocessing as mp
-from core.utils.exceptions import ChunkTimeoutError, ParseTimeoutError
+from core.utils.exceptions import ChunkTimeoutError, ParseTimeoutError, ServiceUnavailableError
 from core.utils.logging import get_logger
 from core.utils.retry import caused_by, retry_with_backoff
 
@@ -32,8 +32,17 @@ from .fair_slots import FairSlotQueue
 logger = get_logger()
 
 
-class PdfEngineClosed(RuntimeError):
-    """The engine was closed and converts nothing more."""
+class PdfEngineClosed(ServiceUnavailableError, RuntimeError):
+    """The engine was closed and converts nothing more.
+
+    A 503: the worker is stopping, not the file failing. A job whose
+    conversion it cuts short (a worker that exits on an error closes its
+    engines at once) is requeued uncharged, as for any dependency outage,
+    and runs again on another worker (#1585).
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="PDF_ENGINE_CLOSED")
 
 
 @dataclass(frozen=True)
