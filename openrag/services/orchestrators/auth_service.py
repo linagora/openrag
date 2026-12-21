@@ -37,6 +37,7 @@ from services.auth import (
     encrypt_token,
     hash_session_token,
     issue_session_token,
+    session_now,
 )
 from services.auth.oidc_client import _CLOCK_SKEW_LEEWAY, _LOGOUT_TOKEN_MAX_AGE_WITHOUT_EXP, LogoutTokenClaims
 from services.auth.oidc_groups import extract_partition_roles
@@ -141,17 +142,6 @@ class CallbackResult:
     session_cookie_value: str  # plaintext — only the SHA-256 hash is stored
     session_cookie_max_age: int
     next_url: str
-
-
-def _utcnow() -> datetime:
-    """Naive local ``now`` — matches the DB columns.
-
-    The ``oidc_sessions`` timestamp columns are ``TIMESTAMP WITHOUT TIME
-    ZONE`` and every read site compares against ``datetime.now()``; using a
-    tz-aware value here would make freshly-issued sessions look pre-expired
-    on non-UTC hosts (and asyncpg refuses tz-aware against tz-naive).
-    """
-    return datetime.now()
 
 
 class AuthService:
@@ -263,7 +253,7 @@ class AuthService:
         user = await self._apply_claim_mapping(user, bundle)
         await self._sync_oidc_memberships(user, bundle.claims)
 
-        now = _utcnow()
+        now = session_now()
         expires_in = max(int(bundle.expires_in or 0), 60)
         access_token_expires_at = now + timedelta(seconds=expires_in)
         session_expires_at = now + timedelta(days=7) if bundle.refresh_token else access_token_expires_at
@@ -482,7 +472,7 @@ class AuthService:
         updates: dict[str, Any] = {
             "access_token_encrypted": access_token_encrypted,
             "access_token_expires_at": access_token_expires_at,
-            "last_refresh_at": _utcnow(),
+            "last_refresh_at": session_now(),
         }
         if refresh_token_encrypted is not None:
             updates["refresh_token_encrypted"] = refresh_token_encrypted
