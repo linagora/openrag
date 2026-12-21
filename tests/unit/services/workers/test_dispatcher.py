@@ -3226,6 +3226,37 @@ async def test_cancel_task_cancels_a_queue_job_that_has_no_ray_ref(outcome) -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "counted"), [("cancelled", ["CANCELLED"]), ("requested", []), ("already_terminal", []), ("unknown", [])]
+)
+async def test_a_cancel_counts_the_queue_job_it_ended_and_no_other(monkeypatch, outcome, counted) -> None:
+    """#1601: no task-state actor sees a queue job end. A queued one ends here; a running one ("requested") is
+    counted by the worker that stops it."""
+    import services.workers.dispatcher as ray_module
+    import services.workers.queue_dispatcher as queue_module
+    from services.workers.queue_dispatcher import QueueDispatcher
+
+    seen: list[str] = []
+    monkeypatch.setattr(ray_module, "record_document_terminal", seen.append)
+    monkeypatch.setattr(queue_module, "record_document_terminal", seen.append)
+
+    await _dispatcher_with_job_repo(_tsm_without_ref(), _QueueCancelJobs(_queue_job(), outcome)).cancel_task("task-1")
+    queue = QueueDispatcher(
+        job_repo=_QueueCancelJobs(_queue_job(), outcome),
+        file_fence_repo=MagicMock(),
+        settings=MagicMock(),
+        vector_store=MagicMock(),
+        document_repo=_document_repo(),
+        workspace_repo=_workspace_repo(),
+        collection="default",
+        partition_repo=MagicMock(),
+    )
+    await queue.cancel_task("task-1")
+
+    assert seen == counted * 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["already_terminal", "unknown"])
 async def test_cancel_task_reports_nothing_cancelled_for_a_settled_queue_job(outcome) -> None:
     jobs = _QueueCancelJobs(_queue_job(), outcome)

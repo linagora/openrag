@@ -5,17 +5,26 @@ description: The Tier-1 OpenRAG metrics, which endpoint exports each one, and ho
 
 # Metrics reference
 
-OpenRAG exports its metrics from **two endpoints**, not one. Which endpoint a
+OpenRAG exports its metrics from **more than one endpoint**. Which endpoint a
 metric appears on is decided by the process that produces it, and a deployment
 that scrapes only one of them will see a partial picture with no error to
 indicate it.
 
-## The two scrape targets
+## The scrape targets
 
 | Target | Produced by | How to scrape |
 |---|---|---|
 | The API's `/metrics` | The API process | `ServiceMonitor` on the API Service; the `openrag` job on Compose |
 | Ray's metrics agent, on every Ray node | Every Ray actor — indexing workers, and the API itself under `ENABLE_RAY_SERVE=true` | `PodMonitor` on the Ray pods; the `openrag-ray` job on Compose |
+| A queue worker's `/metrics`, on port `9464` | The queue workers (`INDEXING_BACKEND=queue`) | The `openrag-indexing-worker` job on Compose, which finds every worker by DNS |
+
+Without Ray, indexing runs in queue workers, plain processes that record the
+same metrics, under the same names and labels, through `prometheus_client`. A
+worker serves them on its own port, behind the same `METRICS_TOKEN` as the API.
+The queries on this page cover them unchanged. A queue job is counted where it
+ends: by the worker that runs it, by the sweeper for the jobs it fails or
+cancels, and by the API for a queued job a user cancels. A queued job cancelled
+by a file or partition delete is not counted yet.
 
 Indexing runs in Ray actors, which are separate processes and often separate
 nodes; a `prometheus_client` counter incremented there is written to a registry

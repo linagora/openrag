@@ -20,11 +20,11 @@ The admin UI does not read ``/metrics``: it uses ``GET /monitoring/metrics``
 """
 
 import asyncio
-import secrets
 
 from api.dependencies.auth import require_admin
 from core.config import load_config
 from core.config.infrastructure import ServerConfig
+from core.observability.metrics_access import metrics_access_refusal
 from core.observability.monitoring import (
     clear_ingest_task_counts,
     get_metrics,
@@ -79,10 +79,6 @@ async def _refresh_ingest_tasks(request: Request) -> None:
 #: only the sampling would leave it intact.
 _scrape_lock = asyncio.Lock()
 
-_DISABLED_DETAIL = (
-    "Metrics endpoint disabled: set METRICS_TOKEN, or METRICS_ALLOW_UNAUTHENTICATED=true to serve it without a token"
-)
-
 
 def get_metrics_access() -> ServerConfig:
     """Resolve the ``server`` config block that governs scrape access.
@@ -109,15 +105,10 @@ def describe_metrics_access(server: ServerConfig) -> str | None:
 
 
 def require_metrics_token(request: Request, server: ServerConfig = Depends(get_metrics_access)) -> None:
-    """Reject the request unless it carries the configured metrics bearer."""
-    expected = server.metrics_token
-    if expected is None:
-        if server.metrics_allow_unauthenticated:
-            return
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_DISABLED_DETAIL)
-    scheme, _, credential = request.headers.get("Authorization", "").partition(" ")
-    if scheme.lower() != "bearer" or not secrets.compare_digest(credential.strip().encode(), expected.encode()):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid metrics token")
+    """Reject the request unless it carries the configured metrics bearer (``metrics_access``)."""
+    refusal = metrics_access_refusal(server, request.headers.get("Authorization"))
+    if refusal is not None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=refusal)
 
 
 async def _render_metrics(request: Request) -> Response:

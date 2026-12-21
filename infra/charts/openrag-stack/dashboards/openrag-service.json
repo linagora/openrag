@@ -2189,8 +2189,8 @@
           "type": "prometheus",
           "uid": "${DS_PROMETHEUS}"
         },
-        "definition": "label_values({__name__=~\"(ray_)?openrag_ingest_documents_total\"}, job)",
-        "description": "Scrape job of Ray's metrics agent, read from a counter only OpenRAG's Ray actors export: openrag-ray on Compose, the Ray PodMonitor's job on Kubernetes. Like the API scrape job, it carries no All value, so All is the jobs this query returns.",
+        "definition": "label_values({__name__=~\"(ray_)?openrag_ingest_documents_total\", WorkerId!=\"\"}, job)",
+        "description": "Scrape job of Ray's metrics agent, read from the documents counter's series that carry WorkerId, a label only Ray's exporter adds (the API and the queue workers export that counter too): openrag-ray on Compose, the Ray PodMonitor's job on Kubernetes. Like the API scrape job, it carries no All value, so All is the jobs this query returns.",
         "hide": 2,
         "includeAll": true,
         "label": "Ray scrape job",
@@ -2198,7 +2198,7 @@
         "name": "ray_job",
         "options": [],
         "query": {
-          "query": "label_values({__name__=~\"(ray_)?openrag_ingest_documents_total\"}, job)",
+          "query": "label_values({__name__=~\"(ray_)?openrag_ingest_documents_total\", WorkerId!=\"\"}, job)",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
         "refresh": 2,
