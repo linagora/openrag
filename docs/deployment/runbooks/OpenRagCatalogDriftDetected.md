@@ -24,8 +24,9 @@ file Postgres no longer lists. This alert reads `openrag_retrieval_orphan_chunks
 
 A second counter, `openrag_retrieval_stale_chunks_dropped_total`, counts chunks of an **older
 version** of a file the catalog does know. It is not in this alert: a replace that succeeds still
-shows one for a moment (the new version is searchable before its catalog commit, the old one
-until its cleanup runs), and an hour-long `increase()` would keep a critical alert up after every
+drops chunks of both versions for a moment (the new version's chunks until its catalog commit,
+since the catalog doesn't carry their stamp yet; the old version's from that commit until its
+cleanup deletes them), and an hour-long `increase()` would keep a critical alert up after every
 replace. A replace commits its catalog write first and deletes the replaced chunks after,
 best-effort; when that delete fails, both versions stay in Milvus and search hides the older one.
 The dashboard's "Older version" series is an hourly `increase()`, so it holds drops from replaces that
