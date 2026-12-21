@@ -268,3 +268,23 @@ def test_split_sentences_keeps_cjk_closing_quotes_with_sentence(text, expected):
 )
 def test_split_sentences_handles_full_width_terminators(text, expected):
     assert _split_sentences(text) == expected
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "The answer is No. Paris is the capital.",
+            ["The answer is No.", "Paris is the capital."],
+        ),
+        (
+            "I said no. Then I left.",
+            ["I said no.", "Then I left."],
+        ),
+        (
+            "Item No. 5 is listed. Next item.",
+            ["Item No. 5 is listed.", "Next item."],
+        ),
+    ],
+)
+def test_split_sentences_handles_no_abbreviation_context(text, expected):
+    assert _split_sentences(text) == expected

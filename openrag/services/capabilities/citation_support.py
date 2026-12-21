@@ -159,9 +159,11 @@ class CitationSupportVerifier:
 
 
 _SENTENCE_ABBREVIATIONS = re.compile(
-    r"(?<!\w)(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|vs|etc|e\.g|i\.e|U\.S|U\.K|U\.N|a\.m|p\.m|No|Fig)\.",
+    r"(?<!\w)(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|vs|etc|e\.g|i\.e|U\.S|U\.K|U\.N|a\.m|p\.m|Fig)\.",
     re.IGNORECASE,
 )
+
+_NUMBERED_ITEM_ABBREVIATION = re.compile(r"(?<!\w)No\.(?=\s*\d)")
 
 _CLOSING_SENTENCE_MARKS = "\"'”’»)]}」』】）］｝〉》〕〗〙〛"
 _SENTENCE_TERMINATORS = ".!?。？！"
@@ -177,7 +179,8 @@ def _split_sentences(text: str) -> list[str]:
     # Record abbreviation-period positions instead of replacing characters.
     abbreviation_periods = {
         index
-        for match in _SENTENCE_ABBREVIATIONS.finditer(text)
+        for pattern in (_SENTENCE_ABBREVIATIONS, _NUMBERED_ITEM_ABBREVIATION)
+        for match in pattern.finditer(text)
         for index in range(match.start(), match.end())
         if text[index] == "."
     }
