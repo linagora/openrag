@@ -3783,6 +3783,96 @@ async def test_preflight_failure_frees_the_file_before_reporting_it(tmp_path, mo
     assert worker.released == [{"partition": "p", "file_id": "f", "holder_id": "t"}]
 
 
+# --- The services a file needs, checked before it is parsed ---------------------
+
+
+def _runtime_with(vector_store: Any, pipeline: Any) -> Any:
+    from services.workers.indexer_pool import IndexingRuntime
+
+    runtime = object.__new__(IndexingRuntime)
+    runtime._vector_store = vector_store
+    runtime._pipeline = pipeline
+    return runtime
+
+
+class _Embedding:
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error = error
+        self.embedded: list[list[str]] = []
+
+    async def embed(self, texts: list[str]) -> list[list[float]]:
+        if self.error is not None:
+            raise self.error
+        self.embedded.append(texts)
+        return [[1.0] for _ in texts]
+
+
+def _pipeline_with(default: _Embedding, named: dict[str, _Embedding] | None = None) -> Any:
+    from services.workers.pipeline_builder import build_indexing_pipeline
+
+    return build_indexing_pipeline(
+        parser=object(),
+        chunker=object(),
+        embedder=default,
+        vector_store=object(),
+        embedder_factory=(lambda name: (named or {})[name]) if named is not None else None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_check_embeds_through_the_files_own_embedder() -> None:
+    default, named = _Embedding(), _Embedding()
+    runtime = _runtime_with(SimpleNamespace(check_health=AsyncMock()), _pipeline_with(default, {"admin-e": named}))
+
+    await runtime.check_dependencies(embedder_name="admin-e")
+
+    runtime._vector_store.check_health.assert_awaited_once()
+    assert named.embedded == [["health check"]] and default.embedded == []
+
+
+@pytest.mark.asyncio
+async def test_a_vector_store_that_does_not_answer_is_a_dependency_failure() -> None:
+    from core.utils.exceptions import VDBConnectionError
+    from core.utils.failure_kind import classify_failure
+
+    embedding = _Embedding()
+    runtime = _runtime_with(
+        SimpleNamespace(check_health=AsyncMock(side_effect=OSError("connection refused"))), _pipeline_with(embedding)
+    )
+
+    with pytest.raises(VDBConnectionError) as raised:
+        await runtime.check_dependencies(embedder_name=None)
+
+    assert classify_failure(raised.value).kind == "dependency"
+    assert embedding.embedded == []
+
+
+@pytest.mark.asyncio
+async def test_an_openrag_vector_store_error_keeps_its_own_class() -> None:
+    from core.utils.exceptions import VDBSchemaMigrationRequiredError
+
+    error = VDBSchemaMigrationRequiredError("old schema", collection_name="c", stored_version=1, expected_version=2)
+    runtime = _runtime_with(SimpleNamespace(check_health=AsyncMock(side_effect=error)), _pipeline_with(_Embedding()))
+
+    with pytest.raises(VDBSchemaMigrationRequiredError):
+        await runtime.check_dependencies(embedder_name=None)
+
+
+@pytest.mark.asyncio
+async def test_an_embedder_that_is_down_raises_its_own_error() -> None:
+    from core.utils.exceptions import EmbeddingConnectionError
+    from core.utils.failure_kind import classify_failure
+
+    runtime = _runtime_with(
+        SimpleNamespace(check_health=AsyncMock()), _pipeline_with(_Embedding(EmbeddingConnectionError("refused")))
+    )
+
+    with pytest.raises(EmbeddingConnectionError) as raised:
+        await runtime.check_dependencies(embedder_name=None)
+
+    assert classify_failure(raised.value).kind == "dependency"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("holder", "expected"), [("t", True), ("delete-1", False), (None, False)])
 async def test_holds_file_fence_compares_the_current_holder(holder, expected) -> None:
@@ -3826,3 +3916,77 @@ async def test_queue_workspace_failure_checks_the_catalog_fence_without_an_actor
     else:
         await attach
         runtime._logger.bind.return_value.info.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_a_queue_attachment_refused_as_stale_writes_nothing_more():
+    """An attempt that no longer holds its job is refused in the insert (#1614 review): it must not go on to mark the
+    file independently indexed either, which is a write of its own."""
+    from core.utils.exceptions import FileFenceLostError
+    from services.workers.indexer_pool import IndexingRuntime
+
+    runtime = IndexingRuntime.__new__(IndexingRuntime)
+    runtime._logger = MagicMock()
+    add = AsyncMock(side_effect=FileFenceLostError("f", "p"))
+    mark = AsyncMock(return_value=True)
+    runtime._catalog_store = SimpleNamespace(
+        workspace_repo=SimpleNamespace(add_files_to_workspace=add),
+        document_repo=SimpleNamespace(mark_file_independently_indexed=mark),
+    )
+
+    with pytest.raises(FileFenceLostError):
+        await runtime.attach_to_workspaces(
+            task_id="job",
+            partition="p",
+            file_id="f",
+            workspace_ids=["ws"],
+            fence_holder_id="job",
+            queue_attempt=(3, "me"),
+        )
+
+    add.assert_awaited_once_with("p", "ws", ["f"], queue_attempt=("job", 3, "me"))
+    mark.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_ray_attachment_sends_no_queue_token():
+    from services.workers.indexer_pool import IndexingRuntime
+
+    runtime = IndexingRuntime.__new__(IndexingRuntime)
+    runtime._logger = MagicMock()
+    add = AsyncMock(return_value=[])
+    finalize = AsyncMock()
+    runtime._catalog_store = SimpleNamespace(
+        workspace_repo=SimpleNamespace(add_files_to_workspace=add),
+        document_repo=SimpleNamespace(finalize_file_workspace_ownership=finalize),
+    )
+
+    await runtime.attach_to_workspaces(
+        task_id="t", partition="p", file_id="f", workspace_ids=["ws"], fence_holder_id=None
+    )
+
+    add.assert_awaited_once_with("p", "ws", ["f"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("inserted", [True, False], ids=["finalize", "protect"])
+async def test_a_queue_attachment_writes_the_files_ownership_under_its_token(inserted):
+    """The ownership write after the inserts carries the attempt's token too (#1614 review)."""
+    from services.workers.indexer_pool import IndexingRuntime
+
+    runtime = IndexingRuntime.__new__(IndexingRuntime)
+    runtime._logger = MagicMock()
+    finalize, mark = AsyncMock(return_value=True), AsyncMock(return_value=True)
+    runtime._catalog_store = SimpleNamespace(
+        workspace_repo=SimpleNamespace(add_files_to_workspace=AsyncMock(return_value=[] if inserted else ["f"])),
+        document_repo=SimpleNamespace(finalize_file_workspace_ownership=finalize, mark_file_independently_indexed=mark),
+    )
+
+    await runtime.attach_to_workspaces(
+        task_id="job", partition="p", file_id="f", workspace_ids=["ws"], fence_holder_id="job", queue_attempt=(3, "me")
+    )
+
+    if inserted:
+        finalize.assert_awaited_once_with("f", "p", ["ws"], queue_attempt=("job", 3, "me"))
+    else:
+        mark.assert_awaited_once_with("f", "p", queue_attempt=("job", 3, "me"))

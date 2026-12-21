@@ -1,0 +1,344 @@
+"""The queue worker process's entrypoint: its arguments, what it refuses to start without, its startup."""
+
+from __future__ import annotations
+
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from core.utils.exceptions import ConfigError
+from cryptography.fernet import Fernet
+from di import indexing_worker
+
+
+@pytest.fixture(autouse=True)
+def _no_exit_watchdog(request, monkeypatch):
+    """A watchdog armed by an in-process ``main`` would call the real ``os._exit`` seconds later, inside pytest."""
+    if "watchdog" not in request.node.name:
+        monkeypatch.setattr(indexing_worker, "_arm_exit_watchdog", lambda failure: None)
+
+
+def test_lanes_are_repeatable_and_deduplicated() -> None:
+    args = indexing_worker.parse_args(["--lane", "cpu", "--lane", "remote", "--lane", "cpu"])
+
+    assert args.lane == ["cpu", "remote"]
+    assert (args.concurrency, args.shutdown_grace) == (4, 25.0)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        [],
+        ["--lane", "gpu"],
+        ["--lane", "cpu", "--concurrency", "0"],
+        ["--lane", "cpu", "--shutdown-grace", "inf"],
+        ["--lane", "cpu", "--shutdown-grace", "nan"],
+        ["--lane", "cpu", "--shutdown-grace", "-1"],
+    ],
+)
+def test_bad_arguments_are_refused(argv) -> None:
+    with pytest.raises(SystemExit):
+        indexing_worker.parse_args(argv)
+
+
+def test_a_zero_grace_is_an_immediate_drain_cutoff() -> None:
+    assert indexing_worker.parse_args(["--lane", "cpu", "--shutdown-grace", "0"]).shutdown_grace == 0.0
+
+
+def test_the_worker_leaves_the_migrations_to_the_api() -> None:
+    """Started with the API, both would run alembic upgrade head at once."""
+    from core.config.infrastructure import RDBConfig, VectorDBConfig
+    from core.config.root import Settings
+    from di.repositories import create_catalog_store
+
+    settings = Settings(rdb=RDBConfig(password="x", run_migrations=True), vectordb=VectorDBConfig(collection_name="c"))
+
+    worker = indexing_worker.worker_settings(settings)
+
+    assert worker.rdb.run_migrations is False and settings.rdb.run_migrations is True
+    assert create_catalog_store(worker)._run_migrations is False
+
+
+def _settings(file_fences: str = "postgres") -> SimpleNamespace:
+    return SimpleNamespace(loader=SimpleNamespace(file_fences=file_fences))
+
+
+def test_it_refuses_to_start_without_postgres_fences(monkeypatch) -> None:
+    monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
+
+    with pytest.raises(ConfigError, match="FILE_FENCES=postgres"):
+        indexing_worker.check_settings(_settings("memory"))
+
+
+def test_it_refuses_to_start_without_the_callback_key(monkeypatch) -> None:
+    monkeypatch.delenv("INDEXING_SECRETS_KEY", raising=False)
+
+    with pytest.raises(ConfigError, match="INDEXING_SECRETS_KEY"):
+        indexing_worker.check_settings(_settings())
+
+
+def test_it_starts_with_both(monkeypatch) -> None:
+    monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
+
+    indexing_worker.check_settings(_settings())
+
+
+@pytest.mark.asyncio
+async def test_the_worker_startup_opens_the_store_loads_endpoints_and_starts_the_sweeper() -> None:
+    """Not the API's startup: no seeding, no embedder-swap resume."""
+    from di.container import ServiceContainer
+
+    container = ServiceContainer.__new__(ServiceContainer)
+    calls: list[str] = []
+    container._catalog_store = SimpleNamespace(initialize=AsyncMock(side_effect=lambda: calls.append("store")))
+    container._model_endpoint_service = SimpleNamespace(
+        load_all=AsyncMock(side_effect=lambda: calls.append("endpoints"))
+    )
+    container._queue_sweeper_task = None
+    container._start_queue_sweeper = MagicMock(side_effect=lambda: calls.append("sweeper"))
+    container._initialized = False
+
+    await container.initialize_indexing_worker()
+
+    assert calls == ["store", "endpoints", "sweeper"]
+    assert container.is_initialized
+
+
+@pytest.mark.asyncio
+async def test_the_heartbeat_gets_a_one_connection_pool_of_its_own(monkeypatch) -> None:
+    from core.config.infrastructure import RDBConfig, VectorDBConfig
+    from core.config.root import Settings
+
+    opened: list[RDBConfig] = []
+    pools: list[object] = []
+
+    class _Connections:
+        def __init__(self, config: RDBConfig) -> None:
+            opened.append(config)
+            self.pool = object()
+            pools.append(self.pool)
+
+        async def initialize(self) -> None:
+            return None
+
+        async def shutdown(self) -> None:
+            return None
+
+    monkeypatch.setattr("services.persistence.connection.ConnectionManager", _Connections)
+    settings = Settings(rdb=RDBConfig(password="x"), vectordb=VectorDBConfig(collection_name="c"))
+
+    repository, close = await indexing_worker.heartbeat_repository_opener(settings)()
+    await close()
+
+    [config] = opened
+    assert (config.pool_min_size, config.pool_max_size, config.auto_create_database) == (1, 1, False)
+    assert config.database == "partitions_for_collection_c"
+    from services.persistence.job_repo import PgJobRepository
+
+    assert isinstance(repository, PgJobRepository)
+    assert repository.pool is pools[0]
+
+
+@pytest.mark.asyncio
+async def test_only_the_queue_disables_milvus_rate_limit_retries(monkeypatch):
+    from core.config.root import Settings
+    from di.container import ServiceContainer
+    from services.storage import milvus_store
+
+    settings = Settings()
+    monkeypatch.setattr(milvus_store, "MilvusClient", MagicMock())
+    monkeypatch.setattr(milvus_store, "AsyncMilvusClient", MagicMock())
+    monkeypatch.setattr(indexing_worker, "load_config", lambda: settings)
+    monkeypatch.setattr(indexing_worker, "check_settings", lambda _: None)
+    observed = []
+
+    async def check(store):
+        write = AsyncMock(return_value={"insert_count": 1})
+        await store._write_in_batches(write, [[{"_id": 1}]], operation="insert", count_key="insert_count")
+        observed.append(write.await_args.kwargs.get("retry_on_rate_limit", True))
+
+    class StartupChecked(Exception):
+        pass
+
+    async def initialize(container):
+        await check(container.vector_store)
+        raise StartupChecked
+
+    monkeypatch.setattr(ServiceContainer, "initialize_indexing_worker", initialize)
+    monkeypatch.setattr(ServiceContainer, "shutdown", AsyncMock())
+    with pytest.raises(StartupChecked):
+        await indexing_worker.main(["--lane", "cpu"])
+    await check(ServiceContainer(settings).vector_store)
+    assert observed == [False, True]
+
+
+_STALLED_WORKER = """
+import asyncio, sys, time
+from unittest.mock import MagicMock
+from core.config.root import Settings
+from di import indexing_worker
+from di.container import ServiceContainer
+from services.storage import milvus_store
+
+milvus_store.MilvusClient = MagicMock()
+milvus_store.AsyncMilvusClient = MagicMock()
+indexing_worker.load_config = lambda: Settings()
+indexing_worker.check_settings = lambda _: None
+indexing_worker.CONTAINER_SHUTDOWN_TIMEOUT_SECONDS = 0.2
+indexing_worker.EXIT_WATCHDOG_SECONDS = 0.5
+mode = sys.argv[1]
+
+
+async def ignore_cancels():
+    while True:
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            pass  # a pool close or a callback that won't let go
+
+
+async def initialize(container):
+    if mode == "callback":
+        asyncio.get_running_loop().create_task(ignore_cancels())
+    raise RuntimeError("stopped")
+
+
+async def shutdown(container):
+    if mode == "pool":
+        await ignore_cancels()
+    if mode == "thread":
+        # A run's chunker, cancelled: its thread goes on, and asyncio.run waits for it on exit.
+        asyncio.get_running_loop().create_task(asyncio.to_thread(time.sleep, 60))
+        await asyncio.sleep(0)
+
+
+ServiceContainer.initialize_indexing_worker = initialize
+ServiceContainer.shutdown = shutdown
+asyncio.run(indexing_worker.main(["--lane", "cpu"]))
+"""
+
+
+@pytest.mark.parametrize(
+    ("stalled", "said"),
+    [
+        ("pool", "shutdown outlasted its deadline"),
+        ("callback", "shutdown outlasted its deadline"),
+        ("thread", "threads outlasted its exit deadline"),
+    ],
+)
+def test_a_worker_whose_shutdown_ignores_its_cancel_still_exits_on_time_watchdog(tmp_path, stalled, said):
+    """CodeRabbit on #1614: ``wait_for`` waits for a cancelled shutdown to unwind, and ``asyncio.run`` for every task
+    left, then for the threads ``asyncio.to_thread`` started. As a real process: a pool close, a callback, or a
+    thread a cancelled run left running can't keep the worker from exiting within its shutdown budget."""
+    import os
+    import subprocess
+    import sys
+    import time
+    from pathlib import Path
+
+    script = tmp_path / "stalled_worker.py"
+    script.write_text(_STALLED_WORKER)
+    package = Path(indexing_worker.__file__).resolve().parents[1]
+    env = {**os.environ, "PYTHONPATH": str(package)}
+
+    started = time.monotonic()
+    result = subprocess.run([sys.executable, str(script), stalled], env=env, capture_output=True, text=True, timeout=60)
+
+    assert time.monotonic() - started < 30, result.stderr[-2000:]
+    assert result.returncode == 1, result.stderr[-2000:]
+    assert said in result.stderr
+
+
+@pytest.mark.asyncio
+async def test_a_shutdown_that_hangs_on_the_pools_is_cut_off(monkeypatch):
+    """CodeRabbit on #1614: closing a pool waits for every connection still checked out. Past its deadline, the
+    worker exits anyway, and its connections close with the process."""
+    from core.config.root import Settings
+    from di.container import ServiceContainer
+    from services.storage import milvus_store
+
+    monkeypatch.setattr(milvus_store, "MilvusClient", MagicMock())
+    monkeypatch.setattr(milvus_store, "AsyncMilvusClient", MagicMock())
+    monkeypatch.setattr(indexing_worker, "load_config", lambda: Settings())
+    monkeypatch.setattr(indexing_worker, "check_settings", lambda _: None)
+    monkeypatch.setattr(indexing_worker, "CONTAINER_SHUTDOWN_TIMEOUT_SECONDS", 0.05)
+
+    class Stopped(Exception):
+        pass
+
+    async def initialize(container):
+        raise Stopped
+
+    async def hangs(container):
+        await asyncio.Event().wait()
+
+    class Exited(BaseException):
+        pass
+
+    def hard_exit(code: int):
+        raise Exited(code)
+
+    monkeypatch.setattr(ServiceContainer, "initialize_indexing_worker", initialize)
+    monkeypatch.setattr(ServiceContainer, "shutdown", hangs)
+    monkeypatch.setattr(indexing_worker, "_hard_exit", hard_exit)
+
+    with pytest.raises(Exited) as exited:
+        await asyncio.wait_for(indexing_worker.main(["--lane", "cpu"]), timeout=5)
+    assert exited.value.args == (1,)
+
+
+def test_the_exit_watchdog_exits_a_process_still_alive_after_its_deadline_watchdog(monkeypatch):
+    """With no failure, the exit is a clean one: only a thread outlasted the deadline."""
+    import threading
+
+    monkeypatch.setattr(indexing_worker, "EXIT_WATCHDOG_SECONDS", 0.05)
+    exited: list[int] = []
+    fired = threading.Event()
+
+    def hard_exit(code: int) -> None:
+        exited.append(code)
+        fired.set()
+
+    monkeypatch.setattr(indexing_worker, "_hard_exit", hard_exit)
+    indexing_worker._arm_exit_watchdog(None)
+
+    assert fired.wait(5)
+    assert exited == [0]
+
+
+@pytest.mark.asyncio
+async def test_worker_drain_uses_the_configured_vector_write_timeout(monkeypatch):
+    from core.config.infrastructure import VectorDBConfig
+    from core.config.root import Settings
+
+    settings = Settings(vectordb=VectorDBConfig(collection_name="c", timeout=73))
+    monkeypatch.setattr(indexing_worker, "load_config", lambda: settings)
+    monkeypatch.setattr(indexing_worker, "check_settings", lambda _: None)
+    monkeypatch.setattr(indexing_worker, "MilvusVectorStore", MagicMock())
+    container = MagicMock(initialize_indexing_worker=AsyncMock(), shutdown=AsyncMock())
+    monkeypatch.setattr(indexing_worker, "ServiceContainer", lambda *args, **kwargs: container)
+    monkeypatch.setattr(indexing_worker, "create_indexing_runtime", MagicMock())
+    worker = MagicMock()
+    worker.return_value.run = AsyncMock()
+    monkeypatch.setattr(indexing_worker, "QueueWorker", worker)
+    monkeypatch.setattr(asyncio.get_running_loop(), "add_signal_handler", MagicMock())
+
+    await indexing_worker.main(["--lane", "cpu"])
+
+    assert worker.call_args.kwargs["vector_write_timeout"] == 73
+
+
+def test_the_vector_write_wait_is_capped_for_the_stop_budget():
+    from di.indexing_worker import _vector_write_wait
+    from services.workers.indexing_worker import MAX_VECTOR_WRITE_WAIT_SECONDS
+
+    assert _vector_write_wait(73) == 73
+    assert _vector_write_wait(MAX_VECTOR_WRITE_WAIT_SECONDS * 5) == MAX_VECTOR_WRITE_WAIT_SECONDS
+
+
+def test_the_default_vdb_timeout_fits_the_vector_write_cap():
+    from core.config.infrastructure import VectorDBConfig
+    from services.workers.indexing_worker import MAX_VECTOR_WRITE_WAIT_SECONDS
+
+    assert VectorDBConfig.model_fields["timeout"].default <= MAX_VECTOR_WRITE_WAIT_SECONDS

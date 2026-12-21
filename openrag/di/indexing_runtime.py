@@ -21,14 +21,23 @@ if TYPE_CHECKING:
 def create_indexing_runtime(container: ServiceContainer) -> IndexingRuntime:
     """An :class:`IndexingRuntime` over ``container``'s settings, stores and services.
 
-    Without Ray, the inference calls are bounded per process
-    (``use_process_local_semaphores``), not across the cluster.
+    Without Ray:
+
+    - the inference calls are bounded per process
+      (``use_process_local_semaphores``), not across the cluster, with the
+      container's limits;
+    - PDFs convert on this process's local engine (``pdf_engines="local"``),
+      Marker and Docling alike, in child processes it can stop. Audio needs a
+      speech-to-text endpoint (``OpenAIAudioLoader``): the local Whisper
+      loader and its language detection still run on Ray, until they are
+      moved off it.
     """
     from services.workers.indexer_pool import IndexingRuntime
 
-    use_process_local_semaphores()
+    use_process_local_semaphores(container.config)
     return IndexingRuntime(
         settings=container.config,
+        pdf_engines="local",
         catalog_store=container.catalog_store,
         vector_store=container.vector_store,
         upload_store=container.upload_store,
