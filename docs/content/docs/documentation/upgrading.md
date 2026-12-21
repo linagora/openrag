@@ -387,9 +387,11 @@ like other pages.
 
 Requests sent at once from an address no longer all find the window open: a
 credential other than a generated one is checked by no more requests at a time than
-there are failures left in the window. The others wait for one of those checks to
-finish, and past 64 waiting are answered as during a lockout; a `429` then says
-`Retry-After: 1`.
+there are failures left in the window when they start. The others wait, in order of
+arrival, for one of those checks to finish or for a failure to leave the window, and
+past 64 waiting are answered as during a lockout; a `429` then says `Retry-After: 1`.
+An API request with a credential the lockout left unchecked now gets `429`, not `401`
+or `403`, even if the window reopened while the others were checked.
 A script that sends a hand-chosen `AUTH_TOKEN` on more requests at once than the
 limit sees the extra ones wait for the first checks; a request whose credentials are
 all generated doesn't wait.
