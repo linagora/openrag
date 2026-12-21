@@ -103,6 +103,11 @@ DRAIN_ABANDON_TIMEOUT_SECONDS = (
 #: take before its children are killed. The drain has stopped every job, and
 #: a stopped conversion kills its slot's child, so none should be left.
 ENGINE_CLOSE_GRACE_SECONDS = 5.0
+#: How long the worker waits for its engines' close, the kill of their
+#: children included, before it stops without it: a child that won't die
+#: (each slot's kill waits for it in turn) must not stretch the stop past
+#: Compose's ``stop_grace_period``.
+ENGINE_CLOSE_TIMEOUT_SECONDS = ENGINE_CLOSE_GRACE_SECONDS + 10.0
 
 #: How long a job sent to another lane waits there before it can be claimed:
 #: two workers whose settings disagree, in a rolling deploy, would otherwise
@@ -388,7 +393,7 @@ class QueueWorker:
         try:
             await asyncio.to_thread(self._heartbeat.start)
         except BaseException:
-            await self._runtime.close(ENGINE_CLOSE_GRACE_SECONDS)
+            await self._close_engines()
             raise
         log.info("Queue worker started", concurrency=self._lane_limits)
         try:
@@ -409,7 +414,7 @@ class QueueWorker:
             self._ready = False
             try:
                 # After the drain, which stopped every job; on an error, at once.
-                await self._runtime.close(ENGINE_CLOSE_GRACE_SECONDS)
+                await self._close_engines()
             finally:
                 await asyncio.to_thread(self._heartbeat.stop)
                 log.info("Queue worker stopped")
@@ -437,15 +442,33 @@ class QueueWorker:
             log.info("Queue worker asked to stop while its lanes started")
             start.cancel()
             await asyncio.gather(start, return_exceptions=True)
-            await self._runtime.close(ENGINE_CLOSE_GRACE_SECONDS)
+            await self._close_engines()
             return False
         try:
             start.result()
         except BaseException:
             log.exception("Starting the queue worker's lanes failed")
-            await self._runtime.close(ENGINE_CLOSE_GRACE_SECONDS)
+            await self._close_engines()
             raise
         return True
+
+    async def _close_engines(self) -> None:
+        """Close the lanes' engines, waiting at most ``ENGINE_CLOSE_TIMEOUT_SECONDS``.
+
+        A close past that bound is left to go on, uncancelled, and the stop
+        goes on without it, within Compose's ``stop_grace_period``; the
+        children it still had to kill go with the container.
+        """
+        close = asyncio.ensure_future(self._runtime.close(ENGINE_CLOSE_GRACE_SECONDS))
+        done, _ = await asyncio.wait({close}, timeout=ENGINE_CLOSE_TIMEOUT_SECONDS)
+        if not done:
+            logger.warning(
+                "Closing the lanes' engines outlasted its bound; stopping without it",
+                timeout_seconds=ENGINE_CLOSE_TIMEOUT_SECONDS,
+            )
+            self._hold(close)
+            return
+        close.result()
 
     async def _claim(self) -> list[IndexationJob]:
         """Claim, lane by lane, up to each lane's free concurrency."""

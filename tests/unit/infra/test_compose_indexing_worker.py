@@ -99,7 +99,7 @@ def test_compose_waits_for_the_longest_stop_the_worker_can_take(name) -> None:
     from services.workers.indexing_worker import (
         CALLBACK_TIMEOUT_SECONDS,
         DRAIN_ABANDON_TIMEOUT_SECONDS,
-        ENGINE_CLOSE_GRACE_SECONDS,
+        ENGINE_CLOSE_TIMEOUT_SECONDS,
         FINISH_TIMEOUT_SECONDS,
         HEARTBEAT_SECONDS,
         MAX_VECTOR_WRITE_WAIT_SECONDS,
@@ -120,8 +120,9 @@ def test_compose_waits_for_the_longest_stop_the_worker_can_take(name) -> None:
     # The drain's bounded wait for the stopped runs to unwind (``DRAIN_ABANDON_TIMEOUT_SECONDS`` is exactly this
     # sum); a run stuck on the database is abandoned instead of holding the stop past the budget.
     after = DRAIN_ABANDON_TIMEOUT_SECONDS
-    # The engines' close after the drain (a CPU lane has none), and 1 s to kill their children.
-    engines = ENGINE_CLOSE_GRACE_SECONDS + 1.0
+    # The engines' close after the drain (a CPU lane has none), their children's kill included: the worker waits
+    # for it no longer than this (``QueueWorker._close_engines``).
+    engines = ENGINE_CLOSE_TIMEOUT_SECONDS
     stage_history = STAGE_WRITER_CLOSE_TIMEOUT_SECONDS  # QueueWorker._close_stage_writer
     held_callbacks = CALLBACK_TIMEOUT_SECONDS  # QueueWorker._finish_held
     heartbeat_stop = HEARTBEAT_SECONDS + 5.0  # Heartbeat.stop's default join

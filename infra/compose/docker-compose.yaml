@@ -215,7 +215,7 @@ services:
     # job past the grace is given back before SIGKILL (#1103); Compose's
     # default of 10 s would kill the worker first. Raise it with
     # vectordb.timeout.
-    stop_grace_period: 300s
+    stop_grace_period: 330s
     restart: on-failure
     profiles:
       - "queue"
@@ -267,8 +267,9 @@ services:
               count: all
               capabilities: [gpu]
     # The CPU worker's stop budget, plus the engines' close after the drain
-    # (5 s, then their children are killed).
-    stop_grace_period: 300s
+    # (5 s, then their children are killed; the wait for it is cut at 15 s).
+    # About 297 s in all.
+    stop_grace_period: 330s
     restart: on-failure
     profiles:
       - "queue-gpu"

@@ -1970,6 +1970,38 @@ async def test_a_loop_that_fails_still_closes_the_lanes(monkeypatch) -> None:
     assert stopped == [True]
 
 
+@pytest.mark.asyncio
+async def test_an_engine_close_that_never_ends_does_not_hold_the_stop_past_its_bound(monkeypatch) -> None:
+    """A child that won't die: each slot's kill waits for it in turn, and the stop budget counts the bound."""
+    from services.workers import indexing_worker
+
+    monkeypatch.setattr(indexing_worker, "ENGINE_CLOSE_TIMEOUT_SECONDS", 0.05)
+    worker = _queue_worker(lanes=["gpu-marker"])
+    runtime = worker._runtime
+    stopped: list = []
+    monkeypatch.setattr(worker._heartbeat, "start", lambda: None)
+    monkeypatch.setattr(worker._heartbeat, "stop", lambda: stopped.append(True))
+    closing = asyncio.Event()
+
+    async def close(grace: float) -> None:
+        closing.set()
+        await asyncio.Event().wait()
+
+    async def claim() -> list:
+        worker.request_shutdown()
+        return []
+
+    runtime.close = close
+    worker._claim = claim
+
+    await asyncio.wait_for(worker.run(), 5)
+
+    assert closing.is_set() and stopped == [True]
+    [left] = worker._pending  # held, not cancelled: the shared close may still be under way
+    assert not left.done()
+    left.cancel()
+
+
 class _LaneJobs(_Jobs):
     def __init__(self) -> None:
         super().__init__()
