@@ -18,6 +18,7 @@ import {
   mergeConversations,
   saveConversations,
   saveDeleted,
+  searchConversations,
   syncBaseOf,
   titleFrom,
   type ChatMessage,
@@ -390,5 +391,26 @@ describe("mergeConversations", () => {
     expect(mergeConversations([theirs], [mine], base)).toEqual([theirs]);
     const older = conversation("a", 2, [ask("t", "theirs")]);
     expect(mergeConversations([older], [mine], base, new Set(["a"]))).toEqual([mine]);
+  });
+});
+
+describe("searchConversations", () => {
+  const ask = (id: string, content: string): ChatMessage => ({ id, role: "user", content });
+  const found = (search: string, ...messages: string[]) =>
+    searchConversations([conversation("a", 1, messages.map((text, i) => ask(`${i}`, text)))], search);
+
+  it("finds a message and cuts its text around the match", () => {
+    const [{ excerpt }] = found("the OFFICE", "Hello", `${"x".repeat(50)} is the\n\noffice closed?`);
+    expect(excerpt).toEqual({ before: "…is ", match: "the office", after: " closed?" });
+  });
+
+  it("gives no excerpt when the title matches", () => {
+    const titled = { ...conversation("a", 1, [ask("q", "Budget (2026)")]), title: "Budget (2026)" };
+    expect(searchConversations([titled], "(2026)")).toEqual([{ conversation: titled, excerpt: null }]);
+  });
+
+  it("finds nothing for blank text, and reads the search literally", () => {
+    expect(found("  ", "Hello")).toEqual([]);
+    expect(found(".*", "Hello")).toEqual([]);
   });
 });

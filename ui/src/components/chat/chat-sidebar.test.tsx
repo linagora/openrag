@@ -1,7 +1,7 @@
 import { useState } from "react";
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { expect, it, vi } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 
 import type { Conversation } from "@/lib/chat-history";
 import { ChatSidebar } from "./chat-sidebar";
@@ -19,7 +19,12 @@ const chat = (id: string, title: string, content: string): Conversation => ({
 });
 const chats = [chat("a", "Invoices", "How many invoices?"), chat("b", "Holidays", "When is the office closed?")];
 
-function Harness({ onSelect = vi.fn(), onNew = vi.fn(), onChatPage = true }) {
+beforeEach(() => {
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+  Element.prototype.scrollIntoView = vi.fn();
+});
+
+function Harness({ onSelect = vi.fn(), onFound = vi.fn(), onNew = vi.fn(), onChatPage = true }) {
   const [top, setTop] = useState<HTMLElement | null>(null);
   const [history, setHistory] = useState<HTMLElement | null>(null);
   return (
@@ -33,6 +38,7 @@ function Harness({ onSelect = vi.fn(), onNew = vi.fn(), onChatPage = true }) {
         activeId="a"
         onNew={onNew}
         onSelect={onSelect}
+        onFound={onFound}
         onDelete={vi.fn()}
       />
     </>
@@ -59,14 +65,27 @@ it("lists the chats on the other pages, none marked as open", () => {
   expect(screen.getByRole("button", { name: "Invoices" }).getAttribute("aria-current")).toBeNull();
 });
 
-it("searches the titles and the messages", async () => {
-  render(<Harness />);
-  await userEvent.type(screen.getByRole("textbox", { name: "Search chats" }), "office");
-  expect(screen.queryByRole("button", { name: "Invoices" })).toBeNull();
-  expect(screen.getByRole("button", { name: "Holidays" })).toBeTruthy();
+it("searches the titles and the messages in a dialog", async () => {
+  const onFound = vi.fn();
+  render(<Harness onFound={onFound} />);
+  const open = () => userEvent.click(screen.getByRole("button", { name: "Search chats" }));
+  const titles = () => screen.queryAllByRole("option").map((option) => option.textContent);
 
-  await userEvent.type(screen.getByRole("textbox", { name: "Search chats" }), " nowhere");
+  await open();
+  expect(titles()).toEqual(["Invoices", "Holidays"]);
+  await userEvent.type(screen.getByRole("combobox"), "office");
+  expect(titles()).toEqual(["HolidaysWhen is the office closed?"]);
+  await userEvent.keyboard("{Enter}");
+  expect(onFound).toHaveBeenCalledWith("b");
+  expect(screen.queryByRole("dialog")).toBeNull();
+
+  // The next search starts empty.
+  await open();
+  expect(titles()).toHaveLength(2);
+  await userEvent.type(screen.getByRole("combobox"), "nowhere");
   expect(screen.getByText("No chat matches your search.")).toBeTruthy();
+  await userEvent.keyboard("{Escape}");
+  await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "Search chats" })));
 });
 
 it("renders nothing while the sidebar is closed", () => {
@@ -78,6 +97,7 @@ it("renders nothing while the sidebar is closed", () => {
       activeId={null}
       onNew={vi.fn()}
       onSelect={vi.fn()}
+      onFound={vi.fn()}
       onDelete={vi.fn()}
     />,
   );
