@@ -10,8 +10,19 @@ Generate one with:
 
 import hashlib
 import secrets
+from datetime import UTC, datetime
 
 from cryptography.fernet import Fernet, InvalidToken
+
+
+def session_now() -> datetime:
+    """The current time as the ``oidc_sessions`` columns hold it: UTC, without tzinfo.
+
+    The columns are ``TIMESTAMP WITHOUT TIME ZONE``, so nothing in a stored value
+    says which zone it is in. Every reader and writer uses UTC, here and in the
+    repository's SQL, whatever the zone of the API process or of the database.
+    """
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
 def issue_session_token() -> tuple[str, str]:

@@ -553,13 +553,14 @@ async def test_only_generated_tokens_are_checked_during_a_lockout(monkeypatch) -
 @pytest.mark.parametrize("seconds_left", [30, 120])
 async def test_fresh_oidc_session_reads_are_concurrent(monkeypatch, read, seconds_left) -> None:
     import asyncio
-    from datetime import datetime, timedelta
+    from datetime import timedelta
     from unittest.mock import AsyncMock
 
     from services.auth.refresh import session_needs_refresh
+    from services.auth.session_tokens import session_now
 
     monkeypatch.setenv("AUTH_MODE", "oidc")
-    session = {"id": 3, "user_id": 7, "access_token_expires_at": datetime.now() + timedelta(seconds=seconds_left)}
+    session = {"id": 3, "user_id": 7, "access_token_expires_at": session_now() + timedelta(seconds=seconds_left)}
     user = {"id": 7}
     both_reading = asyncio.Event()
     reads = 0
@@ -604,9 +605,10 @@ async def test_oidc_session_without_refresh_token_expires_during_user_lookup(mon
     from unittest.mock import AsyncMock
 
     from services.auth.refresh import refresh_session_if_needed, session_needs_refresh, session_was_refreshed_since
+    from services.auth.session_tokens import session_now
 
     monkeypatch.setenv("AUTH_MODE", "oidc")
-    now = datetime.now()
+    now = session_now()
     session = {"id": 3, "user_id": 7, "access_token_expires_at": (now + timedelta(seconds=30)).isoformat()}
 
     async def get_user(_key):
@@ -619,7 +621,7 @@ async def test_oidc_session_without_refresh_token_expires_during_user_lookup(mon
         def now(cls, tz=None):
             return now
 
-    monkeypatch.setattr("services.auth.refresh.datetime", Clock)
+    monkeypatch.setattr("services.auth.session_tokens.datetime", Clock)
     svc = type("S", (), {})()
     svc.get_oidc_session_by_token_for_request = AsyncMock(return_value=session)
     svc.oidc_session_needs_refresh = session_needs_refresh
@@ -2461,10 +2463,11 @@ def test_lockout_buckets_share_the_failure_window(monkeypatch, limit) -> None:
 @pytest.mark.asyncio
 async def test_lockout_refreshes_a_session_once_for_concurrent_requests(monkeypatch) -> None:
     import asyncio
-    from datetime import datetime, timedelta
+    from datetime import timedelta
     from unittest.mock import AsyncMock
 
     from services.auth.refresh import session_was_refreshed_since
+    from services.auth.session_tokens import session_now
 
     monkeypatch.setenv("AUTH_MODE", "oidc")
     monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
@@ -2475,16 +2478,16 @@ async def test_lockout_refreshes_a_session_once_for_concurrent_requests(monkeypa
         "id": 3,
         "user_id": 7,
         "fresh": False,
-        "last_refresh_at": datetime.now() - timedelta(minutes=1),
-        "access_token_expires_at": datetime.now() + timedelta(seconds=30),
+        "last_refresh_at": session_now() - timedelta(minutes=1),
+        "access_token_expires_at": session_now() + timedelta(seconds=30),
     }
 
     async def refresh(*, session, enc_key):
         started.set()
         await release.wait()
         stored["fresh"] = True
-        stored["last_refresh_at"] = datetime.now()
-        stored["access_token_expires_at"] = datetime.now() + timedelta(hours=1)
+        stored["last_refresh_at"] = session_now()
+        stored["access_token_expires_at"] = session_now() + timedelta(hours=1)
         return stored.copy()
 
     svc = _lockout_service()
