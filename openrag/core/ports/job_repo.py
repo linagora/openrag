@@ -213,8 +213,14 @@ class JobRepository(ABC):
         """
 
     @abstractmethod
-    async def give_back_job(self, *, job_id: str, attempt: int, owner: str) -> DocumentStatus | None:
-        """Return a live attempt to the queue on shutdown, uncharged, and say what it did.
+    async def give_back_job(
+        self, *, job_id: str, attempt: int, owner: str, lane: str | None = None, delay_seconds: float = 0.0
+    ) -> DocumentStatus | None:
+        """Return a live attempt to the queue, uncharged, and say what it did.
+
+        On shutdown; or, with ``lane``, before it ran, when its file now parses
+        on another lane: it is queued on ``lane`` from then on, claimable
+        ``delay_seconds`` later (#1585).
 
         ``QUEUED``: requeued. ``CANCELLED``: ended instead, under this
         attempt's token, since nothing else would settle it: a cancel asked

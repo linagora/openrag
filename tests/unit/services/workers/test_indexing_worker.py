@@ -16,6 +16,7 @@ from core.models.catalog import DocumentStatus, IndexationJob
 from core.ports.task_state import TaskRef
 from services.workers.indexing_worker import (
     ENGINE_CLOSE_GRACE_SECONDS,
+    REROUTE_DELAY_SECONDS,
     Heartbeat,
     QueueWorker,
     _Run,
@@ -294,6 +295,13 @@ class _IndexingWorker:
 class _Runtime:
     def __init__(self) -> None:
         self.lifecycle: list = []
+        #: The lane this worker's settings route every file to.
+        self.lane = "cpu"
+        self.routed: list[tuple[Any, ...]] = []
+
+    def lane_for(self, filename, mimetype, indexation_config) -> str:
+        self.routed.append((filename, mimetype, indexation_config))
+        return self.lane
 
     def build_worker(self, task_state, *, max_active_tasks: int) -> object:
         self.max_active_tasks = max_active_tasks
@@ -1011,6 +1019,72 @@ async def test_a_recovered_commit_attaches_its_workspaces_under_its_token() -> N
 
     runtime.attach_to_workspaces.assert_awaited_once()
     assert runtime.attach_to_workspaces.await_args.kwargs["queue_attempt"] == (2, worker.owner)
+
+
+def _pdf_run() -> _Run:
+    job = IndexationJob(id="job-1", partition="p", file_id="f1", filename="a.pdf", attempt=1, lane="cpu")
+    return _Run(job=job)
+
+
+@pytest.mark.asyncio
+async def test_a_job_whose_file_now_parses_on_another_lane_is_given_back_there_unstarted() -> None:
+    """A PDF queued on cpu before the loader became Marker (#1585): the lane guard would fail it for good."""
+    jobs = _Jobs()
+    worker, runtime = _decider(jobs)
+    calls: list[str] = []
+    _ordered(worker, runtime, calls)
+    runtime.lane = "gpu-marker"
+    preset = {"parsing_strategy": None}
+
+    await worker._run_attempt(
+        _pdf_run(),
+        {"indexation_config": preset},
+        {"file_id": "f1", "mimetype": "application/pdf"},
+        "/data/a.pdf",
+        MagicMock(),
+    )
+
+    assert runtime.routed == [("a.pdf", "application/pdf", preset)]
+    assert jobs.given_back == [
+        {
+            "job_id": "job-1",
+            "attempt": 1,
+            "owner": "me",
+            "lane": "gpu-marker",
+            "delay_seconds": REROUTE_DELAY_SECONDS,
+        }
+    ]
+    assert calls == []  # not started, not prepared, no failure reported
+
+
+@pytest.mark.asyncio
+async def test_a_job_whose_lane_still_matches_runs_as_before() -> None:
+    jobs = _Jobs()
+    worker, runtime = _decider(jobs)
+    calls: list[str] = []
+    stop = _ordered(worker, runtime, calls)
+
+    with pytest.raises(stop):
+        await worker._run_attempt(_pdf_run(), {}, {"file_id": "f1"}, "/data/a.pdf", MagicMock())
+
+    assert jobs.given_back == []
+    assert calls == ["start", "prepare", "check"]
+
+
+@pytest.mark.asyncio
+async def test_a_job_the_lane_change_give_back_ended_settles_its_upload() -> None:
+    """A cancel asked before the give-back: it ends the job, under this attempt's token, as a shutdown's does."""
+    jobs = _Jobs()
+    jobs.give_back_outcome = DocumentStatus.CANCELLED
+    worker, runtime = _decider(jobs)
+    _ordered(worker, runtime, [])
+    runtime.lane = "gpu-marker"
+    run = _pdf_run()
+
+    await worker._run_job(run)
+
+    assert run.ended is DocumentStatus.CANCELLED
+    assert runtime.settled == [(None, False)]
 
 
 @pytest.mark.asyncio

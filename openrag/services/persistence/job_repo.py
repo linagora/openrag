@@ -1650,12 +1650,14 @@ class PgJobRepository(JobRepository):
         run_alone: bool,
         available_at: datetime,
         clear_cancel: bool = False,
+        lane: str | None = None,
     ) -> None:
         """T6/T7/T8's return to ``QUEUED``: the lease goes, every hold stays.
 
         ``clear_cancel`` is for a committed job: a cancel after its commit is
         a no-op (I6), and a ``cancel_requested`` left set would keep the claim
         from ever taking it again, so it would never complete (I2, I8).
+        ``lane``, when given, is the lane the job is queued on from now on.
         """
         await connection.execute(
             """
@@ -1665,7 +1667,8 @@ class PgJobRepository(JobRepository):
                    available_at = $8, lease_owner = NULL, lease_expires_at = NULL, heartbeat_at = NULL,
                    completed_at = NULL, updated_at = clock_timestamp(),
                    cancel_requested = cancel_requested AND NOT $9::boolean,
-                   cancel_reason = CASE WHEN $9::boolean THEN NULL ELSE cancel_reason END
+                   cancel_reason = CASE WHEN $9::boolean THEN NULL ELSE cancel_reason END,
+                   lane = COALESCE($10::text, lane)
              WHERE id = $1
             """,
             job_id,
@@ -1677,9 +1680,12 @@ class PgJobRepository(JobRepository):
             run_alone,
             available_at,
             clear_cancel,
+            lane,
         )
 
-    async def give_back_job(self, *, job_id: str, attempt: int, owner: str) -> DocumentStatus | None:
+    async def give_back_job(
+        self, *, job_id: str, attempt: int, owner: str, lane: str | None = None, delay_seconds: float = 0.0
+    ) -> DocumentStatus | None:
         async with self.pool.acquire() as connection, connection.transaction():
             located = await self._lock_queue_file(connection, job_id)
             if located is None:
@@ -1738,10 +1744,10 @@ class PgJobRepository(JobRepository):
                         object_key,
                     )
                 return DocumentStatus.CANCELLED
-            # A shutdown is never the file's fault: no charge, no delay, and
-            # the last failure stays visible on the row. A cancel still set
-            # here came after the commit (an earlier one ended the job just
-            # above): a no-op, so it is cleared.
+            # A shutdown, or a lane changed since the enqueue, is never the
+            # file's fault: no charge, and the last failure stays visible on
+            # the row. A cancel still set here came after the commit (an
+            # earlier one ended the job just above): a no-op, so it is cleared.
             await self._requeue(
                 connection,
                 job_id=job_id,
@@ -1751,8 +1757,9 @@ class PgJobRepository(JobRepository):
                 charge=False,
                 first_failed_at=row["first_failed_at"],
                 run_alone=row["run_alone"],
-                available_at=row["now"],
+                available_at=row["now"] + timedelta(seconds=delay_seconds),
                 clear_cancel=True,
+                lane=lane,
             )
             return DocumentStatus.QUEUED
 

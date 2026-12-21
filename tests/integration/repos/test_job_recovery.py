@@ -676,7 +676,36 @@ async def test_give_back_with_a_cancel_requested_ends_cancelled(postgres_store, 
     assert (await _row(postgres_store, job.id))["status"] == "CANCELLED"
 
 
-# --- Retries (section 6) -----------------------------------------------------
+async def test_a_give_back_on_a_new_lane_requeues_it_there_uncharged_and_keeps_the_fence(postgres_store, submission):
+    """A PDF queued on cpu before the loader became Marker (#1585)."""
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    repo = postgres_store.job_repo
+
+    # Only the attempt's own token: another owner, or an earlier attempt, changes nothing.
+    assert await repo.give_back_job(job_id=job.id, attempt=running.attempt, owner="worker-b", lane="gpu-marker") is None
+    assert await repo.give_back_job(job_id=job.id, attempt=0, owner="worker-a", lane="gpu-marker") is None
+    assert (
+        await repo.give_back_job(
+            job_id=job.id, attempt=running.attempt, owner="worker-a", lane="gpu-marker", delay_seconds=5.0
+        )
+        == DocumentStatus.QUEUED
+    )
+    # Once given back, the attempt is stale: a second give-back changes nothing.
+    assert await repo.give_back_job(job_id=job.id, attempt=running.attempt, owner="worker-a", lane="cpu") is None
+
+    row = await _row(postgres_store, job.id)
+    assert (row["status"], row["failures"], row["lease_owner"]) == ("QUEUED", 0, None)
+    assert row["available_at"] > row["now"]
+    assert await postgres_store.pool.fetchval("SELECT lane FROM jobs WHERE id = $1", job.id) == "gpu-marker"
+    assert await _fence_holder(postgres_store, job.file_id) == job.id
+    await postgres_store.pool.execute("UPDATE jobs SET available_at = clock_timestamp() WHERE id = $1", job.id)
+    assert await _claim(postgres_store) == []
+    [again] = await _claim(postgres_store, lanes=("gpu-marker",))
+    assert again.attempt == running.attempt + 1
+
+
+# --- Retries (section 6)-----------------------------------------------------
 
 
 async def test_r19_a_milvus_rate_limit_waits_uncharged(postgres_store, submission):

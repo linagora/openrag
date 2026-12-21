@@ -14,6 +14,9 @@ a stage that holds the event loop for minutes doesn't lose its lease.
   chunks unless it committed.
 - A job whose cancel is requested stops before its next pipeline stage and
   ends ``CANCELLED``.
+- A job whose file now parses on another lane than the one it was queued on
+  (the PDF loader changed since) is given back on that lane before it runs,
+  uncharged.
 - A heartbeat that fails for a full lease stops every job (self-fencing), at
   that deadline: the sweeper may already have handed them to another worker.
   The worker then exits with an error, as when the heartbeat thread dies.
@@ -100,6 +103,11 @@ DRAIN_ABANDON_TIMEOUT_SECONDS = (
 #: take before its children are killed. The drain has stopped every job, and
 #: a stopped conversion kills its slot's child, so none should be left.
 ENGINE_CLOSE_GRACE_SECONDS = 5.0
+
+#: How long a job sent to another lane waits there before it can be claimed:
+#: two workers whose settings disagree, in a rolling deploy, would otherwise
+#: send it back and forth as fast as they claim (#1585).
+REROUTE_DELAY_SECONDS = 5.0
 
 #: Opens a job repository on a connection of the caller's thread's event loop,
 #: and returns it with the coroutine that closes it.
@@ -808,6 +816,17 @@ class QueueWorker:
                     await attach()
                 await self._task_state.complete(task, list(job.degraded_stages or []))
                 return
+            # The lane was chosen at the enqueue, from the PDF loader the API
+            # had then; the parse resolves it again from this worker's. A job
+            # queued before the loader changed would fail on the lane guard
+            # (a PDF), or lose its PDF attachments (an email): it goes to its
+            # new lane instead, unstarted and uncharged.
+            lane = job.lane
+            if job.filename is not None:
+                lane = self._runtime.lane_for(job.filename, metadata.get("mimetype"), indexation_config)
+            if lane != job.lane:
+                await self._reroute(run, lane, log)
+                return
             if not await self._task_state.start(task):
                 return
             # The registry first: an endpoint registered since this worker
@@ -934,15 +953,39 @@ class QueueWorker:
         if run.stopped_by == "shutdown":
             await self._return_lease(run, log)
 
-    async def _return_lease(self, run: _Run, log: Any) -> None:
+    async def _reroute(self, run: _Run, lane: str, log: Any) -> None:
+        """Give a claimed job back on the lane its file now parses on, before it ran.
+
+        Two workers whose settings disagree (a rolling deploy of a loader
+        change) would send it back and forth: each hop waits
+        ``REROUTE_DELAY_SECONDS`` before the next claim, costs no attempt's
+        failure and parses nothing, and the warning names both lanes. It ends
+        once every worker runs the same settings.
+        """
+        log.warning("The job's file now parses on another lane; giving it back there", lane=run.job.lane, to_lane=lane)
+        await self._return_lease(run, log, lane=lane)
+
+    async def _return_lease(self, run: _Run, log: Any, *, lane: str | None = None) -> None:
         job = run.job
         try:
             async with asyncio.timeout(GIVE_BACK_TIMEOUT_SECONDS):
-                outcome = await self._jobs.give_back_job(job_id=job.id, attempt=job.attempt, owner=self.owner)
+                if lane is None:
+                    outcome = await self._jobs.give_back_job(job_id=job.id, attempt=job.attempt, owner=self.owner)
+                else:
+                    outcome = await self._jobs.give_back_job(
+                        job_id=job.id,
+                        attempt=job.attempt,
+                        owner=self.owner,
+                        lane=lane,
+                        delay_seconds=REROUTE_DELAY_SECONDS,
+                    )
         except Exception as exc:  # noqa: BLE001 - the sweeper reclaims it once its lease expires
             log.warning("Could not give a stopped queue job back", error=str(exc) or type(exc).__name__)
             return
-        log.info("Job given back on shutdown", outcome=outcome.value if outcome is not None else "stale")
+        log.info(
+            "Job given back on shutdown" if lane is None else "Job given back on its new lane",
+            outcome=outcome.value if outcome is not None else "stale",
+        )
         if outcome == DocumentStatus.CANCELLED:
             # The give-back ended it (a cancel asked before its commit, or a
             # delete), under this attempt's token: its upload is this run's to

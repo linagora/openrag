@@ -346,6 +346,14 @@ class IndexingRuntime:
         """Close the engines this runtime started or built: running chunks get *grace* seconds, then the children are killed."""
         await self._parser.close_engines(grace)
 
+    def lane_for(self, filename: str, mimetype: str | None, indexation_config: dict[str, Any] | None) -> str:
+        """The lane *filename* parses on under this process's settings, as the enqueue chose it under the API's."""
+        from core.config.indexation_pipeline import IndexationPipelineConfig
+        from services.workers.parsers.routing import lane_for
+
+        config = IndexationPipelineConfig.model_validate(indexation_config) if indexation_config is not None else None
+        return lane_for(filename, mimetype, config, self._cfg)
+
     def capacity(self, lane: str) -> int | None:
         """How many of *lane*'s jobs this process can parse at once: a GPU lane's engine slots, ``None`` for the others."""
         from services.workers.parsers.routing import backend_for_lane
