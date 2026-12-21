@@ -3,12 +3,15 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { deletePartition, listPartitions } from "@/lib/api/partitions";
+import { deletePartition, listPartitions, listPartitionsIncludingNonMember } from "@/lib/api/partitions";
 import { listModelEndpoints } from "@/lib/api/models";
 import PartitionListPage from "./list";
 
 const permissions = vi.hoisted(() => ({
+  isAdmin: false,
+  superAdmin: false,
   canManagePartitions: false,
+  canRead: vi.fn((role?: string | null) => !!role),
   canConfigurePartition: vi.fn((role?: string) => role === "owner"),
   canWrite: vi.fn((role?: string) => role === "owner" || role === "editor"),
 }));
@@ -19,6 +22,7 @@ vi.mock("@/lib/permissions", () => ({
 
 vi.mock("@/lib/api/partitions", () => ({
   listPartitions: vi.fn().mockResolvedValue({ partitions: [] }),
+  listPartitionsIncludingNonMember: vi.fn().mockResolvedValue({ partitions: [] }),
   createPartition: vi.fn(),
   deletePartition: vi.fn(),
 }));
@@ -35,6 +39,7 @@ vi.mock("@/lib/api/models", () => ({
 }));
 
 const listPartitionsMock = vi.mocked(listPartitions);
+const listPartitionsIncludingNonMemberMock = vi.mocked(listPartitionsIncludingNonMember);
 const deletePartitionMock = vi.mocked(deletePartition);
 const listModelEndpointsMock = vi.mocked(listModelEndpoints);
 
@@ -282,5 +287,29 @@ describe("PartitionListPage bulk actions", () => {
     await waitFor(() => expect(deletePartitionMock).toHaveBeenCalledWith("partition-01"));
     expect(deletePartitionMock).toHaveBeenCalledTimes(20);
     expect(deletePartitionMock).not.toHaveBeenCalledWith("partition-21");
+  });
+});
+
+describe("PartitionListPage for an admin without SUPER_ADMIN_MODE", () => {
+  beforeEach(() => {
+    permissions.isAdmin = true;
+    permissions.superAdmin = false;
+    permissions.canManagePartitions = true;
+    listPartitionsMock.mockClear();
+    listPartitionsIncludingNonMemberMock.mockReset().mockResolvedValue({
+      partitions: [makePartition("owned-a"), makePartition("hr", "")],
+    });
+  });
+
+  it("lists partitions they aren't in, offering only to manage their members", async () => {
+    renderPartitions();
+
+    const members = await screen.findByRole("link", { name: /manage members of hr/i });
+    expect(members.getAttribute("href")).toBe("/partitions/hr");
+    expect(screen.getByText("not a member")).not.toBeNull();
+    expect(screen.queryByRole("link", { name: /edit hr/i })).toBeNull();
+    expect(screen.queryByRole("link", { name: /upload documents to hr/i })).toBeNull();
+    expect(screen.getByRole("link", { name: /edit owned-a/i })).not.toBeNull();
+    expect(listPartitionsMock).not.toHaveBeenCalled();
   });
 });
