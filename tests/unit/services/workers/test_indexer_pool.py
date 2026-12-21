@@ -290,8 +290,8 @@ def test_build_topic_tagger_factory_resolves_named_llm(monkeypatch: pytest.Monke
     assert tagger._llm.kwargs["temperature"] == 0.1
     # Topic tagging counts against the same cluster-wide LLM limit as
     # contextualization (#1364).
-    assert (tagger._semaphore._name, tagger._semaphore._namespace) == ("llmSemaphore", "openrag")
-    assert tagger._semaphore._max_concurrent_ops == 7
+    assert (tagger._permit()._name, tagger._permit()._namespace) == ("llmSemaphore", "openrag")
+    assert tagger._permit()._max_concurrent_ops == 7
 
 
 def test_worker_factories_do_not_forward_the_env_managed_marker(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1192,8 +1192,8 @@ def test_build_contextualizer_factory_uses_global_llm_fallback(tmp_path) -> None
     assert contextualizer._llm._enable_thinking is False
     # _batch_size drives the per-document loop; _llm.chat is gated by the
     # injected cluster-wide "llmSemaphore".
-    assert contextualizer._semaphore._name == "llmSemaphore"
-    assert contextualizer._semaphore._max_concurrent_ops == 7
+    assert contextualizer._permit()._name == "llmSemaphore"
+    assert contextualizer._permit()._max_concurrent_ops == 7
 
 
 def test_build_contextualizer_factory_uses_named_llm_endpoint(tmp_path) -> None:
@@ -1240,8 +1240,8 @@ def test_build_contextualizer_factory_uses_named_llm_endpoint(tmp_path) -> None:
             "api_key": "ctx-key",
             "temperature": 0.2,
         }
-        assert contextualizer._semaphore._name == "llmSemaphore"
-        assert contextualizer._semaphore._max_concurrent_ops == 7
+        assert contextualizer._permit()._name == "llmSemaphore"
+        assert contextualizer._permit()._max_concurrent_ops == 7
     finally:
         # FakeLLM lives only for this test — drop it so the shared llm_registry
         # doesn't leak into other tests in the same process.

@@ -107,10 +107,34 @@ class EmbedderConfig(ConfigMixin):
 
 
 class SemaphoreConfig(ConfigMixin):
-    """Concurrency limits for LLM and VLM calls."""
+    """Concurrency limits for calls to the shared model endpoints.
 
+    ``llm_semaphore`` and ``vlm_semaphore`` bound both backends. The other
+    three apply only without Ray (``INDEXING_BACKEND=queue``), where each
+    process takes its permits from a ``ConcurrencyLimiter``
+    (``services/inference/concurrency_budgets.py``).
+    """
+
+    #: LLM calls in flight. With Ray: indexing and chat's map-reduce together.
+    #: Without: chat's map-reduce only (``llm_chat``). Env: LLM_SEMAPHORE.
     llm_semaphore: int = 10
+    #: Image captions in flight. Env: VLM_SEMAPHORE.
     vlm_semaphore: int = 10
+    #: Indexing's LLM calls in flight (contextualization, topic tags) without
+    #: Ray: ``llm_indexing``, its own budget so a batch never holds the permits
+    #: chat waits for. ``None`` takes ``llm_semaphore``. Env: LLM_INDEXING_CONCURRENCY.
+    llm_indexing_concurrency: int | None = Field(default=None, ge=1)
+    #: Indexing's embedding batches in flight across every file, without Ray
+    #: (``embed_indexing``). ``None`` is no limit, as with Ray: set it when the
+    #: embedder is small and shared with chat's query embeddings, which never
+    #: take a permit. Env: EMBEDDER_GLOBAL_CONCURRENCY.
+    embedder_global_concurrency: int | None = Field(default=None, ge=1)
+    #: How many pods share each budget above at full scale, without Ray. Each
+    #: process takes ``max(1, budget // limiter_pods)``, so the endpoint sees at
+    #: most the budget when every pod runs. The deployment sets it per
+    #: Deployment: the API's maximum replicas on the API, the sum of the worker
+    #: lanes' maximum replicas on a worker. Env: CONCURRENCY_LIMITER_PODS.
+    limiter_pods: int = Field(default=1, ge=1)
 
 
 class LanguageDetectionConfig(ConfigMixin):

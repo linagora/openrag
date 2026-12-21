@@ -342,3 +342,19 @@ def pdf_samples() -> PdfSamples:
         tail_cut=sound[: sound.index(b"\nxref\n") + 1],
         encrypted=encrypted,
     )
+
+
+@pytest.fixture(autouse=True)
+def _no_process_concurrency_limiter_left_behind():
+    """Clear the process's ``ConcurrencyLimiter`` after each test.
+
+    ``use_concurrency_limiter`` installs it process-wide and keeps the first
+    one (the worker's ``main`` installs it too): left behind, every later test
+    would take its permits from it instead of the Ray actors.
+    """
+    yield
+    import sys
+
+    runtime = sys.modules.get("services.inference.runtime")
+    if runtime is not None:
+        runtime._concurrency_limiter = None

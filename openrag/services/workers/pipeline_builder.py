@@ -36,7 +36,7 @@ from services.workers.stages._common import raise_if_stop_requested, run_with_op
 from services.workers.stages.caption import caption_stage, drop_uncaptioned_image_refs
 from services.workers.stages.chunk import chunk_stage
 from services.workers.stages.contextualize import contextualize_stage
-from services.workers.stages.embed import embed_stage
+from services.workers.stages.embed import embed_stage, indexing_embedding_permits
 from services.workers.stages.parse import parse_stage
 from services.workers.stages.store import store_stage
 from services.workers.stages.topic_tag import topic_tag_stage
@@ -783,10 +783,14 @@ class IndexingPipeline:
         (an HTTP 200 with ``{"data": []}``) raises ``EmbeddingAPIError`` with a
         503: the service is up but can't embed, a dependency failure, found
         here rather than by the embed stage after the parse.
+
+        The request takes an ``embed_indexing`` permit, as the embed stage's
+        do: it reaches the same endpoint, ahead of a file's batches.
         """
         from core.utils.exceptions import EmbeddingAPIError
 
-        vectors = await self._select_embedder({"embedder_name": embedder_name}).embed(["health check"])
+        with indexing_embedding_permits():
+            vectors = await self._select_embedder({"embedder_name": embedder_name}).embed(["health check"])
         if not isinstance(vectors, list) or len(vectors) != 1 or not vectors[0]:
             count = len(vectors) if isinstance(vectors, list) else type(vectors).__name__
             raise EmbeddingAPIError(

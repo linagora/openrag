@@ -39,6 +39,9 @@ _ENV_OVERRIDES: list[tuple[str, str, type]] = [
     # Semaphore
     ("LLM_SEMAPHORE", "semaphore.llm_semaphore", int),
     ("VLM_SEMAPHORE", "semaphore.vlm_semaphore", int),
+    ("LLM_INDEXING_CONCURRENCY", "semaphore.llm_indexing_concurrency", int),
+    ("EMBEDDER_GLOBAL_CONCURRENCY", "semaphore.embedder_global_concurrency", int),
+    ("CONCURRENCY_LIMITER_PODS", "semaphore.limiter_pods", int),
     # Language detection
     ("LANGDETECT_MODEL", "language_detection.model", str),
     # Embedder
