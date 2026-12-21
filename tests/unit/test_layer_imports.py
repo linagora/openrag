@@ -14,19 +14,23 @@ spec.loader.exec_module(guard)
 #: The repository's own rules, read before any test replaces them.
 REPO_CONFINED_THIRD_PARTY = dict(guard.CONFINED_THIRD_PARTY)
 REPO_RAY_MODULES = guard.RAY_MODULES
+REPO_RAY_HANDLE_CALLERS = guard.RAY_HANDLE_CALLERS
 
 
 @pytest.fixture(autouse=True)
 def no_listed_ray_modules(monkeypatch):
     """The tests build their own openrag/ tree: none of the repository's Ray modules is in it."""
     monkeypatch.setitem(guard.CONFINED_THIRD_PARTY, "ray", ())
+    monkeypatch.setattr(guard, "RAY_HANDLE_CALLERS", ())
 
 
 def test_the_repository_passes_and_its_ray_list_is_not_stale(monkeypatch):
     assert REPO_CONFINED_THIRD_PARTY["ray"] is REPO_RAY_MODULES
     monkeypatch.setitem(guard.CONFINED_THIRD_PARTY, "ray", REPO_RAY_MODULES)
+    monkeypatch.setattr(guard, "RAY_HANDLE_CALLERS", REPO_RAY_HANDLE_CALLERS)
 
     assert guard.stale_confinements() == []
+    assert guard.stale_handle_callers() == []
     assert guard.main() == 0
 
 
@@ -313,3 +317,121 @@ def test_a_listed_module_that_does_not_parse_is_reported_not_raised(tmp_path, mo
     out = capsys.readouterr().out
     assert "readiness.py:2  syntax error in file" in out
     assert "no longer imports it" not in out
+
+
+# --- Ray reached through an actor handle, without importing Ray (#1602) -------------------------------------
+
+
+def _tree(tmp_path, monkeypatch, *, ray_modules=(), handle_callers=()):
+    monkeypatch.setattr(guard, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(guard, "OPENRAG", tmp_path / "openrag")
+    monkeypatch.setitem(guard.CONFINED_THIRD_PARTY, "ray", ray_modules)
+    monkeypatch.setattr(guard, "RAY_HANDLE_CALLERS", handle_callers)
+
+
+def _write(tmp_path, relative_path, source):
+    path = tmp_path / relative_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(source)
+
+
+@pytest.mark.parametrize(
+    ("source", "rejected"),
+    [
+        ("async def f(tsm):\n    return await tsm.get_state.remote('t')\n", True),
+        ("def f(actor):\n    return actor.options(name='x').remote()\n", True),
+        # The same call spelled so it can be checked for first.
+        ("def f(tsm):\n    remote = getattr(tsm.renew, 'remote', None)\n", True),
+        ("def f(tsm):\n    return getattr(tsm, 'remote')\n", True),
+        # Naming it is not calling it.
+        ('"""Awaits ``vectordb.get_user.remote()``."""\n', False),
+        ("# tsm.get_state.remote()\nx = 1\n", False),
+        ("def f(tsm):\n    return tsm.remote\n", False),
+        ("def f(client):\n    return client.remote_url()\n", False),
+        ("def f(o):\n    return getattr(o, 'remote_url')\n", False),
+    ],
+)
+def test_an_actor_call_outside_the_ray_lists_is_refused(tmp_path, monkeypatch, capsys, source, rejected):
+    _tree(tmp_path, monkeypatch)
+    _write(tmp_path, "openrag/services/orchestrators/example.py", source)
+
+    assert guard.main() == (1 if rejected else 0)
+    if rejected:
+        out = capsys.readouterr().out
+        assert "openrag/services/orchestrators/example.py:" in out
+        assert "calls a Ray actor (.remote()) outside the Ray modules" in out
+
+
+@pytest.mark.parametrize(
+    ("relative_path", "rejected"),
+    [
+        ("openrag/services/workers/caller.py", False),  # listed as a handle caller
+        ("openrag/services/workers/actor.py", False),  # a Ray module may do both
+        ("openrag/services/workers/caller_extra.py", True),  # a listed file allows itself only
+        ("tests/unit/test_example.py", False),  # only openrag/ is confined
+        ("scripts/example.py", False),
+    ],
+)
+def test_only_the_listed_modules_call_an_actor(tmp_path, monkeypatch, relative_path, rejected):
+    _tree(
+        tmp_path,
+        monkeypatch,
+        ray_modules=("services/workers/actor.py",),
+        handle_callers=("services/workers/caller.py",),
+    )
+    _write(tmp_path, "openrag/services/workers/actor.py", "import ray\n\ndef f(a):\n    return a.g.remote()\n")
+    _write(tmp_path, "openrag/services/workers/caller.py", "def f(a):\n    return a.g.remote()\n")
+    if not (tmp_path / relative_path).exists():
+        _write(tmp_path, relative_path, "def f(a):\n    return a.g.remote()\n")
+
+    assert guard.main() == (1 if rejected else 0)
+
+
+@pytest.mark.parametrize(
+    ("source", "reason"),
+    [
+        ("def f(a):\n    return a.g()\n", "no longer calls an actor"),
+        (None, "missing"),
+    ],
+    ids=["no longer calls", "file removed"],
+)
+def test_a_listed_handle_caller_that_no_longer_calls_an_actor_fails(tmp_path, monkeypatch, capsys, source, reason):
+    """The list only shrinks, as the Ray module list does."""
+    _tree(tmp_path, monkeypatch, handle_callers=("services/workers/caller.py",))
+    (tmp_path / "openrag").mkdir()
+    if source is not None:
+        _write(tmp_path, "openrag/services/workers/caller.py", source)
+
+    assert guard.main() == 1
+    assert f"openrag/services/workers/caller.py  listed in RAY_HANDLE_CALLERS but {reason}" in capsys.readouterr().out
+
+
+def test_a_module_in_both_ray_lists_fails(tmp_path, monkeypatch, capsys):
+    """A module that imports Ray belongs to RAY_MODULES: listed twice, it would stay allowed when it leaves one."""
+    _tree(
+        tmp_path,
+        monkeypatch,
+        ray_modules=("services/workers/actor.py",),
+        handle_callers=("services/workers/actor.py",),
+    )
+    _write(tmp_path, "openrag/services/workers/actor.py", "import ray\n\ndef f(a):\n    return a.g.remote()\n")
+
+    assert guard.main() == 1
+    assert "openrag/services/workers/actor.py  is in both Ray lists" in capsys.readouterr().out
+
+
+#: The list, again, as for RAY_MODULES_LISTED: any change to it changes this set too, seen in review.
+RAY_HANDLE_CALLERS_LISTED = frozenset(
+    {
+        "services/orchestrators/job_service.py",
+        "services/workers/failure_reporting.py",
+        "services/workers/ray_task_state.py",
+        "services/workers/worker_lease.py",
+    }
+)
+
+
+def test_the_handle_caller_list_names_files_only_and_changes_only_with_this_test():
+    assert all(sub_path.endswith(".py") for sub_path in REPO_RAY_HANDLE_CALLERS)
+    assert len(set(REPO_RAY_HANDLE_CALLERS)) == len(REPO_RAY_HANDLE_CALLERS)
+    assert set(REPO_RAY_HANDLE_CALLERS) == RAY_HANDLE_CALLERS_LISTED
