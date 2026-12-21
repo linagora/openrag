@@ -56,6 +56,7 @@ from core.utils.exceptions import (
 )
 from core.utils.logging import get_logger
 from core.vector_stores.vector_field import is_vector_field_key
+from services.storage.committed_chunks import STAMP_FIELDS, drop_stale_rows
 from services.workers.task_cancellation import cancel_active_indexing_tasks, count_active_indexing_tasks
 
 if TYPE_CHECKING:
@@ -1038,11 +1039,20 @@ class PartitionService:
         rows = await self._vector_store.query_chunks_by_filter(
             self._collection,
             {"partition": partition, "file_id": file_id},
-            output_fields=["_id", "page"],
+            output_fields=["_id", "page", *STAMP_FIELDS],
         )
+        # Only the committed version: a replacement's older chunks can outlive it until cleanup runs.
+        rows = await drop_stale_rows(self._document_repo, rows, partition=partition, file_id=file_id)
         if len(rows) > limit:
             rows = rows[:limit]
         return [{k: row[k] for k in ("_id", "page") if k in row} for row in rows]
+
+    async def drop_stale_chunk_rows(self, rows: list[dict], *, partition: str, file_id: str) -> list[dict]:
+        """The rows of one file's chunks that belong to the version the catalog holds.
+
+        For the readers outside this service that list a file's chunks themselves (the MCP tools).
+        """
+        return await drop_stale_rows(self._document_repo, rows, partition=partition, file_id=file_id)
 
     async def list_all_chunks(
         self,
@@ -1074,6 +1084,8 @@ class PartitionService:
             filters,
             output_fields=["*"],
         )
+        # Only the committed version of each file, before the limit so it counts what is shown.
+        rows = await drop_stale_rows(self._document_repo, rows, partition=partition, file_id=file_id)
         if limit is not None and len(rows) > limit:
             rows = rows[:limit]
 

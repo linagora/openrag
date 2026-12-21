@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from core.models.preset import PartitionConfig
@@ -249,11 +251,17 @@ class FakeDocumentRepo:
         files: set[tuple[str, str]] | None = None,
         listing: dict | None = None,
         metadata: dict | None = None,
+        indexed: dict | None = None,
     ):
         self._files = files or set()
         self._listing = listing if listing is not None else {}
         self._metadata = metadata
+        #: ``indexed_at`` of the catalog row by ``(partition, file_id)``, as ``get_indexed_documents`` returns it.
+        self._indexed = indexed or {}
         self.list_calls: list[dict] = []
+
+    async def get_indexed_documents(self, keys) -> dict:
+        return {key: self._indexed[key] for key in keys if key in self._indexed}
 
     async def file_exists_in_partition(self, file_id: str, partition: str) -> bool:
         return (file_id, partition) in self._files
@@ -1154,7 +1162,7 @@ async def test_get_file_chunks_strips_text_keeps_id_and_caps_limit():
     assert all("vector" not in r for r in out)
     assert all("_id" in r for r in out)
     assert all("_openrag_indexing_task_id" not in r for r in out)
-    assert vstore.last_output_fields == ["_id", "page"]
+    assert vstore.last_output_fields == ["_id", "page", "indexed_at", "_openrag_indexing_task_id"]
 
 
 @pytest.mark.asyncio
@@ -1589,3 +1597,74 @@ async def test_get_file_ancestors_success():
     svc = _svc(drepo=FakeDocumentRepo(files={("f", "p")}))
     out = await svc.get_file_ancestors("p", "f")
     assert out[-1]["file_id"] == "f"
+
+
+_OLD = datetime(2026, 12, 1, tzinfo=UTC)
+_COMMITTED = datetime(2026, 12, 2, tzinfo=UTC)
+
+
+def _version_rows(file_id: str, *, stale: int, current: int, legacy: int = 0) -> list[dict]:
+    """Rows of one file: ``stale`` of an older version, ``current`` of the committed one, ``legacy`` unmarked."""
+
+    def row(index: int, stamp: datetime | None) -> dict:
+        marked = {"_openrag_indexing_task_id": "task", "indexed_at": stamp.isoformat()} if stamp else {}
+        return {"_id": f"{file_id}-{index}", "text": "t", "page": index, "partition": "p", "file_id": file_id, **marked}
+
+    rows = [row(i, _OLD) for i in range(stale)]
+    rows += [row(stale + i, _COMMITTED) for i in range(current)]
+    rows += [row(stale + current + i, None) for i in range(legacy)]
+    return rows
+
+
+async def test_get_file_chunks_lists_only_the_committed_version_and_limits_what_is_shown():
+    vstore = FakeVectorStore(rows=_version_rows("f", stale=3, current=3, legacy=1))
+    svc = _svc(drepo=FakeDocumentRepo(files={("f", "p")}, indexed={("p", "f"): _COMMITTED}), vstore=vstore)
+
+    out = await svc.get_file_chunks("p", "f", limit=4)
+
+    # The three older chunks are gone and don't use up the limit; the unmarked (legacy) chunk stays.
+    assert [r["_id"] for r in out] == ["f-3", "f-4", "f-5", "f-6"]
+
+
+async def test_get_file_chunks_keeps_everything_when_no_chunk_is_marked():
+    rows = _version_rows("f", stale=0, current=0, legacy=3)
+    repo = FakeDocumentRepo(files={("f", "p")}, indexed={("p", "f"): _COMMITTED})
+    repo.get_indexed_documents = AsyncMock(side_effect=AssertionError("no marked chunk, no catalog read"))
+    svc = _svc(drepo=repo, vstore=FakeVectorStore(rows=rows))
+
+    assert len(await svc.get_file_chunks("p", "f")) == 3
+
+
+async def test_list_all_chunks_judges_each_file_against_its_own_catalog_version():
+    other = datetime(2026, 11, 1, tzinfo=UTC)
+    rows = _version_rows("a", stale=2, current=1)
+    # File b was committed at another time: chunks of the version a would call committed are stale for b.
+    rows += [{**r, "file_id": "b", "_id": f"b-{i}"} for i, r in enumerate(_version_rows("a", stale=1, current=1))]
+    repo = FakeDocumentRepo(files={("a", "p"), ("b", "p")}, indexed={("p", "a"): _COMMITTED, ("p", "b"): other})
+    svc = _svc(prepo=FakePartitionRepo({"p"}), drepo=repo, vstore=FakeVectorStore(rows=rows))
+
+    out = await svc.list_all_chunks("p", include_embedding=False)
+
+    assert sorted(c["metadata"]["_id"] for c in out) == ["a-2"]
+
+
+async def test_list_all_chunks_limit_counts_only_the_committed_version():
+    vstore = FakeVectorStore(rows=_version_rows("f", stale=4, current=3))
+    svc = _svc(
+        prepo=FakePartitionRepo({"p"}),
+        drepo=FakeDocumentRepo(files={("f", "p")}, indexed={("p", "f"): _COMMITTED}),
+        vstore=vstore,
+    )
+
+    out = await svc.list_all_chunks("p", include_embedding=False, file_id="f", limit=2)
+
+    assert [c["metadata"]["_id"] for c in out] == ["f-4", "f-5"]
+
+
+async def test_drop_stale_chunk_rows_is_what_the_mcp_tools_use():
+    rows = _version_rows("f", stale=2, current=2)
+    svc = _svc(drepo=FakeDocumentRepo(indexed={("p", "f"): _COMMITTED}))
+
+    kept = await svc.drop_stale_chunk_rows(rows, partition="p", file_id="f")
+
+    assert [r["_id"] for r in kept] == ["f-2", "f-3"]
