@@ -24,6 +24,7 @@ store); ``None`` from it is ``502 SOURCE_UNREACHABLE``.
 - :meth:`MockGateway.fail_next_job`: the next job fails with this error.
 - :meth:`MockGateway.inject`: the next calls of one operation are refused.
 - :meth:`MockGateway.forget`: a job past its retention (``404``, ``410``).
+- :attr:`MockGateway.on_poll`: called with the job before a poll is answered.
 - :meth:`MockGateway.cancel_externally`: a job cancelled by another hand.
 - :attr:`MockGateway.result_override`: rewrites a result before it is served,
   for a result that breaks a rule; it is served unchecked.
@@ -133,6 +134,7 @@ class MockGateway:
         self.fetch_source = fetch_source
         self.statuses: list[str] = ["running", "succeeded"]
         self.result_override: Callable[[dict[str, Any]], Any] | None = None
+        self.on_poll: Callable[[MockJob], None] | None = None
         self.jobs: dict[str, MockJob] = {}
         #: Every ``POST /v1/jobs`` that created a job or answered one, by idempotency key.
         self.submissions: list[str] = []
@@ -255,6 +257,8 @@ class MockGateway:
     async def _status(self, request: Request) -> Response:
         if refused := self._refusal(request, "status"):
             return refused
+        if self.on_poll is not None and (polled := self.jobs.get(request.path_params["job_id"])) is not None:
+            self.on_poll(polled)
         job = self._known(request)
         if job is None:
             return self._error(404, "NOT_FOUND", "No such job.")
