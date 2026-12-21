@@ -383,7 +383,9 @@ The commands use the variables of
 (`NS`, `RELEASE`, `FULLNAME`, `VALUES`, `PG_POD`, `DB`), with
 `CHART_VERSION` set to this release's chart version. To upgrade:
 
-1. Stop every API replica of the previous release, and keep the new one from
+1. Stop traffic and wait until no indexing task is active, as in
+   [where uploaded files are stored](#openrag-unreleased-where-uploaded-files-are-stored).
+   Then stop every API replica of the previous release, and keep the new one from
    starting:
    - **Docker Compose:** `$DC stop $SVC`. `up -d` alone would replace the container
      with no gap to empty the table in.
@@ -495,7 +497,9 @@ any database downgrade runs while nothing serves:
    outside the OpenRAG pod or container (`ray.enabled: true`, or `RAY_ADDRESS`),
    this release's workers outlive its API, and one still indexing would write to
    the rows the downgrade rewrites. Then stop every replica of this release: on Docker
-   Compose, `$DC stop $SVC`; on Kubernetes, the `kubectl scale` and
+   Compose, `$DC stop $SVC`, and with the indexing queue's worker (profile `queue`)
+   `$DC --profile queue stop $SVC indexing-worker-cpu`, since it writes to tables the
+   downgrade drops; on Kubernetes, the `kubectl scale` and
    `kubectl wait` of step 1, without its `helm upgrade`; under Ray Serve, delete
    the application as in step 1. On an external Ray cluster, retire this
    release's indexer generation too, as described in
@@ -517,9 +521,7 @@ any database downgrade runs while nothing serves:
    [where uploaded files are stored](#openrag-unreleased-where-uploaded-files-are-stored)
    among them. Run it only once this release is stopped: downgraded while it still
    serves, its code would write `object_key` to rows again, and a pod that
-   restarts with `runMigrationsInApp` would upgrade the database again. The
-   Alembic command only targets `partitions_for_collection_<VDB_COLLECTION_NAME>`:
-   with `POSTGRES_DATABASE` set to another database, it doesn't reach yours.
+   restarts with `runMigrationsInApp` would upgrade the database again.
    - **Docker Compose**, from the checkout of this release:
 
      ```bash
@@ -558,7 +560,10 @@ any database downgrade runs while nothing serves:
      Job left from an earlier attempt makes `kubectl create` fail, and the loop
      would then report that one.
 3. Empty the table, as in step 2.
-4. Start the previous release: on Docker Compose, `$DC up -d` from its checkout;
+4. Start the previous release: on Docker Compose, first remove this release's
+   queue worker if you ran it, `$DC --profile queue rm -sf indexing-worker-cpu` from
+   this release's checkout (the previous release has none, so its `up` leaves it
+   running), then `$DC up -d` from the previous release's checkout;
    on Kubernetes, the `helm upgrade` commands of steps 1 and 3 with the previous
    chart's `--version` and the values you deployed it with, recreating the Ray
    pods between them as in step 1. Not `helm rollback`, which brings the previous
