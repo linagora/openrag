@@ -132,6 +132,7 @@ def test_a_local_engine_reports_its_backend_s_slots():
             marker_max_tasks_per_child=20,
             marker_pdftext_workers=1,
             marker_max_page_megapixels=16.0,
+            marker_max_image_mb_per_document=512,
         ),
         verbose=SimpleNamespace(format="text"),
     )

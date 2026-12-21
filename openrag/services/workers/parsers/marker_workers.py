@@ -430,7 +430,10 @@ class MarkerPool:
         return await self.convert_pdf(file_path)
 
     async def convert_pdf(self, file_path: PooledFile | str, *, extract_images: bool = True):
-        """Convert a PDF: ``(markdown, {key: PNG bytes})``, in page order.
+        """Convert a PDF: ``(markdown, {key: PNG bytes}, images dropped)``, in page order.
+
+        The images past ``MARKER_MAX_IMAGE_MB_PER_DOCUMENT`` are dropped, with
+        their refs (``ImageBudget``).
 
         ``extract_images`` False skips Marker's image extraction for a file whose
         images nothing will caption (#1533).
@@ -448,12 +451,14 @@ class MarkerPool:
         if page_count < total_pages:
             self.logger.warning(f"PDF has {total_pages} pages; processing only the first {page_count} (max page cap)")
         chunks = pdf_runtime.plan_chunks(total_pages, chunk_size)
+        budget = marker_runtime.ImageBudget(self.config.loader.marker_max_image_mb_per_document, Path(file_path).name)
 
         if len(chunks) == 1:
             page_range, label = chunks[0]
-            return await self._process_chunk(
+            chunk = await self._process_chunk(
                 file_path, page_range=page_range, label=label, extract_images=extract_images, owner=owner
             )
+            return budget.join([budget.admit(chunk)])
 
         self.logger.info(
             f"Splitting {page_count}-page PDF into {len(chunks)} chunks of ~{chunk_size} pages for parallel processing"
@@ -461,7 +466,7 @@ class MarkerPool:
 
         tasks = [
             asyncio.create_task(
-                self._process_chunk(file_path, page_range, label, extract_images=extract_images, owner=owner)
+                self._admitted_chunk(budget, file_path, page_range, label, extract_images=extract_images, owner=owner)
             )
             for page_range, label in chunks
         ]
@@ -473,7 +478,21 @@ class MarkerPool:
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
 
-        return marker_runtime.join_chunks(results)
+        return budget.join(results)
+
+    async def _admitted_chunk(
+        self,
+        budget: marker_runtime.ImageBudget,
+        file_path: PooledFile | str,
+        page_range: list[int] | None,
+        label: str,
+        *,
+        extract_images: bool,
+        owner: Hashable,
+    ) -> tuple[str, dict]:
+        """A chunk through the document's image budget as soon as it completes (#1533)."""
+        chunk = await self._process_chunk(file_path, page_range, label, extract_images=extract_images, owner=owner)
+        return budget.admit(chunk)
 
 
 _MARKER_KEY_PAGE_RE = re.compile(r"_page_(\d+)_")
@@ -519,7 +538,7 @@ class RayMarkerConversion:
 
         return get_or_create_actor(pool_actor_name("MarkerPool"), MarkerPool, lifetime="detached")
 
-    async def convert(self, file_path: PooledFile | str, *, extract_images: bool = True) -> tuple[str, dict]:
+    async def convert(self, file_path: PooledFile | str, *, extract_images: bool = True) -> tuple[str, dict, int]:
         # Stored: Ray's actor method holds its handle weakly. The pool's name
         # carries its version (``pool_actor_name``), so a pool of an earlier
         # release, without ``convert_pdf``, is never reached.
@@ -584,19 +603,28 @@ class MarkerLoader(BasePooledParser):
 
         report_parser_substage("parse.convert", "Converting PDF with Marker")
         async with document.as_temporary_file() as path:
-            markdown, images = await self._dispatch(document.pooled_file(path), extract_images=document.extract_images)
+            markdown, images, dropped = await self._dispatch(
+                document.pooled_file(path), extract_images=document.extract_images
+            )
 
         # Splitting the markdown of a long PDF runs off the loop, which also
         # renews the leases of every other file on this worker.
         pages, image_blocks = await asyncio.to_thread(self._postprocess, markdown, images)
         text_blocks = [TextBlock(text=text, page_number=page) for page, text in pages]
 
+        degraded_stages = {}
+        if dropped:
+            limit_mb = self.config.loader.marker_max_image_mb_per_document
+            degraded_stages["caption"] = (
+                f"{dropped} image(s) not captioned: over MARKER_MAX_IMAGE_MB_PER_DOCUMENT={limit_mb} MiB"
+            )
         return ProcessedDocument(
             document_id=document.id,
             text_blocks=text_blocks,
             images=image_blocks,
             metadata=dict(document.metadata),
             page_count=pages[-1][0] if pages else 0,
+            degraded_stages=degraded_stages,
         )
 
     # ----- helpers -----
@@ -623,15 +651,15 @@ class MarkerLoader(BasePooledParser):
             )
         return "Marker ran out of memory parsing this PDF."
 
-    async def _dispatch(self, file_path: PooledFile | str, *, extract_images: bool = True) -> tuple[str, dict]:
+    async def _dispatch(self, file_path: PooledFile | str, *, extract_images: bool = True) -> tuple[str, dict, int]:
         start = time.time()
         try:
-            markdown, images = await self._convert_pdf(file_path, extract_images=extract_images)
+            markdown, images, dropped = await self._convert_pdf(file_path, extract_images=extract_images)
             if not markdown:
                 raise RuntimeError("Marker returned no Markdown for this PDF.")
             duration = time.time() - start
             logger.info(f"Processed {file_path} in {duration:.2f}s")
-            return markdown, images or {}
+            return markdown, images or {}, dropped
         except InvalidDocumentError:
             # The file's outcome, not an error of the parser: the task's failure
             # report logs it, without a traceback.
