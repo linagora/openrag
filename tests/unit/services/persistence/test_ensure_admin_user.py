@@ -16,8 +16,9 @@ class _AsyncContext:
 
 
 class _FakeConn:
-    def __init__(self, existing: dict | None):
+    def __init__(self, existing: dict | None, retired: set[str] = frozenset()):
         self.existing = existing
+        self.retired = set(retired)
         self.executed: list[tuple[str, tuple]] = []
 
     def transaction(self):
@@ -27,6 +28,10 @@ class _FakeConn:
         if "SELECT id, token FROM users WHERE id = 1" in query:
             return self.existing
         return None
+
+    async def fetchval(self, query: str, *params):
+        assert "retired_admin_tokens" in query
+        return params[0] in self.retired
 
     async def fetch(self, query: str, *params):
         self.executed.append((query, params))
@@ -38,8 +43,8 @@ class _FakeConn:
 
 
 class _FakePool:
-    def __init__(self, existing: dict | None):
-        self.conn = _FakeConn(existing)
+    def __init__(self, existing: dict | None, retired: set[str] = frozenset()):
+        self.conn = _FakeConn(existing, retired)
 
     def acquire(self):
         return _AsyncContext(self.conn)
@@ -87,3 +92,33 @@ async def test_restart_with_auth_token_syncs_db_to_env():
     # admin's write would hit the unique index (#1153).
     clear, sync = (i for i, (query, _) in enumerate(pool.conn.executed) if "token" in query and "UPDATE" in query)
     assert "managed_by_config" in pool.conn.executed[clear][0] and clear < sync
+    # The token it replaces is retired, so no later startup writes it back.
+    assert any(
+        "INSERT INTO retired_admin_tokens" in query and params == (_hash_token("or-old"),)
+        for query, params in pool.conn.executed
+    )
+
+
+@pytest.mark.asyncio
+async def test_restart_with_a_retired_auth_token_keeps_the_stored_token():
+    """A process still holding the previous AUTH_TOKEN (an old pod in a rolling
+    update) starts after the rotation: the new token stays."""
+    from services.persistence.user_repo import PgUserRepository
+
+    pool = _FakePool(existing={"id": 1, "token": _hash_token("or-new")}, retired={_hash_token("or-old")})
+    repo = PgUserRepository(pool_getter=lambda: pool)
+
+    assert await repo.ensure_admin_user("or-old") == ""
+    assert any("UPDATE users SET is_admin = TRUE WHERE id = 1" in query for query, _ in pool.conn.executed)
+    assert not any("token =" in query or "retired_admin_tokens" in query for query, _ in pool.conn.executed)
+
+
+@pytest.mark.asyncio
+async def test_restart_with_the_stored_auth_token_retires_nothing():
+    from services.persistence.user_repo import PgUserRepository
+
+    pool = _FakePool(existing={"id": 1, "token": _hash_token("or-same")})
+    repo = PgUserRepository(pool_getter=lambda: pool)
+
+    assert await repo.ensure_admin_user("or-same") == "or-same"
+    assert not any("INSERT INTO retired_admin_tokens" in query for query, _ in pool.conn.executed)

@@ -29,6 +29,10 @@ When `AUTH_TOKEN` is set:
    - `display_name`: `"Admin"`
    - `is_admin`: `True`
    - `token`: SHA-256 hash of the `AUTH_TOKEN` value
+3. If it exists, it writes the hash of `AUTH_TOKEN` as the admin's token, unless that value
+   is one the admin token had before and a newer `AUTH_TOKEN` replaced: a process still
+   holding a rotated-away value (an old pod during a rolling update) keeps the new token and
+   logs a warning. To rotate, pick a value never used before.
 
 This admin user serves as the global entry point for bootstrapping the system.
 

@@ -578,6 +578,41 @@ class TestAdminToken:
         assert outcome == {"svc-a": "skipped"}
         assert (await _auth_service(postgres_store).get_user_by_token_for_request(TOKEN_A))["id"] == 1
 
+    async def test_a_process_with_the_previous_auth_token_does_not_undo_a_rotation(
+        self, postgres_store: PostgresStore, logs
+    ):
+        """A rolling update: a pod with the new value starts, then one still holding
+        the old value starts later. The new token stays the admin's."""
+        repo = postgres_store.user_repo
+        auth = _auth_service(postgres_store)
+
+        assert await repo.ensure_admin_user(TOKEN_A) == TOKEN_A
+        assert await repo.ensure_admin_user(ADMIN_TOKEN) == ""
+
+        assert (await auth.get_user_by_token_for_request(TOKEN_A))["id"] == 1
+        assert await auth.get_user_by_token_for_request(ADMIN_TOKEN) is None
+        assert any("an admin token a newer one replaced" in line for line in logs)
+        assert not any(ADMIN_TOKEN in line or _hash_token(ADMIN_TOKEN) in line for line in logs)
+
+        # A value never used before still rotates it, and restarting with the
+        # current value changes nothing.
+        assert await repo.ensure_admin_user(TOKEN_B) == TOKEN_B
+        assert await repo.ensure_admin_user(TOKEN_B) == TOKEN_B
+        assert await repo.ensure_admin_user(TOKEN_A) == ""
+        assert (await auth.get_user_by_token_for_request(TOKEN_B))["id"] == 1
+
+    async def test_auth_token_still_overrides_a_regenerated_admin_token(self, postgres_store: PostgresStore):
+        """regenerate_token does not retire the token it replaces: the operator's
+        AUTH_TOKEN is written back at the next startup, as before."""
+        repo = postgres_store.user_repo
+        regenerated = (await repo.regenerate_user_token(1))["token"]
+
+        assert await repo.ensure_admin_user(ADMIN_TOKEN) == ADMIN_TOKEN
+
+        auth = _auth_service(postgres_store)
+        assert (await auth.get_user_by_token_for_request(ADMIN_TOKEN))["id"] == 1
+        assert await auth.get_user_by_token_for_request(regenerated) is None
+
     async def test_an_unmanaged_account_is_never_cleared(self, postgres_store: PostgresStore):
         repo = postgres_store.user_repo
         other = await repo.create_user(User(display_name="Bob"))

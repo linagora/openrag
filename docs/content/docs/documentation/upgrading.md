@@ -13,6 +13,19 @@ The commands are written for bash. In zsh, run `setopt interactive_comments sh_w
 first. Without it, zsh does not treat `#` as the start of a comment and does not
 split `$DC` into `docker compose`, so the commands below fail.
 
+## OpenRAG UNRELEASED: a previous `AUTH_TOKEN` no longer comes back
+
+The admin token (account 1) no longer goes back to an earlier value. Once a process has
+started with a new `AUTH_TOKEN` and written it, a process that starts later with an
+earlier value leaves the new token in place and logs a warning, where it used to write its
+own value back. This is what happened during a rolling update, or in an old Ray pod, after a
+rotation: clients using the new token were refused.
+
+The values recorded are those replaced from this release on. To rotate, pick a value never
+used before: setting `AUTH_TOKEN` back to a previous one, to undo a rotation for instance, is
+now ignored. `AUTH_TOKEN` still overrides a token regenerated through
+`POST /users/1/regenerate_token` at the next start, as before.
+
 ## OpenRAG UNRELEASED: a replace keeps the file's metadata
 
 Replacing a file (`PUT /indexer/partition/{partition}/file/{file_id}`) now keeps the

@@ -708,6 +708,19 @@ Index(
 )
 
 
+# The hash of each admin token (``users.id = 1``) that a startup replaced with
+# a new ``AUTH_TOKEN``. A process that starts later with one of these values
+# still holds a rotated-away secret (an old pod in a rolling update), so it
+# leaves the stored token alone instead of putting the old one back. See
+# ``PgUserRepository.ensure_admin_user``.
+retired_admin_tokens = Table(
+    "retired_admin_tokens",
+    metadata,
+    Column("token_hash", String(64), primary_key=True),
+    Column("retired_at", DateTime(timezone=True), server_default=text("now()"), nullable=False),
+)
+
+
 # One row per file slot a quota-capped upload holds before its file exists
 # (#664). Admission bumps ``users.file_count`` and inserts the row in one
 # transaction; the catalog insert deletes it instead of bumping the count, and

@@ -578,11 +578,11 @@ What restarts the pods after a credential in the env Secret changes (`AUTH_TOKEN
 
 Until it restarts, a pod keeps the value it started with: Prometheus scrapes fail with 403
 after a `METRICS_TOKEN` change. `AUTH_TOKEN` is different: the admin token is stored in the
-database, and each OpenRAG process that initializes with an `AUTH_TOKEN` writes its own value
-there. The old token works until a process starts with the new value. During a rolling
-update, or while old Ray pods still serve the API, a process that starts with the old value
-puts the old token back. Once no old pod is left, check that the old token is refused; if it
-still works, restart the API once more.
+database, and the first OpenRAG process that initializes with the new value writes it there.
+The old token works until then and is refused afterwards. A process that starts later with
+the old value, during a rolling update or in an old Ray pod, leaves the new token in place
+and logs a warning. So does any value the admin token had before: to rotate, pick a value
+never used before.
 
 With `ray.enabled: true`, also delete the Ray pods after any rotation, whichever provider
 you use. KubeRay never replaces a running Ray pod when the cluster's spec changes, so the
