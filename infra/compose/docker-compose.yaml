@@ -191,10 +191,10 @@ services:
   # The indexing queue's CPU worker: claims the `cpu` lane's jobs
   # from Postgres and runs them without Ray. Off until the queue is the default
   # indexing backend. Start it next to the API with
-  # `docker compose --profile "" --profile queue up -d` (GPU) or
-  # `--profile cpu --profile queue` (CPU): `--profile queue` alone leaves the
-  # API out. It refuses to start without FILE_FENCES=postgres and
-  # INDEXING_SECRETS_KEY in the env file.
+  # `docker compose --profile cpu --profile queue up -d` (CPU host) or
+  # `--profile "" --profile queue --profile queue-gpu` (GPU host, with the GPU
+  # worker below): `--profile queue` alone leaves the API out. It refuses to
+  # start without FILE_FENCES=postgres and INDEXING_SECRETS_KEY in the env file.
   indexing-worker-cpu:
     <<: *openrag_template
     command: ["uv", "run", "--no-dev", "-m", "di.indexing_worker", "--lane", "cpu", "--shutdown-grace", "25"]
@@ -229,11 +229,14 @@ services:
   # lanes' jobs, both in one service for a host with one GPU. It loads Marker's
   # and Docling's models before its first claim and runs as many jobs of each
   # lane as that engine has slots (MARKER_MAX_PROCESSES,
-  # DOCLING_MAX_TASKS_PER_WORKER); a lane's PDF never waits behind this pod's
-  # own queue. A host with a GPU per parser runs one service per lane instead
+  # DOCLING_MAX_TASKS_PER_WORKER), so it claims no more of a lane's jobs than
+  # its engine can start; the chunks of those jobs still share the slots. Both
+  # engines load at start: a host that uses only one parser runs it with that
+  # lane alone. A host with a GPU per parser runs one service per lane instead
   # (`--lane gpu-marker`, `--lane gpu-docling`). Off until the queue is the
-  # default backend, like the CPU worker, and under the same profile; a model
-  # that can't load exits with an error, and Compose restarts it.
+  # default backend, like the CPU worker, and under its own `queue-gpu`
+  # profile, so a CPU host's `--profile cpu --profile queue` leaves it out; a
+  # model that can't load exits with an error, and Compose restarts it.
   indexing-worker-gpu:
     <<: *openrag_template
     command:
@@ -268,7 +271,7 @@ services:
     stop_grace_period: 300s
     restart: on-failure
     profiles:
-      - "queue"
+      - "queue-gpu"
     depends_on:
       rdb:
         condition: service_started

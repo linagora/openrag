@@ -17,20 +17,51 @@ def _services() -> dict:
 WORKERS = ["indexing-worker-cpu", "indexing-worker-gpu"]
 
 
+QUEUE_PROFILES = {"queue", "queue-gpu"}
+
+
+def _selected(profiles: set[str]) -> set[str]:
+    """The services ``docker compose --profile ...`` starts: those with no profile, or with one of ``profiles``."""
+    return {
+        name
+        for name, service in _services().items()
+        if not service.get("profiles") or set(service["profiles"]) & profiles
+    }
+
+
+def _uses_a_gpu(service: dict) -> bool:
+    devices = ((service.get("deploy") or {}).get("resources") or {}).get("reservations", {}).get("devices") or []
+    return service.get("runtime") == "nvidia" or any("gpu" in device.get("capabilities", []) for device in devices)
+
+
 @pytest.mark.parametrize(
-    ("name", "lanes"),
+    ("name", "profiles", "lanes"),
     [
-        ("indexing-worker-cpu", ["--lane", "cpu"]),
-        ("indexing-worker-gpu", ["--lane", "gpu-marker", "--lane", "gpu-docling"]),
+        ("indexing-worker-cpu", ["queue"], ["--lane", "cpu"]),
+        ("indexing-worker-gpu", ["queue-gpu"], ["--lane", "gpu-marker", "--lane", "gpu-docling"]),
     ],
 )
-def test_the_worker_runs_only_under_the_queue_profile(name, lanes) -> None:
+def test_the_worker_runs_only_under_its_queue_profile(name, profiles, lanes) -> None:
     worker = _services()[name]
 
-    assert worker["profiles"] == ["queue"]
+    assert worker["profiles"] == profiles
     assert worker["restart"] == "on-failure"
     assert worker["command"][:5] == ["uv", "run", "--no-dev", "-m", "di.indexing_worker"]
     assert worker["command"][5 : 5 + len(lanes)] == lanes
+
+
+def test_the_cpu_command_starts_nothing_that_needs_a_gpu() -> None:
+    """The CPU worker's documented command, ``--profile cpu --profile queue``, must not start the GPU worker."""
+    selected = _selected({"cpu", "queue"})
+
+    assert "indexing-worker-cpu" in selected
+    assert [name for name in sorted(selected) if _uses_a_gpu(_services()[name])] == []
+
+
+def test_the_gpu_command_starts_both_workers() -> None:
+    selected = _selected({"", "queue", "queue-gpu"})
+
+    assert {"openrag", "indexing-worker-cpu", "indexing-worker-gpu"} <= selected
 
 
 def test_the_gpu_worker_gets_the_gpu_and_keeps_the_api_s_settings() -> None:
@@ -118,7 +149,7 @@ def test_every_queue_worker_is_in_the_s3_and_logging_overlays() -> None:
     """Ahmath on #1614: a worker the S3 overlay leaves on the filesystem can't read an upload the API stored in the
     bucket, and one the logging overlay leaves out logs plain text Alloy doesn't ship. Every queue worker service
     gets the API's store, JSON logs, and Alloy's keep rule."""
-    workers = {name for name, service in _services().items() if "queue" in (service.get("profiles") or [])}
+    workers = {name for name, service in _services().items() if QUEUE_PROFILES & set(service.get("profiles") or [])}
     s3 = yaml.safe_load((COMPOSE_DIR / "s3.docker-compose.yaml").read_text(encoding="utf-8"))["services"]
     logging = yaml.safe_load((COMPOSE_DIR / "logging.docker-compose.yaml").read_text(encoding="utf-8"))["services"]
     alloy = (COMPOSE_DIR / "alloy" / "config.alloy").read_text(encoding="utf-8")

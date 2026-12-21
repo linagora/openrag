@@ -279,8 +279,9 @@ class QueueWorker:
     """Claims the jobs of ``lanes`` and runs up to each lane's concurrency of them at once.
 
     A lane in ``lane_concurrency`` runs up to that many jobs (a GPU lane: its
-    engine's slots, so a claimed job never waits behind its own pod while
-    another pod is idle); every other lane up to ``concurrency``.
+    engine's slots, so the pod claims no more jobs than its engine can start
+    while another pod is idle; the chunks of those jobs still share the
+    slots); every other lane up to ``concurrency``.
     """
 
     def __init__(
