@@ -170,9 +170,13 @@ def test_audio_client_receives_live_stt_endpoint_resolver(monkeypatch: pytest.Mo
     assert client._transcription_endpoint_resolver is resolver
 
 
-@pytest.mark.parametrize(("backend", "detects"), [("ray", True), ("queue", False)])
+@pytest.mark.parametrize(
+    ("backend", "engines", "detects"),
+    [("ray", "ray", True), ("queue", "ray", False), ("ray", "local", False)],
+    ids=["ray api", "queue api", "queue worker with a ray environment"],
+)
 def test_the_whisper_language_detector_runs_only_on_ray(
-    monkeypatch: pytest.MonkeyPatch, backend: str, detects: bool
+    monkeypatch: pytest.MonkeyPatch, backend: str, engines: str, detects: bool
 ) -> None:
     """It is a Ray actor: without Ray the speech-to-text endpoint's language, or its own detection, applies."""
     import services.workers.parsers.parser_dispatcher as dispatcher
@@ -180,7 +184,8 @@ def test_the_whisper_language_detector_runs_only_on_ray(
     monkeypatch.setattr(dispatcher, "_create", lambda _module, _name, **kwargs: kwargs["client"])
 
     client = ParserDispatcher(
-        _config(audio="OpenAIAudioLoader", whisper_lang_detector=True, indexing_backend=backend)
+        _config(audio="OpenAIAudioLoader", whisper_lang_detector=True, indexing_backend=backend),
+        pdf_engines=engines,
     )._build_audio_client()
 
     assert (client._language_detector is not None) is detects

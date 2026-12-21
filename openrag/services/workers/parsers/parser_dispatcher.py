@@ -260,8 +260,10 @@ class ParserDispatcher(DocumentParser):
         tcfg = self._config.loader.transcriber
         language_detector = None
         # The detector is a Ray actor. Without Ray, the language is the one set
-        # on the speech-to-text endpoint, or the endpoint detects it.
-        if tcfg.use_whisper_lang_detector and uses_ray(self._config):
+        # on the speech-to-text endpoint, or the endpoint detects it. A queue
+        # worker builds its parsers with local engines: it has no Ray, whatever
+        # INDEXING_BACKEND its environment says.
+        if tcfg.use_whisper_lang_detector and uses_ray(self._config) and self._pdf_engines == "ray":
             from services.workers.parsers.whisper_workers import detect_language_via_actor
 
             async def language_detector(path):  # noqa: E731 - small adapter to the (path) -> str|None contract
