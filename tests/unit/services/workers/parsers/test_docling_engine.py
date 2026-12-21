@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import itertools
 import multiprocessing
+import os
 import pickle
+import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -244,7 +246,7 @@ class _Pipelines:
 def test_a_child_ties_itself_to_its_parent_then_loads_the_models_then_takes_its_ceiling(monkeypatch, tmp_path):
     order: list[str] = []
     converter = _Pipelines(order)
-    monkeypatch.setattr(docling_runtime, "_MODELS_LOCK", tmp_path / "models.lock")
+    monkeypatch.setenv("EASYOCR_MODULE_PATH", str(tmp_path))
     monkeypatch.setattr(docling_runtime, "tie_to_parent", lambda pid: order.append(f"tie {pid}"))
     monkeypatch.setattr(
         docling_runtime,
@@ -269,13 +271,13 @@ def test_a_child_ties_itself_to_its_parent_then_loads_the_models_then_takes_its_
 
 
 def _load_in_a_child(record: Path) -> None:
-    docling_runtime._load_models(_Pipelines(record=record, seconds=0.5))
+    docling_runtime.load_models(_Pipelines(record=record, seconds=0.5))
 
 
 def test_children_starting_together_load_their_models_one_at_a_time(monkeypatch, tmp_path):
     """Two children downloading EasyOCR's models at once write the same file:
     one read it half-written on the L4 (BadZipFile)."""
-    monkeypatch.setattr(docling_runtime, "_MODELS_LOCK", tmp_path / "models.lock")
+    monkeypatch.setenv("EASYOCR_MODULE_PATH", str(tmp_path))
     record = tmp_path / "loads"
     context = multiprocessing.get_context("fork")
     children = [context.Process(target=_load_in_a_child, args=(record,)) for _ in range(3)]
@@ -285,10 +287,115 @@ def test_children_starting_together_load_their_models_one_at_a_time(monkeypatch,
         child.join(timeout=30)
     assert [child.exitcode for child in children] == [0, 0, 0]
 
+    _assert_one_at_a_time(record, 3)
+
+
+def _assert_one_at_a_time(record: Path, count: int) -> None:
     loads = sorted(tuple(map(float, line.split())) for line in record.read_text().splitlines())
-    assert len(loads) == 3
+    assert len(loads) == count
     for (_, first_end), (second_start, _) in itertools.pairwise(loads):
         assert second_start >= first_end
+
+
+def _load_in_a_container(record: Path, own_tmp: Path) -> None:
+    # Each container has a /tmp of its own; only the model volume is shared.
+    tempfile.tempdir = str(own_tmp)
+    docling_runtime.load_models(_Pipelines(record=record, seconds=0.5))
+
+
+def test_containers_sharing_the_model_volume_load_their_models_one_at_a_time(monkeypatch, tmp_path):
+    """EasyOCR's models are in the mounted volume (#1611): the containers mounting it take turns too."""
+    volume = tmp_path / "model_weights" / "easyocr"
+    monkeypatch.setenv("EASYOCR_MODULE_PATH", str(volume))
+    _load_in_containers(tmp_path, 3)
+
+
+def test_the_models_lock_sits_beside_easyocr_s_models(monkeypatch, tmp_path):
+    volume = tmp_path / "model_weights" / "easyocr"
+    monkeypatch.setenv("EASYOCR_MODULE_PATH", str(volume))
+
+    lock = docling_runtime._models_lock()
+
+    # Created on first use: on a fresh volume the directory doesn't exist yet.
+    assert lock == volume / ".openrag-docling-models.lock"
+    assert volume.is_dir()
+
+
+def test_without_an_easyocr_directory_the_models_lock_is_in_the_temporary_directory(monkeypatch):
+    monkeypatch.delenv("EASYOCR_MODULE_PATH", raising=False)
+
+    assert docling_runtime._models_lock() == Path(tempfile.gettempdir()) / "openrag-docling-models.lock"
+
+
+_AS_ROOT = pytest.mark.skipif(os.geteuid() == 0, reason="root opens a file whatever its mode")
+
+
+@_AS_ROOT
+def test_a_models_lock_this_user_cant_write_still_makes_them_take_turns(monkeypatch, tmp_path):
+    """Another user created it, or the volume is read-only: ``flock`` needs no write access."""
+    volume = tmp_path / "easyocr"
+    volume.mkdir()
+    lock = volume / ".openrag-docling-models.lock"
+    lock.touch()
+    lock.chmod(0o444)
+    monkeypatch.setenv("EASYOCR_MODULE_PATH", str(volume))
+    _load_in_containers(tmp_path, 3)
+
+
+def _load_in_containers(tmp_path: Path, count: int) -> None:
+    """*count* processes with a temporary directory each, as containers have, loading at once."""
+    record = tmp_path / "loads"
+    context = multiprocessing.get_context("fork")
+    children = []
+    for index in range(count):
+        own_tmp = tmp_path / f"tmp-{index}"
+        own_tmp.mkdir()
+        children.append(context.Process(target=_load_in_a_container, args=(record, own_tmp)))
+    for child in children:
+        child.start()
+    for child in children:
+        child.join(timeout=30)
+    assert [child.exitcode for child in children] == [0] * count
+    _assert_one_at_a_time(record, count)
+
+
+@_AS_ROOT
+def test_a_models_directory_that_cant_be_created_leaves_the_lock_in_the_temporary_directory(monkeypatch, tmp_path):
+    read_only = tmp_path / "model_weights"
+    read_only.mkdir()
+    own_tmp = tmp_path / "tmp"
+    own_tmp.mkdir()
+    monkeypatch.setenv("EASYOCR_MODULE_PATH", str(read_only / "easyocr"))
+    monkeypatch.setattr(tempfile, "tempdir", str(own_tmp))
+    order: list[str] = []
+    read_only.chmod(0o555)
+    try:
+        docling_runtime.load_models(_Pipelines(order))
+    finally:
+        read_only.chmod(0o755)
+
+    assert order == ["models pdf"]
+    assert (own_tmp / "openrag-docling-models.lock").exists()
+
+
+@_AS_ROOT
+def test_a_models_directory_that_cant_hold_the_lock_leaves_it_in_the_temporary_directory(monkeypatch, tmp_path):
+    volume = tmp_path / "easyocr"
+    volume.mkdir()
+    own_tmp = tmp_path / "tmp"
+    own_tmp.mkdir()
+    monkeypatch.setenv("EASYOCR_MODULE_PATH", str(volume))
+    monkeypatch.setattr(tempfile, "tempdir", str(own_tmp))
+    order: list[str] = []
+    volume.chmod(0o555)
+    try:
+        docling_runtime.load_models(_Pipelines(order))
+    finally:
+        volume.chmod(0o755)
+
+    assert order == ["models pdf"]
+    assert (own_tmp / "openrag-docling-models.lock").exists()
+    assert not (volume / ".openrag-docling-models.lock").exists()
 
 
 def test_a_chunk_crosses_the_process_boundary_with_its_pictures():
