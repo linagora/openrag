@@ -161,8 +161,14 @@ class DocumentRepository(ABC):
         without indexing again (IDX_03B_SPEC R8).
         """
 
+    async def file_revision(self, file_id: str, partition: str) -> str | None:
+        """Opaque catalog revision for detecting edits during a fenced copy."""
+        return None
+
     @abstractmethod
-    async def get_file_metadata(self, file_id: str, partition: str) -> dict[str, Any] | None:
+    async def get_file_metadata(
+        self, file_id: str, partition: str, *, wait_for_writer: bool = False, wait_for_insert: bool = False
+    ) -> dict[str, Any] | None:
         """Return file metadata with authoritative partition and ISO indexed_at columns."""
         ...
 
@@ -258,6 +264,7 @@ class DocumentRepository(ABC):
         content_sha256: str,
         claim_token: str,
         replace: bool = False,
+        _connection: Any | None = None,
     ) -> str | None:
         """Reserve content and return the conflicting file ID when occupied."""
         ...
@@ -297,6 +304,7 @@ class DocumentRepository(ABC):
         partition: str,
         content_sha256: str,
         claim_token: str,
+        _connection: Any | None = None,
     ) -> None: ...
 
     @abstractmethod

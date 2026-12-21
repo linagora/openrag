@@ -110,6 +110,10 @@ class QueueCallback:
 class JobRepository(ABC):
     """Durable records for indexing tasks."""
 
+    def queue_admission(self, job_id: str) -> AbstractAsyncContextManager[Any]:
+        """Hold one session across the claim, enqueue, and any cleanup."""
+        raise NotImplementedError
+
     @abstractmethod
     async def enqueue(
         self,
@@ -119,6 +123,7 @@ class JobRepository(ABC):
         max_unfinished_per_user: int | None = None,
         replace: bool = False,
         callback_token: str | None = None,
+        _connection: Any | None = None,
     ) -> IndexationJob:
         """Create a job and reserve its quota and fence atomically.
 
@@ -229,6 +234,10 @@ class JobRepository(ABC):
         happened is left to complete.
         """
 
+    async def has_running_file_job(self, partition: str, file_id: str) -> bool:
+        """Whether a queue attempt can still have vector writes in flight."""
+        raise NotImplementedError
+
     @abstractmethod
     async def cancel_file_jobs(
         self,
@@ -237,13 +246,14 @@ class JobRepository(ABC):
         *,
         reason: str = "deleted",
         delete_holder_id: str | None = None,
-    ) -> int:
+    ) -> int | None:
         """Cancel every unfinished queue job of a file, for its delete.
 
         Queued ones end ``CANCELLED`` with ``error_code = reason``, running ones
         get ``cancel_requested``, all in one transaction; with
         ``delete_holder_id`` the delete takes the file's fence over in that
         transaction too, so no job of the file can commit after it.
+        Returns None if the partition was absent.
         Returns how many jobs this call cancelled or asked to stop: ``0``, with
         nothing changed, when the partition doesn't exist, as
         ``cancel_partition_jobs``. With ``delete_holder_id``, raises
@@ -311,7 +321,7 @@ class JobRepository(ABC):
         """Create the record, or advance it. Terminal states never regress."""
 
     @abstractmethod
-    async def get_job(self, job_id: str) -> IndexationJob | None: ...
+    async def get_job(self, job_id: str, *, _connection: Any = None) -> IndexationJob | None: ...
 
     @abstractmethod
     async def count_unsettled_jobs(self, *, created_before: datetime) -> int:

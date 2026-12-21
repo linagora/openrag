@@ -13,6 +13,19 @@ The commands are written for bash. In zsh, run `setopt interactive_comments sh_w
 first. Without it, zsh does not treat `#` as the start of a comment and does not
 split `$DC` into `docker compose`, so the commands below fail.
 
+## OpenRAG UNRELEASED: a replace keeps the file's metadata
+
+Replacing a file (`PUT /indexer/partition/{partition}/file/{file_id}`) now keeps the
+metadata the previous version had: `created_at`, `title`, `relationship_id`,
+`parent_id` and any custom key. Keys the request sends replace those values; until now,
+a key left out was dropped. What described the previous bytes is not kept: the file
+name, size and content hash come from the new file, and `mimetype`, `language` and
+`source_url` only if the request sends them.
+
+A client that relied on a replace to drop a key now keeps it. To change a kept value,
+send the key again in the replace's `metadata`; this includes
+`relationship_id` and `parent_id`, which a replace without them no longer clears.
+
 ## OpenRAG UNRELEASED: Marker memory on large PDFs
 
 Marker no longer extracts the images of a PDF whose partition does not caption
@@ -347,6 +360,48 @@ the bucket was used are still under `DATA_DIR`:
 see [Uploaded files no catalog row uses](/openrag/documentation/catalog_reconciliation/#uploaded-files-no-catalog-row-uses)
 for that case.
 
+## OpenRAG UNRELEASED: OIDC sessions outside UTC
+
+This concerns you only with `AUTH_MODE=oidc`, and only if the API or PostgreSQL does
+not run in UTC. The Compose stack and the chart run both in UTC unless you changed
+it; a managed PostgreSQL may not. To check:
+
+- in the API container, `date +'%Z %z'` prints `UTC +0000`;
+- in the OpenRAG database, as the user OpenRAG connects with, `SHOW timezone;`
+  returns `UTC` or `Etc/UTC`.
+
+If both do, skip this section.
+
+`oidc_sessions` stores its dates without a time zone. The previous release wrote
+them in the API's local time and compared them with the database's. This release
+uses UTC for both. Each release therefore misreads the other's sessions by the
+offset: they end early, or stay valid after their expiry. Never let the two
+releases run side by side, and don't let one inherit the other's sessions. To
+upgrade:
+
+1. Stop every API replica. On Kubernetes, scale the OpenRAG Deployment to zero
+   before `helm upgrade`: without the embedded Ray, the chart replaces the pods one
+   at a time, so both releases would serve together. With `ENABLE_RAY_SERVE=true`,
+   the API runs on the Ray cluster and outlives the OpenRAG pods: stop it there
+   too. If the chart runs that cluster (`ray.enabled: true`), run `helm upgrade`
+   with `--set openrag.replicas=0`, then delete every Ray pod, as in
+   [recreate the Ray pods](#openrag-235-on-kubernetes-recreate-the-ray-pods).
+2. Once no API replica of the previous release runs, empty the table in the OpenRAG
+   database:
+
+   ```sql
+   DELETE FROM oidc_sessions;
+   ```
+
+3. Start this release; on Kubernetes, scale the Deployment back up if it still
+   shows zero replicas. Everyone signs in again. API tokens are not affected.
+
+To roll back, do the same in the other direction: stop every replica of this
+release, empty the table, then start the previous one. This keeps the previous
+release from misreading this release's sessions, but its own problem comes back:
+when the API and PostgreSQL are in different time zones, logins can fail, or a
+session can stay valid after its expiry.
+
 ## OpenRAG 2.3.7: the reranker model revision
 
 On 2026-11-21, `Alibaba-NLP/gte-multilingual-reranker-base`, the default reranker
@@ -557,7 +612,7 @@ account 1, and ends every OIDC session:
 ```sql
 BEGIN;
 UPDATE users SET token = NULL WHERE id <> 1;
-UPDATE oidc_sessions SET revoked_at = now() WHERE revoked_at IS NULL;
+UPDATE oidc_sessions SET revoked_at = now() AT TIME ZONE 'UTC' WHERE revoked_at IS NULL;
 COMMIT;
 ```
 

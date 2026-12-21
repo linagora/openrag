@@ -27,6 +27,8 @@ router = APIRouter()
 Returns system status including:
 
 **Workers:**
+All three values are `null` when the queue has no Ray worker pool. Task counts remain available.
+
 - `total_slots`: Total available worker capacity
 - `pool_size`: Number of worker actors
 - `max_per_actor`: Max concurrent tasks per worker
@@ -74,6 +76,9 @@ Returns list of tasks with:
 - `state`: Current task state
 - `outcome`: Completion result, including `completed_degraded`
 - `details`: Task metadata (file_id, partition, etc.)
+  - For a queued job waiting to retry a dependency, `error_code` is `dependency_unavailable`
+    and `first_failed_at` is the ISO 8601 timestamp of the first failure.
+    Both fields are `null` for other queue jobs and absent for Ray tasks.
 - `created_at`: Date and time when the task was created
 - `duration_ms`: Total task duration in milliseconds
 - `stage_progress`: Compact current stage and history quality, when available
