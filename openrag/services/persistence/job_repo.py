@@ -177,6 +177,11 @@ _UPLOAD_UNREFERENCED = """
 """
 
 
+#: The fewest pool connections a queue worker's vector write guard works with:
+#: one held by each write, and one left for the worker's claims and reports.
+MIN_VECTOR_WRITE_POOL_SIZE = 2
+
+
 @translates_postgres_errors
 class PgJobRepository(JobRepository):
     """Store one row per indexing task, keyed by task id."""
@@ -1887,8 +1892,9 @@ class PgJobRepository(JobRepository):
         # and reclaim while Milvus is slow. Deletion probes the same lock.
         pool = self.pool
         if self._vector_write_slots is None:
-            # Leave a connection for heartbeats even if every slot is writing.
-            if pool.get_max_size() < 2:
+            # Leave a connection for claims and reports even if every slot is
+            # writing. The worker refuses a smaller pool at startup.
+            if pool.get_max_size() < MIN_VECTOR_WRITE_POOL_SIZE:
                 raise ValueError("A queue worker needs at least two PostgreSQL pool connections.")
             self._vector_write_slots = asyncio.Semaphore(pool.get_max_size() - 1)
         async with self._vector_write_slots, pool.acquire() as conn:
