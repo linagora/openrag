@@ -1344,20 +1344,10 @@ class ModelEndpointService:
         bucket: dict[str, Any] | None = getattr(self._config.models, model_type, None)
         if bucket is None:
             return
-        cfg = ModelEndpointConfig(
-            # ``row`` predates the rename (it is the pre-rename read, or the
-            # update applied before it), so ``row.name`` is still ``old_name``.
-            # The registry identity after the rename is ``new_name`` — and it is
-            # what keys the STT limiter/client caches — so name the config for
-            # what the DB now calls it, not for the alias it is also filed under.
-            name=new_name,
-            endpoint=row.endpoint,
-            model_name=row.model_name,
-            batch_size=row.batch_size,
-            timeout=row.timeout,
-            extra=row.extra,
-            vector_field=row.vector_field,
-        )
+        # The registry identity after rename is ``new_name``. Hydrate both
+        # aliases through the same runtime normalization as ordinary registry
+        # loads, while model_copy keeps legacy normalization off the stored row.
+        cfg = _endpoint_config(row.model_copy(update={"name": new_name}))
         bucket[old_name] = cfg
         bucket[new_name] = cfg
 

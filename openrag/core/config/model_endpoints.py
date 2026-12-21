@@ -274,6 +274,29 @@ def normalize_embedder_extra(extra: Mapping[str, Any]) -> dict[str, Any]:
     return normalized
 
 
+def _json_values_equal_type_sensitive(left: Any, right: Any) -> bool:
+    """Compare JSON values recursively without Python's bool/int coercion."""
+    if type(left) is not type(right):
+        return False
+    if type(left) is dict:
+        # JSON object keys are strings; rejecting non-string keys also avoids
+        # Python dict-key equality treating True and 1 as interchangeable.
+        if any(type(key) is not str for key in left) or any(type(key) is not str for key in right):
+            return False
+        return left.keys() == right.keys() and all(
+            _json_values_equal_type_sensitive(left[key], right[key]) for key in left
+        )
+    if type(left) is list:
+        return len(left) == len(right) and all(
+            _json_values_equal_type_sensitive(a, b) for a, b in zip(left, right, strict=True)
+        )
+    if left is None or type(left) in (bool, int, float, str):
+        return left == right
+    # Tuples, sets, custom objects, and other non-JSON Python values cannot
+    # qualify for the unchanged persisted-value exception.
+    return False
+
+
 def validate_embedder_extra_update(extra: Mapping[str, Any], persisted: Mapping[str, Any]) -> None:
     """Validate new batching values while allowing an unchanged legacy value.
 
@@ -290,7 +313,7 @@ def validate_embedder_extra_update(extra: Mapping[str, Any], persisted: Mapping[
             continue
         if type(value) is int and value > 0:
             continue
-        if key in persisted and type(value) is type(persisted[key]) and value == persisted[key]:
+        if key in persisted and _json_values_equal_type_sensitive(value, persisted[key]):
             continue
         raise ValueError(f"extra.{key} must be a positive integer")
 

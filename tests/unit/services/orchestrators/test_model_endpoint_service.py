@@ -1512,6 +1512,37 @@ async def test_load_all_normalizes_only_legacy_embedder_batching_values(setting,
     assert stored_value is value or stored_value == value
 
 
+@pytest.mark.parametrize(
+    ("persisted_value", "incoming_value", "same"),
+    [
+        (
+            {"outer": [{"inner": {"enabled": False}}]},
+            {"outer": [{"inner": {"enabled": False}}]},
+            True,
+        ),
+        ({"first": 1, "second": 2}, {"second": 2, "first": 1}, True),
+        ({"x": False}, {"x": 0}, False),
+        ({"x": 0}, {"x": False}, False),
+        ([{"enabled": False}], [{"enabled": 0}], False),
+        ({"outer": [{"count": 2}]}, {"outer": [{"count": 2.0}]}, False),
+        ({"outer": [{"x": 1}]}, {"outer": {"x": [1]}}, False),
+        ({"outer": {"left": 1}}, {"outer": {"right": 1}}, False),
+        ([1, 2, 3], [1, 3, 2], False),
+        ({"nullable": None}, {"nullable": None}, True),
+    ],
+)
+def test_update_validator_compares_malformed_json_recursively_and_by_type(persisted_value, incoming_value, same):
+    from core.config.model_endpoints import validate_embedder_extra_update
+
+    persisted = {"batch_size": persisted_value}
+    incoming = {"batch_size": incoming_value}
+    if same:
+        validate_embedder_extra_update(incoming, persisted)
+    else:
+        with pytest.raises(ValueError, match="extra.batch_size"):
+            validate_embedder_extra_update(incoming, persisted)
+
+
 @pytest.mark.asyncio
 async def test_legacy_integer_float_embed_concurrency_limits_parallel_batches():
     """Legacy 2.0 hydrates as int 2 and bounds real batched embed calls."""
@@ -1892,6 +1923,50 @@ async def test_update_model_endpoint_rename_keeps_both_names_resolvable_after_fa
 
     assert svc._config.models.llm.get("old-name").endpoint == "http://old:8000/v1"
     assert svc._config.models.llm.get("new-name").endpoint == "http://old:8000/v1"
+
+
+@pytest.mark.parametrize(
+    ("setting", "legacy_value", "effective_value"),
+    [
+        ("embed_concurrency", 0, 1),
+        ("embed_concurrency", -1, 1),
+        ("batch_size", 0, 1),
+    ],
+)
+@pytest.mark.asyncio
+async def test_rename_aliases_keep_legacy_embedder_normalization_after_reload_failure(
+    monkeypatch, setting, legacy_value, effective_value
+):
+    """Rename-only aliases must stay usable if the follow-up registry reload fails."""
+    existing = _make_row(name="old-name", extra={setting: legacy_value})
+    repo = _FakeEndpointRepo(rows=[existing])
+    svc = _make_service(repo)
+    await svc.load_all()
+    reload_registry = svc.load_all
+
+    async def fail_reload():
+        raise RuntimeError("registry reload failed")
+
+    monkeypatch.setattr(svc, "load_all", fail_reload)
+    with pytest.raises(RuntimeError, match="registry reload failed"):
+        await svc.update_model_endpoint("old-name", "embedder", new_name="new-name")
+
+    old_alias = svc._config.models.embedder["old-name"]
+    new_alias = svc._config.models.embedder["new-name"]
+    assert old_alias is new_alias
+    assert old_alias.name == "new-name"
+    assert old_alias.extra[setting] == effective_value
+    assert type(old_alias.extra[setting]) is int
+    stored = repo._store[("new-name", "embedder")]
+    assert stored.extra[setting] == legacy_value
+    assert type(stored.extra[setting]) is type(legacy_value)
+
+    # A later successful full reload replaces the temporary aliases with the
+    # database-backed registry and removes the retired name.
+    await reload_registry()
+    assert "old-name" not in svc._config.models.embedder
+    assert svc._config.models.embedder["new-name"].extra[setting] == effective_value
+    assert repo._store[("new-name", "embedder")].extra[setting] == legacy_value
 
 
 @pytest.mark.asyncio
