@@ -944,10 +944,10 @@ function ChatView({
   };
 
   /** Open a chat; picked with the keyboard from out of the chat's reach, focus goes on to its message box. */
-  const selectConversation = (id: string, byKeyboard = false) => {
+  const openConversation = (id: string, compose: boolean) => {
     if (id !== activeId) setAttachments([]);
     setActiveId(id);
-    showChat(byKeyboard && outOfReach);
+    showChat(compose);
   };
 
   const activeSource = useMemo(() => {
@@ -1039,7 +1039,8 @@ function ChatView({
           conversations={conversations}
           activeId={activeId}
           onNew={() => newChat()}
-          onSelect={selectConversation}
+          onSelect={(id, byKeyboard) => openConversation(id, byKeyboard && outOfReach)}
+          onFound={(id) => openConversation(id, true)}
           onDelete={deleteConversation}
         />
 

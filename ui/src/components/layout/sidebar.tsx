@@ -147,8 +147,8 @@ export function AppSidebar({
           </span>
         </Link>
       </SidebarHeader>
-      {/* The height of "New chat": the navigation doesn't move when the chat loads. */}
-      <div ref={topRef} className="min-h-12 shrink-0" />
+      {/* The height of "New chat" and "Search chats": the navigation doesn't move when the chat loads. */}
+      <div ref={topRef} className="min-h-22 shrink-0" />
       <SidebarContent className="px-3 py-3 overflow-x-hidden group-data-[collapsible=icon]:px-1.5">
         <SidebarGroup>
           <SidebarGroupContent>

@@ -377,6 +377,48 @@ export function historyOf(messages: ChatMessage[], llmModel?: string): ChatTurn[
   return turns;
 }
 
+export interface ConversationMatch {
+  conversation: Conversation;
+  /** Text of the first message that matches, cut around the match; null when the title shows it already. */
+  excerpt: { before: string; match: string; after: string } | null;
+}
+
+/** Text shown on each side of a match. */
+const EXCERPT_BEFORE = 30;
+const EXCERPT_AFTER = 100;
+
+/** The conversations whose title or messages contain `search`, in the order given. */
+export function searchConversations(conversations: Conversation[], search: string): ConversationMatch[] {
+  const words = search.trim().split(/\s+/);
+  if (!words[0]) return [];
+  // A space in the search matches any run of spaces or line breaks.
+  const pattern = new RegExp(words.map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+"), "i");
+  const matches: ConversationMatch[] = [];
+  for (const conversation of conversations) {
+    if (pattern.test(conversation.title)) {
+      matches.push({ conversation, excerpt: null });
+      continue;
+    }
+    for (const { content } of conversation.messages) {
+      const found = pattern.exec(content);
+      if (!found) continue;
+      const start = Math.max(0, found.index - EXCERPT_BEFORE);
+      const end = found.index + found[0].length;
+      const flat = (text: string) => text.replace(/\s+/g, " ");
+      const before = flat(content.slice(start, found.index));
+      const excerpt = {
+        // Cut mid-text: start at a whole word.
+        before: start > 0 ? `…${before.replace(/^\S*\s/, "")}` : before,
+        match: flat(found[0]),
+        after: flat(content.slice(end, end + EXCERPT_AFTER)),
+      };
+      matches.push({ conversation, excerpt });
+      break;
+    }
+  }
+  return matches;
+}
+
 export interface ConversationGroup {
   label: string;
   items: Conversation[];
