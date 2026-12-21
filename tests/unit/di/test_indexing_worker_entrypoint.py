@@ -60,8 +60,8 @@ def test_the_worker_leaves_the_migrations_to_the_api() -> None:
     assert create_catalog_store(worker)._run_migrations is False
 
 
-def _settings(file_fences: str = "postgres") -> SimpleNamespace:
-    return SimpleNamespace(loader=SimpleNamespace(file_fences=file_fences))
+def _settings(file_fences: str = "postgres", indexing_backend: str = "ray") -> SimpleNamespace:
+    return SimpleNamespace(loader=SimpleNamespace(file_fences=file_fences, indexing_backend=indexing_backend))
 
 
 def test_it_refuses_to_start_without_postgres_fences(monkeypatch) -> None:
@@ -76,6 +76,26 @@ def test_it_refuses_to_start_without_the_callback_key(monkeypatch) -> None:
 
     with pytest.raises(ConfigError, match="INDEXING_SECRETS_KEY"):
         indexing_worker.check_settings(_settings())
+
+
+def test_it_refuses_the_queue_backend_while_the_queue_is_not_available(monkeypatch) -> None:
+    """Its sweeper would fail the live Ray tasks of an API still on Ray (their rows only move with their status)."""
+    from core.config import indexing_backend
+
+    monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
+    monkeypatch.setattr(indexing_backend, "QUEUE_DISPATCHER_AVAILABLE", False)
+
+    with pytest.raises(ConfigError, match="INDEXING_BACKEND=queue is not available"):
+        indexing_worker.check_settings(_settings(indexing_backend="queue"))
+
+
+def test_it_accepts_the_queue_backend_once_the_queue_is_available(monkeypatch) -> None:
+    from core.config import indexing_backend
+
+    monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
+    monkeypatch.setattr(indexing_backend, "QUEUE_DISPATCHER_AVAILABLE", True)
+
+    indexing_worker.check_settings(_settings(indexing_backend="queue"))
 
 
 def test_it_starts_with_both(monkeypatch) -> None:

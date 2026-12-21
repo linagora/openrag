@@ -20,7 +20,7 @@ import threading
 from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, NoReturn, get_args
 
-from core.config import load_config
+from core.config import indexing_backend, load_config
 from core.models.catalog import QueueLane
 from core.ports.job_repo import JobRepository
 from core.utils.exceptions import ConfigError
@@ -89,6 +89,13 @@ def check_settings(settings: Settings) -> None:
     """What a queue worker refuses to start without."""
     if settings.loader.file_fences != "postgres":
         raise ConfigError("A queue worker needs FILE_FENCES=postgres: a queue job holds its file's fence.")
+    if settings.loader.indexing_backend == "queue" and not indexing_backend.QUEUE_DISPATCHER_AVAILABLE:
+        # Its sweeper would fail the Ray tasks of an API still on Ray (a task's
+        # row only moves with its status), while nothing can serve a queue yet.
+        raise ConfigError(
+            "INDEXING_BACKEND=queue is not available yet: a worker started with it would fail the Ray tasks "
+            "of an API on the Ray backend. Unset it, or use INDEXING_BACKEND=ray."
+        )
     # The worker sends the callbacks of the jobs it settles, and its sweeper
     # those of the jobs it poisons: both decrypt the client's token.
     queue_callback_cipher()
