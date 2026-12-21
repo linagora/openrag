@@ -296,7 +296,16 @@ class RemoteParsingEngine:
         if "url" in modes and key and self._store is not None:
             url = await self._store.presign_get(key, self._settings.source_url_ttl_s)
             if url is not None:
-                return Source(mode="url", filename=document.filename, mime_type=mime_type, url=url)
+                info = await self._store.stat(key)
+                return Source(
+                    mode="url",
+                    filename=document.filename,
+                    mime_type=mime_type,
+                    size=info.size,
+                    # A store that doesn't keep one (S3) leaves the upload's own.
+                    sha256=info.sha256 or document.metadata.get("content_sha256"),
+                    url=url,
+                )
         if "upload" in modes:
             opener, size = self._opener(document)
             if opener is not None:

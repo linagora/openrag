@@ -1,0 +1,483 @@
+openapi: 3.1.0
+info:
+  title: OpenRAG remote parsing Gateway
+  version: 1.0.0
+  summary: The contract a document parsing Gateway implements for OpenRAG.
+  description: |
+    OpenRAG submits a document, polls its job, then fetches the parse.
+    The Gateway takes a copy of the source file when it accepts the job, keeps
+    finished jobs and results for at least 24 hours, and returns images as
+    presigned HTTPS URLs. A job and its result expire together: once the result
+    answers `410`, the job answers `404`, and OpenRAG submits the file again. A callback, when requested, is a hint: OpenRAG keeps
+    polling.
+
+    OpenRAG sends the file one of two ways, by what its upload store can do: a
+    presigned URL of the file (`application/json`), or the file itself
+    (`multipart/form-data`). A Gateway implements both.
+
+    A finished job never changes status again. OpenRAG reads `404` on a job, and
+    `cancelled` on a job it didn't cancel, as a job the Gateway lost: it submits
+    the file again.
+servers:
+  - url: https://gateway.example/v1
+security:
+  - bearerAuth: []
+paths:
+  /jobs:
+    post:
+      operationId: submitJob
+      summary: Submit a document for parsing
+      description: |
+        The Gateway has a copy of the file before it answers 202: it copies
+        `source.url`, or stores the `file` part. A repeated request with the same
+        `Idempotency-Key` and the same body returns the first job; with a
+        different body, 409.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/JobRequest"
+          multipart/form-data:
+            schema:
+              $ref: "#/components/schemas/UploadJobRequest"
+            encoding:
+              request:
+                contentType: application/json
+              file:
+                contentType: application/octet-stream
+      responses:
+        "202":
+          description: Accepted; the file is copied and the job queued.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Job"
+        "200":
+          description: The job this idempotency key already created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Job"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+        "413":
+          $ref: "#/components/responses/Error"
+        "422":
+          $ref: "#/components/responses/Error"
+        "429":
+          $ref: "#/components/responses/RetryLater"
+        "502":
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/RetryLater"
+  /jobs/{id}:
+    parameters:
+      - $ref: "#/components/parameters/JobId"
+    get:
+      operationId: getJob
+      summary: The job's status
+      responses:
+        "200":
+          description: The job.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Job"
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/RetryLater"
+    delete:
+      operationId: cancelJob
+      summary: Cancel the job
+      description: |
+        Idempotent. A queued or running job becomes `cancelled`; a finished job
+        is left as it is. 204 in every case.
+      responses:
+        "204":
+          description: Cancelled, or already finished.
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/RetryLater"
+  /jobs/{id}/result:
+    parameters:
+      - $ref: "#/components/parameters/JobId"
+    get:
+      operationId: getJobResult
+      summary: The parse of a succeeded job
+      responses:
+        "200":
+          description: The parse.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ParseResult"
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+        "410":
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/RetryLater"
+  /parsers:
+    get:
+      operationId: listParsers
+      summary: The parsers this Gateway offers
+      responses:
+        "200":
+          description: The parsers, their options and limits.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ParserList"
+        "401":
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/RetryLater"
+webhooks:
+  jobFinished:
+    post:
+      summary: Callback when a job reaches a final status
+      description: |
+        Sent to `callback.url` with `Authorization: Bearer <callback.token>` when
+        the job was submitted with a callback. A hint only: it may come late,
+        twice, or not at all. Retried a few times with backoff on failure.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CallbackEvent"
+      responses:
+        "2XX":
+          description: Received.
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  parameters:
+    JobId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: OpenRAG's job id and attempt. Kept by the Gateway at least as long as the job.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 200
+  headers:
+    RetryAfter:
+      description: Seconds to wait before trying again.
+      schema:
+        type: integer
+        minimum: 0
+  responses:
+    Error:
+      description: The request was refused.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    RetryLater:
+      description: Busy or unavailable; try again after `Retry-After`.
+      headers:
+        Retry-After:
+          $ref: "#/components/headers/RetryAfter"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+  schemas:
+    JobRequest:
+      type: object
+      additionalProperties: false
+      required: [source, parser]
+      properties:
+        source:
+          $ref: "#/components/schemas/Source"
+        parser:
+          type: string
+          description: A name listed by GET /parsers.
+        options:
+          type: object
+          description: Options the parser declares in GET /parsers; anything else is 422.
+          default: {}
+        callback:
+          $ref: "#/components/schemas/Callback"
+    UploadJobRequest:
+      type: object
+      additionalProperties: false
+      required: [request, file]
+      description: The file itself, sent with the request, for a deployment that can't sign a URL.
+      properties:
+        request:
+          $ref: "#/components/schemas/UploadRequest"
+        file:
+          type: string
+          contentMediaType: application/octet-stream
+          description: The file's bytes. Its part's `filename` is the file's name.
+    UploadRequest:
+      type: object
+      additionalProperties: false
+      required: [source, parser]
+      description: A `JobRequest` whose source is the `file` part.
+      properties:
+        source:
+          $ref: "#/components/schemas/UploadedSource"
+        parser:
+          type: string
+          description: A name listed by GET /parsers.
+        options:
+          type: object
+          description: Options the parser declares in GET /parsers; anything else is 422.
+          default: {}
+        callback:
+          $ref: "#/components/schemas/Callback"
+    Source:
+      type: object
+      additionalProperties: false
+      required: [url, content_type, size_bytes]
+      properties:
+        url:
+          type: string
+          format: uri
+          description: Presigned GET URL, short-lived. Copied by the Gateway before it answers 202.
+        content_type:
+          type: string
+          examples: [application/pdf]
+        size_bytes:
+          type: integer
+          minimum: 1
+          description: Checked by the Gateway after the copy; a mismatch is 400 SOURCE_MISMATCH.
+        sha256:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+          description: Sent when OpenRAG knows it. Checked by the Gateway after the copy; a mismatch is 400 SOURCE_MISMATCH.
+    UploadedSource:
+      type: object
+      additionalProperties: false
+      required: [content_type]
+      properties:
+        content_type:
+          type: string
+          examples: [application/pdf]
+        size_bytes:
+          type: integer
+          minimum: 1
+          description: Sent when OpenRAG knows it. Checked against the `file` part; a mismatch is 400 SOURCE_MISMATCH.
+        sha256:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+          description: Sent when OpenRAG knows it. Checked against the `file` part; a mismatch is 400 SOURCE_MISMATCH.
+    Callback:
+      type: object
+      additionalProperties: false
+      required: [url, token]
+      properties:
+        url:
+          type: string
+          format: uri
+        token:
+          type: string
+          description: "Sent back as `Authorization: Bearer <token>`."
+    Job:
+      type: object
+      additionalProperties: false
+      required: [id, status, parser, created_at]
+      properties:
+        id:
+          type: string
+        status:
+          $ref: "#/components/schemas/JobStatus"
+        parser:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        started_at:
+          type: [string, "null"]
+          format: date-time
+        finished_at:
+          type: [string, "null"]
+          format: date-time
+        progress:
+          oneOf:
+            - $ref: "#/components/schemas/Progress"
+            - type: "null"
+        error:
+          oneOf:
+            - $ref: "#/components/schemas/JobError"
+            - type: "null"
+          description: Set when `status` is `failed`.
+    JobStatus:
+      type: string
+      enum: [queued, running, succeeded, failed, cancelled]
+      description: "`succeeded`, `failed` and `cancelled` are final and never change again. `cancelled` only after a `DELETE`."
+    Progress:
+      type: object
+      additionalProperties: false
+      description: Informative only.
+      properties:
+        pages_done:
+          type: integer
+          minimum: 0
+        pages_total:
+          type: integer
+          minimum: 0
+    JobError:
+      type: object
+      additionalProperties: false
+      required: [code, message, retryable]
+      properties:
+        code:
+          type: string
+          enum: [UNSUPPORTED_DOCUMENT, TOO_MANY_PAGES, PARSE_FAILED, OUT_OF_MEMORY, TIMEOUT, INTERNAL]
+        message:
+          type: string
+          description: Shown to OpenRAG's administrator; plain words, no stack trace or internal host names.
+        retryable:
+          type: boolean
+          description: Whether a new submission may succeed.
+    ParseResult:
+      type: object
+      additionalProperties: false
+      required: [schema_version, page_count, text_blocks, images, metadata]
+      properties:
+        schema_version:
+          const: 1
+        page_count:
+          type: integer
+          minimum: 0
+        text_blocks:
+          type: array
+          description: One block per page, every page present, in page order; a blank page has empty text.
+          items:
+            $ref: "#/components/schemas/TextBlock"
+        images:
+          type: array
+          items:
+            $ref: "#/components/schemas/Image"
+        metadata:
+          $ref: "#/components/schemas/ResultMetadata"
+    TextBlock:
+      type: object
+      additionalProperties: false
+      required: [text, page_number, block_type]
+      properties:
+        text:
+          type: string
+          description: Markdown. Each image appears as its `ref`.
+        page_number:
+          type: integer
+          minimum: 1
+        block_type:
+          type: string
+          enum: [page]
+    Image:
+      type: object
+      additionalProperties: false
+      required: [ref, page_number, mime_type, url]
+      properties:
+        ref:
+          type: string
+          description: The exact string written in the text where the figure is, found in exactly one text block.
+          examples: ["![](img_0)"]
+        page_number:
+          type: integer
+          minimum: 1
+        mime_type:
+          type: string
+          enum: [image/png, image/jpeg]
+        url:
+          type: string
+          format: uri
+          description: Presigned HTTPS GET URL, valid at least until the result expires.
+        size_bytes:
+          type: integer
+          minimum: 1
+    ResultMetadata:
+      type: object
+      required: [parser, parser_version]
+      properties:
+        parser:
+          type: string
+        parser_version:
+          type: string
+        duration_ms:
+          type: integer
+          minimum: 0
+    ParserList:
+      type: object
+      additionalProperties: false
+      required: [parsers]
+      properties:
+        parsers:
+          type: array
+          items:
+            $ref: "#/components/schemas/Parser"
+    Parser:
+      type: object
+      additionalProperties: false
+      required: [name, version, content_types, max_bytes, max_pages, options]
+      properties:
+        name:
+          type: string
+        version:
+          type: string
+        content_types:
+          type: array
+          items:
+            type: string
+        max_bytes:
+          type: integer
+          minimum: 1
+        max_pages:
+          type: integer
+          minimum: 1
+        options:
+          type: object
+          description: The options the parser accepts, by name, each as a JSON Schema.
+          additionalProperties:
+            type: object
+    CallbackEvent:
+      type: object
+      additionalProperties: false
+      required: [id, status]
+      properties:
+        id:
+          type: string
+        status:
+          $ref: "#/components/schemas/JobStatus"
+    Error:
+      type: object
+      additionalProperties: false
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          examples: [SOURCE_UNREACHABLE, SOURCE_MISMATCH, UNKNOWN_PARSER, IDEMPOTENCY_KEY_REUSED]
+        message:
+          type: string

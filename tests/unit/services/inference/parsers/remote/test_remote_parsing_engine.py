@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 from core.indexing.parsers.parse_job import ParseJob, RemoteRef, bind_parse_job, current_parse_job
 from core.models.document import Document, DocumentType
+from core.ports.object_store import ObjectInfo
 from core.ports.remote_provider import (
     RawResult,
     RemoteImage,
@@ -152,10 +153,16 @@ class ScriptedProvider(RemoteProvider):
 
 
 class FakeStore:
-    def __init__(self, *, url: str | None = None, data: bytes = b"%PDF-1.7 stored") -> None:
+    def __init__(
+        self, *, url: str | None = None, data: bytes = b"%PDF-1.7 stored", sha256: str | None = "ab" * 32
+    ) -> None:
         self.url = url
         self.data = data
+        self.sha256 = sha256
         self.presigned: list[tuple[str, int]] = []
+
+    async def stat(self, key):
+        return ObjectInfo(key=key, size=len(self.data), sha256=self.sha256)
 
     async def presign_get(self, key, ttl_seconds, **_):
         self.presigned.append((key, ttl_seconds))
@@ -460,7 +467,19 @@ async def test_a_store_that_signs_urls_hands_the_provider_a_url():
 
     source = provider.submits[0][0]
     assert (source.mode, source.url, source.mime_type) == ("url", store.url, "application/pdf")
+    assert (source.size, source.sha256) == (len(store.data), store.sha256)
     assert store.presigned == [("originals/x.pdf", 600)]
+
+
+async def test_a_url_source_takes_the_uploads_sha256_when_the_store_keeps_none():
+    provider = ScriptedProvider(modes=frozenset({"url"}))
+    store = FakeStore(url="https://s3.example/originals/report.pdf?sig=1", sha256=None)
+    document = pdf(object_key="originals/x.pdf", metadata={"content_sha256": "cd" * 32})
+
+    await parse(engine(provider, Clock(), store=store), FakeJob(), document)
+    await parse(engine(provider, Clock(), store=store), FakeJob(id_="job-2"), pdf(object_key="originals/x.pdf"))
+
+    assert [source.sha256 for source, _, _ in provider.submits] == ["cd" * 32, None]
 
 
 async def test_a_store_that_cannot_sign_streams_the_object_instead():
@@ -649,3 +668,5 @@ def test_a_source_carries_what_its_mode_needs():
         Source(mode="url", filename="a.pdf")
     with pytest.raises(ValueError, match="open_stream"):
         Source(mode="upload", filename="a.pdf")
+    with pytest.raises(ValueError, match="size"):
+        Source(mode="url", filename="a.pdf", url="https://s3.example/a.pdf")
