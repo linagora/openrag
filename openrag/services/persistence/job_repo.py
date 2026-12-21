@@ -1890,6 +1890,10 @@ class PgJobRepository(JobRepository):
     ) -> AsyncIterator[None]:
         # A session lock leaves the job row free for heartbeat, cancellation
         # and reclaim while Milvus is slow. Deletion probes the same lock.
+        # The token decides, not the lease's clock, as in a catalog commit
+        # (``_require_live_queue_attempt``): a lease that ran out but that the
+        # sweeper hasn't reclaimed is still this attempt's, and refusing it
+        # would fail the file for good instead of letting the sweeper retry it.
         pool = self.pool
         if self._vector_write_slots is None:
             # Leave a connection for claims and reports even if every slot is
@@ -1911,7 +1915,6 @@ class PgJobRepository(JobRepository):
                     WHERE j.partition = $1 AND j.file_id = $2 AND j.id = $3
                       AND j.attempt = $4 AND j.lease_owner = $5
                       AND j.lane IS NOT NULL AND j.status = 'SERIALIZING' AND NOT j.cancel_requested
-                      AND j.lease_expires_at > clock_timestamp()
                       AND f.holder_kind = 'index' AND f.holder_id = j.id
                     """,
                     partition,
