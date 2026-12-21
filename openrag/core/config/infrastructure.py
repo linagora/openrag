@@ -52,6 +52,7 @@ class RDBConfig(ConfigMixin):
     user: str = "root"
     password: str = Field(default="", repr=False)
     default_file_quota: int = -1
+    indexing_max_unfinished_jobs_per_partition: int | None = Field(default=None, ge=1)
     indexing_max_unfinished_jobs_per_user: int | None = Field(default=None, ge=1)
     # How long a queue job waits, uncharged, on a service that is down before
     # it fails as dependency_unavailable (IDX_03B_SPEC sections 6 and 7).

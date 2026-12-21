@@ -942,10 +942,11 @@ async def test_limited_cookie_and_bearer_with_same_token_keep_token_fallback(mon
 @pytest.mark.parametrize("refresh_succeeds", [True, False])
 async def test_oidc_refresh_is_shared_by_cookie_and_limited_bearer_requests(monkeypatch, refresh_succeeds) -> None:
     import asyncio
-    from datetime import datetime, timedelta
+    from datetime import timedelta
     from unittest.mock import AsyncMock
 
     from services.auth.refresh import session_was_refreshed_since
+    from services.auth.session_tokens import session_now
 
     monkeypatch.setenv("AUTH_MODE", "oidc")
     monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
@@ -957,8 +958,8 @@ async def test_oidc_refresh_is_shared_by_cookie_and_limited_bearer_requests(monk
         "id": 3,
         "user_id": 7,
         "fresh": True,
-        "last_refresh_at": datetime.now() - timedelta(minutes=1),
-        "access_token_expires_at": datetime.now() + timedelta(hours=1),
+        "last_refresh_at": session_now() - timedelta(minutes=1),
+        "access_token_expires_at": session_now() + timedelta(hours=1),
     }
     exchanges = 0
 
@@ -971,9 +972,9 @@ async def test_oidc_refresh_is_shared_by_cookie_and_limited_bearer_requests(monk
             if not refresh_succeeds:
                 return None
             stored_session["fresh"] = True
-            stored_session["last_refresh_at"] = datetime.now()
+            stored_session["last_refresh_at"] = session_now()
             # This remains inside the middleware's 60-second refresh buffer.
-            stored_session["access_token_expires_at"] = datetime.now() + timedelta(seconds=60)
+            stored_session["access_token_expires_at"] = session_now() + timedelta(seconds=60)
             return stored_session.copy()
         return session
 
@@ -1037,13 +1038,14 @@ async def test_oidc_refresh_is_shared_by_cookie_and_limited_bearer_requests(monk
 @pytest.mark.parametrize("seconds_left", [30, 120])
 async def test_fresh_oidc_session_reads_are_concurrent(monkeypatch, read, seconds_left) -> None:
     import asyncio
-    from datetime import datetime, timedelta
+    from datetime import timedelta
     from unittest.mock import AsyncMock
 
     from services.auth.refresh import session_needs_refresh
+    from services.auth.session_tokens import session_now
 
     monkeypatch.setenv("AUTH_MODE", "oidc")
-    session = {"id": 3, "user_id": 7, "access_token_expires_at": datetime.now() + timedelta(seconds=seconds_left)}
+    session = {"id": 3, "user_id": 7, "access_token_expires_at": session_now() + timedelta(seconds=seconds_left)}
     user = {"id": 7}
     both_reading = asyncio.Event()
     reads = 0
@@ -1088,9 +1090,10 @@ async def test_oidc_session_without_refresh_token_expires_during_user_lookup(mon
     from unittest.mock import AsyncMock
 
     from services.auth.refresh import refresh_session_if_needed, session_needs_refresh, session_was_refreshed_since
+    from services.auth.session_tokens import session_now
 
     monkeypatch.setenv("AUTH_MODE", "oidc")
-    now = datetime.now()
+    now = session_now()
     session = {"id": 3, "user_id": 7, "access_token_expires_at": (now + timedelta(seconds=30)).isoformat()}
 
     async def get_user(_key):
@@ -1103,7 +1106,7 @@ async def test_oidc_session_without_refresh_token_expires_during_user_lookup(mon
         def now(cls, tz=None):
             return now
 
-    monkeypatch.setattr("services.auth.refresh.datetime", Clock)
+    monkeypatch.setattr("services.auth.session_tokens.datetime", Clock)
     svc = type("S", (), {})()
     svc.get_oidc_session_by_token_for_request = AsyncMock(return_value=session)
     svc.oidc_session_needs_refresh = session_needs_refresh
@@ -1183,11 +1186,12 @@ async def test_refresh_renews_eligibility_before_releasing_the_session_lock(monk
     the two — the outer eligibility lock in dispatch does not.
     """
     import asyncio
-    from datetime import datetime, timedelta
+    from datetime import timedelta
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
     from services.auth.refresh import session_was_refreshed_since
+    from services.auth.session_tokens import session_now
 
     monkeypatch.setenv("AUTH_MODE", "oidc")
     monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
@@ -1201,18 +1205,18 @@ async def test_refresh_renews_eligibility_before_releasing_the_session_lock(monk
         "id": 3,
         "user_id": 7,
         "fresh": False,
-        "last_refresh_at": datetime.now() - timedelta(minutes=1),
-        "access_token_expires_at": datetime.now() + timedelta(hours=1),
+        "last_refresh_at": session_now() - timedelta(minutes=1),
+        "access_token_expires_at": session_now() + timedelta(hours=1),
     }
 
     async def refresh(*, session, enc_key):
         start_refresh.set()
         await finish_refresh.wait()
         stored_session["fresh"] = True
-        stored_session["last_refresh_at"] = datetime.now()
+        stored_session["last_refresh_at"] = session_now()
         # Still inside the middleware's 60s refresh buffer, so the re-read
         # under the lock cannot be skipped via oidc_session_was_refreshed_since.
-        stored_session["access_token_expires_at"] = datetime.now() + timedelta(seconds=60)
+        stored_session["access_token_expires_at"] = session_now() + timedelta(seconds=60)
         return stored_session.copy()
 
     session_reads = 0

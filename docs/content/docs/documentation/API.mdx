@@ -196,6 +196,7 @@ later, with a backoff. When it is `false`, don't resend it as it is.
 | `validation` | The request or the file was refused as invalid | `false` |
 | `quota_exceeded` | The user's file quota is reached: free some first | `false` |
 | `not_found` | The partition or the document is gone | `false` |
+| `transient` | The database rolled the work back for a conflict with another write (a serialization failure, a deadlock, a lock or statement timeout). Nothing is wrong with the file | `true` |
 | `unexpected` | Anything else, a parsing worker that died included (the file may be what killed it). Look at the task's error (`GET /indexer/task/{task_id}/error`) before deciding whether to resend | `false` |
 
 The list only grows: a code is never renamed or reused, and new ones can
@@ -204,7 +205,8 @@ absent on `"success"`. A receiver that ignores them keeps working.
 `metadata` is whatever you sent at upload, echoed back unchanged — including
 a revision-tracking field under any name you like, if that's how your receiver
 orders these callbacks (the example above uses `doc_rev`). A field you didn't
-send is simply absent, not sent back as `null`. Only server-computed keys are
+send is simply absent, not sent back as `null`, on a replace too: the previous
+version's metadata the replace keeps is not echoed. Only server-computed keys are
 held back: the on-disk path, content hash, file size, filenames, and
 `file_id` (already a top-level field).
 
@@ -314,7 +316,28 @@ For context-aware search, see [search endpoints](#-semantic-search) and [relatio
 PUT /indexer/partition/{partition}/file/{file_id}
 ```
 
-Replace an existing file in the partition. Deletes the current entry and creates a new indexing task.
+Replace an existing file in the partition with a new indexing task. The `file_id` stays, and so
+does the previous version, until the new one is written to the catalog: its chunks are removed only
+then, so a replace that fails before that keeps it. One that fails later (its topic tags or
+workspace attachment) ends failed with the new version in place.
+
+The new version keeps the metadata of the previous one (`created_at`, `title`,
+`relationship_id`, any custom key); keys sent in `metadata` replace those values,
+and a key left out is kept, as with the metadata PATCH: a kept key such as a revision
+marker then describes the new bytes too, unless the request sends it again. What described the previous
+bytes is not kept: the file name, size and content hash come from the new file, and
+`mimetype`, `language` and `source_url` only if the request sends them (without
+`language`, it is detected from the new text). The indexing callback echoes only the
+metadata the request sent.
+
+The kept metadata is read when the task is queued. A metadata update still running then, or
+made after that while the replace runs, is lost; with `FILE_FENCES=postgres` it is refused
+instead (see
+[Concurrent operations on one file](#concurrent-operations-on-one-file)). So is a value
+written by another replace of the same file still running: a second replace reads the
+metadata as it was before the first one's write, and puts back a value the first one changed
+unless it sends that key itself. With `FILE_FENCES=postgres` the second replace is refused
+with `409 DOCUMENT_INDEXING_IN_PROGRESS` instead.
 
 **Parameters:** Same as POST endpoint
 **Request Body:** Same as POST endpoint
@@ -1064,7 +1087,7 @@ List all available RAG models (partitions).
 
 **Model Naming Convention:**
 - Pattern: `openrag-{partition_name}` => This model allows to chat specifically with the partition `{partition_name}`
-- Special model: `openrag-all` (queries all partitions the caller can access)
+- Special model: `openrag-all` (queries all partitions the caller can access). It is always listed. With no accessible partition, no partition document is searched and the model answers that it has no document. A web search still runs when the request asks for it (`metadata.websearch: true`) and a web search provider is configured
 
 * Chat Completions
 ```http

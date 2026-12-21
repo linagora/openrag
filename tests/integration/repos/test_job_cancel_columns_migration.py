@@ -1,4 +1,4 @@
-"""The queue cancel columns (`cancel_reason`, `partition_id`) against Postgres: down and up again, and the same schema
+"""The queue job columns (`cancel_reason`, `partition_id`, `workspace_attachment`) against Postgres: down and up again, and the same schema
 whether Alembic or `create_all` builds it."""
 
 from __future__ import annotations
@@ -17,7 +17,8 @@ from .test_users_managed_by_config_migration import _alembic_config
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")]
 
 BEFORE = "e4e31f11a82d"
-AFTER = "a48c6a902df3"
+# The head: the jobs table compared with ``schema.py`` must have every column the later migrations add.
+AFTER = "335031c96fd2"
 
 _COLUMNS_SQL = """
 SELECT column_name, data_type, is_nullable, column_default
@@ -65,16 +66,16 @@ async def _job_columns(conn) -> set[str]:
 async def test_the_cancel_columns_go_up_down_and_up_again(migrated_db):
     """Both migrations are guarded by an existence check, in upgrade and downgrade alike."""
     conn, cfg = migrated_db
-    assert {"cancel_reason", "partition_id"}.isdisjoint(await _job_columns(conn))
+    assert {"cancel_reason", "partition_id", "workspace_attachment"}.isdisjoint(await _job_columns(conn))
 
     await asyncio.to_thread(command.upgrade, cfg, AFTER)
-    assert {"cancel_reason", "partition_id"} <= await _job_columns(conn)
+    assert {"cancel_reason", "partition_id", "workspace_attachment"} <= await _job_columns(conn)
 
     await asyncio.to_thread(command.downgrade, cfg, BEFORE)
-    assert {"cancel_reason", "partition_id"}.isdisjoint(await _job_columns(conn))
+    assert {"cancel_reason", "partition_id", "workspace_attachment"}.isdisjoint(await _job_columns(conn))
 
     await asyncio.to_thread(command.upgrade, cfg, AFTER)
-    assert {"cancel_reason", "partition_id"} <= await _job_columns(conn)
+    assert {"cancel_reason", "partition_id", "workspace_attachment"} <= await _job_columns(conn)
 
 
 async def _create_all_columns(table: str) -> list[tuple]:
@@ -115,3 +116,16 @@ async def test_the_migrations_build_the_tables_schema_py_defines(migrated_db, ta
     await asyncio.to_thread(command.upgrade, cfg, AFTER)
     migrated = [tuple(row) for row in await conn.fetch(_COLUMNS_SQL, table)]
     assert migrated == await _create_all_columns(table)
+
+
+async def test_user_queue_limit_upgrade_and_rollback(migrated_db):
+    conn, cfg = migrated_db
+    await asyncio.to_thread(command.upgrade, cfg, "a48c6a902df3")
+    uid = await conn.fetchval(
+        "INSERT INTO users (display_name, is_admin, file_count, created_at) VALUES ('old', false, 0, now()) RETURNING id"
+    )
+    for _ in range(2):
+        await asyncio.to_thread(command.upgrade, cfg, "b86d90f731ac")
+        assert await conn.fetchval("SELECT unfinished_jobs_limit IS NULL FROM users WHERE id=$1", uid)
+        await asyncio.to_thread(command.downgrade, cfg, "a48c6a902df3")
+        assert "unfinished_jobs_limit" not in {r["column_name"] for r in await conn.fetch(_COLUMNS_SQL, "users")}

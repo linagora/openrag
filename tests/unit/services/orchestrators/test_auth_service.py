@@ -8,7 +8,8 @@ faked. Each test asserts behaviour the legacy router used to own.
 
 from __future__ import annotations
 
-from datetime import timedelta
+import time
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from core.auth.chainlit import CHAINLIT_IDP_LOGOUT_MAX_AGE_SECONDS
@@ -178,6 +179,13 @@ class FakeMembershipRepo:
             if uid == user_id
         ]
 
+    async def list_partition_users(self, partition: str):
+        return [
+            UserPartition(user_id=uid, partition=part, role=PartitionRole(role))
+            for (uid, part), role in self._rows.items()
+            if part == partition
+        ]
+
     async def assign_partition(self, assignment: UserPartition):
         if assignment.partition in self._fk_missing:
             raise RuntimeError("insert or update violates foreign key constraint")
@@ -314,6 +322,35 @@ async def test_callback_happy_path_creates_session():
     assert sess.session_token_hash == hash_session_token(result.session_cookie_value)
     # IdP tokens are stored encrypted, not in the clear.
     assert sess.access_token_encrypted not in (None, b"acctok")
+
+
+@pytest.fixture(params=["UTC", "Asia/Tokyo", "America/New_York"])
+def process_timezone(request, monkeypatch):
+    with monkeypatch.context() as env:
+        env.setenv("TZ", request.param)
+        time.tzset()
+        yield request.param
+    time.tzset()
+
+
+@pytest.mark.asyncio
+async def test_session_expiry_is_utc_whatever_the_process_timezone(process_timezone):
+    """The database compares the stored expiry with its own UTC clock."""
+    srepo = FakeSessionRepo()
+    svc = _service(
+        user_repo=FakeUserRepo({"kc-alice": User(id=7, external_user_id="kc-alice")}),
+        session_repo=srepo,
+        client=FakeOIDCClient(bundle=_bundle(refresh_token=None, expires_in=3600)),
+    )
+    state, cookie = await _login_and_get_state(svc)
+    await svc.handle_oidc_callback(code="abc", state=state, state_cookie_raw=cookie)
+
+    utc_now = datetime.now(UTC).replace(tzinfo=None)
+    [session] = srepo.created
+    assert abs(session.session_expires_at - utc_now - timedelta(hours=1)) < timedelta(minutes=1)
+
+    assert not svc.oidc_session_needs_refresh({"access_token_expires_at": utc_now + timedelta(minutes=10)})
+    assert svc.oidc_session_needs_refresh({"access_token_expires_at": utc_now - timedelta(minutes=10)})
 
 
 @pytest.mark.asyncio
@@ -1193,6 +1230,62 @@ async def test_membership_sync_skips_a_role_that_cannot_be_raised():
     # The user keeps less access than the token grants: the login goes on.
     await svc._sync_oidc_memberships(User(id=1), {"groups": ["/openrag/alpha/owner", "/openrag/beta/editor"]})
     assert repo.assigned == [(1, "beta", "editor")]
+
+
+@pytest.fixture
+def warnings_logged():
+    from loguru import logger
+
+    messages: list[str] = []
+    sink_id = logger.add(messages.append, level="WARNING", format="{message} {extra}")
+    yield messages
+    logger.remove(sink_id)
+
+
+def _ownerless_warnings(messages):
+    return [m for m in messages if "no owner left" in m]
+
+
+@pytest.mark.asyncio
+async def test_membership_sync_follows_the_idp_when_it_demotes_the_last_owner(warnings_logged):
+    repo = FakeMembershipRepo(seed=[(1, "alpha", "owner"), (2, "alpha", "viewer")])
+    svc = _service(cfg=_group_cfg(), membership_repo=repo)
+    await svc._sync_oidc_memberships(User(id=1), {"groups": ["/openrag/alpha/editor"]})
+    assert repo.updated == [(1, "alpha", "editor")]
+    [warning] = _ownerless_warnings(warnings_logged)
+    assert "alpha" in warning
+
+
+@pytest.mark.asyncio
+async def test_membership_sync_follows_the_idp_when_it_prunes_the_last_owner(warnings_logged):
+    repo = FakeMembershipRepo(seed=[(1, "alpha", "owner")])
+    svc = _service(cfg=_group_cfg(group_sync_prune=True), membership_repo=repo)
+    await svc._sync_oidc_memberships(User(id=1), {"groups": []})
+    assert repo.removed == [(1, "alpha")]
+    [warning] = _ownerless_warnings(warnings_logged)
+    assert "alpha" in warning
+
+
+@pytest.mark.asyncio
+async def test_membership_sync_says_nothing_when_another_owner_remains(warnings_logged):
+    repo = FakeMembershipRepo(seed=[(1, "alpha", "owner"), (2, "alpha", "owner")])
+    svc = _service(cfg=_group_cfg(), membership_repo=repo)
+    await svc._sync_oidc_memberships(User(id=1), {"groups": ["/openrag/alpha/viewer"]})
+    assert repo.updated == [(1, "alpha", "viewer")]
+    assert _ownerless_warnings(warnings_logged) == []
+
+
+@pytest.mark.asyncio
+async def test_membership_sync_login_goes_on_when_the_owner_check_fails(warnings_logged):
+    class OwnersUnreadable(FakeMembershipRepo):
+        async def list_partition_users(self, partition):
+            raise RuntimeError("db down")
+
+    repo = OwnersUnreadable(seed=[(1, "alpha", "owner")])
+    svc = _service(cfg=_group_cfg(), membership_repo=repo)
+    await svc._sync_oidc_memberships(User(id=1), {"groups": ["/openrag/alpha/viewer"]})
+    assert repo.updated == [(1, "alpha", "viewer")]
+    assert any("could not check the partition's owners" in m for m in warnings_logged)
 
 
 @pytest.mark.asyncio

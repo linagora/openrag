@@ -13,7 +13,7 @@ def refresh_clock(monkeypatch):
             return cls.current
 
     FrozenDatetime.current = FrozenDatetime(2026, 1, 1)
-    monkeypatch.setattr("services.auth.refresh.datetime", FrozenDatetime)
+    monkeypatch.setattr("services.auth.session_tokens.datetime", FrozenDatetime)
     return FrozenDatetime
 
 
