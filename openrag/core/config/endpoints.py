@@ -130,10 +130,16 @@ class SemaphoreConfig(ConfigMixin):
     #: take a permit. Env: EMBEDDER_GLOBAL_CONCURRENCY.
     embedder_global_concurrency: int | None = Field(default=None, ge=1)
     #: How many pods share each budget above at full scale, without Ray. Each
-    #: process takes ``max(1, budget // limiter_pods)``, so the endpoint sees at
-    #: most the budget when every pod runs. The deployment sets it per
-    #: Deployment: the API's maximum replicas on the API, the sum of the worker
-    #: lanes' maximum replicas on a worker. Env: CONCURRENCY_LIMITER_PODS.
+    #: process takes ``max(1, budget // limiter_pods)``, so the pods of one
+    #: Deployment send at most the budget when no more than ``limiter_pods`` of
+    #: them run, unless ``limiter_pods`` exceeds the budget: each pod still takes
+    #: 1 (a warning at startup). The deployment sets it per Deployment: the API's
+    #: maximum replicas on the API, the sum of the worker lanes' maximum replicas
+    #: on a worker, each counting the extra pods of a rolling update. Each
+    #: Deployment divides its own budgets, so a budget both use (``vlm``:
+    #: ``extractText`` on the API) reaches the endpoint twice: give the two
+    #: Deployments values that add up to its limit.
+    #: Env: CONCURRENCY_LIMITER_PODS.
     limiter_pods: int = Field(default=1, ge=1)
 
 

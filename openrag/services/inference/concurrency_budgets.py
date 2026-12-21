@@ -4,9 +4,12 @@ Each budget is the total a deployment allows on one endpoint use. Until the
 limiter shared by every pod (on Postgres) lands, each process runs its own
 :class:`~services.inference.local_concurrency_limiter.LocalConcurrencyLimiter`
 with its share of each total: ``max(1, total // semaphore.limiter_pods)``.
-With every pod running, the endpoint then sees at most the total; with fewer,
-less of it is used. The ``max(1, ...)`` exceeds the total when there are more
-pods than permits, which :func:`concurrency_budgets` warns about.
+With every pod of the Deployment running, they send at most the total; with
+fewer, less of it is used. Three cases exceed it, which only the shared limiter
+removes: the ``max(1, ...)`` when there are more pods than permits (which
+:func:`concurrency_budgets` warns about); more pods running than the divisor
+counts, as in a rolling update; and a budget two Deployments both use (``vlm``:
+the API's ``extractText`` and the workers), each dividing its own.
 
 ``stt`` has no limit: each speech-to-text endpoint keeps only its own bound
 (its Concurrency per worker, or ``loader.transcriber.max_concurrent_chunks``),

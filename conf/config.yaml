@@ -44,7 +44,10 @@ vlm:
 # indexing takes llm_indexing_concurrency (null: llm_semaphore's value).
 # embedder_global_concurrency (queue only) bounds indexing's embedding
 # batches across files; null is no limit. limiter_pods (queue only): how many
-# pods share each budget; each takes max(1, budget // limiter_pods).
+# pods share each budget; each takes max(1, budget // limiter_pods). Set per
+# Deployment, counting a rolling update's extra pods. vlm_semaphore is also
+# used by the API (extractText): the API's and the workers' values add up at
+# the endpoint.
 semaphore:
   llm_semaphore: 10
   vlm_semaphore: 10
