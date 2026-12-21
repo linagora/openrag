@@ -144,6 +144,52 @@ async def test_a_queue_backend_sweeper_fails_the_ray_tasks_a_switch_left_behind(
     assert 295 < (datetime.now(UTC) - before).total_seconds() < 310
 
 
+class _FailingAbandonedStep(_Repository):
+    async def fail_abandoned_ray_jobs(self, *, error: str, before, limit: int = 100) -> int:
+        raise ConnectionError("postgres went away")
+
+
+async def test_a_failing_ray_cleanup_does_not_cost_the_rounds_poisoned_jobs_their_callback():
+    """The round has committed: those jobs are FAILED and no later round returns them."""
+    sent: list[str] = []
+
+    async def sender(url, partition, file_id, status, **kwargs):
+        sent.append(file_id)
+
+    repository = _FailingAbandonedStep([QueueSweepResult(lock_acquired=True, poisoned=("a", "b"))])
+    sweeper = QueueSweeper(repository, callback_sender=sender, abandoned_ray_grace_seconds=300)
+
+    result = await sweeper.run_once()  # the cleanup's error is logged, not raised
+    await sweeper.drain()
+
+    assert result.poisoned == ("a", "b")
+    assert sorted(sent) == ["file-a", "file-b"]
+    assert sorted(repository.cleared) == ["a", "b"]
+
+
+async def test_the_ray_cleanup_runs_after_the_rounds_callbacks_are_scheduled():
+    scheduled_when_cleanup_ran: list[int] = []
+
+    class _Ordered(_Repository):
+        async def fail_abandoned_ray_jobs(self, *, error: str, before, limit: int = 100) -> int:
+            scheduled_when_cleanup_ran.append(len(sweeper._sends))
+            return 0
+
+    async def sender(url, partition, file_id, status, **kwargs):
+        return None
+
+    sweeper = QueueSweeper(
+        _Ordered([QueueSweepResult(lock_acquired=True, poisoned=("a", "b"))]),
+        callback_sender=sender,
+        abandoned_ray_grace_seconds=300,
+    )
+
+    await sweeper.run_once()
+    await sweeper.drain()
+
+    assert scheduled_when_cleanup_ran == [2]
+
+
 async def test_a_ray_backend_sweeper_leaves_the_ray_tasks_to_the_ray_tracker():
     repository = _Repository([])
 

@@ -23,6 +23,7 @@ import asyncpg
 from core.indexing.file_fences import delete_in_progress, indexing_in_progress, metadata_update_in_progress
 from core.models.catalog import (
     FILE_FENCE_TTL_SECONDS,
+    INDEXING_CONTENT_CLAIM_TOKEN_PREFIX,
     QUEUE_CONTENT_CLAIM_TOKEN_PREFIX,
     TERMINAL_TASK_STATES,
     DocumentStatus,
@@ -49,6 +50,7 @@ from core.ports.job_repo import (
     QueueFailOutcome,
     QueueSettleOutcome,
     QueueSweepResult,
+    UnservedFailResult,
 )
 from core.utils.exceptions import AuthError, ConflictError, OpenRAGError
 from core.utils.failure_kind import CANCELLED as CANCELLED_CODE
@@ -1786,9 +1788,7 @@ class PgJobRepository(JobRepository):
             """
             UPDATE jobs
                SET status = CASE WHEN $3::boolean THEN 'FAILED' ELSE 'CANCELLED' END,
-                   error_code = $2::text,
-                   error_reason = COALESCE($4::text, $2::text),
-                   error = $4::text,
+                   error_code = $2::text, error_reason = $2::text, error = $4::text,
                    run_alone = false,
                    vector_removal_pending = attempt > 0,
                    payload = CASE WHEN $3::boolean THEN payload
@@ -3183,30 +3183,54 @@ class PgJobRepository(JobRepository):
         if row is None:
             return False
         await self._release_holds(connection, job["id"], job["partition"], job["file_id"], skip_locked=True)
+        # A Ray task's content claim is the task's own (``task:``), which a queue
+        # release doesn't know: left, it refuses the same content for its whole
+        # lease (a day) as a duplicate of a file that never indexed.
+        await connection.execute(
+            "DELETE FROM file_content_claims WHERE partition_name = $1 AND claim_token = $2",
+            job["partition"],
+            f"{INDEXING_CONTENT_CLAIM_TOKEN_PREFIX}{job['id']}",
+        )
         return True
 
     async def count_unserved_queue_jobs(self) -> int:
         return await self.pool.fetchval("SELECT COUNT(*)::int FROM jobs WHERE lane IS NOT NULL AND status = 'QUEUED'")
 
-    async def fail_unserved_queue_jobs(self, *, error: str, limit: int = 100) -> list[str]:
+    async def fail_unserved_queue_jobs(
+        self, *, error: str, limit: int = 100, after: str | None = None
+    ) -> UnservedFailResult:
         if limit <= 0:
             raise ValueError("limit must be positive.")
         failed: list[str] = []
         async with self.pool.acquire() as connection, connection.transaction():
             if not await connection.fetchval("SELECT pg_try_advisory_xact_lock($1)", _SWEEPER_LOCK_KEY):
-                return []
+                return UnservedFailResult()
             candidates = await connection.fetch(
-                "SELECT id, partition, file_id FROM jobs WHERE lane IS NOT NULL AND status = 'QUEUED' ORDER BY id LIMIT $1",
+                """
+                SELECT id, partition, file_id FROM jobs
+                 WHERE lane IS NOT NULL AND status = 'QUEUED' AND ($2::text IS NULL OR id > $2)
+                 ORDER BY id LIMIT $1
+                """,
                 limit,
+                after,
             )
             for job in candidates:
                 done = await self._sweep_repair(connection, lambda job=job: self._fail_unserved(connection, job, error))
                 if done:
                     failed.append(job["id"])
-        return failed
+        return UnservedFailResult(
+            lock_acquired=True,
+            failed=tuple(failed),
+            examined=len(candidates),
+            last_id=candidates[-1]["id"] if candidates else None,
+        )
 
     async def _fail_unserved(self, connection: asyncpg.Connection, job: asyncpg.Record, error: str) -> bool:
         if not await self._try_lock_queue_file(connection, job["partition"], job["file_id"]):
+            return False
+        if await self._committed_by(connection, job["partition"], job["file_id"], job["id"]):
+            # Its file is indexed: a requeued committed attempt only has its
+            # last steps left, and I8 never ends it FAILED. It waits for a worker.
             return False
         if not await connection.fetchval(
             "SELECT 1 FROM jobs WHERE id = $1 AND status = 'QUEUED' AND lane IS NOT NULL FOR UPDATE SKIP LOCKED",
