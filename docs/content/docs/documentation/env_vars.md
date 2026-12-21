@@ -857,6 +857,8 @@ OpenRAG ships a standalone [Model Context Protocol](https://modelcontextprotocol
 
 The `index_url` tool stores what it downloads in `DATA_DIR`, as an upload of the file is stored, and it is kept or deleted by the same `SAVE_UPLOADED_FILES` rule. Run the MCP server with the same `DATA_DIR` and data volume as the API.
 
+A Bearer token sent to the MCP server is checked as the API checks one, with failed attempts counted per client IP under `RATE_LIMIT_AUTH_FAILURE` (see above), in a count of the MCP server's own, per process; the loopback address gets the same larger budget as on the API. It takes a user token in either `AUTH_MODE`, never a session. Behind a proxy, set `UVICORN_FORWARDED_ALLOW_IPS` for the MCP server too, or all its clients count as one address.
+
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
 | `OPENRAG_MCP_SERVER_NAME` | `str` | `OpenRAG MCP` | Display name advertised by the MCP server. |

@@ -394,6 +394,14 @@ A script that sends a hand-chosen `AUTH_TOKEN` on more requests at once than the
 limit sees the extra ones wait for the first checks; a request whose credentials are
 all generated doesn't wait.
 
+The MCP server now counts failed authentication too, as the API does, under the same
+`RATE_LIMIT_AUTH_FAILURE`, in a count of its own: until now it checked every Bearer
+token it was sent. Past the limit of different tokens failing from an address, MCP
+clients there get `429`, except those with a valid generated token. It keys the
+count on the client address, so behind a proxy it reads `X-Forwarded-For` from the
+addresses in `UVICORN_FORWARDED_ALLOW_IPS`, as the API does: an MCP server behind a
+proxy outside loopback needs that set, or all its clients share one count.
+
 Nothing to change on upgrade.
 
 ## OpenRAG 2.3.7: the reranker model revision
