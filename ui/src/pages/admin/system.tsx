@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { Circle, ExternalLink, RotateCcw } from "lucide-react";
@@ -56,6 +57,10 @@ export default function SystemPage() {
   // The same query as the Actors tab: the queue backend has no actors to show.
   const { data: actorList } = useQuery({ queryKey: ["system-actors"], queryFn: listActors });
   const showActors = runsRayActors(actorList);
+  // Actors shows until the backend is known: if it was opened and the backend
+  // turns out to be the queue, Status takes its place instead of an empty page.
+  const [tab, setTab] = useState("status");
+  const selectedTab = tab === "actors" && !showActors ? "status" : tab;
   return (
     <div>
       <PageHeader
@@ -65,7 +70,7 @@ export default function SystemPage() {
         }
       />
 
-      <Tabs defaultValue="status">
+      <Tabs value={selectedTab} onValueChange={setTab}>
         <TabsList>
           <TabsTrigger value="status">Status</TabsTrigger>
           {showActors && <TabsTrigger value="actors">Actors</TabsTrigger>}

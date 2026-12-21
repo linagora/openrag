@@ -10,6 +10,7 @@ const systemConfig = vi.hoisted(() => ({
   metricsLoading: false,
   refetchOnMount: undefined as unknown,
   backend: undefined as "ray" | "queue" | undefined,
+  actorsPending: false,
 }));
 
 vi.mock("@tanstack/react-query", () => ({
@@ -46,7 +47,7 @@ vi.mock("@tanstack/react-query", () => ({
     }
     if (key === "system-actors") {
       return {
-        data: { actors: [], backend: systemConfig.backend },
+        data: systemConfig.actorsPending ? undefined : { actors: [], backend: systemConfig.backend },
         isLoading: false,
       };
     }
@@ -77,6 +78,7 @@ describe("SystemPage Grafana action", () => {
     systemConfig.refetchOnMount = undefined;
     systemConfig.runtimeConfigPresent = true;
     systemConfig.backend = undefined;
+    systemConfig.actorsPending = false;
   });
 
   it.each([["ray" as const], [undefined]])("shows the Actors tab with backend %s", (backend) => {
@@ -94,6 +96,20 @@ describe("SystemPage Grafana action", () => {
 
     expect(screen.queryByRole("tab", { name: "Actors" })).toBeNull();
     expect(screen.getByText("Status, metrics and configuration")).not.toBeNull();
+  });
+
+  it("shows Status when the open Actors tab turns out to have no actors", async () => {
+    systemConfig.actorsPending = true;
+    const { rerender } = render(<SystemPage />);
+    await userEvent.click(screen.getByRole("tab", { name: "Actors" }));
+
+    systemConfig.actorsPending = false;
+    systemConfig.backend = "queue";
+    rerender(<SystemPage />);
+
+    expect(screen.queryByRole("tab", { name: "Actors" })).toBeNull();
+    expect(screen.getByRole("tab", { name: "Status" }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByText("API Status")).not.toBeNull();
   });
 
   it("refetches runtime configuration whenever the page mounts", () => {
