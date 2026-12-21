@@ -449,3 +449,12 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Why:** with `UPLOAD_STORE=fs`, the default, there is no URL to send. S3 keeps no SHA-256 of an object (D21), and an upload has none when deduplication is off; the size alone tells a cut copy from the whole file.
 - **Rejected:** an upload endpoint called before the job (two requests, and a file to clean up when the second never comes); hashing the file before each submission (one more full read per attempt).
 - **Impact:** a Gateway checks `sha256` only when it is sent. The URL mode costs one `stat` of the object per submission.
+
+## D39. What each `openrag-v1` answer means for the job
+
+**#1595**, `services/inference/parsers/remote/openrag_v1.py`, `services/inference/parsers/remote/images.py`. Status: taken.
+
+- **Decision:** `429` waits its `Retry-After` (busy); a `5xx`, a `408`, a timeout or a Gateway that can't be reached is an outage, retried later without charging the file, `502 SOURCE_UNREACHABLE` included; `404` on a job, or `cancelled` without our `DELETE`, is a lost job (`gone`), submitted again; `404`/`410` on a result fails the attempt as retryable and keeps the stored job, whose next poll finds it gone (the contract has a job and its result expire together); `400 SOURCE_MISMATCH` is retryable; any other `4xx` is the job's own failure, the Gateway's code in `error_reason`. Image URLs are fetched without credentials and without following redirects; a `4xx` on one is an invalid result.
+- **Why:** each case is what a later try can or can't heal: the next attempt signs a fresh URL and sends the file again, and a `401` or an unknown parser fails every try alike. A redirect could lead outside the image hosts the deployment allows.
+- **Rejected:** reading `503` with `Retry-After` as busy (the engine would wait out a cold start inside one attempt; the queue's retry does it without holding a slot); a retry on a result past retention inside the attempt (the engine resubmits only on `gone`, from a poll).
+- **Impact:** a misconfigured Gateway (bad token, parser not offered) fails each file as `unexpected` until fixed; the startup check against `GET /v1/parsers` is for the wiring.
