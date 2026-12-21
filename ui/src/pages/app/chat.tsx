@@ -639,17 +639,18 @@ function ChatView({
 
   const onKey = useEffectEvent((event: globalThis.KeyboardEvent) => {
     if (!visible) return;
+    const target = event.target instanceof Element ? event.target : null;
+    const inDialog = Boolean(target?.closest("[role=dialog], [role=alertdialog]"));
     if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "o") {
-      // An edit under way stays, and the browser keeps the key; a message being typed moves to the new chat.
-      if (editing) return;
+      // An edit under way or an open dialog stays, and the browser keeps the key; a message being typed moves to the new chat.
+      if (editing || inDialog) return;
       event.preventDefault();
       newChat(true);
       return;
     }
     if (event.key !== "Escape" || event.defaultPrevented) return;
     // Escape belongs to a menu, a field or the edit box first.
-    const target = event.target instanceof Element ? event.target : null;
-    if (target?.closest("[data-radix-popper-content-wrapper], [role=dialog]")) return;
+    if (inDialog || target?.closest("[data-radix-popper-content-wrapper]")) return;
     if (target?.closest("input, textarea, select, [contenteditable]")) return;
     if (openSource) closeSource();
   });

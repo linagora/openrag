@@ -92,3 +92,20 @@ it("lists what the chat will connect to, none of it usable yet", async () => {
 it("shows no LLM to a user who can't read which one answers", () => {
   expect(screen.queryByText(/default llm/i)).toBeNull();
 });
+
+it("leaves the new chat shortcut to an open dialog", () => {
+  const shortcut = () =>
+    new KeyboardEvent("keydown", { key: "O", ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true });
+  const dialog = document.body.appendChild(document.createElement("div"));
+  dialog.setAttribute("role", "dialog");
+  const field = dialog.appendChild(document.createElement("input"));
+
+  const inside = shortcut();
+  field.dispatchEvent(inside);
+  expect(inside.defaultPrevented).toBe(false);
+
+  dialog.remove();
+  const outside = shortcut();
+  document.body.dispatchEvent(outside);
+  expect(outside.defaultPrevented).toBe(true);
+});
