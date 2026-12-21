@@ -18,6 +18,14 @@ class DocumentStatus(str, Enum):
     CANCELLED = "CANCELLED"
 
 
+class QueueTaskDetails(dict[str, Any]):
+    """Carry the authorized row's state without adding a key to public details."""
+
+    def __init__(self, details: dict[str, Any], state: str) -> None:
+        super().__init__(details)
+        self.state = state
+
+
 # States a task/document cannot leave once reached. Single source of truth for
 # the cancellation guard shared by the indexing route, dispatcher, and
 # TaskStateManager — keep those in sync via this constant rather than
@@ -75,6 +83,7 @@ def normalize_degraded_stages(value: Any) -> list[str]:
 # actors, which makes this moot — it is only a defensive fallback if it doesn't.
 TASK_CREATED_AT_METADATA_KEY = "_openrag_job_created_at"
 TASK_FINISHED_AT_METADATA_KEY = "_openrag_job_finished_at"
+INDEXING_TASK_ID_METADATA_KEY = "_openrag_indexing_task_id"
 CONTENT_CLAIM_TOKEN_METADATA_KEY = "_openrag_content_claim_token"
 INDEXING_CONTENT_CLAIM_TOKEN_PREFIX = "task:"
 # A queue job's content claim names the job (IDX_03B_SPEC section 5): it lives

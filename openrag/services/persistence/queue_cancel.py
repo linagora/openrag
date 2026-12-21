@@ -98,10 +98,7 @@ async def cancel_queue_jobs_on(
             partition,
             ids,
         )
-        await connection.execute(
-            "DELETE FROM file_content_claims WHERE claim_token = ANY($1::text[])",
-            [f"{QUEUE_CONTENT_CLAIM_TOKEN_PREFIX}{job_id}" for job_id in ids],
-        )
+        await release_queue_content_claims_on(connection, ids)
         # Their slots, in one statement whatever the number of users: the
         # users' rows are locked above, and only the reservations this deletes
         # are given back.
@@ -130,6 +127,50 @@ async def cancel_queue_jobs_on(
     # The jobs this call ended or asked to stop: a running job asked before
     # (a repeated delete) isn't counted again.
     return len(asked) + len(ids)
+
+
+async def release_queue_content_claims_on(connection: asyncpg.Connection, job_ids: list[str]) -> int:
+    """Pass a claim to an unfinished replacement before releasing it."""
+    tokens = [f"{QUEUE_CONTENT_CLAIM_TOKEN_PREFIX}{job_id}" for job_id in job_ids]
+    transferred = await connection.fetchval(
+        """
+        WITH moved AS (
+            UPDATE file_content_claims AS claim
+               SET claim_token = $2 || next_job.id
+              FROM jobs AS previous
+              CROSS JOIN LATERAL (
+                  SELECT candidate.id
+                    FROM jobs AS candidate
+                   WHERE candidate.partition_id = previous.partition_id
+                     AND candidate.partition = previous.partition AND candidate.file_id = previous.file_id
+                     AND candidate.lane IS NOT NULL AND candidate.status IN ('QUEUED', 'SERIALIZING')
+                     AND candidate.payload -> 'metadata' ->> 'content_sha256'
+                         = previous.payload -> 'metadata' ->> 'content_sha256'
+                     AND candidate.id <> ALL($3::text[])
+                   ORDER BY (candidate.status = 'SERIALIZING') DESC, candidate.created_at DESC, candidate.id DESC
+                   LIMIT 1
+              ) AS next_job
+             WHERE claim.claim_token = $2 || previous.id AND claim.claim_token = ANY($1::text[])
+               AND claim.partition_name = previous.partition AND claim.file_id = previous.file_id
+               AND claim.content_sha256 = previous.payload -> 'metadata' ->> 'content_sha256'
+            RETURNING 1
+        )
+        SELECT count(*)::integer FROM moved
+        """,
+        tokens,
+        QUEUE_CONTENT_CLAIM_TOKEN_PREFIX,
+        job_ids,
+    )
+    released = await connection.fetchval(
+        """
+        WITH removed AS (
+            DELETE FROM file_content_claims WHERE claim_token = ANY($1::text[]) RETURNING 1
+        )
+        SELECT count(*)::integer FROM removed
+        """,
+        tokens,
+    )
+    return transferred + released
 
 
 async def lock_delete_users_on(connection: asyncpg.Connection, *, partition: str, file_id: str | None = None) -> None:
