@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -42,10 +43,22 @@ from core.utils.logging import get_logger
 
 logger = get_logger()
 
+
+@dataclass(frozen=True)
+class UnservedJobsOutcome:
+    """``failed`` ended now; ``remaining`` still wait in a lane (busy, already committed, or the sweeper's lock never freed)."""
+
+    failed: int
+    remaining: int
+
+
 _UNSERVED_QUEUE_JOB_ERROR = (
-    "The indexing backend went back from the queue to Ray while this job was waiting; it was never run. "
+    "The indexing backend went back from the queue to Ray while this job was waiting, so it will not run. "
     "Upload the file again."
 )
+#: The sweeper holds its lock for a short round: wait for it rather than answer "none failed".
+_UNSERVED_LOCK_RETRIES = 50
+_UNSERVED_LOCK_RETRY_SECONDS = 0.2
 
 _ACTIVE_STATES = ("QUEUED", "SERIALIZING")
 _DURABLE_TASK_LIMIT = 500
@@ -82,27 +95,42 @@ class JobService:
         self._job_repo = job_repo
         self._stage_progress_manager = stage_progress_manager
 
-    async def fail_unserved_queue_jobs(self, *, batch_size: int = 100) -> int:
-        """Fail the queue jobs a Ray backend will never run; returns how many (IDX_03, rollback).
+    async def fail_unserved_queue_jobs(self, *, batch_size: int = 100) -> UnservedJobsOutcome:
+        """Fail the queue jobs a Ray backend will never run (IDX_03, rollback).
 
-        Each client gets its failure callback, as for any failed job.
+        Each client gets its failure callback, as for any failed job. Pages
+        through every candidate, so a job left queued (busy, or already
+        committed) never hides the ones after it; ``remaining`` is what is still
+        queued when it ends, so a zero is never a guess.
         """
         if self._job_repo is None:
-            return 0
+            return UnservedJobsOutcome(failed=0, remaining=0)
         from services.workers.indexing_callback import send_indexing_callback
         from services.workers.queue_sweeper import send_queue_callback
 
         total = 0
+        after: str | None = None
+        busy = 0
         while True:
-            failed = await self._job_repo.fail_unserved_queue_jobs(error=_UNSERVED_QUEUE_JOB_ERROR, limit=batch_size)
-            for job_id in failed:
+            result = await self._job_repo.fail_unserved_queue_jobs(
+                error=_UNSERVED_QUEUE_JOB_ERROR, limit=batch_size, after=after
+            )
+            if not result.lock_acquired:
+                busy += 1
+                if busy > _UNSERVED_LOCK_RETRIES:
+                    break
+                await asyncio.sleep(_UNSERVED_LOCK_RETRY_SECONDS)
+                continue
+            for job_id in result.failed:
                 try:
                     await send_queue_callback(self._job_repo, job_id, send_indexing_callback)
                 except Exception as exc:  # noqa: BLE001 - a callback never changes the outcome
                     logger.warning("Queue callback was not sent", job_id=job_id, error_type=type(exc).__name__)
-            total += len(failed)
-            if len(failed) < batch_size:
-                return total
+            total += len(result.failed)
+            if result.examined < batch_size:
+                break
+            after = result.last_id
+        return UnservedJobsOutcome(failed=total, remaining=await self._job_repo.count_unserved_queue_jobs())
 
     async def _call(self, submit: Any, task_description: str) -> Any:
         """Route TaskStateManager calls through the centralized Ray helper.

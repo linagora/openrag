@@ -30,7 +30,11 @@ fence, quota slot and content claim, and sends its failure callback.
 **Permissions:**
 - Requires admin role
 
-**Response:** `{"failed": <count>}`. Refused with 409 while the backend is `queue`.
+A job that already committed its file is left queued (it never ends `FAILED`: it
+finishes when a queue worker runs again), and so is one whose locks stay busy.
+
+**Response:** `{"failed": <count>, "remaining": <count>}`, `remaining` being the jobs
+still waiting in a lane. Refused with 409 while the backend is `queue`.
 """,
 )
 async def fail_unserved_queue_jobs(
@@ -44,7 +48,8 @@ async def fail_unserved_queue_jobs(
             code="INDEXING_BACKEND_IS_QUEUE",
             status_code=409,
         )
-    return {"failed": await service.fail_unserved_queue_jobs()}
+    outcome = await service.fail_unserved_queue_jobs()
+    return {"failed": outcome.failed, "remaining": outcome.remaining}
 
 
 @router.get(

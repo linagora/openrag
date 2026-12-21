@@ -70,6 +70,23 @@ QueueCancelOutcome = Literal["cancelled", "requested", "committed", "already_ter
 
 
 @dataclass(frozen=True)
+class UnservedFailResult:
+    """What one pass of failing the jobs a Ray backend will never run did.
+
+    ``examined`` and ``last_id`` let the caller page through the candidates
+    (``after=last_id``) without meeting the same skipped job again; a pass that
+    examined fewer than its limit reached the end. ``lock_acquired`` is false
+    when the sweeper's lock was busy: nothing was examined, so a zero is not an
+    answer.
+    """
+
+    lock_acquired: bool = False
+    failed: tuple[str, ...] = field(default_factory=tuple)
+    examined: int = 0
+    last_id: str | None = None
+
+
+@dataclass(frozen=True)
 class QueueSweepResult:
     """What one sweeper round did (IDX_03B_SPEC T8 and section 5).
 
@@ -311,13 +328,17 @@ class JobRepository(ABC):
         """Queue jobs waiting in a lane (``QUEUED``), which a Ray backend never claims."""
 
     @abstractmethod
-    async def fail_unserved_queue_jobs(self, *, error: str, limit: int = 100) -> list[str]:
+    async def fail_unserved_queue_jobs(
+        self, *, error: str, limit: int = 100, after: str | None = None
+    ) -> UnservedFailResult:
         """Fail the ``QUEUED`` queue jobs, for a deployment that went back to Ray.
 
         Ends each ``FAILED`` with ``dependency_unavailable`` (a retryable code),
         releases its fence, slot and content claim, and records its upload for
-        cleanup. Returns the ids failed, whose callbacks the caller sends. A job
-        whose locks are busy is left for the next call.
+        cleanup. Returns the ids failed, whose callbacks the caller sends.
+        Looks at ``limit`` candidates after id ``after``. A job whose locks are
+        busy, and one that already committed its file (I8: it never ends
+        ``FAILED``; it finishes when a queue worker runs again), is left queued.
         """
 
     @abstractmethod

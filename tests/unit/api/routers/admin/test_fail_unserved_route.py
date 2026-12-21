@@ -8,6 +8,7 @@ from api.routers.admin.jobs import router as jobs_router
 from di.providers import get_config, get_job_service
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from services.orchestrators.job_service import UnservedJobsOutcome
 
 
 class _Settings:
@@ -16,13 +17,14 @@ class _Settings:
 
 
 class _Service:
-    def __init__(self, failed: int) -> None:
+    def __init__(self, failed: int, remaining: int = 0) -> None:
         self.failed = failed
+        self.remaining = remaining
         self.calls = 0
 
-    async def fail_unserved_queue_jobs(self) -> int:
+    async def fail_unserved_queue_jobs(self) -> UnservedJobsOutcome:
         self.calls += 1
-        return self.failed
+        return UnservedJobsOutcome(failed=self.failed, remaining=self.remaining)
 
 
 def _client(service: _Service, backend: str) -> TestClient:
@@ -38,11 +40,11 @@ def _client(service: _Service, backend: str) -> TestClient:
 
 
 def test_it_fails_the_waiting_jobs_and_reports_how_many_with_the_ray_backend():
-    service = _Service(failed=3)
+    service = _Service(failed=3, remaining=2)
 
     response = _client(service, "ray").post("/queue/fail-unserved")
 
-    assert (response.status_code, response.json(), service.calls) == (200, {"failed": 3}, 1)
+    assert (response.status_code, response.json(), service.calls) == (200, {"failed": 3, "remaining": 2}, 1)
 
 
 def test_it_refuses_while_the_backend_is_the_queue():
