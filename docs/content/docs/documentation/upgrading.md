@@ -377,48 +377,76 @@ them in the API's local time and compared them with the database's. This release
 uses UTC for both. Each release therefore misreads the other's sessions by the
 offset: they end early, or stay valid after their expiry. Never let the two
 releases run side by side, and don't let one inherit the other's sessions: the new
-release must not start until the table is empty. To upgrade:
+release must not start until the table is empty.
+
+The commands use the variables of
+[2.2.x to 2.3.0 with Docker Compose](#22x-to-230-with-docker-compose) (`DC`, `SVC`,
+`PG_USER`, `DB`) and of [2.2.x to 2.3.0 on Kubernetes](#22x-to-230-on-kubernetes)
+(`NS`, `RELEASE`, `FULLNAME`, `VALUES`, `PG_POD`, `PG_USER`, `DB`), with
+`CHART_VERSION` set to this release's chart version. To upgrade:
 
 1. Stop every API replica of the previous release, and keep the new one from
    starting:
-   - **Docker Compose:** `$DC stop $SVC`, with `DC` and `SVC` set as in
-     [2.2.x to 2.3.0 with Docker Compose](#22x-to-230-with-docker-compose).
-     `up -d` alone would replace the container with no gap to empty the table in.
-   - **Kubernetes:** run `helm upgrade` to this release with
-     `--set openrag.replicas=0`, whatever else you deploy. A plain `helm upgrade`
-     brings the replicas back to `openrag.replicas` and starts the new pods before
-     the table is emptied; without the embedded Ray, the chart also replaces the
-     pods one at a time, so both releases would serve together. If the chart runs
-     the Ray cluster (`ray.enabled: true`), delete every Ray pod too, as in
+   - **Docker Compose:** `$DC stop $SVC`. `up -d` alone would replace the container
+     with no gap to empty the table in.
+   - **Kubernetes:** upgrade to this release with your values file and every
+     `--set` you deploy with, plus `--set openrag.replicas=0`:
+
+     ```bash
+     helm upgrade "$RELEASE" oci://ghcr.io/linagora/openrag-stack \
+       --version "$CHART_VERSION" -n "$NS" -f "$VALUES" --set openrag.replicas=0
+     ```
+
+     Without that flag, `helm upgrade` starts the new pods before the table is emptied;
+     without the embedded Ray, the chart also replaces the pods one at a time, so
+     both releases would serve together. Don't use `--reuse-values`: it keeps the
+     previous chart's defaults. If the chart runs the Ray cluster
+     (`ray.enabled: true`), delete every Ray pod too, as in
      [recreate the Ray pods](#openrag-235-on-kubernetes-recreate-the-ray-pods).
    - **`ENABLE_RAY_SERVE=true` on a Ray cluster you run yourself:** the API runs on
-     that cluster and outlives the OpenRAG containers or pods. Stop it there with
-     `serve shutdown -a http://<Ray head>:8265 -y`, which deletes every Ray Serve
-     application on that cluster.
+     that cluster and outlives the OpenRAG containers or pods. On a cluster that
+     serves only OpenRAG, stop it with `serve shutdown -a http://<Ray head>:8265 -y`,
+     which deletes every Ray Serve application on that cluster.
 2. Once no API replica of the previous release runs, empty the table in the OpenRAG
    database, as the user OpenRAG connects with:
-   - **Docker Compose:**
-     `$DC exec rdb psql -U "$PG_USER" -d "$DB" -c "DELETE FROM oidc_sessions"`, with
-     `PG_USER` and `DB` set as in the same section;
+   - **Docker Compose, with the bundled PostgreSQL (`rdb`):**
+     `$DC exec rdb psql -U "$PG_USER" -d "$DB" -c "DELETE FROM oidc_sessions"`;
    - **Kubernetes, with the bundled PostgreSQL:**
 
      ```bash
-     kubectl exec -n <release namespace> <fullname>-postgresql-0 -- sh -c 'PGPASSWORD="${POSTGRES_PASSWORD:-$(cat "$POSTGRES_PASSWORD_FILE")}" psql -h 127.0.0.1 -U "${POSTGRES_USER:-postgres}" -d <OpenRAG database> -c "DELETE FROM oidc_sessions"'
+     kubectl exec -n "$NS" "$PG_POD" -- env PGUSER="$PG_USER" PGDATABASE="$DB" \
+       sh -c 'PGPASSWORD="$(cat /opt/bitnami/postgresql/secrets/password)" psql -c "DELETE FROM oidc_sessions"'
      ```
 
-   - **any other PostgreSQL:** `DELETE FROM oidc_sessions;` in `psql`.
-3. Start this release: on Docker Compose, `$DC up -d`; on Kubernetes, run the same
-   `helm upgrade` again without `--set openrag.replicas=0`. On a Ray cluster you run
-   yourself, start this release's API there as you deploy it. Everyone signs in
-   again. API tokens are not affected.
+   - **any other PostgreSQL** (`POSTGRES_HOST` set to your own server, on Docker
+     Compose as on Kubernetes): `DELETE FROM oidc_sessions;` in `psql`, on the
+     database OpenRAG uses.
+3. Start this release:
+   - **Docker Compose:** `$DC up -d`.
+   - **Kubernetes:** the same `helm upgrade`, without `--set openrag.replicas=0`:
+
+     ```bash
+     helm upgrade "$RELEASE" oci://ghcr.io/linagora/openrag-stack \
+       --version "$CHART_VERSION" -n "$NS" -f "$VALUES"
+     ```
+
+     Keep `-f "$VALUES"`: with no values given, or with `--reuse-values`, Helm
+     keeps the previous revision's, `openrag.replicas=0` included. If
+     `kubectl get deploy -n "$NS" "$FULLNAME-openrag"` still shows zero replicas
+     afterwards, scale it back to your usual count.
+   - **On a Ray cluster you run yourself:** start this release's API there as you
+     deploy it.
+
+   Everyone signs in again. API tokens are not affected.
 
 To roll back, do the same in the other direction: stop every replica of this
-release and keep the previous one from starting (on Kubernetes, `helm rollback`
-brings the previous replicas back at once: run `helm upgrade` to the previous chart
-with `--set openrag.replicas=0` instead), empty the table, then start the previous
-release. This keeps the previous release from misreading this release's sessions,
-but its own problem comes back: when the API and PostgreSQL are in different time
-zones, logins can fail, or a session can stay valid after its expiry.
+release and keep the previous one from starting, empty the table, then start the
+previous release. On Kubernetes, run the two `helm upgrade` commands with the
+previous chart's `--version` instead of `helm rollback`, which brings the previous
+replicas back at once. This keeps the previous release from misreading this
+release's sessions, but its own problem comes back: when the API and PostgreSQL are
+in different time zones, logins can fail, or a session can stay valid after its
+expiry.
 
 ## OpenRAG 2.3.7: the reranker model revision
 
