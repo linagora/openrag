@@ -8,7 +8,8 @@ faked. Each test asserts behaviour the legacy router used to own.
 
 from __future__ import annotations
 
-from datetime import timedelta
+import time
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from core.auth.chainlit import CHAINLIT_IDP_LOGOUT_MAX_AGE_SECONDS
@@ -321,6 +322,35 @@ async def test_callback_happy_path_creates_session():
     assert sess.session_token_hash == hash_session_token(result.session_cookie_value)
     # IdP tokens are stored encrypted, not in the clear.
     assert sess.access_token_encrypted not in (None, b"acctok")
+
+
+@pytest.fixture(params=["UTC", "Asia/Tokyo", "America/New_York"])
+def process_timezone(request, monkeypatch):
+    with monkeypatch.context() as env:
+        env.setenv("TZ", request.param)
+        time.tzset()
+        yield request.param
+    time.tzset()
+
+
+@pytest.mark.asyncio
+async def test_session_expiry_is_utc_whatever_the_process_timezone(process_timezone):
+    """The database compares the stored expiry with its own UTC clock."""
+    srepo = FakeSessionRepo()
+    svc = _service(
+        user_repo=FakeUserRepo({"kc-alice": User(id=7, external_user_id="kc-alice")}),
+        session_repo=srepo,
+        client=FakeOIDCClient(bundle=_bundle(refresh_token=None, expires_in=3600)),
+    )
+    state, cookie = await _login_and_get_state(svc)
+    await svc.handle_oidc_callback(code="abc", state=state, state_cookie_raw=cookie)
+
+    utc_now = datetime.now(UTC).replace(tzinfo=None)
+    [session] = srepo.created
+    assert abs(session.session_expires_at - utc_now - timedelta(hours=1)) < timedelta(minutes=1)
+
+    assert not svc.oidc_session_needs_refresh({"access_token_expires_at": utc_now + timedelta(minutes=10)})
+    assert svc.oidc_session_needs_refresh({"access_token_expires_at": utc_now - timedelta(minutes=10)})
 
 
 @pytest.mark.asyncio
@@ -1337,3 +1367,27 @@ async def test_request_partitions_skip_reserved_names():
     )
     partitions = await _service(membership_repo=repo).list_user_partitions_for_request(7)
     assert [(p["partition"], p["role"]) for p in partitions] == [("team", "editor")]
+
+
+def test_authorize_manage_members_owner_or_admin_only():
+    """#287: an admin manages any partition's members; otherwise only its owner."""
+    owner_of_legal = [{"partition": "legal", "role": "owner"}, {"partition": "hr", "role": "editor"}]
+    resource = {"partition": "legal", "user_partitions": owner_of_legal}
+    assert AuthService.authorize(
+        user={"id": 7, "is_admin": False}, action="partition:manage_members", resource=resource
+    )
+    assert AuthService.authorize(
+        user={"id": 1, "is_admin": True},
+        action="partition:manage_members",
+        resource={"partition": "legal", "user_partitions": []},
+    )
+    for partition in ("hr", "secret"):
+        assert not AuthService.authorize(
+            user={"id": 7, "is_admin": False},
+            action="partition:manage_members",
+            resource={"partition": partition, "user_partitions": owner_of_legal},
+        )
+    assert not AuthService.authorize(user={"id": 7, "is_admin": False}, action="partition:manage_members")
+    assert not AuthService.authorize(
+        user=None, action="partition:manage_members", resource=resource | {"user_partitions": []}
+    )

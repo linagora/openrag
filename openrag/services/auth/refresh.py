@@ -6,11 +6,9 @@ found; a no-op when the access token is still fresh.
 
 Timezone policy
 ---------------
-Phase 2 stores all OIDC session timestamps as **naive local time** via
-``datetime.now()`` (see ``test_oidc_sessions.py`` and
-``PartitionFileManager.get_oidc_session_by_token``). We match that style
-everywhere in this module to avoid tz-mismatch bugs when comparing
-``access_token_expires_at`` against "now".
+OIDC session timestamps are stored as **naive UTC**. "Now" is always
+:func:`services.auth.session_tokens.session_now`, never ``datetime.now()``,
+which is the API process's local time.
 
 Refresh-token stampede guard (M1)
 ---------------------------------
@@ -42,7 +40,7 @@ from typing import Any
 
 from core.utils.logging import get_logger
 from services.auth.deps import get_oidc_client
-from services.auth.session_tokens import decrypt_token, encrypt_token
+from services.auth.session_tokens import decrypt_token, encrypt_token, session_now
 
 _REFRESH_BUFFER = timedelta(seconds=60)
 _STAMPEDE_WINDOW = timedelta(seconds=5)
@@ -64,7 +62,7 @@ def _to_dt(val: Any) -> datetime:
 
 
 def session_needs_refresh(session: dict[str, Any], *, now: datetime | None = None) -> bool:
-    now = now or datetime.now()
+    now = now or session_now()
     expires_at = _to_dt(session["access_token_expires_at"])
     return expires_at <= now or (bool(session.get("refresh_token_encrypted")) and expires_at <= now + _REFRESH_BUFFER)
 
@@ -81,7 +79,7 @@ def session_was_refreshed_since(
     if previous_refresh_at is not None and _to_dt(current_refresh_at) <= _to_dt(previous_refresh_at):
         return False
 
-    return _to_dt(current["access_token_expires_at"]) > (now or datetime.now())
+    return _to_dt(current["access_token_expires_at"]) > (now or session_now())
 
 
 async def refresh_session_if_needed(
@@ -109,7 +107,7 @@ async def refresh_session_if_needed(
     The session dict returned mirrors the DB row shape produced by
     ``PartitionFileManager._oidc_session_to_dict``.
     """
-    now = datetime.now()
+    now = session_now()
 
     access_exp = _to_dt(session["access_token_expires_at"])
     if access_exp > now + _REFRESH_BUFFER:
@@ -133,7 +131,7 @@ async def refresh_session_if_needed(
                     "Stampede-guard re-read failed; falling through to refresh"
                 )
                 fresh = None
-            now = datetime.now()
+            now = session_now()
             if fresh is not None:
                 fresh_exp = _to_dt(fresh["access_token_expires_at"])
                 if fresh_exp > now:
@@ -166,7 +164,7 @@ async def refresh_session_if_needed(
                 "Post-failure re-read of OIDC session failed — invalidating"
             )
             return None
-        now = datetime.now()
+        now = session_now()
         if fresh is not None and session_was_refreshed_since(session, fresh, now=now):
             return fresh
         return None
