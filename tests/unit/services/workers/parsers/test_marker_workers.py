@@ -478,7 +478,11 @@ def _bare_marker_pool():
     pool_class = marker_workers.MarkerPool.__ray_metadata__.modified_class
     pool = pool_class.__new__(pool_class)
     pool.logger = _NullLogger()
-    pool.config = SimpleNamespace(loader=SimpleNamespace(marker_max_task_retry=0, marker_retry_base_delay=0.01))
+    pool.config = SimpleNamespace(
+        loader=SimpleNamespace(
+            marker_max_task_retry=0, marker_retry_base_delay=0.01, marker_max_image_mb_per_document=0
+        )
+    )
     pool._queue = FairSlotQueue()
     pool._queue.put_nowait("worker-1")
     return pool
@@ -1282,7 +1286,7 @@ async def test_parse_splits_the_pages_off_the_event_loop(monkeypatch):
     window: list[int] = []
 
     async def _fake_dispatch(path, *, extract_images=True):
-        return "<page1>{1}[PAGE_SEP]text", {"_page_1_Picture_0.png": object()}
+        return "<page1>{1}[PAGE_SEP]text", {"_page_1_Picture_0.png": object()}, 0
 
     def _slow_split(markdown):
         window.append(ticks)
@@ -1321,7 +1325,7 @@ async def test_parse_takes_decoded_figures_from_an_older_pool(monkeypatch):
     figures = {"_page_0_Picture_0.png": object(), "_page_2_Figure_1.jpeg": object()}
 
     async def _fake_dispatch(path, *, extract_images=True):
-        return "<page1>{1}[PAGE_SEP]text", figures
+        return "<page1>{1}[PAGE_SEP]text", figures, 0
 
     monkeypatch.setattr(loader, "_dispatch", _fake_dispatch)
 
@@ -1609,7 +1613,7 @@ async def test_parse_hands_the_documents_image_hint_to_the_pool(monkeypatch):
 
     async def _fake_dispatch(path, *, extract_images=True):
         seen.append(extract_images)
-        return "<page1>{1}[PAGE_SEP]text", {}
+        return "<page1>{1}[PAGE_SEP]text", {}, 0
 
     monkeypatch.setattr(loader, "_dispatch", _fake_dispatch)
 
@@ -1627,7 +1631,7 @@ async def test_parse_hands_encoded_figures_over_as_bytes(monkeypatch):
     figures = {"_page_0_Picture_0.jpeg": b"\x89PNG-one", "_page_2_Figure_1.jpeg": b"\x89PNG-two"}
 
     async def _fake_dispatch(path, *, extract_images=True):
-        return "<page1>{1}[PAGE_SEP]text", figures
+        return "<page1>{1}[PAGE_SEP]text", figures, 0
 
     monkeypatch.setattr(loader, "_dispatch", _fake_dispatch)
 

@@ -54,6 +54,13 @@ class _Backend:
     def chunk_args(self, page_range, **options):
         return (page_range, options)
 
+    def joiner(self, file_name):
+        return self
+
+    @staticmethod
+    def admit(chunk):
+        return chunk
+
     def join(self, chunks):
         markdown = "\n\n".join(text for text, _ in chunks)
         images = {key: image for _, found in chunks for key, image in found.items()}
