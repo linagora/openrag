@@ -404,6 +404,16 @@ tests:
               summary: "Retrieval is dropping chunks whose file is missing from the catalog"
 
   - interval: 1m
+    name: a stale version dropped alone does not fire (a replace that succeeds shows one briefly)
+    input_series:
+      - series: "openrag_retrieval_stale_chunks_dropped_total"
+        values: "0+0x5 3+0x80"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: OpenRagCatalogDriftDetected
+        exp_alerts: []
+
+  - interval: 1m
     name: a flat counter is silence, not drift
     input_series:
       - series: "openrag_retrieval_orphan_chunks_dropped_total"

@@ -13,6 +13,19 @@ The commands are written for bash. In zsh, run `setopt interactive_comments sh_w
 first. Without it, zsh does not treat `#` as the start of a comment and does not
 split `$DC` into `docker compose`, so the commands below fail.
 
+## OpenRAG UNRELEASED: a replace keeps the file's metadata
+
+Replacing a file (`PUT /indexer/partition/{partition}/file/{file_id}`) now keeps the
+metadata the previous version had: `created_at`, `title`, `relationship_id`,
+`parent_id` and any custom key. Keys the request sends replace those values; until now,
+a key left out was dropped. What described the previous bytes is not kept: the file
+name, size and content hash come from the new file, and `mimetype`, `language` and
+`source_url` only if the request sends them.
+
+A client that relied on a replace to drop a key now keeps it. To change a kept value,
+send the key again in the replace's `metadata`; this includes
+`relationship_id` and `parent_id`, which a replace without them no longer clears.
+
 ## OpenRAG UNRELEASED: Marker memory on large PDFs
 
 Marker no longer extracts the images of a PDF whose partition does not caption
@@ -23,6 +36,12 @@ as before. A chunk of pages whose largest page would render above
 `MARKER_MAX_PAGE_MEGAPIXELS` is rendered at a lower dpi, all its pages alike. At
 the default of 16, a chunk whose pages are all A2 or smaller is untouched. See
 `env_vars.md`.
+
+A PDF now keeps at most `MARKER_MAX_IMAGE_MB_PER_DOCUMENT` of images for
+captioning, 512 MiB by default. A PDF with more, whose images were all captioned
+until now when memory held, loses the captions of the page ranges past it and is
+marked degraded at `caption`; its text is indexed in full. Set it to `0` to keep
+every image; the chart lists it, commented out, beside `MARKER_MAX_PAGE_MEGAPIXELS`.
 
 This release moves the indexer actors to a new generation, `v26`: the pipeline
 now tells the parser whether to extract images, which an older worker never does,
@@ -41,7 +60,10 @@ On an external cluster, retire the previous generation there (`v22` from 2.3.7,
 The `MarkerPool` actor is detached too, and is replaced by `MarkerPool-v2` in
 this release (see [where uploaded files are stored](#openrag-unreleased-where-uploaded-files-are-stored)):
 the new pool extracts images only when needed. On an external Ray cluster, kill
-the previous `MarkerPool` once no previous replica indexes.
+the previous `MarkerPool` once no previous replica indexes. From a build of
+`develop`, kill its `MarkerPool-v2` too: a pool from before
+`MARKER_MAX_IMAGE_MB_PER_DOCUMENT` returns a conversion this release's indexer
+workers can't read, and every PDF fails until it is replaced.
 
 ## OpenRAG UNRELEASED: query expansion removed
 

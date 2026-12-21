@@ -627,8 +627,8 @@ class AuthService:
         Each ``action`` owns its rule here; an unknown action is a programming error
         and is denied loudly rather than silently allowed.
 
-        Intentionally minimal today (the only migrated action is task access). Other
-        checks (partition roles via :meth:`check_partition_access`) will migrate here.
+        Intentionally minimal today (task access and managing a partition's members).
+        Other checks (partition roles via :meth:`check_partition_access`) will migrate here.
 
         TODO(org): add an org-admin tier — allow when ``user`` is an admin of the
         organization that owns ``resource`` (``resource['org_id'] == user's org``).
@@ -646,6 +646,18 @@ class AuthService:
                 owner_id = (resource or {}).get("user_id")
                 user_id = cls._uget(user, "id", None)
                 return owner_id is not None and user_id is not None and owner_id == user_id
+            case "partition:manage_members":
+                # An admin can already regenerate any user's token and act as the
+                # partition's owner, so managing members directly gives them nothing
+                # new; it only spares the detour (#287). Reading the partition's
+                # documents still takes a membership or SUPER_ADMIN_MODE.
+                if cls._uget(user, "is_admin", False):
+                    return True
+                partition = (resource or {}).get("partition")
+                memberships = (resource or {}).get("user_partitions") or []
+                return any(
+                    m.get("partition") == partition and m.get("role") == PartitionRole.OWNER.value for m in memberships
+                )
             case _:
                 raise ValueError(f"Unknown authorization action: {action!r}")
 
