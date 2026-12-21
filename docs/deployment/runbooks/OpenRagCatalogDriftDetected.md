@@ -22,10 +22,10 @@ Retrieval is returning chunks from the vector store for files the **catalog does
 about**, and dropping them. The two stores disagree: Milvus still holds vectors for a
 file Postgres no longer lists. This alert reads `openrag_retrieval_orphan_chunks_dropped_total`.
 
-A second counter, `openrag_retrieval_stale_chunks_dropped_total`, counts chunks of an **older
+A second counter, `openrag_retrieval_stale_chunks_dropped_total`, counts chunks of a **different
 version** of a file the catalog does know. It is not in this alert: a replace that succeeds still
-shows one for a moment (the new version is searchable before its catalog commit, the old one
-until its cleanup runs), and an hour-long `increase()` would keep a critical alert up after every
+shows one for a moment (until its catalog commit, the new version's chunks are hidden and the old
+ones stay searchable; after it, the old ones are hidden until its cleanup runs), and an hour-long `increase()` would keep a critical alert up after every
 replace. A replace commits its catalog write first and deletes the replaced chunks after,
 best-effort; when that delete fails, both versions stay in Milvus and search hides the older one.
 The dashboard's "Older version" series is an hourly `increase()`, so it holds drops from replaces that
@@ -78,7 +78,7 @@ problem and gives you a foothold, but it is not an inventory — do not try to e
 the affected files from the logs. Query the two stores directly once you know which
 partition is involved.
 
-A drop of an older version logs its own line, "Dropped chunks of an older version of a
+A drop of a different version logs its own line, "Dropped chunks of a different version of a
 file", with the same `dropped_chunks` and `dropped_files` and a `stale_files_sample` of
 `{partition, file_id}` pairs, under the same once-per-minute limit. It does not fire this alert.
 
@@ -109,7 +109,11 @@ Check the unverified findings and run the scan again once the grace period has p
 concluding there is nothing to do. The findings are diagnostic: `--repair` removes only aged orphans,
 so nothing deletes reported chunks for you. Search hides only the chunks an indexing task marked
 (`_openrag_indexing_task_id`); an unmarked chunk, from an older file, may be reported while search
-still serves it. Delete by hand only the reported chunks that carry that marker.
+still serves it. Delete by hand only the reported chunks that carry that marker, and only once no
+upload or replace of that file is still running: a marker and an older time don't prove a replace
+has finished, and one still running can commit after the scan and point the catalog at the chunks
+you deleted. Wait until the partition has no unfinished indexing jobs, scan again, and delete only
+what that scan still reports.
 
 ## Expect it to keep firing while you work
 
