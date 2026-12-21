@@ -104,8 +104,19 @@ class WorkspaceRepository(ABC):
         *,
         expected_created_at: datetime | None = None,
         expected_created_at_is_null: bool = False,
+        queue_attempt: tuple[str, int, str] | None = None,
     ) -> list[str] | None:
         """Attach files to a workspace. Returns the file_ids that could not be resolved.
+
+        ``queue_attempt`` is ``(job_id, attempt, lease_owner)`` for a queue
+        worker's attachment: the attachment is refused with
+        ``FileFenceLostError`` unless that attempt still holds the files'
+        fences and the job's token, checked in the transaction that inserts.
+        When the job's commit recorded its attachment, the file goes to the
+        workspace row recorded then, once: one already attached by the job is
+        left alone (a link removed since stays removed), and one whose row is
+        gone resolves nothing (a workspace recreated with the same id doesn't
+        get the file).
 
         Returns ``None`` when a generation precondition is supplied and the
         workspace no longer matches it (a same-ID replacement).

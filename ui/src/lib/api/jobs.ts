@@ -33,6 +33,8 @@ export interface TaskDetails {
   partition: string;
   metadata: Record<string, unknown>;
   user_id: number;
+  error_code?: string | null;
+  first_failed_at?: string | null;
   failed_stage?: string;
   degraded_stages?: string[];
 }
@@ -131,7 +133,7 @@ export interface TaskStatus {
 }
 
 export interface QueueInfo {
-  workers: { total_slots: number; pool_size: number; max_per_actor: number };
+  workers: { total_slots: number | null; pool_size: number | null; max_per_actor: number | null };
   tasks: {
     active: number;
     active_statuses: Record<string, number>;

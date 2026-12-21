@@ -1465,3 +1465,25 @@ def test_drop_uncaptioned_image_refs_keeps_only_text_that_still_means_something(
         "d ![](https://example.com/x.png) e <image_description>cap</image_description>",
     ]
     assert out.text_blocks[0].page_number == 1
+
+
+@pytest.mark.asyncio
+async def test_with_no_collection_yet_the_queue_cleanups_remove_nothing():
+    """A deployment that never stored a chunk has no collection; a delete against it would raise."""
+    from services.workers.stages.store import remove_job_vectors
+
+    store = FakeVectorStore(count=2)
+
+    async def no_collection(_name: str) -> bool:
+        return False
+
+    async def refuse(_filters: dict) -> int:
+        raise AssertionError("no delete against a missing collection")
+
+    store.collection_exists = no_collection
+    store.delete_by_filter = refuse
+    common = {"partition": "p", "file_id": "f", "job_id": "job-1"}
+
+    assert await remove_attempt_vectors(store, **common, attempt=3) == 0
+    assert await remove_earlier_attempt_vectors(store, **common, attempt=3, indexed_by_job=None) == 0
+    assert await remove_job_vectors(store, **common) == 0

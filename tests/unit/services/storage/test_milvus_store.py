@@ -22,6 +22,7 @@ from decimal import Decimal
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import grpc
 import numpy as np
 import pytest
 import services.storage.milvus_store as milvus_store_module
@@ -34,11 +35,14 @@ from core.utils.exceptions import (
     UnexpectedVDBError,
     VDBConnectionError,
     VDBCreateOrLoadCollectionError,
+    VDBDeleteError,
+    VDBDeleteUnavailableError,
     VDBInsertError,
     VDBSchemaMigrationRequiredError,
     VDBSearchError,
     VDBUnavailableError,
 )
+from core.utils.failure_kind import classify_failure
 from core.vector_stores import VectorStore
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -390,6 +394,17 @@ def vdb_config() -> VectorDBConfig:
         hybrid_search=True,
         schema_version=1,
     )
+
+
+class _RpcError(grpc.RpcError):
+    """A raw gRPC error as pymilvus re-raises it, with its code."""
+
+    def __init__(self, code: grpc.StatusCode) -> None:
+        super().__init__(code.name)
+        self._code = code
+
+    def code(self) -> grpc.StatusCode:
+        return self._code
 
 
 @pytest.fixture
@@ -1596,6 +1611,24 @@ class TestRawEntitySizing:
         assert len(convert_to_json(self._dynamic_payload(inserted))) <= 84
 
 
+def _answer(code: int, *, deleted: int = 0) -> Any:
+    """What pymilvus's async delete handler returns: Milvus's raw answer, its status unchecked."""
+    from pymilvus.client.abstract import MutationResult
+    from pymilvus.grpc_gen import common_pb2, milvus_pb2
+
+    return MutationResult(
+        milvus_pb2.MutationResult(status=common_pb2.Status(code=code, reason="refused"), delete_cnt=deleted)
+    )
+
+
+def _delete_connection(store: MilvusVectorStore, *answers: Any) -> Any:
+    """The async client's connection, answering each delete with the next of ``answers`` (raised if an error)."""
+    connection = MagicMock()
+    connection.delete = AsyncMock(side_effect=list(answers) if len(answers) > 1 else (answers[0] if answers else None))
+    store._async_client._get_connection = AsyncMock(return_value=connection)
+    return connection
+
+
 class TestCollectionArgDiscipline:
     @pytest.mark.asyncio
     async def test_upsert_rejects_foreign_collection(self, store: MilvusVectorStore) -> None:
@@ -1634,7 +1667,7 @@ class TestCollectionArgDiscipline:
     async def test_delete_empty_list_is_noop(self, store: MilvusVectorStore) -> None:
         result = await store.delete([])
         assert result == 0
-        store._async_client.delete.assert_not_called()  # type: ignore[attr-defined]
+        store._async_client._get_connection.assert_not_called()  # type: ignore[attr-defined]
 
     @pytest.mark.asyncio
     async def test_delete_by_filter_empty_filter_raises(self, store: MilvusVectorStore) -> None:
@@ -1766,6 +1799,15 @@ class TestWriteBatches:
             (MilvusException(code=8, message="Retry timeout: 120s, message=rate limit exceeded[rate=0]"), True),
             # The pre-2.4 field.
             (MilvusException(code=1, message="rate limited", compatible_code=49), True),
+            # Milvus's memory or disk protection, or an administrator, denying
+            # every write (review of #1574, on Milvus 3.0.5): not the file's fault.
+            (
+                MilvusException(
+                    code=9, message="quota exceeded[reason=memory quota exceeded, please allocate more resources]"
+                ),
+                True,
+            ),
+            (MilvusException(code=1, message="force deny writing", compatible_code=48), True),
             # pymilvus 3.0.1 when its retry deadline falls between two tries: a new
             # exception, default code, no cause.
             (MilvusException(message="[insert] Retry timeout: 120.0s"), True),
@@ -1799,6 +1841,101 @@ class TestWriteBatches:
         # A VDBUnavailableError (503) is still a VDBInsertError for its handlers.
         assert isinstance(exc_info.value, VDBUnavailableError) is unavailable
         assert exc_info.value.status_code == (503 if unavailable else 422)
+
+    async def test_a_write_whose_raw_grpc_call_times_out_is_unavailable(self, store: MilvusVectorStore) -> None:
+        # pymilvus re-raises a call's own deadline as a raw grpc.RpcError.
+        store._async_client.insert = AsyncMock(side_effect=_RpcError(grpc.StatusCode.DEADLINE_EXCEEDED))
+
+        with pytest.raises(VDBUnavailableError):
+            await store.upsert([_make_chunk(text="t")], vector_field=FIELD)
+
+        store._async_client.insert = AsyncMock(side_effect=_RpcError(grpc.StatusCode.INVALID_ARGUMENT))
+        with pytest.raises(VDBInsertError) as raised:
+            await store.upsert([_make_chunk(text="t")], vector_field=FIELD)
+        assert not isinstance(raised.value, VDBUnavailableError)
+
+    @pytest.mark.parametrize(
+        ("error", "unavailable"),
+        [
+            (MilvusException(message="[delete] Retry timeout: 120.0s"), True),
+            (MilvusException(code=8, message="rate limit exceeded[rate=0]"), True),
+            (
+                MilvusException(
+                    code=9, message="quota exceeded[reason=memory quota exceeded, please allocate more resources]"
+                ),
+                True,
+            ),
+            (MilvusException(code=1100, message="invalid filter"), False),
+            (_RpcError(grpc.StatusCode.UNAVAILABLE), True),
+            (_RpcError(grpc.StatusCode.PERMISSION_DENIED), False),
+        ],
+    )
+    async def test_a_delete_refused_or_out_of_time_is_unavailable(
+        self, store: MilvusVectorStore, error: Exception, unavailable: bool
+    ) -> None:
+        connection = _delete_connection(store, error)
+
+        with pytest.raises(VDBDeleteError) as by_filter:
+            await store.delete_by_filter({"partition": "p", "file_id": "f"})
+        with pytest.raises(VDBDeleteError) as by_ids:
+            await store.delete(["1"])
+
+        for raised in (by_filter.value, by_ids.value):
+            assert isinstance(raised, VDBDeleteUnavailableError) is unavailable
+            assert classify_failure(raised).error_code == ("dependency_unavailable" if unavailable else "unexpected")
+        # Every delete is bounded by the store's timeout, as every write is.
+        assert [call.kwargs["timeout"] for call in connection.delete.await_args_list] == [store._timeout] * 2
+        store._async_client.delete.assert_not_called()
+
+    async def test_a_delete_sends_its_target_and_returns_the_count(self, store: MilvusVectorStore) -> None:
+        connection = _delete_connection(store, _answer(0, deleted=3), _answer(0, deleted=3))
+
+        assert await store.delete(["1", "x", "2"]) == 3
+        assert await store.delete_by_filter({"partition": "p", "file_id": "f"}) == 3
+
+        by_ids, by_filter = connection.delete.await_args_list
+        assert by_ids.args == ("test_collection", "_id in [1, 2]")
+        assert by_filter.args[0] == "test_collection" and "file_id" in by_filter.args[1]
+
+    @pytest.mark.parametrize(
+        ("code", "unavailable"), [(9, True), (8, True), (1100, False)], ids=["force-deny", "rate-limit", "input"]
+    )
+    async def test_a_delete_milvus_answers_with_a_refusal_raises(
+        self, store: MilvusVectorStore, code: int, unavailable: bool
+    ) -> None:
+        """pymilvus's async delete returns a refused status as a success (review of #1574): the store reads it."""
+        _delete_connection(store, _answer(code), _answer(code))
+
+        for delete in (store.delete(["1"]), store.delete_by_filter({"partition": "p", "file_id": "f"})):
+            with pytest.raises(VDBDeleteError) as raised:
+                await delete
+            assert isinstance(raised.value, VDBDeleteUnavailableError) is unavailable
+
+    async def test_a_delete_whose_answer_has_no_status_is_not_a_success(self, store: MilvusVectorStore) -> None:
+        """If pymilvus stops returning Milvus's raw answer, a delete fails rather than pass for one that went through."""
+        _delete_connection(store).delete.return_value = object()
+
+        with pytest.raises(UnexpectedVDBError, match="no status"):
+            await store.delete(["1"])
+
+    async def test_a_cancel_stops_a_delete_in_flight(self, store: MilvusVectorStore) -> None:
+        """Independent review of #1574: a delete in a thread outlived its caller's timeout and the worker's
+        shutdown. On the async connection, the caller's timeout cancels the call itself."""
+        started, cancelled = asyncio.Event(), asyncio.Event()
+
+        async def hangs(*args: Any, **kwargs: Any) -> Any:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        _delete_connection(store).delete.side_effect = hangs
+
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(store.delete(["1"]), timeout=0.05)
+        assert started.is_set() and cancelled.is_set()
 
     async def test_a_cancel_lets_the_batch_in_flight_finish(self, store: MilvusVectorStore) -> None:
         # Milvus can apply a request its caller gave up on, after the caller's
@@ -1890,6 +2027,22 @@ class TestWriteBatches:
         calls = store._async_client.upsert.await_args_list
         assert [len(call.kwargs["data"]) for call in calls] == [2, 2, 1]
         assert all(call.kwargs["partial_update"] is True for call in calls)
+
+    @pytest.mark.parametrize(
+        ("error", "unavailable"),
+        [(_RpcError(grpc.StatusCode.UNAVAILABLE), True), (_RpcError(grpc.StatusCode.INVALID_ARGUMENT), False)],
+    )
+    async def test_a_new_fields_row_read_milvus_cannot_answer_is_classified_like_a_write(
+        self, store: MilvusVectorStore, error: Exception, unavailable: bool
+    ) -> None:
+        """The adapter audit (#1574): the rows a new vector field's write reads first, as its writes are."""
+        store._iter_query = MagicMock(side_effect=error)
+
+        with pytest.raises(VDBInsertError) as raised:
+            await store.write_vectors("vector_bge_m3", {"1": [0.1, 0.2]})
+
+        assert isinstance(raised.value, VDBUnavailableError) is unavailable
+        assert raised.value.__cause__ is error
 
     async def test_metadata_under_a_vector_name_is_counted_as_json(self, store: MilvusVectorStore) -> None:
         # Rows indexed before 2.3.0 can carry metadata keys named like a vector
@@ -3445,6 +3598,9 @@ class TestNewFieldIsMadeSearchable:
         [
             (MilvusException(code=8, message="rate limit exceeded[rate=0]"), True),
             (MilvusException(code=1100, message="collection not loaded"), False),
+            # The flush carries the timeout; pymilvus re-raises its deadline raw.
+            (_RpcError(grpc.StatusCode.DEADLINE_EXCEEDED), True),
+            (_RpcError(grpc.StatusCode.INVALID_ARGUMENT), False),
         ],
     )
     async def test_a_refused_flush_is_classified_like_a_write(
@@ -3458,6 +3614,25 @@ class TestNewFieldIsMadeSearchable:
 
         assert isinstance(raised.value, VDBUnavailableError) is unavailable
 
+    @pytest.mark.parametrize(
+        ("error", "unavailable"),
+        [(_RpcError(grpc.StatusCode.UNAVAILABLE), True), (_RpcError(grpc.StatusCode.INVALID_ARGUMENT), False)],
+    )
+    async def test_a_schema_read_after_the_flush_is_classified_like_it(
+        self, store: MilvusVectorStore, error: grpc.RpcError, unavailable: bool
+    ) -> None:
+        """Review of #1574: the field's dimension is read after the flush, and must not leak a raw gRPC error."""
+        await self._new_field(store)
+        store._client.describe_collection.side_effect = error
+
+        with pytest.raises(VDBInsertError) as raised:
+            await store.make_searchable("vector_bge_m3")
+        assert isinstance(raised.value, VDBUnavailableError) is unavailable
+
+        # The write that flushed keeps the field to flush again on its next write.
+        await store._flush_new_fields(["vector_bge_m3"])
+        assert "vector_bge_m3" in store._unflushed_fields
+
     async def test_the_first_write_flushes_once(self, store: MilvusVectorStore) -> None:
         await self._new_field(store)
 
@@ -3465,7 +3640,7 @@ class TestNewFieldIsMadeSearchable:
         _section_ids(store, [])
         await store.write_vectors("vector_bge_m3", {"12": [0.2]})
 
-        store._client.flush.assert_called_once_with(store._collection_name)
+        store._client.flush.assert_called_once_with(store._collection_name, timeout=store._timeout)
 
     @pytest.mark.parametrize(
         "write",
@@ -3492,7 +3667,7 @@ class TestNewFieldIsMadeSearchable:
 
         await write(store)
 
-        store._client.flush.assert_called_once_with(store._collection_name)
+        store._client.flush.assert_called_once_with(store._collection_name, timeout=store._timeout)
 
     async def test_it_waits_until_the_field_answers(self, store: MilvusVectorStore, monkeypatch) -> None:
         # The flushed data takes a moment to be indexed and loaded.
@@ -3504,6 +3679,16 @@ class TestNewFieldIsMadeSearchable:
 
         assert store._async_client.search.await_count == 2
         assert store._async_client.search.call_args.kwargs["anns_field"] == "vector_bge_m3"
+        assert store._async_client.search.call_args.kwargs["timeout"] == store._timeout
+
+    async def test_a_probe_out_of_time_is_tried_again(self, store: MilvusVectorStore, monkeypatch) -> None:
+        monkeypatch.setattr(milvus_store_module, "_SEARCHABLE_POLL", 0)
+        await self._new_field(store)
+        store._async_client.search = AsyncMock(side_effect=[_RpcError(grpc.StatusCode.DEADLINE_EXCEEDED), [[]]])
+
+        await store.make_searchable("vector_bge_m3")
+
+        assert store._async_client.search.await_count == 2
 
     async def test_a_field_that_never_answers_is_an_error(self, store: MilvusVectorStore, monkeypatch) -> None:
         monkeypatch.setattr(milvus_store_module, "_SEARCHABLE_TIMEOUT", 0)
@@ -3905,3 +4090,181 @@ class TestVectorFieldRouting:
         store._client.describe_collection.side_effect = RuntimeError("collection does not exist")
 
         assert await store.vector_dimension(FIELD) is None
+
+
+class _SizedRpcError(_RpcError):
+    def __init__(self, code: grpc.StatusCode, details: str) -> None:
+        super().__init__(code)
+        self._details = details
+
+    def details(self) -> str:
+        return self._details
+
+
+@pytest.mark.parametrize(
+    ("error", "transient"),
+    [
+        # gRPC's C core (this client), as grpcio 1.67 words it.
+        (
+            _SizedRpcError(grpc.StatusCode.RESOURCE_EXHAUSTED, "CLIENT: Received message larger than max (5 vs. 4)"),
+            False,
+        ),
+        (_SizedRpcError(grpc.StatusCode.RESOURCE_EXHAUSTED, "SERVER: Sent message larger than max (5 vs. 4)"), False),
+        # grpc-go, Milvus's server, which is where an oversized insert is refused.
+        (_SizedRpcError(grpc.StatusCode.RESOURCE_EXHAUSTED, "grpc: received message larger than max (5 vs. 4)"), False),
+        (
+            _SizedRpcError(
+                grpc.StatusCode.RESOURCE_EXHAUSTED, "grpc: trying to send message larger than max (5 vs. 4)"
+            ),
+            False,
+        ),
+        (_SizedRpcError(grpc.StatusCode.RESOURCE_EXHAUSTED, "server is out of memory"), True),
+        (_RpcError(grpc.StatusCode.RESOURCE_EXHAUSTED), True),
+    ],
+)
+def test_a_message_over_grpcs_size_limit_is_not_transient(error, transient):
+    """Waiting can't make the same message fit (review of #1574)."""
+    assert milvus_store_module._is_transient_rpc(error) is transient
+
+
+@pytest.mark.parametrize("reader", ["ids", "chunks"])
+@pytest.mark.parametrize(
+    ("error", "unavailable"),
+    [
+        (_RpcError(grpc.StatusCode.DEADLINE_EXCEEDED), True),
+        (_RpcError(grpc.StatusCode.UNAVAILABLE), True),
+        (MilvusException(code=8, message="rate limit exceeded[rate=0]"), True),
+        (
+            MilvusException(
+                code=9, message="quota exceeded[reason=memory quota exceeded, please allocate more resources]"
+            ),
+            True,
+        ),
+        (_RpcError(grpc.StatusCode.INVALID_ARGUMENT), False),
+        (MilvusException(code=1100, message="invalid parameter[expr=partition == ]"), False),
+    ],
+)
+async def test_a_filter_read_milvus_cannot_answer_now_is_a_dependency(store, reader, error, unavailable):
+    """A replace's old-chunk lookup, a copy's read: an outage is waited out, not a failure of the file."""
+    store._client.query_iterator.side_effect = error
+    read = (
+        store.query_ids_by_filter("test_collection", {"partition": "p"})
+        if reader == "ids"
+        else store.query_chunks_by_filter("test_collection", {"partition": "p"}, output_fields=["_id"])
+    )
+
+    with pytest.raises(Exception) as raised:
+        await read
+
+    assert isinstance(raised.value, VDBConnectionError) is unavailable
+    if not unavailable:
+        assert raised.value is error
+
+
+@pytest.mark.parametrize(
+    ("error", "unavailable"),
+    [(_RpcError(grpc.StatusCode.UNAVAILABLE), True), (_RpcError(grpc.StatusCode.INVALID_ARGUMENT), False)],
+)
+async def test_a_filter_read_whose_projection_lookup_milvus_cannot_answer_is_a_dependency(store, error, unavailable):
+    """Review of #1574: with no projection given, the schema read for it is inside the translation too."""
+    store._scalar_output_fields = None
+    store._client.describe_collection.side_effect = error
+
+    with pytest.raises(Exception) as raised:
+        await store.query_chunks_by_filter("test_collection", {"partition": "p"})
+
+    assert isinstance(raised.value, VDBConnectionError) is unavailable
+    if not unavailable:
+        assert raised.value is error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry", [True, False])
+async def test_a_store_can_send_its_writes_without_pymilvuss_rate_limit_retry(vdb_config, monkeypatch, retry):
+    """Review of #1574 (fail fast): a store built with the retry off sends no retry; the default keeps it."""
+    monkeypatch.setattr(milvus_store_module, "MilvusClient", MagicMock())
+    monkeypatch.setattr(milvus_store_module, "AsyncMilvusClient", MagicMock())
+    store = MilvusVectorStore(vdb_config, retry_on_rate_limit=retry)
+    write = AsyncMock(return_value={"insert_count": 1})
+
+    await store._write_in_batches(write, [[{"_id": 1}]], operation="insert", count_key="insert_count")
+
+    sent = write.await_args.kwargs
+    assert sent["timeout"] == store._timeout
+    assert ("retry_on_rate_limit" in sent) is not retry
+    if not retry:
+        assert sent["retry_on_rate_limit"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("retry", "attempts"), [(False, 1), (True, 2)])
+async def test_pymilvus_retries_a_rate_limited_write_only_when_asked(retry, attempts) -> None:
+    """At the client boundary: the kwarg the store sends is the one pymilvus's own retry reads (pinned for
+    upgrades). Off, one attempt and the refusal at once, which the store raises as VDBUnavailableError."""
+    from pymilvus.decorators import retry_on_rpc_failure
+    from pymilvus.exceptions import ErrorCode
+
+    calls = 0
+
+    class Handler:
+        @retry_on_rpc_failure(initial_back_off=0.01, max_back_off=0.01)
+        async def insert_rows(self, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise MilvusException(code=ErrorCode.RATE_LIMIT, message="rate limit exceeded[rate=0]")
+            return {"insert_count": 1}
+
+    insert_rows = Handler().insert_rows
+    kwargs = {"timeout": 5} if retry else {"timeout": 5, "retry_on_rate_limit": False}
+    if retry:
+        assert await insert_rows(**kwargs) == {"insert_count": 1}
+    else:
+        with pytest.raises(MilvusException) as raised:
+            await insert_rows(**kwargs)
+        assert milvus_store_module._is_transient(raised.value)
+    assert calls == attempts
+
+
+def _refusing_delete_stub(code: int):
+    """A Delete stub answering with a refused status, as Milvus does when it denies writes."""
+    from pymilvus.grpc_gen import common_pb2, milvus_pb2
+
+    response = milvus_pb2.MutationResult(status=common_pb2.Status(code=code, reason="quota exceeded[reason=test]"))
+
+    class Future:
+        def result(self):
+            return response
+
+    async def delete(*args, **kwargs):
+        return response
+
+    stub = MagicMock()
+    stub.Delete.future = MagicMock(return_value=Future())
+    stub.Delete.side_effect = delete
+    return stub
+
+
+@pytest.mark.asyncio
+async def test_a_refused_delete_raises_only_through_pymilvuss_sync_client() -> None:
+    """Review of #1574 (pymilvus 3.0.2): its async delete returns a refused delete as a success, its sync one
+    raises it. The store sends deletes through the sync client; this pins why, at pymilvus's own handlers,
+    since a mocked client can't show it. If a pymilvus upgrade makes the async delete raise too, the second
+    half fails and the store can go back to the async client."""
+    from pymilvus.client.async_grpc_handler import AsyncGrpcHandler
+    from pymilvus.client.grpc_handler import GrpcHandler
+    from pymilvus.exceptions import ErrorCode
+
+    sync_handler = GrpcHandler.__new__(GrpcHandler)
+    sync_handler._stub = _refusing_delete_stub(ErrorCode.FORCE_DENY)
+    sync_handler._address = "localhost:19530"
+    with pytest.raises(MilvusException) as raised:
+        sync_handler.delete("c", "id in [1]", timeout=5)
+    assert raised.value.code == ErrorCode.FORCE_DENY
+    assert milvus_store_module._is_transient(raised.value)
+
+    async_handler = AsyncGrpcHandler.__new__(AsyncGrpcHandler)
+    async_handler._async_stub = _refusing_delete_stub(ErrorCode.FORCE_DENY)
+    async_handler._address = "localhost:19530"
+    result = await async_handler.delete("c", "id in [1]", timeout=5)
+    assert result.delete_count == 0  # the refusal, read as "nothing matched"
