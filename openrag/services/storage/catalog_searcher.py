@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from itertools import islice
 from threading import Lock
 from time import monotonic
@@ -24,6 +25,16 @@ if TYPE_CHECKING:
 _orphan_warning_lock = Lock()
 _next_orphan_warning_at = 0.0
 _next_stale_warning_at = 0.0
+
+# Widening a read that came back short of its limit: each pass doubles the window, to at most
+# eight times the limit. Milvus refuses a query whose offset plus limit passes 16384.
+_FILL_GROWTH = 2
+_FILL_MAX_FACTOR = 8
+_FILL_MAX_WINDOW = 16_000
+
+
+def _fill_window_cap(limit: int) -> int:
+    return max(limit, min(limit * _FILL_MAX_FACTOR, _FILL_MAX_WINDOW))
 
 
 def _warn_stale(keys: set[tuple[str, str]], dropped_chunks: int) -> None:
@@ -97,9 +108,10 @@ class CatalogSearcher(RetrievalSearcher):
         self._searcher = searcher
         self._document_repo = document_repo
 
-    async def _filter(self, chunks: list[Chunk], *, trace: RetrievalTraceBuilder | None = None) -> list[Chunk]:
+    async def _classify(self, chunks: list[Chunk]) -> tuple[list[Chunk], list[Chunk], list[Chunk]]:
+        """Split chunks into the ones to keep, the orphaned and the stale, without recording anything."""
         if not chunks:
-            return []
+            return [], [], []
         keys = {(chunk.partition, chunk.document_id) for chunk in chunks}
         # No fallback or cache: a catalog outage must never expose deleted files.
         existing = await self._document_repo.get_indexed_documents(keys)
@@ -112,6 +124,13 @@ class CatalogSearcher(RetrievalSearcher):
                 stale_chunks.append(chunk)
             else:
                 result.append(chunk)
+        return result, orphaned_chunks, stale_chunks
+
+    @staticmethod
+    def _record(
+        orphaned_chunks: list[Chunk], stale_chunks: list[Chunk], trace: RetrievalTraceBuilder | None = None
+    ) -> None:
+        """Count, log and trace the chunks dropped, once per read."""
         if orphaned_chunks:
             ORPHAN_CHUNKS_DROPPED.inc(len(orphaned_chunks))
             _warn_orphans({(chunk.partition, chunk.document_id) for chunk in orphaned_chunks}, len(orphaned_chunks))
@@ -130,7 +149,32 @@ class CatalogSearcher(RetrievalSearcher):
             reasons = {chunk.id: orphan for chunk in orphaned_chunks}
             reasons.update({chunk.id: stale for chunk in stale_chunks})
             _mark_trace_removals(trace, reasons)
+
+    async def _filter(self, chunks: list[Chunk], *, trace: RetrievalTraceBuilder | None = None) -> list[Chunk]:
+        result, orphaned_chunks, stale_chunks = await self._classify(chunks)
+        self._record(orphaned_chunks, stale_chunks, trace)
         return result
+
+    async def _fill(self, fetch: Callable[[int], Awaitable[list[Chunk]]], limit: int) -> list[Chunk]:
+        """Return up to ``limit`` chunks the catalog accepts, widening the read past the ones it drops.
+
+        A limit applied by the store counts orphaned and older-version chunks that are dropped
+        afterwards, so a file with a leftover older version could return fewer than it holds. When a
+        read comes back short while the store still has more, it is repeated with a wider window,
+        up to ``_fill_window_cap``. The common case, nothing dropped, stays one read. What was
+        dropped is recorded once, from the read that is returned.
+        """
+        if limit <= 0:
+            return await self._filter(await fetch(limit))
+        cap = _fill_window_cap(limit)
+        window = limit
+        while True:
+            chunks = await fetch(window)
+            kept, orphaned_chunks, stale_chunks = await self._classify(chunks)
+            if len(kept) >= limit or len(chunks) < window or window >= cap:
+                self._record(orphaned_chunks, stale_chunks)
+                return kept[:limit]
+            window = min(window * _FILL_GROWTH, cap)
 
     async def search(
         self,
@@ -179,16 +223,17 @@ class CatalogSearcher(RetrievalSearcher):
         table_id: str | None = None,
         filter: str | None = None,
     ) -> list[Chunk]:
-        return await self._filter(
-            await self._searcher.get_csv_row_chunks(
+        return await self._fill(
+            lambda window: self._searcher.get_csv_row_chunks(
                 partition=partition,
                 file_id=file_id,
                 row_number=row_number,
-                limit=limit,
+                limit=window,
                 allowed_file_ids=allowed_file_ids,
                 table_id=table_id,
                 filter=filter,
-            )
+            ),
+            limit,
         )
 
     async def get_related_chunks(
@@ -199,14 +244,15 @@ class CatalogSearcher(RetrievalSearcher):
         allowed_file_ids: list[str] | None = None,
         filter: str | None = None,
     ) -> list[Chunk]:
-        return await self._filter(
-            await self._searcher.get_related_chunks(
+        return await self._fill(
+            lambda window: self._searcher.get_related_chunks(
                 partition=partition,
                 relationship_id=relationship_id,
-                limit=limit,
+                limit=window,
                 allowed_file_ids=allowed_file_ids,
                 filter=filter,
-            )
+            ),
+            limit,
         )
 
     async def get_ancestor_chunks(
@@ -218,15 +264,16 @@ class CatalogSearcher(RetrievalSearcher):
         allowed_file_ids: list[str] | None = None,
         filter: str | None = None,
     ) -> list[Chunk]:
-        return await self._filter(
-            await self._searcher.get_ancestor_chunks(
+        return await self._fill(
+            lambda window: self._searcher.get_ancestor_chunks(
                 partition=partition,
                 file_id=file_id,
-                limit=limit,
+                limit=window,
                 max_ancestor_depth=max_ancestor_depth,
                 allowed_file_ids=allowed_file_ids,
                 filter=filter,
-            )
+            ),
+            limit,
         )
 
 

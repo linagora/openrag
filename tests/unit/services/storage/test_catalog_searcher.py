@@ -1,5 +1,5 @@
 from datetime import UTC, datetime, timedelta, timezone
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, call
 
 import pytest
 from core.models.chunk import Chunk
@@ -59,7 +59,14 @@ async def test_all_methods_drop_orphans_preserving_order_and_partition(method, k
     result = await getattr(searcher, method)(**kwargs)
 
     assert [c.id for c in result] == ["1", "3"]
-    getattr(inner, method).assert_awaited_once_with(**kwargs)
+    calls = getattr(inner, method).await_args_list
+    assert calls[0] == call(**kwargs)
+    if "limit" in kwargs:
+        # The store filled the limit with chunks that were then dropped, so it is asked once more with a
+        # wider window; it has nothing more to give (it returned fewer than asked), so the read ends.
+        assert [c.kwargs["limit"] for c in calls] == [kwargs["limit"], kwargs["limit"] * 2]
+    else:
+        assert len(calls) == 1
     assert set(repo.get_indexed_documents.call_args.args[0]) == {("a", "f"), ("b", "f"), ("a", "gone")}
 
 
@@ -326,3 +333,98 @@ async def test_a_stamp_written_to_milvus_reads_back_as_the_catalog_instant(stamp
     # The same read must fail against a catalog one microsecond away: the comparison is exact.
     repo.get_indexed_documents.return_value = {("a", "f"): catalog_stamp + timedelta(microseconds=1)}
     assert await searcher._filter([read_back]) == []
+
+
+class _Store:
+    """A store holding ``rows`` in a fixed order, honouring the window it is asked for, like a limited query."""
+
+    def __init__(self, rows: list[Chunk]) -> None:
+        self.rows = rows
+        self.windows: list[int] = []
+
+    async def read(self, **kwargs):
+        self.windows.append(kwargs["limit"])
+        return self.rows[: kwargs["limit"]]
+
+
+def _versions(stale: int, current: int) -> tuple[list[Chunk], datetime]:
+    """``stale`` chunks of an older version followed by ``current`` ones of the version the catalog holds."""
+    catalog_stamp = datetime(2026, 12, 2, tzinfo=UTC)
+    old_stamp = datetime(2026, 12, 1, tzinfo=UTC)
+    chunks = []
+    for index in range(stale + current):
+        chunk = Chunk(id=str(index), document_id="f", partition="a", text="t")
+        chunk._generation = old_stamp if index < stale else catalog_stamp
+        chunks.append(chunk)
+    return chunks, catalog_stamp
+
+
+def _searcher_over(store: _Store, catalog_stamp: datetime) -> CatalogSearcher:
+    inner = AsyncMock()
+    inner.get_related_chunks.side_effect = store.read
+    repo = AsyncMock()
+    repo.get_indexed_documents.return_value = {("a", "f"): catalog_stamp}
+    return CatalogSearcher(inner, repo)
+
+
+async def test_a_limit_is_filled_from_current_chunks_when_the_store_returns_older_versions_first():
+    chunks, catalog_stamp = _versions(stale=5, current=5)
+    store = _Store(chunks)
+    searcher = _searcher_over(store, catalog_stamp)
+    metric = "openrag_retrieval_stale_chunks_dropped_total"
+    before = REGISTRY.get_sample_value(metric)
+
+    result = await searcher.get_related_chunks(partition="a", relationship_id="r", limit=3)
+
+    # Without the widening, a window of 3 held only older versions and the result was empty.
+    assert [c.id for c in result] == ["5", "6", "7"]
+    assert store.windows == [3, 6, 12]
+    # Counted once, from the read that is returned (5 older chunks), not once per pass (3 + 5 + 5).
+    assert REGISTRY.get_sample_value(metric) - before == 5
+
+
+async def test_nothing_dropped_is_one_read():
+    chunks, catalog_stamp = _versions(stale=0, current=6)
+    store = _Store(chunks)
+
+    result = await _searcher_over(store, catalog_stamp).get_related_chunks(partition="a", relationship_id="r", limit=4)
+
+    assert [c.id for c in result] == ["0", "1", "2", "3"]
+    assert store.windows == [4]
+
+
+async def test_a_read_that_cannot_fill_its_limit_stops_at_the_cap_and_returns_what_it_found():
+    chunks, catalog_stamp = _versions(stale=100, current=1)
+    store = _Store(chunks)
+
+    result = await _searcher_over(store, catalog_stamp).get_related_chunks(partition="a", relationship_id="r", limit=2)
+
+    # Eight times the limit at most: 2, 4, 8, 16. The one current chunk sits past that.
+    assert store.windows == [2, 4, 8, 16]
+    assert result == []
+
+
+async def test_a_short_answer_from_the_store_ends_the_read_without_widening():
+    chunks, catalog_stamp = _versions(stale=1, current=1)
+    store = _Store(chunks)
+
+    result = await _searcher_over(store, catalog_stamp).get_related_chunks(partition="a", relationship_id="r", limit=5)
+
+    # The store returned 2 of the 5 asked: it has nothing more, so asking again can't help.
+    assert [c.id for c in result] == ["1"]
+    assert store.windows == [5]
+
+
+async def test_the_csv_row_read_fills_its_limit_after_filtering_and_trims_to_it():
+    chunks, catalog_stamp = _versions(stale=3, current=4)
+    store = _Store(chunks)
+    inner = AsyncMock()
+    inner.get_csv_row_chunks.side_effect = store.read
+    repo = AsyncMock()
+    repo.get_indexed_documents.return_value = {("a", "f"): catalog_stamp}
+
+    result = await CatalogSearcher(inner, repo).get_csv_row_chunks(partition="a", file_id="f", row_number=2, limit=2)
+
+    assert [c.id for c in result] == ["3", "4"]
+    # 2 held only older chunks; 4 held one current one; 8 held all 7 and ended the read.
+    assert store.windows == [2, 4, 8]
