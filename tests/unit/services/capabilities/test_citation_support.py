@@ -237,6 +237,22 @@ def test_split_sentences_preserves_literal_u_e000():
     ("text", "expected"),
     [
         (
+            "「東京は日本の首都です。」次の文です。",
+            ["「東京は日本の首都です。」", "次の文です。"],
+        ),
+        (
+            "『引用です。』次の文です。",
+            ["『引用です。』", "次の文です。"],
+        ),
+    ],
+)
+def test_split_sentences_keeps_cjk_closing_quotes_with_sentence(text, expected):
+    assert _split_sentences(text) == expected
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
             "第一句。第二句。",
             ["第一句。", "第二句。"],
         ),

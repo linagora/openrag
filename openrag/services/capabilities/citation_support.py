@@ -163,7 +163,7 @@ _SENTENCE_ABBREVIATIONS = re.compile(
     re.IGNORECASE,
 )
 
-_CLOSING_SENTENCE_MARKS = "\"'”’»)]}"
+_CLOSING_SENTENCE_MARKS = "\"'”’»)]}」』】）］｝〉》〕〗〙〛"
 _SENTENCE_TERMINATORS = ".!?。？！"
 _NON_ASCII_SENTENCE_TERMINATORS = "。？！"
 
