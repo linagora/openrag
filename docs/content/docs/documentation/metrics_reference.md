@@ -237,14 +237,20 @@ because a worker pool scaled to zero has nothing to export them.
 - **`openrag_jobs_oldest_queued_seconds`** is how long the longest-waiting job that a worker could claim
   now has been claimable. It reacts to a lane that has stopped draining, however small. A job in its
   retry delay, such as one waiting for a service that is down, or with a cancel requested, is not
-  waiting for a worker and does not count, so an outage does not read as a stuck lane. A lane with
+  waiting for a worker and does not count, so an outage does not read as a stuck lane. Neither does a
+  replace queued while another job still holds its file, such as the first upload of a long PDF: no
+  worker can take it until that job ends, so scaling out would not help. A lane with
   nothing claimable reports `0`.
 - Both are the same number on every API replica: aggregate with `max`, never `sum`.
 - Every lane is published, with `0` when empty, whatever the backend. Under `INDEXING_BACKEND=ray` no
   job is queued in a lane, so they stay at `0`.
 - If the `jobs` table cannot be read within two seconds, or the API booted degraded, both gauges are
   withdrawn and the rest of `/metrics` is served. Absence means "could not be read", never "the queue
-  is empty": a scaler that sees no data holds its current replicas.
+  is empty". A KEDA Prometheus trigger holds its replicas on absence only if it sets
+  `ignoreNullValues: "false"`, so the lane workers' scalers (#1589) set it: with the default `true`,
+  an empty result counts as `0` and the lane can scale in. With `"false"` an empty
+  result is an error, and KEDA keeps the current replicas, or moves to `fallback.replicas` when one is
+  set.
 
 ```promql
 max by (lane) (openrag_jobs_oldest_queued_seconds)

@@ -165,7 +165,8 @@ def clear_queue_lane_stats() -> None:
     """Withdraw both gauges when the queue could not be read.
 
     A stale depth or age reported as current would hold KEDA's scale-out up, or
-    hide a stuck lane. The series go absent and a scaler sees no data.
+    hide a stuck lane. The series go absent: a KEDA trigger with
+    ``ignoreNullValues: "false"`` then keeps its replicas (see metrics_reference.md).
     """
     JOBS_QUEUED.clear()
     JOBS_OLDEST_QUEUED_SECONDS.clear()

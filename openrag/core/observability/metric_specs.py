@@ -399,7 +399,8 @@ JOBS_QUEUED = MetricSpec(
 
 #: What KEDA scales a lane's workers on, and what the backlog alert reads. Age
 #: reacts to a lane that has stopped draining, depth to a burst. Zero when no job
-#: of the lane is waiting for a worker (a job in its retry delay is not).
+#: of the lane is waiting for a worker (a job in its retry delay, a cancelled one
+#: and a replace behind another job's fence are not).
 JOBS_OLDEST_QUEUED_SECONDS = MetricSpec(
     name="openrag_jobs_oldest_queued_seconds",
     description="Seconds the longest-waiting claimable job of a lane has waited for a worker",
