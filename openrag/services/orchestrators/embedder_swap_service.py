@@ -53,6 +53,7 @@ from core.config.model_endpoints import DEFAULT_ENDPOINT_ALIAS, embedder_fingerp
 from core.models.embedder_swap import EmbedderSwapStatus
 from core.utils.exceptions import ConflictError, PartitionNotFoundError, ValidationError, VDBError
 from core.utils.logging import get_logger
+from services.storage.committed_chunks import STAMP_FIELDS, drop_stale_rows
 from services.workers.embedder_provenance import embedder_provenance
 from services.workers.task_cancellation import count_active_indexing_tasks
 
@@ -317,8 +318,11 @@ class EmbedderSwapService:
         rows = await self._vector_store.query_chunks_by_filter(
             self._collection,
             {"partition": partition, "file_id": file_id},
-            output_fields=["_id", "text", "token_count"],
+            output_fields=["_id", "text", "token_count", *STAMP_FIELDS],
         )
+        # An older version's chunks, left by a replacement whose cleanup hasn't run, are hidden from
+        # search whatever their vectors: embedding them would only cost the endpoint.
+        rows = await drop_stale_rows(self._document_repo, rows, partition=partition, file_id=file_id)
         over_window = _count_over_window(rows, window)
         if over_window:
             logger.bind(partition=partition, file_id=file_id, target_embedder=target, embedder_window=window).warning(
