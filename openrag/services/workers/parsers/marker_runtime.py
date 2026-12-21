@@ -134,7 +134,8 @@ def _strip_image_refs(markdown: str, keys: set[str]) -> str:
     """*markdown* without Marker's refs to *keys*, except inside code (#1533).
 
     Marker writes its refs as blocks, never in code, so a ref-shaped text in a
-    fenced block or an inline code span is the document's own and stays.
+    fenced block or an inline code span is the document's own and stays. The
+    scan goes line by line: a code span broken across lines isn't seen as one.
     """
     if not keys:
         return markdown
