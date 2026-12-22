@@ -1,3 +1,5 @@
+import asyncio
+
 from api.dependencies.auth import require_admin
 from core.config import load_config
 from core.config.indexing_backend import uses_ray
@@ -49,7 +51,9 @@ async def list_ray_actors():
         return JSONResponse(
             status_code=status.HTTP_200_OK, content={"actors": [], "complete": True, "backend": "queue"}
         )
-    return JSONResponse(status_code=status.HTTP_200_OK, content={**list_ray_actor_states(), "backend": "ray"})
+    # Ray's state API blocks: in a thread, so a slow answer doesn't hold up every other request.
+    listing = await asyncio.to_thread(list_ray_actor_states)
+    return JSONResponse(status_code=status.HTTP_200_OK, content={**listing, "backend": "ray"})
 
 
 @router.post(
