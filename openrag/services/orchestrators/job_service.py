@@ -21,6 +21,7 @@ from typing import Any
 
 from core.models.catalog import (
     LEGACY_ACTIVE_INDEXING_STATES,
+    QUEUE_LANES,
     TASK_CREATED_AT_METADATA_KEY,
     TASK_FINISHED_AT_METADATA_KEY,
     TERMINAL_TASK_STATES,
@@ -35,6 +36,7 @@ from core.models.stage_progress import (
     StageTaskPhase,
 )
 from core.observability.metric_specs import STAGE_VALUES
+from core.ports.job_repo import QueueLaneStats
 from core.utils.error_summary import summarize_task_error
 from core.utils.exceptions import ServiceUnavailableError
 from core.utils.failure_kind import DEPENDENCY_UNAVAILABLE
@@ -192,6 +194,17 @@ class JobService:
             counts = await self._job_repo.count_jobs()
             return {state: counts.get(state, 0) for state in _ACTIVE_STATES}
         return await self._active_task_counts(await self._actor_states())
+
+    async def get_queue_lane_stats(self) -> dict[str, QueueLaneStats]:
+        """The queue's depth and oldest wait per lane, for ``openrag_jobs_*``.
+
+        Every lane is present, zeroed when it has nothing queued, so an empty
+        queue and a metric nobody wrote never look the same. Without a job
+        repository there is no queue to read and the answer is every lane empty.
+        """
+        stats = await self._job_repo.queue_lane_stats() if self._job_repo is not None else {}
+        empty = QueueLaneStats(queued=0, oldest_waiting_seconds=None)
+        return {lane: stats.get(lane, empty) for lane in QUEUE_LANES}
 
     async def list_tasks(
         self,

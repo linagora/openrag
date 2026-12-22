@@ -82,7 +82,17 @@ def worker_settings(settings: Settings) -> Settings:
     Started together (``--profile queue up``), both would run ``alembic upgrade
     head`` at once on an upgrade. Until the API has migrated, a worker's claims
     and sweeps fail, are logged and are tried again.
+
+    A pool too small for the vector write guard is refused here, before the
+    worker claims anything: each write would raise, and fail its job for good.
     """
+    from services.persistence.job_repo import MIN_VECTOR_WRITE_POOL_SIZE
+
+    if settings.rdb.pool_max_size < MIN_VECTOR_WRITE_POOL_SIZE:
+        raise ConfigError(
+            f"A queue worker needs POSTGRES_POOL_MAX_SIZE of at least {MIN_VECTOR_WRITE_POOL_SIZE}: "
+            "each vector write holds a connection, and claims and reports need another."
+        )
     return settings.model_copy(update={"rdb": settings.rdb.model_copy(update={"run_migrations": False})})
 
 
