@@ -88,7 +88,7 @@ def service() -> RecordingChatService:
 
 @pytest.fixture
 def settings():
-    settings = Settings(rag={"mode": "SimpleRag"})
+    settings = Settings(rag={"query_rewrite": False})
     settings.models.llm["default"] = ModelEndpointConfig(
         endpoint="http://llm:8000/v1", extra={LLM_CONTEXT_SIZE_KEY: WINDOW}
     )

@@ -13,6 +13,19 @@ The commands are written for bash. In zsh, run `setopt interactive_comments sh_w
 first. Without it, zsh does not treat `#` as the start of a comment and does not
 split `$DC` into `docker compose`, so the commands below fail.
 
+## OpenRAG UNRELEASED: `RAG_MODE` becomes `RAG_QUERY_REWRITE`
+
+`RAG_MODE` (`rag.mode` in `config.yaml`) only said whether the conversation is rewritten
+into search queries. `RAG_QUERY_REWRITE` (`rag.query_rewrite`, default `true`) says so
+directly: `ChatBotRag` is `true`, `SimpleRag` is `false`.
+
+Nothing changes in a deployment that set neither. `RAG_MODE` and `rag.mode` are still read:
+when set, they win over `RAG_QUERY_REWRITE` and log a warning at startup. Replace them
+with `RAG_QUERY_REWRITE` before a later release removes them.
+
+An unknown `RAG_MODE` value now fails startup. Until now, the API started and every chat
+request failed.
+
 ## OpenRAG UNRELEASED: a replace keeps the file's metadata
 
 Replacing a file (`PUT /indexer/partition/{partition}/file/{file_id}`) now keeps the

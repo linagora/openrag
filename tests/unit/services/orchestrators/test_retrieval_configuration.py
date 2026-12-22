@@ -41,7 +41,7 @@ def _config() -> SimpleNamespace:
         partitions={},
         models=SimpleNamespace(embedder={}, reranker={}, llm={}),
         vectordb=SimpleNamespace(hybrid_search=True),
-        rag=SimpleNamespace(mode="ChatBotRag", max_contextualized_query_len=512),
+        rag=SimpleNamespace(query_rewrite=True, max_contextualized_query_len=512),
     )
 
 
@@ -88,7 +88,7 @@ def test_public_configuration_uses_effective_contextualizer_llm():
 
 @pytest.mark.parametrize(
     ("setting", "changed"),
-    [("mode", "SimpleRag"), ("max_contextualized_query_len", 1024)],
+    [("query_rewrite", False), ("max_contextualized_query_len", 1024)],
 )
 def test_configuration_fingerprint_tracks_rag_query_path_settings(setting, changed):
     config = _config()

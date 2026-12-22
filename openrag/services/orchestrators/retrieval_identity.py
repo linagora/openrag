@@ -15,6 +15,7 @@ import hashlib
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
+from core.config.retrieval import rag_mode_name
 from core.models.preset import resolve_partition_chat_llm
 from core.prompts import load_template_by_key
 from core.retrieval.trace import canonical_fingerprint
@@ -109,6 +110,11 @@ class RetrievalIdentity:
     def _legacy_retriever_value(self, name: str, default: Any) -> Any:
         return getattr(self._config.retriever, name, default)
 
+    def _rag_mode_name(self) -> str | None:
+        """``rag.query_rewrite``, shown under the ``mode`` it replaced so snapshot fingerprints stay the same."""
+        query_rewrite = getattr(getattr(self._config, "rag", None), "query_rewrite", None)
+        return None if query_rewrite is None else rag_mode_name(query_rewrite)
+
     def static_reranker_identity(self) -> dict[str, object]:
         """Describe the static reranker built at startup from ``settings.reranker``."""
         return static_reranker_identity(self._config, exists=self._static_reranker)
@@ -194,7 +200,7 @@ class RetrievalIdentity:
                     "contextualizer": {
                         **contextualizer_endpoint,
                         "prompt_name": getattr(retrieval, "query_contextualizer_prompt_name", None),
-                        "mode": getattr(getattr(self._config, "rag", None), "mode", None),
+                        "mode": self._rag_mode_name(),
                         "max_contextualized_query_len": getattr(
                             getattr(self._config, "rag", None), "max_contextualized_query_len", None
                         ),

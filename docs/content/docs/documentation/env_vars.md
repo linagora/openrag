@@ -491,7 +491,8 @@ Enable only where every API caller is already trusted with both.
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| `RAG_MODE` | `str` | `ChatBotRag` | How the pipeline turns the conversation into search queries. `ChatBotRag` (default) uses the LLM and the chat history to generate contextualized search queries; `SimpleRag` skips query generation and searches directly on the raw last user message. |
+| `RAG_QUERY_REWRITE` | `bool` | `true` | Whether the LLM rewrites the conversation and its history into contextualized search queries, with their date filters, or (`false`) the latest user message is searched as it is. |
+| `RAG_MODE` | `str` | _(unset)_ | Deprecated: use `RAG_QUERY_REWRITE`. `ChatBotRag` is `RAG_QUERY_REWRITE=true`, `SimpleRag` is `false`. When set, it wins over `RAG_QUERY_REWRITE` and logs a warning at startup; any other value fails startup. |
 
 ### Retriever Configuration
 

@@ -31,7 +31,7 @@ def _config() -> SimpleNamespace:
         ),
         llm=SimpleNamespace(model="static-llm"),
         vectordb=SimpleNamespace(hybrid_search=True),
-        rag=SimpleNamespace(mode="ChatBotRag", max_contextualized_query_len=512),
+        rag=SimpleNamespace(query_rewrite=True, max_contextualized_query_len=512),
     )
 
 

@@ -237,7 +237,7 @@ This is a first iteration — additional temporal fields (e.g. `updated_at`) may
 
 On the chat endpoint, `created_at` drives three behaviours. The first two are derived from
 the user's wording by the query contextualizer (no request parameter), so they only apply in
-the default `RAG_MODE=ChatBotRag`; `SimpleRag` skips query generation and gets neither.
+the default `RAG_QUERY_REWRITE=true`; with `false`, query generation is skipped and gets neither.
 
 * **Period filters** — "last week", "in March 2026", "since January": the retrieval is
   restricted to documents whose `created_at` falls in the period (Milvus predicates). When
