@@ -43,9 +43,10 @@ until now when memory held, loses the captions of the page ranges past it and is
 marked degraded at `caption`; its text is indexed in full. Set it to `0` to keep
 every image; the chart lists it, commented out, beside `MARKER_MAX_PAGE_MEGAPIXELS`.
 
-This release moves the indexer actors to a new generation, `v26`: the pipeline
+This release moves the indexer actors to a new generation, `v27`: the pipeline
 now tells the parser whether to extract images, which an older worker never does,
-and workers read uploads from the store `UPLOAD_STORE` picks.
+workers read uploads from the store `UPLOAD_STORE` picks, and they take the
+metadata a callback echoes, which an older worker refuses.
 With Ray inside the OpenRAG pod or container, the default, the upgrade restarts
 Ray and the indexer workers and the parser pools are replaced, so nothing more
 is needed. On a shared Ray cluster (`ray.enabled:
@@ -54,7 +55,7 @@ running: stop traffic and wait until no indexing task is active before the
 first replica of this release starts, as in
 [Upgrades that change the indexer generation](/openrag/documentation/kubernetes/#upgrades-that-change-the-indexer-generation).
 On an external cluster, retire the previous generation there (`v22` from 2.3.7,
-`v23` to `v25` on a build of `develop`), as described in
+`v23` to `v26` on a build of `develop`), as described in
 [Retire an old indexer actor generation](/openrag/documentation/deploy_ray_cluster/#retire-an-old-indexer-actor-generation).
 
 The `MarkerPool` actor is detached too, and is replaced by `MarkerPool-v2` in
@@ -64,6 +65,15 @@ the previous `MarkerPool` once no previous replica indexes. From a build of
 `develop`, kill its `MarkerPool-v2` too: a pool from before
 `MARKER_MAX_IMAGE_MB_PER_DOCUMENT` returns a conversion this release's indexer
 workers can't read, and every PDF fails until it is replaced.
+
+## OpenRAG 2.3.8: PDFs over 2,000 pages
+
+Every PDF parser now converts only the first 2,000 pages of a PDF and logs a warning
+with the PDF's page count. Until now only Marker did: PyMuPDF (the default), Docling
+and the OCR clients converted every page. A longer PDF indexed before the upgrade
+keeps all its chunks until it is indexed again; replacing it then drops what comes
+after page 2,000. To index such a PDF whole, split it into files of at most 2,000
+pages. No setting changes the limit.
 
 ## OpenRAG 2.3.8: query expansion removed
 
@@ -165,7 +175,7 @@ embedded Ray (its `Recreate` strategy).
 
 On a shared Ray cluster (`ray.enabled: true`, or an external cluster set through
 `RAY_ADDRESS`) this is required, and not enough: this release moves the indexer
-to generation `v26`, so follow
+to generation `v27`, so follow
 [Upgrades that change the indexer generation](/openrag/documentation/kubernetes/#upgrades-that-change-the-indexer-generation).
 The chart replaces OpenRAG pods one at a time, and with
 `postgresProvisioning.migrationJob.enabled` the migration Job runs while the
@@ -405,6 +415,17 @@ user, gets fifty times the limit instead.
 In OIDC mode, a page or a Chat page load whose credentials fail now counts the
 failure, as an API route always did, and Chat page loads go through the lockout
 like other pages.
+
+Nothing to change on upgrade.
+
+## OpenRAG 2.3.8: an OIDC login refused when group sync fails
+
+This concerns you only with OIDC group sync on. A sync step that takes access away
+(lowering a role, removing a membership with `OIDC_GROUP_SYNC_PRUNE=true`, or reading
+the memberships to know whether to) must now succeed. If it fails, the login answers
+`503` (`OIDC group sync failed`, with the cause in the server log); until now the
+session opened with the previous rights. The user can sign in again once the database
+is reachable. See [OIDC](/openrag/documentation/oidc/).
 
 Nothing to change on upgrade.
 
