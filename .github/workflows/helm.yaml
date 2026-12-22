@@ -14,10 +14,24 @@ env:
   HELM_ORG: linagora
 
 jobs:
+  check-ref:
+    # GitHub expressions ignore case. Check the exact ref before joining
+    # the shared dev queue, where a dispatch could replace a pending build.
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      allowed: ${{ steps.ref.outputs.allowed }}
+    steps:
+      - id: ref
+        run: |
+          case "$GITHUB_REF" in
+            refs/heads/main|refs/heads/develop) echo "allowed=true" >> "$GITHUB_OUTPUT" ;;
+          esac
+
   package-and-publish-chart:
-    if: github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main'
-    # Skipped dispatches must not displace a pending develop build. Serialize
-    # the mutable dev tag but keep each main release in its own group.
+    needs: check-ref
+    if: needs.check-ref.outputs.allowed == 'true'
+    # Serialize the mutable dev tag but keep each main release in its own group.
     concurrency:
       group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || 'dev' }}
       cancel-in-progress: false
