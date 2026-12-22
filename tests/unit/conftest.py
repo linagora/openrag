@@ -18,6 +18,8 @@ import os
 import tempfile
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Mapping
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Any
@@ -26,7 +28,14 @@ from unittest.mock import MagicMock
 import pytest
 from core.embeddings.embedder import Embedder
 from core.ports.catalog_store import CatalogStore
-from core.ports.object_store import ByteRange, ObjectInfo, ObjectStore, validate_metadata
+from core.ports.object_store import (
+    ByteRange,
+    ListedObject,
+    ObjectInfo,
+    ObjectStore,
+    check_listing_prefix,
+    validate_metadata,
+)
 from core.utils.exceptions import ObjectNotFoundError, ObjectStoreError
 from core.utils.object_keys import LEGACY, validate_key, validate_suffix
 from core.vector_stores.vector_store import VectorStore
@@ -160,6 +169,8 @@ class InMemoryObjectStore(ObjectStore):
     def __init__(self) -> None:
         # key -> (content, sha256, metadata)
         self.objects: dict[str, tuple[bytes, str, dict[str, str]]] = {}
+        # key -> when it was last written; a test may set it to age an object.
+        self.modified: dict[str, datetime] = {}
 
     def _get(self, key: str) -> tuple[bytes, str, dict[str, str]]:
         validate_key(key)
@@ -175,6 +186,7 @@ class InMemoryObjectStore(ObjectStore):
                 if other.startswith(f"{key}/") or key.startswith(f"{other}/"):
                     raise ObjectStoreError(f"{key!r} and {other!r} can't both hold an object.", key=key)
         self.objects[key] = (data, digest, metadata)
+        self.modified[key] = datetime.now(UTC)
 
     def _info(self, key: str) -> ObjectInfo:
         data, digest, metadata = self.objects[key]
@@ -221,6 +233,12 @@ class InMemoryObjectStore(ObjectStore):
         self._get(key)
         return self._info(key)
 
+    async def list_objects(self, prefix: str) -> AsyncIterator[ListedObject]:
+        check_listing_prefix(prefix)
+        for key, (data, _, _) in list(self.objects.items()):
+            if key.startswith(f"{prefix}/"):
+                yield ListedObject(key, len(data), self.modified[key])
+
     async def exists(self, key: str) -> bool:
         validate_key(key)
         return key in self.objects
@@ -240,7 +258,7 @@ class InMemoryObjectStore(ObjectStore):
         self._store(dst, data, digest, dict(metadata))
         return self._info(dst)
 
-    async def presign_get(self, key: str, ttl_seconds: int) -> str | None:
+    async def presign_get(self, key, ttl_seconds, *, content_type=None, content_disposition=None):
         validate_key(key)
         if ttl_seconds <= 0:
             raise ValueError("ttl_seconds must be positive.")
@@ -266,3 +284,61 @@ def mock_catalog_store() -> MagicMock:
 @pytest.fixture()
 def memory_object_store() -> InMemoryObjectStore:
     return InMemoryObjectStore()
+
+
+def one_page_pdf(padding: int = 8192) -> bytes:
+    """A sound one-page PDF reading "Readable text", whose first object is its content stream.
+
+    The stream is padded to *padding* bytes, so a cut inside it leaves no whole
+    object: what is left is a PDF header and nothing either library can rebuild.
+    The page, the page tree and the catalog come after it, then the xref table.
+    """
+    content = b"BT /F1 24 Tf 72 720 Td (Readable text) Tj ET\n%" + b"x" * padding + b"\n"
+    objects = [
+        b"<< /Length %d >>\nstream\n" % len(content) + content + b"\nendstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        b"<< /Type /Page /Parent 4 0 R /MediaBox [0 0 612 792] /Contents 1 0 R"
+        b" /Resources << /Font << /F1 2 0 R >> >> >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Catalog /Pages 4 0 R >>",
+    ]
+    out = bytearray(b"%PDF-1.7\n")
+    offsets = []
+    for number, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % number + body + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+    out += b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
+    out += b"trailer\n<< /Size %d /Root 5 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref)
+    return bytes(out)
+
+
+@dataclass(frozen=True)
+class PdfSamples:
+    """PDFs that open, or not, in pdfium and MuPDF (see ``core.indexing.pdf_integrity``)."""
+
+    #: Opens in both.
+    sound: bytes
+    #: Cut to its first 4 KiB, inside its first object: opens in neither.
+    truncated: bytes
+    #: Cut before its xref table and trailer: pdfium refuses it, MuPDF repairs it
+    #: and reads the page.
+    tail_cut: bytes
+    #: Needs a user password: both refuse it without one.
+    encrypted: bytes
+
+
+@pytest.fixture(scope="session")
+def pdf_samples() -> PdfSamples:
+    import pymupdf
+
+    sound = one_page_pdf()
+    with pymupdf.open(stream=sound, filetype="pdf") as doc:
+        encrypted = doc.tobytes(encryption=pymupdf.PDF_ENCRYPT_AES_256, user_pw="secret", owner_pw="owner")
+    return PdfSamples(
+        sound=sound,
+        truncated=sound[:4096],
+        tail_cut=sound[: sound.index(b"\nxref\n") + 1],
+        encrypted=encrypted,
+    )

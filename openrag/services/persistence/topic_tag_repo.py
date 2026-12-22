@@ -7,11 +7,13 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from core.ports.topic_tag_repo import TopicTagRepository
+from services.persistence.errors import translates_postgres_errors
 
 if TYPE_CHECKING:
     import asyncpg
 
 
+@translates_postgres_errors
 class PgTopicTagRepository(TopicTagRepository):
     """Store document-level topic tags in Postgres."""
 
@@ -83,6 +85,59 @@ class PgTopicTagRepository(TopicTagRepository):
             partition,
         )
         return _delete_count(result)
+
+    async def replace_for_queue_attempt(
+        self,
+        document_id: str,
+        partition: str,
+        tags: list[str],
+        *,
+        job_id: str,
+        attempt: int,
+        owner: str,
+    ) -> bool:
+        rows = _normalize_rows([{"document_id": document_id, "partition": partition, "tag": tag} for tag in tags])
+        # ``FOR SHARE`` holds the job row to the end of the statement: a
+        # reclaim, a settle or a fail writes it, so none lands in between, and
+        # one committed first leaves no row to match. The delete keeps the
+        # tags being upserted, so no row is modified twice in the statement.
+        # No ``cancel_requested`` check: this runs after the catalog commit,
+        # and a committed job is never cancelled.
+        return await self.pool.fetchval(
+            """
+            WITH live AS (
+                SELECT 1 FROM jobs
+                 WHERE id = $5 AND attempt = $6 AND lease_owner = $7 AND status = 'SERIALIZING'
+                   FOR SHARE
+            ),
+            rows AS (
+                SELECT *
+                FROM unnest($3::text[], $4::text[]) AS t(tag, normalized_tag)
+            ),
+            deleted AS (
+                DELETE FROM topic_tags
+                 WHERE document_id = $1 AND partition = $2
+                   AND NOT (normalized_tag = ANY($4::text[]))
+                   AND EXISTS (SELECT 1 FROM live)
+            ),
+            inserted AS (
+                INSERT INTO topic_tags (document_id, partition, tag, normalized_tag)
+                SELECT $1, $2, tag, normalized_tag
+                FROM rows
+                WHERE EXISTS (SELECT 1 FROM live)
+                ON CONFLICT (document_id, partition, normalized_tag)
+                DO UPDATE SET tag = EXCLUDED.tag
+            )
+            SELECT EXISTS (SELECT 1 FROM live)
+            """,
+            document_id,
+            partition,
+            [row["tag"] for row in rows],
+            [row["normalized_tag"] for row in rows],
+            job_id,
+            attempt,
+            owner,
+        )
 
     async def search(self, partition: str, tag: str, top_k: int = 10) -> list[dict]:
         rows = await self.pool.fetch(

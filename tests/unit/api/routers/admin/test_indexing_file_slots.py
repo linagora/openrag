@@ -17,9 +17,17 @@ from api.error_handlers import register_error_handlers
 from api.routers.admin import indexing as indexing_routes
 from core.models.user import FileSlotGrant
 from core.utils.exceptions import ConflictError, mark_indexing_worker_may_be_running
-from di.providers import get_auth_service, get_config, get_indexing_service, get_job_service, get_partition_service
+from di.providers import (
+    get_auth_service,
+    get_config,
+    get_indexing_service,
+    get_job_service,
+    get_partition_service,
+    get_upload_store,
+)
 from fastapi import FastAPI, UploadFile
 from services.orchestrators.auth_service import AuthService
+from services.storage.fs_object_store import FsObjectStore
 
 _CAPPED = {"id": 7, "is_admin": False, "file_quota": 5, "file_count": 1}
 _UNLIMITED = {"id": 7, "is_admin": False, "file_quota": -1, "file_count": 1}
@@ -114,6 +122,8 @@ def _build_app(tmp_path, monkeypatch, *, repo, service, user=_CAPPED, content=b"
     app.dependency_overrides[get_indexing_service] = lambda: service
     app.dependency_overrides[get_job_service] = lambda: _JobService()
     app.dependency_overrides[get_partition_service] = lambda: object()
+    upload_store = FsObjectStore(tmp_path / "data")
+    app.dependency_overrides[get_upload_store] = lambda: upload_store
     return app
 
 

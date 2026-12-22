@@ -111,7 +111,8 @@ interpolation, so they must live in `infra/compose/.env` (or the file passed
 to `--env-file`).
 
 The pipeline (`infra/compose/alloy/config.alloy`) keeps the `openrag` and
-`openrag-cpu` containers, sets the labels `app=openrag`, `service`,
+`openrag-cpu` containers and the queue worker (`indexing-worker-cpu`, profile
+`queue`), sets the labels `app=openrag`, `service`,
 `container`, `level`, and stores `request_id`, `task_id` and `ray_actor` as
 structured metadata. To ship Milvus, Postgres or nginx too, widen the
 `keep` regex in `discovery.relabel`. Check it works:

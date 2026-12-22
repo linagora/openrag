@@ -54,32 +54,35 @@ def _count_long_runs_in_slices(count):
     return counter
 
 
+#: Model-name prefixes counted with ``o200k_base`` when tiktoken doesn't know
+#: the name (tiktoken 0.9.0 has no ``gpt-4.1``), as ``ChatOpenAI`` counted them.
+_O200K_PREFIXES = ("gpt-4o", "gpt-4.1")
+
+
+def _encoding_for(model: str):
+    """tiktoken's encoding for *model*.
+
+    A name tiktoken doesn't know is counted with ``o200k_base`` when it starts
+    with a prefix of ``_O200K_PREFIXES``, and with ``cl100k_base`` otherwise
+    (any non-OpenAI model), as ``ChatOpenAI._get_encoding_model`` chose.
+    """
+    import tiktoken
+
+    try:
+        return tiktoken.encoding_for_model(model)
+    except KeyError:
+        return tiktoken.get_encoding("o200k_base" if model.startswith(_O200K_PREFIXES) else "cl100k_base")
+
+
 def get_num_tokens():
-    """Return the configured token counter, with a local tiktoken fallback."""
+    """Return the token counter: tiktoken's encoding for the configured model (``_encoding_for``).
+
+    Literal control-token spellings count as ordinary text.
+    """
     global _cached_length_function
     if _cached_length_function is None:
-        try:
-            from langchain_openai import ChatOpenAI
-
-            config = load_config()
-            llm_kwargs = config.llm.model_dump()
-            llm_kwargs.pop("enable_thinking", None)
-            llm = ChatOpenAI(**llm_kwargs)
-            if llm.custom_get_token_ids is None:
-                # Keep LangChain's model/encoding selection, but count literal
-                # control-token spellings as ordinary user text.
-                _, encoding = llm._get_encoding_model()
-                llm.custom_get_token_ids = encoding.encode_ordinary
-            _cached_length_function = _count_long_runs_in_slices(llm.get_num_tokens)
-        except Exception as exc:
-            import tiktoken
-
-            logger.warning(
-                "ChatOpenAI unavailable for token counting, falling back to tiktoken cl100k_base",
-                error_type=type(exc).__name__,
-            )
-            encoding = tiktoken.get_encoding("cl100k_base")
-            _cached_length_function = _count_long_runs_in_slices(lambda text: len(encoding.encode_ordinary(text)))
+        encoding = _encoding_for(load_config().llm.model or "")
+        _cached_length_function = _count_long_runs_in_slices(lambda text: len(encoding.encode_ordinary(text)))
     return _cached_length_function
 
 

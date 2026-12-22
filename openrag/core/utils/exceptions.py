@@ -13,6 +13,7 @@ The hierarchy is organised by concern:
     +-- AuthError
     |   +-- AuthenticationError          (401)
     +-- ValidationError                  (422)
+    |   +-- InvalidDocumentError
     |   +-- AmbiguousWorkspaceError
     |   +-- InvalidObjectKeyError        (400)
     |   +-- InvalidByteRangeError        (416)
@@ -26,6 +27,7 @@ The hierarchy is organised by concern:
     +-- QuotaExceededError               (429)
     +-- ServiceUnavailableError          (503)
     |   +-- CircuitBreakerOpenError
+    |   +-- WorkerUnavailableError
     +-- InferenceError                   (503)
     |   +-- LLMParsingError              (502)
     |   +-- InferenceTimeoutError        (504)
@@ -34,6 +36,7 @@ The hierarchy is organised by concern:
     |   +-- MilvusError
     |   +-- PostgresError
     |   +-- ObjectStoreError
+    |       +-- ObjectStoreUnavailableError (503)
     +-- EmbeddingError                   (500)
     |   +-- EmbeddingAPIError
     |   +-- EmbeddingResponseError       (422)
@@ -41,6 +44,7 @@ The hierarchy is organised by concern:
     +-- VDBError                         (500)
         +-- VDBConnectionError           (503)
         +-- VDBInsertError               (422)
+        |   +-- VDBUnavailableError      (503)
         +-- VDBDeleteError               (422)
         +-- VDBSearchError               (422)
         +-- VDBFileIDAlreadyExistsError  (409)
@@ -54,6 +58,8 @@ The hierarchy is organised by concern:
 """
 
 from __future__ import annotations
+
+import functools
 
 # ---------------------------------------------------------------------------
 # Root
@@ -159,6 +165,25 @@ class ValidationError(OpenRAGError):
 
     def __init__(self, message: str, *, status_code: int = 422, code: str = "VALIDATION_ERROR", **kwargs):
         super().__init__(message, code=code, status_code=status_code, **kwargs)
+
+
+class InvalidDocumentError(ValidationError):
+    """A file that is not a readable document of its type: corrupt, truncated or encrypted.
+
+    The file's own outcome, not a failure of the service: the same bytes fail
+    the same way on every attempt, so nothing retries them. ``code`` says what
+    is wrong (``INVALID_PDF``, ``ENCRYPTED_PDF``), and the message is written
+    for the client, so it never names a server path.
+    """
+
+    def __init__(self, message: str, *, code: str = "INVALID_DOCUMENT", **kwargs):
+        super().__init__(message, status_code=422, code=code, **kwargs)
+
+    def __reduce__(self):
+        # Rebuilt from its fields, not from ``args``: those hold "CODE: message",
+        # which ``__init__`` would prefix with a code again once the error is
+        # unpickled in another process (a Ray actor, a PyMuPDF pool child).
+        return functools.partial(type(self), code=self.code, **self.extra), (self.message,)
 
 
 class AmbiguousWorkspaceError(ValidationError):
@@ -291,6 +316,19 @@ class FileFenceLostError(ConflictError):
         )
 
 
+class IndexingCancelledError(ConflictError):
+    """The run of an indexing task stopped before a stage because its task was cancelled.
+
+    A queue worker asks the pipeline to stop when its job's cancel is
+    requested; the pipeline raises this before its next stage, and the run's
+    failure path removes what it stored. The task state ends the job
+    ``CANCELLED``, without a callback.
+    """
+
+    def __init__(self, stage: str, **kwargs):
+        super().__init__(f"Indexing was cancelled before its {stage} stage.", code="INDEXING_CANCELLED", **kwargs)
+
+
 # ---------------------------------------------------------------------------
 # Quota
 # ---------------------------------------------------------------------------
@@ -315,6 +353,51 @@ class ServiceUnavailableError(OpenRAGError):
         super().__init__(message, code=code, status_code=status_code, **kwargs)
 
 
+class EmbedderChangedDuringIndexingError(ConflictError):
+    """A catalog write refused because the partition's embedder changed while the file indexed (#958).
+
+    Raised inside the write's transaction, before any insert: nothing was
+    written, so the caller's failure path removes the vectors it stored, as it
+    does for a lost file fence. A plain ``ConflictError`` with the same code
+    would land in the unknown-outcome branch and keep them.
+    """
+
+    def __init__(self, message: str, **kwargs):
+        super().__init__(message, code="EMBEDDER_CHANGED_DURING_INDEXING", **kwargs)
+
+
+class CatalogWriteNotStartedError(ServiceUnavailableError):
+    """A catalog write that failed before its transaction began: no connection, or no BEGIN.
+
+    Nothing was written, which the bare driver error doesn't say: a connection
+    lost at the COMMIT raises the same one. Raised only before the BEGIN.
+    """
+
+    def __init__(self, message: str, **kwargs):
+        super().__init__(message, code="CATALOG_UNAVAILABLE", **kwargs)
+
+
+class FileFenceUnavailableError(ServiceUnavailableError):
+    """An operation stopped because its file fence could not be renewed (#1430).
+
+    The catalog database did not answer the renewals until the lease was about
+    to end, so the operation stopped before another one could take the file.
+    Nothing else changed the file: unlike ``FileFenceLostError``, retrying is
+    the answer once the database is reachable again.
+    """
+
+    def __init__(self, file_id: str, partition: str, *, message: str | None = None, **kwargs):
+        super().__init__(
+            message
+            or (
+                f"The operation on file '{file_id}' in partition '{partition}' stopped: the catalog database "
+                "did not answer while it ran. Please retry."
+            ),
+            code="FILE_FENCE_UNAVAILABLE",
+            **kwargs,
+        )
+
+
 class CircuitBreakerOpenError(ServiceUnavailableError):
     """Circuit breaker is open. Maps to HTTP 503."""
 
@@ -330,6 +413,21 @@ class CircuitBreakerOpenError(ServiceUnavailableError):
 # ---------------------------------------------------------------------------
 # Inference
 # ---------------------------------------------------------------------------
+
+
+class WorkerUnavailableError(ServiceUnavailableError):
+    """A worker actor died or could not be reached while it ran a task.
+
+    Still a 503 ``ServiceUnavailableError`` for every handler, but its own
+    class for ``classify_failure``: the file the worker was running may be
+    what killed it (a parse that runs the actor out of memory), so a resend
+    is not known to be safe (#1536). The queue tells the two apart by running
+    the file alone (IDX_03B_SPEC P3); the Ray path cannot.
+    """
+
+    def __init__(self, message: str, **kwargs):
+        kwargs.setdefault("code", "RAY_ACTOR_UNAVAILABLE")
+        super().__init__(message, **kwargs)
 
 
 class InferenceError(OpenRAGError):
@@ -407,14 +505,55 @@ class PostgresError(StorageError):
     """Postgres-specific failures."""
 
     def __init__(self, message: str, **kwargs):
-        super().__init__(message, code="POSTGRES_ERROR", **kwargs)
+        kwargs.setdefault("code", "POSTGRES_ERROR")
+        super().__init__(message, **kwargs)
+
+
+class PostgresUnavailableError(PostgresError):
+    """Postgres can't be reached, or dropped the session.
+
+    A dependency outage, not the request's fault: a 503, so every handler of a
+    Postgres error still catches it and the status rule classifies it. Raised
+    by the repositories' translation of the driver's connection errors
+    (``services/persistence/errors.py``).
+    """
+
+    def __init__(self, message: str, **kwargs):
+        kwargs.setdefault("status_code", 503)
+        kwargs.setdefault("code", "POSTGRES_UNAVAILABLE")
+        super().__init__(message, **kwargs)
 
 
 class ObjectStoreError(StorageError):
     """An object store that failed to read, write or delete an object."""
 
+    def __init__(self, message: str, *, code: str = "OBJECT_STORE_ERROR", **kwargs):
+        super().__init__(message, code=code, **kwargs)
+
+
+class ObjectStoreUnavailableError(ObjectStoreError):
+    """An object store that can't be reached, or answers that it can't serve now. Maps to 503: retryable.
+
+    Unreachable endpoint, timeouts, 5xx answers, throttling. A missing object
+    and a refused credential are not this: retrying won't change them.
+    """
+
+    def __init__(self, message: str, *, code: str = "OBJECT_STORE_UNAVAILABLE", status_code: int = 503, **kwargs):
+        super().__init__(message, code=code, status_code=status_code, **kwargs)
+
+
+class ObjectExistsError(ObjectStoreError):
+    """A write that must not replace an object, under a key that holds one."""
+
     def __init__(self, message: str, **kwargs):
-        super().__init__(message, code="OBJECT_STORE_ERROR", **kwargs)
+        super().__init__(message, code="OBJECT_EXISTS", **kwargs)
+
+
+class ObjectOutsideStoreError(ObjectStoreError):
+    """An object whose file is outside the filesystem store's root: a symlink on its path leaves it."""
+
+    def __init__(self, message: str, **kwargs):
+        super().__init__(message, code="OBJECT_OUTSIDE_STORE", **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -505,6 +644,18 @@ class VDBInsertError(VDBError):
         super().__init__(message, code="VDB_INSERT_ERROR", status_code=status_code, **kwargs)
 
 
+class VDBUnavailableError(VDBInsertError):
+    """Milvus refused a write that is itself fine: its rate limit (its memory
+    protection sets the rate to 0), or the write's deadline ran out while
+    pymilvus retried it in place. The write goes through once Milvus accepts
+    writes again (#1536). A ``VDBInsertError``, so every handler of a failed
+    write still catches it."""
+
+    def __init__(self, message: str, **kwargs):
+        kwargs.pop("status_code", None)
+        VDBError.__init__(self, message, code="VDB_UNAVAILABLE", status_code=503, **kwargs)
+
+
 class VDBFileIDAlreadyExistsError(VDBError):
     def __init__(self, message: str, **kwargs):
         super().__init__(message, code="VDB_FILE_ALREADY_EXISTS", status_code=409, **kwargs)
@@ -513,6 +664,20 @@ class VDBFileIDAlreadyExistsError(VDBError):
 class VDBDeleteError(VDBError):
     def __init__(self, message: str, status_code: int = 422, **kwargs):
         super().__init__(message, code="VDB_DELETE_ERROR", status_code=status_code, **kwargs)
+
+
+class VDBDeleteUnavailableError(VDBDeleteError):
+    """A Milvus delete that is itself fine, refused or timed out.
+
+    As :class:`VDBUnavailableError` is for a write: the rate limit, writes
+    denied for Milvus's quota (``FORCE_DENY``), pymilvus running out of time
+    retrying, or the server not answering within the call's deadline. A ``VDBDeleteError``, so every handler of a failed delete still
+    catches it; ``classify_failure`` sees a dependency outage.
+    """
+
+    def __init__(self, message: str, **kwargs):
+        kwargs.pop("status_code", None)
+        VDBError.__init__(self, message, code="VDB_UNAVAILABLE", status_code=503, **kwargs)
 
 
 class VDBSearchError(VDBError):
@@ -573,3 +738,23 @@ def mark_indexing_worker_may_be_running(exc: BaseException) -> None:
 def indexing_worker_may_be_running(exc: BaseException) -> bool:
     """Whether ``exc`` was raised while an indexing worker may still be live."""
     return getattr(exc, _INDEXING_WORKER_MAY_BE_RUNNING_ATTR, False) is True
+
+
+class ChunkTimeoutError(TimeoutError):
+    """One chunk's own work ran past its bound (IDX_03B_SPEC P6).
+
+    A Marker child's limit, a chunk's call to its pool: the chunk already held
+    its slot, so the time is the file's own, whatever else was running. Fatal,
+    ``parse_timeout``, on either path. Still a ``TimeoutError`` for every
+    handler of a timeout; the class lets ``classify_failure`` tell it from a
+    whole-file deadline (:class:`ParseTimeoutError`) without a message.
+    """
+
+
+class ParseTimeoutError(TimeoutError):
+    """The parse stage's own deadline (``PARSE_TIMEOUT``) ran out (#1536).
+
+    Still a ``TimeoutError``, so every handler of a timeout keeps working; its
+    own class lets ``classify_failure`` tell it from a parser's inner bound
+    (a pool deadline, a Marker child's limit) without reading the message.
+    """

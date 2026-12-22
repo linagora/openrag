@@ -1,13 +1,28 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
+import asyncpg
 import pytest
-from core.utils.exceptions import DocumentNotFoundError, ServiceUnavailableError, VDBInsertError
+from core.utils import object_keys
+from core.utils.exceptions import (
+    CatalogWriteNotStartedError,
+    ConflictError,
+    DocumentNotFoundError,
+    FileFenceLostError,
+    InvalidObjectKeyError,
+    ObjectStoreError,
+    OpenRAGError,
+    ServiceUnavailableError,
+    VDBInsertError,
+)
 from ray.exceptions import ActorUnavailableError
+from services.storage.fs_object_store import FsObjectStore
 from services.workers.task_state import PENDING_TASK_DETAILS, SUBMITTED_TASK_WITHOUT_REF
 
 
@@ -94,6 +109,10 @@ def _document_repo() -> MagicMock:
     )
     repo.update_file_metadata_in_db = AsyncMock(return_value=True)
     repo.add_file_to_partition = AsyncMock(return_value=True)
+    # A copy's target is new unless a test says otherwise.
+    repo.file_exists_in_partition = AsyncMock(return_value=False)
+    # The source's hash as the copy reads it again: unchanged since the caller read it.
+    repo.get_content_sha256 = AsyncMock(return_value="abc123")
     repo.get_indexation_config = AsyncMock(return_value=None)
     return repo
 
@@ -390,17 +409,19 @@ async def test_dispatch_indexing_relies_on_pool_worker_registration() -> None:
     )
     tsm.set_state.remote.assert_not_called()
     tsm.set_details.remote.assert_not_called()
+    sent = {
+        "file_id": "file-1",
+        "source": "/data/report.txt",
+        "filename": "report.txt",
+        "_openrag_job_created_at": "forged-created",
+        "_openrag_job_finished_at": "forged-finished",
+        "_openrag_job_outcome_pending": True,
+    }
     pool.submit.remote.assert_called_once_with(
         task_id="task-1",
         path="/data/report.txt",
-        metadata={
-            "file_id": "file-1",
-            "source": "/data/report.txt",
-            "filename": "report.txt",
-            "_openrag_job_created_at": "forged-created",
-            "_openrag_job_finished_at": "forged-finished",
-            "_openrag_job_outcome_pending": True,
-        },
+        # The replace keeps the stored title; the callback echoes the request.
+        metadata={"title": "old", **sent},
         partition="tenant-a",
         user={"id": 42},
         workspace_ids=["ws-1"],
@@ -409,6 +430,7 @@ async def test_dispatch_indexing_relies_on_pool_worker_registration() -> None:
         embedder_name="embed-fast",
         callback_url="https://cozy.example.com/callback",
         callback_token="jwt-token",
+        callback_metadata=sent,
         require_existing_partition=True,
     )
     tsm.set_object_ref.remote.assert_not_called()
@@ -609,6 +631,37 @@ async def test_dispatch_indexing_passes_attempt_token_to_claim_and_worker() -> N
         claim_token="task:task-1",
     )
     assert pool.submit.remote.await_args.kwargs["metadata"][CONTENT_CLAIM_TOKEN_METADATA_KEY] == "task:task-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("object_key", ["uploads/0123456789abcdef0123456789abcdef.txt", None])
+async def test_dispatch_indexing_hands_the_worker_the_uploads_key(object_key) -> None:
+    from services.workers.dispatcher import WorkerDispatcher
+
+    pool = _pool_with_ref(object())
+    dispatcher = WorkerDispatcher(
+        pool=pool,
+        task_state_manager=_task_state_manager(),
+        completion_tracker=_completion_tracker(),
+        vector_store=_vector_store(),
+        document_repo=_document_repo(),
+        workspace_repo=_workspace_repo(),
+        collection="default",
+    )
+    metadata = {"file_id": "file-1"} | ({"object_key": object_key} if object_key else {})
+
+    await dispatcher.dispatch_indexing(
+        path="/data/uploads/report.txt",
+        metadata=metadata,
+        partition="tenant-a",
+        user={"id": 42},
+        workspace_ids=None,
+        replace=False,
+    )
+
+    submitted = pool.submit.remote.await_args.kwargs
+    assert submitted.get("object_key") == object_key
+    assert submitted["path"] == "/data/uploads/report.txt"
 
 
 @pytest.mark.asyncio
@@ -971,7 +1024,7 @@ async def test_copy_file_uses_non_task_content_claim_token() -> None:
         collection="default",
     )
 
-    with patch("services.workers.dispatcher.uuid") as mock_uuid:
+    with patch("services.workers.file_operations.uuid") as mock_uuid:
         mock_uuid.uuid4.return_value.hex = "copy-attempt"
         await dispatcher.copy_file(
             "file-1",
@@ -1360,7 +1413,12 @@ async def test_dispatch_indexing_uses_split_queue_registration_for_legacy_task_s
         mock_uuid.uuid4.return_value.hex = "task-1"
         task_id = await dispatcher.dispatch_indexing(
             path="/data/report.txt",
-            metadata={"file_id": "file-1", "source": "/data/report.txt", "filename": "report.txt"},
+            metadata={
+                "file_id": "file-1",
+                "source": "/data/report.txt",
+                "object_key": "legacy/report.txt",
+                "filename": "report.txt",
+            },
             partition="tenant-a",
             user={"id": 42},
             workspace_ids=["ws-1"],
@@ -1370,6 +1428,7 @@ async def test_dispatch_indexing_uses_split_queue_registration_for_legacy_task_s
 
     assert task_id == "task-1"
     tsm.set_state.remote.assert_called_once_with("task-1", "QUEUED")
+    # Where the file is stored is the server's: task details show neither.
     tsm.set_details.remote.assert_called_once_with(
         "task-1",
         file_id="file-1",
@@ -1724,6 +1783,7 @@ async def test_worker_dispatcher_mutates_files_without_legacy_indexer() -> None:
         chunk_count=1,
         quota_reservation_id=None,
         recheck_quota_if_slot_gone=True,
+        require_existing_partition=True,
     )
     vector_store.upsert_entities.assert_awaited_once()
     vector_store.insert_entities.assert_awaited_once()
@@ -1879,6 +1939,7 @@ async def test_copy_receives_grace_before_catalog_write_and_matches_afterward() 
 
     async def add(**kwargs):
         entries[kwargs["partition"], kwargs["file_id"]] = kwargs["indexed_at"]
+        return True
 
     catalog.get_indexed_documents.side_effect = lookup
     catalog.list_indexed_documents = AsyncMock(side_effect=list_documents)
@@ -3124,6 +3185,86 @@ def _dispatcher_with_job_repo(tsm, job_repo):
     )
 
 
+class _QueueCancelJobs:
+    """A job repository holding one job, answering ``cancel_job`` with a canned outcome."""
+
+    def __init__(self, job, outcome="requested", read_error: Exception | None = None) -> None:
+        self._job, self._outcome, self._read_error = job, outcome, read_error
+        self.cancelled: list[str] = []
+
+    async def get_job(self, job_id):
+        if self._read_error is not None:
+            raise self._read_error
+        return self._job
+
+    async def cancel_job(self, job_id):
+        self.cancelled.append(job_id)
+        return self._outcome
+
+
+def _queue_job(lane="cpu"):
+    from core.models.catalog import DocumentStatus, IndexationJob
+
+    return IndexationJob(id="task-1", status=DocumentStatus.QUEUED, partition="tenant-a", lane=lane)
+
+
+def _tsm_without_ref():
+    tsm = _task_state_manager()
+    tsm.get_object_ref.remote = AsyncMock(return_value=None)
+    return tsm
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["cancelled", "requested"])
+async def test_cancel_task_cancels_a_queue_job_that_has_no_ray_ref(outcome) -> None:
+    """The default Ray path still serves a job left in the queue after a rollback: with no ref, the repository's
+    ``cancel_job`` is what cancels it (returning False here would leave it running)."""
+    jobs = _QueueCancelJobs(_queue_job(), outcome)
+
+    assert await _dispatcher_with_job_repo(_tsm_without_ref(), jobs).cancel_task("task-1") is True
+    assert jobs.cancelled == ["task-1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["already_terminal", "unknown"])
+async def test_cancel_task_reports_nothing_cancelled_for_a_settled_queue_job(outcome) -> None:
+    jobs = _QueueCancelJobs(_queue_job(), outcome)
+
+    assert await _dispatcher_with_job_repo(_tsm_without_ref(), jobs).cancel_task("task-1") is False
+
+
+@pytest.mark.asyncio
+async def test_cancel_task_refuses_to_cancel_a_committed_queue_job() -> None:
+    from core.utils.exceptions import ConflictError
+
+    jobs = _QueueCancelJobs(_queue_job(), "committed")
+
+    with pytest.raises(ConflictError) as raised:
+        await _dispatcher_with_job_repo(_tsm_without_ref(), jobs).cancel_task("task-1")
+    assert raised.value.code == "INDEXING_ALREADY_COMMITTED"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("job", [None, _queue_job(lane=None)])
+async def test_cancel_task_leaves_a_ray_or_unknown_job_with_no_ref_alone(job) -> None:
+    """No ref and no queue lane: nothing here to cancel, and ``cancel_job`` must not be called."""
+    jobs = _QueueCancelJobs(job)
+
+    assert await _dispatcher_with_job_repo(_tsm_without_ref(), jobs).cancel_task("task-1") is False
+    assert jobs.cancelled == []
+
+
+@pytest.mark.asyncio
+async def test_cancel_task_asks_for_a_retry_when_the_queue_cannot_be_read() -> None:
+    from core.utils.exceptions import ServiceUnavailableError
+
+    jobs = _QueueCancelJobs(None, read_error=RuntimeError("postgres down"))
+
+    with pytest.raises(ServiceUnavailableError) as raised:
+        await _dispatcher_with_job_repo(_tsm_without_ref(), jobs).cancel_task("task-1")
+    assert raised.value.code == "INDEXING_QUEUE_UNAVAILABLE"
+
+
 @pytest.mark.asyncio
 async def test_task_state_falls_back_to_the_durable_job() -> None:
     from core.models.catalog import DocumentStatus, IndexationJob
@@ -3687,7 +3828,20 @@ async def test_a_copy_cancelled_during_its_catalog_write_keeps_its_chunks() -> N
     # deleting the chunks then would leave a registered file with none.
     store = _vector_store()
     repo = _document_repo()
-    repo.add_file_to_partition = AsyncMock(side_effect=asyncio.CancelledError())
+    source_record = repo.get_file_metadata.return_value
+    committed: dict[str, str] = {}
+
+    async def commit_then_cancel(**kwargs) -> None:
+        committed["indexed_at"] = kwargs["indexed_at"].isoformat()
+        raise asyncio.CancelledError()
+
+    async def read_metadata(file_id, _partition) -> dict | None:
+        if file_id == "copy-1":
+            return {"file_id": "copy-1", "indexed_at": committed["indexed_at"]} if committed else None
+        return source_record
+
+    repo.add_file_to_partition = AsyncMock(side_effect=commit_then_cancel)
+    repo.get_file_metadata = AsyncMock(side_effect=read_metadata)
     dispatcher = WorkerDispatcher(
         pool=_pool_with_ref(object()),
         task_state_manager=_task_state_manager(),
@@ -3799,3 +3953,764 @@ async def test_wait_for_task_to_settle_still_times_out_on_its_own_wait() -> None
             partition="tenant-a",
             file_id="file-1",
         )
+
+
+class _RecordingCleaner:
+    """Stands for OriginalsCleaner and logs its delete into the dispatcher's call order."""
+
+    def __init__(self, call_order: list[str], source: str | None = "/data/1_report.pdf"):
+        self.call_order = call_order
+        self.source = source
+        self.read: list[tuple[str, str]] = []
+        self.deleted: list[list[str]] = []
+
+    async def original_of(self, file_id: str, partition: str) -> str | None:
+        self.read.append((file_id, partition))
+        return self.source
+
+    async def delete_unreferenced(self, sources) -> int:
+        self.call_order.append("originals")
+        self.deleted.append(list(sources))
+        return 1
+
+
+def _dispatcher_recording_delete(cleaner_source: str | None = "/data/1_report.pdf"):
+    from services.workers.dispatcher import WorkerDispatcher
+
+    vector_store = _vector_store()
+    document_repo = _document_repo()
+    workspace_repo = _workspace_repo()
+    call_order: list[str] = []
+    cleaner = _RecordingCleaner(call_order, cleaner_source)
+    dispatcher = WorkerDispatcher(
+        pool=_pool_with_ref(object()),
+        task_state_manager=_task_state_manager(),
+        completion_tracker=_completion_tracker(),
+        vector_store=vector_store,
+        document_repo=document_repo,
+        workspace_repo=workspace_repo,
+        collection="default",
+        originals_cleaner=cleaner,
+    )
+    workspace_repo.remove_file_from_all_workspaces = AsyncMock(
+        side_effect=lambda *a, **k: call_order.append("workspace")
+    )
+    document_repo.remove_file_from_partition = AsyncMock(side_effect=lambda *a, **k: call_order.append("document"))
+    vector_store.delete_by_filter = AsyncMock(side_effect=lambda *a, **k: call_order.append("delete_by_filter") or 2)
+    return dispatcher, cleaner, call_order, document_repo, vector_store
+
+
+@pytest.mark.asyncio
+async def test_delete_file_deletes_the_original_right_after_its_row() -> None:
+    dispatcher, cleaner, call_order, _, _ = _dispatcher_recording_delete()
+
+    await dispatcher.delete_file("file-1", "tenant-a")
+
+    assert cleaner.read == [("file-1", "tenant-a")]
+    assert cleaner.deleted == [["/data/1_report.pdf"]]
+    assert call_order == ["delete_by_filter", "workspace", "document", "originals", "delete_by_filter"]
+
+
+@pytest.mark.asyncio
+async def test_delete_file_without_a_source_deletes_no_original() -> None:
+    dispatcher, cleaner, call_order, _, _ = _dispatcher_recording_delete(cleaner_source=None)
+
+    await dispatcher.delete_file("file-1", "tenant-a")
+
+    assert cleaner.deleted == []
+    assert call_order == ["delete_by_filter", "workspace", "document", "delete_by_filter"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_row_removal_keeps_the_original() -> None:
+    dispatcher, cleaner, _, document_repo, _ = _dispatcher_recording_delete()
+    document_repo.remove_file_from_partition = AsyncMock(side_effect=RuntimeError("database unavailable"))
+
+    with pytest.raises(RuntimeError, match="database unavailable"):
+        await dispatcher.delete_file("file-1", "tenant-a")
+
+    assert cleaner.deleted == []
+
+
+@pytest.mark.asyncio
+async def test_the_original_goes_even_when_the_leftover_vector_cleanup_fails() -> None:
+    dispatcher, cleaner, _, _, vector_store = _dispatcher_recording_delete()
+    vector_store.delete_by_filter = AsyncMock(side_effect=[2, RuntimeError("milvus down")])
+
+    with pytest.raises(RuntimeError, match="milvus down"):
+        await dispatcher.delete_file("file-1", "tenant-a")
+
+    # Its retry would find no row, hence no source: the original had to go now.
+    assert cleaner.deleted == [["/data/1_report.pdf"]]
+
+
+# --- a copy gets its own object of the original ----------------------------------------------------
+
+
+def _copying_dispatcher(store, *, document_repo=None, vector_store=None):
+    from services.workers.dispatcher import WorkerDispatcher
+
+    return WorkerDispatcher(
+        pool=_pool_with_ref(object()),
+        task_state_manager=_task_state_manager(),
+        completion_tracker=_completion_tracker(),
+        vector_store=vector_store or _vector_store(),
+        document_repo=document_repo or _document_repo(),
+        workspace_repo=_workspace_repo(),
+        collection="default",
+        upload_store=store,
+    )
+
+
+async def _source_row(store, document_repo, *, key: str | None = None, data: bytes = b"%PDF original") -> str:
+    """Store the source file's original and point its catalog row at it; return its key."""
+    key = key or object_keys.original_key("tenant-a", "file-1", object_keys.new_upload_id(), ".pdf")
+    await store.put_bytes(key, data)
+    document_repo.get_file_metadata.return_value = {
+        **document_repo.get_file_metadata.return_value,
+        "source": store.source_for(key),
+    }
+    return key
+
+
+async def _copy_into_tenant_b(dispatcher) -> None:
+    await dispatcher.copy_file("file-1", {"file_id": "copy-1", "partition": "tenant-b"}, "tenant-a", user={"id": 7})
+
+
+@pytest.mark.asyncio
+async def test_a_copy_gets_its_own_object_named_on_its_row_and_chunks(memory_object_store) -> None:
+    document_repo, vector_store = _document_repo(), _vector_store()
+    source_key = await _source_row(memory_object_store, document_repo)
+
+    await _copy_into_tenant_b(
+        _copying_dispatcher(memory_object_store, document_repo=document_repo, vector_store=vector_store)
+    )
+
+    (copy_key,) = set(memory_object_store.objects) - {source_key}
+    parsed = object_keys.parse_key(copy_key)
+    assert (parsed.prefix, parsed.partition, parsed.file_id, parsed.suffix) == (
+        "originals",
+        "tenant-b",
+        "copy-1",
+        ".pdf",
+    )
+    assert memory_object_store.objects[copy_key][0] == b"%PDF original"
+    copy_source = memory_object_store.source_for(copy_key)
+    copy_row = document_repo.add_file_to_partition.call_args.kwargs["file_metadata"]
+    assert (copy_row["object_key"], copy_row["source"]) == (copy_key, copy_source)
+    entities = vector_store.insert_entities.call_args.args[0]
+    assert {(entity["object_key"], entity["source"]) for entity in entities} == {(copy_key, copy_source)}
+    # Deleting either file now never takes the other's original.
+    await memory_object_store.delete(copy_key)
+    assert source_key in memory_object_store.objects
+
+
+@pytest.mark.asyncio
+async def test_a_copy_of_a_file_stored_before_the_object_store_keeps_its_suffix(tmp_path) -> None:
+    store = FsObjectStore(tmp_path / "data")
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "1713700000000_a1b2_report.pdf").write_bytes(b"%PDF legacy")
+    document_repo = _document_repo()
+    document_repo.get_file_metadata.return_value = {
+        **document_repo.get_file_metadata.return_value,
+        "source": str((tmp_path / "data").resolve() / "1713700000000_a1b2_report.pdf"),
+    }
+
+    await _copy_into_tenant_b(_copying_dispatcher(store, document_repo=document_repo))
+
+    copy_source = document_repo.add_file_to_partition.call_args.kwargs["file_metadata"]["source"]
+    copy_key = store.key_for_source(copy_source)
+    assert object_keys.parse_key(copy_key).suffix == ".pdf"
+    assert Path(copy_source).read_bytes() == b"%PDF legacy"
+    assert (tmp_path / "data" / "1713700000000_a1b2_report.pdf").exists()
+
+
+@pytest.mark.parametrize("source", ["gone", "outside", None], ids=["object-gone", "not-in-the-store", "no-source"])
+@pytest.mark.asyncio
+async def test_a_copy_of_a_file_with_no_original_keeps_its_source(memory_object_store, source) -> None:
+    # SAVE_UPLOADED_FILES=false deletes the original once the file is indexed.
+    document_repo, vector_store = _document_repo(), _vector_store()
+    sources = {
+        "gone": memory_object_store.source_for(
+            object_keys.original_key("tenant-a", "file-1", object_keys.new_upload_id(), ".pdf")
+        ),
+        "outside": "/srv/old-data-dir/1713700000000_a1b2_report.pdf",
+    }
+    if source is not None:
+        document_repo.get_file_metadata.return_value = {
+            **document_repo.get_file_metadata.return_value,
+            "source": sources[source],
+        }
+
+    await _copy_into_tenant_b(
+        _copying_dispatcher(memory_object_store, document_repo=document_repo, vector_store=vector_store)
+    )
+
+    assert memory_object_store.objects == {}
+    assert document_repo.add_file_to_partition.call_args.kwargs["file_metadata"].get("source") == sources.get(source)
+    assert all("source" not in entity for entity in vector_store.insert_entities.call_args.args[0])
+
+
+@pytest.mark.asyncio
+async def test_a_copy_of_an_upload_not_kept_names_it_and_keeps_no_original(memory_object_store) -> None:
+    # SAVE_UPLOADED_FILES=false: the source's upload goes once its job ends,
+    # and a copy made just before must not keep one for good.
+    document_repo, vector_store = _document_repo(), _vector_store()
+    upload = object_keys.upload_key(object_keys.new_upload_id(), ".pdf")
+    source_key = await _source_row(memory_object_store, document_repo, key=upload)
+
+    await _copy_into_tenant_b(
+        _copying_dispatcher(memory_object_store, document_repo=document_repo, vector_store=vector_store)
+    )
+
+    assert set(memory_object_store.objects) == {source_key}
+    copy_row = document_repo.add_file_to_partition.call_args.kwargs["file_metadata"]
+    assert copy_row["source"] == memory_object_store.source_for(source_key)
+    assert all("source" not in entity for entity in vector_store.insert_entities.call_args.args[0])
+
+
+@pytest.mark.asyncio
+async def test_a_copy_finds_its_sources_original_by_key_wherever_its_source_points(memory_object_store) -> None:
+    document_repo, vector_store = _document_repo(), _vector_store()
+    source_key = await _source_row(memory_object_store, document_repo)
+    document_repo.get_file_metadata.return_value = {
+        **document_repo.get_file_metadata.return_value,
+        "object_key": source_key,
+        "source": "/old/mount/report.pdf",
+    }
+
+    await _copy_into_tenant_b(
+        _copying_dispatcher(memory_object_store, document_repo=document_repo, vector_store=vector_store)
+    )
+
+    (copy_key,) = set(memory_object_store.objects) - {source_key}
+    assert document_repo.add_file_to_partition.call_args.kwargs["file_metadata"]["object_key"] == copy_key
+
+
+# Failures of the catalog write. Whatever the failure, the copy reads its row
+# back: none, or another write's, means nothing of this copy was written.
+_CATALOG_WRITE_FAILURES = {
+    "fence-lost": FileFenceLostError("copy-1", "tenant-b"),
+    "quota": OpenRAGError("File quota exceeded.", code="FILE_QUOTA_EXCEEDED", status_code=403),
+    "deadlock": asyncpg.DeadlockDetectedError("deadlock detected"),
+    "no-connection": CatalogWriteNotStartedError("The catalog could not be reached to begin the write."),
+    "connection-lost": asyncpg.ConnectionDoesNotExistError("connection was closed in the middle of operation"),
+    # Cancelled waiting for a connection of an exhausted pool, or once it began.
+    "cancelled": asyncio.CancelledError(),
+}
+
+
+@pytest.mark.parametrize("where", ["chunks", *_CATALOG_WRITE_FAILURES])
+@pytest.mark.asyncio
+async def test_a_copy_that_fails_before_its_row_is_in_deletes_its_object_and_chunks(memory_object_store, where) -> None:
+    document_repo, vector_store = _document_repo(), _vector_store()
+    source_key = await _source_row(memory_object_store, document_repo)
+    if where == "chunks":
+        failure = vector_store.insert_entities.side_effect = RuntimeError("milvus down")
+    else:
+        failure = document_repo.add_file_to_partition.side_effect = _CATALOG_WRITE_FAILURES[where]
+
+    with pytest.raises(type(failure)):
+        await _copy_into_tenant_b(
+            _copying_dispatcher(memory_object_store, document_repo=document_repo, vector_store=vector_store)
+        )
+
+    assert set(memory_object_store.objects) == {source_key}
+    vector_store.delete_by_filter.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["chunks", "catalog"])
+async def test_a_copy_whose_catalog_write_never_began_cleans_up_without_reading_its_row(
+    memory_object_store, where
+) -> None:
+    # The database is still down when the copy would read its row back: the
+    # write that never began is known to have written nothing all the same.
+    document_repo, vector_store = _document_repo(), _vector_store()
+    source_key = await _source_row(memory_object_store, document_repo)
+    failure = ConnectionError("insert failed") if where == "chunks" else CatalogWriteNotStartedError("no connection")
+    if where == "chunks":
+        vector_store.insert_entities.side_effect = failure
+    else:
+        document_repo.add_file_to_partition.side_effect = failure
+    source_row = document_repo.get_file_metadata.return_value
+
+    async def read_back(file_id, _partition):
+        if file_id == "copy-1":
+            raise ConnectionError("database unreachable")
+        return source_row
+
+    document_repo.get_file_metadata.side_effect = read_back
+
+    with pytest.raises(type(failure)):
+        await _copy_into_tenant_b(
+            _copying_dispatcher(memory_object_store, document_repo=document_repo, vector_store=vector_store)
+        )
+
+    assert set(memory_object_store.objects) == {source_key}
+    vector_store.delete_by_filter.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_copy_onto_an_id_another_file_holds_is_refused_and_leaves_nothing(memory_object_store) -> None:
+    # Another file took the id after the copy checked it: the catalog declines
+    # the row, and the copy answers 409, not 201, taking away its own object
+    # and the chunks it marked, never the other file's.
+    from services.workers.stages.store import INDEXING_TASK_ID_METADATA_KEY
+
+    document_repo, vector_store = _document_repo(), _vector_store()
+    source_key = await _source_row(memory_object_store, document_repo)
+    document_repo.add_file_to_partition.return_value = False
+    document_repo.file_exists_in_partition.side_effect = [False, True]
+
+    with pytest.raises(ConflictError) as refused:
+        await _copy_into_tenant_b(
+            _copying_dispatcher(memory_object_store, document_repo=document_repo, vector_store=vector_store)
+        )
+
+    assert refused.value.status_code == 409
+    assert set(memory_object_store.objects) == {source_key}
+    (claim_token,) = {
+        entity[INDEXING_TASK_ID_METADATA_KEY] for entity in vector_store.insert_entities.call_args.args[0]
+    }
+    vector_store.delete_by_filter.assert_awaited_once_with(
+        {"partition": "tenant-b", "file_id": "copy-1", INDEXING_TASK_ID_METADATA_KEY: claim_token}
+    )
+
+
+@pytest.mark.parametrize(
+    "interruption",
+    [asyncio.CancelledError(), ObjectStoreError("Filesystem error on the copy.")],
+    ids=["cancelled", "failed"],
+)
+@pytest.mark.asyncio
+async def test_a_copy_interrupted_once_its_object_is_written_deletes_it(memory_object_store, interruption) -> None:
+    # A filesystem copy cancelled midway runs to its end in its thread, then
+    # raises: the object is written, and copy_file never learns its key.
+    document_repo = _document_repo()
+    source_key = await _source_row(memory_object_store, document_repo)
+    copy = memory_object_store.copy
+
+    async def copy_then_interrupt(src: str, dst: str) -> Any:
+        await copy(src, dst)
+        raise interruption
+
+    memory_object_store.copy = copy_then_interrupt
+
+    with pytest.raises(type(interruption)):
+        await _copy_into_tenant_b(_copying_dispatcher(memory_object_store, document_repo=document_repo))
+
+    assert set(memory_object_store.objects) == {source_key}
+    document_repo.add_file_to_partition.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_copy_does_not_copy_an_original_stored_for_another_file(memory_object_store) -> None:
+    # A key a client could set before the upgrade: another file's original.
+    document_repo = _document_repo()
+    other = object_keys.original_key("tenant-c", "secret", object_keys.new_upload_id(), ".pdf")
+    await _source_row(memory_object_store, document_repo, key=other)
+
+    await _copy_into_tenant_b(_copying_dispatcher(memory_object_store, document_repo=document_repo))
+
+    assert set(memory_object_store.objects) == {other}
+
+
+@pytest.mark.asyncio
+async def test_a_copy_cancelled_by_an_anyio_scope_still_removes_what_it_wrote(memory_object_store) -> None:
+    # An MCP tool call runs in an anyio cancel scope, which cancels every await
+    # of the task once it is cancelled, the copy's own clean-up included.
+    import anyio
+
+    document_repo, vector_store = _document_repo(), _vector_store()
+    source_key = await _source_row(memory_object_store, document_repo)
+    source_row = document_repo.get_file_metadata.return_value
+
+    async def read_row(file_id: str, _partition: str, *, wait_for_insert: bool = False) -> dict | None:
+        assert wait_for_insert == (file_id == "copy-1")
+        await asyncio.sleep(0)
+        return None if file_id == "copy-1" else source_row
+
+    document_repo.get_file_metadata.side_effect = read_row
+    dispatcher = _copying_dispatcher(memory_object_store, document_repo=document_repo, vector_store=vector_store)
+
+    with anyio.CancelScope() as scope:
+
+        async def insert_then_cancel(*_args: Any, **_kwargs: Any) -> None:
+            scope.cancel()
+            await asyncio.sleep(0)
+
+        document_repo.add_file_to_partition.side_effect = insert_then_cancel
+        await _copy_into_tenant_b(dispatcher)
+
+    assert scope.cancelled_caught
+    assert set(memory_object_store.objects) == {source_key}
+    vector_store.delete_by_filter.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "lost",
+    [
+        asyncpg.ConnectionDoesNotExistError("connection was closed in the middle of operation"),
+        ServiceUnavailableError("catalog unavailable"),
+        asyncio.CancelledError(),
+    ],
+    ids=["connection-lost", "wrapped-503", "cancelled"],
+)
+@pytest.mark.asyncio
+async def test_a_copy_whose_row_is_in_despite_the_error_keeps_its_object_and_chunks(memory_object_store, lost) -> None:
+    # The database applied the COMMIT, then the connection failed, or the
+    # caller was cancelled, before its answer came back: the row is in, and
+    # must not name a deleted object nor count chunks that are gone.
+    document_repo, vector_store = _document_repo(), _vector_store()
+    source_key = await _source_row(memory_object_store, document_repo)
+    source_row = document_repo.get_file_metadata.return_value
+    committed: dict[str, Any] = {}
+
+    async def commit_then_lose_the_connection(**row: Any) -> bool:
+        committed.update(row)
+        raise lost
+
+    async def read_row(file_id: str, _partition: str, *, wait_for_insert: bool = False) -> dict | None:
+        assert wait_for_insert == (file_id == "copy-1")
+        if file_id == "copy-1":
+            return {"file_id": "copy-1", "indexed_at": committed["indexed_at"].isoformat()} if committed else None
+        return source_row
+
+    document_repo.add_file_to_partition.side_effect = commit_then_lose_the_connection
+    document_repo.get_file_metadata = AsyncMock(side_effect=read_row)
+
+    with pytest.raises(type(lost)):
+        await _copy_into_tenant_b(
+            _copying_dispatcher(memory_object_store, document_repo=document_repo, vector_store=vector_store)
+        )
+
+    copy_key = committed["file_metadata"]["object_key"]
+    assert copy_key not in (None, source_key)
+    assert set(memory_object_store.objects) == {source_key, copy_key}
+    assert committed["chunk_count"] == len(vector_store.insert_entities.await_args.args[0])
+    vector_store.delete_by_filter.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_copy_cancelled_while_its_object_is_deleted_still_deletes_it(memory_object_store) -> None:
+    # The client goes away while the failed copy's object is being deleted.
+    document_repo, vector_store = _document_repo(), _vector_store()
+    source_key = await _source_row(memory_object_store, document_repo)
+    vector_store.insert_entities.side_effect = RuntimeError("milvus down")
+    deleting, release = asyncio.Event(), asyncio.Event()
+    delete = memory_object_store.delete
+
+    async def slow_delete(key: str) -> None:
+        deleting.set()
+        await release.wait()
+        await delete(key)
+
+    memory_object_store.delete = slow_delete
+    copy = asyncio.create_task(
+        _copy_into_tenant_b(
+            _copying_dispatcher(memory_object_store, document_repo=document_repo, vector_store=vector_store)
+        )
+    )
+    await deleting.wait()
+    copy.cancel()
+    await asyncio.sleep(0)
+    release.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await copy
+    assert set(memory_object_store.objects) == {source_key}
+
+
+@pytest.mark.parametrize("with_original", [True, False])
+@pytest.mark.asyncio
+async def test_a_copy_target_no_key_can_hold_is_refused_before_anything_is_written(
+    memory_object_store, with_original
+) -> None:
+    document_repo, vector_store = _document_repo(), _vector_store()
+    source_key = await _source_row(memory_object_store, document_repo) if with_original else None
+    dispatcher = _copying_dispatcher(memory_object_store, document_repo=document_repo, vector_store=vector_store)
+
+    with pytest.raises(InvalidObjectKeyError) as exc:
+        await dispatcher.copy_file(
+            "file-1", {"file_id": "c" * 192, "partition": "tenant-b"}, "tenant-a", user={"id": 7}
+        )
+
+    assert exc.value.status_code == 400
+    assert set(memory_object_store.objects) == ({source_key} if with_original else set())
+    vector_store.insert_entities.assert_not_called()
+    document_repo.add_file_to_partition.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_copy_excludes_stale_task_chunks_before_reembedding() -> None:
+    row = {"file_id": "file-1", "partition": "a", "indexed_at": "1999-01-01T00:00:00Z", "vector_e5": [0.1, 0.2]}
+    rows = [
+        {**row, "_id": 1, "text": "legacy"},
+        {**row, "_id": 2, "text": "stale", "_openrag_indexing_task_id": "old"},
+        {**row, "_id": 3, "text": "live", "_openrag_indexing_task_id": "new", "indexed_at": "2000-01-01T00:00:00Z"},
+    ]
+    embedder = _CopyEmbedder()
+    store = await _copy(rows, embedder)
+    assert embedder.calls == [["legacy", "live"]]
+    assert [r["text"] for r in store.insert_entities.await_args.args[0]] == ["legacy", "live"]
+
+
+@pytest.mark.asyncio
+async def test_copy_keeps_marked_chunks_when_source_stamp_is_invalid() -> None:
+    repo = _document_repo()
+    repo.get_file_metadata.return_value["indexed_at"] = "bad date"
+    row = {
+        "file_id": "file-1",
+        "partition": "a",
+        "indexed_at": "1999-01-01T00:00:00Z",
+        "vector_e5": [0.1, 0.2],
+        "_openrag_indexing_task_id": "old",
+        "text": "legacy",
+        "_id": 1,
+    }
+    store = await _copy([row], _CopyEmbedder(), repo=repo)
+    assert [r["text"] for r in store.insert_entities.await_args.args[0]] == ["legacy"]
+
+
+def _replaced_file_repo() -> MagicMock:
+    repo = _document_repo()
+    repo.get_file_metadata = AsyncMock(
+        return_value={
+            "file_id": "file-1",
+            "partition": "tenant-a",
+            "indexed_at": "2024-03-01T00:05:00+00:00",
+            "filename": "report-v1.pdf",
+            "mimetype": "application/pdf",
+            "created_at": "2024-03-01T00:00:00+00:00",
+            "title": "Annual report",
+            "doc_rev": "3-abc",
+            "relationship_id": "thread-7",
+        }
+    )
+    return repo
+
+
+async def _dispatch_replace(repo: MagicMock, metadata: dict[str, Any], *, replace: bool = True, tsm=None):
+    from services.workers.dispatcher import WorkerDispatcher
+
+    pool = _pool_with_ref(object())
+    tsm = tsm or _task_state_manager()
+    dispatcher = WorkerDispatcher(
+        pool=pool,
+        task_state_manager=tsm,
+        completion_tracker=_completion_tracker(),
+        vector_store=_vector_store(),
+        document_repo=repo,
+        workspace_repo=_workspace_repo(),
+        collection="default",
+    )
+    await dispatcher.dispatch_indexing(
+        path="/data/report-v2.docx",
+        metadata=metadata,
+        partition="tenant-a",
+        user={"id": 42},
+        workspace_ids=None,
+        replace=replace,
+    )
+    return pool.submit.remote.await_args.kwargs, tsm.set_queued_details_v2.remote.await_args.kwargs
+
+
+@pytest.mark.asyncio
+async def test_a_replace_indexes_the_previous_versions_metadata_under_the_requests() -> None:
+    request = {"file_id": "file-1", "filename": "report-v2.docx", "title": "Annual report, revised"}
+    repo = _replaced_file_repo()
+
+    submitted, _queued = await _dispatch_replace(repo, request)
+
+    repo.get_file_metadata.assert_awaited_once_with("file-1", "tenant-a")
+    # relationship_id is a catalog column too: the worker writes it from this metadata.
+    assert submitted["metadata"] == {
+        "created_at": "2024-03-01T00:00:00+00:00",
+        "doc_rev": "3-abc",
+        "relationship_id": "thread-7",
+        "file_id": "file-1",
+        "filename": "report-v2.docx",
+        "title": "Annual report, revised",
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_replace_echoes_and_records_only_the_metadata_the_caller_sent() -> None:
+    request = {"file_id": "file-1", "filename": "report-v2.docx", "author": "alice"}
+
+    submitted, queued = await _dispatch_replace(_replaced_file_repo(), request)
+
+    # A revision marker the replace didn't send is the previous version's: the
+    # callback must not echo it back as this one's.
+    assert submitted["callback_metadata"] == request
+    assert "doc_rev" not in queued["metadata"]
+    assert queued["metadata"]["author"] == "alice"
+
+
+@pytest.mark.asyncio
+async def test_a_replace_with_nothing_to_keep_sends_the_worker_the_request_alone() -> None:
+    repo = _document_repo()
+    repo.get_file_metadata = AsyncMock(return_value={"file_id": "file-1", "partition": "tenant-a"})
+    request = {"file_id": "file-1", "filename": "report-v2.docx"}
+
+    submitted, _queued = await _dispatch_replace(repo, request)
+
+    assert submitted["metadata"] == request
+    assert "callback_metadata" not in submitted
+
+
+@pytest.mark.asyncio
+async def test_an_upload_does_not_read_the_catalog_for_metadata_to_keep() -> None:
+    repo = _replaced_file_repo()
+
+    submitted, _queued = await _dispatch_replace(repo, {"file_id": "file-1"}, replace=False)
+
+    repo.get_file_metadata.assert_not_awaited()
+    assert submitted["metadata"] == {"file_id": "file-1"}
+    assert "callback_metadata" not in submitted
+
+
+@pytest.mark.asyncio
+async def test_a_replace_reads_the_metadata_it_keeps_only_once_admitted() -> None:
+    """Read before admission, the row could be deleted and its file_id reused unseen by the delete."""
+    repo = _replaced_file_repo()
+    tsm = _task_state_manager()
+    steps = MagicMock()
+    steps.attach_mock(tsm.set_queued_details_v2.remote, "admit")
+    steps.attach_mock(repo.get_file_metadata, "read")
+    steps.attach_mock(tsm.begin_worker_submission.remote, "submit")
+
+    await _dispatch_replace(repo, {"file_id": "file-1"}, tsm=tsm)
+
+    assert [name for name, _, _ in steps.mock_calls] == ["admit", "read", "submit"]
+
+
+@pytest.mark.asyncio
+async def test_a_replace_refused_at_admission_reads_nothing() -> None:
+    from services.workers.task_state import QUEUE_REFUSED_FILE_DELETING
+
+    repo = _replaced_file_repo()
+    tsm = _task_state_manager()
+    tsm.set_queued_details_v2.remote.return_value = _queue_refused(QUEUE_REFUSED_FILE_DELETING)
+
+    with pytest.raises(ConflictError) as caught:
+        await _dispatch_replace(repo, {"file_id": "file-1"}, tsm=tsm)
+
+    assert caught.value.code == "DOCUMENT_DELETE_IN_PROGRESS"
+    repo.get_file_metadata.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_replace_whose_read_fails_settles_its_admitted_task() -> None:
+    from core.models.catalog import DocumentStatus
+    from core.utils.exceptions import indexing_worker_may_be_running
+    from services.workers.dispatcher import WorkerDispatcher
+
+    repo = _document_repo()
+    repo.get_file_metadata = AsyncMock(side_effect=OSError("catalog down"))
+    tsm = _task_state_manager()
+    jobs = _JobRepoSpy()
+    pool = _pool_with_ref(object())
+    dispatcher = WorkerDispatcher(
+        pool=pool,
+        task_state_manager=tsm,
+        completion_tracker=_completion_tracker(),
+        vector_store=_vector_store(),
+        document_repo=repo,
+        workspace_repo=_workspace_repo(),
+        collection="default",
+        job_repo=jobs,
+    )
+
+    with pytest.raises(OSError, match="catalog down") as caught:
+        await dispatcher.dispatch_indexing(
+            path="/data/report.txt",
+            metadata={"file_id": "file-1", "content_sha256": "abc123"},
+            partition="tenant-a",
+            user={"id": 42},
+            workspace_ids=None,
+            replace=True,
+            task_id="task-1",
+        )
+
+    pool.submit.remote.assert_not_awaited()
+    # Nothing else settles the admitted task: the completion tracker never saw it.
+    assert tsm.set_failed_if_not_cancelled.remote.await_args.args[0] == "task-1"
+    assert [job.status for job in jobs.saved] == [DocumentStatus.QUEUED, DocumentStatus.FAILED]
+    repo.release_content_sha256_claim.assert_awaited_once_with(
+        file_id="file-1",
+        partition="tenant-a",
+        content_sha256="abc123",
+        claim_token="task:task-1",
+    )
+    # No worker can run: the router may discard the upload.
+    assert indexing_worker_may_be_running(caught.value) is False
+
+
+class _InProcessActor:
+    """A Ray actor class run in this process, behind a handle's ``method.remote(...)``."""
+
+    def __init__(self, instance: Any) -> None:
+        self.instance = instance
+        self._ray_actor_method_names = frozenset(
+            name for name in dir(type(instance)) if not name.startswith("_") and callable(getattr(instance, name))
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        method = getattr(self.instance, name)
+
+        async def remote(*args: Any, **kwargs: Any) -> Any:
+            result = method(*args, **kwargs)
+            return await result if inspect.isawaitable(result) else result
+
+        return MagicMock(remote=remote)
+
+
+@pytest.mark.asyncio
+async def test_a_replace_whose_file_is_deleted_once_admitted_never_reaches_the_catalog() -> None:
+    """Without Postgres fences, a delete stops the admitted replace before its worker runs.
+
+    The replace read the row before the delete removed it. Had it read before
+    admission, the delete would not have seen it, and its worker would have
+    written that row's metadata (``relationship_id`` among it) onto whatever file
+    took the ``file_id`` next.
+    """
+    from services.workers.dispatcher import WorkerDispatcher
+    from services.workers.task_state import TaskStateManager
+
+    manager = TaskStateManager.__ray_metadata__.modified_class()
+    repo = _replaced_file_repo()
+    stored = await repo.get_file_metadata("file-1", "tenant-a")
+    pool = _pool_with_ref(object())
+    dispatcher = WorkerDispatcher(
+        pool=pool,
+        task_state_manager=_InProcessActor(manager),
+        completion_tracker=_completion_tracker(),
+        vector_store=_vector_store(),
+        document_repo=repo,
+        workspace_repo=_workspace_repo(),
+        collection="default",
+        timeout=_DELETE_BUDGET,
+    )
+
+    async def read_then_delete(file_id: str, partition: str) -> dict[str, Any]:
+        await dispatcher.delete_file(file_id, partition)
+        return stored
+
+    repo.get_file_metadata = AsyncMock(side_effect=read_then_delete)
+
+    with _straight_to_final_check(), pytest.raises(RuntimeError, match="rejected before worker submission"):
+        await dispatcher.dispatch_indexing(
+            path="/data/report-v2.docx",
+            metadata={"file_id": "file-1", "filename": "report-v2.docx"},
+            partition="tenant-a",
+            user={"id": 42},
+            workspace_ids=None,
+            replace=True,
+            task_id="task-1",
+        )
+
+    repo.remove_file_from_partition.assert_awaited_once_with(file_id="file-1", partition="tenant-a")
+    pool.submit.remote.assert_not_awaited()
+    assert await manager.get_state("task-1") == "FAILED"

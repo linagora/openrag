@@ -1,5 +1,8 @@
 import asyncio
+import inspect
+import re
 from contextlib import asynccontextmanager
+from typing import Any
 
 import pytest
 from core.config.indexation_pipeline import IndexationPipelineConfig
@@ -8,9 +11,19 @@ from core.indexing.topic_tags import TopicTagger
 from core.models.chunk import Chunk
 from core.models.document import Document, DocumentType, ImageBlock, ProcessedDocument, TextBlock
 from core.models.stage_progress import StageEventStatus, StageFailureEffect
+from core.ports.object_store import ObjectStore
 from core.prompts.vlm_prompt_builder import wrap_caption
-from core.utils.exceptions import ConfigError, InferenceError, NoIndexableContentError, PipelineError
+from core.utils import object_keys
+from core.utils.exceptions import (
+    ConfigError,
+    InferenceError,
+    NoIndexableContentError,
+    ObjectStoreError,
+    PipelineError,
+)
 from services.inference import runtime as runtime_module
+from services.storage.fs_object_store import FsObjectStore
+from services.workers import pipeline_builder as pipeline_builder_module
 from services.workers.pipeline_builder import build_indexing_pipeline
 from services.workers.stage_tracker import StageTracker
 from services.workers.stages import caption as caption_module
@@ -247,18 +260,32 @@ async def test_degraded_contextualization_is_failed_in_history_then_embedding_co
     assert any(event.stage_id == "embed" and event.status is StageEventStatus.STARTED for event in events)
 
 
-def _save_markdown_pipeline(save_markdown: bool, data_dir, processed: ProcessedDocument | None = None):
+def _save_markdown_pipeline(save_markdown: bool, store, processed: ProcessedDocument | None = None):
+    """A pipeline that saves the markdown to ``store``, a store or a filesystem root."""
     if processed is None:
         processed = ProcessedDocument(
             text_blocks=[TextBlock(text="# Title"), TextBlock(text=""), TextBlock(text="body")]
         )
+    if store is not None and not isinstance(store, ObjectStore):
+        store = FsObjectStore(store)
     return build_indexing_pipeline(
         parser=FakeParser(processed),
         chunker=FakeChunker([Chunk(id="c1", text="body", partition="tenant-a")]),
         embedder=FakeEmbedder([[1.0, 0.0]]),
         vector_store=FakeVectorStore(),
         save_markdown=save_markdown,
-        data_dir=data_dir,
+        upload_store=store,
+    )
+
+
+def _stored_document(path, *, source=None) -> Document:
+    """A document read from ``path``, its upload named by ``source`` (``path`` by default)."""
+    return Document(
+        filename=path.name,
+        text="x",
+        partition="tenant-a",
+        source_path=str(path),
+        metadata={"source": str(source if source is not None else path)},
     )
 
 
@@ -266,7 +293,7 @@ def _save_markdown_pipeline(save_markdown: bool, data_dir, processed: ProcessedD
 async def test_save_markdown_writes_parsed_text_next_to_the_upload(tmp_path):
     upload = tmp_path / "report.pdf"
     upload.write_bytes(b"%PDF-1.4")
-    document = Document(filename="report.pdf", text="x", partition="tenant-a", source_path=str(upload))
+    document = _stored_document(upload)
 
     await _save_markdown_pipeline(True, tmp_path).run({"document": document, "partition": "tenant-a"})
 
@@ -275,10 +302,66 @@ async def test_save_markdown_writes_parsed_text_next_to_the_upload(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_save_markdown_stores_the_sidecar_of_the_uploads_object(memory_object_store, tmp_path):
+    # The parser read a local copy (another store downloads one): the sidecar
+    # still goes next to the upload's object, found by its source.
+    key = object_keys.original_key("tenant-a", "f1", object_keys.new_upload_id(), ".pdf")
+    await memory_object_store.put_bytes(key, b"%PDF-1.4")
+    local_copy = tmp_path / "tmpk3x9q2.pdf"
+    local_copy.write_bytes(b"%PDF-1.4")
+    document = _stored_document(local_copy, source=memory_object_store.source_for(key))
+
+    await _save_markdown_pipeline(True, memory_object_store).run({"document": document, "partition": "tenant-a"})
+
+    assert set(memory_object_store.objects) == {key, f"{key}.md"}
+    assert memory_object_store.objects[f"{key}.md"][0] == b"# Title\n\nbody"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["tmpk3x9q2.pdf"]
+
+
+@pytest.mark.asyncio
+async def test_save_markdown_stores_the_sidecar_of_the_tasks_key(memory_object_store, tmp_path):
+    # The task names its upload by key; its source may name another mount.
+    key = object_keys.original_key("tenant-a", "f1", object_keys.new_upload_id(), ".pdf")
+    await memory_object_store.put_bytes(key, b"%PDF")
+    document = _stored_document(tmp_path / "copy.pdf", source="/old/mount/x.pdf")
+    document.metadata["object_key"] = key
+
+    await _save_markdown_pipeline(True, memory_object_store).run({"document": document, "partition": "tenant-a"})
+
+    assert memory_object_store.objects[f"{key}.md"][0] == b"# Title\n\nbody"
+
+
+@pytest.mark.asyncio
+async def test_save_markdown_stores_the_sidecar_of_an_object_without_a_suffix(memory_object_store, tmp_path):
+    # An index_url download of "https://host/notes", stored as {upload_id}.
+    key = object_keys.original_key("tenant-a", "notes", object_keys.new_upload_id())
+    await memory_object_store.put_bytes(key, b"text")
+    document = _stored_document(tmp_path / "copy", source=memory_object_store.source_for(key))
+    row = {"document": document, "partition": "tenant-a"}
+
+    await _save_markdown_pipeline(True, memory_object_store).run(row)
+
+    assert row["stage"] == "stored"
+    assert memory_object_store.objects[f"{key}.md"][0] == b"# Title\n\nbody"
+
+
+@pytest.mark.asyncio
+async def test_save_markdown_skips_a_legacy_name_with_no_room_for_a_sidecar(tmp_path):
+    upload = tmp_path / ("r" * 253)
+    upload.write_text("text", encoding="utf-8")
+    row = {"document": _stored_document(upload), "partition": "tenant-a"}
+
+    await _save_markdown_pipeline(True, tmp_path).run(row)
+
+    assert row["stage"] == "stored"
+    assert [path.name for path in tmp_path.iterdir()] == [upload.name]
+
+
+@pytest.mark.asyncio
 async def test_save_markdown_does_not_overwrite_a_markdown_upload(tmp_path):
     upload = tmp_path / "notes.md"
     upload.write_text("original", encoding="utf-8")
-    document = Document(filename="notes.md", text="x", partition="tenant-a", source_path=str(upload))
+    document = _stored_document(upload)
 
     await _save_markdown_pipeline(True, tmp_path).run({"document": document, "partition": "tenant-a"})
 
@@ -286,32 +369,40 @@ async def test_save_markdown_does_not_overwrite_a_markdown_upload(tmp_path):
     assert (tmp_path / "notes.md.md").exists()
 
 
+@pytest.mark.parametrize("store", ["fs", None], ids=["off", "no-store"])
 @pytest.mark.asyncio
-async def test_save_markdown_off_writes_nothing(tmp_path):
+async def test_save_markdown_off_writes_nothing(tmp_path, store):
     upload = tmp_path / "report.pdf"
     upload.write_bytes(b"%PDF-1.4")
-    document = Document(filename="report.pdf", text="x", partition="tenant-a", source_path=str(upload))
+    document = _stored_document(upload)
+    pipeline = _save_markdown_pipeline(store is None, tmp_path if store else None)
 
-    await _save_markdown_pipeline(False, tmp_path).run({"document": document, "partition": "tenant-a"})
+    await pipeline.run({"document": document, "partition": "tenant-a"})
 
     assert sorted(p.name for p in tmp_path.iterdir()) == ["report.pdf"]
 
 
+class _FailingStore(FsObjectStore):
+    async def put_stream(self, key, stream, metadata=None):
+        raise ObjectStoreError(f"Filesystem error on {key!r}: No space left on device.")
+
+
 @pytest.mark.asyncio
 async def test_save_markdown_write_failure_does_not_fail_the_file(tmp_path):
-    missing_dir_upload = tmp_path / "gone" / "report.pdf"
-    document = Document(filename="report.pdf", text="x", partition="tenant-a", source_path=str(missing_dir_upload))
-    row = {"document": document, "partition": "tenant-a"}
+    upload = tmp_path / "report.pdf"
+    upload.write_bytes(b"%PDF-1.4")
+    row = {"document": _stored_document(upload), "partition": "tenant-a"}
 
-    await _save_markdown_pipeline(True, tmp_path).run(row)
+    await _save_markdown_pipeline(True, _FailingStore(tmp_path)).run(row)
 
     assert row["stage"] == "stored"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["report.pdf"]
 
 
 def _upload(tmp_path) -> Document:
     upload = tmp_path / "report.pdf"
     upload.write_bytes(b"%PDF-1.4")
-    return Document(filename="report.pdf", text="x", partition="tenant-a", source_path=str(upload))
+    return _stored_document(upload)
 
 
 @pytest.mark.asyncio
@@ -321,7 +412,7 @@ async def test_save_markdown_skips_a_source_path_outside_the_data_dir(tmp_path):
     temp_download = tmp_path / "tmp" / "tmpk3x9q2"
     temp_download.parent.mkdir()
     temp_download.write_bytes(b"%PDF-1.4")
-    document = Document(filename="page.pdf", text="x", partition="tenant-a", source_path=str(temp_download))
+    document = _stored_document(temp_download)
     row = {"document": document, "partition": "tenant-a"}
 
     await _save_markdown_pipeline(True, data_dir).run(row)
@@ -937,6 +1028,41 @@ async def test_pipeline_skips_embedded_image_caption_when_partition_disables_it(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("captioning", "with_vlm", "expected"),
+    [
+        (False, True, False),  # the preset doesn't caption
+        (True, False, False),  # nothing can caption
+        (True, True, True),
+    ],
+)
+async def test_pipeline_tells_the_parser_before_the_parse_whether_images_are_wanted(captioning, with_vlm, expected):
+    """#1533: Marker extracted, copied and held every image of a PDF even when the
+    preset doesn't caption, only for the pipeline to drop them after the parse."""
+    seen: list[bool] = []
+
+    class RecordingParser(FakeParser):
+        async def parse(self, document: Document) -> ProcessedDocument:
+            seen.append(document.extract_images)
+            return await super().parse(document)
+
+    document = Document(filename="report.pdf", content_type=DocumentType.PDF, raw_bytes=b"%PDF", partition="tenant-a")
+    processed = ProcessedDocument(document_id=document.id, text_blocks=[TextBlock(text="hello")])
+    pipeline = build_indexing_pipeline(
+        parser=RecordingParser(processed),
+        chunker=FakeChunker([Chunk(id="c1", text="hello", partition="tenant-a")]),
+        embedder=FakeEmbedder([[1.0]]),
+        vector_store=FakeVectorStore(),
+        vlm=FakeVLM() if with_vlm else None,
+        indexation_config=IndexationPipelineConfig(enable_image_captioning=captioning),
+    )
+
+    await pipeline.run({"document": document, "partition": "tenant-a", "filename": "report.pdf"})
+
+    assert seen == [expected]
+
+
+@pytest.mark.asyncio
 async def test_pipeline_indexation_config_disables_topic_tagging():
     document = Document(filename="note.txt", text="hello", partition="tenant-a")
     processed = ProcessedDocument(document_id=document.id, text_blocks=[TextBlock(text="hello")])
@@ -1276,6 +1402,55 @@ async def test_empty_chunks_after_a_failed_caption_name_the_caption_error():
     assert type(exc_info.value) is PipelineError
     assert embedder.calls == []
     assert vector_store.calls == []
+
+
+_BUDGET_REASON = "2 image(s) not captioned: over MARKER_MAX_IMAGE_MB_PER_DOCUMENT=1 MiB"
+
+
+@pytest.mark.asyncio
+async def test_empty_chunks_after_the_parser_dropped_every_image_name_the_budget_not_captioning():
+    """#1533: the images the budget dropped are the file's outcome; the captioner never failed."""
+    document = Document(filename="scan.pdf", text="", content_type=DocumentType.PDF, partition="tenant-a")
+    processed = ProcessedDocument(document_id=document.id, text_blocks=[], degraded_stages={"caption": _BUDGET_REASON})
+    pipeline = build_indexing_pipeline(
+        parser=FakeParser(processed),
+        chunker=FakeChunker([]),
+        embedder=FakeEmbedder([]),
+        vector_store=FakeVectorStore(),
+        vlm=FakeVLM(),
+    )
+
+    expected = f"No text was extracted and the document's images were not captioned: {_BUDGET_REASON}"
+    with pytest.raises(NoIndexableContentError, match=re.escape(expected)):
+        await pipeline.run({"document": document, "partition": "tenant-a", "filename": "scan.pdf"})
+
+
+@pytest.mark.asyncio
+async def test_a_caption_stage_that_raises_keeps_the_parsers_reason_beside_its_own(monkeypatch):
+    """#1533: the parser dropped images, then the caption stage failed: the row names both."""
+
+    async def failing_caption_stage(row, *args, **kwargs):
+        raise RuntimeError("vlm down")
+
+    monkeypatch.setattr(pipeline_builder_module, "caption_stage", failing_caption_stage)
+    document = Document(filename="figs.pdf", raw_bytes=b"z" * 512, content_type=DocumentType.PDF, partition="tenant-a")
+    processed = ProcessedDocument(
+        document_id=document.id,
+        text_blocks=[TextBlock(text="body")],
+        images=[ImageBlock(image_bytes=b"png")],
+        degraded_stages={"caption": _BUDGET_REASON},
+    )
+    pipeline = build_indexing_pipeline(
+        parser=FakeParser(processed),
+        chunker=FakeChunker([Chunk(id="c1", text="body", partition="tenant-a")]),
+        embedder=FakeEmbedder([[1.0]]),
+        vector_store=FakeVectorStore(),
+        vlm=FakeVLM(),
+    )
+
+    row = await pipeline.run({"document": document, "partition": "tenant-a", "filename": "figs.pdf"})
+
+    assert row["degraded_stages"] == {"caption": f"{_BUDGET_REASON}; vlm down"}
 
 
 @pytest.mark.asyncio
@@ -2146,6 +2321,54 @@ async def test_a_window_that_shrinks_during_the_embed_keeps_a_file_whose_chunks_
 
 
 @pytest.mark.asyncio
+async def test_the_window_checks_leave_the_event_loop_free(monkeypatch):
+    """Re-tokenising a large batch's chunks held the worker's event loop,
+    and with it every lease renewal on the actor (#1489). Both checks, the
+    overflow warning and the shrink check after the embed, run in a thread."""
+    import threading
+
+    from services.workers.pipeline_builder import IndexingPipeline
+
+    loop_thread = threading.get_ident()
+    # One (entered, released) gate per check, so each check proves the loop ran during it.
+    gates = [(threading.Event(), threading.Event()) for _ in range(2)]
+    threads: list[int] = []
+    real = IndexingPipeline._chunks_over_window
+
+    def held_until_the_sibling_runs(*args, **kwargs):
+        number = len(threads) + 1
+        entered, released = gates[number - 1]
+        threads.append(threading.get_ident())
+        entered.set()
+        # On the loop's thread the sibling can never run: fail instead of hanging.
+        assert released.wait(timeout=2), f"window check {number} blocked the event loop"
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(IndexingPipeline, "_chunks_over_window", staticmethod(held_until_the_sibling_runs))
+    # Unreachable when chunked, 2048 after the embed: both checks run.
+    pipeline, row, _, _, _ = _served_window_pipeline(
+        ServingEmbedder([[1.0]], None, 2048),
+        configured=8192,
+        chunks=[Chunk(id="c1", text="hello", partition="p", token_count=500)],
+    )
+
+    async def sibling():
+        # Each check is released only once it is under way: each release proves the loop ran during it.
+        for entered, released in gates:
+            while not entered.is_set():
+                await asyncio.sleep(0.001)
+            released.set()
+
+    ticker = asyncio.create_task(sibling())
+    await pipeline.run(row)
+    await asyncio.wait_for(ticker, timeout=2)
+
+    assert row["stored_count"] == 1
+    assert len(threads) == 2
+    assert loop_thread not in threads
+
+
+@pytest.mark.asyncio
 async def test_a_window_that_shrinks_during_the_embed_fails_a_recursive_splitter_file_before_the_store():
     """The real recursive_splitter: its 3000-token chunk is caught like any
     other, because the chunker stores each chunk's token count."""
@@ -2193,3 +2416,180 @@ async def test_a_window_that_shrinks_during_the_embed_measures_chunks_with_no_st
             await pipeline.run(row)
         assert exc_info.value.code == "EMBEDDER_WINDOW_SHRANK"
         assert pipeline.vector_store.calls == []
+
+
+# --- Stopping at a stage boundary (a queue job's cancel) ------------------------
+
+
+class _StopAfter:
+    """Answers True once ``calls`` stages have been allowed to start."""
+
+    def __init__(self, calls: int) -> None:
+        self.allowed = calls
+        self.asked = 0
+
+    def __call__(self) -> bool:
+        self.asked += 1
+        return self.asked > self.allowed
+
+
+def _stoppable_pipeline():
+    document = Document(filename="note.txt", text="hello", partition="tenant-a")
+    processed = ProcessedDocument(document_id=document.id, text_blocks=[TextBlock(text="hello")])
+    parser = FakeParser(processed)
+    chunker = FakeChunker([Chunk(id="c1", text="hello", partition="tenant-a")])
+    embedder = FakeEmbedder([[1.0, 0.0]])
+    vector_store = FakeVectorStore()
+    pipeline = build_indexing_pipeline(parser=parser, chunker=chunker, embedder=embedder, vector_store=vector_store)
+    return pipeline, {"document": document, "partition": "tenant-a"}, parser, embedder, vector_store
+
+
+@pytest.mark.asyncio
+async def test_a_stop_requested_before_the_first_stage_runs_nothing():
+    from core.utils.exceptions import IndexingCancelledError
+
+    pipeline, row, parser, embedder, vector_store = _stoppable_pipeline()
+
+    with pytest.raises(IndexingCancelledError, match="before its parse stage"):
+        await pipeline.run(row, stop_requested=lambda: True)
+
+    assert parser.calls == [] and embedder.calls == [] and vector_store.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_stop_requested_mid_run_lets_the_started_stage_finish_and_starts_no_other():
+    from core.utils.exceptions import IndexingCancelledError
+
+    pipeline, row, parser, embedder, vector_store = _stoppable_pipeline()
+    stop = _StopAfter(calls=2)  # parse and chunk start; embed doesn't
+
+    with pytest.raises(IndexingCancelledError, match="before its embed stage"):
+        await pipeline.run(row, stop_requested=stop)
+
+    assert len(parser.calls) == 1
+    assert embedder.calls == [] and vector_store.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("vectors", [[], [[]], [[1.0], [1.0]]], ids=["no-vector", "empty-vector", "two-vectors"])
+async def test_the_embedder_check_refuses_an_answer_without_one_vector(vectors):
+    """A 200 with ``{"data": []}`` is no healthy embedder: the check fails, as a dependency, before any parse
+    (#1614 review)."""
+    from core.utils.exceptions import EmbeddingAPIError
+    from core.utils.failure_kind import classify_failure
+
+    parser = FakeParser(ProcessedDocument(text_blocks=[TextBlock(text="hello")]))
+    pipeline = build_indexing_pipeline(
+        parser=parser,
+        chunker=FakeChunker([Chunk(id="c1", text="hello", partition="tenant-a")]),
+        embedder=FakeEmbedder(vectors),
+        vector_store=FakeVectorStore(),
+    )
+
+    with pytest.raises(EmbeddingAPIError) as raised:
+        await pipeline.check_embedder(None)
+
+    assert classify_failure(raised.value).kind == "dependency"
+    assert parser.calls == []
+
+
+@pytest.mark.asyncio
+async def test_the_embedder_check_passes_with_one_vector():
+    pipeline, _, _, embedder, _ = _stoppable_pipeline()
+
+    await pipeline.check_embedder(None)
+
+    assert embedder.calls == [["health check"]]
+
+
+class _StopOnceCalled:
+    """A component that asks the run to stop once it has run: the next stage's guard sees it."""
+
+    def __init__(self, inner: Any, method: str, stop: list[bool]) -> None:
+        self._inner = inner
+        self._method = method
+        self._stop = stop
+
+    def __getattr__(self, name: str) -> Any:
+        attribute = getattr(self._inner, name)
+        if name != self._method:
+            return attribute
+
+        if not inspect.iscoroutinefunction(attribute):
+
+            def stop_after_sync(*args: Any, **kwargs: Any) -> Any:
+                result = attribute(*args, **kwargs)
+                self._stop.append(True)
+                return result
+
+            return stop_after_sync
+
+        async def stop_after(*args: Any, **kwargs: Any) -> Any:
+            result = await attribute(*args, **kwargs)
+            self._stop.append(True)
+            return result
+
+        return stop_after
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["caption", "contextualize", "topic_tag"])
+async def test_a_stop_requested_before_an_enrichment_stage_stops_the_run(tmp_path, stage):
+    """The enrichment stages degrade on failure; a stop before one is not a failure (#1614 review).
+
+    Before caption, with ``save_markdown``, a degraded caption went on to write the markdown copy of a stopped file.
+    """
+    from core.utils.exceptions import IndexingCancelledError
+
+    stop: list[bool] = []
+    upload = tmp_path / "note.pdf"
+    upload.write_bytes(b"%PDF-1.4")
+    document = _stored_document(upload)
+    processed = ProcessedDocument(
+        document_id=document.id, text_blocks=[TextBlock(text="hello")], images=[ImageBlock(image_bytes=b"png")]
+    )
+    vlm, contextualizer, tagger = FakeVLM(), FakeContextualizer(), FakeTopicTagger()
+    parser = FakeParser(processed)
+    chunker = FakeChunker([Chunk(id="c1", text="hello", partition="tenant-a")])
+    if stage == "caption":
+        parser = _StopOnceCalled(parser, "parse", stop)
+    elif stage == "contextualize":
+        chunker = _StopOnceCalled(chunker, "chunk", stop)
+    else:
+        contextualizer = _StopOnceCalled(contextualizer, "contextualize", stop)
+    embedder, vector_store = FakeEmbedder([[1.0]]), FakeVectorStore()
+    pipeline = build_indexing_pipeline(
+        parser=parser,
+        chunker=chunker,
+        embedder=embedder,
+        vector_store=vector_store,
+        vlm=vlm,
+        contextualizer=contextualizer,
+        topic_tagger=tagger,
+        save_markdown=True,
+        upload_store=FsObjectStore(tmp_path),
+    )
+    row = {
+        "document": document,
+        "partition": "tenant-a",
+        "filename": "note.pdf",
+        "indexation_config": {"enable_contextualization": True, "enable_topic_tagging": True},
+    }
+
+    with pytest.raises(IndexingCancelledError, match=f"before its {stage} stage"):
+        await pipeline.run(row, stop_requested=lambda: bool(stop))
+
+    assert "degraded_stages" not in row or stage not in row["degraded_stages"]
+    assert embedder.calls == [] and vector_store.calls == []
+    assert (vlm.calls == []) is (stage == "caption")
+    assert not (tmp_path / "note.pdf.md").exists() if stage == "caption" else True
+    assert (tagger.calls == []) is True
+
+
+@pytest.mark.asyncio
+async def test_without_a_stop_request_the_run_is_unchanged():
+    pipeline, row, _, embedder, vector_store = _stoppable_pipeline()
+
+    await pipeline.run(row, stop_requested=lambda: False)
+
+    assert row["stage"] == "stored" and len(vector_store.calls) == 1 and len(embedder.calls) == 1

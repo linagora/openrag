@@ -85,6 +85,8 @@ series in steady state.
 | `openrag_ingest_documents_total` | counter | `status` | Ray | Indexing throughput and failure rate |
 | `openrag_ingest_stage_duration_seconds` | histogram | `stage` | Ray | Where indexing time goes |
 | `openrag_ingest_tasks` | gauge | `state` | `/metrics` | Queue depth / backlog |
+| `openrag_jobs_queued` | gauge | `lane` | `/metrics` | Jobs waiting in the indexing queue, per lane |
+| `openrag_jobs_oldest_queued_seconds` | gauge | `lane` | `/metrics` | Is a lane draining: what KEDA scales its workers on |
 | `openrag_inference_requests_total` | counter | `provider`, `operation`, `outcome` | both | Are the endpoints healthy |
 | `openrag_inference_duration_seconds` | histogram | `provider`, `operation` | both | Are they slow |
 | `openrag_llm_tokens_total` | counter | `operation`, `kind` | both | Aggregate token burn |
@@ -103,6 +105,20 @@ Supporting metrics:
 | `openrag_ingest_stage_history_pending` | gauge | — | Ray | Task histories waiting for a durable acknowledgement |
 | `openrag_ingest_stage_history_incomplete` | gauge | — | Ray | Surviving histories known to have lost or conflicting stage observations |
 | `openrag_circuit_breaker_state` | gauge | `name` | both | 0 closed, 1 open, 2 half-open, -1 unknown |
+| `openrag_file_fence_conflicts_total` | counter | `file_operation`, `holder_kind` | both | Operations refused because another operation held the file |
+| `openrag_file_fence_commits_refused_total` | counter | — | both | Catalog writes refused because their operation lost the file's fence, most often an indexing task whose file was deleted meanwhile |
+| `openrag_file_fence_renewal_failures_total` | counter | `holder_kind` | both | Fence renewals that failed. Most are retried; a delete, metadata update or copy whose renewals keep failing stops before its lease ends (`503 FILE_FENCE_UNAVAILABLE`). A sustained rate means the catalog database is not answering |
+| `openrag_object_store_requests_total` | counter | `store`, `method`, `outcome` | both | Is the store of uploaded files healthy |
+| `openrag_object_store_request_duration_seconds` | histogram | `store`, `method`, `outcome` | both | Is it slow: a write or a delete, opening a read, downloading a local copy; a timeout apart from a success |
+| `openrag_object_store_bytes_total` | counter | `store`, `direction` | both | How much is written to and read from it |
+| `openrag_object_store_temp_bytes` | gauge | `store` | both | Local copies on the process's temporary disk (S3 only); a local copy counts once downloaded |
+
+The three `openrag_file_fence_*` metrics exist only with `FILE_FENCES=postgres`;
+with the default `ray`, none of them is created.
+
+The four `openrag_object_store_*` metrics come from the store of uploaded
+files, whichever `UPLOAD_STORE` picks (`store` is `fs` or `s3`), in every process
+that reads or writes uploads: the API, the indexing workers and the parser pools.
 
 `both` means each process exports its own calls, under the same name once the
 Ray series are renamed. Neither side is limited to one kind of call: the API
@@ -130,6 +146,15 @@ Label values:
 - `kind` — `prompt`, `completion`
 - `pool` — `marker`, `docling`, `pymupdf`, `pdf_client`, `local_whisper`, `audio_client` for PDF and audio; any other format is labelled by its document type (`text`, `docx`, `eml`, `image`, ...)
 - `name` — `llm`, `embedder`, `vlm`, `reranker`
+- `file_operation` — `index` (an upload or a replace), `delete`, `metadata`, `copy` (into the file, or of it)
+- `holder_kind` — `index` (an upload or a replace), `delete`, `metadata`, `copy` (a copy into the file)
+- `store` — `fs`, `s3`
+- `method` — `put_stream`, `open_stream`, `local_copy`, `stat`, `exists`, `delete`, `delete_many`, `copy`, `presign_get`, `list_objects`
+- `outcome` on `openrag_object_store_requests_total` and `openrag_object_store_request_duration_seconds` — `success`, `not_found`, `invalid` (a
+  key, range or argument the store refuses), `aborted` (the caller's stream failed: a client
+  that went away, the upload size cap; not the store), `unavailable` (the store can't be
+  reached, timed out, or answered 5xx or throttled: a job is retried on it), `error`, `cancelled`
+- `direction` — `in` (written to the store), `out` (read from it: the bytes a stream handed out, and the size of each local copy, which on the filesystem is the stored file itself, read or not)
 
 ## No metric carries `partition`
 
@@ -200,6 +225,36 @@ max by (state) (openrag_ingest_tasks)
 overrides the endpoint through `metadata.llm_override` is counted under the
 fixed value `client_override`, so a third-party endpoint's failures never
 corrupt the error rate of an endpoint the operator runs.
+
+## `openrag_jobs_queued` and `openrag_jobs_oldest_queued_seconds`
+
+The indexing queue's lanes (`cpu`, `gpu-marker`, `gpu-docling`, `remote`), one series each, sampled
+during the scrape from the `jobs` table in one query. They are served by the API, which is always up,
+because a worker pool scaled to zero has nothing to export them.
+
+- **`openrag_jobs_queued`** counts every `QUEUED` job of the lane, including one waiting out a retry
+  delay. It reacts to a burst.
+- **`openrag_jobs_oldest_queued_seconds`** is how long the longest-waiting job that a worker could claim
+  now has been claimable. It reacts to a lane that has stopped draining, however small. A job in its
+  retry delay, such as one waiting for a service that is down, or with a cancel requested, is not
+  waiting for a worker and does not count, so an outage does not read as a stuck lane. Neither does a
+  replace queued while another job still holds its file, such as the first upload of a long PDF: no
+  worker can take it until that job ends, so scaling out would not help. A lane with
+  nothing claimable reports `0`.
+- Both are the same number on every API replica: aggregate with `max`, never `sum`.
+- Every lane is published, with `0` when empty, whatever the backend. Under `INDEXING_BACKEND=ray` no
+  job is queued in a lane, so they stay at `0`.
+- If the `jobs` table cannot be read within two seconds, or the API booted degraded, both gauges are
+  withdrawn and the rest of `/metrics` is served. Absence means "could not be read", never "the queue
+  is empty". A KEDA Prometheus trigger holds its replicas on absence only if it sets
+  `ignoreNullValues: "false"`, so the lane workers' scalers (#1589) set it: with the default `true`,
+  an empty result counts as `0` and the lane can scale in. With `"false"` an empty
+  result is an error, and KEDA keeps the current replicas, or moves to `fallback.replicas` when one is
+  set.
+
+```promql
+max by (lane) (openrag_jobs_oldest_queued_seconds)
+```
 
 ## `openrag_ingest_tasks` may be absent
 
