@@ -12,6 +12,7 @@ not fail indexing.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import random
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
@@ -51,7 +52,7 @@ from core.ports.job_repo import (
     QueueSettleOutcome,
     QueueSweepResult,
 )
-from core.utils.exceptions import AuthError, ConflictError, OpenRAGError
+from core.utils.exceptions import AuthError, ConflictError, FileFenceLostError, OpenRAGError
 from core.utils.failure_kind import CANCELLED as CANCELLED_CODE
 from core.utils.failure_kind import DELETED as DELETED_CODE
 from core.utils.failure_kind import POISON, UNEXPECTED, Failure, failure_for_code
@@ -210,6 +211,11 @@ _UPLOAD_UNREFERENCED = """
 """
 
 
+#: The fewest pool connections a queue worker's vector write guard works with:
+#: one held by each write, and one left for the worker's claims and reports.
+MIN_VECTOR_WRITE_POOL_SIZE = 2
+
+
 @translates_postgres_errors
 class PgJobRepository(JobRepository):
     """Store one row per indexing task, keyed by task id."""
@@ -225,6 +231,7 @@ class PgJobRepository(JobRepository):
         if dependency_retry_budget_seconds <= 0:
             raise ValueError("The dependency retry budget must be positive.")
         self._pool_getter = pool_getter
+        self._vector_write_slots: asyncio.Semaphore | None = None
         self._max_unfinished_per_partition = max_unfinished_per_partition
         self._max_unfinished_per_user = max_unfinished_per_user
         self._dependency_retry_budget_seconds = float(dependency_retry_budget_seconds)
@@ -1892,13 +1899,67 @@ class PgJobRepository(JobRepository):
                 )
             return "requested"
 
+    @asynccontextmanager
+    async def vector_write_guard(
+        self, *, partition: str, file_id: str, job_id: str, attempt: int, owner: str
+    ) -> AsyncIterator[None]:
+        # A session lock leaves the job row free for heartbeat, cancellation
+        # and reclaim while Milvus is slow. Deletion probes the same lock.
+        # The token decides, not the lease's clock, as in a catalog commit
+        # (``_require_live_queue_attempt``): a lease that ran out but that the
+        # sweeper hasn't reclaimed is still this attempt's, and refusing it
+        # would fail the file for good instead of letting the sweeper retry it.
+        pool = self.pool
+        if self._vector_write_slots is None:
+            # Leave a connection for claims and reports even if every slot is
+            # writing. The worker refuses a smaller pool at startup.
+            if pool.get_max_size() < MIN_VECTOR_WRITE_POOL_SIZE:
+                raise ValueError("A queue worker needs at least two PostgreSQL pool connections.")
+            self._vector_write_slots = asyncio.Semaphore(pool.get_max_size() - 1)
+        async with self._vector_write_slots, pool.acquire() as conn:
+            await conn.execute(
+                "SELECT pg_advisory_lock_shared(hashtext($1), hashtext($2))",
+                f"openrag.queue.vector-write:{partition}",
+                file_id,
+            )
+            try:
+                live = await conn.fetchval(
+                    """
+                    SELECT 1 FROM jobs AS j
+                    JOIN file_fences AS f ON f.partition_name = j.partition AND f.file_id = j.file_id
+                    WHERE j.partition = $1 AND j.file_id = $2 AND j.id = $3
+                      AND j.attempt = $4 AND j.lease_owner = $5
+                      AND j.lane IS NOT NULL AND j.status = 'SERIALIZING' AND NOT j.cancel_requested
+                      AND f.holder_kind = 'index' AND f.holder_id = j.id
+                    """,
+                    partition,
+                    file_id,
+                    job_id,
+                    attempt,
+                    owner,
+                )
+                if not live:
+                    raise FileFenceLostError(file_id, partition)
+                yield
+            finally:
+                if not conn.is_closed():
+                    await conn.execute(
+                        "SELECT pg_advisory_unlock_shared(hashtext($1), hashtext($2))",
+                        f"openrag.queue.vector-write:{partition}",
+                        file_id,
+                    )
+
     async def has_running_file_job(self, partition: str, file_id: str) -> bool:
-        """Whether a queue attempt can still have vector writes in flight."""
+        """Probe after taking the delete fence, which prevents new writes."""
         return await self.pool.fetchval(
-            """SELECT EXISTS (SELECT 1 FROM jobs WHERE partition = $1 AND file_id = $2
-                              AND lane IS NOT NULL AND status = 'SERIALIZING')""",
+            """
+            SELECT NOT pg_try_advisory_xact_lock(hashtext($3), hashtext($2))
+                OR EXISTS (SELECT 1 FROM jobs WHERE partition = $1 AND file_id = $2
+                           AND lane IS NOT NULL AND status = 'SERIALIZING')
+            """,
             partition,
             file_id,
+            f"openrag.queue.vector-write:{partition}",
         )
 
     async def cancel_file_jobs(
