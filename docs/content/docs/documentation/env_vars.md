@@ -166,7 +166,7 @@ OpenRAG provides two deployment options for audio transcription, configurable vi
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| `AUDIOLOADER` | `str` | `LocalWhisperLoader` | Specifies the audio loader implementation. Options: `LocalWhisperLoader` (bundled Whisper service) or `OpenAIAudioLoader` (external OpenAI API) |
+| `AUDIOLOADER` | `str` | `LocalWhisperLoader` | Specifies the audio loader implementation. Options: `LocalWhisperLoader` (bundled Whisper service) or `OpenAIAudioLoader` (external OpenAI API). `LocalWhisperLoader` transcribes on Ray, so `INDEXING_BACKEND=queue` and the queue workers refuse to start with it: they need `OpenAIAudioLoader`. |
 
 ##### Local Whisper Loader ( `LocalWhisperLoader` )
 For local whisper loader, here are the options to use
@@ -209,7 +209,7 @@ Here are some other variables related to openai-compatible endpoint.
 | `TRANSCRIBER_MAX_CONCURRENT_CHUNKS` | `int` | `20` | Per-worker concurrency for the initial STT endpoint seed and the fallback when no saved STT endpoint is available. For a saved endpoint, set **Concurrency per worker** in **Admin UI → Model Endpoints**. |
 | `TRANSCRIBER_TIMEOUT` | `int` | `3600` | Maximum duration in seconds allowed for a single transcription request. |
 | `TRANSCRIBER_DIRECT_UPLOAD_SUFFIXES` | `str` | `.wav\|.flac\|.ogg\|.mp3\|.mp4\|.m4a\|.webm\|.mpeg\|.mpga` | Pipe-delimited list of audio file suffixes uploaded to the transcriber as-is (no WAV conversion). Other formats are re-encoded to WAV before upload. Trim this list when your transcriber backend (e.g. vLLM/libsndfile) only accepts a subset. |
-| `USE_WHISPER_LANG_DETECTOR` | `bool` | `true` | When enabled, uses a local Whisper-based language detector to identify the source audio language before transcription. |
+| `USE_WHISPER_LANG_DETECTOR` | `bool` | `true` | When enabled, uses a local Whisper-based language detector to identify the source audio language before transcription. It runs on Ray, so `INDEXING_BACKEND=queue` and the queue workers ignore it: the language is the one set on the STT endpoint in **Admin UI → Model Endpoints**, or the endpoint detects it. |
 | `TRANSCRIBER_PORT` | `int` | `8002` | Host port the **bundled** vLLM Whisper service (`TRANSCRIBER_COMPOSE=extern/transcriber.yaml`) is published on (maps to container port 8000). Only read once you uncomment the `ports:` mapping in that compose include — by default the service is reachable over the Docker network only. |
 
 </div>
@@ -345,7 +345,7 @@ The PostgreSQL database is configured using the following environment variables:
 | `POSTGRES_AUTO_CREATE_DB` | bool | true | Creates the database automatically when it is missing. Keep this for local compose; set it to `false` for managed Postgres where the app role has no `CREATEDB`. With the Helm chart, set `postgresProvisioning.autoCreateDatabase` instead: the chart sets this variable from it, and refuses a `POSTGRES_AUTO_CREATE_DB` in `env.config` or `env.secrets` that disagrees. It cannot check one in `env.existingSecret` or a secret from an external secrets operator, which replaces `autoCreateDatabase` unchecked: see [Managed PostgreSQL](/openrag/documentation/kubernetes/#managed-postgresql). |
 | `POSTGRES_RUN_MIGRATIONS` | bool | true | Runs Alembic migrations during app startup. Set it to `false` when migrations are applied by a deployment Job or init step. With the Helm chart, set `postgresProvisioning.runMigrationsInApp` instead: the chart sets this variable from it, and refuses a `POSTGRES_RUN_MIGRATIONS` in `env.config` or `env.secrets` that disagrees. |
 | `POSTGRES_POOL_MIN_SIZE` | int | 5 | Minimum size of the async PostgreSQL connection pool. |
-| `POSTGRES_POOL_MAX_SIZE` | int | 20 | Maximum size of the async PostgreSQL connection pool. |
+| `POSTGRES_POOL_MAX_SIZE` | int | 20 | Maximum size of the async PostgreSQL connection pool. A queue worker refuses to start below 2: each vector write holds a connection until Milvus answers, and its claims and reports need another. |
 | `POSTGRES_COMMAND_TIMEOUT` | int | 30 | Timeout in seconds for PostgreSQL commands issued through the async pool. |
 
 * **`Object Storage (MinIO)`**

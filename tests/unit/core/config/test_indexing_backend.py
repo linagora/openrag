@@ -10,12 +10,29 @@ from core.config.loader import load_config
 from core.utils.exceptions import ConfigError
 from pydantic import ValidationError
 
+_AUDIO_LOADERS = {"LocalWhisperLoader", "OpenAIAudioLoader"}
 
-def _settings(backend: str = "queue", *, serve: bool = False, fences: str = "postgres"):
+
+def _audio_loaders(settings, loader: str):
+    """Every audio extension's loader set to *loader*, as ``AUDIOLOADER`` does."""
+    file_loaders = settings.loader.file_loaders
+    audio = [ext for ext, value in file_loaders.model_dump().items() if value in _AUDIO_LOADERS]
+    return file_loaders.model_copy(update=dict.fromkeys(audio, loader))
+
+
+def _settings(
+    backend: str = "queue", *, serve: bool = False, fences: str = "postgres", audio: str = "OpenAIAudioLoader"
+):
     settings = load_config()
     return settings.model_copy(
         update={
-            "loader": settings.loader.model_copy(update={"indexing_backend": backend, "file_fences": fences}),
+            "loader": settings.loader.model_copy(
+                update={
+                    "indexing_backend": backend,
+                    "file_fences": fences,
+                    "file_loaders": _audio_loaders(settings, audio),
+                }
+            ),
             "ray": settings.ray.model_copy(update={"serve": settings.ray.serve.model_copy(update={"enable": serve})}),
         }
     )
@@ -54,7 +71,9 @@ def test_only_the_ray_backend_uses_ray():
 
 def test_the_ray_backend_is_never_refused():
     """Ray Serve and a Ray cluster are the Ray backend's own settings."""
-    check_indexing_backend(_settings("ray", serve=True, fences="ray"), {"RAY_ADDRESS": "ray://head:10001"})
+    check_indexing_backend(
+        _settings("ray", serve=True, fences="ray", audio="LocalWhisperLoader"), {"RAY_ADDRESS": "ray://head:10001"}
+    )
 
 
 @pytest.mark.parametrize(
@@ -91,3 +110,23 @@ def test_the_queue_backend_refuses_a_ray_setting_with_the_setting_to_fix(serve, 
 
     assert refused.value.code == "INDEXING_BACKEND_CONFLICT"
     assert "INDEXING_BACKEND" in refused.value.message
+
+
+@pytest.mark.usefixtures("queue_dispatcher")
+def test_the_queue_backend_refuses_the_local_whisper_loader():
+    """It transcribes in a Ray actor: audio has to go to a speech-to-text endpoint."""
+    with pytest.raises(ConfigError, match="AUDIOLOADER=OpenAIAudioLoader") as refused:
+        check_indexing_backend(_settings("queue", audio="LocalWhisperLoader"), {})
+
+    assert refused.value.code == "INDEXING_BACKEND_CONFLICT"
+    assert "mp3" in refused.value.message
+
+
+@pytest.mark.usefixtures("queue_dispatcher")
+def test_one_audio_extension_on_local_whisper_is_enough_to_refuse_the_queue():
+    settings = _settings("queue")
+    loaders = settings.loader.file_loaders.model_copy(update={"wav": "LocalWhisperLoader"})
+    settings = settings.model_copy(update={"loader": settings.loader.model_copy(update={"file_loaders": loaders})})
+
+    with pytest.raises(ConfigError, match="LocalWhisperLoader is the loader of wav "):
+        check_indexing_backend(settings, {})

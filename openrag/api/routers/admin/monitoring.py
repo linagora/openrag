@@ -27,8 +27,10 @@ from core.config.infrastructure import ServerConfig
 from core.observability.metrics_access import metrics_access_refusal
 from core.observability.monitoring import (
     clear_ingest_task_counts,
+    clear_queue_lane_stats,
     get_metrics,
     set_ingest_task_counts,
+    set_queue_lane_stats,
 )
 from core.utils.logging import get_logger
 from di.providers import get_job_service
@@ -66,6 +68,22 @@ async def _refresh_ingest_tasks(request: Request) -> None:
     except Exception as exc:  # noqa: BLE001 - the scrape must survive any of this
         clear_ingest_task_counts()
         logger.debug(f"ingest task gauge not sampled for this scrape: {exc}")
+
+
+async def _refresh_queue_lane_stats(request: Request) -> None:
+    """Sample the queue's depth and oldest wait per lane for ``openrag_jobs_*``.
+
+    Same contract as :func:`_refresh_ingest_tasks`: a failure withdraws these
+    two gauges and the rest of the scrape is served.
+    """
+    try:
+        service = get_job_service(request)
+        set_queue_lane_stats(
+            await asyncio.wait_for(service.get_queue_lane_stats(), timeout=_QUEUE_INFO_TIMEOUT_SECONDS)
+        )
+    except Exception as exc:  # noqa: BLE001 - the scrape must survive any of this
+        clear_queue_lane_stats()
+        logger.debug(f"queue lane gauges not sampled for this scrape: {exc}")
 
 
 #: Serialises refresh-then-collect. ``openrag_ingest_tasks`` is a process-global
@@ -126,6 +144,7 @@ async def _render_metrics(request: Request) -> Response:
                 # A scrape must remain available while readiness dependencies fail.
                 pass
         await _refresh_ingest_tasks(request)
+        await _refresh_queue_lane_stats(request)
         content = await asyncio.to_thread(get_metrics)
     return Response(content=content, media_type="text/plain; version=0.0.4; charset=utf-8")
 

@@ -94,6 +94,8 @@ series in steady state.
 | `openrag_ingest_documents_total` | counter | `status` | Ray | Indexing throughput and failure rate |
 | `openrag_ingest_stage_duration_seconds` | histogram | `stage` | Ray | Where indexing time goes |
 | `openrag_ingest_tasks` | gauge | `state` | `/metrics` | Queue depth / backlog |
+| `openrag_jobs_queued` | gauge | `lane` | `/metrics` | Jobs waiting in the indexing queue, per lane |
+| `openrag_jobs_oldest_queued_seconds` | gauge | `lane` | `/metrics` | Is a lane draining: what KEDA scales its workers on |
 | `openrag_inference_requests_total` | counter | `provider`, `operation`, `outcome` | both | Are the endpoints healthy |
 | `openrag_inference_duration_seconds` | histogram | `provider`, `operation` | both | Are they slow |
 | `openrag_llm_tokens_total` | counter | `operation`, `kind` | both | Aggregate token burn |
@@ -232,6 +234,36 @@ max by (state) (openrag_ingest_tasks)
 overrides the endpoint through `metadata.llm_override` is counted under the
 fixed value `client_override`, so a third-party endpoint's failures never
 corrupt the error rate of an endpoint the operator runs.
+
+## `openrag_jobs_queued` and `openrag_jobs_oldest_queued_seconds`
+
+The indexing queue's lanes (`cpu`, `gpu-marker`, `gpu-docling`, `remote`), one series each, sampled
+during the scrape from the `jobs` table in one query. They are served by the API, which is always up,
+because a worker pool scaled to zero has nothing to export them.
+
+- **`openrag_jobs_queued`** counts every `QUEUED` job of the lane, including one waiting out a retry
+  delay. It reacts to a burst.
+- **`openrag_jobs_oldest_queued_seconds`** is how long the longest-waiting job that a worker could claim
+  now has been claimable. It reacts to a lane that has stopped draining, however small. A job in its
+  retry delay, such as one waiting for a service that is down, or with a cancel requested, is not
+  waiting for a worker and does not count, so an outage does not read as a stuck lane. Neither does a
+  replace queued while another job still holds its file, such as the first upload of a long PDF: no
+  worker can take it until that job ends, so scaling out would not help. A lane with
+  nothing claimable reports `0`.
+- Both are the same number on every API replica: aggregate with `max`, never `sum`.
+- Every lane is published, with `0` when empty, whatever the backend. Under `INDEXING_BACKEND=ray` no
+  job is queued in a lane, so they stay at `0`.
+- If the `jobs` table cannot be read within two seconds, or the API booted degraded, both gauges are
+  withdrawn and the rest of `/metrics` is served. Absence means "could not be read", never "the queue
+  is empty". A KEDA Prometheus trigger holds its replicas on absence only if it sets
+  `ignoreNullValues: "false"`, so the lane workers' scalers (#1589) set it: with the default `true`,
+  an empty result counts as `0` and the lane can scale in. With `"false"` an empty
+  result is an error, and KEDA keeps the current replicas, or moves to `fallback.replicas` when one is
+  set.
+
+```promql
+max by (lane) (openrag_jobs_oldest_queued_seconds)
+```
 
 ## `openrag_ingest_tasks` may be absent
 

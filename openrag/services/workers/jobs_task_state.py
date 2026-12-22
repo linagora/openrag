@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager
 from typing import TypeVar
 
 from core.models.catalog import DocumentStatus, IndexationJob
@@ -133,6 +134,14 @@ class JobsTaskState(TaskStatePort):
         attempt, owner = _token(task)
         if row is not None and (row.attempt, row.lease_owner) == (attempt, owner):
             self._ended(task, recorded(row))
+
+    def vector_write_guard(self, task: TaskRef) -> AbstractAsyncContextManager[None]:
+        attempt, owner = _token(task)
+        if task.file_id is None:
+            raise ValueError("A queue vector write requires a file ID.")
+        return self._jobs.vector_write_guard(
+            partition=task.partition, file_id=task.file_id, job_id=task.task_id, attempt=attempt, owner=owner
+        )
 
     async def start(self, task: TaskRef) -> bool:
         attempt, owner = _token(task)

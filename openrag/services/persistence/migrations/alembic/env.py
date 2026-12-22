@@ -38,7 +38,9 @@ if (not preset_url) or preset_url.startswith("driver://"):
     rdb_port = rag_config.rdb.port
     rdb_host = rag_config.rdb.host
 
-    collection_name = rag_config.vectordb.collection_name
+    # The database the app uses: POSTGRES_DATABASE, else the historical name
+    # derived from the collection, as in ``migrations.run``.
+    database = rag_config.rdb.database or f"partitions_for_collection_{rag_config.vectordb.collection_name}"
 
     database_url = URL.create(
         drivername="postgresql",
@@ -46,11 +48,15 @@ if (not preset_url) or preset_url.startswith("driver://"):
         password=rdb_password,
         host=rdb_host,
         port=rdb_port,
-        database=f"partitions_for_collection_{collection_name}",
+        database=database,
     )
+    # Alembic reads the option back with ``%``-interpolation, and the URL can
+    # hold a ``%``: the password's special characters are percent-encoded, and a
+    # database name keeps its own. Escape it as ``ConnectionManager`` does, or
+    # set_main_option raises.
     config.set_main_option(
         "sqlalchemy.url",
-        database_url.render_as_string(hide_password=False),
+        database_url.render_as_string(hide_password=False).replace("%", "%%"),
     )
 
 # Metadata target for autogenerate is imported from
