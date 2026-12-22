@@ -768,7 +768,8 @@ async def test_r25_ten_dependency_failures_then_success(postgres_store, submissi
         row = await _row(postgres_store, job.id)
         delay = (row["available_at"] - row["now"]).total_seconds()
         expected = min(max(30.0, waited), 600.0)
-        assert 0.8 * expected - 1 <= delay <= 1.2 * expected
+        # The outage also ages between two rows read here: a second of slack on both sides.
+        assert 0.8 * expected - 1 <= delay <= 1.2 * expected + 1
         # Let the outage age by this delay, as the wait would.
         waited = (row["now"] - row["first_failed_at"]).total_seconds() + delay
         await postgres_store.pool.execute(
