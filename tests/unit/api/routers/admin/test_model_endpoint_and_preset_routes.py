@@ -285,6 +285,51 @@ async def test_create_embedder_rejects_invalid_batching_settings(async_client_fa
     assert model_service.calls == []
 
 
+@pytest.mark.parametrize("model_type", ["stt", "llm", "vlm", "reranker"])
+@pytest.mark.asyncio
+async def test_non_embedder_create_and_update_coerce_batch_size(async_client_factory, model_type, monkeypatch):
+    async def no_prime():
+        return None
+
+    monkeypatch.setattr(model_endpoints, "prime_max_model_tokens", no_prime)
+    model_service = FakeModelEndpointService()
+    app = _build_app(model_service=model_service)
+    async with async_client_factory(app) as client:
+        created = await client.post(
+            "/model-endpoints/",
+            json={
+                "name": "endpoint",
+                "model_type": model_type,
+                "endpoint": "http://host/v1",
+                "model_name": "model",
+                "batch_size": "8",
+            },
+        )
+        updated = await client.put(f"/model-endpoints/{model_type}/endpoint", json={"batch_size": "8"})
+
+    assert created.status_code == 201
+    assert updated.status_code == 200
+    for operation, fields in model_service.calls:
+        if operation in ("create", "update"):
+            assert fields["batch_size"] == 8
+            assert type(fields["batch_size"]) is int
+
+
+@pytest.mark.asyncio
+async def test_embedder_create_and_update_accept_positive_integer_batch_size(async_client_factory):
+    model_service = FakeModelEndpointService()
+    app = _build_app(model_service=model_service)
+    async with async_client_factory(app) as client:
+        created = await client.post(
+            "/model-endpoints/",
+            json={"name": "embed-a", "model_type": "embedder", "endpoint": "http://host", "batch_size": 8},
+        )
+        updated = await client.put("/model-endpoints/embedder/embed-a", json={"batch_size": 8})
+    assert created.status_code == 201
+    assert updated.status_code == 200
+    assert [fields["batch_size"] for op, fields in model_service.calls if op in ("create", "update")] == [8, 8]
+
+
 @pytest.mark.parametrize(
     ("saved_extra", "submitted_extra", "timeout"),
     [

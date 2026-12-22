@@ -124,6 +124,13 @@ def validate_embedder_extra(extra: dict[str, Any] | None) -> dict[str, Any] | No
     return extra
 
 
+def validate_embedder_batch_size(value: Any) -> Any:
+    """Require an actual positive integer for an embedder's top-level batch size."""
+    if type(value) is not int or value <= 0:
+        raise ValueError("batch_size must be a positive integer")
+    return value
+
+
 def validate_vlm_extra(extra: dict[str, Any] | None) -> dict[str, Any] | None:
     """Reject an ``extra.max_image_side`` that is not a positive integer — VLMs only.
 
@@ -170,7 +177,7 @@ class CreateModelEndpointRequest(RedactedExtraRepr, BaseModel):
     model_type: ModelEndpointType
     endpoint: str
     model_name: str | None = None
-    batch_size: int = Field(default=32, gt=0, strict=True)
+    batch_size: int = Field(default=32, gt=0)
     timeout: float = Field(default=30.0, gt=0)
     extra: dict[str, Any] = Field(default_factory=dict)
     is_default: bool = False
@@ -192,6 +199,14 @@ class CreateModelEndpointRequest(RedactedExtraRepr, BaseModel):
     def validate_model_name(cls, value: str | None) -> str | None:
         """Persist the same model name used by validation and inference."""
         return _normalize_model_name(value)
+
+    @field_validator("batch_size", mode="before")
+    @classmethod
+    def validate_model_type_batch_size(cls, value: Any, info: ValidationInfo) -> Any:
+        """Apply strict batching validation only to embedder creation."""
+        if info.data.get("model_type") == "embedder":
+            return validate_embedder_batch_size(value)
+        return value
 
     @field_validator("extra")
     @classmethod
@@ -225,7 +240,7 @@ class UpdateModelEndpointRequest(RedactedExtraRepr, BaseModel):
     name: str | None = None
     endpoint: str | None = None
     model_name: str | None = None
-    batch_size: int | None = Field(default=None, gt=0, strict=True)
+    batch_size: int | None = Field(default=None, gt=0)
     timeout: float | None = Field(default=None, gt=0)
     extra: dict[str, Any] | None = None
     is_default: bool | None = None

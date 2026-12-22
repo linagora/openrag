@@ -24,6 +24,7 @@ from api.schemas.admin.model_endpoint_schemas import (
     UpdateModelEndpointRequest,
     ValidateEndpointRequest,
     ValidateEndpointResponse,
+    validate_embedder_batch_size,
     validate_llm_token_extra,
     validate_stt_fields,
     validate_vlm_extra,
@@ -32,7 +33,7 @@ from core.config.model_endpoints import ModelEndpointRow
 from core.utils.exceptions import ValidationError
 from core.utils.logging import get_logger
 from di.providers import get_config, get_model_endpoint_service
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, status
 
 router = APIRouter(dependencies=[Depends(require_admin)])
 logger = get_logger()
@@ -223,6 +224,7 @@ async def update_model_endpoint(
     model_type: ModelEndpointType,
     name: str,
     body: UpdateModelEndpointRequest,
+    request: Request,
     background_tasks: BackgroundTasks,
     service=Depends(get_model_endpoint_service),
     config=Depends(get_config),
@@ -236,6 +238,14 @@ async def update_model_endpoint(
     ``EMBEDDER_SWAP_IN_PROGRESS``, acknowledged or not.
     """
     fields = body.model_dump(exclude_unset=True)
+    if model_type == "embedder" and fields.get("batch_size") is not None:
+        # The shared schema preserves historical coercion for other endpoint
+        # types. Check the original JSON before that coercion for embedders.
+        raw_body = await request.json()
+        try:
+            validate_embedder_batch_size(raw_body["batch_size"])
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
     acknowledge_indexed_data = bool(fields.pop("acknowledge_indexed_data", False))
     _reject_non_llm_token_budgets(model_type, fields.get("extra"))
     _reject_invalid_vlm_extra(model_type, fields.get("extra"))

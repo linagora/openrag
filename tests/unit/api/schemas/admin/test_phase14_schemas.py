@@ -51,7 +51,7 @@ def test_create_embedder_keeps_null_concurrency_as_inherit_default():
 
 
 @pytest.mark.parametrize("bad", ["32", 1.5, 1.0, float("nan"), float("inf"), float("-inf"), True, False, 0, -3])
-def test_create_model_endpoint_requires_integer_batch_size(bad):
+def test_create_embedder_requires_integer_batch_size(bad):
     with pytest.raises(ValidationError, match="batch_size"):
         CreateModelEndpointRequest(
             name="embed-a",
@@ -221,10 +221,27 @@ def test_update_embedder_extra_defers_validation_to_the_route(key, bad):
     assert UpdateModelEndpointRequest(extra={key: bad}).extra == {key: bad}
 
 
-@pytest.mark.parametrize("bad", ["32", 1.5, 1.0, float("nan"), float("inf"), float("-inf"), True, False, 0, -3])
-def test_update_model_endpoint_requires_integer_batch_size(bad):
+@pytest.mark.parametrize("bad", ["bad", 1.5, float("nan"), float("inf"), float("-inf"), False, 0, -3])
+def test_update_shared_batch_size_rejects_values_outside_historical_integer_contract(bad):
     with pytest.raises(ValidationError, match="batch_size"):
         UpdateModelEndpointRequest(batch_size=bad)
+
+
+@pytest.mark.parametrize("model_type", ["stt", "llm", "vlm", "reranker"])
+@pytest.mark.parametrize("value", ["8", 8, 8.0, True])
+def test_non_embedder_create_preserves_batch_size_coercion(model_type, value):
+    request = CreateModelEndpointRequest(
+        name="endpoint", model_type=model_type, endpoint="http://host", model_name="model", batch_size=value
+    )
+    assert request.batch_size == int(value)
+    assert type(request.batch_size) is int
+
+
+@pytest.mark.parametrize("value", ["8", 8, 8.0, True])
+def test_shared_update_preserves_batch_size_coercion(value):
+    request = UpdateModelEndpointRequest(batch_size=value)
+    assert request.batch_size == int(value)
+    assert type(request.batch_size) is int
 
 
 @pytest.mark.parametrize("key", ["max_llm_context_size", "max_output_tokens"])
