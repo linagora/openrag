@@ -52,13 +52,20 @@ from core.ports.job_repo import (
     QueueSettleOutcome,
     QueueSweepResult,
 )
-from core.utils.exceptions import AuthError, ConflictError, FileFenceLostError, OpenRAGError
+from core.utils.exceptions import (
+    AuthError,
+    ConflictError,
+    FileFenceLostError,
+    OpenRAGError,
+    PostgresError,
+    PostgresUnavailableError,
+)
 from core.utils.failure_kind import CANCELLED as CANCELLED_CODE
 from core.utils.failure_kind import DELETED as DELETED_CODE
 from core.utils.failure_kind import POISON, UNEXPECTED, Failure, failure_for_code
 from core.utils.logging import get_logger
 from cryptography.fernet import InvalidToken
-from services.persistence.errors import session_closed, translates_postgres_errors
+from services.persistence.errors import session_closed, translate_postgres_error, translates_postgres_errors
 from services.persistence.file_fence_repo import PgFileFenceRepository
 from services.persistence.queue_callback import queue_callback_cipher
 from services.persistence.queue_cancel import (
@@ -1920,27 +1927,38 @@ class PgJobRepository(JobRepository):
                 raise ValueError("A queue worker needs at least two PostgreSQL pool connections.")
             self._vector_write_slots = asyncio.Semaphore(pool.get_max_size() - 1)
         async with self._vector_write_slots, pool.acquire() as conn:
-            await conn.execute(
-                "SELECT pg_advisory_lock_shared(hashtext($1), hashtext($2))",
-                f"openrag.queue.vector-write:{partition}",
-                file_id,
-            )
             try:
-                live = await conn.fetchval(
-                    """
-                    SELECT 1 FROM jobs AS j
-                    JOIN file_fences AS f ON f.partition_name = j.partition AND f.file_id = j.file_id
-                    WHERE j.partition = $1 AND j.file_id = $2 AND j.id = $3
-                      AND j.attempt = $4 AND j.lease_owner = $5
-                      AND j.lane IS NOT NULL AND j.status = 'SERIALIZING' AND NOT j.cancel_requested
-                      AND f.holder_kind = 'index' AND f.holder_id = j.id
-                    """,
-                    partition,
-                    file_id,
-                    job_id,
-                    attempt,
-                    owner,
-                )
+                try:
+                    await conn.execute(
+                        "SELECT pg_advisory_lock_shared(hashtext($1), hashtext($2))",
+                        f"openrag.queue.vector-write:{partition}",
+                        file_id,
+                    )
+                    live = await conn.fetchval(
+                        """
+                        SELECT 1 FROM jobs AS j
+                        JOIN file_fences AS f ON f.partition_name = j.partition AND f.file_id = j.file_id
+                        WHERE j.partition = $1 AND j.file_id = $2 AND j.id = $3
+                          AND j.attempt = $4 AND j.lease_owner = $5
+                          AND j.lane IS NOT NULL AND j.status = 'SERIALIZING' AND NOT j.cancel_requested
+                          AND f.holder_kind = 'index' AND f.holder_id = j.id
+                        """,
+                        partition,
+                        file_id,
+                        job_id,
+                        attempt,
+                        owner,
+                    )
+                except Exception as exc:
+                    if not isinstance(translate_postgres_error(exc), PostgresError):
+                        raise
+                    # No answer about the attempt, so no write. Any other Postgres
+                    # timeout charges the job a failure, and its last one ends it
+                    # with its upload; nothing of the file's is in these two
+                    # statements, so the job waits for Postgres instead.
+                    raise PostgresUnavailableError(
+                        f"Postgres could not admit a vector write ({type(exc).__name__})"
+                    ) from exc
                 if not live:
                     raise FileFenceLostError(file_id, partition)
                 yield

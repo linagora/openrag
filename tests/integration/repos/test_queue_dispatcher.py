@@ -436,6 +436,56 @@ async def test_a_failed_vector_write_keeps_its_own_error_when_the_lock_cannot_be
             raise ValueError("the write failed")
 
 
+def _time_out_soon(monkeypatch, method, fragment):
+    """Give the statement holding ``fragment`` asyncpg's own command timeout, a short one."""
+    real = getattr(asyncpg.Connection, method)
+
+    async def call(self, query, *args, **kwargs):
+        return await real(self, query, *args, **({**kwargs, "timeout": 0.2} if fragment in query else kwargs))
+
+    monkeypatch.setattr(asyncpg.Connection, method, call)
+
+
+@pytest.mark.parametrize("step", ["lock", "live-check", "live-check-then-reset"])
+async def test_postgres_too_slow_to_admit_a_vector_write_does_not_charge_the_job(
+    queue, postgres_store, monkeypatch, step
+):
+    """Nothing is known about the attempt, so nothing is written; and it isn't the file's fault."""
+    repo, job, guard = await _claimed_guard(queue, postgres_store)
+    # One more charged failure would end the job, and its upload with it.
+    await postgres_store.pool.execute("UPDATE jobs SET failures = max_attempts - 1 WHERE id = $1", job.id)
+
+    async with postgres_store.pool.acquire() as blocker, blocker.transaction():
+        if step == "lock":
+            await blocker.execute(
+                "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
+                f"openrag.queue.vector-write:{PARTITION}",
+                "file",
+            )
+            _time_out_soon(monkeypatch, "execute", "pg_advisory_lock_shared")
+        else:
+            await blocker.execute("LOCK TABLE file_fences IN ACCESS EXCLUSIVE MODE")
+            _time_out_soon(monkeypatch, "fetchval", "JOIN file_fences")
+            if step == "live-check-then-reset":
+                _fail_when_running(monkeypatch, "unlock_all")
+        with pytest.raises(PostgresUnavailableError) as raised:
+            async with repo.vector_write_guard(**guard):
+                pytest.fail("A write must not start before its attempt is known to be live.")
+        monkeypatch.undo()
+
+    outcome = await repo.fail_job(
+        job_id=job.id,
+        attempt=job.attempt,
+        owner="worker",
+        error="traceback",
+        error_reason="reason",
+        failure=classify_failure(raised.value),
+    )
+    after = await repo.get_job(job.id)
+    assert (outcome, after.status.value, after.failures) == ("requeued", "QUEUED", job.max_attempts - 1)
+    assert not await repo.has_running_file_job(PARTITION, "file")
+
+
 @pytest.mark.parametrize("kind", [FileFenceKind.DELETE, FileFenceKind.METADATA])
 async def test_delete_skips_a_new_partitions_fence(queue, postgres_store, monkeypatch, kind):
     dispatcher, _, vectors = queue
