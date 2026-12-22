@@ -126,8 +126,8 @@ RAY_MODULES: tuple[str, ...] = (
 #: pins the list. Each note names what hands the module its actor, and what
 #: keeps that from happening on ``INDEXING_BACKEND=queue``.
 RAY_HANDLE_CALLERS: tuple[str, ...] = (
-    # The TaskStateManager, from di/container.py: still passed on either backend, until #1686 passes none on
-    # the queue, where it then reads the jobs table.
+    # The TaskStateManager, from di/container.py: passed on the Ray backend only. On the queue the service gets
+    # none and reads the jobs table.
     "services/orchestrators/job_service.py",
     # submit_task_failure, called by the Ray modules (dispatcher.py, indexer_pool.py, task_cancellation.py) and
     # ray_task_state.py; the queue worker imports only its log helpers.
