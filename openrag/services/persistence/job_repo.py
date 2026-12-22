@@ -3218,7 +3218,8 @@ class PgJobRepository(JobRepository):
         row = await connection.fetchval(
             """
             UPDATE jobs
-               SET status = 'FAILED', error = $2, error_reason = $2, completed_at = now(), updated_at = now()
+               SET status = 'FAILED', error = $2, error_reason = $5::text, error_code = $5::text,
+                   completed_at = now(), updated_at = now()
              WHERE id = $1 AND lane IS NULL AND status <> ALL($3::text[]) AND updated_at < $4
                AND id IN (SELECT id FROM jobs WHERE id = $1 FOR UPDATE SKIP LOCKED)
             RETURNING 1
@@ -3227,6 +3228,8 @@ class PgJobRepository(JobRepository):
             error[:_MAX_ERROR_CHARS],
             _TERMINAL_STATUSES,
             before,
+            # The code, as the unserved path writes it: the message is in ``error``.
+            DEPENDENCY_UNAVAILABLE,
         )
         if row is None:
             return False

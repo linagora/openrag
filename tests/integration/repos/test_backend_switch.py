@@ -16,7 +16,7 @@ from cryptography.fernet import Fernet
 
 from .test_file_quota_reservations import _create_user, _reservations
 from .test_job_cancellation import _upload_cleanups
-from .test_job_recovery import PARTITION, _claim, _commit, _enqueue, _expire, _fence_holder, _row
+from .test_job_recovery import PARTITION, _claim, _commit, _enqueue, _expire, _fence_holder, _make_due, _row
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")]
 
@@ -47,6 +47,8 @@ async def test_a_ray_task_left_unfinished_is_failed_and_gives_back_its_slot(post
 
     row = await _row(postgres_store, "ray-1")
     assert (failed, row["status"], row["error"]) == (1, "FAILED", "switched")
+    # The code in ``error_reason`` and ``error_code``, as on the unserved path; the message stays in ``error``.
+    assert (row["error_code"], row["error_reason"]) == ("dependency_unavailable", "dependency_unavailable")
     assert await _reservations(postgres_store, user_id) == 0
 
 
@@ -224,3 +226,56 @@ async def test_a_busy_sweeper_lock_is_not_an_answer_of_zero(postgres_store, wait
     # The command waited for the lock rather than answering "0 failed" with 2 queued.
     assert (outcome.failed, outcome.remaining) == (2, 0)
     assert sorted(callbacks) == ["job-1", "job-2"]
+
+
+async def test_a_committed_job_left_queued_keeps_its_file_locked_until_a_worker_finishes_it(postgres_store, waiting):
+    """What the route and env_vars.md tell the operator (review on #1681): the file refuses another writer, and a
+    queue worker run once finishes the job and frees it."""
+    from core.models.catalog import FileFenceKind
+
+    committed = await _committed_and_requeued(postgres_store)
+    await postgres_store.job_repo.fail_unserved_queue_jobs(error="back to ray")
+
+    # A metadata update (or any non-delete writer) on the Ray backend is refused: the queued job holds the fence.
+    fence = await postgres_store.file_fence_repo.acquire(
+        partition=PARTITION,
+        file_id=committed.file_id,
+        kind=FileFenceKind.METADATA,
+        holder_id="ray-update",
+        ttl_seconds=60,
+    )
+    assert fence.holder_id == committed.id
+
+    # A Ray delete takes the fence over, but once it releases it the next writer finds the queued job holding it
+    # again: deleting the file is no way out, which is why the docs name only the worker.
+    fences = postgres_store.file_fence_repo
+    assert await fences.take_over(
+        partition=PARTITION,
+        file_id=committed.file_id,
+        kind=FileFenceKind.DELETE,
+        holder_id="ray-delete",
+        expected_holder_id=committed.id,
+        ttl_seconds=60,
+    )
+    assert await fences.release(partition=PARTITION, file_id=committed.file_id, holder_id="ray-delete")
+    again = await fences.acquire(
+        partition=PARTITION,
+        file_id=committed.file_id,
+        kind=FileFenceKind.METADATA,
+        holder_id="ray-update",
+        ttl_seconds=60,
+    )
+    assert again.holder_id == committed.id
+
+    # A queue worker claims it, finds its commit, and completes it: the fence goes.
+    await _make_due(postgres_store, committed.id)
+    [attempt] = await _claim(postgres_store)
+    assert attempt.id == committed.id
+    assert (
+        await postgres_store.job_repo.settle_job(
+            job_id=attempt.id, attempt=attempt.attempt, owner=attempt.lease_owner, status=DocumentStatus.COMPLETED
+        )
+        == "settled"
+    )
+    assert (await _row(postgres_store, committed.id))["status"] == "COMPLETED"
+    assert await _fence_holder(postgres_store, committed.file_id) is None
