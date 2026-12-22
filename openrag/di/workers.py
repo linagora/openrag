@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+import os
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -20,6 +22,12 @@ _ACTOR_LIST_LIMIT = 10_000
 
 # Every actor state but DEAD, queried one by one (see ``list_ray_actors``).
 _LIVE_STATES = ("DEPENDENCIES_UNREADY", "PENDING_CREATION", "ALIVE", "RESTARTING")
+
+# How long the API waits for the listing it runs on the cluster.
+_CLUSTER_LISTING_TIMEOUT_SECONDS = 30.0
+
+# A resource Ray gives the head node alone; a task asking for a share of it runs there.
+_HEAD_NODE_RESOURCE = "node:__internal_head__"
 
 
 def _list_openrag_actors_in(state: str) -> tuple[list[Any], bool]:
@@ -50,6 +58,86 @@ def _list_openrag_actors_in(state: str) -> tuple[list[Any], bool]:
 
 def list_ray_actors() -> dict[str, Any]:
     """List OpenRag-managed Ray actors without exposing Ray imports to API routers.
+
+    A Ray Client driver (the API under uvicorn with ``RAY_ADDRESS=ray://…``) cannot
+    ask Ray's state API itself: the state client takes ``RAY_ADDRESS`` from the
+    environment before any address it is given, and for a ``ray://`` one calls
+    ``ray.init``, which raises "Ray Client is already connected" (#1711). A Ray Serve
+    replica with that ``RAY_ADDRESS`` (Serve on the chart's cluster) is no client,
+    but there each query would connect one, which turns client mode on for the
+    whole replica while other requests run. In both cases the listing runs as a Ray
+    task on the head (``_list_ray_actors_on_cluster``) and comes back the same.
+    Any other process attached to Ray lists here.
+
+    Through the task the whole listing has ``_CLUSTER_LISTING_TIMEOUT_SECONDS``:
+    past it the task is cancelled and the caller gets a 503.
+    """
+    import ray
+    import ray.util.client
+
+    if not ray.util.client.ray.is_connected() and not os.environ.get("RAY_ADDRESS", "").startswith("ray://"):
+        return _list_ray_actors_here()
+
+    from core.utils.exceptions import ServiceUnavailableError
+    from ray.exceptions import GetTimeoutError
+
+    ref = _cluster_listing_task().remote()
+    try:
+        return ray.get(ref, timeout=_CLUSTER_LISTING_TIMEOUT_SECONDS)
+    except GetTimeoutError as exc:
+        try:
+            ray.cancel(ref, force=True)
+        except Exception:
+            # The timeout may come from a lost connection, which the cancel then
+            # hits too: the caller still gets the 503, not this error.
+            logger.warning("Could not cancel the actor listing task", exc_info=True)
+        raise ServiceUnavailableError(
+            f"Ray did not list the actors within {_CLUSTER_LISTING_TIMEOUT_SECONDS:.0f} s"
+        ) from exc
+
+
+@functools.cache
+def _cluster_listing_task() -> Any:
+    """``_list_ray_actors_on_cluster`` as a Ray task, built once per process.
+
+    It takes no CPU, so a cluster busy indexing still runs it at once, and it is not
+    retried: an admin can ask again. It runs on the head node, where Ray's dashboard
+    is: by default the dashboard listens on 127.0.0.1 (the chart's
+    ``ray.dashboardHost``, the external cluster's ``RAY_DASHBOARD_HOST``) and
+    publishes that address, which no other node can reach.
+    """
+    import ray
+
+    return ray.remote(num_cpus=0, max_retries=0, resources={_HEAD_NODE_RESOURCE: 0.001})(_list_ray_actors_on_cluster)
+
+
+def _list_ray_actors_on_cluster() -> dict[str, Any]:
+    """``_list_ray_actors_here``, run as a task on a cluster worker.
+
+    The worker is no Ray Client, but it may have ``RAY_ADDRESS=ray://…`` in its
+    environment: the Ray nodes of an external cluster load the app's ``.env``, and
+    the chart's Ray pods its ``env.config``. Ray's state API would then open a new
+    Ray Client session on the head for every query. For the listing,
+    ``RAY_ADDRESS`` is the GCS address this worker is attached to, from which the
+    state API finds the dashboard (which is why the task runs on the head); the
+    previous value comes back afterwards. A task worker runs one task at a time, so
+    nothing else sees the change.
+    """
+    import ray
+
+    previous = os.environ.get("RAY_ADDRESS")
+    os.environ["RAY_ADDRESS"] = ray.get_runtime_context().gcs_address
+    try:
+        return _list_ray_actors_here()
+    finally:
+        if previous is None:
+            os.environ.pop("RAY_ADDRESS", None)
+        else:
+            os.environ["RAY_ADDRESS"] = previous
+
+
+def _list_ray_actors_here() -> dict[str, Any]:
+    """List the actors from this process; ``list_ray_actors`` says where that works.
 
     Returns ``{"actors": [...], "complete": bool}``. ``complete`` is false when
     Ray could not return every record a query matched; the list may then be

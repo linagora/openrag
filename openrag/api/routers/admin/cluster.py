@@ -1,3 +1,5 @@
+import asyncio
+
 from api.dependencies.auth import require_admin
 from core.config import load_config
 from core.config.indexing_backend import uses_ray
@@ -40,6 +42,10 @@ def _backend() -> str:
 - `backend`: the indexing backend, `ray` or `queue`. The queue backend runs no
   Ray actors: `actors` is then always empty.
 
+**Errors:**
+- `503`: with `RAY_ADDRESS=ray://…`, the Ray cluster did not list the actors
+  within 30 seconds. Try again later.
+
 **Note:** This shows the internal distributed computing actors used by OpenRAG.
 """,
 )
@@ -49,7 +55,10 @@ async def list_ray_actors():
         return JSONResponse(
             status_code=status.HTTP_200_OK, content={"actors": [], "complete": True, "backend": "queue"}
         )
-    return JSONResponse(status_code=status.HTTP_200_OK, content={**list_ray_actor_states(), "backend": "ray"})
+    # Ray's state API blocks while it queries the cluster: off the event loop, so
+    # the API keeps answering meanwhile.
+    actors = await asyncio.to_thread(list_ray_actor_states)
+    return JSONResponse(status_code=status.HTTP_200_OK, content={**actors, "backend": "ray"})
 
 
 @router.post(
