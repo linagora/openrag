@@ -5,6 +5,7 @@ import {
   CHAT_HISTORY_CLEARED_KEY,
   MAX_CONVERSATIONS,
   TAB_ID,
+  askedText,
   chatHistoryEpoch,
   clearChatHistory,
   groupByDate,
@@ -16,6 +17,7 @@ import {
   loadDeleted,
   markAnswering,
   mergeConversations,
+  promptOf,
   saveConversations,
   saveDeleted,
   searchConversations,
@@ -286,6 +288,26 @@ describe("historyOf", () => {
     // Model a failed on q2: its thread takes the answer that exists.
     expect(historyOf(messages, "a").map((t) => t.content)).toEqual(["q1", "from a", "q2", "b again"]);
     expect(historyOf(messages).map((t) => t.content)).toEqual(["q1", "from a", "q2", "b again"]);
+  });
+});
+
+describe("questions about quoted passages", () => {
+  const quote = (text: string, question = "") => ({ messageId: "a", text, question });
+
+  it("puts each passage, as a Markdown quote, before what is asked about it", () => {
+    const message = { content: "And overall?", quotes: [quote("One\n\ntwo", "Why?"), quote("Three")] };
+    expect(promptOf(message)).toBe("> One\n>\n> two\n\nWhy?\n\n> Three\n\nAnd overall?");
+    expect(askedText(message)).toBe("Why?\n\nAnd overall?");
+    expect(promptOf({ content: "Plain" })).toBe("Plain");
+  });
+
+  it("keeps the passages in the history, and finds a chat by what was asked about them", () => {
+    const messages: ChatMessage[] = [
+      { id: "q", role: "user", content: "", quotes: [quote("One", "Why this?"), quote("Two", "And that?")] },
+      { id: "r", role: "assistant", content: "Because.", status: "done" },
+    ];
+    expect(historyOf(messages)[0]).toEqual({ role: "user", content: "> One\n\nWhy this?\n\n> Two\n\nAnd that?" });
+    expect(searchConversations([conversation("c", 1, messages)], "why this")).toHaveLength(1);
   });
 });
 

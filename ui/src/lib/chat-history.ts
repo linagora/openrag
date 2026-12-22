@@ -7,6 +7,15 @@ export interface ChatAttachment {
   filename: string;
 }
 
+/** A passage of an answer a question is about. */
+export interface ChatQuote {
+  /** The answer it was selected in. */
+  messageId: string;
+  text: string;
+  /** Asked about this passage; empty when the message itself asks. */
+  question: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant";
@@ -25,6 +34,8 @@ export interface ChatMessage {
   llmModel?: string;
   /** User turns: the documents the question is limited to. */
   attachments?: ChatAttachment[];
+  /** User turns: the passages of the answers it asks about. */
+  quotes?: ChatQuote[];
   /** Assistant turns: attached documents the server did not search (not indexed there). */
   unsearched?: string[];
 }
@@ -167,6 +178,17 @@ export function titleFrom(text: string): string {
   const flat = text.replace(/\s+/g, " ").trim();
   if (!flat) return "New chat";
   return flat.length > TITLE_LENGTH ? `${flat.slice(0, TITLE_LENGTH - 1).trimEnd()}…` : flat;
+}
+
+/** A question as the user typed it: about each passage quoted, then the message. */
+export function askedText(message: Pick<ChatMessage, "content" | "quotes">): string {
+  return [...(message.quotes ?? []).map((q) => q.question), message.content].filter(Boolean).join("\n\n");
+}
+
+/** A question as the model reads it: each passage as a Markdown quote, before what is asked about it. */
+export function promptOf(message: Pick<ChatMessage, "content" | "quotes">): string {
+  const parts = (message.quotes ?? []).flatMap((q) => [q.text.replace(/^/gm, "> ").replace(/ +$/gm, ""), q.question]);
+  return [...parts, message.content].filter(Boolean).join("\n\n");
 }
 
 function isMessage(value: unknown): value is ChatMessage {
@@ -372,7 +394,7 @@ export function historyOf(messages: ChatMessage[], llmModel?: string): ChatTurn[
     if (user.role !== "user") return;
     const usable = answersAfter(messages, index).filter((a) => a.content && a.status !== "error");
     const answer = usable.find((a) => llmModel && a.llmModel === llmModel) ?? usable[0];
-    if (answer) turns.push({ role: "user", content: user.content }, { role: "assistant", content: answer.content });
+    if (answer) turns.push({ role: "user", content: promptOf(user) }, { role: "assistant", content: answer.content });
   });
   return turns;
 }
@@ -399,7 +421,8 @@ export function searchConversations(conversations: Conversation[], search: strin
       matches.push({ conversation, excerpt: null });
       continue;
     }
-    for (const { content } of conversation.messages) {
+    for (const message of conversation.messages) {
+      const content = askedText(message);
       const found = pattern.exec(content);
       if (!found) continue;
       const start = Math.max(0, found.index - EXCERPT_BEFORE);

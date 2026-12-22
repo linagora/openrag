@@ -41,6 +41,7 @@ import { AttachMenu, AttachmentChips } from "@/components/chat/attach-menu";
 import { ChatSidebar, type ChatSidebarSlots } from "@/components/chat/chat-sidebar";
 import { LlmName, LlmVendorLogo, ModelMenu, type LlmVendor } from "@/components/chat/model-menu";
 import { ConnectMenu } from "@/components/chat/connect-menu";
+import { QuoteChips, QuotedPassages, QuoteSelection, type PinnedQuote } from "@/components/chat/quote";
 import { ScopeMenu } from "@/components/chat/scope-menu";
 import { ErrorNote, SourcePanel, errorMessage } from "@/components/chat/source-panel";
 import { ApiError } from "@/lib/api/client";
@@ -64,6 +65,7 @@ import {
   MAX_CONVERSATIONS,
   NO_WORKSPACE,
   TAB_ID,
+  askedText,
   chatHistoryEpoch,
   historyKey,
   historyOf,
@@ -73,6 +75,7 @@ import {
   markAnswering,
   mergeConversations,
   newId,
+  promptOf,
   sameSyncBase,
   saveConversations,
   saveDeleted,
@@ -81,9 +84,11 @@ import {
   unmarkAnswering,
   type ChatAttachment,
   type ChatMessage,
+  type ChatQuote,
   type Conversation,
   type SyncBase,
 } from "@/lib/chat-history";
+import { ANSWER_ATTRIBUTE } from "@/lib/quote-selection";
 import { cn } from "@/lib/utils";
 
 const SOURCE_WIDTH_KEY = "openrag_chat_v2.source_width";
@@ -326,6 +331,7 @@ function ChatView({
   const [draftWorkspace, setDraftWorkspace] = useState(NO_WORKSPACE);
   const [input, setInput] = useState("");
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
+  const [quotes, setQuotes] = useState<PinnedQuote[]>([]);
   const [openSource, setOpenSource] = useState<{ messageId: string; index: number } | null>(null);
   const [editing, setEditing] = useState<{ messageId: string; text: string } | null>(null);
   const isWide = useMediaQuery("(min-width: 1024px)");
@@ -617,7 +623,7 @@ function ChatView({
 
   /**
    * Start a new chat, on the default scope. From the shortcut, the message
-   * being typed moves to it with its scope and documents. From another page,
+   * being typed moves to it with its scope, documents and quotes. From another page,
    * a new chat not sent yet is found as it was left.
    */
   const newChat = useCallback(
@@ -629,6 +635,7 @@ function ChatView({
       } else {
         setInput("");
         setAttachments([]);
+        setQuotes([]);
         setDraftModel(models.includes(ALL_PARTITIONS_MODEL) ? ALL_PARTITIONS_MODEL : (models[0] ?? ""));
         setDraftWorkspace(NO_WORKSPACE);
       }
@@ -762,13 +769,30 @@ function ChatView({
   };
 
   /**
-   * Ask `raw`, about the `files` attached; with `fromIndex`, replace the
-   * conversation from that message on (edit, regenerate). With a model to
-   * compare, each model answers, side by side.
+   * Ask `raw`, about the `files` attached and the passages quoted; with
+   * `fromIndex`, replace the conversation from that message on (an edit).
+   * With a model to compare, each model answers, side by side. `onSent` runs
+   * once the question has gone, before its answer.
    */
-  const submit = async (raw: string, fromIndex?: number, files: ChatAttachment[] = attached) => {
-    const text = raw.trim();
-    if (!text || streaming || !model || sending.current) return;
+  const submit = async (
+    raw: string,
+    {
+      fromIndex,
+      files = [],
+      quotes: asked = [],
+      onSent,
+    }: { fromIndex?: number; files?: ChatAttachment[]; quotes?: ChatQuote[]; onSent?: () => void },
+  ) => {
+    // The only question, asked about the only passage, is the message.
+    const alone = !raw.trim() && asked.length === 1;
+    const text = (alone ? asked[0].question : raw).trim();
+    const about = asked.map(({ messageId, text: passage, question }) => ({
+      messageId,
+      text: passage,
+      question: alone ? "" : question.trim(),
+    }));
+    const typed = askedText({ content: text, quotes: about });
+    if (!typed || streaming || !model || sending.current) return;
     sending.current = true;
     let problem: string | null;
     try {
@@ -787,6 +811,7 @@ function ChatView({
       role: "user",
       content: text,
       ...(files.length ? { attachments: files } : {}),
+      ...(about.length ? { quotes: about } : {}),
     };
     // A workspace id, like a file id, is unique only within its partition: query that partition.
     const partition = selectedWorkspace?.partition ?? files[0]?.partition;
@@ -817,7 +842,7 @@ function ChatView({
       conversationId = newId();
       const conversation: Conversation = {
         id: conversationId,
-        title: titleFrom(text),
+        title: titleFrom(typed),
         model,
         workspace,
         ...(selectedWorkspace ? { workspaceCreatedAt: selectedWorkspace.createdAt } : {}),
@@ -834,7 +859,7 @@ function ChatView({
           c.id === id
             ? {
                 ...c,
-                title: fromIndex === 0 ? titleFrom(text) : c.title,
+                title: fromIndex === 0 ? titleFrom(typed) : c.title,
                 messages: [...prior, userMessage, ...answers],
                 updatedAt: now,
               }
@@ -842,10 +867,7 @@ function ChatView({
         ),
       );
     }
-    if (fromIndex === undefined) {
-      setInput("");
-      setAttachments([]);
-    }
+    onSent?.();
     setEditing(null);
     stickToBottom.current = true;
 
@@ -857,13 +879,33 @@ function ChatView({
         request: {
           model: effectiveModel,
           // Compared models each follow their own thread.
-          messages: [...historyOf(prior, answer.llmModel), { role: "user", content: text }],
+          messages: [...historyOf(prior, answer.llmModel), { role: "user", content: promptOf(userMessage) }],
           workspace: selectedWorkspace?.workspaceId,
           llmModel: answer.llmModel && answer.llmModel !== own ? answer.llmModel : undefined,
           attachments: files.map((f) => f.fileId),
         },
       })),
     );
+  };
+
+  /** Send what the message box holds. */
+  const send = () =>
+    void submit(input, {
+      files: attached,
+      quotes,
+      onSent: () => {
+        setInput("");
+        setAttachments([]);
+        setQuotes([]);
+      },
+    });
+
+  /** Ask about one passage now: what the message box holds stays there. */
+  const askAbout = (quote: ChatQuote, onSent: () => void) => void submit("", { quotes: [quote], onSent });
+
+  const pinQuote = (quote: Omit<PinnedQuote, "id">) => {
+    setQuotes((prev) => [...prev, { ...quote, id: newId() }]);
+    window.setTimeout(() => inputRef.current?.focus(), 0);
   };
 
   const stop = () => {
@@ -916,7 +958,7 @@ function ChatView({
         attached: files,
         request: {
           model: answer.model ?? model,
-          messages: [...historyOf(messages.slice(0, questionIndex), answer.llmModel), { role: "user", content: question.content }],
+          messages: [...historyOf(messages.slice(0, questionIndex), answer.llmModel), { role: "user", content: promptOf(question) }],
           workspace: selectedWorkspace?.workspaceId,
           llmModel: answer.llmModel,
           attachments: files.map((f) => f.fileId),
@@ -946,7 +988,10 @@ function ChatView({
 
   /** Open a chat; picked with the keyboard from out of the chat's reach, focus goes on to its message box. */
   const openConversation = (id: string, compose: boolean) => {
-    if (id !== activeId) setAttachments([]);
+    if (id !== activeId) {
+      setAttachments([]);
+      setQuotes([]);
+    }
     setActiveId(id);
     showChat(compose);
   };
@@ -992,7 +1037,7 @@ function ChatView({
       visible={visible}
       value={input}
       onChange={setInput}
-      onSubmit={() => void submit(input)}
+      onSubmit={send}
       onStop={stop}
       streaming={streaming && !elsewhere}
       disabled={!model}
@@ -1003,6 +1048,9 @@ function ChatView({
       onLlmModelChange={chooseLlmModel}
       compareModel={compareLlmModel}
       onCompareModelChange={setCompareLlmModel}
+      quotes={quotes}
+      onQuotesChange={setQuotes}
+      onQuoteSend={(quote) => askAbout(quote, () => setQuotes((prev) => prev.filter((q) => q.id !== quote.id)))}
       attachments={attached}
       onAttachmentsChange={setAttachments}
       attachPartitions={searchable}
@@ -1129,7 +1177,12 @@ function ChatView({
                         onEditChange={(text) => setEditing({ messageId: turn.message.id, text })}
                         onEditCancel={() => setEditing(null)}
                         onEditSubmit={() =>
-                          editing && void submit(editing.text, turn.index, turn.message.attachments ?? [])
+                          editing &&
+                          void submit(editing.text, {
+                            fromIndex: turn.index,
+                            files: turn.message.attachments,
+                            quotes: turn.message.quotes,
+                          })
                         }
                       />
                     ) : (
@@ -1160,6 +1213,9 @@ function ChatView({
                   )}
                 </div>
               </div>
+              {visible && (
+                <QuoteSelection key={activeId} canSend={!streaming && !!model} onSend={askAbout} onPin={pinQuote} />
+              )}
               {!atBottom && (
                 <button
                   type="button"
@@ -1322,6 +1378,9 @@ function Composer({
   onLlmModelChange,
   compareModel,
   onCompareModelChange,
+  quotes,
+  onQuotesChange,
+  onQuoteSend,
   attachments,
   onAttachmentsChange,
   attachPartitions,
@@ -1345,6 +1404,10 @@ function Composer({
   onLlmModelChange: (model: string) => void;
   compareModel: string | null;
   onCompareModelChange: (model: string | null) => void;
+  /** Passages of the answers this message asks about. */
+  quotes: PinnedQuote[];
+  onQuotesChange: (quotes: PinnedQuote[]) => void;
+  onQuoteSend: (quote: PinnedQuote) => void;
   attachments: ChatAttachment[];
   onAttachmentsChange: (attachments: ChatAttachment[]) => void;
   attachPartitions: string[];
@@ -1403,12 +1466,21 @@ function Composer({
     else if (!busyElsewhere) onSubmit();
   };
 
+  const asks = !!value.trim() || quotes.some((q) => q.question.trim());
+
   return (
     <form
       ref={setForm}
       onSubmit={handleSubmit}
       className="rounded-3xl border bg-card shadow-[0_2px_16px_-6px_rgba(15,23,42,0.12)] transition-[border-color,box-shadow] focus-within:border-foreground/20 focus-within:shadow-[0_4px_20px_-6px_rgba(15,23,42,0.18)]"
     >
+      <QuoteChips
+        quotes={quotes}
+        canSend={!streaming && !busyElsewhere && !disabled}
+        onChange={onQuotesChange}
+        onSend={onQuoteSend}
+        className="px-4 pt-3"
+      />
       <AttachmentChips
         attachments={attachments}
         onRemove={(file) => onAttachmentsChange(attachments.filter((a) => a !== file))}
@@ -1514,7 +1586,7 @@ function Composer({
           <button
             type="submit"
             aria-label="Send"
-            disabled={!value.trim() || disabled || busyElsewhere}
+            disabled={!asks || disabled || busyElsewhere}
             className="flex h-9 w-9 items-center justify-center rounded-full bg-primary text-primary-foreground transition hover:bg-brand-600 disabled:bg-muted disabled:text-muted-foreground"
           >
             <ArrowUp className="h-[18px] w-[18px]" />
@@ -1580,6 +1652,11 @@ function UserMessage({
     return (
       <div className="flex justify-end">
         <div className="w-full max-w-[85%] rounded-3xl bg-muted p-3">
+          {message.quotes && (
+            <div className="px-2 pb-1 pt-1 text-sm">
+              <QuotedPassages quotes={message.quotes} />
+            </div>
+          )}
           <textarea
             value={editing}
             onChange={(e) => onEditChange(e.target.value)}
@@ -1600,7 +1677,7 @@ function UserMessage({
             <Button variant="ghost" size="sm" className="rounded-full" onClick={onEditCancel}>
               Cancel
             </Button>
-            <Button size="sm" className="rounded-full" onClick={onEditSubmit} disabled={!editing.trim()}>
+            <Button size="sm" className="rounded-full" onClick={onEditSubmit} disabled={!askedText({ content: editing.trim(), quotes: message.quotes })}>
               Send
             </Button>
           </div>
@@ -1612,6 +1689,7 @@ function UserMessage({
   return (
     <div className="group flex flex-col items-end gap-1">
       <div className="max-w-[85%] whitespace-pre-wrap break-words rounded-3xl rounded-br-lg bg-muted px-4 py-2.5 text-sm leading-6">
+        {message.quotes && <QuotedPassages quotes={message.quotes} />}
         {message.content}
       </div>
       <AttachmentChips attachments={message.attachments ?? []} className="max-w-[85%] justify-end" />
@@ -1621,7 +1699,7 @@ function UserMessage({
             <Pencil className="h-3.5 w-3.5" />
           </ActionButton>
         )}
-        <ActionButton label={copied ? "Copied" : "Copy"} onClick={() => void copy(message.content)}>
+        <ActionButton label={copied ? "Copied" : "Copy"} onClick={() => void copy(promptOf(message))}>
           {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
         </ActionButton>
       </div>
@@ -1701,7 +1779,9 @@ function AssistantMessage({
           (message.status === "streaming" ? (
             <StreamingMarkdown>{message.content}</StreamingMarkdown>
           ) : (
-            <Markdown>{message.content}</Markdown>
+            <div {...{ [ANSWER_ATTRIBUTE]: message.id }}>
+              <Markdown>{message.content}</Markdown>
+            </div>
           ))}
         {message.status === "streaming" && message.content && (
           <span className="mt-1 inline-block h-3 w-3 animate-pulse rounded-full bg-foreground/70 align-middle" aria-hidden />

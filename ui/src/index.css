@@ -163,3 +163,12 @@
     font-family: "Inter", ui-sans-serif, system-ui, sans-serif;
   }
 }
+
+/* Chat: a passage being asked about, and those waiting in the message box. */
+::highlight(chat-quote-selection) {
+  background-color: Highlight;
+  color: HighlightText;
+}
+::highlight(chat-quote-pinned) {
+  background-color: color-mix(in oklab, #f59e0b 30%, transparent);
+}
