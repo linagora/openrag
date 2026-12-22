@@ -28,6 +28,7 @@ import pathlib
 import re
 import time
 import urllib.request
+from unittest.mock import patch
 
 import pytest
 
@@ -42,9 +43,78 @@ _PREFIX = "ray_openrag_"
 _FORBIDDEN_LABELS = ("partition", "user_id", "file_id", "task_id", "request_id", "filename")
 
 
-def _scrape(address: str, port: int) -> str:
-    with urllib.request.urlopen(f"http://{address}:{port}/metrics", timeout=10) as response:
+_EXPECTED_SERIES = [
+    ("ingest_documents_total", 'status="completed"'),
+    ("ingest_documents_total", 'status="failed"'),
+    ("ingest_stage_duration_seconds_count", 'stage="parse"'),
+    ("ingest_stage_duration_seconds_count", 'stage="embed"'),
+    ("ingest_queue_wait_seconds_count", ""),
+    ("ingest_last_parse_completion_timestamp_seconds", 'pool="marker"'),
+    ("inference_requests_total", 'operation="embed"'),
+    ("llm_tokens_total", 'kind="prompt"'),
+    # The regression guard. This metric was previously a prometheus_client
+    # Gauge set from inside workers, so it could never produce a sample.
+    ("circuit_breaker_state", 'name="embedder"'),
+]
+
+
+_ZERO_SERIES = [
+    ("ingest_documents_total", ('status="cancelled"',)),
+    ("inference_requests_total", ('provider="zero-start"', 'operation="rerank"', 'outcome="timeout"')),
+]
+
+
+def _scrape(address: str, port: int, timeout: float) -> str:
+    with urllib.request.urlopen(f"http://{address}:{port}/metrics", timeout=timeout) as response:
         return response.read().decode()
+
+
+def _wait_for_metrics(address: str, port: int) -> str:
+    """Ray may export the series in batches. All tests share one scrape."""
+    expected = [(metric, (label,) if label else ()) for metric, label in _EXPECTED_SERIES]
+    expected.extend(_ZERO_SERIES)
+    deadline = time.monotonic() + 90
+    missing = expected
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            body = _scrape(address, port, min(10, remaining))
+        except TimeoutError:
+            continue
+        samples = [line for line in body.splitlines() if line.startswith(_PREFIX)]
+        missing = [
+            (metric, labels)
+            for metric, labels in expected
+            if not any(
+                line.startswith(f"{_PREFIX}{metric}") and all(label in line for label in labels) for line in samples
+            )
+        ]
+        if not missing:
+            return body
+        time.sleep(max(0, min(3, deadline - time.monotonic())))
+    pytest.fail(f"Missing Ray metric series after 90s: {missing}")
+
+
+def test_wait_for_metrics_requires_a_complete_scrape():
+    late = 'ray_openrag_circuit_breaker_state{name="embedder"} 1'
+    other = "\n".join(
+        f"{_PREFIX}{metric}{{{label}}} 0" for metric, label in _EXPECTED_SERIES if metric != "circuit_breaker_state"
+    )
+    other += "\n" + "\n".join(f"{_PREFIX}{metric}{{{','.join(labels)}}} 0" for metric, labels in _ZERO_SERIES)
+    complete = f"{other}\n{late}"
+    with patch(f"{__name__}._scrape", side_effect=[other, late, complete]), patch.object(time, "sleep"):
+        assert _wait_for_metrics("localhost", 0) == complete
+
+
+def test_wait_for_metrics_reports_missing_series_at_deadline():
+    with (
+        patch(f"{__name__}._scrape", return_value="ray_openrag_unrelated 1") as scrape,
+        patch.object(time, "monotonic", side_effect=[0, 89, 89, 90]),
+        patch.object(time, "sleep") as sleep,
+        pytest.raises(pytest.fail.Exception, match="circuit_breaker_state"),
+    ):
+        _wait_for_metrics("localhost", 0)
+    scrape.assert_called_once_with("localhost", 0, 1)
+    sleep.assert_called_once_with(1)
 
 
 @pytest.fixture(scope="module")
@@ -119,35 +189,12 @@ def exported_metrics() -> str:
         node = next(n for n in ray.nodes() if n.get("Alive"))
         address, port = node["NodeManagerAddress"], node["MetricsExportPort"]
 
-        deadline = time.time() + 90
-        body = ""
-        while time.time() < deadline:
-            time.sleep(3)
-            body = _scrape(address, port)
-            if _PREFIX in body:
-                break
-        assert _PREFIX in body, "no openrag metric reached Ray's metrics endpoint within 90s"
-        return body
+        return _wait_for_metrics(address, port)
     finally:
         ray.shutdown()
 
 
-@pytest.mark.parametrize(
-    ("metric", "label"),
-    [
-        ("ingest_documents_total", 'status="completed"'),
-        ("ingest_documents_total", 'status="failed"'),
-        ("ingest_stage_duration_seconds_count", 'stage="parse"'),
-        ("ingest_stage_duration_seconds_count", 'stage="embed"'),
-        ("ingest_queue_wait_seconds_count", ""),
-        ("ingest_last_parse_completion_timestamp_seconds", 'pool="marker"'),
-        ("inference_requests_total", 'operation="embed"'),
-        ("llm_tokens_total", 'kind="prompt"'),
-        # The regression guard. This metric was previously a prometheus_client
-        # Gauge set from inside workers, so it could never produce a sample.
-        ("circuit_breaker_state", 'name="embedder"'),
-    ],
-)
+@pytest.mark.parametrize(("metric", "label"), _EXPECTED_SERIES)
 def test_metric_reaches_the_export_endpoint(exported_metrics: str, metric: str, label: str) -> None:
     matching = [line for line in exported_metrics.splitlines() if line.startswith(f"{_PREFIX}{metric}")]
     assert matching, f"{_PREFIX}{metric} is absent from the exposition"
@@ -155,13 +202,7 @@ def test_metric_reaches_the_export_endpoint(exported_metrics: str, metric: str, 
         assert any(label in line for line in matching), f"{_PREFIX}{metric} has no sample with {label}"
 
 
-@pytest.mark.parametrize(
-    ("metric", "labels"),
-    [
-        ("ingest_documents_total", ('status="cancelled"',)),
-        ("inference_requests_total", ('provider="zero-start"', 'operation="rerank"', 'outcome="timeout"')),
-    ],
-)
+@pytest.mark.parametrize(("metric", "labels"), _ZERO_SERIES)
 def test_counters_are_exported_at_zero_before_their_first_event(
     exported_metrics: str, metric: str, labels: tuple[str, ...]
 ) -> None:
