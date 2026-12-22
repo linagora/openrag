@@ -28,9 +28,9 @@ def create_indexing_runtime(container: ServiceContainer) -> IndexingRuntime:
       container's limits;
     - PDFs convert on this process's local engine (``pdf_engines="local"``),
       Marker and Docling alike, in child processes it can stop. Audio needs a
-      speech-to-text endpoint (``OpenAIAudioLoader``): the local Whisper
-      loader and its language detection still run on Ray, until they are
-      moved off it.
+      speech-to-text endpoint (``OpenAIAudioLoader``): startup refuses the
+      local Whisper loader, which runs on Ray, and the Whisper language
+      detector is left out.
     """
     from services.workers.indexer_pool import IndexingRuntime
 
