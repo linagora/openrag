@@ -1781,6 +1781,28 @@ async def test_queue_lane_stats_count_every_queued_job_and_age_only_the_claimabl
     assert 99 <= stats["cpu"].oldest_waiting_seconds < 130
 
 
+async def test_queue_lane_stats_count_a_job_of_a_deleted_partition_but_do_not_age_it(postgres_store, submission):
+    """CodeRabbit on #1680: the claim skips a job whose partition was deleted or recreated, until the sweeper
+    cancels it; the age must not report it as a job waiting for a worker. The depth still counts it."""
+    repo = postgres_store.job_repo
+    orphan, waiting = [await _enqueue(postgres_store, submission, i) for i in (1, 2)]
+    # Its partition deleted and created again under the same name: the job keeps the old partition's id.
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET partition_id = -1, available_at = clock_timestamp() - interval '2000 seconds' WHERE id = $1",
+        orphan.id,
+    )
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET available_at = clock_timestamp() - interval '100 seconds' WHERE id = $1", waiting.id
+    )
+
+    stats = await repo.queue_lane_stats()
+
+    assert stats["cpu"].queued == 2
+    assert 99 <= stats["cpu"].oldest_waiting_seconds < 130
+    # The claim agrees: it takes the waiting job and leaves the orphan.
+    assert [job.id for job in await _claim(postgres_store, limit=2)] == [waiting.id]
+
+
 async def test_queue_lane_stats_have_no_age_when_nothing_is_claimable(postgres_store, submission):
     repo = postgres_store.job_repo
     delayed = await _enqueue(postgres_store, submission)
