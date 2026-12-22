@@ -687,8 +687,13 @@ serves:
    `helm show values oci://ghcr.io/linagora/openrag-stack --version "$CHART_VERSION"`),
    and keep it there for its later upgrades: the previous chart runs the
    sub-chart's `latest`, which follows the newest PostgreSQL, majors included,
-   and an image of another major than the data directory's does not start. Then
-   start the previous release's MCP server, if you run one.
+   and an image of another major than the data directory's does not start. If those
+   values take the image from a registry or repository of your own
+   (`postgresql.image.registry`, `postgresql.image.repository` or
+   `global.imageRegistry`), first check that it serves that digest, or the
+   PostgreSQL pod cannot pull its image; if it does not, copy the image there with
+   its digest unchanged (`skopeo copy --all`). Then start the previous release's
+   MCP server, if you run one.
 
 This keeps the previous release from misreading this release's sessions, but its
 own problem comes back: when the API and PostgreSQL are in different time zones,
