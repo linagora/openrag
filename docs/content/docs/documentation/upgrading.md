@@ -680,9 +680,10 @@ serves:
    release with no replica. When it does go back to the previous release, with
    `ray.enabled: true` it starts that release's pods while the Ray pods still run
    this release's template, since nothing recreates them. Unless your
-   values set `postgresql.image`, add this release's image digest to the values
-   file you deploy the previous release with, as `postgresql.image.digest` (its
-   value in
+   values already set `postgresql.image.digest`, or a `postgresql.image.tag` other
+   than `latest` (a `registry` or `repository` alone pins nothing), add this
+   release's image digest to the values file you deploy the previous release with,
+   as `postgresql.image.digest` (its value in
    `helm show values oci://ghcr.io/linagora/openrag-stack --version "$CHART_VERSION"`),
    and keep it there for its later upgrades: the previous chart runs the
    sub-chart's `latest`, which follows the newest PostgreSQL, majors included,

@@ -113,7 +113,7 @@ ANCHOR=$(printf '%s' "$VER" | tr -d .)
 pages=$(git grep -lw -e UNRELEASED -e openrag-unreleased -- docs/content)
 [ $? -le 1 ] || { echo "cannot search docs/content — aborting"; exit 1; }
 for page in $pages; do
-  sed -e "s/UNRELEASED/$VER/g" -e "s/#openrag-unreleased-/#openrag-$ANCHOR-/g" "$page" > "$page.new" \
+  sed -e "s/UNRELEASED/$VER/g" -e "s/openrag-unreleased/openrag-$ANCHOR/g" "$page" > "$page.new" \
     && mv "$page.new" "$page" \
     || { echo "could not rewrite $page — aborting"; exit 1; }
 done
