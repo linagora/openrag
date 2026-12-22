@@ -56,8 +56,9 @@ from core.utils.exceptions import AuthError, ConflictError, FileFenceLostError, 
 from core.utils.failure_kind import CANCELLED as CANCELLED_CODE
 from core.utils.failure_kind import DELETED as DELETED_CODE
 from core.utils.failure_kind import POISON, UNEXPECTED, Failure, failure_for_code
+from core.utils.logging import get_logger
 from cryptography.fernet import InvalidToken
-from services.persistence.errors import translates_postgres_errors
+from services.persistence.errors import session_closed, translates_postgres_errors
 from services.persistence.file_fence_repo import PgFileFenceRepository
 from services.persistence.queue_callback import queue_callback_cipher
 from services.persistence.queue_cancel import (
@@ -68,6 +69,8 @@ from services.persistence.queue_cancel import (
 )
 from services.persistence.queue_locks import enqueue_session_lock, lock_enqueue_on
 from services.persistence.user_repo import PgUserRepository, SlotReleaseBusyError
+
+logger = get_logger()
 
 _COLUMNS = (
     "id, partition, file_id, filename, user_id, status, error, error_reason, degraded_stages, stage_tracking_version, "
@@ -1942,12 +1945,25 @@ class PgJobRepository(JobRepository):
                     raise FileFenceLostError(file_id, partition)
                 yield
             finally:
-                if not conn.is_closed():
-                    await conn.execute(
-                        "SELECT pg_advisory_unlock_shared(hashtext($1), hashtext($2))",
-                        f"openrag.queue.vector-write:{partition}",
-                        file_id,
-                    )
+                # The write has ended, and its outcome is the caller's: failing
+                # here would have the worker remove vectors Milvus acknowledged,
+                # or hide why the write failed. The catalog commit checks the
+                # attempt again. Released here rather than by ``acquire``'s exit
+                # (then a no-op), whose session reset can fail too.
+                try:
+                    if not session_closed(conn):
+                        await conn.execute(
+                            "SELECT pg_advisory_unlock_shared(hashtext($1), hashtext($2))",
+                            f"openrag.queue.vector-write:{partition}",
+                            file_id,
+                        )
+                    await pool.release(conn)
+                except Exception as exc:  # noqa: BLE001 - ending the session frees the lock
+                    logger.bind(
+                        task_id=job_id, partition=partition, file_id=file_id, error=str(exc) or type(exc).__name__
+                    ).warning("Could not release a vector write lock: closing its connection")
+                    if not session_closed(conn):
+                        conn.terminate()
 
     async def has_running_file_job(self, partition: str, file_id: str) -> bool:
         """Probe after taking the delete fence, which prevents new writes."""

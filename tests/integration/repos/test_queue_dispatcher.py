@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import asyncpg
 import pytest
 import pytest_asyncio
 from core.models.catalog import FileFenceKind
@@ -379,6 +380,60 @@ async def test_a_vector_write_is_refused_when_any_one_condition_of_the_live_atte
     with pytest.raises(FileFenceLostError):
         async with repo.vector_write_guard(**guard):
             pytest.fail("A write of an attempt that is not the live one must not start.")
+
+
+def _fail_when_running(monkeypatch, fragment):
+    """Make asyncpg time out on the statement holding ``fragment``, the session left open."""
+    real = asyncpg.Connection.execute
+
+    async def execute(self, query, *args, **kwargs):
+        if fragment in query:
+            raise TimeoutError
+        return await real(self, query, *args, **kwargs)
+
+    monkeypatch.setattr(asyncpg.Connection, "execute", execute)
+
+
+async def _drop_the_guards_session(pool):
+    """End the server session holding the vector write lock, as a Postgres restart would."""
+    await pool.execute(
+        "SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND mode = 'ShareLock'"
+    )
+    await asyncio.sleep(0.2)
+
+
+@pytest.mark.parametrize("failure", ["unlock", "pool-reset", "session-dropped"])
+async def test_a_finished_vector_write_survives_a_lock_that_cannot_be_released(
+    queue, postgres_store, monkeypatch, failure
+):
+    """Milvus has acknowledged the write: failing the attempt there would remove its vectors."""
+    repo, _, guard = await _claimed_guard(queue, postgres_store)
+
+    async with repo.vector_write_guard(**guard):
+        assert await repo.has_running_file_job(PARTITION, "file")
+        if failure == "session-dropped":
+            await _drop_the_guards_session(postgres_store.pool)
+        else:
+            _fail_when_running(monkeypatch, "unlock_shared" if failure == "unlock" else "unlock_all")
+    monkeypatch.undo()
+
+    # The lock went with its session, so a delete doesn't wait for this write.
+    await repo.give_back_job(job_id=guard["job_id"], attempt=guard["attempt"], owner="worker")
+    async with asyncio.timeout(3):
+        while await repo.has_running_file_job(PARTITION, "file"):
+            await asyncio.sleep(0.01)
+
+
+async def test_a_failed_vector_write_keeps_its_own_error_when_the_lock_cannot_be_released(
+    queue, postgres_store, monkeypatch
+):
+    """The write's error decides the retry, not the unlock's."""
+    repo, _, guard = await _claimed_guard(queue, postgres_store)
+
+    with pytest.raises(ValueError, match="the write failed"):
+        async with repo.vector_write_guard(**guard):
+            _fail_when_running(monkeypatch, "unlock_shared")
+            raise ValueError("the write failed")
 
 
 @pytest.mark.parametrize("kind", [FileFenceKind.DELETE, FileFenceKind.METADATA])
