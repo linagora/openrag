@@ -14,6 +14,10 @@ on:
   push:
     branches: [main, develop]
   pull_request:
+  # A pull request in the merge queue, tested on top of develop and those ahead
+  # of it. Without this the required checks never report there and the queue
+  # drops it. It runs every job, as a push does.
+  merge_group:
 
 permissions:
   contents: read
