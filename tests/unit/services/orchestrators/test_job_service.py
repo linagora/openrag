@@ -1944,6 +1944,32 @@ async def test_active_task_counts_reconcile_like_get_queue_info():
     assert counts == (await service.get_queue_info())["tasks"]["active_statuses"]
 
 
+@pytest.mark.asyncio
+async def test_queue_lane_stats_fill_every_lane_and_zero_the_empty_ones():
+    from core.models.catalog import QUEUE_LANES
+    from core.ports.job_repo import QueueLaneStats
+
+    class _Repo(FakeJobRepo):
+        async def queue_lane_stats(self):
+            return {"cpu": QueueLaneStats(queued=4, oldest_waiting_seconds=12.0)}
+
+    stats = await JobService(FakeTSM(), job_repo=_Repo([])).get_queue_lane_stats()
+
+    assert set(stats) == set(QUEUE_LANES)
+    assert stats["cpu"] == QueueLaneStats(queued=4, oldest_waiting_seconds=12.0)
+    assert stats["gpu-marker"] == QueueLaneStats(queued=0, oldest_waiting_seconds=None)
+
+
+@pytest.mark.asyncio
+async def test_queue_lane_stats_without_a_job_repo_are_every_lane_empty():
+    from core.models.catalog import QUEUE_LANES
+
+    stats = await JobService(FakeTSM(), job_repo=None).get_queue_lane_stats()
+
+    assert set(stats) == set(QUEUE_LANES)
+    assert all(lane.queued == 0 and lane.oldest_waiting_seconds is None for lane in stats.values())
+
+
 class _RowWrittenBetweenReads(FakeJobRepo):
     """Task ``x`` is committed after the status read and before the ID read.
 
