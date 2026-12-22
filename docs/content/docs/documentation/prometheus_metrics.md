@@ -26,7 +26,7 @@ Everything below applies to both.
 | `openrag_circuit_breaker_state` | gauge | `name` | Inference circuit breaker, as seen by the API process: 0 closed, 1 open, 2 half-open, -1 unknown. |
 | `openrag_ingest_tasks` | gauge | `state` | Indexing tasks in flight (`QUEUED`, `SERIALIZING`), sampled at scrape time. The same cluster-wide number on every replica: aggregate with `max`, not `sum`. |
 | `openrag_jobs_queued` | gauge | `lane` | Indexing jobs waiting in the queue, per lane, sampled at scrape time. Aggregate with `max`, not `sum`. |
-| `openrag_jobs_oldest_queued_seconds` | gauge | `lane` | How long the longest-waiting claimable job of a lane has waited for a worker; `0` when none. Aggregate with `max`. |
+| `openrag_jobs_oldest_queued_seconds` | gauge | `lane` | Age, from its `available_at`, of the oldest job of a lane a worker could claim now; `0` when none. A replace released from a fence counts its fenced wait too. Aggregate with `max`. |
 | `openrag_inference_requests_total` | counter | `provider`, `operation`, `outcome` | Calls to inference endpoints made by the API process. |
 | `openrag_inference_duration_seconds` | histogram | `provider`, `operation` | Latency of those calls. |
 | `openrag_llm_tokens_total` | counter | `operation`, `kind` | Tokens reported by the LLM for those calls. |
