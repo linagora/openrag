@@ -108,29 +108,22 @@ class JobService:
         return await self._call(lambda: self._tsm.get_all_states.remote(), "get_all_states")
 
     async def _task_status_counts(self, all_states: dict[str, str | None]) -> Counter[str]:
-        """Per-state task totals: durable counts first, reconciled with the live actor.
+        """Per-state task totals: the live tasks, plus the durable rows of all the others.
 
-        Falls back to the actor alone only when the durable counts are
-        unavailable. The in-flight states are counted by ``_active_task_counts``
-        instead: adjusting a count taken at one moment with rows read at another
-        can subtract a row the count never included.
+        The live tasks are left out of the durable count and each is resolved to
+        one state here. The two reads see the table at different moments, so a
+        row that settled between them would otherwise be missed or counted twice.
+        Falls back to the actor alone only when the durable rows cannot be read.
         """
-        status_counts = await self._durable_status_counts()
-        if not status_counts:
+        status_counts = await self._durable_status_counts(exclude_ids=list(all_states))
+        if status_counts is None:
             return Counter(all_states.values())
 
         durable_actor_states = await self._durable_task_states_for_ids(all_states)
         if durable_actor_states is None:
             return Counter(all_states.values())
         for task_id, actor_state in all_states.items():
-            durable_state = durable_actor_states.get(task_id)
-            if durable_state is None:
-                status_counts[actor_state] += 1
-                continue
-            effective_state = reconcile_task_state(actor_state, durable_state)
-            if effective_state != durable_state:
-                status_counts[durable_state] -= 1
-                status_counts[effective_state] += 1
+            status_counts[reconcile_task_state(actor_state, durable_actor_states.get(task_id))] += 1
         return status_counts
 
     async def _active_task_counts(self, all_states: dict[str, str | None]) -> dict[str, int]:
@@ -899,11 +892,11 @@ class JobService:
             return None
         return {job.id: job.status.value for job in jobs}
 
-    async def _durable_status_counts(self) -> Counter[str] | None:
+    async def _durable_status_counts(self, *, exclude_ids: list[str]) -> Counter[str] | None:
         if self._job_repo is None:
             return None
         try:
-            counts = await self._job_repo.count_jobs()
+            counts = await self._job_repo.count_jobs(exclude_ids=exclude_ids)
         except Exception as exc:
             logger.warning("Failed to count durable jobs", error=str(exc))
             return None
