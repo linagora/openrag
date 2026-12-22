@@ -95,13 +95,17 @@ def ensure_png_compatible_mode(image: Any) -> Any:
     return image
 
 
-def pil_to_png_bytes(image: Any) -> bytes:
-    """Encode a PIL Image as PNG bytes. ``bytes`` input is passed through."""
+def pil_to_png_bytes(image: Any, *, compress_level: int = 6) -> bytes:
+    """Encode a PIL Image as PNG bytes. ``bytes`` input is passed through.
+
+    *compress_level* is zlib's, 0–9; 6 is Pillow's default. Every level is
+    lossless: a lower one is faster and gives a larger file.
+    """
     if isinstance(image, bytes):
         return image
     image = ensure_png_compatible_mode(image)
     buf = BytesIO()
-    image.save(buf, format="PNG")
+    image.save(buf, format="PNG", compress_level=compress_level)
     return buf.getvalue()
 
 

@@ -38,10 +38,21 @@ def strip_internal_metadata(row: dict) -> dict:
     return {key: value for key, value in row.items() if not is_internal_metadata_key(key)}
 
 
+# Where the upload store keeps a file: the server's to act on, never shown to a
+# client, which gets the file through ``/static`` (a source's ``file_url``).
+STORE_METADATA_KEYS: frozenset[str] = frozenset({"object_key"})
+
+
+def without_store_keys(metadata: dict) -> dict:
+    """``metadata`` as a client sees it: without :data:`STORE_METADATA_KEYS`."""
+    return {key: value for key, value in metadata.items() if key not in STORE_METADATA_KEYS}
+
+
 # Catalog/store-managed fields a caller must never be able to spoof through the
-# free-form metadata dict on a write path. ``source`` is the load-bearing one:
-# it is the filesystem path served by ``GET /static/{extract_id}``, so letting a
-# caller set it turns a metadata write into a cross-tenant file read (#713).
+# free-form metadata dict on a write path. ``object_key`` and ``source`` are the
+# load-bearing ones: they name the upload ``GET /static/{extract_id}`` serves and
+# the cleaner deletes, so letting a caller set either turns a metadata write
+# into a cross-tenant file read (#713) or delete.
 #
 # ``content_sha256`` is the server-computed dedup hash: a caller-set value would
 # corrupt dedup (spoofed ``DOCUMENT_CONTENT_EXISTS``), so it is protected here and
@@ -60,6 +71,7 @@ PROTECTED_METADATA_KEYS: frozenset[str] = frozenset(
     {
         "file_id",
         "source",
+        "object_key",
         "created_by",
         "file_size",
         "file_count",
@@ -98,8 +110,38 @@ def strip_protected_metadata(metadata: dict | None) -> tuple[dict, list[str]]:
 # ``_build_metadata`` — enforced by
 # ``test_build_metadata_only_adds_keys_in_upload_metadata_server_keys``.
 UPLOAD_METADATA_SERVER_KEYS: frozenset[str] = frozenset(
-    {"source", "filename", "original_filename", "file_size", "file_id", "content_sha256"}
+    {"source", "object_key", "filename", "original_filename", "file_size", "file_id", "content_sha256"}
 )
+
+
+# Stored keys a replace does not carry over to the new version. They describe
+# the previous bytes: the server's upload keys, ``mimetype`` (which picks the
+# parser), ``language`` (which skips the new text's detection, so a French
+# file replaced by an English one would get French contexts and topic tags)
+# and ``source_url`` (where the MCP ``index_url`` tool fetched them). Or they
+# come from a catalog column (``partition``). The new version sets them again,
+# or goes without.
+NOT_KEPT_ON_REPLACE_KEYS: frozenset[str] = UPLOAD_METADATA_SERVER_KEYS | {
+    "mimetype",
+    "language",
+    "source_url",
+    "partition",
+}
+
+
+def metadata_kept_on_replace(stored: dict | None) -> dict:
+    """What a replace keeps of the previous version's stored metadata.
+
+    The keys a caller gave the file (``created_at``, ``title``,
+    ``relationship_id``, any custom key), as stored: without internal and
+    protected keys, nor those in :data:`NOT_KEPT_ON_REPLACE_KEYS`.
+    """
+    kept = {
+        key: value
+        for key, value in strip_internal_metadata(stored or {}).items()
+        if key not in NOT_KEPT_ON_REPLACE_KEYS
+    }
+    return strip_protected_metadata(kept)[0]
 
 
 # Retrieval scores are *request-scoped*: they say how one query ranked a chunk,

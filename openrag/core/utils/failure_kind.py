@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from core.utils.exceptions import (
+    ChunkTimeoutError,
     DocumentNotFoundError,
     EmbeddingConnectionError,
     EmbeddingTimeoutError,
@@ -25,13 +26,17 @@ from core.utils.exceptions import (
     InferenceConnectionError,
     InferenceTimeoutError,
     NoIndexableContentError,
+    ObjectNotFoundError,
     OpenRAGError,
     ParseTimeoutError,
     PartitionNotFoundError,
+    PostgresError,
+    PostgresUnavailableError,
     QuotaExceededError,
     ServiceUnavailableError,
     ValidationError,
     VDBConnectionError,
+    VDBDeleteUnavailableError,
     VDBUnavailableError,
     WorkerUnavailableError,
 )
@@ -41,8 +46,12 @@ from core.utils.exceptions import (
 RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
 
 #: ``dependency``: a service the job needs is down or refusing work.
-#: ``retryable``: transient, but not a known outage. ``fatal``: the rest.
-FailureKind = Literal["dependency", "retryable", "fatal"]
+#: ``retryable``: transient, but not a known outage. ``contended``: a
+#: whole-file deadline, which counts the time the file waited for slots: the
+#: load may be the cause, not the file (P6); the queue runs it again alone once,
+#: and the Ray path, which never runs a file alone, reports it like ``fatal``.
+#: ``fatal``: the rest.
+FailureKind = Literal["dependency", "retryable", "contended", "fatal"]
 
 # Public API: the callback carries these. The list only grows; a code is never
 # renamed or reused (IDX_03B_SPEC, "Error codes and the callback").
@@ -54,6 +63,16 @@ VALIDATION = "validation"
 QUOTA_EXCEEDED = "quota_exceeded"
 NOT_FOUND = "not_found"
 UNEXPECTED = "unexpected"
+# A transient failure that is not a known outage (``retryable``): a Postgres
+# transaction rolled back for a conflict (the adapter audit, #1574).
+TRANSIENT = "transient"
+# Set by the queue itself, never by an exception (IDX_03B_SPEC section 6):
+# ``poison`` when charged failures reach ``max_attempts``; the cancel codes stay
+# on the row (a cancelled job sends no callback).
+POISON = "poison"
+CANCELLED = "cancelled"
+SUPERSEDED = "superseded"
+DELETED = "deleted"
 
 _DEPENDENCY_ERRORS: tuple[type[BaseException], ...] = (
     ServiceUnavailableError,  # CircuitBreakerOpenError included
@@ -63,11 +82,13 @@ _DEPENDENCY_ERRORS: tuple[type[BaseException], ...] = (
     EmbeddingTimeoutError,
     VDBConnectionError,
     VDBUnavailableError,
+    VDBDeleteUnavailableError,
+    PostgresUnavailableError,
 )
 
 # An OSError on a socket that says the other end could not be reached. Only
 # these numbers: a FileNotFoundError is an OSError too, and is the file's fault.
-_NETWORK_ERRNOS = frozenset(
+NETWORK_ERRNOS = frozenset(
     {
         errno.ECONNREFUSED,
         errno.ECONNRESET,
@@ -113,25 +134,53 @@ def classify_failure(exc: BaseException) -> Failure:
     go differently.
     """
     chain = _cause_chain(exc)
-    for error in chain:
+    for index, error in enumerate(chain):
         failure = _classify_one(error)
-        if failure is not None:
-            return failure
+        if failure is None:
+            continue
+        if failure.error_code == TRANSIENT and any(_is_network_error(cause) for cause in chain[index + 1 :]):
+            # A Postgres error over a lost connection is an outage, whatever
+            # wrapped it: the driver's cause decides.
+            return _DEPENDENCY
+        return failure
     return _UNEXPECTED
+
+
+# Codes a resend of the same request can heal without anyone acting: the
+# client callback's ``retryable`` for a job settled under that code.
+_RETRYABLE_CODES = frozenset({DEPENDENCY_UNAVAILABLE, TRANSIENT, "interrupted"})
+
+
+def failure_for_code(error_code: str) -> Failure:
+    """The callback's view of a job settled ``FAILED`` with ``error_code``.
+
+    The queue stores the code, not the kind; a callback sent after the settle
+    (the sweeper's poison, a sender that reads the row back) rebuilds its
+    ``retryable`` from it. ``poison`` is not retryable: the file failed
+    ``max_attempts`` times on its own.
+    """
+    if error_code == DEPENDENCY_UNAVAILABLE:
+        return _DEPENDENCY
+    return Failure("fatal", error_code, retryable=error_code in _RETRYABLE_CODES)
 
 
 def _classify_one(error: BaseException) -> Failure | None:
     if isinstance(error, MemoryError):
         return Failure("fatal", PARSE_MEMORY_LIMIT, retryable=False)
-    if isinstance(error, ParseTimeoutError):
+    if isinstance(error, ChunkTimeoutError):
         return Failure("fatal", PARSE_TIMEOUT, retryable=False)
+    if isinstance(error, ParseTimeoutError):
+        # Public answer unchanged (parse_timeout, not retryable); only the
+        # queue reads the kind, and settles a solo run's timeout as fatal.
+        return Failure("contended", PARSE_TIMEOUT, retryable=False)
     if isinstance(error, NoIndexableContentError):
         return Failure("fatal", NO_INDEXABLE_CONTENT, retryable=False)
     if isinstance(error, QuotaExceededError):
         return Failure("fatal", QUOTA_EXCEEDED, retryable=False)
     if isinstance(error, ValidationError):  # ContextWindowExceededError included
         return Failure("fatal", VALIDATION, retryable=False)
-    if isinstance(error, (DocumentNotFoundError, PartitionNotFoundError)):
+    if isinstance(error, (DocumentNotFoundError, PartitionNotFoundError, ObjectNotFoundError)):
+        # A task whose upload is gone: deleted with its file meanwhile.
         return Failure("fatal", NOT_FOUND, retryable=False)
     if isinstance(error, (FileFenceLostError, WorkerUnavailableError)):
         # A dead worker may have been killed by this very file; the Ray path
@@ -143,6 +192,10 @@ def _classify_one(error: BaseException) -> Failure | None:
         return _DEPENDENCY
     if _is_network_error(error):  # a lost connection to Postgres or Milvus
         return _DEPENDENCY
+    if isinstance(error, PostgresError):
+        # The repositories raise it for a transaction Postgres rolled back
+        # (serialization, deadlock, lock or statement timeout): try again.
+        return Failure("retryable", TRANSIENT, retryable=True)
     return None
 
 
@@ -151,7 +204,7 @@ def _is_network_error(error: BaseException) -> bool:
     does not resolve (``socket.gaierror``, a stopped Compose service)."""
     if isinstance(error, (ConnectionError, socket.gaierror)):
         return True
-    return isinstance(error, OSError) and error.errno in _NETWORK_ERRNOS
+    return isinstance(error, OSError) and error.errno in NETWORK_ERRNOS
 
 
 def _cause_chain(exc: BaseException) -> list[BaseException]:

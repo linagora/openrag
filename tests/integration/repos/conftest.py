@@ -142,6 +142,7 @@ async def postgres_store(test_rdb_config: RDBConfig) -> PostgresStore:
 
 _TRUNCATE_SQL = """
 TRUNCATE TABLE
+    queue_superseded_uploads,
     oidc_sessions,
     workspace_files,
     workspaces,
@@ -164,4 +165,8 @@ async def _clean_db(postgres_store: PostgresStore):
     """
     async with postgres_store.pool.acquire() as conn:
         await conn.execute(_TRUNCATE_SQL)
+    # The store outlives the test, and so would where its sweeper's scans
+    # resume: each test starts them from the beginning, as a new process does.
+    job_repo = postgres_store.job_repo
+    job_repo._expired_cursor = job_repo._orphan_cursor = job_repo._leftover_cursor = None
     yield

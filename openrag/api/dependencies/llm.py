@@ -1,13 +1,6 @@
 from api.dependencies.auth import SUPER_ADMIN_MODE
 from core.utils import consts
 from fastapi import HTTPException, status
-from openai import AsyncOpenAI
-
-
-async def get_openai_models(base_url: str, api_key: str, timeout: float = 30):
-    async with AsyncOpenAI(base_url=base_url, api_key=api_key, timeout=timeout) as client:
-        models_response = await client.models.list()
-        return models_response.data
 
 
 async def get_partition_name(
@@ -38,11 +31,8 @@ async def get_partition_name(
             detail=f"Access to model `{model_name}` is forbidden for the current user",
         )
     if partition == "all" and not (is_admin and SUPER_ADMIN_MODE):
-        if not user_partitions:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="No accessible partitions",
-            )
+        # Empty for a user with no partition: the search then finds nothing, and the
+        # LLM is told so. Never "all" or None: that is every partition, or no search.
         return user_partitions
     return [partition]
 

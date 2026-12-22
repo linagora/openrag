@@ -196,6 +196,7 @@ later, with a backoff. When it is `false`, don't resend it as it is.
 | `validation` | The request or the file was refused as invalid | `false` |
 | `quota_exceeded` | The user's file quota is reached: free some first | `false` |
 | `not_found` | The partition or the document is gone | `false` |
+| `transient` | The database rolled the work back for a conflict with another write (a serialization failure, a deadlock, a lock or statement timeout). Nothing is wrong with the file | `true` |
 | `unexpected` | Anything else, a parsing worker that died included (the file may be what killed it). Look at the task's error (`GET /indexer/task/{task_id}/error`) before deciding whether to resend | `false` |
 
 The list only grows: a code is never renamed or reused, and new ones can
@@ -204,7 +205,8 @@ absent on `"success"`. A receiver that ignores them keeps working.
 `metadata` is whatever you sent at upload, echoed back unchanged — including
 a revision-tracking field under any name you like, if that's how your receiver
 orders these callbacks (the example above uses `doc_rev`). A field you didn't
-send is simply absent, not sent back as `null`. Only server-computed keys are
+send is simply absent, not sent back as `null`, on a replace too: the previous
+version's metadata the replace keeps is not echoed. Only server-computed keys are
 held back: the on-disk path, content hash, file size, filenames, and
 `file_id` (already a top-level field).
 
@@ -314,7 +316,28 @@ For context-aware search, see [search endpoints](#-semantic-search) and [relatio
 PUT /indexer/partition/{partition}/file/{file_id}
 ```
 
-Replace an existing file in the partition. Deletes the current entry and creates a new indexing task.
+Replace an existing file in the partition with a new indexing task. The `file_id` stays, and so
+does the previous version, until the new one is written to the catalog: its chunks are removed only
+then, so a replace that fails before that keeps it. One that fails later (its topic tags or
+workspace attachment) ends failed with the new version in place.
+
+The new version keeps the metadata of the previous one (`created_at`, `title`,
+`relationship_id`, any custom key); keys sent in `metadata` replace those values,
+and a key left out is kept, as with the metadata PATCH: a kept key such as a revision
+marker then describes the new bytes too, unless the request sends it again. What described the previous
+bytes is not kept: the file name, size and content hash come from the new file, and
+`mimetype`, `language` and `source_url` only if the request sends them (without
+`language`, it is detected from the new text). The indexing callback echoes only the
+metadata the request sent.
+
+The kept metadata is read when the task is queued. A metadata update still running then, or
+made after that while the replace runs, is lost; with `FILE_FENCES=postgres` it is refused
+instead (see
+[Concurrent operations on one file](#concurrent-operations-on-one-file)). So is a value
+written by another replace of the same file still running: a second replace reads the
+metadata as it was before the first one's write, and puts back a value the first one changed
+unless it sends that key itself. With `FILE_FENCES=postgres` the second replace is refused
+with `409 DOCUMENT_INDEXING_IN_PROGRESS` instead.
 
 **Parameters:** Same as POST endpoint
 **Request Body:** Same as POST endpoint
@@ -326,7 +349,8 @@ Replace an existing file in the partition. Deletes the current entry and creates
   - `DOCUMENT_CONTENT_EXISTS`: content deduplication finds the same bytes held by
     another file, or by a task still indexing this one (`extra.existing_file_id`).
     A replace is not refused for a task already indexing the file, so it never
-    returns `DOCUMENT_INDEXING_IN_PROGRESS`.
+    returns `DOCUMENT_INDEXING_IN_PROGRESS`, except with `FILE_FENCES=postgres`:
+    see [Concurrent operations on one file](#concurrent-operations-on-one-file).
   - `DOCUMENT_CONTENT_CLAIM_LOST`: the content reservation taken for this upload
     expired before indexing started. Nothing was queued; retry the request.
   - `DOCUMENT_DELETE_IN_PROGRESS`: this `file_id` is being deleted. The content
@@ -364,6 +388,69 @@ Remove a file from the specified partition.
 **Responses:**
 - `204 No Content`: Successfully deleted
 - `404 Not Found`: File not found in partition
+
+#### Copy File
+```http
+POST /indexer/partition/{partition}/file/{file_id}/copy
+```
+
+Copy an indexed file into `partition` under `file_id`, without parsing it again.
+
+**Request Body (form-data):**
+- `source_partition`: Partition of the file to copy (viewer access needed)
+- `source_file_id`: File to copy
+- `metadata` (JSON string, optional): Metadata to override on the copy
+
+**Responses** (whatever `FILE_FENCES` says):
+- `201 Created`: the file was copied
+- `404 Not Found` (`DOCUMENT_NOT_FOUND`): the source file doesn't exist, or has no indexed chunks
+- `404 Not Found` (`PARTITION_NOT_FOUND`): the destination partition was deleted while the copy ran.
+  With `FILE_FENCES=postgres`, that delete takes the file's fence, and the copy answers `409 Conflict`
+  (`FILE_FENCE_LOST`) instead
+- `409 Conflict` (`DOCUMENT_ALREADY_EXISTS`): `file_id` already exists in `partition`. Retrying
+  doesn't change that: delete it first, or copy under another `file_id`. Earlier releases answered
+  `201` and added the copied chunks to the existing file.
+
+Nothing is left behind when a copy is refused or fails: the chunks it wrote are removed.
+
+#### Concurrent operations on one file
+
+With [`FILE_FENCES=postgres`](/openrag/documentation/env_vars/) (not yet the default), one operation
+changes a file at a time: an upload, a replace, a delete, a metadata update, or a copy into it.
+Another one arriving meanwhile is answered:
+
+| Arriving | While the file is indexed | While it is deleted | While its metadata is updated |
+|---|---|---|---|
+| Upload (`POST`) or replace (`PUT`) | `409 DOCUMENT_INDEXING_IN_PROGRESS` | `409 DOCUMENT_DELETE_IN_PROGRESS` | `409 DOCUMENT_METADATA_UPDATE_IN_PROGRESS` |
+| Delete | Stops the indexing and deletes the file | Waits for it, then `409 DOCUMENT_DELETE_IN_PROGRESS` after 60 s | Waits for it, then `409 DOCUMENT_METADATA_UPDATE_IN_PROGRESS` after 60 s |
+| Metadata update (`PATCH`) | `409 DOCUMENT_INDEXING_IN_PROGRESS` | `409 DOCUMENT_DELETE_IN_PROGRESS` | `409 DOCUMENT_METADATA_UPDATE_IN_PROGRESS` |
+| Copy, of this file | `409 DOCUMENT_INDEXING_IN_PROGRESS` | `409 DOCUMENT_DELETE_IN_PROGRESS` | `409 DOCUMENT_METADATA_UPDATE_IN_PROGRESS` |
+| Copy, into this `file_id` | `409 DOCUMENT_INDEXING_IN_PROGRESS` | `409 DOCUMENT_DELETE_IN_PROGRESS` | `409 DOCUMENT_METADATA_UPDATE_IN_PROGRESS` |
+
+The code is the `[CODE]` prefix of `detail`. `DOCUMENT_INDEXING_IN_PROGRESS` carries
+`extra.existing_task_id` when an indexing task holds the file; a copy into it has no task to point
+at. Every `409` here is temporary: retry once the other operation has ended. Copies of one file can
+run side by side; a copy whose source changed while it was read answers
+`409 DOCUMENT_CHANGED_DURING_COPY`.
+
+The table applies to a file the catalog knows. Whether the file exists is checked first, so a file
+whose first upload hasn't finished indexing, or that a delete has already removed from the catalog,
+gets the answer for a missing file instead of a `409`: a metadata update returns `200` without
+changing anything, and a delete or a copy of it returns `404`. A copy into a `file_id` that already
+exists answers `409 DOCUMENT_ALREADY_EXISTS` with or without fences (see [Copy File](#copy-file)).
+
+Deleting a workspace deletes the files it orphaned under the same rules, with two differences: it
+does not stop a file's indexing task, it takes the file over (the task runs on until its final
+write, which is refused, and then removes the chunks it stored); and a file it could not delete
+does not fail the request. Such files are listed in the response's `orphaned_files_failed`, and the
+codes below never come back from the workspace delete itself.
+
+A delete, metadata update or copy keeps the file for as long as it runs. If the catalog database
+stops answering meanwhile, the operation stops before another one could take the file and answers
+`503 FILE_FENCE_UNAVAILABLE`: retry once the database is back. The file stays held for up to two
+minutes after that, so that a write already sent to the vector store lands before another operation
+starts. One whose file was taken over meanwhile answers `409 FILE_FENCE_LOST`. These two codes come
+from the file endpoints: upload, replace, delete, metadata update and copy.
 
 #### Check Indexing Status
 ```http
@@ -538,13 +625,13 @@ Retrieve a specific document extract (chunk) by its ID.
 
 ### Partitions & files Management
 
-Partitions are the multi-tenant document collections OpenRAG indexes into. All routes below are prefixed with **`/partition`**. Access is role-based (hierarchy `owner` > `editor` > `viewer`): **viewer** for reads, **owner** for partition deletion, config changes, and member management. Admins with `SUPER_ADMIN_MODE=true` bypass membership checks.
+Partitions are the multi-tenant document collections OpenRAG indexes into. All routes below are prefixed with **`/partition`**. Access is role-based (hierarchy `owner` > `editor` > `viewer`): **viewer** for reads, **owner** for partition deletion and config changes. Member management takes the **owner** role, or an admin, member or not. Admins with `SUPER_ADMIN_MODE=true` bypass membership checks.
 
 #### List Partitions
 ```http
 GET /partition/
 ```
-List the partitions you can access — admins see all partitions, regular users see only their memberships. Each entry includes `partition`, `document_count`, and (for non-admins) your `role`.
+List the partitions you are a member of; with `SUPER_ADMIN_MODE=true`, an admin sees all of them. Each entry includes `partition`, `document_count`, and your `role` where you are a member. An admin can add `?include_non_member=true` to also list the partitions they aren't a member of, without a `role`, to manage their members.
 
 #### Create Partition
 ```http
@@ -611,7 +698,7 @@ PATCH /partition/{partition}
 curl -X PATCH http://localhost:8080/partition/my_partition \
   -H "Authorization: Bearer YOUR_AUTH_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"indexation_preset": "legal", "retrieval_preset": "hyde"}'
+  -d '{"indexation_preset": "legal", "retrieval_preset": "default"}'
 ```
 
 :::tip
@@ -711,7 +798,7 @@ drops those vectors, and a later swap re-embeds the files.
 
 #### Partition Members
 
-Manage who can access a partition and with which role — all **owner** only.
+Manage who can access a partition and with which role: the partition's **owner**, or an admin, member or not. An admin who isn't a member still can't read the partition without `SUPER_ADMIN_MODE`, but can add themselves.
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
@@ -803,7 +890,7 @@ Returns only the direct ancestor path, not sibling branches.
 
 ### 🧩 Pipeline Presets
 
-Named, reusable **indexation** and **retrieval** pipeline configurations. Partitions reference a preset by name (see [`PATCH /partition/{partition}`](#partition-pipeline-config)) instead of carrying an inline config, so a change to a preset propagates to every partition using it. Six defaults are seeded on first boot (`default`, `legal`, `finance` for indexation; `default`, `multiquery`, `hyde` for retrieval); the `default` preset of each type cannot be deleted or renamed.
+Named, reusable **indexation** and **retrieval** pipeline configurations. Partitions reference a preset by name (see [`PATCH /partition/{partition}`](#partition-pipeline-config)) instead of carrying an inline config, so a change to a preset propagates to every partition using it. Four defaults are seeded on first boot (`default`, `legal`, `finance` for indexation; `default` for retrieval; a deployment seeded earlier keeps its `multiquery` or `hyde` preset only if a partition uses it, and it no longer expands the query); the `default` preset of each type cannot be deleted or renamed.
 
 All routes are prefixed with **`/presets`** and require the **admin** role. `preset_type` is one of `indexation` | `retrieval`.
 
@@ -811,7 +898,7 @@ All routes are prefixed with **`/presets`** and require the **admin** role. `pre
 ```http
 GET /presets/options
 ```
-Returns the choices valid inside a preset `config`: `chunking_strategies`, `parsing_strategies` (`pymupdf`, `marker`, `docling`), `retrieval_types`, and `reranker_providers`, plus `default_top_n`: what a retrieval preset's `top_n` resolves to when it is left out (the deployment's `RERANKER_TOP_K`).
+Returns the choices valid inside a preset `config`: `chunking_strategies`, `parsing_strategies` (`pymupdf`, `marker`, `docling`), and `reranker_providers`, plus `default_top_n`: what a retrieval preset's `top_n` resolves to when it is left out (the deployment's `RERANKER_TOP_K`).
 
 #### Create a preset
 ```http
@@ -824,11 +911,13 @@ curl -X POST http://localhost:8080/presets/ \
   -H "Authorization: Bearer YOUR_AUTH_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
-    "name": "hyde-large",
+    "name": "precise",
     "preset_type": "retrieval",
-    "config": {"type": "hyde", "top_k": 50, "top_n": 10}
+    "config": {"top_k": 50, "top_n": 10, "similarity_threshold": 0.7}
   }'
 ```
+
+A retrieval `config` no longer has a `type`: the `multiQuery` and `hyde` retrievers were removed, and retrieval searches each query once. The upgrade removed `type`, `llm`, `hyde_prompt_name` and `multi_query_prompt_name` from the stored presets; a request that still sends them is accepted, and they have no effect.
 
 An indexation `config` instead accepts keys such as `chunking` (`{name, chunk_size, chunk_overlap_rate}`), `parsing_strategy`, `stt` (a named STT endpoint), `asr_transcription_prompt_name`, `enable_image_captioning`, `enable_contextualization`, and `contextualization_mode`. Omitting `stt` or `asr_transcription_prompt_name` uses the corresponding global default. The STT and ASR prompt selections apply only to audio or video files routed to `OpenAIAudioLoader`; `LocalWhisperLoader` does not use them.
 
@@ -854,7 +943,7 @@ Every prompt the pipeline sends to a model is a stored, editable row rather than
 
 On startup, an unchanged default seeded from an older bundled template is refreshed in place. Edited or renamed defaults and named prompts are preserved. For staged rollouts, set `PROMPTS_REFRESH_DEFAULTS=false` until older application instances have stopped, then enable refresh again.
 
-All routes are prefixed with **`/prompts`** and require the **admin** role. `prompt_type` is one of `sys_prompt` | `spoken_style_answer` | `query_contextualizer` | `chunk_contextualizer` | `image_captioning` | `hyde` | `multi_query` | `topic_tagger` | `asr_transcription`.
+All routes are prefixed with **`/prompts`** and require the **admin** role. `prompt_type` is one of `sys_prompt` | `spoken_style_answer` | `query_contextualizer` | `chunk_contextualizer` | `image_captioning` | `topic_tagger` | `asr_transcription`, plus the retired `hyde` and `multi_query`: their stored prompts can still be listed, edited and deleted (a retired type's default included), but they are no longer seeded or used, and creating one returns `422` (`PROMPT_TYPE_RETIRED`).
 
 **Resolution order** for a given type: the name selected for the request → the type's global default → the bundled template. A selection naming a prompt that no longer exists falls back to the default rather than failing.
 
@@ -863,7 +952,7 @@ All routes are prefixed with **`/prompts`** and require the **admin** role. `pro
 | Prompt type | Selected on |
 |---|---|
 | `sys_prompt`, `spoken_style_answer` | partition — `generation_prompt_names` |
-| `query_contextualizer`, `hyde`, `multi_query` | retrieval preset — `*_prompt_name` |
+| `query_contextualizer` | retrieval preset — `query_contextualizer_prompt_name` |
 | `chunk_contextualizer`, `image_captioning`, `topic_tagger` | indexation preset — `*_prompt_name` |
 | `asr_transcription` | indexation preset — `asr_transcription_prompt_name` for audio or video files routed to `OpenAIAudioLoader` |
 
@@ -873,7 +962,7 @@ POST /prompts/
 ```
 **Body:** `prompt_type`, `name`, `content`, `is_default` (default `false`). Returns `201 Created`, or `409` if that `(prompt_type, name)` already exists.
 
-Types rendered as templates (`sys_prompt`, `spoken_style_answer`, `query_contextualizer`, `hyde`, `multi_query`) accept only their own **plain** `{placeholders}` — no conversion (`!r`), format spec (`:>10`) or attribute access — and a violation returns `422` at write time rather than failing later at render. Escape a literal brace as `{{` / `}}`. The remaining types are sent to the model verbatim. `asr_transcription` may be empty, which keeps the transcription model's native prompt.
+Types rendered as templates (`sys_prompt`, `spoken_style_answer`, `query_contextualizer`) accept only their own **plain** `{placeholders}` — no conversion (`!r`), format spec (`:>10`) or attribute access — and a violation returns `422` at write time rather than failing later at render. Escape a literal brace as `{{` / `}}`. The remaining types are sent to the model verbatim. `asr_transcription` may be empty, which keeps the transcription model's native prompt.
 
 ```bash frame="none"
 curl -X POST http://localhost:8080/prompts/ \
@@ -998,7 +1087,7 @@ List all available RAG models (partitions).
 
 **Model Naming Convention:**
 - Pattern: `openrag-{partition_name}` => This model allows to chat specifically with the partition `{partition_name}`
-- Special model: `openrag-all` (queries all partitions the caller can access)
+- Special model: `openrag-all` (queries all partitions the caller can access). It is always listed. With no accessible partition, no partition document is searched and the model answers that it has no document. A web search still runs when the request asks for it (`metadata.websearch: true`) and a web search provider is configured
 
 * Chat Completions
 ```http
@@ -1082,7 +1171,10 @@ beside it are computed by the server:
 
 `rerank_score` is the score the reranker gave that chunk for this query, present
 only when a reranker ran; compare it within one response only. `file_url` is
-absent when the chunk has no source file. A web source is flat:
+absent when the chunk has no source file, or when its original can no longer be
+downloaded (an upload deleted once indexed, `SAVE_UPLOADED_FILES=false`);
+`chunk_url` still serves its passage. A web
+source is flat:
 
 ```json
 {

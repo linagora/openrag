@@ -1,7 +1,9 @@
 """Indexer API tests - file upload and indexing."""
 
+import json
 import os
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -10,7 +12,9 @@ from conftest import TASK_TIMEOUT, wait_for_cancellation, wait_for_task
 # Check if image captioning is enabled (disabled in CI)
 IMAGE_CAPTIONING_ENABLED = os.environ.get("IMAGE_CAPTIONING", "").lower() not in ("false", "0", "")
 
-RESOURCES_DIR = Path(__file__).parent.parent / "resources"
+# tests/resources: the fixtures are part of the repository, so a missing one is
+# a broken test and fails, never a reason to skip.
+RESOURCES_DIR = Path(__file__).parents[2] / "resources"
 PDF_FILE = RESOURCES_DIR / "test_file.pdf"
 
 
@@ -26,8 +30,7 @@ def get_task_id(response_data: dict) -> str:
 @pytest.fixture
 def pdf_file_path():
     """Path to the test PDF file."""
-    if not PDF_FILE.exists():
-        pytest.skip(f"Test PDF not found: {PDF_FILE}")
+    assert PDF_FILE.exists(), f"Test PDF not found: {PDF_FILE}"
     return PDF_FILE
 
 
@@ -99,6 +102,47 @@ class TestFileIndexing:
             )
 
         assert response.status_code in [200, 201, 202]
+
+    def test_a_replace_without_metadata_keeps_the_files_metadata(self, api_client, created_partition, tmp_path):
+        """#1425: the new version keeps ``created_at`` and ``title``, in the catalog and in its chunks."""
+        file_id = "replace-keeps-metadata"
+        url = f"/indexer/partition/{created_partition}/file/{file_id}"
+        first = tmp_path / "report-v1.txt"
+        first.write_text("Annual report, first draft.\n" * 20)
+        second = tmp_path / "report-v2.txt"
+        second.write_text("Annual report, revised edition.\n" * 20)
+        created_at = datetime(2024, 3, 1, tzinfo=UTC)
+
+        with open(first, "rb") as f:
+            uploaded = api_client.post(
+                url,
+                files={"file": (first.name, f, "text/plain")},
+                data={"metadata": json.dumps({"created_at": created_at.isoformat(), "title": "Annual report"})},
+            )
+        assert uploaded.status_code in [200, 201, 202], uploaded.text
+        wait_for_task(api_client, get_task_id(uploaded.json()))
+
+        with open(second, "rb") as f:
+            replaced = api_client.put(url, files={"file": (second.name, f, "text/plain")}, data={"metadata": "{}"})
+        assert replaced.status_code in [200, 201, 202], replaced.text
+        wait_for_task(api_client, get_task_id(replaced.json()))
+
+        stored = api_client.get(f"/partition/{created_partition}/file/{file_id}")
+        assert stored.status_code == 200, stored.text
+        metadata = stored.json()["metadata"]
+        assert datetime.fromisoformat(metadata["created_at"]) == created_at
+        assert metadata["title"] == "Annual report"
+        # Uploads store the sanitized name: report-v2.txt becomes report_v2.txt.
+        assert metadata["filename"] == "report_v2.txt"
+
+        listed = api_client.get(
+            f"/partition/{created_partition}/chunks", params={"file_id": file_id, "include_embedding": False}
+        )
+        assert listed.status_code == 200, listed.text
+        chunks = listed.json()["chunks"]
+        assert chunks
+        assert all("revised edition" in chunk["content"] for chunk in chunks)
+        assert all(datetime.fromisoformat(chunk["metadata"]["created_at"]) == created_at for chunk in chunks)
 
     def test_duplicate_content_with_different_file_id_returns_conflict(
         self,
@@ -313,8 +357,7 @@ class TestSVGIndexing:
     def test_upload_svg_file(self, api_client, created_partition):
         """Test uploading and indexing an SVG file."""
         svg_file = RESOURCES_DIR / "test_file.svg"
-        if not svg_file.exists():
-            pytest.skip(f"Test SVG not found: {svg_file}")
+        assert svg_file.exists(), f"Test SVG not found: {svg_file}"
         file_id = "test-svg-001"
 
         with open(svg_file, "rb") as f:

@@ -25,11 +25,13 @@ from core.utils.exceptions import (
     ValidationError,
     VDBCreateOrLoadCollectionError,
     VDBDeleteError,
+    VDBDeleteUnavailableError,
     VDBInsertError,
     VDBSearchError,
 )
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
+from services.persistence.errors import translate_postgres_error
 
 
 @pytest.fixture()
@@ -51,7 +53,26 @@ def app() -> FastAPI:
 
     @app.get("/raise/queue_limit")
     async def _raise_queue_limit() -> None:
-        raise OpenRAGError("Queue limit reached", code="INDEXING_QUEUE_LIMIT_REACHED", status_code=429, retry_after=60)
+        raise OpenRAGError(
+            "Queue limit reached",
+            code="INDEXING_QUEUE_LIMIT_REACHED",
+            status_code=429,
+            retry_after=60,
+            limit="partition",
+        )
+
+    @app.get("/raise/postgres_session_lost")
+    async def _raise_postgres_session_lost() -> None:
+        # As a repository raises it: the driver's dropped connection, translated.
+        raise translate_postgres_error(ConnectionResetError("connection reset by peer"))
+
+    @app.get("/raise/vdb_delete_outage")
+    async def _raise_vdb_delete_outage() -> None:
+        raise VDBDeleteUnavailableError("Milvus delete timed out")
+
+    @app.get("/raise/vdb_delete")
+    async def _raise_vdb_delete() -> None:
+        raise VDBDeleteError("bad delete expression")
 
     @app.get("/raise/validation")
     async def _raise_validation() -> None:
@@ -120,6 +141,26 @@ def test_subclass_status_code_is_honored(client: TestClient) -> None:
 def test_quota_exceeded_maps_to_429(client: TestClient) -> None:
     response = client.get("/raise/quota")
     assert response.status_code == 429
+
+
+@pytest.mark.parametrize(
+    ("path", "code"),
+    [("/raise/postgres_session_lost", "POSTGRES_UNAVAILABLE"), ("/raise/vdb_delete_outage", "VDB_UNAVAILABLE")],
+)
+def test_a_dependency_outage_answers_503_with_its_code(client: TestClient, path: str, code: str) -> None:
+    """A lost Postgres session and a Milvus delete that fails for an outage are the service's, not the request's:
+    503 with their own code. ``classify_failure`` sees both as dependency errors whatever their status, so only
+    this pins what a client gets."""
+    response = client.get(path)
+    assert response.status_code == 503
+    assert response.json()["detail"].startswith(f"[{code}]: ")
+
+
+def test_a_delete_that_fails_otherwise_still_answers_422(client: TestClient) -> None:
+    """Only an outage moved to 503: any other failed delete keeps its 422 and code."""
+    response = client.get("/raise/vdb_delete")
+    assert response.status_code == 422
+    assert response.json()["detail"].startswith("[VDB_DELETE_ERROR]: ")
 
 
 def test_validation_error_maps_to_422(client: TestClient) -> None:
@@ -392,6 +433,9 @@ def test_the_exception_keeps_the_providers_status() -> None:
         # The caller's own endpoint refused the call, including its own key (401 -> 400).
         (InferenceError("LLM error (404)", status_code=404, caller_shaped=True), 404, "INFO"),
         (InferenceError("LLM error (401)", status_code=401, caller_shaped=True), 400, "INFO"),
+        # The caller's own endpoint failed: theirs too, so no ERROR they could raise at will.
+        (InferenceError("LLM error (503)", status_code=503, caller_shaped=True), 503, "INFO"),
+        (InferenceTimeoutError("LLM timed out", caller_shaped=True), 504, "INFO"),
         # A provider refused OpenRag's call: its 4xx is passed through.
         (InferenceError("LLM error (404): no such model", status_code=404), 404, "WARNING"),
         (InferenceError("LLM error (400): context length", status_code=400), 400, "WARNING"),
@@ -442,3 +486,4 @@ def test_queue_limit_includes_retry_after(app: FastAPI) -> None:
 
     assert response.status_code == 429
     assert response.headers["Retry-After"] == "60"
+    assert response.json()["extra"]["limit"] == "partition"

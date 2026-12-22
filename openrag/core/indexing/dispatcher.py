@@ -54,6 +54,14 @@ class IndexingDispatcher(ABC):
         ``task_id`` lets the caller name the task; a quota-capped upload passes
         the id of the file slot it reserved, which the worker's catalog insert
         then consumes (#664). ``None`` mints a fresh id.
+
+        A ``replace`` indexes the previous version's metadata too
+        (:func:`core.utils.consts.metadata_kept_on_replace`), under the keys of
+        ``metadata``. It is read once the task is admitted, so a delete of the
+        file either ends before the read or stops the task, and under the
+        file's fence when there is one (``FILE_FENCES=postgres``). The task's
+        details and the callback keep ``metadata`` alone: the callback echoes
+        what the caller sent.
         """
         ...
 
@@ -85,9 +93,13 @@ class IndexingDispatcher(ABC):
         embedder: Embedder | None = None,
         embedder_reference: str | None = None,
         embedder_fingerprint: Mapping[str, str | None] | None = None,
+        deduplicate: bool = False,
         quota_reservation_id: str | None = None,
     ) -> None:
         """Copy a file's chunks into another partition / file id.
+
+        With ``deduplicate``, the source's content hash is read with its
+        snapshot and claimed for the target, whatever ``metadata`` carries.
 
         ``quota_reservation_id`` names the file slot reserved for the copy; the
         catalog insert consumes it (#664).

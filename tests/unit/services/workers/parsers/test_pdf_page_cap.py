@@ -9,23 +9,30 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import pickle
+import time
 from types import SimpleNamespace
 
 import pymupdf
 import pytest
 from core.indexing import pdf_page_cap as page_cap_module
 from core.indexing.parsers.pdf import pymupdf as pymupdf_parser
+from core.indexing.pdf_integrity import pdfium_page_count
 from core.indexing.pdf_page_cap import pdf_page_cap
 from core.models.document import Document, DocumentType
+from core.utils.failure_kind import Failure, classify_failure
 from docling.backend.pdf_backend import PdfDocumentBackend
 from docling.backend.pypdfium2_backend import PyPdfiumDocumentBackend
 from docling.datamodel.base_models import ConversionStatus, InputFormat
 from docling.datamodel.pipeline_options import PdfPipelineOptions
+from docling.datamodel.settings import settings
 from docling.document_converter import DocumentConverter, PdfFormatOption
 from docling.pipeline.base_pipeline import PaginatedPipeline
+from ray.exceptions import RayTaskError
 from services.inference.parsers import _base_openai_parser
 from services.inference.parsers.dotsocr import DotsOCRPdfClient
-from services.workers.parsers import docling_workers, marker_workers
+from services.workers.parsers import docling_workers, marker_workers, pdf_runtime
+from services.workers.stages.parse import _parse_with_timeout
 
 CAP = 3
 
@@ -67,7 +74,7 @@ def test_zero_or_a_negative_limit_disables_the_cap(monkeypatch, limit):
 
 def test_every_pdf_parser_reads_the_one_shared_cap():
     """One constant, not a copy each parser could let drift."""
-    assert marker_workers.pdf_page_cap is pdf_page_cap
+    assert pdf_runtime.pdf_page_cap is pdf_page_cap, "Marker reads the cap through pdf_runtime"
     assert docling_workers.pdf_page_cap is pdf_page_cap
     assert pymupdf_parser.pdf_page_cap is pdf_page_cap
     assert _base_openai_parser.pdf_page_cap is pdf_page_cap
@@ -106,6 +113,7 @@ class _PagesOnlyPipeline(PaginatedPipeline):
 def _docling_worker():
     worker_class = docling_workers.DoclingWorker.__ray_metadata__.modified_class
     worker = worker_class.__new__(worker_class)
+    worker.document_timeout = None
     worker.converter = DocumentConverter(
         format_options={
             InputFormat.PDF: PdfFormatOption(pipeline_cls=_PagesOnlyPipeline, backend=PyPdfiumDocumentBackend)
@@ -189,13 +197,13 @@ def _marker_pool(chunk_size: int):
     pool_class = marker_workers.MarkerPool.__ray_metadata__.modified_class
     pool = pool_class.__new__(pool_class)
     pool.logger = _Logger()
-    pool.config = SimpleNamespace(loader=SimpleNamespace(marker_chunk_size=chunk_size))
+    pool.config = SimpleNamespace(
+        loader=SimpleNamespace(marker_chunk_size=chunk_size, marker_max_image_mb_per_document=0)
+    )
     pool.converted: list[int] = []
 
-    async def process_chunk(file_path, page_range, label, owner=None):
-        pool.converted.extend(
-            page_range if page_range is not None else range(marker_workers.pdfium_page_count(file_path))
-        )
+    async def process_chunk(file_path, page_range, label, owner=None, extract_images=True):
+        pool.converted.extend(page_range if page_range is not None else range(pdfium_page_count(file_path)))
         return "", {}
 
     pool._process_chunk = process_chunk
@@ -310,3 +318,77 @@ async def test_the_ocr_client_renders_every_page_when_the_cap_is_disabled(monkey
 
     assert result.page_count == CAP + 2
     assert vlm.calls == CAP + 2
+
+
+async def _across_ray(call):
+    """Await ``call`` as a Ray actor's method: its error arrives pickled, without its
+    ``__cause__``, under Ray's own wrapper."""
+    try:
+        return await call
+    except Exception as exc:
+        raise RayTaskError(
+            "method", "remote traceback", pickle.loads(pickle.dumps(exc))
+        ).as_instanceof_cause() from None
+
+
+async def test_a_conversion_stopped_at_its_bound_runs_once_and_settles_as_a_parse_timeout(monkeypatch, tmp_path):
+    """Worker, pool, loader and parse stage. Run once: the same file stops at the same
+    bound, and a late retry would outlive the bounds around it."""
+    stopped = "Docling stopped converting report.pdf after its 54s document bound"
+    calls = []
+
+    async def convert(path, page_range=None):
+        calls.append(path)
+        raise docling_workers.DoclingDocumentTimeout(stopped)
+
+    pool = _docling_pool(None)
+    pool.config.loader.docling_max_task_retry = 3
+    pool._queue = asyncio.Queue()
+    pool._queue.put_nowait(
+        SimpleNamespace(
+            convert=SimpleNamespace(remote=lambda *args: asyncio.ensure_future(_across_ray(convert(*args))))
+        )
+    )
+    conversion = docling_workers.RayDoclingConversion.__new__(docling_workers.RayDoclingConversion)
+    conversion.config = pool.config
+    process_pdf = SimpleNamespace(remote=lambda file: asyncio.ensure_future(_across_ray(pool.process_pdf(file))))
+    monkeypatch.setattr(conversion, "_pool", lambda: SimpleNamespace(process_pdf=process_pdf))
+    document = _pdf_document(tmp_path, 2)
+
+    with pytest.raises(docling_workers.DoclingDocumentTimeout) as raised:
+        await _parse_with_timeout(docling_workers.DoclingLoader(conversion, memory_limit_mb=0), document, timeout=60)
+
+    assert len(calls) == 1
+    assert str(raised.value) == stopped
+    assert classify_failure(raised.value) == Failure("fatal", "parse_timeout", retryable=False)
+
+
+async def test_docling_stopping_at_its_own_bound_fails_the_conversion(monkeypatch, tmp_path):
+    """Docling's own page loop and status: it drops the pages it has not reached and reports a success."""
+    results = []
+
+    class _SlowPipeline(_PagesOnlyPipeline):
+        _determine_status = PaginatedPipeline._determine_status
+
+        def initialize_page(self, conv_res, page):
+            time.sleep(0.02)
+            results.append(conv_res)
+            return super().initialize_page(conv_res, page)
+
+    worker = _docling_worker()
+    worker.document_timeout = 0.01
+    worker.converter = DocumentConverter(
+        format_options={
+            InputFormat.PDF: PdfFormatOption(
+                pipeline_cls=_SlowPipeline,
+                pipeline_options=PdfPipelineOptions(document_timeout=worker.document_timeout),
+                backend=PyPdfiumDocumentBackend,
+            )
+        }
+    )
+    pages = settings.perf.page_batch_size + 2
+
+    with pytest.raises(docling_workers.DoclingDocumentTimeout, match=rf"{pages}p\.pdf"):
+        await worker.convert(_pdf(tmp_path, pages))
+    assert results[0].status == ConversionStatus.SUCCESS
+    assert len(results[0].pages) == settings.perf.page_batch_size

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 from core.models.chunk import Chunk
 from core.models.retrieval_trace import QueryRetrievalTrace, TraceRemovalReason, TraceStage
-from core.observability.monitoring import ORPHAN_CHUNKS_DROPPED
+from core.observability.monitoring import ORPHAN_CHUNKS_DROPPED, STALE_CHUNKS_DROPPED
 from core.ports.document_repo import DocumentRepository
 from core.retrieval.searcher import RetrievalSearcher
 from core.utils.logging import get_logger
@@ -23,6 +23,26 @@ if TYPE_CHECKING:
 # warning budget. This stores no document identities or catalog decisions.
 _orphan_warning_lock = Lock()
 _next_orphan_warning_at = 0.0
+_next_stale_warning_at = 0.0
+
+
+def _warn_stale(keys: set[tuple[str, str]], dropped_chunks: int) -> None:
+    global _next_stale_warning_at
+    with _orphan_warning_lock:
+        now = monotonic()
+        if now < _next_stale_warning_at:
+            return
+        _next_stale_warning_at = now + 60.0
+    logger.bind(
+        dropped_chunks=dropped_chunks,
+        dropped_files=len(keys),
+        stale_files_sample=[
+            {"partition": partition[:128], "file_id": file_id[:128]} for partition, file_id in islice(keys, 10)
+        ],
+    ).warning(
+        "Dropped chunks of an older version of a file; file keys are sampled and truncated, "
+        "warnings limited to once per minute"
+    )
 
 
 def _warn_orphans(keys: set[tuple[str, str]], dropped_chunks: int) -> None:
@@ -43,14 +63,10 @@ def _warn_orphans(keys: set[tuple[str, str]], dropped_chunks: int) -> None:
     )
 
 
-def _mark_stage_orphans(stage: TraceStage, orphan_ids: set[str]) -> TraceStage:
-    reason = TraceRemovalReason(
-        code="catalog_filter",
-        explanation="Candidate was removed because its file is absent from the document catalog.",
-    )
+def _mark_stage_removals(stage: TraceStage, reasons: dict[str, TraceRemovalReason]) -> TraceStage:
     candidates = [
-        candidate.model_copy(update={"removal_reason": reason})
-        if candidate.id in orphan_ids and candidate.removal_reason is None
+        candidate.model_copy(update={"removal_reason": reasons[candidate.id]})
+        if candidate.id in reasons and candidate.removal_reason is None
         else candidate
         for candidate in stage.candidates
     ]
@@ -59,19 +75,21 @@ def _mark_stage_orphans(stage: TraceStage, orphan_ids: set[str]) -> TraceStage:
     return stage.model_copy(update={"candidates": candidates})
 
 
-def _mark_query_trace_orphans(query_trace: QueryRetrievalTrace, orphan_ids: set[str]) -> QueryRetrievalTrace:
+def _mark_query_trace_removals(
+    query_trace: QueryRetrievalTrace, reasons: dict[str, TraceRemovalReason]
+) -> QueryRetrievalTrace:
     return query_trace.model_copy(
         update={
-            "stages": [_mark_stage_orphans(stage, orphan_ids) for stage in query_trace.stages],
-            "query_traces": [_mark_query_trace_orphans(child, orphan_ids) for child in query_trace.query_traces],
+            "stages": [_mark_stage_removals(stage, reasons) for stage in query_trace.stages],
+            "query_traces": [_mark_query_trace_removals(child, reasons) for child in query_trace.query_traces],
         }
     )
 
 
-def _mark_trace_orphans(trace: RetrievalTraceBuilder, orphan_ids: set[str]) -> None:
+def _mark_trace_removals(trace: RetrievalTraceBuilder, reasons: dict[str, TraceRemovalReason]) -> None:
     for stage_name, stage in trace.stages.items():
-        trace.stages[stage_name] = _mark_stage_orphans(stage, orphan_ids)
-    trace.query_traces = [_mark_query_trace_orphans(child, orphan_ids) for child in trace.query_traces]
+        trace.stages[stage_name] = _mark_stage_removals(stage, reasons)
+    trace.query_traces = [_mark_query_trace_removals(child, reasons) for child in trace.query_traces]
 
 
 class CatalogSearcher(RetrievalSearcher):
@@ -85,14 +103,33 @@ class CatalogSearcher(RetrievalSearcher):
         keys = {(chunk.partition, chunk.document_id) for chunk in chunks}
         # No fallback or cache: a catalog outage must never expose deleted files.
         existing = await self._document_repo.get_indexed_documents(keys)
-        result = [chunk for chunk in chunks if (chunk.partition, chunk.document_id) in existing]
-        orphaned_chunks = [chunk for chunk in chunks if (chunk.partition, chunk.document_id) not in existing]
-        dropped = len(orphaned_chunks)
-        ORPHAN_CHUNKS_DROPPED.inc(dropped)
-        if dropped:
-            _warn_orphans(keys - existing.keys(), dropped)
-            if trace is not None:
-                _mark_trace_orphans(trace, {chunk.id for chunk in orphaned_chunks})
+        result, orphaned_chunks, stale_chunks = [], [], []
+        for chunk in chunks:
+            key = (chunk.partition, chunk.document_id)
+            if key not in existing:
+                orphaned_chunks.append(chunk)
+            elif chunk._generation is not None and chunk._generation != existing[key]:
+                stale_chunks.append(chunk)
+            else:
+                result.append(chunk)
+        if orphaned_chunks:
+            ORPHAN_CHUNKS_DROPPED.inc(len(orphaned_chunks))
+            _warn_orphans({(chunk.partition, chunk.document_id) for chunk in orphaned_chunks}, len(orphaned_chunks))
+        if stale_chunks:
+            STALE_CHUNKS_DROPPED.inc(len(stale_chunks))
+            _warn_stale({(chunk.partition, chunk.document_id) for chunk in stale_chunks}, len(stale_chunks))
+        if trace is not None and (orphaned_chunks or stale_chunks):
+            orphan = TraceRemovalReason(
+                code="catalog_filter",
+                explanation="Candidate was removed because its file is absent from the document catalog.",
+            )
+            stale = TraceRemovalReason(
+                code="stale_generation",
+                explanation="The chunk belongs to a different version of the file than the one in the catalog.",
+            )
+            reasons = {chunk.id: orphan for chunk in orphaned_chunks}
+            reasons.update({chunk.id: stale for chunk in stale_chunks})
+            _mark_trace_removals(trace, reasons)
         return result
 
     async def search(
@@ -114,34 +151,6 @@ class CatalogSearcher(RetrievalSearcher):
                 query=query,
                 partition=partition,
                 top_k=top_k,
-                filter=filter,
-                filter_params=filter_params,
-                similarity_threshold=similarity_threshold,
-                with_surrounding_chunks=with_surrounding_chunks,
-                **kwargs,
-            ),
-            trace=trace,
-        )
-
-    async def multi_query_search(
-        self,
-        queries: list[str],
-        partition: list[str],
-        top_k_per_query: int,
-        filter: str | None = None,
-        filter_params: dict | None = None,
-        similarity_threshold: float = 0.0,
-        with_surrounding_chunks: bool = True,
-        trace: RetrievalTraceBuilder | None = None,
-    ) -> list[Chunk]:
-        kwargs = {}
-        if trace is not None:
-            kwargs["trace"] = trace
-        return await self._filter(
-            await self._searcher.multi_query_search(
-                queries=queries,
-                partition=partition,
-                top_k_per_query=top_k_per_query,
                 filter=filter,
                 filter_params=filter_params,
                 similarity_threshold=similarity_threshold,
