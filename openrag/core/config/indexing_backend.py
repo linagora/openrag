@@ -19,15 +19,16 @@ if TYPE_CHECKING:
     from .root import Settings
 
 #: Whether the API can run with ``queue``. False until the API runs without
-#: Ray, which takes at least: the queue dispatcher (#1582); the container
-#: (#1599) and the readiness check and admin actor routes (#1600) choosing by
-#: backend; the ConcurrencyLimiter port in place of the semaphore actor that
-#: chat's map-reduce summarizer uses (#1588); and ``extractText`` on an audio
-#: file, which still builds a Ray Whisper pool. The no-Ray acceptance test
-#: (#1602) passing is what removes this flag and its refusal. Lifted earlier,
-#: a request that reaches a Ray actor (``/users/info``, the metrics routes, an
-#: admin actor restart, any MCP tool call) would start a default Ray, without
-#: the startup's loopback and dashboard settings.
+#: Ray. The container already builds the queue dispatcher and reads task state
+#: from ``jobs`` with ``queue`` (#1682); what is left takes at least: the
+#: readiness check and admin actor routes choosing by backend (#1600); the
+#: ConcurrencyLimiter port in place of the semaphore actor that chat's
+#: map-reduce summarizer uses (#1588); and ``extractText`` on an audio file,
+#: which still builds a Ray Whisper pool. The no-Ray acceptance test (#1602)
+#: passing is what removes this flag and its refusal. Lifted earlier, a request
+#: that reaches a Ray actor (the metrics routes, an admin actor restart, any
+#: MCP tool call) would start a default Ray, without the startup's loopback
+#: and dashboard settings.
 QUEUE_DISPATCHER_AVAILABLE = False
 
 
