@@ -27,7 +27,7 @@ raised). The container supplies both from settings/the catalog store.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
@@ -108,6 +108,7 @@ class PartitionService:
         config: Settings | None = None,
         task_state_manager: Any = None,
         task_state_manager_factory: Callable[[], Any] | None = None,
+        count_unfinished_jobs: Callable[[str], Awaitable[int]] | None = None,
         task_cancel_timeout: float = 60.0,
         prompt_repo: Any = None,
         topic_tag_repo: Any = None,
@@ -125,6 +126,8 @@ class PartitionService:
         self._config = config
         self._task_state_manager = task_state_manager
         self._task_state_manager_factory = task_state_manager_factory
+        # With the queue backend: a partition's unfinished queue jobs, in place of the Ray tasks.
+        self._count_unfinished_jobs = count_unfinished_jobs
         self._task_cancel_timeout = task_cancel_timeout
         self._partition_locks: dict[str, asyncio.Lock] = {}
         self._originals_cleaner = originals_cleaner
@@ -714,6 +717,8 @@ class PartitionService:
             )
 
     async def _count_active_indexing_tasks(self, partition: str) -> int:
+        if self._count_unfinished_jobs is not None:
+            return await self._count_unfinished_jobs(partition)
         task_state_manager = self._task_state_manager
         if task_state_manager is None and self._task_state_manager_factory is not None:
             task_state_manager = self._task_state_manager_factory()

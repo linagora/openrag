@@ -1962,6 +1962,13 @@ class PgJobRepository(JobRepository):
             f"openrag.queue.vector-write:{partition}",
         )
 
+    async def count_unfinished_partition_jobs(self, partition: str) -> int:
+        return await self.pool.fetchval(
+            """SELECT count(*) FROM jobs
+                WHERE partition = $1 AND lane IS NOT NULL AND status IN ('QUEUED', 'SERIALIZING')""",
+            partition,
+        )
+
     async def cancel_file_jobs(
         self,
         partition: str,
@@ -2910,6 +2917,10 @@ class PgJobRepository(JobRepository):
             else:
                 actor_rows[row["id"]] = (row["status"], row["partition"])
         return sum(partition_counts.values()), partition_counts, actor_rows
+
+    async def check_queue_readable(self) -> None:
+        # Through the queue's partial index: cheap however many jobs there are.
+        await self.pool.fetchval("SELECT 1 FROM jobs WHERE lane IS NOT NULL AND status = 'QUEUED' LIMIT 1")
 
     async def count_jobs(self) -> dict[str, int]:
         rows = await self.pool.fetch("SELECT status, COUNT(*)::int AS count FROM jobs GROUP BY status")
