@@ -240,12 +240,13 @@ class PgJobRepository(JobRepository):
         self._user_repo = PgUserRepository(pool_getter)
         self._file_fence_repo = PgFileFenceRepository(pool_getter)
         # Where this process's next sweep resumes its scans of expired leases,
-        # orphans and leftover holds: past the jobs it last looked at, so busy
+        # orphans, leftover holds and abandoned Ray tasks: past the jobs it last looked at, so busy
         # ones can't hold back the rest. ``None`` scans from the start, with no
         # bound: an id is any text, the empty string included.
         self._expired_cursor: tuple[datetime, str] | None = None
         self._orphan_cursor: str | None = None
         self._leftover_cursor: str | None = None
+        self._abandoned_ray_cursor: str | None = None
 
     @property
     def pool(self) -> asyncpg.Pool:
@@ -3268,12 +3269,15 @@ class PgJobRepository(JobRepository):
                 """
                 SELECT id, partition, file_id FROM jobs
                  WHERE lane IS NULL AND status <> ALL($1::text[]) AND updated_at < $2
+                   AND ($4::text IS NULL OR id > $4)
                  ORDER BY id LIMIT $3
                 """,
                 _TERMINAL_STATUSES,
                 before,
                 limit,
+                self._abandoned_ray_cursor,
             )
+            self._abandoned_ray_cursor = candidates[-1]["id"] if len(candidates) == limit else None
             for job in candidates:
                 failed += bool(
                     await self._sweep_repair(

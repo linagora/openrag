@@ -123,6 +123,7 @@ class JobService:
                     break
                 await asyncio.sleep(_UNSERVED_LOCK_RETRY_SECONDS)
                 continue
+            busy = 0  # each page gets its own wait
             for job_id in result.failed:
                 try:
                     await send_queue_callback(self._job_repo, job_id, send_indexing_callback)

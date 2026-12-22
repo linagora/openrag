@@ -2297,6 +2297,21 @@ async def test_a_busy_sweeper_lock_is_waited_for_not_answered_as_zero(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_each_page_gets_its_own_wait_for_the_sweeper_lock(monkeypatch, sent_callbacks):
+    async def no_sleep(seconds):
+        return None
+
+    monkeypatch.setattr("services.orchestrators.job_service.asyncio.sleep", no_sleep)
+    monkeypatch.setattr("services.orchestrators.job_service._UNSERVED_LOCK_RETRIES", 2)
+    busy = [_page(lock=False)] * 2
+    repo = _UnservedRepo([*busy, _page(["a"], 1, "a"), *busy, _page([], 0, None)])
+
+    outcome = await JobService(None, job_repo=repo).fail_unserved_queue_jobs(batch_size=1)
+
+    assert (outcome.failed, len(repo.afters)) == (1, 6)
+
+
+@pytest.mark.asyncio
 async def test_a_lock_that_never_frees_reports_what_remains_instead_of_zero_failed(monkeypatch, sent_callbacks):
     async def no_sleep(seconds):
         return None

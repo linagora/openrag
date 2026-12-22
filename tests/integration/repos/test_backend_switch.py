@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 import pytest_asyncio
-from core.models.catalog import DocumentStatus, IndexationJob
+from core.models.catalog import DocumentStatus, FileFenceKind, IndexationJob
 from cryptography.fernet import Fernet
 
 from .test_file_quota_reservations import _create_user, _reservations
@@ -20,7 +20,10 @@ from .test_job_recovery import PARTITION, _claim, _commit, _enqueue, _expire, _f
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")]
 
-JUST_NOW = datetime.now(UTC) - timedelta(minutes=5)
+
+def _five_minutes_ago() -> datetime:
+    """The cutoff, read in each test: the rows' ages are counted from when they are written."""
+    return datetime.now(UTC) - timedelta(minutes=5)
 
 
 @pytest.fixture
@@ -43,7 +46,7 @@ async def test_a_ray_task_left_unfinished_is_failed_and_gives_back_its_slot(post
     await postgres_store.user_repo.try_reserve_file_slot(user_id, "ray-1", default_quota=50)
     assert await _reservations(postgres_store, user_id) == 1
 
-    failed = await postgres_store.job_repo.fail_abandoned_ray_jobs(error="switched", before=JUST_NOW)
+    failed = await postgres_store.job_repo.fail_abandoned_ray_jobs(error="switched", before=_five_minutes_ago())
 
     row = await _row(postgres_store, "ray-1")
     assert (failed, row["status"], row["error"]) == (1, "FAILED", "switched")
@@ -63,11 +66,33 @@ async def test_a_recent_or_finished_ray_task_and_every_queue_job_are_left_alone(
     queued = await _enqueue(postgres_store, submission)
     await postgres_store.pool.execute("UPDATE jobs SET updated_at = now() - interval '1 day' WHERE id = $1", queued.id)
 
-    assert await postgres_store.job_repo.fail_abandoned_ray_jobs(error="switched", before=JUST_NOW) == 0
+    assert await postgres_store.job_repo.fail_abandoned_ray_jobs(error="switched", before=_five_minutes_ago()) == 0
 
     assert (await _row(postgres_store, "ray-recent"))["status"] == "SERIALIZING"
     assert (await _row(postgres_store, "ray-done"))["status"] == "COMPLETED"
     assert (await _row(postgres_store, queued.id))["status"] == "QUEUED"
+
+
+async def test_a_busy_abandoned_ray_task_does_not_hold_back_the_next_one(postgres_store):
+    """A page full of locked tasks: the next round goes on past them, and comes back to them later."""
+    await postgres_store.partition_repo.create_partition(PARTITION)
+    await _ray_job(postgres_store, "ray-1")
+    await _ray_job(postgres_store, "ray-2")
+
+    async def one_round() -> int:
+        return await postgres_store.job_repo.fail_abandoned_ray_jobs(
+            error="switched", before=_five_minutes_ago(), limit=1
+        )
+
+    async with postgres_store.pool.acquire() as holder, holder.transaction():
+        await holder.execute("SELECT 1 FROM jobs WHERE id = 'ray-1' FOR UPDATE")
+        assert [await one_round(), await one_round()] == [0, 1]
+        assert (await _row(postgres_store, "ray-1"))["status"] == "SERIALIZING"
+        assert (await _row(postgres_store, "ray-2"))["status"] == "FAILED"
+
+    # A full page kept the cursor past ray-2: the empty round that follows starts the scan again.
+    assert [await one_round(), await one_round()] == [0, 1]
+    assert (await _row(postgres_store, "ray-1"))["status"] == "FAILED"
 
 
 async def _content_claims(store) -> list[str]:
@@ -88,7 +113,7 @@ async def test_an_abandoned_ray_tasks_content_claim_is_released_so_its_content_c
             is None
         )
 
-    await postgres_store.job_repo.fail_abandoned_ray_jobs(error="switched", before=JUST_NOW)
+    await postgres_store.job_repo.fail_abandoned_ray_jobs(error="switched", before=_five_minutes_ago())
 
     # Only the abandoned task's claim goes; a task still inside the grace keeps its own.
     assert await _content_claims(postgres_store) == ["task:ray-recent"]
@@ -230,9 +255,7 @@ async def test_a_busy_sweeper_lock_is_not_an_answer_of_zero(postgres_store, wait
 
 async def test_a_committed_job_left_queued_keeps_its_file_locked_until_a_worker_finishes_it(postgres_store, waiting):
     """What the route and env_vars.md tell the operator (review on #1681): the file refuses another writer, and a
-    queue worker run once finishes the job and frees it."""
-    from core.models.catalog import FileFenceKind
-
+    queue worker finishes the job and frees it."""
     committed = await _committed_and_requeued(postgres_store)
     await postgres_store.job_repo.fail_unserved_queue_jobs(error="back to ray")
 
@@ -246,27 +269,6 @@ async def test_a_committed_job_left_queued_keeps_its_file_locked_until_a_worker_
     )
     assert fence.holder_id == committed.id
 
-    # A Ray delete takes the fence over, but once it releases it the next writer finds the queued job holding it
-    # again: deleting the file is no way out, which is why the docs name only the worker.
-    fences = postgres_store.file_fence_repo
-    assert await fences.take_over(
-        partition=PARTITION,
-        file_id=committed.file_id,
-        kind=FileFenceKind.DELETE,
-        holder_id="ray-delete",
-        expected_holder_id=committed.id,
-        ttl_seconds=60,
-    )
-    assert await fences.release(partition=PARTITION, file_id=committed.file_id, holder_id="ray-delete")
-    again = await fences.acquire(
-        partition=PARTITION,
-        file_id=committed.file_id,
-        kind=FileFenceKind.METADATA,
-        holder_id="ray-update",
-        ttl_seconds=60,
-    )
-    assert again.holder_id == committed.id
-
     # A queue worker claims it, finds its commit, and completes it: the fence goes.
     await _make_due(postgres_store, committed.id)
     [attempt] = await _claim(postgres_store)
@@ -279,3 +281,33 @@ async def test_a_committed_job_left_queued_keeps_its_file_locked_until_a_worker_
     )
     assert (await _row(postgres_store, committed.id))["status"] == "COMPLETED"
     assert await _fence_holder(postgres_store, committed.file_id) is None
+
+
+async def test_deleting_the_file_ends_a_committed_job_left_queued(postgres_store, waiting):
+    """The other way out, through the statements a Ray delete runs: it takes the fence over, then removes the row."""
+    committed = await _committed_and_requeued(postgres_store)
+    await postgres_store.job_repo.fail_unserved_queue_jobs(error="back to ray")
+    fences = postgres_store.file_fence_repo
+    assert await fences.take_over(
+        partition=PARTITION,
+        file_id=committed.file_id,
+        kind=FileFenceKind.DELETE,
+        holder_id="ray-delete",
+        expected_holder_id=committed.id,
+        ttl_seconds=60,
+    )
+
+    assert await postgres_store.document_repo.remove_file_from_partition(file_id=committed.file_id, partition=PARTITION)
+    assert await fences.release(partition=PARTITION, file_id=committed.file_id, holder_id="ray-delete")
+
+    row = await _row(postgres_store, committed.id)
+    assert (row["status"], row["error_code"]) == ("CANCELLED", "deleted")
+    # The next writer gets the file: the job no longer takes the fence back.
+    again = await fences.acquire(
+        partition=PARTITION,
+        file_id=committed.file_id,
+        kind=FileFenceKind.METADATA,
+        holder_id="ray-update",
+        ttl_seconds=60,
+    )
+    assert again.holder_id == "ray-update"
