@@ -576,11 +576,13 @@ serves:
      machine with the cluster's Ray and Python versions:
 
      ```bash
-     python -c 'import ray; ray.init(address="ray://<Ray head>:10001", namespace="openrag"); [ray.kill(ray.get_actor(n), no_restart=True) for n in ray.util.list_named_actors()]'
+     python -c 'import ray, time; ray.init(address="ray://<Ray head>:10001", namespace="openrag"); [ray.kill(ray.get_actor(n), no_restart=True) for n in ray.util.list_named_actors()]; [time.sleep(1) for _ in range(120) if ray.util.list_named_actors()]; print(ray.util.list_named_actors() or "none left")'
      ```
 
-     That leaves the actors of other namespaces alone. Retiring this release's
-     indexer generation, as in
+     `ray.kill` returns before the actor is gone, so the command waits up to two
+     minutes for the namespace to empty. Go on only once it prints `none left`;
+     run it again otherwise. That leaves the actors of other namespaces alone.
+     Retiring this release's indexer generation, as in
      [Retire an old indexer actor generation](/openrag/documentation/deploy_ray_cluster/#retire-an-old-indexer-actor-generation),
      is not enough: it removes only the dispatcher and workers.
 2. Downgrade the database to the last revision of the release you go back to,
@@ -646,7 +648,12 @@ serves:
 
      Go on only if the conditions it printed include `Complete`, not `Failed`. If
      it printed none, the Job has not finished in 30 minutes, or never started:
-     `kubectl describe job -n "$NS" "$JOB"` says why. Then delete it,
+     `kubectl describe job -n "$NS" "$JOB"` says which. A Job still running is
+     still downgrading: don't delete it, which would stop the downgrade midway.
+     Run the `for` loop and the two `kubectl` commands after it again, without
+     the `JOB=` line and the `kubectl create` before them; in a new shell, first
+     set `JOB` to the Job's name (`kubectl get jobs -n "$NS"`). Delete the Job
+     once it has finished, or if it never started,
      `kubectl delete job -n "$NS" "$JOB"`.
 
    Then check that the database is at `REVISION`: in the OpenRAG database,
