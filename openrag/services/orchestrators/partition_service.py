@@ -695,12 +695,6 @@ class PartitionService:
         new_field = getattr(embedders.get(embedder), "vector_field", None)
         if old_field is not None and old_field == new_field:
             return
-        if await self._partition_repo.get_partition_file_count(partition) > 0:
-            raise ConflictError(
-                f"Partition '{partition}' has indexed files, which would disappear from search "
-                f"if its embedder changed. Use POST /partition/{partition}/embedder-swap to re-embed them.",
-                code="PARTITION_HAS_INDEXED_FILES",
-            )
         # An upload in flight has no file row yet, but already writes with the old embedder.
         active = await self._count_active_indexing_tasks(partition)
         if active:
@@ -714,6 +708,15 @@ class PartitionService:
             raise ConflictError(
                 f"A file is being copied into partition '{partition}'. Change its embedder once the copy finishes.",
                 code="INDEXING_IN_PROGRESS",
+            )
+        # Last: a task or copy that ended before the checks above has its file row
+        # by now, and the fence lets no new one start. Counted first, one that
+        # finished in between would be in neither count.
+        if await self._partition_repo.get_partition_file_count(partition) > 0:
+            raise ConflictError(
+                f"Partition '{partition}' has indexed files, which would disappear from search "
+                f"if its embedder changed. Use POST /partition/{partition}/embedder-swap to re-embed them.",
+                code="PARTITION_HAS_INDEXED_FILES",
             )
 
     async def _count_active_indexing_tasks(self, partition: str) -> int:

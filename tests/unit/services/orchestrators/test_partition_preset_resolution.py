@@ -557,6 +557,31 @@ async def test_an_embedder_change_waits_for_a_copy_in_flight():
     assert repo._store["p1"]["embedder"] == "default"
 
 
+@pytest.mark.parametrize("work", ["upload", "copy"])
+@pytest.mark.asyncio
+async def test_an_embedder_change_sees_the_file_of_work_that_ends_during_its_checks(work):
+    """It writes its file row, then stops counting as in progress: the files must be counted after it (#1686 review)."""
+    from core.utils.exceptions import ConflictError
+
+    repo = _FakePartitionRepo(rows=[_full_row("p1")])
+    svc = _make_service(repo, settings=_settings(embedders=("default", "bge-m3")))
+
+    async def ends_now(*_args, **_kwargs):
+        repo._counts["p1"] = 1
+        return 0
+
+    if work == "upload":
+        svc._count_active_indexing_tasks = ends_now
+    else:
+        repo.copy_in_progress = ends_now
+
+    with pytest.raises(ConflictError) as exc:
+        await svc.update_partition("p1", embedder="bge-m3")
+
+    assert exc.value.code == "PARTITION_HAS_INDEXED_FILES"
+    assert repo._store["p1"]["embedder"] == "default"
+
+
 @pytest.mark.asyncio
 async def test_naming_the_endpoint_the_alias_resolves_to_is_not_a_change():
     """Same vector field, so nothing is left behind."""
