@@ -191,8 +191,7 @@ back, once this release is stopped, from this release's image, down to the last
 revision of the release you go back to, not only to `28e0fe341729-1`, the revision
 before this migration: this release adds others, which the previous release
 doesn't know either. The commands, and why this release must be stopped first,
-are in [the OIDC sessions rollback](#openrag-unreleased-oidc-sessions-outside-utc),
-steps 1 and 2, which apply with or without OIDC.
+are in [Roll back from the OIDC UTC release](#roll-back-from-the-oidc-utc-release), steps 1 and 2.
 
 Each new
 file's row still names its path, and the previous release offers it for "Save as"
@@ -417,7 +416,8 @@ it; a managed PostgreSQL may not. To check:
 - in the OpenRAG database, as the user OpenRAG connects with, `SHOW timezone;`
   returns `UTC` or `Etc/UTC`.
 
-If both do, skip this section.
+If both do, skip this section, except to roll back this release: its
+[rollback](#roll-back-from-the-oidc-utc-release) applies to every deployment, OIDC or not.
 
 `oidc_sessions` stores its dates without a time zone. The previous release wrote
 them in the API's local time and compared them with the database's. This release
@@ -435,7 +435,8 @@ The commands use the variables of
 1. Stop traffic and wait until no indexing task is active, as in
    [where uploaded files are stored](#openrag-unreleased-where-uploaded-files-are-stored).
    Then stop every API replica of the previous release, and keep the new one from
-   starting:
+   starting. Stop a standalone MCP server (`openrag/api/mcp/server.py`) too, if
+   you run one: it writes to the tables this release's migrations change.
    - **Docker Compose:** `$DC stop $SVC`. `up -d` alone would replace the container
      with no gap to empty the table in.
    - **Kubernetes:** scale the previous release to zero, and wait for its pods to
@@ -504,9 +505,13 @@ The commands use the variables of
    database, as the user OpenRAG connects with:
    - **Docker Compose, with the bundled PostgreSQL (`rdb`):**
      `$DC exec rdb psql -U "$PG_USER" -d "$DB" -c "DELETE FROM oidc_sessions"`;
-   - **Kubernetes, with the bundled PostgreSQL:**
+   - **Kubernetes, with the bundled PostgreSQL:** the `helm upgrade` of step 1
+     restarts it (see
+     [the bundled PostgreSQL image](#openrag-unreleased-the-bundled-postgresql-image)),
+     so wait until it is back first:
 
      ```bash
+     kubectl rollout status -n "$NS" statefulset/"${PG_POD%-0}" --timeout=10m
      kubectl exec -n "$NS" "$PG_POD" -- env PGDATABASE="$DB" \
        sh -c 'PGPASSWORD="${POSTGRES_PASSWORD:-$(cat "$POSTGRES_PASSWORD_FILE")}" psql -h 127.0.0.1 -U "${POSTGRES_USER:-postgres}" -c "DELETE FROM oidc_sessions"'
      ```
@@ -535,25 +540,49 @@ The commands use the variables of
    - **`ENABLE_RAY_SERVE=true`:** nothing more to do: the OpenRAG containers or pods
      deploy this release's API on the Ray cluster when they start.
 
+   Start this release's MCP server too, if you run one.
+
    Everyone signs in again. API tokens are not affected.
 
-To roll back, nothing of either release may serve until the table is empty, and
-any database downgrade runs while nothing serves:
+### Roll back from the OIDC UTC release
+
+These steps apply to every deployment, OIDC or not: the downgrade in step 2 is
+what [where uploaded files are stored](#openrag-unreleased-where-uploaded-files-are-stored)
+requires. "Upgrade step" refers to the numbered list above. Nothing of either
+release may serve until the table is empty, and the downgrade runs while nothing
+serves:
 
 1. Stop traffic and wait until no indexing task is active
    (`GET /queue/tasks?task_status=active`, with an admin token, returns no
-   task): on a Ray cluster
-   outside the OpenRAG pod or container (`ray.enabled: true`, or `RAY_ADDRESS`),
-   this release's workers outlive its API, and one still indexing would write to
-   the rows the downgrade rewrites. Then stop every replica of this release: on Docker
-   Compose, `$DC stop $SVC`, and with the indexing queue's worker (profile `queue`)
-   `$DC --profile queue stop $SVC indexing-worker-cpu`, since it writes to tables the
-   downgrade drops; on Kubernetes, the `kubectl scale` and
-   `kubectl wait` of step 1, without its `helm upgrade`; under Ray Serve, delete
-   the application as in step 1. On an external Ray cluster, retire this
-   release's indexer generation too, as described in
-   [Retire an old indexer actor generation](/openrag/documentation/deploy_ray_cluster/#retire-an-old-indexer-actor-generation):
-   its idle workers would otherwise keep the GPUs the previous release's need.
+   task): on a Ray cluster outside the OpenRAG pod or container
+   (`ray.enabled: true`, or `RAY_ADDRESS`), this release's workers outlive its
+   API, and one still indexing would write to the rows the downgrade rewrites.
+   Then stop everything of this release that writes to the database:
+   - **Docker Compose:** `$DC stop $SVC`, and with the indexing queue's worker
+     (profile `queue`) `$DC --profile queue stop $SVC indexing-worker-cpu`, since it
+     writes to tables the downgrade drops.
+   - **Kubernetes:** the `kubectl scale` and `kubectl wait` of upgrade step 1,
+     without its `helm upgrade`.
+   - **Ray Serve:** delete the application, as in upgrade step 1.
+   - **A standalone MCP server** of this release, if you run one: it writes to
+     the tables the downgrade changes.
+   - **The Ray cluster's OpenRAG actors**, with `ray.enabled: true` or an external
+     cluster: this release's task completion tracker is a detached actor, which
+     goes on writing to `jobs`, `users` and `file_quota_reservations` without an
+     API, and which the previous release reuses instead of starting its own.
+     With `ray.enabled: true`, delete the Ray pods and wait for the new ones, as
+     in upgrade step 1: no OpenRAG actor runs on them until an API starts. On an
+     external cluster, remove every actor in the `openrag` Ray namespace, from a
+     machine with the cluster's Ray and Python versions:
+
+     ```bash
+     python -c 'import ray; ray.init(address="ray://<Ray head>:10001", namespace="openrag"); [ray.kill(ray.get_actor(n), no_restart=True) for n in ray.util.list_named_actors()]'
+     ```
+
+     That leaves the actors of other namespaces alone. Retiring this release's
+     indexer generation, as in
+     [Retire an old indexer actor generation](/openrag/documentation/deploy_ray_cluster/#retire-an-old-indexer-actor-generation),
+     is not enough: it removes only the dispatcher and workers.
 2. Downgrade the database to the last revision of the release you go back to,
    from this release's image, with `REVISION` set to that revision:
 
@@ -571,6 +600,15 @@ any database downgrade runs while nothing serves:
    among them. Run it only once this release is stopped: downgraded while it still
    serves, its code would write `object_key` to rows again, and a pod that
    restarts with `runMigrationsInApp` would upgrade the database again.
+
+   The downgrade drops what those migrations added, and upgrading again does not
+   bring it back: besides `object_key`, the indexing queue's columns of `jobs`,
+   `files.indexed_by_job`, each user's `unfinished_jobs_limit`, and
+   `queue_superseded_uploads`, so the replaced uploads it lists for deletion stay
+   in the store. What the upgrade changed in the retrieval presets stays changed
+   (see [query expansion removed](#openrag-unreleased-query-expansion-removed)):
+   the `multiquery` and `hyde` presets it deleted don't come back, and a kept one
+   no longer has a `type`, so the previous release runs it as `single`.
    - **Docker Compose**, from the checkout of this release:
 
      ```bash
@@ -584,9 +622,10 @@ any database downgrade runs while nothing serves:
      Service would send it traffic), its probes, ports and GPU:
 
      ```bash
+     JOB="openrag-downgrade-$(date +%s)"
      kubectl get deploy -n "$NS" "$FULLNAME-openrag" -o json \
-       | jq --arg rev "$REVISION" '{apiVersion: "batch/v1", kind: "Job",
-           metadata: {name: "openrag-downgrade"},
+       | jq --arg rev "$REVISION" --arg job "$JOB" '{apiVersion: "batch/v1", kind: "Job",
+           metadata: {name: $job},
            spec: {backoffLimit: 0, template: {spec: (.spec.template.spec
              | .restartPolicy = "Never"
              | .containers |= map(select(.name == "openrag")
@@ -595,28 +634,45 @@ any database downgrade runs while nothing serves:
                  | .command = ["uv", "run", "--no-dev", "alembic", "-c",
                      "/app/openrag/services/persistence/migrations/alembic/alembic.ini",
                      "downgrade", $rev]))}}}' \
-       | kubectl create -n "$NS" -f -
-     until kubectl get job -n "$NS" openrag-downgrade \
-         -o jsonpath='{.status.conditions[?(@.status=="True")].type}' | grep -Eq 'Complete|Failed'; do
-       sleep 5
-     done
-     kubectl get job -n "$NS" openrag-downgrade -o jsonpath='{.status.conditions[?(@.status=="True")].type}{"\n"}'
-     kubectl logs -n "$NS" job/openrag-downgrade
+       | kubectl create -n "$NS" -f - \
+       && for _ in $(seq 360); do  # up to 30 minutes
+         kubectl get job -n "$NS" "$JOB" \
+           -o jsonpath='{.status.conditions[?(@.status=="True")].type}' | grep -Eq 'Complete|Failed' && break
+         sleep 5
+       done
+     kubectl get job -n "$NS" "$JOB" -o jsonpath='{.status.conditions[?(@.status=="True")].type}{"\n"}'
+     kubectl logs -n "$NS" job/"$JOB"
      ```
 
-     Go on only if the conditions it printed include `Complete`, not `Failed`.
-     Delete the Job either way, `kubectl delete job -n "$NS" openrag-downgrade`: a
-     Job left from an earlier attempt makes `kubectl create` fail, and the loop
-     would then report that one.
-3. Empty the table, as in step 2.
+     Go on only if the conditions it printed include `Complete`, not `Failed`. If
+     it printed none, the Job has not finished in 30 minutes, or never started:
+     `kubectl describe job -n "$NS" "$JOB"` says why. Then delete it,
+     `kubectl delete job -n "$NS" "$JOB"`.
+
+   Then check that the database is at `REVISION`: in the OpenRAG database,
+   `SELECT version_num FROM alembic_version` returns it, and only it. Run it as
+   the `DELETE` of upgrade step 2 is run, for example on Docker Compose with the
+   bundled PostgreSQL:
+   `$DC exec rdb psql -U "$PG_USER" -d "$DB" -tAc "SELECT version_num FROM alembic_version"`.
+   Don't go on otherwise: the previous release would fail on it, or start on a
+   schema it doesn't expect.
+3. Empty the table, as in upgrade step 2 (PostgreSQL has not restarted this
+   time, so its wait returns at once).
 4. Start the previous release: on Docker Compose, first remove this release's
    queue worker if you ran it, `$DC --profile queue rm -sf indexing-worker-cpu` from
    this release's checkout (the previous release has none, so its `up` leaves it
    running), then `$DC up -d` from the previous release's checkout;
-   on Kubernetes, the `helm upgrade` commands of steps 1 and 3 with the previous
-   chart's `--version` and the values you deployed it with, recreating the Ray
-   pods between them as in step 1. Not `helm rollback`, which brings the previous
-   replicas back at once.
+   on Kubernetes, the `helm upgrade` commands of upgrade steps 1 and 3 with the
+   previous chart's `--version` and the values you deployed it with, recreating
+   the Ray pods between them as in upgrade step 1. Not `helm rollback`, which
+   brings the previous replicas back at once. Unless your values set
+   `postgresql.image`, add this release's image digest to the values file you
+   deploy the previous release with, as `postgresql.image.digest` (its value in
+   `helm show values oci://ghcr.io/linagora/openrag-stack --version "$CHART_VERSION"`),
+   and keep it there for its later upgrades: the previous chart runs the
+   sub-chart's `latest`, which follows the newest PostgreSQL, majors included,
+   and an image of another major than the data directory's does not start. Then
+   start the previous release's MCP server, if you run one.
 
 This keeps the previous release from misreading this release's sessions, but its
 own problem comes back: when the API and PostgreSQL are in different time zones,

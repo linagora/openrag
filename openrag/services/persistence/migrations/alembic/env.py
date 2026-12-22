@@ -50,9 +50,13 @@ if (not preset_url) or preset_url.startswith("driver://"):
         port=rdb_port,
         database=database,
     )
+    # Alembic reads the option back with ``%``-interpolation, and the URL can
+    # hold a ``%``: the password's special characters are percent-encoded, and a
+    # database name keeps its own. Escape it as ``ConnectionManager`` does, or
+    # set_main_option raises.
     config.set_main_option(
         "sqlalchemy.url",
-        database_url.render_as_string(hide_password=False),
+        database_url.render_as_string(hide_password=False).replace("%", "%%"),
     )
 
 # Metadata target for autogenerate is imported from

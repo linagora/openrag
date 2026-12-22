@@ -103,20 +103,30 @@ def test_the_alembic_command_still_configures_logging_from_its_ini(capsys, file_
 
 
 @pytest.mark.parametrize(
-    ("database", "expected"),
-    [("custom_db", "custom_db"), (None, "partitions_for_collection_my_collection")],
+    ("database", "password", "expected"),
+    [
+        ("custom_db", "p", "custom_db"),
+        # Empty, not unset: load_config() runs load_dotenv(), which would put back
+        # a POSTGRES_DATABASE from a developer's .env, but never replaces a set
+        # variable, and the loader ignores an empty one.
+        ("", "p", "partitions_for_collection_my_collection"),
+        # A % in the URL, from the encoded password and from the database name:
+        # Alembic's %-interpolation must not see them.
+        ("custom%db", "p@ss%word", "custom%db"),
+    ],
+    ids=["database", "collection-fallback", "special-characters"],
 )
-def test_the_alembic_command_targets_the_database_the_app_uses(monkeypatch, file_config_calls, database, expected):
+def test_the_alembic_command_targets_the_database_the_app_uses(
+    monkeypatch, file_config_calls, database, password, expected
+):
     """``alembic downgrade`` run by hand must reach POSTGRES_DATABASE, not only the collection's database."""
     from alembic.config import Config
     from core.config import get_settings
     from sqlalchemy.engine import make_url
 
     monkeypatch.setenv("VDB_COLLECTION_NAME", "my_collection")
-    if database is None:
-        monkeypatch.delenv("POSTGRES_DATABASE", raising=False)
-    else:
-        monkeypatch.setenv("POSTGRES_DATABASE", database)
+    monkeypatch.setenv("POSTGRES_DATABASE", database)
+    monkeypatch.setenv("POSTGRES_PASSWORD", password)
     cfg = Config(str(connection._ALEMBIC_INI))
 
     get_settings.cache_clear()  # env.py reads the cached settings: let it see this environment.
@@ -126,4 +136,6 @@ def test_the_alembic_command_targets_the_database_the_app_uses(monkeypatch, file
     finally:
         get_settings.cache_clear()
 
-    assert make_url(cfg.get_main_option("sqlalchemy.url")).database == expected
+    url = make_url(cfg.get_main_option("sqlalchemy.url"))
+    assert url.database == expected
+    assert url.password == password
