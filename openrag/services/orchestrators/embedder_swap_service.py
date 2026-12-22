@@ -89,6 +89,7 @@ class EmbedderSwapService:
         model_endpoint_repo: ModelEndpointRepository | None = None,
         refresh_endpoints: Callable[[], Awaitable[None]] | None = None,
         task_state_manager_factory: Callable[[], Any] | None = None,
+        count_unfinished_jobs: Callable[[str], Awaitable[int]] | None = None,
         task_lookup_timeout: float = 60.0,
         resume_interval: float = 60.0,
     ) -> None:
@@ -102,6 +103,8 @@ class EmbedderSwapService:
         self._model_endpoint_repo = model_endpoint_repo
         self._refresh_endpoints = refresh_endpoints
         self._task_state_manager_factory = task_state_manager_factory
+        # With the queue backend: a partition's unfinished queue jobs, in place of the Ray tasks.
+        self._count_unfinished_jobs = count_unfinished_jobs
         self._task_lookup_timeout = task_lookup_timeout
         self._resume_interval = resume_interval
         # Jobs running in this process, by partition.
@@ -452,6 +455,8 @@ class EmbedderSwapService:
             raise _SwapStopped
 
     async def _count_active_indexing_tasks(self, partition: str) -> int:
+        if self._count_unfinished_jobs is not None:
+            return await self._count_unfinished_jobs(partition)
         if self._task_state_manager_factory is None:
             return 0
         return await count_active_indexing_tasks(
