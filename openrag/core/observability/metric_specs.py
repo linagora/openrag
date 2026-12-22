@@ -388,6 +388,27 @@ INGEST_TASKS = MetricSpec(
 )
 
 
+#: The queue's lanes, one series each. Bounded by the code (``QUEUE_LANES``),
+#: never by configuration or traffic.
+JOBS_QUEUED = MetricSpec(
+    name="openrag_jobs_queued",
+    description="Indexing jobs waiting in the queue, by lane",
+    kind="gauge",
+    labels=("lane",),
+)
+
+#: What KEDA scales a lane's workers on, and what the backlog alert reads. Age
+#: reacts to a lane that has stopped draining, depth to a burst. Zero when no job
+#: of the lane is waiting for a worker (a job in its retry delay, a cancelled one
+#: and a replace behind another job's fence are not).
+JOBS_OLDEST_QUEUED_SECONDS = MetricSpec(
+    name="openrag_jobs_oldest_queued_seconds",
+    description="Seconds the longest-waiting claimable job of a lane has waited for a worker",
+    kind="gauge",
+    labels=("lane",),
+)
+
+
 # ---------------------------------------------------------------------------
 # Tier 1 — produced on BOTH sides
 # ---------------------------------------------------------------------------
@@ -514,6 +535,8 @@ ALL_SPECS: tuple[MetricSpec, ...] = (
     INGEST_STAGE_HISTORY_PENDING,
     INGEST_STAGE_HISTORY_INCOMPLETE,
     INGEST_TASKS,
+    JOBS_QUEUED,
+    JOBS_OLDEST_QUEUED_SECONDS,
     INFERENCE_REQUESTS_TOTAL,
     INFERENCE_DURATION_SECONDS,
     LLM_TOKENS_TOTAL,
@@ -566,6 +589,8 @@ __all__ = [
     "INGEST_STATUS_VALUES",
     "INGEST_TASKS",
     "INGEST_TASK_STATE_VALUES",
+    "JOBS_OLDEST_QUEUED_SECONDS",
+    "JOBS_QUEUED",
     "LLM_TOKENS_TOTAL",
     "PARSER_POOL_VALUES",
     "STAGE_VALUES",

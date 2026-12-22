@@ -285,6 +285,102 @@ async def test_delete_stops_waiting_replace_and_releases_fence(queue, postgres_s
     assert vectors.delete_by_filter.await_count == 2
 
 
+async def test_delete_waits_for_vector_write_after_the_job_is_reclaimed(queue, postgres_store):
+    from core.utils.exceptions import FileFenceLostError
+
+    dispatcher, _, vectors = queue
+    repo = postgres_store.job_repo
+    await submit(queue)
+    [job] = await repo.claim_jobs(lanes=["gpu-marker"], limit=1, owner="worker", lease_seconds=60)
+
+    guard = {"partition": PARTITION, "file_id": "file", "job_id": job.id, "attempt": job.attempt, "owner": "worker"}
+    deletion = None
+    try:
+        async with repo.vector_write_guard(**guard):
+            deletion = asyncio.create_task(dispatcher.delete_file("file", PARTITION))
+            async with asyncio.timeout(3):
+                while not (await repo.get_job(job.id)).cancel_requested:
+                    await asyncio.sleep(0.01)
+            await postgres_store.pool.execute(
+                "UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1", job.id
+            )
+            await repo.sweep_queue()
+            assert (await repo.get_job(job.id)).status.value == "CANCELLED"
+            assert await repo.has_running_file_job(PARTITION, "file")
+            vectors.delete_by_filter.assert_not_awaited()
+            assert not deletion.done()
+        await asyncio.wait_for(deletion, 3)
+    finally:
+        if deletion is not None and not deletion.done():
+            deletion.cancel()
+            await asyncio.gather(deletion, return_exceptions=True)
+
+    assert vectors.delete_by_filter.await_count == 2
+    with pytest.raises(FileFenceLostError):
+        async with repo.vector_write_guard(**guard):
+            pytest.fail("A reclaimed attempt must not start another vector write.")
+
+
+async def _claimed_guard(queue, postgres_store):
+    repo = postgres_store.job_repo
+    await submit(queue)
+    [job] = await repo.claim_jobs(lanes=["gpu-marker"], limit=1, owner="worker", lease_seconds=60)
+    guard = {"partition": PARTITION, "file_id": "file", "job_id": job.id, "attempt": job.attempt, "owner": "worker"}
+    return repo, job, guard
+
+
+async def test_a_vector_write_may_start_on_a_lease_that_ran_out_before_any_reclaim(queue, postgres_store):
+    """The token decides, as in a catalog commit: refusing it would fail the file instead of retrying it."""
+    from core.utils.exceptions import FileFenceLostError
+
+    repo, job, guard = await _claimed_guard(queue, postgres_store)
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1", job.id
+    )
+
+    async with repo.vector_write_guard(**guard):
+        # The delete probe still sees the write, whatever the lease says.
+        assert await repo.has_running_file_job(PARTITION, "file")
+
+    # Once the sweeper has reclaimed the job, the old attempt is refused.
+    await repo.sweep_queue()
+    assert (await repo.get_job(job.id)).status.value == "QUEUED"
+    with pytest.raises(FileFenceLostError):
+        async with repo.vector_write_guard(**guard):
+            pytest.fail("A reclaimed attempt must not start a vector write.")
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        pytest.param("UPDATE jobs SET cancel_requested = true WHERE id = $1", id="cancel-requested"),
+        pytest.param("UPDATE jobs SET status = 'QUEUED' WHERE id = $1", id="not-serializing"),
+        pytest.param("UPDATE jobs SET lease_owner = 'another-worker' WHERE id = $1", id="owner-changed"),
+        pytest.param("UPDATE jobs SET attempt = attempt + 1 WHERE id = $1", id="attempt-changed"),
+        pytest.param(
+            "UPDATE file_fences SET holder_id = 'another-job' "
+            "WHERE holder_id = $1 AND partition_name = 'dispatch' AND file_id = 'file'",
+            id="fence-lost",
+        ),
+    ],
+)
+async def test_a_vector_write_is_refused_when_any_one_condition_of_the_live_attempt_fails(
+    queue, postgres_store, refusal
+):
+    """Each condition alone refuses the write, so none can be dropped unnoticed."""
+    from core.utils.exceptions import FileFenceLostError
+
+    repo, job, guard = await _claimed_guard(queue, postgres_store)
+    async with repo.vector_write_guard(**guard):
+        pass  # the attempt is live before the change
+
+    await postgres_store.pool.execute(refusal, job.id)
+
+    with pytest.raises(FileFenceLostError):
+        async with repo.vector_write_guard(**guard):
+            pytest.fail("A write of an attempt that is not the live one must not start.")
+
+
 @pytest.mark.parametrize("kind", [FileFenceKind.DELETE, FileFenceKind.METADATA])
 async def test_delete_skips_a_new_partitions_fence(queue, postgres_store, monkeypatch, kind):
     dispatcher, _, vectors = queue

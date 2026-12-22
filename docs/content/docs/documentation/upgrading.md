@@ -187,14 +187,11 @@ startup refuses to start until then. One that doesn't
 (`postgresProvisioning.runMigrationsInApp: false`) starts on the upgraded database
 and lets clients set `object_key` again, and neither `helm rollback` nor its
 migration Job (a `pre-upgrade` hook) runs the downgrade. Run it before rolling
-back, from a pod of this release. `28e0fe341729-1` is the revision before this
-migration, whichever it is; to roll back further, downgrade to the last revision
-of the release you go back to:
-
-```bash
-kubectl exec -n <release namespace> deploy/<fullname>-openrag -- \
-  uv run --no-dev alembic -c /app/openrag/services/persistence/migrations/alembic/alembic.ini downgrade 28e0fe341729-1
-```
+back, once this release is stopped, from this release's image, down to the last
+revision of the release you go back to, not only to `28e0fe341729-1`, the revision
+before this migration: this release adds others, which the previous release
+doesn't know either. The commands, and why this release must be stopped first,
+are in [Roll back from the OIDC UTC release](#roll-back-from-the-oidc-utc-release), steps 1 and 2.
 
 Each new
 file's row still names its path, and the previous release offers it for "Save as"
@@ -369,6 +366,46 @@ the bucket was used are still under `DATA_DIR`:
 see [Uploaded files no catalog row uses](/openrag/documentation/catalog_reconciliation/#uploaded-files-no-catalog-row-uses)
 for that case.
 
+## OpenRAG UNRELEASED: a failed-auth lockout
+
+A locked-out client address still has the credentials OpenRAG generates checked:
+user tokens (`or-` plus 32 lowercase hex digits) and OIDC session tokens. A valid
+one works even if it wasn't used recently from that address; until now, only one
+validated in the last two failure windows did. An invalid one gets `429`. In OIDC
+mode, a browser page with no credential, or with a generated one that failed, asks
+for a login instead of answering `429`, so users behind the address can sign in again.
+
+Credentials that failed together from an address, or a request with none, are no
+longer checked or counted again within the window, lockout or not: a script retrying
+a stale or mistyped token counts one failure per window, and with a limit above 1 can
+no longer keep its address locked out on its own. Only the whole set is remembered: a
+credential that failed, sent with a different one, is checked again and can count
+again. This holds for a credential refused
+for a passing reason too, such as an identity provider outage during a session
+refresh: it isn't checked again until the window passes, unless the session couldn't
+be revoked either: that one is checked again, and during the lockout no credential
+after it is.
+
+A hand-chosen `AUTH_TOKEN` still gets `429` during the lockout, as before, unless it
+has the shape of a generated token or session, or a generated credential that comes
+before it authenticates the request. A session value that failed before a generated
+credential, in a request that credential authenticated, no longer keeps the
+credentials after it from being checked, for as long as that credential is
+remembered. A generated one is still checked first until the lockout's extra checks
+are spent, and stops the request if it can't be settled; after that, it is passed over.
+Failures of different credentials during a lockout now count too, up to five times
+`RATE_LIMIT_AUTH_FAILURE` over a moving window: past that, only generated
+credentials that authenticated from the address in the last two failure windows
+keep working, as they did through any lockout until now, and any other gets `429`,
+on pages too. The loopback address, which Chat's calls to the API share for every
+user, gets fifty times the limit instead.
+
+In OIDC mode, a page or a Chat page load whose credentials fail now counts the
+failure, as an API route always did, and Chat page loads go through the lockout
+like other pages.
+
+Nothing to change on upgrade.
+
 ## OpenRAG UNRELEASED: OIDC sessions outside UTC
 
 This concerns you only with `AUTH_MODE=oidc`, and only if the API or PostgreSQL does
@@ -379,37 +416,274 @@ it; a managed PostgreSQL may not. To check:
 - in the OpenRAG database, as the user OpenRAG connects with, `SHOW timezone;`
   returns `UTC` or `Etc/UTC`.
 
-If both do, skip this section.
+If both do, skip this section, except to roll back this release: its
+[rollback](#roll-back-from-the-oidc-utc-release) applies to every deployment, OIDC or not.
 
 `oidc_sessions` stores its dates without a time zone. The previous release wrote
 them in the API's local time and compared them with the database's. This release
 uses UTC for both. Each release therefore misreads the other's sessions by the
 offset: they end early, or stay valid after their expiry. Never let the two
-releases run side by side, and don't let one inherit the other's sessions. To
-upgrade:
+releases run side by side, and don't let one inherit the other's sessions: the new
+release must not start until the table is empty.
 
-1. Stop every API replica. On Kubernetes, scale the OpenRAG Deployment to zero
-   before `helm upgrade`: without the embedded Ray, the chart replaces the pods one
-   at a time, so both releases would serve together. With `ENABLE_RAY_SERVE=true`,
-   the API runs on the Ray cluster and outlives the OpenRAG pods: stop it there
-   too. If the chart runs that cluster (`ray.enabled: true`), run `helm upgrade`
-   with `--set openrag.replicas=0`, then delete every Ray pod, as in
-   [recreate the Ray pods](#openrag-235-on-kubernetes-recreate-the-ray-pods).
+The commands use the variables of
+[2.2.x to 2.3.0 with Docker Compose](#22x-to-230-with-docker-compose) (`DC`, `SVC`,
+`PG_USER`, `DB`) and of [2.2.x to 2.3.0 on Kubernetes](#22x-to-230-on-kubernetes)
+(`NS`, `RELEASE`, `FULLNAME`, `VALUES`, `PG_POD`, `DB`), with
+`CHART_VERSION` set to this release's chart version. To upgrade:
+
+1. Stop traffic and wait until no indexing task is active, as in
+   [where uploaded files are stored](#openrag-unreleased-where-uploaded-files-are-stored).
+   Then stop every API replica of the previous release, and keep the new one from
+   starting. Stop a standalone MCP server (`openrag/api/mcp/server.py`) too, if
+   you run one: it writes to the tables this release's migrations change.
+   - **Docker Compose:** `$DC stop $SVC`. `up -d` alone would replace the container
+     with no gap to empty the table in.
+   - **Kubernetes:** scale the previous release to zero, and wait for its pods to
+     be gone (if `kubectl wait` reports no matching resources, they already are):
+
+     ```bash
+     kubectl scale -n "$NS" deploy/"$FULLNAME-openrag" --replicas=0
+     kubectl wait -n "$NS" pod -l app.kubernetes.io/name=openrag,app.kubernetes.io/instance="$FULLNAME" \
+       --for=delete --timeout=10m
+     ```
+
+     Do this before `helm upgrade`: with `postgresProvisioning.migrationJob.enabled`,
+     this release's migration Job is a `pre-upgrade` hook, so it runs before Helm
+     touches the Deployment, and the previous release would still serve during
+     the migrations (see
+     [where uploaded files are stored](#openrag-unreleased-where-uploaded-files-are-stored)).
+     Under Ray Serve (`ENABLE_RAY_SERVE=true`) with the OpenRAG pods attached to
+     the chart's Ray cluster (`RAY_ADDRESS` set to its head), the API runs on the
+     Ray head as the application `default`, and keeps serving after the OpenRAG
+     pods are gone. Delete it now, and wait until the second command prints
+     `Application "default" does not exist.`:
+
+     ```bash
+     HEAD_POD=$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster",ray.io/node-type=head -o name)
+     kubectl exec -n "$NS" "$HEAD_POD" -- /app/.venv/bin/serve shutdown -a http://localhost:8265 -y
+     kubectl exec -n "$NS" "$HEAD_POD" -- /app/.venv/bin/serve status -a http://localhost:8265 -n default
+     ```
+
+     Then upgrade to this release with your values file and every `--set` you
+     deploy with, plus `--set openrag.replicas=0`:
+
+     ```bash
+     helm upgrade "$RELEASE" oci://ghcr.io/linagora/openrag-stack \
+       --version "$CHART_VERSION" -n "$NS" -f "$VALUES" --set openrag.replicas=0
+     ```
+
+     Without that flag, `helm upgrade` starts the new pods before the table is
+     emptied. Don't use `--reuse-values`: it keeps the previous chart's defaults.
+
+     If the chart runs the Ray cluster (`ray.enabled: true`), delete every Ray pod
+     too, head included, only now that `helm upgrade` has returned (deleted before,
+     they come back on the previous template), and wait for the new ones to be Ready.
+     Don't scale OpenRAG up: that is step 3.
+
+     ```bash
+     kubectl delete pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster"
+     until kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | grep -q .; do sleep 5; done
+     kubectl wait -n "$NS" pod -l ray.io/cluster="$FULLNAME-raycluster" --for=condition=Ready --timeout=10m
+     ```
+
+   - **`ENABLE_RAY_SERVE=true` on a Ray cluster you run yourself:** the API runs on
+     that cluster, as the Ray Serve application `default`, and outlives the OpenRAG
+     containers. Delete it once they are stopped: one that starts deploys it again.
+     On a cluster that serves only OpenRAG, `serve shutdown -a http://<Ray head>:8265 -y`
+     deletes every application there. On a cluster that serves others too, delete
+     only OpenRAG's, from a machine with the cluster's Ray and Python versions:
+
+     ```bash
+     python -c 'import ray; from ray import serve; ray.init(address="ray://<Ray head>:10001"); serve.delete("default")'
+     ```
+
+     Then wait until `serve status -a http://<Ray head>:8265 -n default` prints
+     `Application "default" does not exist.`: `serve shutdown` returns before the
+     application is gone, and only logs an error when it can't reach the cluster.
 2. Once no API replica of the previous release runs, empty the table in the OpenRAG
-   database:
+   database, as the user OpenRAG connects with:
+   - **Docker Compose, with the bundled PostgreSQL (`rdb`):**
+     `$DC exec rdb psql -U "$PG_USER" -d "$DB" -c "DELETE FROM oidc_sessions"`;
+   - **Kubernetes, with the bundled PostgreSQL:** the `helm upgrade` of step 1
+     restarts it (see
+     [the bundled PostgreSQL image](#openrag-unreleased-the-bundled-postgresql-image)),
+     so wait until it is back first:
 
-   ```sql
-   DELETE FROM oidc_sessions;
-   ```
+     ```bash
+     kubectl rollout status -n "$NS" statefulset/"${PG_POD%-0}" --timeout=10m
+     kubectl exec -n "$NS" "$PG_POD" -- env PGDATABASE="$DB" \
+       sh -c 'PGPASSWORD="${POSTGRES_PASSWORD:-$(cat "$POSTGRES_PASSWORD_FILE")}" psql -h 127.0.0.1 -U "${POSTGRES_USER:-postgres}" -c "DELETE FROM oidc_sessions"'
+     ```
 
-3. Start this release; on Kubernetes, scale the Deployment back up if it still
-   shows zero replicas. Everyone signs in again. API tokens are not affected.
+     It signs in with the pod's own user and password, those of
+     `postgresql.auth.username`, whatever its secret's key is called.
 
-To roll back, do the same in the other direction: stop every replica of this
-release, empty the table, then start the previous one. This keeps the previous
-release from misreading this release's sessions, but its own problem comes back:
-when the API and PostgreSQL are in different time zones, logins can fail, or a
-session can stay valid after its expiry.
+   - **any other PostgreSQL** (`POSTGRES_HOST` set to your own server, on Docker
+     Compose as on Kubernetes): `DELETE FROM oidc_sessions;` in `psql`, on the
+     database OpenRAG uses.
+3. Start this release:
+   - **Docker Compose:** from a checkout of this release, `$DC up -d`.
+   - **Kubernetes:** the `helm upgrade` of step 1, with the same values file and
+     `--set` flags, but without `--set openrag.replicas=0`:
+
+     ```bash
+     helm upgrade "$RELEASE" oci://ghcr.io/linagora/openrag-stack \
+       --version "$CHART_VERSION" -n "$NS" -f "$VALUES"
+     ```
+
+     Helm keeps no flag from step 1: one you leave out falls back to the chart's
+     default. With no values at all, or with `--reuse-values`, Helm keeps the
+     previous revision's, `openrag.replicas=0` included. If
+     `kubectl get deploy -n "$NS" "$FULLNAME-openrag"` still shows zero replicas
+     afterwards, scale it back to your usual count.
+   - **`ENABLE_RAY_SERVE=true`:** nothing more to do: the OpenRAG containers or pods
+     deploy this release's API on the Ray cluster when they start.
+
+   Start this release's MCP server too, if you run one.
+
+   Everyone signs in again. API tokens are not affected.
+
+### Roll back from the OIDC UTC release
+
+These steps apply to every deployment, OIDC or not: the downgrade in step 2 is
+what [where uploaded files are stored](#openrag-unreleased-where-uploaded-files-are-stored)
+requires. "Upgrade step" refers to the numbered list above. Nothing of either
+release may serve until the table is empty, and the downgrade runs while nothing
+serves:
+
+1. Stop traffic and wait until no indexing task is active
+   (`GET /queue/tasks?task_status=active`, with an admin token, returns no
+   task): on a Ray cluster outside the OpenRAG pod or container
+   (`ray.enabled: true`, or `RAY_ADDRESS`), this release's workers outlive its
+   API, and one still indexing would write to the rows the downgrade rewrites.
+   Then stop everything of this release that writes to the database:
+   - **Docker Compose:** `$DC stop $SVC`, and with the indexing queue's worker
+     (profile `queue`) `$DC --profile queue stop $SVC indexing-worker-cpu`, since it
+     writes to tables the downgrade drops.
+   - **Kubernetes:** the `kubectl scale` and `kubectl wait` of upgrade step 1,
+     without its `helm upgrade`.
+   - **Ray Serve:** delete the application, as in upgrade step 1.
+   - **A standalone MCP server** of this release, if you run one: it writes to
+     the tables the downgrade changes.
+   - **The Ray cluster's OpenRAG actors**, with `ray.enabled: true` or an external
+     cluster: this release's task completion tracker is a detached actor, which
+     goes on writing to `jobs`, `users` and `file_quota_reservations` without an
+     API, and which the previous release reuses instead of starting its own.
+     With `ray.enabled: true`, delete the Ray pods and wait for the new ones, as
+     in upgrade step 1: no OpenRAG actor runs on them until an API starts. On an
+     external cluster, remove every actor in the `openrag` Ray namespace, from a
+     machine with the cluster's Ray and Python versions:
+
+     ```bash
+     python -c 'import ray, time; ray.init(address="ray://<Ray head>:10001", namespace="openrag"); [ray.kill(ray.get_actor(n), no_restart=True) for n in ray.util.list_named_actors()]; [time.sleep(1) for _ in range(120) if ray.util.list_named_actors()]; print(ray.util.list_named_actors() or "none left")'
+     ```
+
+     `ray.kill` returns before the actor is gone, so the command waits up to two
+     minutes for the namespace to empty. Go on only once it prints `none left`;
+     run it again otherwise. That leaves the actors of other namespaces alone.
+     Retiring this release's indexer generation, as in
+     [Retire an old indexer actor generation](/openrag/documentation/deploy_ray_cluster/#retire-an-old-indexer-actor-generation),
+     is not enough: it removes only the dispatcher and workers.
+2. Downgrade the database to the last revision of the release you go back to,
+   from this release's image, with `REVISION` set to that revision:
+
+   | Release you go back to | `REVISION` |
+   |---|---|
+   | 2.3.6, 2.3.7 | `f4a5b6c7d8e9` |
+   | 2.3.5 | `f3a4b5c6d7e8` |
+   | 2.3.2 to 2.3.4 | `5e6d7c8b9a01` |
+   | 2.3.0, 2.3.1 | `a7b8c9d0e1f2` |
+
+   A previous release that applies migrations, at startup or through its chart's
+   migration Job (a `pre-upgrade` hook running `upgrade head`), fails on a
+   revision it doesn't know, and this release adds several,
+   [where uploaded files are stored](#openrag-unreleased-where-uploaded-files-are-stored)
+   among them. Run it only once this release is stopped: downgraded while it still
+   serves, its code would write `object_key` to rows again, and a pod that
+   restarts with `runMigrationsInApp` would upgrade the database again.
+
+   The downgrade drops what those migrations added, and upgrading again does not
+   bring it back: besides `object_key`, the indexing queue's columns of `jobs`,
+   `files.indexed_by_job`, each user's `unfinished_jobs_limit`, and
+   `queue_superseded_uploads`, so the replaced uploads it lists for deletion stay
+   in the store. What the upgrade changed in the retrieval presets stays changed
+   (see [query expansion removed](#openrag-unreleased-query-expansion-removed)):
+   the `multiquery` and `hyde` presets it deleted don't come back, and a kept one
+   no longer has a `type`, so the previous release runs it as `single`.
+   - **Docker Compose**, from the checkout of this release:
+
+     ```bash
+     $DC run --rm --no-deps $SVC uv run --no-dev alembic \
+       -c /app/openrag/services/persistence/migrations/alembic/alembic.ini downgrade "$REVISION"
+     ```
+
+   - **Kubernetes:** with the Deployment at zero there is no pod to run it in, so
+     run it as a Job made from the Deployment's pod template, without its labels
+     (the Deployment would otherwise take the pod over and delete it, and the
+     Service would send it traffic), its probes, ports and GPU:
+
+     ```bash
+     JOB="openrag-downgrade-$(date +%s)"
+     kubectl get deploy -n "$NS" "$FULLNAME-openrag" -o json \
+       | jq --arg rev "$REVISION" --arg job "$JOB" '{apiVersion: "batch/v1", kind: "Job",
+           metadata: {name: $job},
+           spec: {backoffLimit: 0, template: {spec: (.spec.template.spec
+             | .restartPolicy = "Never"
+             | .containers |= map(select(.name == "openrag")
+                 | del(.ports, .startupProbe, .readinessProbe, .livenessProbe,
+                       .resources.requests."nvidia.com/gpu", .resources.limits."nvidia.com/gpu")
+                 | .command = ["uv", "run", "--no-dev", "alembic", "-c",
+                     "/app/openrag/services/persistence/migrations/alembic/alembic.ini",
+                     "downgrade", $rev]))}}}' \
+       | kubectl create -n "$NS" -f - \
+       && for _ in $(seq 360); do  # up to 30 minutes
+         kubectl get job -n "$NS" "$JOB" \
+           -o jsonpath='{.status.conditions[?(@.status=="True")].type}' | grep -Eq 'Complete|Failed' && break
+         sleep 5
+       done
+     kubectl get job -n "$NS" "$JOB" -o jsonpath='{.status.conditions[?(@.status=="True")].type}{"\n"}'
+     kubectl logs -n "$NS" job/"$JOB"
+     ```
+
+     Go on only if the conditions it printed include `Complete`, not `Failed`. If
+     it printed none, the Job has not finished in 30 minutes, or never started:
+     `kubectl describe job -n "$NS" "$JOB"` says which. A Job still running is
+     still downgrading: don't delete it, which would stop the downgrade midway.
+     Run the `for` loop and the two `kubectl` commands after it again, without
+     the `JOB=` line and the `kubectl create` before them; in a new shell, first
+     set `JOB` to the Job's name (`kubectl get jobs -n "$NS"`). Delete the Job
+     once it has finished, or if it never started,
+     `kubectl delete job -n "$NS" "$JOB"`.
+
+   Then check that the database is at `REVISION`: in the OpenRAG database,
+   `SELECT version_num FROM alembic_version` returns it, and only it. Run it as
+   the `DELETE` of upgrade step 2 is run, for example on Docker Compose with the
+   bundled PostgreSQL:
+   `$DC exec rdb psql -U "$PG_USER" -d "$DB" -tAc "SELECT version_num FROM alembic_version"`.
+   Don't go on otherwise: the previous release would fail on it, or start on a
+   schema it doesn't expect.
+3. Empty the table, as in upgrade step 2 (PostgreSQL has not restarted this
+   time, so its wait returns at once).
+4. Start the previous release: on Docker Compose, first remove this release's
+   queue worker if you ran it, `$DC --profile queue rm -sf indexing-worker-cpu` from
+   this release's checkout (the previous release has none, so its `up` leaves it
+   running), then `$DC up -d` from the previous release's checkout;
+   on Kubernetes, the `helm upgrade` commands of upgrade steps 1 and 3 with the
+   previous chart's `--version` and the values you deployed it with, recreating
+   the Ray pods between them as in upgrade step 1. Not `helm rollback`, which
+   brings the previous replicas back at once. Unless your values set
+   `postgresql.image`, add this release's image digest to the values file you
+   deploy the previous release with, as `postgresql.image.digest` (its value in
+   `helm show values oci://ghcr.io/linagora/openrag-stack --version "$CHART_VERSION"`),
+   and keep it there for its later upgrades: the previous chart runs the
+   sub-chart's `latest`, which follows the newest PostgreSQL, majors included,
+   and an image of another major than the data directory's does not start. Then
+   start the previous release's MCP server, if you run one.
+
+This keeps the previous release from misreading this release's sessions, but its
+own problem comes back: when the API and PostgreSQL are in different time zones,
+logins can fail, or a session can stay valid after its expiry.
 
 ## OpenRAG 2.3.7: the reranker model revision
 
@@ -636,7 +910,7 @@ Then, before starting OpenRAG, or recreating it if 2.3.6 is running:
   lasts 15 days, restarts included.
 
 Generate each new value with `printf 'or-%s\n' "$(openssl rand -hex 16)"`: an
-`AUTH_TOKEN` in that format keeps working during a failed-auth lockout (see
+`AUTH_TOKEN` in that format is still checked during a failed-auth lockout (see
 [OpenRAG 2.3.6](#openrag-236)), and each value must be at least 12 characters.
 With Compose, put these values in the environment file 2.3.6 reads, the one
 `OPENRAG_ENV_FILE` names (`infra/compose/.env` by default): 2.3.6 ignores

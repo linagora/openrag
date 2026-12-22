@@ -825,6 +825,68 @@ async def test_store_stage_stamps_a_queue_attempt_next_to_the_task_id():
     assert chunks[0].metadata["_openrag_indexing_attempt"] == 3
 
 
+class _EventStore(FakeVectorStore):
+    """Records the order of the guard's entry and exit around the store's upsert."""
+
+    def __init__(self, events: list[str]) -> None:
+        super().__init__(count=1)
+        self.events = events
+
+    async def upsert(self, chunks, collection="default", **kwargs) -> int:
+        self.events.append("upsert")
+        return await super().upsert(chunks, collection, **kwargs)
+
+
+def _guard_recording(events: list[str], *, refuse: Exception | None = None):
+    @asynccontextmanager
+    async def guard():
+        events.append("enter")
+        if refuse is not None:
+            raise refuse
+        try:
+            yield
+        finally:
+            events.append("exit")
+
+    return guard
+
+
+@pytest.mark.asyncio
+async def test_store_stage_upserts_only_while_it_holds_the_vector_write_guard():
+    events: list[str] = []
+    row = {"chunks": [Chunk(id="c1", text="alpha", embedding=[1.0])], "vector_write_guard": _guard_recording(events)}
+
+    await store_stage(row, _EventStore(events))
+
+    assert events == ["enter", "upsert", "exit"]
+    assert row["stage"] == "stored"
+
+
+@pytest.mark.asyncio
+async def test_store_stage_does_not_upsert_when_the_guard_refuses_the_attempt():
+    events: list[str] = []
+    refusal = RuntimeError("attempt no longer live")
+    row = {
+        "chunks": [Chunk(id="c1", text="alpha", embedding=[1.0])],
+        "vector_write_guard": _guard_recording(events, refuse=refusal),
+    }
+
+    with pytest.raises(RuntimeError, match="no longer live"):
+        await store_stage(row, _EventStore(events))
+
+    assert events == ["enter"]
+
+
+@pytest.mark.asyncio
+async def test_store_stage_takes_no_guard_for_a_write_of_no_chunks():
+    events: list[str] = []
+    row = {"chunks": [], "vector_write_guard": _guard_recording(events)}
+
+    await store_stage(row, _EventStore(events))
+
+    assert "enter" not in events
+
+
 @pytest.mark.asyncio
 async def test_attempt_cleanup_removes_only_its_own_or_earlier_attempts():
     store = FakeVectorStore(count=2)
