@@ -354,7 +354,9 @@ class JobRepository(ABC):
         cleanup. Returns the ids failed, whose callbacks the caller sends.
         Looks at ``limit`` candidates after id ``after``. A job whose locks are
         busy, and one that already committed its file (I8: it never ends
-        ``FAILED``; it finishes when a queue worker runs again), is left queued.
+        ``FAILED``), is left queued. Such a job keeps its file's fence, so the
+        file refuses a replace, a metadata update and a copy into it until a
+        queue worker finishes the job: nothing on the Ray backend ends it.
         """
 
     @abstractmethod
