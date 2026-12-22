@@ -1,8 +1,9 @@
 """What the chat steps need from outside: retrieval, the prompt library, workspaces and web search.
 
 The ``classic`` graph's steps (``services.chat.classic``), the capabilities
-(``services.capabilities``) and ``ChatService`` are typed against these ports,
-not against the services behind them. ``di.chat`` passes the services, which
+(``services.capabilities``), the agent's tools (``services.tools``) and
+``ChatService`` are typed against these ports, not against the services
+behind them. ``di.chat`` passes the services, which
 match them as they are; a test passes fakes. Each port declares only what the
 chat calls. The model is the core ``LLM``.
 """
@@ -55,6 +56,15 @@ class DocumentRetrieval(Protocol):
         From *resolved_plan*'s pipelines when given, else from
         *partition_configs*, the request's snapshot of the partition settings
         (``None``: the cache, refreshed first).
+        """
+        ...
+
+    async def surrounding_chunks(
+        self, chunks: list[Chunk], *, partition: str, file_id: str | None = None
+    ) -> list[Chunk]:
+        """The chunks on either side of each of *chunks* in *partition*, and in *file_id* when given.
+
+        Only the agent's ``read_passage`` calls it, so a fake for ``classic`` may leave it out.
         """
         ...
 

@@ -203,6 +203,38 @@ def _embedder_svc(
 
 
 @pytest.mark.asyncio
+async def test_surrounding_chunks_come_from_the_partitions_own_searcher():
+    svc, default_searcher, searchers = _embedder_svc(
+        {"p1": "embed-a", "p2": "embed-b"}, {"embed-a": "vector_embed_a", "embed-b": "vector_embed_b"}
+    )
+    searchers["embed-b"] = FakeSearcher()
+    searchers["embed-b"].surrounding_result = [_chunk("next")]
+
+    out = await svc.surrounding_chunks([_chunk("c")], partition="p2", file_id="f")
+
+    assert [c.id for c in out] == ["next"]
+    (call,) = searchers["embed-b"].surrounding_calls
+    assert [c.id for c in call["chunks"]] == ["c"]
+    assert call["allowed_file_ids"] == ["f"], "only the file's own neighbours"
+    assert default_searcher.surrounding_calls == []
+    assert "embed-a" not in searchers
+
+
+@pytest.mark.asyncio
+async def test_a_failed_neighbour_lookup_is_not_swallowed():
+    searcher = FakeSearcher()
+
+    async def broken(**kwargs):
+        raise RuntimeError("milvus down")
+
+    searcher.get_surrounding_chunks = broken
+    svc = _svc_with_partition_p(searcher)
+
+    with pytest.raises(RuntimeError, match="milvus down"):
+        await svc.surrounding_chunks([_chunk("c")], partition="p")
+
+
+@pytest.mark.asyncio
 async def test_search_uses_the_partition_embedder():
     # The default embedder's field holds no vectors of this partition.
     svc, default_searcher, searchers = _embedder_svc({"p1": "embed-a"}, {"embed-a": "vector_embed_a"})

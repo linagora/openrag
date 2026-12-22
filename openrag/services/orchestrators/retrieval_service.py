@@ -333,6 +333,21 @@ class RetrievalService:
     # Raw semantic search (powers routers/search.py — was indexer.asearch)
     # ------------------------------------------------------------------
 
+    async def surrounding_chunks(
+        self, chunks: list[Chunk], *, partition: str, file_id: str | None = None
+    ) -> list[Chunk]:
+        """The chunks on either side of each of *chunks*, all of *partition*, and of *file_id* when given.
+
+        Read by section id, as retrieval's expansion reads them, through the
+        partition's own searcher, so the chunks of a file no longer in the
+        catalog are left out. Unlike the expansion, a failure propagates: the
+        caller (``read_passage``) asked for these chunks, not for extra context.
+        """
+        ((_partitions, searcher), *_others) = self._pipelines.search_groups([partition])
+        return await searcher.get_surrounding_chunks(
+            chunks=chunks, allowed_file_ids=[file_id] if file_id is not None else None
+        )
+
     async def search(
         self,
         *,
