@@ -270,6 +270,16 @@ class JobRepository(ABC):
         """Whether a queue attempt is running, or left a vector write that may still land."""
         raise NotImplementedError
 
+    async def abandon_file_delete(self, partition: str, file_id: str, *, delete_holder_id: str) -> bool:
+        """Leave the fence of a delete that gave up waiting, so its retry needn't wait for the lease.
+
+        Only for a delete that hasn't touched storage. Every other operation
+        is still refused until the lease ends, no earlier than the file's last
+        write in flight; the next delete takes the fence over at once.
+        ``False`` when ``delete_holder_id`` no longer holds the fence.
+        """
+        raise NotImplementedError
+
     async def count_unfinished_partition_jobs(self, partition: str) -> int:
         """How many queue jobs of *partition* are queued or running: Ray's active tasks, for the queue."""
         raise NotImplementedError

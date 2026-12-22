@@ -237,6 +237,10 @@ _VECTOR_WRITE_ADMISSION_TRIES = 3
 #: The wait for a settled write's record to go. Left behind, it expires.
 _VECTOR_WRITE_CLEAR_TIMEOUT_SECONDS = 5.0
 
+#: The fence holder of a delete that gave up waiting for the file's indexing
+#: to stop, before it touched storage: another delete takes it over at once.
+_ABANDONED_DELETE_PREFIX = "abandoned:"
+
 
 def _vector_write_in_flight(job_id: str) -> str:
     """SQL: a write of the job may still land (``queue_vector_writes``)."""
@@ -2093,6 +2097,24 @@ class PgJobRepository(JobRepository):
             file_id,
         )
 
+    async def abandon_file_delete(self, partition: str, file_id: str, *, delete_holder_id: str) -> bool:
+        abandoned = await self.pool.fetchval(
+            """
+            UPDATE file_fences
+               SET holder_id = $4::text || holder_id,
+                   expires_at = GREATEST(expires_at, (
+                       SELECT max(expires_at) FROM queue_vector_writes WHERE partition_name = $1 AND file_id = $2
+                   ))
+             WHERE partition_name = $1 AND file_id = $2 AND holder_kind = 'delete' AND holder_id = $3
+            RETURNING 1
+            """,
+            partition,
+            file_id,
+            delete_holder_id,
+            _ABANDONED_DELETE_PREFIX,
+        )
+        return abandoned is not None
+
     async def count_unfinished_partition_jobs(self, partition: str) -> int:
         return await self.pool.fetchval(
             """SELECT count(*) FROM jobs
@@ -2136,18 +2158,21 @@ class PgJobRepository(JobRepository):
             # A delete takes over indexing only: another delete or a
             # metadata update keeps its fence while its lease runs, as
             # ``FileFences.acquire_for_delete`` waits for it. Only this same
-            # delete again is let through: a metadata fence is refused
-            # whatever its holder id. Refused before any change, which the
-            # transaction's end would undo anyway.
+            # delete again is let through, and any delete over one that gave
+            # up before touching storage (``abandon_file_delete``): a metadata
+            # fence is refused whatever its holder id. Refused before any
+            # change, which the transaction's end would undo anyway.
             holder = await connection.fetchrow(
                 """
                 SELECT holder_kind FROM file_fences
                  WHERE partition_name = $1 AND file_id = $2 AND expires_at > clock_timestamp()
-                   AND (holder_kind = 'metadata' OR (holder_kind = 'delete' AND holder_id <> $3))
+                   AND (holder_kind = 'metadata'
+                        OR (holder_kind = 'delete' AND holder_id <> $3 AND NOT starts_with(holder_id, $4)))
                 """,
                 partition,
                 file_id,
                 delete_holder_id,
+                _ABANDONED_DELETE_PREFIX,
             )
             if holder is not None:
                 if holder["holder_kind"] == FileFenceKind.DELETE.value:

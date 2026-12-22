@@ -753,6 +753,93 @@ async def test_postgres_too_slow_to_admit_a_vector_write_does_not_charge_the_job
     assert not await repo.has_running_file_job(PARTITION, "file")
 
 
+async def test_a_retried_delete_takes_over_the_one_that_gave_up_waiting(queue, postgres_store):
+    """#1668: once the write can't land any more, the client's retry proceeds; it used to wait for the old lease."""
+    dispatcher, _, vectors = queue
+    dispatcher._timeout = 0.2
+    repo, job, guard = await _claimed_guard(queue, postgres_store)
+    # A write that may land long after the delete's own lease.
+    await _leave_a_write_without_an_answer(repo, {**guard, "timeout": 600.0})
+    with pytest.raises(FileFenceUnavailableError, match="still stopping"):
+        await dispatcher.delete_file("file", PARTITION)
+
+    # Nothing but a delete takes the file meanwhile, for as long as the write may land.
+    fences = postgres_store.file_fence_repo
+    fence = await fences.get_live(partition=PARTITION, file_id="file")
+    write_expiry = await postgres_store.pool.fetchval("SELECT expires_at FROM queue_vector_writes")
+    assert fence.kind == FileFenceKind.DELETE and fence.expires_at >= write_expiry
+    with pytest.raises(ConflictError) as refused:
+        await submit(queue, "two", replace=True)
+    assert refused.value.code == "DOCUMENT_DELETE_IN_PROGRESS"
+    with pytest.raises(ConflictError):
+        await FileFences(fences).acquire_for_metadata(partition=PARTITION, file_id="file", holder_id="metadata")
+
+    await _writes_can_no_longer_land(postgres_store)
+    await repo.give_back_job(job_id=job.id, attempt=job.attempt, owner="worker")
+    await dispatcher.delete_file("file", PARTITION)
+
+    assert vectors.delete_by_filter.await_count == 2
+    assert await fences.get(partition=PARTITION, file_id="file") is None
+
+
+async def test_a_delete_cancelled_while_it_waits_hands_its_fence_to_a_retry(queue, postgres_store):
+    dispatcher, _, vectors = queue
+    repo, job, _ = await _claimed_guard(queue, postgres_store)
+    deletion = asyncio.create_task(dispatcher.delete_file("file", PARTITION))
+    async with asyncio.timeout(3):
+        while not (await repo.get_job(job.id)).cancel_requested:
+            await asyncio.sleep(0.01)
+    await asyncio.sleep(0.1)
+    deletion.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await deletion
+
+    await repo.give_back_job(job_id=job.id, attempt=job.attempt, owner="worker")
+    await dispatcher.delete_file("file", PARTITION)
+    assert vectors.delete_by_filter.await_count == 2
+
+
+async def test_a_delete_still_waiting_keeps_the_file_to_itself(queue, postgres_store):
+    dispatcher, _, vectors = queue
+    repo, job, _ = await _claimed_guard(queue, postgres_store)
+    deletion = asyncio.create_task(dispatcher.delete_file("file", PARTITION))
+    try:
+        async with asyncio.timeout(3):
+            while not (await repo.get_job(job.id)).cancel_requested:
+                await asyncio.sleep(0.01)
+        with pytest.raises(ConflictError) as refused:
+            await dispatcher.delete_file("file", PARTITION)
+        assert refused.value.code == "DOCUMENT_DELETE_IN_PROGRESS"
+        await repo.give_back_job(job_id=job.id, attempt=job.attempt, owner="worker")
+        await asyncio.wait_for(deletion, 3)
+    finally:
+        deletion.cancel()
+        await asyncio.gather(deletion, return_exceptions=True)
+    assert vectors.delete_by_filter.await_count == 2
+
+
+async def test_a_delete_that_failed_on_storage_is_not_handed_over(queue, postgres_store):
+    """Its deletion may still land: a retry that ended first would leave the next upload's chunks to it."""
+    dispatcher, _, _ = queue
+    await submit(queue)
+    repo = postgres_store.job_repo
+    fences = postgres_store.file_fence_repo
+    held = {}
+
+    async def lose_the_database(**_):
+        fence = await fences.get(partition=PARTITION, file_id="file")
+        held["holder"] = fence.holder_id
+        raise FileFenceUnavailableError("file", PARTITION)
+
+    dispatcher._delete_storage = lose_the_database
+    with pytest.raises(FileFenceUnavailableError):
+        await dispatcher.delete_file("file", PARTITION)
+
+    assert (await fences.get(partition=PARTITION, file_id="file")).holder_id == held["holder"]
+    with pytest.raises(ConflictError):
+        await repo.cancel_file_jobs(PARTITION, "file", delete_holder_id="retry")
+
+
 @pytest.mark.parametrize("kind", [FileFenceKind.DELETE, FileFenceKind.METADATA])
 async def test_delete_skips_a_new_partitions_fence(queue, postgres_store, monkeypatch, kind):
     dispatcher, _, vectors = queue
