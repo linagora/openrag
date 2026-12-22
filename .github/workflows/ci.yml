@@ -13,7 +13,12 @@ name: CI
 on:
   push:
     branches: [main, develop]
+  # The default types, plus `ready_for_review`: a draft skips the integration
+  # jobs (api-tests, api-tests-postgres-fences, postgres-ray-integration,
+  # milvus-integration), so leaving draft has to start a full run. A skipped
+  # job reports success, so a green draft hasn't passed them.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
@@ -322,7 +327,7 @@ jobs:
 
   api-tests:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.backend != 'false' }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.changes.outputs.backend != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -426,7 +431,7 @@ jobs:
   # required itself until FILE_FENCES=postgres becomes the default.
   api-tests-postgres-fences:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.backend != 'false' }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.changes.outputs.backend != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -437,7 +442,7 @@ jobs:
   # each is about a minute, most of it setup.
   postgres-ray-integration:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.backend != 'false' }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.changes.outputs.backend != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
@@ -495,7 +500,7 @@ jobs:
 
   milvus-integration:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.backend != 'false' }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.changes.outputs.backend != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     services:
