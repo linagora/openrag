@@ -270,7 +270,9 @@ Service. Timing and threshold settings continue to come from openrag.probes.
 "true" when the API is served by Ray Serve replicas behind the RayCluster head
 Service (port ray-serve) rather than by uvicorn on the openrag Deployment's
 port 8080. Both switches are required: ray.enabled renders the RayCluster,
-ENABLE_RAY_SERVE makes the app hand itself to serve.run. Anything that must
+ENABLE_RAY_SERVE makes the app hand itself to serve.run. The RAY_ADDRESS that
+templates/openrag.yaml requires with ray.enabled is what puts Serve on that
+cluster rather than in a Ray started inside the openrag pod. Anything that must
 target "where the API actually listens" (Ingress backend, metrics discovery)
 branches on this.
 Usage: {{- if eq (include "openrag-stack.rayServeApi" .) "true" }}

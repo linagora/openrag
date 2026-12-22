@@ -143,7 +143,7 @@ REQUIRED_SECRETS = [
 POSTGRES_SUPERUSER = ["--set", "postgresql.auth.postgresPassword=unit-test-superuser-0123"]
 METRICS_FROM = [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "monitoring"}}}]
 #: This release's RayCluster, with the API pointed at it: the chart refuses
-#: ray.enabled=true when the API has neither Ray Serve nor a RAY_ADDRESS.
+#: ray.enabled=true without a RAY_ADDRESS, Ray Serve or not.
 RAY_CLUSTER = ["--set", "ray.enabled=true", "--set", "env.config.RAY_ADDRESS=ray://openrag-raycluster-head-svc:10001"]
 RAY_MONITOR = [*RAY_CLUSTER, "--set", "ray.metrics.podMonitor.enabled=true"]
 POSTGRES_MONITOR = [
@@ -364,13 +364,20 @@ def test_a_ray_address_rendered_from_an_expression_is_external(tmp_path: Path) -
 
 
 @requires_helm
-def test_a_ray_cluster_given_to_no_api_is_refused(tmp_path: Path) -> None:
-    """ray.enabled=true with neither Ray Serve nor a RAY_ADDRESS: the API starts
-    its own Ray inside its pod, the RayCluster does no work, and the Ray PodMonitor
-    scrapes a cluster holding none of the indexing metrics. Refused, naming the fix."""
-    result = _render(_chart(tmp_path), "--set", "ray.enabled=true")
+@pytest.mark.parametrize(
+    "serve",
+    [[], ["--set-string", "env.config.ENABLE_RAY_SERVE=true"]],
+    ids=["uvicorn", "ray-serve"],
+)
+def test_a_ray_cluster_given_to_no_api_is_refused(tmp_path: Path, serve: list[str]) -> None:
+    """ray.enabled=true without a RAY_ADDRESS: the API starts its own Ray inside
+    its pod, and Ray Serve with it, so the probes and the Ingress reach a head
+    that serves nothing (#1552). The RayCluster does no work, and the Ray
+    PodMonitor scrapes a cluster holding none of the indexing metrics. Refused,
+    naming the fix."""
+    result = _render(_chart(tmp_path), "--set", "ray.enabled=true", *serve)
     assert result.returncode != 0
-    assert "neither ENABLE_RAY_SERVE=true nor a RAY_ADDRESS" in result.stderr
+    assert "ray.enabled=true without a RAY_ADDRESS" in result.stderr
     assert "env.config.RAY_ADDRESS: ray://openrag-raycluster-head-svc:10001" in result.stderr
 
 
@@ -380,9 +387,14 @@ def test_a_ray_cluster_given_to_no_api_is_refused(tmp_path: Path) -> None:
     [
         ["--set", "env.config.RAY_ADDRESS=ray://openrag-raycluster-head-svc:10001"],
         ["--set", "env.secrets.RAY_ADDRESS=ray://openrag-raycluster-head-svc:10001"],
-        ["--set-string", "env.config.ENABLE_RAY_SERVE=true"],
+        [
+            "--set-string",
+            "env.config.ENABLE_RAY_SERVE=true",
+            "--set",
+            "env.config.RAY_ADDRESS=ray://openrag-raycluster-head-svc:10001",
+        ],
     ],
-    ids=["address-in-config", "address-in-secrets", "ray-serve"],
+    ids=["address-in-config", "address-in-secrets", "ray-serve-with-address"],
 )
 def test_a_ray_cluster_the_api_uses_renders(tmp_path: Path, api: list[str]) -> None:
     result = _render(_chart(tmp_path), "--set", "ray.enabled=true", *api)
@@ -399,13 +411,17 @@ def test_a_ray_cluster_the_api_uses_renders(tmp_path: Path, api: list[str]) -> N
         # ray.externalCluster says the cluster is outside this release; with
         # ray.enabled=true the cluster is this release's, so it does not count.
         ["--set", "ray.externalCluster=true"],
+        # Ray Serve is no exception: it runs on whatever Ray the API joins.
+        ["--set-string", "env.config.ENABLE_RAY_SERVE=true", "--set", "ray.externalCluster=true"],
+        # An address only in a Secret the chart cannot read gives it none.
+        ["--set-string", "env.config.ENABLE_RAY_SERVE=true", "--set", "env.existingSecret=mine"],
     ],
-    ids=["address-renders-empty", "external-cluster-flag"],
+    ids=["address-renders-empty", "external-cluster-flag", "serve-external-cluster-flag", "serve-existing-secret"],
 )
 def test_a_ray_cluster_is_still_refused_without_an_address_the_api_sees(tmp_path: Path, api: list[str]) -> None:
     result = _render(_chart(tmp_path), "--set", "ray.enabled=true", *api)
     assert result.returncode != 0
-    assert "neither ENABLE_RAY_SERVE=true nor a RAY_ADDRESS" in result.stderr
+    assert "ray.enabled=true without a RAY_ADDRESS" in result.stderr
 
 
 @requires_helm
@@ -437,15 +453,33 @@ def test_the_address_is_read_where_the_api_reads_it(tmp_path: Path, sources: lis
     result = _render(_chart(tmp_path), "--set", "ray.enabled=true", *sources)
     assert (result.returncode != 0) is refused, result.stderr
     if refused:
-        assert "neither ENABLE_RAY_SERVE=true nor a RAY_ADDRESS" in result.stderr
+        assert "ray.enabled=true without a RAY_ADDRESS" in result.stderr
 
 
 @requires_helm
-def test_the_production_values_are_not_refused(tmp_path: Path) -> None:
-    """values-linagora.yaml runs the RayCluster with Ray Serve and no RAY_ADDRESS:
-    the refusal above must not catch it."""
-    result = _render(_chart(tmp_path), "-f", str(CHART_DIR / "values-linagora.yaml"))
-    assert result.returncode == 0, result.stderr
+def test_the_production_values_run_the_api_against_the_ray_cluster(tmp_path: Path) -> None:
+    """values-linagora.yaml runs the API under uvicorn in the openrag pods, attached
+    through RAY_ADDRESS to the RayCluster, not to a Ray started inside the pod
+    (#1552): the Ingress targets the openrag Service, and the head's Serve port
+    stays closed."""
+    # The overlay configures the Ingress; the deployment turns it on.
+    values = [
+        "-f",
+        str(CHART_DIR / "values-linagora.yaml"),
+        "--set",
+        "openrag.ingress.enabled=true",
+        "--set",
+        "openrag.ingress.host=rag.example.com",
+    ]
+    for fullname, extra in (("openrag", []), ("rag", ["--set", "fullnameOverride=rag"])):
+        objects = _objects(_chart(tmp_path / fullname), *values, *extra)
+        env = next(o["data"] for o in objects if o["kind"] == "ConfigMap" and "ENABLE_RAY_SERVE" in o.get("data", {}))
+        assert env["ENABLE_RAY_SERVE"] == "false"
+        assert env["RAY_ADDRESS"] == f"ray://{fullname}-raycluster-head-svc:10001"
+        ingress = next(o for o in objects if o["kind"] == "Ingress" and o["metadata"]["name"] == f"{fullname}-openrag")
+        backend = ingress["spec"]["rules"][0]["http"]["paths"][-1]["backend"]["service"]
+        assert backend == {"name": f"{fullname}-openrag", "port": {"name": "openrag"}}
+        assert f"{fullname}-ray-serve" not in [o["metadata"]["name"] for o in objects if o["kind"] == "NetworkPolicy"]
 
 
 @requires_helm
@@ -717,3 +751,40 @@ def test_the_default_deny_policy_carries_the_chart_version_the_notes_read(tmp_pa
 
     (policy,) = [o for o in objects if o["kind"] == "NetworkPolicy" and o["metadata"]["name"] == "rag-default-deny"]
     assert policy["metadata"]["labels"]["helm.sh/chart"] == f"openrag-stack-{version}"
+
+
+RAY_SERVE = [*RAY_CLUSTER, "--set-string", "env.config.ENABLE_RAY_SERVE=true"]
+
+
+def _ray_serve_policies(objects: list[dict]) -> list[dict]:
+    return [o for o in objects if o["kind"] == "NetworkPolicy" and o["metadata"]["name"] == "openrag-ray-serve"]
+
+
+@requires_helm
+def test_ray_serve_opens_the_heads_serve_port_to_the_ingress(tmp_path: Path) -> None:
+    """Under Ray Serve the Ingress targets the head's ray-serve port, which the
+    default-deny policy only admits from this namespace (#1552). It is opened on
+    the head pod alone: its Ray client, GCS and dashboard ports stay closed."""
+    ingress_on = ["--set", "openrag.ingress.enabled=true", "--set", "openrag.ingress.host=rag.example"]
+    objects = _objects(_chart(tmp_path), *RAY_SERVE, *ingress_on)
+    [policy] = _ray_serve_policies(objects)
+    assert policy["spec"]["podSelector"] == {
+        "matchLabels": {"ray.io/cluster": "openrag-raycluster", "ray.io/node-type": "head"}
+    }
+    assert policy["spec"]["ingress"] == [{"ports": [{"port": "ray-serve", "protocol": "TCP"}]}]
+    # The port it names is the one the Ingress and the head container use.
+    ingress = next(o for o in objects if o["kind"] == "Ingress" and o["metadata"]["name"] == "openrag-openrag")
+    assert ingress["spec"]["rules"][0]["http"]["paths"][-1]["backend"]["service"]["port"]["name"] == "ray-serve"
+    cluster = next(o for o in objects if o["kind"] == "RayCluster")
+    head = cluster["spec"]["headGroupSpec"]["template"]["spec"]["containers"][0]
+    assert "ray-serve" in [p["name"] for p in head["ports"]]
+
+
+@requires_helm
+@pytest.mark.parametrize(
+    "values",
+    [RAY_CLUSTER, [*RAY_SERVE, "--set", "networkPolicy.enabled=false"]],
+    ids=["uvicorn-api", "no-network-policy"],
+)
+def test_the_serve_port_stays_closed_without_ray_serve(tmp_path: Path, values: list[str]) -> None:
+    assert not _ray_serve_policies(_objects(_chart(tmp_path), *values))

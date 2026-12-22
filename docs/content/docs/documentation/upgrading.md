@@ -137,6 +137,63 @@ renders the Secret itself: a `POSTGRES_AUTO_CREATE_DB` in an `env.existingSecret
 in a secret from an external secrets operator replaces `autoCreateDatabase`
 unchecked.
 
+## OpenRAG UNRELEASED on Kubernetes: Ray Serve needs `RAY_ADDRESS`
+
+With `ray.enabled: true` and `ENABLE_RAY_SERVE=true`, the API only deploys Ray
+Serve on the chart's `RayCluster` when `RAY_ADDRESS` points at it. Without
+`RAY_ADDRESS` it starts its own Ray inside the OpenRAG pod and runs Serve there.
+Nothing then listens on the Ray head's `ray-serve` port, which the probes and
+the Ingress target: the startup probe restarts the pod over and over, and the
+Ingress serves no API. Earlier charts rendered that combination, and
+`values-linagora.yaml` used it.
+
+From OpenRAG UNRELEASED, the chart refuses `ray.enabled: true` without a
+`RAY_ADDRESS`, with or without Ray Serve. `values-linagora.yaml` sets it, and
+turns Ray Serve off: the API runs under uvicorn in the OpenRAG pods and sends
+indexing to the `RayCluster`. With your own values, add it before the upgrade.
+The render error prints the exact address:
+
+```yaml
+env:
+  config:
+    RAY_ADDRESS: 'ray://{{ include "openrag-stack.fullname" . }}-raycluster-head-svc:10001'
+```
+
+Put it in `env.config` even when an `env.existingSecret` already carries it: the
+chart cannot read that Secret, and the Secret's copy still wins at runtime.
+
+The Ray pods read the same ConfigMap, but only when they start, and nothing
+they run uses this `RAY_ADDRESS`: they need no restart for it, and run the same
+with it once they next restart. The upgrade also opens the head's
+`ray-serve` port to the Ingress controller when `networkPolicy.enabled` is on (the
+default): before, the default-deny policy admitted only port 8080 from outside the
+namespace, so an Ingress controller in another namespace got no answer.
+
+If you had already set `RAY_ADDRESS` (in an `env.existingSecret`, say) and ran
+Ray Serve on the `RayCluster`, and this upgrade turns Ray Serve off (with
+`values-linagora.yaml`, for one), two things change:
+
+- **Capacity.** The API ran as `RAY_SERVE_NUM_REPLICAS` Serve replicas (`4` by
+  default); under uvicorn it runs one process per OpenRAG pod. Set
+  `openrag.replicas` to the capacity you need: each replica takes the OpenRAG
+  pod's `openrag.resources`, a GPU included by default.
+- **The application `default` keeps running** on the Ray head after the
+  OpenRAG pods have moved to uvicorn: the Ray pods don't restart for it. Its
+  replicas still run the API, background work included, with the previous
+  configuration, and each holds a CPU of the cluster (Ray Serve's default), which
+  indexing then lacks.
+
+Delete the application as soon as the upgrade is done, and wait until the second
+command prints
+`Application "default" does not exist.` (`NS` and `FULLNAME` as in
+[2.2.x to 2.3.0 on Kubernetes](#22x-to-230-on-kubernetes)):
+
+```bash
+HEAD_POD=$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster",ray.io/node-type=head -o name)
+kubectl exec -n "$NS" "$HEAD_POD" -- /app/.venv/bin/serve shutdown -a http://localhost:8265 -y
+kubectl exec -n "$NS" "$HEAD_POD" -- /app/.venv/bin/serve status -a http://localhost:8265 -n default
+```
+
 ## OpenRAG UNRELEASED: where uploaded files are stored
 
 Uploads, `index_url` downloads and `extractText` files are stored under new
@@ -1078,7 +1135,7 @@ the error names the setting.
 
 | The chart refuses | Why | What to change |
 |---|---|---|
-| `openrag.replicas` above 1 | Each pod has its own task state: each pod's job reconciler marks the jobs still queued on the other pods failed, cancelling a task only sees one pod, and, from 2.3.6, each pod's quota sweep gives back the upload slots the other pods hold once they are older than five minutes, so a user can go over their file quota. | Keep `openrag.replicas: 1`, or share one Ray cluster: `ray.enabled: true` together with `env.config.RAY_ADDRESS` or `env.config.ENABLE_RAY_SERVE=true` (see [Notes](/openrag/documentation/kubernetes/#notes)), or an external cluster through `env.config.RAY_ADDRESS`, with `ray.externalCluster: true` when `RAY_ADDRESS` comes from a Secret the chart cannot read. |
+| `openrag.replicas` above 1 | Each pod has its own task state: each pod's job reconciler marks the jobs still queued on the other pods failed, cancelling a task only sees one pod, and, from 2.3.6, each pod's quota sweep gives back the upload slots the other pods hold once they are older than five minutes, so a user can go over their file quota. | Keep `openrag.replicas: 1`, or share one Ray cluster: `ray.enabled: true` together with `env.config.RAY_ADDRESS` (see [Notes](/openrag/documentation/kubernetes/#notes)), or an external cluster through `env.config.RAY_ADDRESS`, with `ray.externalCluster: true` when `RAY_ADDRESS` comes from a Secret the chart cannot read. |
 | Marker, Docling and Whisper workers that don't fit the OpenRAG pod's GPUs | Each worker reserves its `*_NUM_GPUS` of the pod's GPUs (`MARKER_POOL_SIZE` × `MARKER_NUM_GPUS`, `DOCLING_POOL_SIZE` × `DOCLING_NUM_GPUS`, `WHISPER_N_WORKERS` × `WHISPER_NUM_GPUS`). Ray keeps a fraction of a GPU on a single card, and takes a reservation of 1 or more as whole cards, so three workers at 0.6 do not fit on two GPUs. The workers that don't fit never start, and files sent to them fail after the parser's timeout. A preset can select Marker or Docling even when `PDFLOADER` names another parser, and Whisper transcribes audio by default, so the check applies to every deployment with a GPU in the pod, whatever order the workers start in. | Lower the pool sizes or the `*_NUM_GPUS` values, or give the pod more GPUs. A reservation above 1 must be a whole number. |
 
 The chart can check the GPU settings only where it can read them: in `env.config`,

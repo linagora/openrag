@@ -31,8 +31,9 @@ openrag:
 
 ray:
   # This overlay runs the separate RayCluster (GPU node-selectors/resources
-  # below) rather than the embedded ray.init() fallback — both this flag and
-  # env.config.ENABLE_RAY_SERVE must be enabled together (see values.yaml).
+  # below) rather than the embedded ray.init() fallback: this flag and
+  # env.config.RAY_ADDRESS go together (see values.yaml). Without RAY_ADDRESS
+  # the API would start its own Ray inside the openrag pod.
   enabled: true
   nodeSelector:
     gpu-role: serving
@@ -46,7 +47,12 @@ ray:
 
 env:
   config:
-    ENABLE_RAY_SERVE: "true"
+    # The API runs under uvicorn in the openrag pods, which the probes and the
+    # Ingress target, and sends indexing to the RayCluster. Not Ray Serve: it
+    # would run the API in the Ray pods, which don't restart when this
+    # configuration changes and don't get openrag.extraEnv or its volumes.
+    RAY_ADDRESS: 'ray://{{ include "openrag-stack.fullname" . }}-raycluster-head-svc:10001'
+    ENABLE_RAY_SERVE: "false"
 
 reranker:
   nodeSelector:

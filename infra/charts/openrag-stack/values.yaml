@@ -1051,8 +1051,9 @@ openrag:
   # open /metrics is reachable wherever the API is. See
   # docs/documentation/prometheus_metrics.md.
   #
-  # Uvicorn topology only (ray.enabled=false, the default). With Ray Serve
-  # (ray.enabled=true + ENABLE_RAY_SERVE=true, as in values-linagora.yaml) the
+  # Uvicorn topology only (ray.enabled=false, the default, or ray.enabled=true
+  # with ENABLE_RAY_SERVE=false, as in values-linagora.yaml). With Ray Serve
+  # (ray.enabled=true, RAY_ADDRESS and ENABLE_RAY_SERVE=true) the
   # API listens on the RayCluster head Service, not on this Deployment's 8080,
   # and every Serve replica has its own registry: the annotations below are
   # then not rendered and enabling the ServiceMonitor fails the install.
@@ -1084,8 +1085,8 @@ openrag:
       memory: "16Gi"
       nvidia.com/gpu: 1
   # More than 1 needs a Ray cluster shared by the pods: ray.enabled: true with
-  # RAY_ADDRESS or ENABLE_RAY_SERVE=true, or an external cluster through
-  # RAY_ADDRESS (or ray.externalCluster). With the embedded Ray each pod has its
+  # RAY_ADDRESS, or an external cluster through RAY_ADDRESS (or
+  # ray.externalCluster). With the embedded Ray each pod has its
   # own task state, and the chart refuses to render (see upgrading.md).
   replicas: 1
   # Pod placement. The reranker has nodeSelector and runtimeClassName only, not
@@ -1151,7 +1152,7 @@ openrag:
     fsGroup: 10001
   # Probe configuration. The chart keeps these HTTP probes for the direct API
   # and automatically converts them to exec probes against the Ray head when
-  # ENABLE_RAY_SERVE=true.
+  # ENABLE_RAY_SERVE=true (which needs ray.enabled=true and RAY_ADDRESS).
   probes:
     startup:
       httpGet:
@@ -1257,12 +1258,15 @@ env:
     UVICORN_FORWARDED_ALLOW_IPS: "127.0.0.1"
     # Optional white-label name for casual introductions; empty is neutral.
     ASSISTANT_NAME: ""
-    # Requires ray.enabled=true (a separate RayCluster with its own "serve" port
-    # 80 exposed on {{ fullname }}-raycluster-head-svc — see templates/openrag.yaml
-    # Ingress). With the default ray.enabled=false, the app is expected to run
-    # plain uvicorn on APP_PORT instead, which is what container/service/probes
-    # in templates/openrag.yaml are wired for. Flip both together (see
-    # values-linagora.yaml for the ray.enabled=true pairing).
+    # Requires ray.enabled=true and RAY_ADDRESS pointing at that RayCluster: the
+    # API then deploys Ray Serve on the cluster, whose "serve" port 80 is
+    # exposed on {{ fullname }}-raycluster-head-svc (see templates/openrag.yaml
+    # Ingress). Otherwise the app runs plain uvicorn on APP_PORT, which is what
+    # container/service/probes in templates/openrag.yaml are wired for, with
+    # the embedded Ray or, with ray.enabled=true and RAY_ADDRESS, attached to
+    # the RayCluster (as in values-linagora.yaml). Under Serve the API runs in
+    # the Ray pods, which don't restart on configuration changes and don't get
+    # openrag.extraEnv or its volumes.
     ENABLE_RAY_SERVE: "false"
     RAY_SERVE_NUM_REPLICAS: "4"
     RAY_SERVE_PORT: "80"
@@ -1397,6 +1401,8 @@ env:
     TRANSCRIBER_BASE_URL: 'http://{{ .Release.Name }}-whisper-engine-service/v1'
 
     # Ray
+    # Required with ray.enabled=true, Ray Serve or not: without it the API
+    # starts its own Ray inside its pod, and the chart refuses to render.
     # RAY_ADDRESS: 'ray://{{ include "openrag-stack.fullname" . }}-raycluster-head-svc:10001'
     RAY_POOL_SIZE: "1"
     RAY_MAX_TASKS_PER_WORKER: "50"

@@ -2,15 +2,17 @@
 {{- if and $rayServeEnabled (not .Values.ray.enabled) -}}
 {{- fail "ENABLE_RAY_SERVE=true requires ray.enabled=true" -}}
 {{- end -}}
-{{- /* The reverse half of the same contract. With a RayCluster but neither Ray
-   Serve nor a RAY_ADDRESS, the API starts its own Ray inside the openrag pod:
-   the RayCluster does no work, and the Ray PodMonitor scrapes a cluster that
-   holds none of the indexing metrics, so their alerts stay silent. A
-   RAY_ADDRESS the chart cannot read (env.existingSecret, an external secrets
-   provider) belongs in env.config as well: envFrom reads the ConfigMap first,
-   so the Secret's copy still wins at runtime. */ -}}
-{{- if and .Values.ray.enabled (not $rayServeEnabled) (not (include "openrag-stack.rayAddress" .)) -}}
-{{- fail (printf "ray.enabled=true with neither ENABLE_RAY_SERVE=true nor a RAY_ADDRESS: the API would start its own Ray inside the openrag pod, the RayCluster would do no work, and the Ray PodMonitor would scrape a cluster holding none of the indexing metrics. Point the API at the cluster with env.config.RAY_ADDRESS: ray://%s-raycluster-head-svc:10001 (in env.config even when env.existingSecret also carries it), or set env.config.ENABLE_RAY_SERVE=true." (include "openrag-stack.fullname" .)) -}}
+{{- /* The reverse half of the same contract. With a RayCluster but no
+   RAY_ADDRESS, the API starts its own Ray inside the openrag pod, Ray Serve or
+   not: Serve then runs its replicas and its HTTP proxy in that Ray, so nothing
+   listens on the RayCluster head's ray-serve port, which the probes and the
+   Ingress target. The RayCluster does no work either, and the Ray PodMonitor
+   scrapes a cluster that holds none of the indexing metrics, so their alerts
+   stay silent. A RAY_ADDRESS the chart cannot read (env.existingSecret, an
+   external secrets provider) belongs in env.config as well: envFrom reads the
+   ConfigMap first, so the Secret's copy still wins at runtime. */ -}}
+{{- if and .Values.ray.enabled (not (include "openrag-stack.rayAddress" .)) -}}
+{{- fail (printf "ray.enabled=true without a RAY_ADDRESS: the API would start its own Ray inside the openrag pod, Ray Serve included (ENABLE_RAY_SERVE=true serves the API from whatever Ray the API joins), so the probes and the Ingress would target a RayCluster head that serves nothing, the RayCluster would do no work, and the Ray PodMonitor would scrape a cluster holding none of the indexing metrics. Point the API at the cluster with env.config.RAY_ADDRESS: ray://%s-raycluster-head-svc:10001 (in env.config even when env.existingSecret also carries it)." (include "openrag-stack.fullname" .)) -}}
 {{- end -}}
 {{- /* With neither ray.enabled, nor a RAY_ADDRESS, nor ray.externalCluster
    (openrag-stack.embeddedRay), each openrag pod starts its own Ray: its own
@@ -18,7 +20,7 @@
    resources. */ -}}
 {{- $embeddedRay := eq (include "openrag-stack.embeddedRay" .) "true" -}}
 {{- if and $embeddedRay (gt (int .Values.openrag.replicas) 1) -}}
-{{- fail (printf "openrag.replicas=%v with the embedded Ray (ray.enabled=false, no RAY_ADDRESS, ray.externalCluster=false): each openrag pod would run its own Ray and task state, so each pod's job reconciler marks the jobs still queued on the other pods FAILED, and cancel and the quota's pending count only see the pod that receives the request. Keep openrag.replicas: 1, or share one Ray cluster: ray.enabled=true together with env.config.RAY_ADDRESS or env.config.ENABLE_RAY_SERVE=true, or an external cluster through env.config.RAY_ADDRESS (ray.externalCluster=true when RAY_ADDRESS comes from a Secret the chart cannot read)." .Values.openrag.replicas) -}}
+{{- fail (printf "openrag.replicas=%v with the embedded Ray (ray.enabled=false, no RAY_ADDRESS, ray.externalCluster=false): each openrag pod would run its own Ray and task state, so each pod's job reconciler marks the jobs still queued on the other pods FAILED, and cancel and the quota's pending count only see the pod that receives the request. Keep openrag.replicas: 1, or share one Ray cluster: ray.enabled=true together with env.config.RAY_ADDRESS, or an external cluster through env.config.RAY_ADDRESS (ray.externalCluster=true when RAY_ADDRESS comes from a Secret the chart cannot read)." .Values.openrag.replicas) -}}
 {{- end -}}
 {{- /* Every Marker, Docling and Whisper worker reserves its *_NUM_GPUS of the
    Ray node it runs on. With the embedded Ray that node is this pod, so a worker
@@ -140,8 +142,9 @@ spec:
         {{- if and (not .Values.env.existingSecret) (eq (.Values.env.secretsProvider.type | default "values") "values") }}
         checksum/secret: {{ include "openrag-stack.envSecretValues" . | sha256sum }}
         {{- end }}
-        {{- /* Not under Ray Serve: this pod's 8080 is then the serve driver,
-           not the API (see templates/servicemonitor.yaml). */}}
+        {{- /* Not under Ray Serve: this pod then only runs the Serve driver,
+           and the API is served from the RayCluster head, where nothing
+           listens on 8080 (see templates/servicemonitor.yaml). */}}
         {{- if and .Values.openrag.metrics.prometheusAnnotations (ne (include "openrag-stack.rayServeApi" .) "true") }}
         prometheus.io/scrape: "true"
         prometheus.io/path: "/metrics"

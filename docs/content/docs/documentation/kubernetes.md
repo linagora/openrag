@@ -273,10 +273,10 @@ What to watch:
 ### More than one replica
 
 Several `openrag` replicas need one Ray cluster shared by all of them: with
-`ray.enabled: true` together with `env.config.RAY_ADDRESS` or
-`env.config.ENABLE_RAY_SERVE=true` (see [Notes](#notes)), or with an external
-cluster through `env.config.RAY_ADDRESS`. Set `ray.externalCluster: true` when
-`RAY_ADDRESS` comes from a Secret the chart cannot read. The pods then use the
+`ray.enabled: true` together with `env.config.RAY_ADDRESS` (see
+[Notes](#notes)), or with an external cluster through `env.config.RAY_ADDRESS`.
+Set `ray.externalCluster: true` when `RAY_ADDRESS` comes from a Secret the chart
+cannot read. The pods then use the
 same task state. By default the chart's `RayCluster` runs a fixed number of
 worker pods: `ray.workers.count` groups of `ray.workers.replicas` each. With
 `ray.enableInTreeAutoscaling: true`, each group scales between
@@ -405,18 +405,30 @@ For the default direct-API deployment, startup and liveness probes use
 (`checks.queue`) instead of Ray (`checks.ray`), and `GET /actors/` answers an
 empty list with `"backend": "queue"`. When
 `ENABLE_RAY_SERVE=true`, the chart automatically uses exec probes against the
-Ray head because the Ray Serve HTTP proxy does not run on the API pod, on the
-same paths. Ray
-Serve requires `ray.enabled=true`; Helm rejects that invalid combination. The
-reverse is rejected too: with `ray.enabled=true` the API must either run on Ray
-Serve (`ENABLE_RAY_SERVE=true`) or be pointed at the cluster with
-`env.config.RAY_ADDRESS: ray://<fullname>-raycluster-head-svc:10001`, where
-`<fullname>` is `fullnameOverride` (`openrag` by default) and the render error
-prints the exact address. Without
-either, it would start its own Ray inside its pod, the RayCluster would do no
-work, and the Ray PodMonitor would scrape none of the indexing metrics. Put
+Ray head, on the same paths, because the API deploys Ray Serve on the
+`RayCluster` and Serve's HTTP proxy runs on its head, not on the API pod. Ray
+Serve requires `ray.enabled=true`; Helm rejects that invalid combination. With
+`ray.enabled=true`, Ray Serve or not, the API must also be pointed at the
+cluster with `env.config.RAY_ADDRESS: ray://<fullname>-raycluster-head-svc:10001`,
+where `<fullname>` is `fullnameOverride` (`openrag` by default) and the render
+error prints the exact address. Without it, the API would start its own Ray
+inside its pod, and with `ENABLE_RAY_SERVE=true` it would run Serve there too:
+the probes and the Ingress would reach a head that serves nothing, the
+RayCluster would do no work, and the Ray PodMonitor would scrape none of the
+indexing metrics. With `networkPolicy.enabled` (the default), the chart opens the
+head pod's `ray-serve` port to any source under Ray Serve, as
+`networkPolicy.externalPorts` does for 8080, so the Ingress controller reaches it
+from its own namespace; the head's other ports stay namespace-only. Put
 `RAY_ADDRESS` in `env.config` even when `env.existingSecret` also carries it:
 the chart cannot read that Secret, and the Secret's copy still wins at runtime.
+Under Ray Serve the API runs in the Ray pods, which don't restart when the
+configuration changes and don't get `openrag.extraEnv`, `extraVolumes` or
+`extraVolumeMounts`. Unless you need Serve, run the API under uvicorn
+(`ENABLE_RAY_SERVE=false`) with `RAY_ADDRESS` set, as `values-linagora.yaml` does:
+the API then runs in the OpenRAG pods and indexing on the `RayCluster`. Those pods
+are Ray Client drivers, and one connected to a Ray head that restarts does not
+reconnect: it stays live but not ready. Restart them once the new head is up,
+`kubectl rollout restart deploy/<fullname>-openrag`.
 Readiness returns 503 when startup is incomplete or PostgreSQL, Milvus, or Ray is
 unavailable. Model checks are reported in the response but do not gate the whole
 API, so optional VLM/STT and partition-specific model endpoints do not remove

@@ -67,7 +67,7 @@ def test_several_replicas_with_the_embedded_ray_are_refused(tmp_path: Path) -> N
     assert result.returncode != 0
     assert "openrag.replicas=2 with the embedded Ray" in result.stderr
     # The remedy names everything a shared Ray needs: ray.enabled alone fails to render.
-    assert "ray.enabled=true together with env.config.RAY_ADDRESS or env.config.ENABLE_RAY_SERVE=true" in result.stderr
+    assert "ray.enabled=true together with env.config.RAY_ADDRESS, or an external cluster" in result.stderr
 
 
 @requires_helm

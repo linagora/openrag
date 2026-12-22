@@ -7,8 +7,8 @@ are produced inside a Ray actor (``services/workers/indexer_actor.py``, driven
 by ``indexer_pool.py``) and must use ``ray.util.metrics``, because a
 ``prometheus_client`` counter incremented in a Ray worker is invisible to
 ``/metrics`` in the API process — there is no shared registry, and under
-``ENABLE_RAY_SERVE=true`` (``values-linagora.yaml``) even the API runs as Serve
-replicas that HTTP cannot address individually. The exception is
+``ENABLE_RAY_SERVE=true`` even the API runs as Serve replicas that HTTP cannot
+address individually. The exception is
 ``openrag_ingest_tasks``: a gauge the API process samples from the task state
 at scrape time, so it is served on the API's ``/metrics`` like the HTTP metrics.
 
