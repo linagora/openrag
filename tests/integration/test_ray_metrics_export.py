@@ -29,6 +29,7 @@ import re
 import time
 import urllib.request
 from unittest.mock import patch
+from urllib.error import HTTPError, URLError
 
 import pytest
 
@@ -78,31 +79,70 @@ def _wait_for_metrics(address: str, port: int) -> str:
     while (remaining := deadline - time.monotonic()) > 0:
         try:
             body = _scrape(address, port, min(10, remaining))
-        except TimeoutError:
-            continue
-        samples = [line for line in body.splitlines() if line.startswith(_PREFIX)]
-        missing = [
-            (metric, labels)
-            for metric, labels in expected
-            if not any(
-                line.startswith(f"{_PREFIX}{metric}") and all(label in line for label in labels) for line in samples
-            )
-        ]
-        if not missing:
-            return body
+        except HTTPError as exc:
+            if exc.code not in {408, 429, 502, 503, 504}:
+                raise
+            exc.close()
+        except URLError as exc:
+            if not isinstance(exc.reason, (TimeoutError, ConnectionError)):
+                raise
+        except (TimeoutError, ConnectionError):
+            pass  # Reading the response can also fail without a URLError wrapper.
+        else:
+            samples = [line for line in body.splitlines() if line.startswith(_PREFIX)]
+            missing = [
+                (metric, labels)
+                for metric, labels in expected
+                if not any(
+                    line.startswith(f"{_PREFIX}{metric}") and all(label in line for label in labels) for line in samples
+                )
+            ]
+            if not missing:
+                return body
         time.sleep(max(0, min(3, deadline - time.monotonic())))
     pytest.fail(f"Missing Ray metric series after 90s: {missing}")
 
 
-def test_wait_for_metrics_requires_a_complete_scrape():
+def _complete_scrape() -> str:
     late = 'ray_openrag_circuit_breaker_state{name="embedder"} 1'
     other = "\n".join(
         f"{_PREFIX}{metric}{{{label}}} 0" for metric, label in _EXPECTED_SERIES if metric != "circuit_breaker_state"
     )
     other += "\n" + "\n".join(f"{_PREFIX}{metric}{{{','.join(labels)}}} 0" for metric, labels in _ZERO_SERIES)
-    complete = f"{other}\n{late}"
+    return f"{other}\n{late}"
+
+
+def test_wait_for_metrics_requires_a_complete_scrape():
+    complete = _complete_scrape()
+    other, late = complete.rsplit("\n", 1)
     with patch(f"{__name__}._scrape", side_effect=[other, late, complete]), patch.object(time, "sleep"):
         assert _wait_for_metrics("localhost", 0) == complete
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        URLError(TimeoutError()),
+        URLError(ConnectionRefusedError()),
+        HTTPError("http://localhost/metrics", 503, "Unavailable", {}, None),
+        TimeoutError(),
+        ConnectionResetError(),
+    ],
+)
+def test_wait_for_metrics_retries_transient_errors(error):
+    complete = _complete_scrape()
+    with patch(f"{__name__}._scrape", side_effect=[error, complete]), patch.object(time, "sleep") as sleep:
+        assert _wait_for_metrics("localhost", 0) == complete
+    sleep.assert_called_once_with(3)
+
+
+@pytest.mark.parametrize(
+    "error", [URLError("bad URL"), HTTPError("http://localhost/metrics", 404, "Not Found", {}, None)]
+)
+def test_wait_for_metrics_propagates_unrelated_errors(error):
+    with patch(f"{__name__}._scrape", side_effect=error), pytest.raises(type(error)) as exc:
+        _wait_for_metrics("localhost", 0)
+    assert exc.value is error
 
 
 def test_wait_for_metrics_reports_missing_series_at_deadline():
