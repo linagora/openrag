@@ -109,7 +109,8 @@ When the stale series is positive and you want to know whether chunks remain: ru
 chunks whose time differs from their file's catalog time, older or newer, as
 `indexing_timestamp_mismatch`. No mismatch is not enough to call the drops transient:
 a file none of whose chunks carry its catalog time is reported as `unverified_catalog_timestamp`
-instead, and search may be hiding all of it, and chunks younger than the grace period are skipped.
+instead, and search may be hiding all of it. The scan also skips chunks younger than the grace period,
+and every chunk of a file whose catalog time is younger than that, such as one just replaced.
 Check the unverified findings and run the scan again once the grace period has passed before
 concluding there is nothing to do. The findings are diagnostic: `--repair` removes only aged orphans,
 so nothing deletes reported chunks for you. Search hides only the chunks an indexing task marked
@@ -121,9 +122,11 @@ the delete. A marker and a different time don't prove a replace has finished: on
 that starts after you checked, can commit after the scan and point the catalog at the chunks you are
 about to delete, which removes the file's current content.
 
-1. Pause new indexing, copy, replace and delete operations on the partition, as for `--repair`.
-2. Wait until it has no unfinished indexing jobs, and until any copy under way has finished: a copy
-   has no indexing job.
+1. Pause new indexing, copy, replace, delete and metadata update operations on the partition, as for
+   `--repair`.
+2. Wait until it has no unfinished indexing jobs, and until any copy, delete or metadata update under
+   way has finished: those have no indexing job. A metadata update reads all of a file's chunks and
+   writes them back, so one still running can bring back the chunks you delete.
 3. Scan again, with writers still paused. Ignore the results of earlier scans.
 4. Of the chunks that scan reports as `indexing_timestamp_mismatch`, delete only those that carry the
    marker: query them by id in Milvus and keep those with a non-empty `_openrag_indexing_task_id`.
