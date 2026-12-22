@@ -127,10 +127,16 @@ about to delete, which removes the file's current content.
 2. Wait until it has no unfinished indexing jobs, and until any copy, delete or metadata update under
    way has finished: those have no indexing job. A metadata update reads all of a file's chunks and
    writes them back, so one still running can bring back the chunks you delete.
-3. Scan again, with writers still paused. Ignore the results of earlier scans.
+3. Scan again with `--grace-seconds 0`, with writers still paused. Ignore the results of earlier scans.
+   The default would skip a file replaced within the last hour, such as by the replaces step 2 waited for,
+   and miss what their cleanup left. Zero is only safe while nothing is writing.
 4. Of the chunks that scan reports as `indexing_timestamp_mismatch`, delete only those that carry the
    marker: query them by id in Milvus and keep those with a non-empty `_openrag_indexing_task_id`.
 5. Resume the operations you paused.
+6. For each file with reported chunks that don't carry the marker, index it again with a `PUT`: these are
+   the ones search may still serve. A replace that succeeds deletes every chunk the file had before,
+   marked or not. That delete is best-effort, so scan once more after the grace period to check that they
+   are gone.
 
 ## Expect it to keep firing while you work
 

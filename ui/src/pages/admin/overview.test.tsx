@@ -39,6 +39,10 @@ const queryData = vi.hoisted(() => ({
 const permissions = vi.hoisted(() => ({
   canCreatePartition: true,
   canManagePartitions: false,
+  canViewSystem: false,
+}));
+const actorList = vi.hoisted(() => ({
+  backend: undefined as "ray" | "queue" | undefined,
 }));
 const authUser = vi.hoisted(() => ({
   is_admin: false,
@@ -69,6 +73,15 @@ vi.mock("@tanstack/react-query", () => ({
         refetch: queryData.refetch,
       };
     }
+    if (key === "actors") {
+      return {
+        data: {
+          actors: [{ actor_id: "a1", name: "TaskStateManager", class_name: "TaskStateManager", state: "ALIVE", namespace: "openrag" }],
+          backend: actorList.backend,
+        },
+        isLoading: false,
+      };
+    }
     return {
       data: undefined,
       isLoading: false,
@@ -92,7 +105,7 @@ vi.mock("@/lib/auth", () => ({
 vi.mock("@/lib/permissions", () => ({
   usePermissions: () => ({
     canManageUsers: false,
-    canViewSystem: false,
+    canViewSystem: permissions.canViewSystem,
     canManagePartitions: permissions.canManagePartitions,
     canCreatePartition: permissions.canCreatePartition,
     canWrite: (role: string | null | undefined) => role === "editor" || role === "owner",
@@ -104,6 +117,8 @@ describe("OverviewPage quick actions", () => {
     sessionStorage.clear();
     permissions.canCreatePartition = true;
     permissions.canManagePartitions = false;
+    permissions.canViewSystem = false;
+    actorList.backend = undefined;
     authUser.is_admin = false;
     queryData.isError = false;
     queryData.isLoading = false;
@@ -310,5 +325,38 @@ describe("OverviewPage quick actions", () => {
     expect(screen.queryByRole("button", { name: /upload documents/i })).toBeNull();
     expect(screen.queryByRole("link", { name: /upload documents/i })).toBeNull();
     expect(screen.queryByText("Create Partition to Upload")).toBeNull();
+  });
+});
+
+describe("OverviewPage system status", () => {
+  beforeEach(() => {
+    permissions.canViewSystem = true;
+    actorList.backend = undefined;
+  });
+
+  it.each([["ray" as const], [undefined]])("shows the Ray actors with backend %s", (backend) => {
+    actorList.backend = backend;
+
+    render(
+      <MemoryRouter>
+        <OverviewPage />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByText("Ray actors")).not.toBeNull();
+    expect(screen.getByText("1/1 alive")).not.toBeNull();
+  });
+
+  it("hides the Ray actors with the queue backend, which runs none", () => {
+    actorList.backend = "queue";
+
+    render(
+      <MemoryRouter>
+        <OverviewPage />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByText("System status")).not.toBeNull();
+    expect(screen.queryByText("Ray actors")).toBeNull();
   });
 });
