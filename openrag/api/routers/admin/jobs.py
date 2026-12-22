@@ -36,7 +36,7 @@ last steps are left (workspace attachment, topic tags, cleanup of the previous
 version). Until it ends, it keeps its file locked: a replace, a metadata update or
 a copy into that file is refused with 409, and deleting the file does not free it
 (the queued job takes the fence back). To finish it, run a queue worker for its
-lane once (`python -m services.workers.indexing_worker --lane <lane>`, with
+lane once (`python -m di.indexing_worker --lane <lane>`, with
 `FILE_FENCES=postgres` and `INDEXING_SECRETS_KEY`), until `remaining` reaches 0.
 
 **Response:** `{"failed": <count>, "remaining": <count>}`, `remaining` being the jobs
