@@ -65,6 +65,15 @@ it("lists the chats on the other pages, none marked as open", () => {
   expect(screen.getByRole("button", { name: "Invoices" }).getAttribute("aria-current")).toBeNull();
 });
 
+it("says where the chats are kept on hover, next to the title", async () => {
+  render(<Harness />);
+  const note = screen.getByRole("button", { name: /Kept only in this browser/ });
+  expect(note.parentElement).toBe(screen.getByRole("heading", { name: "Chats" }).parentElement);
+  expect(screen.queryByRole("tooltip")).toBeNull();
+  await userEvent.hover(note);
+  expect((await screen.findByRole("tooltip")).textContent).toMatch(/50 most recent, deleted when you sign out/);
+});
+
 it("searches the titles and the messages in a dialog", async () => {
   const onFound = vi.fn();
   render(<Harness onFound={onFound} />);

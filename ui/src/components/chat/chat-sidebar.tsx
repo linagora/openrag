@@ -5,6 +5,7 @@ import { Search, SquarePen, Trash2, TriangleAlert } from "lucide-react";
 import { ChatSearchDialog } from "@/components/chat/chat-search-dialog";
 import { sidebarItemClassName, sidebarItemInactiveClassName } from "@/components/layout/sidebar-item";
 import { NewBadge } from "@/components/shared/new-badge";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { MAX_CONVERSATIONS, groupByDate, type Conversation } from "@/lib/chat-history";
 import { cn } from "@/lib/utils";
 
@@ -14,6 +15,35 @@ export interface ChatSidebarSlots {
   top: HTMLElement | null;
   /** Below the navigation. */
   history: HTMLElement | null;
+}
+
+/** Where the chats are kept: shown on hover, on focus and, for touch screens, on a tap. */
+function StorageNote() {
+  const [open, setOpen] = useState(false);
+  const note = `Kept only in this browser: the ${MAX_CONVERSATIONS} most recent, deleted when you sign out.`;
+  return (
+    <TooltipProvider delayDuration={100}>
+      <Tooltip open={open} onOpenChange={setOpen}>
+        <TooltipTrigger asChild>
+          <button
+            type="button"
+            aria-label={note}
+            onClick={(event) => {
+              // The tooltip would close on a click.
+              event.preventDefault();
+              setOpen(true);
+            }}
+            className="flex h-6 w-6 items-center justify-center rounded-md text-amber-300 outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring"
+          >
+            <TriangleAlert className="h-4 w-4" />
+          </button>
+        </TooltipTrigger>
+        <TooltipContent side="top" collisionPadding={8} className="max-w-56">
+          {note}
+        </TooltipContent>
+      </Tooltip>
+    </TooltipProvider>
+  );
 }
 
 /**
@@ -89,11 +119,10 @@ export function ChatSidebar({
       {slots.history &&
         createPortal(
           <section aria-label="Chats" className="border-t border-sidebar-foreground/30 px-2 pb-2 pt-4 group-data-[collapsible=icon]:hidden">
-            <h2 className="px-3 pb-2 text-base font-semibold text-sidebar-foreground">Chats</h2>
-            <p role="note" className="flex gap-2 px-3 text-xs text-sidebar-foreground/85">
-              <TriangleAlert className="mt-px h-3.5 w-3.5 shrink-0 text-amber-300" />
-              <span>Kept only in this browser: the {MAX_CONVERSATIONS} most recent, deleted when you sign out.</span>
-            </p>
+            <div className="flex items-center gap-1 px-3">
+              <h2 className="text-base font-semibold text-sidebar-foreground">Chats</h2>
+              <StorageNote />
+            </div>
             {groups.length === 0 && (
               <p className="px-3 py-4 text-sm text-sidebar-foreground/90">Your chats will appear here.</p>
             )}
