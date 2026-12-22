@@ -90,6 +90,49 @@ async def test_chat_retries_an_empty_answer_once_then_falls_back():
     assert chunk["choices"][0]["message"]["content"] == "Je n'ai pas pu formuler de réponse. Veuillez réessayer."
 
 
+def _agent_reply(content: str) -> dict:
+    return {"choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": "stop"}]}
+
+
+@pytest.mark.asyncio
+async def test_a_reply_already_made_is_shaped_without_calling_the_model():
+    llm = FakeLLM()
+
+    chunk = await _service().chat(
+        _prepared(response=_agent_reply("Three months. [Sources: 2]")), llm=llm, model_name="openrag-p"
+    )
+
+    assert llm.chat_calls == []
+    assert chunk["model"] == "openrag-p"
+    assert chunk["choices"][0]["message"]["content"] == "Three months."
+    assert chunk["extra"]["cited_sources"] == [{"n": 2}]
+    assert chunk["extra"]["presented_sources"] == [{"n": 1}, {"n": 2}]
+
+
+@pytest.mark.asyncio
+async def test_an_empty_reply_already_made_is_retried_on_the_prepared_conversation():
+    llm = FakeLLM(chat_contents=["Three months. [Sources: 1]"])
+    agent_conversation = [
+        {"role": "system", "content": "agent rules"},
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "[Source 1] ..."},
+    ]
+    prepared = _prepared(
+        payload={"messages": agent_conversation, "model": "openrag-p", "temperature": 0.2, "metadata": {"x": 1}},
+        response=_agent_reply("[Sources: none]"),
+    )
+
+    chunk = await _service().chat(prepared, llm=llm, model_name="m")
+
+    ((messages, kwargs),) = llm.chat_calls
+    assert messages[1:] == agent_conversation[1:], "the agent's conversation, its tool results included"
+    assert messages[0]["content"].startswith("agent rules")
+    assert "previous response was empty" in messages[0]["content"]
+    assert kwargs == {"temperature": 0.2, "metadata": {"x": 1}}
+    assert chunk["choices"][0]["message"]["content"] == "Three months."
+
+
 @pytest.mark.asyncio
 async def test_chat_without_the_citation_protocol_keeps_the_text_as_it_is():
     llm = FakeLLM(chat_contents=["Hello [Sources: 1]"])

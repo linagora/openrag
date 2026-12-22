@@ -1,6 +1,8 @@
 import math
 from typing import Any, Literal
 
+from core.chat.answer import is_structured_output
+from core.models.chat import RagMode, check_agentic_request, parse_rag_mode
 from core.utils import consts
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -164,9 +166,43 @@ class OpenAIChatCompletionRequest(BaseModel):
             "'compare_original_query' runs an isolated original-query retrieval only when tracing is enabled; "
             "it never changes the documents used for the answer. "
             "'bypass_query_contextualization' skips query rewriting for a traced, explicitly required retrieval; "
-            "it cannot be combined with 'compare_original_query'."
+            "it cannot be combined with 'compare_original_query'. "
+            "'rag_mode' picks how a partition-backed request finds its sources: 'classic' (the default) runs "
+            "the fixed contextualize, retrieve, answer pipeline; 'agentic' lets the model search and read the "
+            "documents with tools, then answer. Any other value is rejected. A request without a partition runs "
+            "the model directly in either mode. 'agentic' doesn't stream or return a trace yet, and refuses a "
+            "request's own 'tools', 'websearch', 'use_map_reduce', 'spoken_style_answer', a JSON "
+            "'response_format', and classic's query and retrieval diagnostics. 'agent_profile' names the agent "
+            "it runs (the configured default otherwise); an unknown name is a 400. An 'agentic' request to a "
+            "partition without 'temperature' gets its agent's."
         ),
     )
+
+    @model_validator(mode="after")
+    def _validate_rag_mode(self) -> "OpenAIChatCompletionRequest":
+        # First of the validators, so an agentic request is told what the agent
+        # doesn't do before it is told how classic's diagnostics combine.
+        extra = self.model_extra or {}
+        check_agentic_request(
+            self.metadata or {},
+            stream=bool(self.stream),
+            client_tools=bool(extra.get("tools") or extra.get("functions")),
+            structured_output=is_structured_output({"response_format": self.response_format}),
+        )
+        return self
+
+    def leave_temperature_to_agent(self) -> None:
+        """Drop the 0.3 default from an ``agentic`` request that sent no temperature: its agent's applies.
+
+        The router calls it for a request to a partition only. The schema
+        can't tell from inside a validator whether the request names the plain
+        LLM model, which runs classic's ``direct`` step and keeps 0.3.
+        """
+        if (
+            parse_rag_mode((self.metadata or {}).get("rag_mode")) is RagMode.AGENTIC
+            and "temperature" not in self.model_fields_set
+        ):
+            self.temperature = None
 
     @model_validator(mode="after")
     def _ignore_top_logprobs_without_logprobs(self) -> "OpenAIChatCompletionRequest":
@@ -311,9 +347,16 @@ class OpenAICompletionRequest(BaseModel):
             "when the deployment sets LLM_OVERRIDE_ALLOW_CUSTOM_ENDPOINT, and ignored otherwise. "
             "'include_all_retrieved_sources' (default false) adds the full, unfiltered retrieval "
             "set to the response's extra.all_retrieved_sources — off by default since it can be "
-            "large; opt in only for debugging/evaluation."
+            "large; opt in only for debugging/evaluation. "
+            "'rag_mode' accepts only 'classic', the default: 'agentic' is for chat completions."
         ),
     )
+
+    @model_validator(mode="after")
+    def _validate_rag_mode(self) -> "OpenAICompletionRequest":
+        if parse_rag_mode((self.metadata or {}).get("rag_mode")) is RagMode.AGENTIC:
+            raise ValueError("rag_mode 'agentic' is for chat completions: a text completion runs 'classic'.")
+        return self
 
     @model_validator(mode="after")
     def _bound_extra_body(self) -> "OpenAICompletionRequest":
