@@ -257,6 +257,12 @@ class JobRepository(ABC):
         job's row can fail after the commit.
         """
 
+    def vector_write_guard(
+        self, *, partition: str, file_id: str, job_id: str, attempt: int, owner: str
+    ) -> AbstractAsyncContextManager[None]:
+        """Hold an attempt's vector write reservation independently of its lease."""
+        raise NotImplementedError
+
     @abstractmethod
     async def cancel_job(self, job_id: str) -> QueueCancelOutcome:
         """Cancel one queue job, queued or held by a worker.
@@ -269,6 +275,10 @@ class JobRepository(ABC):
 
     async def has_running_file_job(self, partition: str, file_id: str) -> bool:
         """Whether a queue attempt can still have vector writes in flight."""
+        raise NotImplementedError
+
+    async def count_unfinished_partition_jobs(self, partition: str) -> int:
+        """How many queue jobs of *partition* are queued or running: Ray's active tasks, for the queue."""
         raise NotImplementedError
 
     @abstractmethod
@@ -467,6 +477,10 @@ class JobRepository(ABC):
     @abstractmethod
     async def count_jobs(self) -> dict[str, int]:
         """Return durable task counts grouped by status."""
+
+    async def check_queue_readable(self) -> None:
+        """Raise unless the queue's table can be read: readiness with the queue backend."""
+        raise NotImplementedError
 
     @abstractmethod
     async def queue_lane_stats(self) -> dict[str, QueueLaneStats]:

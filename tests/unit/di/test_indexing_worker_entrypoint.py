@@ -46,6 +46,25 @@ def test_a_zero_grace_is_an_immediate_drain_cutoff() -> None:
     assert indexing_worker.parse_args(["--lane", "cpu", "--shutdown-grace", "0"]).shutdown_grace == 0.0
 
 
+@pytest.mark.parametrize(("pool_max_size", "refused"), [(1, True), (2, False), (20, False)])
+def test_the_worker_refuses_a_pool_too_small_for_its_vector_writes(pool_max_size, refused) -> None:
+    """CodeRabbit on #1667: each vector write holds a connection. With one, every write would raise and fail its job
+    for good, after the worker had started and claimed it."""
+    from core.config.infrastructure import RDBConfig, VectorDBConfig
+    from core.config.root import Settings
+
+    settings = Settings(
+        rdb=RDBConfig(password="x", pool_min_size=1, pool_max_size=pool_max_size),
+        vectordb=VectorDBConfig(collection_name="c"),
+    )
+
+    if refused:
+        with pytest.raises(ConfigError, match="POSTGRES_POOL_MAX_SIZE of at least 2"):
+            indexing_worker.worker_settings(settings)
+    else:
+        assert indexing_worker.worker_settings(settings).rdb.pool_max_size == pool_max_size
+
+
 def test_the_worker_leaves_the_migrations_to_the_api() -> None:
     """Started with the API, both would run alembic upgrade head at once."""
     from core.config.infrastructure import RDBConfig, VectorDBConfig
@@ -60,8 +79,14 @@ def test_the_worker_leaves_the_migrations_to_the_api() -> None:
     assert create_catalog_store(worker)._run_migrations is False
 
 
-def _settings(file_fences: str = "postgres", indexing_backend: str = "ray") -> SimpleNamespace:
-    return SimpleNamespace(loader=SimpleNamespace(file_fences=file_fences, indexing_backend=indexing_backend))
+def _settings(
+    file_fences: str = "postgres", audio: str = "OpenAIAudioLoader", indexing_backend: str = "ray"
+) -> SimpleNamespace:
+    loaders = {"pdf": "MarkerLoader", "mp3": audio, "wav": audio}
+    file_loaders = SimpleNamespace(model_dump=lambda: dict(loaders))
+    return SimpleNamespace(
+        loader=SimpleNamespace(file_fences=file_fences, file_loaders=file_loaders, indexing_backend=indexing_backend)
+    )
 
 
 def test_it_refuses_to_start_without_postgres_fences(monkeypatch) -> None:
@@ -102,6 +127,14 @@ def test_it_starts_with_both(monkeypatch) -> None:
     monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
 
     indexing_worker.check_settings(_settings())
+
+
+def test_it_refuses_the_local_whisper_loader(monkeypatch) -> None:
+    """It transcribes in a Ray actor, which a queue worker doesn't have."""
+    monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
+
+    with pytest.raises(ConfigError, match="AUDIOLOADER=OpenAIAudioLoader"):
+        indexing_worker.check_settings(_settings(audio="LocalWhisperLoader"))
 
 
 @pytest.mark.asyncio
