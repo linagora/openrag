@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from core.models.chunk import Chunk
@@ -12,6 +14,21 @@ if TYPE_CHECKING:
     from datetime import datetime
 
     from core.retrieval.trace import RetrievalTraceBuilder
+
+
+@dataclass
+class VectorWrite:
+    """One write request a :data:`VectorWriteGuard` admitted."""
+
+    #: The backend answered, so the request can't land any more: it applied it
+    #: or refused it outright. Left ``False`` for a timeout or a lost
+    #: connection, after which the backend may still apply it.
+    settled: bool = False
+
+
+#: Entered around each write request, with the seconds the request is given.
+#: Raises instead when the writer may no longer write; nothing is sent then.
+VectorWriteGuard = Callable[[float], AbstractAsyncContextManager[VectorWrite]]
 
 
 class VectorStore(ABC):
@@ -33,6 +50,7 @@ class VectorStore(ABC):
         indexed_at: datetime | None = None,
         vector_field: str | None = None,
         protected_metadata: Mapping[str, Any] | None = None,
+        write_guard: VectorWriteGuard | None = None,
     ) -> int:
         """Insert or update chunks. Returns count of upserted items.
 
@@ -45,6 +63,9 @@ class VectorStore(ABC):
 
         ``protected_metadata`` contains file-catalog values that must not be
         shortened when they match a chunk's metadata.
+
+        ``write_guard`` is entered around every request sent, not once for the
+        whole call: a writer that lost its right to write stops at the next one.
         """
         ...
 

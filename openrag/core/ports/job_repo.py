@@ -19,6 +19,7 @@ from core.models.stage_progress import (
     StageProgressWriteResult,
 )
 from core.utils.failure_kind import Failure
+from core.vector_stores import VectorWrite
 
 
 class JobListSnapshot(Protocol):
@@ -241,9 +242,18 @@ class JobRepository(ABC):
         """
 
     def vector_write_guard(
-        self, *, partition: str, file_id: str, job_id: str, attempt: int, owner: str
-    ) -> AbstractAsyncContextManager[None]:
-        """Hold an attempt's vector write reservation independently of its lease."""
+        self, *, partition: str, file_id: str, job_id: str, attempt: int, owner: str, timeout: float
+    ) -> AbstractAsyncContextManager[VectorWrite]:
+        """Admit one vector write request of a live attempt, and record it while it can still land.
+
+        Entering raises ``FileFenceLostError`` when the attempt is no longer
+        the live one, and ``PostgresUnavailableError`` when Postgres can't
+        say: nothing is sent either way. The record outlives the session and
+        the worker: it goes once the write is ``settled``, or on its own some
+        time after ``timeout``, the request's deadline. While it stands, the
+        file's deletes wait (``has_running_file_job``), the job is neither
+        reclaimed nor run again, and its chunks aren't removed yet.
+        """
         raise NotImplementedError
 
     @abstractmethod
@@ -257,7 +267,7 @@ class JobRepository(ABC):
         """
 
     async def has_running_file_job(self, partition: str, file_id: str) -> bool:
-        """Whether a queue attempt can still have vector writes in flight."""
+        """Whether a queue attempt is running, or left a vector write that may still land."""
         raise NotImplementedError
 
     async def count_unfinished_partition_jobs(self, partition: str) -> int:

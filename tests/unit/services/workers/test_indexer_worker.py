@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,6 +24,7 @@ from core.utils.exceptions import (
     PipelineError,
 )
 from core.utils.failure_kind import Failure
+from core.vector_stores import VectorWrite
 from loguru import logger
 from ray.exceptions import ActorUnavailableError
 from services.storage.fs_object_store import FsObjectStore
@@ -128,8 +129,12 @@ class FakeVectorStore:
         indexed_at=None,
         vector_field=None,
         protected_metadata=None,
+        write_guard=None,
     ) -> int:
-        self.calls.append((chunks, collection, indexed_at))
+        # Around the request, as the real store does.
+        async with nullcontext(VectorWrite()) if write_guard is None else write_guard(120.0) as write:
+            self.calls.append((chunks, collection, indexed_at))
+            write.settled = True
         return len(chunks)
 
     async def ensure_collection(self, name: str, dimension: int, **kwargs: Any) -> None:
@@ -2957,7 +2962,7 @@ class _QueueJobs:
     @asynccontextmanager
     async def vector_write_guard(self, **kwargs: Any):
         self.vector_writes.append(kwargs)
-        yield
+        yield VectorWrite()
 
     async def heartbeat_jobs(self, **kwargs: Any) -> dict[str, bool]:
         self.calls.append(("heartbeat_jobs", kwargs))
@@ -3024,6 +3029,7 @@ async def test_a_queue_attempt_tags_its_chunks_and_commits_and_settles_under_its
     assert (commit["queue_attempt"], commit["queue_owner"]) == (2, QUEUE_OWNER)
     [write] = jobs.vector_writes
     assert (write["job_id"], write["attempt"], write["owner"]) == ("job-1", 2, QUEUE_OWNER)
+    assert (write["partition"], write["file_id"], write["timeout"]) == ("p", "f1", 120.0)
     assert commit["quota_reservation_id"] == "job-1"
     assert [name for name, _ in jobs.calls] == ["heartbeat_jobs", "settle_job"]
     assert jobs.calls[1][1] == {

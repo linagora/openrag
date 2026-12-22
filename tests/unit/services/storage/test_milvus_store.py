@@ -15,7 +15,8 @@ import asyncio
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -32,18 +33,20 @@ from core.models.chunk import Chunk, ChunkType
 from core.models.retrieval_trace import TraceCandidate
 from core.retrieval.trace import RetrievalDiagnosticsContext, RetrievalTraceBuilder
 from core.utils.exceptions import (
+    FileFenceLostError,
     UnexpectedVDBError,
     VDBConnectionError,
     VDBCreateOrLoadCollectionError,
     VDBDeleteError,
     VDBDeleteUnavailableError,
+    VDBError,
     VDBInsertError,
     VDBSchemaMigrationRequiredError,
     VDBSearchError,
     VDBUnavailableError,
 )
 from core.utils.failure_kind import classify_failure
-from core.vector_stores import VectorStore
+from core.vector_stores import VectorStore, VectorWrite
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pymilvus import DataType, MilvusClient, MilvusException
@@ -1717,6 +1720,27 @@ def _count_rows() -> AsyncMock:
     return AsyncMock(side_effect=write)
 
 
+class _Guard:
+    """A write guard that records each admission and how its request ended."""
+
+    def __init__(self, *, refuse_after: int | None = None) -> None:
+        self.events: list[str] = []
+        self._refuse_after = refuse_after
+        self._admitted = 0
+
+    @asynccontextmanager
+    async def __call__(self, timeout: float) -> AsyncIterator[VectorWrite]:
+        if self._admitted == self._refuse_after:
+            raise FileFenceLostError("f", "p")
+        self._admitted += 1
+        self.events.append(f"admit {timeout}")
+        write = VectorWrite()
+        try:
+            yield write
+        finally:
+            self.events.append("settled" if write.settled else "unanswered")
+
+
 class TestWriteBatches:
     """Milvus refuses a request over its proxy's ``serverMaxRecvSize``; a file's rows are not bounded."""
 
@@ -1987,6 +2011,88 @@ class TestWriteBatches:
         calls = store._async_client.insert.await_args_list + store._async_client.upsert.await_args_list
         assert len(calls) == 8
         assert {call.kwargs["timeout"] for call in calls} == {vdb_config.timeout}
+
+    async def test_the_guard_is_entered_around_each_request_with_its_deadline(
+        self, store: MilvusVectorStore, vdb_config: VectorDBConfig
+    ) -> None:
+        self._limit(store, insert_batch_max_rows=2)
+        guard = _Guard()
+
+        async def insert(*, data: list[dict[str, Any]], **_: Any) -> dict[str, int]:
+            guard.events.append(f"insert {len(data)}")
+            return {"insert_count": len(data)}
+
+        store._async_client.insert = AsyncMock(side_effect=insert)
+
+        chunks = [_make_chunk(text=f"t{i}") for i in range(3)]
+        assert await store.upsert(chunks, vector_field=FIELD, write_guard=guard) == 3
+
+        deadline = vdb_config.timeout
+        assert guard.events == [
+            f"admit {deadline}",
+            "insert 2",
+            "settled",
+            f"admit {deadline}",
+            "insert 1",
+            "settled",
+        ]
+
+    async def test_a_refused_admission_stops_the_write_and_keeps_its_own_error(self, store: MilvusVectorStore) -> None:
+        """An attempt reclaimed between two batches sends nothing more; the refusal isn't Milvus's failure."""
+        self._limit(store, insert_batch_max_rows=2)
+        store._async_client.insert = _count_rows()
+        guard = _Guard(refuse_after=1)
+
+        with pytest.raises(FileFenceLostError):
+            await store.upsert([_make_chunk(text=f"t{i}") for i in range(6)], vector_field=FIELD, write_guard=guard)
+
+        store._async_client.insert.assert_awaited_once()
+
+    @pytest.mark.parametrize(
+        ("error", "settled"),
+        [
+            # Refused before Milvus writes anything.
+            (MilvusException(code=8, message="rate limit exceeded[rate=0]"), True),
+            (MilvusException(code=9, message="quota exceeded[reason=memory quota exceeded]"), True),
+            # No answer, or one that doesn't say whether the rows were logged.
+            (MilvusException(message="[insert_rows] Retry timeout: 120s"), False),
+            (MilvusException(code=1, message="context deadline exceeded"), False),
+            (_RpcError(grpc.StatusCode.DEADLINE_EXCEEDED), False),
+            (_RpcError(grpc.StatusCode.UNAVAILABLE), False),
+            (RuntimeError("connection reset"), False),
+        ],
+    )
+    async def test_a_failed_request_may_still_land_unless_milvus_refused_it(
+        self, store: MilvusVectorStore, error: Exception, settled: bool
+    ) -> None:
+        store._async_client.insert = AsyncMock(side_effect=error)
+        guard = _Guard()
+
+        with pytest.raises(VDBError):
+            await store.upsert([_make_chunk()], vector_field=FIELD, write_guard=guard)
+
+        assert guard.events[-1] == ("settled" if settled else "unanswered")
+
+    async def test_a_cancelled_write_is_settled_once_its_request_finished(self, store: MilvusVectorStore) -> None:
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def insert(**_: Any) -> dict[str, int]:
+            started.set()
+            await release.wait()
+            return {"insert_count": 1}
+
+        store._async_client.insert = AsyncMock(side_effect=insert)
+        guard = _Guard()
+        write = asyncio.create_task(store.upsert([_make_chunk()], vector_field=FIELD, write_guard=guard))
+        await asyncio.wait_for(started.wait(), 5)
+        write.cancel()
+        await asyncio.sleep(0)
+        assert len(guard.events) == 1  # still in flight
+        release.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(write, 5)
+        assert guard.events[-1] == "settled"
 
     async def test_a_cancelled_request_ends_the_wait(self) -> None:
         # At shutdown the event loop cancels the request itself; the wait must not outlive it.
