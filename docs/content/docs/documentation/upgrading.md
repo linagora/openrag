@@ -679,21 +679,34 @@ serves:
    with the numbered steps above, is the `helm upgrade` of upgrade step 1: this
    release with no replica. When it does go back to the previous release, with
    `ray.enabled: true` it starts that release's pods while the Ray pods still run
-   this release's template, since nothing recreates them. Unless your
-   values already set `postgresql.image.digest`, or a `postgresql.image.tag` other
-   than `latest` (a `registry` or `repository` alone pins nothing), add this
-   release's image digest to the values file you deploy the previous release with,
-   as `postgresql.image.digest` (its value in
-   `helm show values oci://ghcr.io/linagora/openrag-stack --version "$CHART_VERSION"`),
-   and keep it there for its later upgrades: the previous chart runs the
-   sub-chart's `latest`, which follows the newest PostgreSQL, majors included,
-   and an image of another major than the data directory's does not start. If those
-   values take the image from a registry or repository of your own
-   (`postgresql.image.registry`, `postgresql.image.repository` or
-   `global.imageRegistry`), first check that it serves that digest, or the
-   PostgreSQL pod cannot pull its image; if it does not, copy the image there with
-   its digest unchanged (`skopeo copy --all`). Then start the previous release's
-   MCP server, if you run one.
+   this release's template, since nothing recreates them.
+
+   Still on Kubernetes, with the bundled PostgreSQL, check the image those values
+   give it before you deploy them, as the previous chart does not pin one:
+
+   - If they set `postgresql.image.digest`, or a `postgresql.image.tag` other than
+     `latest`, compare that image's major version with the data directory's
+     (`PG_VERSION`, read as in
+     [the bundled PostgreSQL image](#openrag-unreleased-the-bundled-postgresql-image)).
+     Keep the image if they match. If they don't, for example because you restored
+     into PostgreSQL 18 for the upgrade and these values still pin 17, PostgreSQL
+     would not start: replace their `postgresql.image` with the registry,
+     repository, tag and digest of the image this release runs.
+   - Otherwise (a `registry` or `repository` alone pins nothing), add this release's
+     image digest to them as `postgresql.image.digest` (its value in
+     `helm show values oci://ghcr.io/linagora/openrag-stack --version "$CHART_VERSION"`),
+     and keep it there for the previous release's later upgrades. Without it, the
+     previous chart runs the sub-chart's `latest`, which follows the newest
+     PostgreSQL, majors included, and an image of another major than the data
+     directory's does not start.
+
+   If you add or replace a digest and the values take the image from a registry or
+   repository of your own (`postgresql.image.registry`,
+   `postgresql.image.repository` or `global.imageRegistry`), first check that it
+   serves that digest, or the PostgreSQL pod cannot pull its image; if it does not,
+   copy the image there with its digest unchanged (`skopeo copy --all`).
+
+   Then start the previous release's MCP server, if you run one.
 
 This keeps the previous release from misreading this release's sessions, but its
 own problem comes back: when the API and PostgreSQL are in different time zones,
