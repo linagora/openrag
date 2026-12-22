@@ -13,22 +13,22 @@ import os
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
+from core.secret_policy import is_valid_fernet_key
 from core.utils.exceptions import ConfigError
 
 if TYPE_CHECKING:
     from .root import Settings
 
 #: Whether the API can run with ``queue``. False until the API runs without
-#: Ray. The container already builds the queue dispatcher and reads task state
-#: from ``jobs`` with ``queue`` (#1682); what is left takes at least: the
-#: readiness check and admin actor routes choosing by backend (#1600); the
-#: ConcurrencyLimiter port in place of the semaphore actor that chat's
-#: map-reduce summarizer uses (#1588); and ``extractText`` on an audio file,
-#: which still builds a Ray Whisper pool. The no-Ray acceptance test (#1602)
-#: passing is what removes this flag and its refusal. Lifted earlier, a request
-#: that reaches a Ray actor (the metrics routes, an admin actor restart, any
-#: MCP tool call) would start a default Ray, without the startup's loopback
-#: and dashboard settings.
+#: Ray. Indexing, task state, readiness and the admin actor routes already
+#: follow the backend (#1682, #1600), and local Whisper is refused below. What
+#: is left takes at least: the ConcurrencyLimiter port in place of the
+#: semaphore actors, which chat's map-reduce summarizer and ``extractText``'s
+#: image captions use (#1588); and ``extractText`` on a PDF with Marker or
+#: Docling, which converts on their Ray pools. The no-Ray acceptance test
+#: (#1602) passing is what removes this flag and its refusal. Lifted earlier, a
+#: request that reaches a Ray actor would start a default Ray, without the
+#: startup's loopback and dashboard settings.
 QUEUE_DISPATCHER_AVAILABLE = False
 
 
@@ -44,16 +44,18 @@ def check_indexing_backend(settings: Settings, environ: Mapping[str, str] = os.e
     cluster, so either one set shows a deployment half-migrated, which ignoring
     it would hide. A queue job holds its file's fence in Postgres, so the fences
     must be there too (``FILE_FENCES=postgres``), as the queue worker requires.
-    The local Whisper loader transcribes in a Ray actor, which no queue worker
-    has: audio goes to a speech-to-text endpoint (``OpenAIAudioLoader``) instead.
+    So must ``INDEXING_SECRETS_KEY``, for the callback tokens: without it an
+    upload with one would fail when it is enqueued, and this process's sweeper
+    couldn't send the callback of a job it fails. The local Whisper loader
+    transcribes in a Ray actor, which no queue worker has: audio goes to a
+    speech-to-text endpoint (``OpenAIAudioLoader``) instead.
     """
     if uses_ray(settings):
         return
     if not QUEUE_DISPATCHER_AVAILABLE:
         raise ConfigError(
             "INDEXING_BACKEND=queue (or loader.indexing_backend in the config file) is not available yet: "
-            "the API cannot enqueue uploads, and still reaches Ray outside its startup (#1602). "
-            "Use INDEXING_BACKEND=ray.",
+            "the API still reaches Ray outside its startup (#1602). Use INDEXING_BACKEND=ray.",
             code="INDEXING_BACKEND_UNAVAILABLE",
         )
     if settings.ray.serve.enable:
@@ -75,15 +77,8 @@ def check_indexing_backend(settings: Settings, environ: Mapping[str, str] = os.e
             "Set FILE_FENCES=postgres, or set INDEXING_BACKEND=ray.",
             code="INDEXING_BACKEND_CONFLICT",
         )
-    check_audio_without_ray(settings)
-
-
-def check_audio_without_ray(settings: Settings) -> None:
-    """Refuse the local Whisper loader, which transcribes in a Ray actor, for any format."""
-    local_whisper = sorted(
-        ext for ext, loader in settings.loader.file_loaders.model_dump().items() if loader == "LocalWhisperLoader"
-    )
-    if local_whisper:
+    indexing_secrets_keys(environ)
+    if local_whisper := local_whisper_formats(settings):
         raise ConfigError(
             f"LocalWhisperLoader is the loader of {', '.join(local_whisper)} (AUDIOLOADER, or "
             "loader.file_loaders in the config file) with INDEXING_BACKEND=queue: it transcribes on Ray. "
@@ -92,4 +87,33 @@ def check_audio_without_ray(settings: Settings) -> None:
         )
 
 
-__all__ = ["QUEUE_DISPATCHER_AVAILABLE", "check_audio_without_ray", "check_indexing_backend", "uses_ray"]
+def local_whisper_formats(settings: Settings) -> list[str]:
+    """The formats loaded by the local Whisper loader, which transcribes in a Ray actor."""
+    loaders = settings.loader.file_loaders.model_dump()
+    return sorted(ext for ext, loader in loaders.items() if loader == "LocalWhisperLoader")
+
+
+def indexing_secrets_keys(environ: Mapping[str, str] = os.environ) -> list[str]:
+    """The Fernet keys of ``INDEXING_SECRETS_KEY``, the current one first; refused when missing or malformed.
+
+    They encrypt the uploads' callback tokens in ``jobs``. Every process of the
+    queue needs them: the API encrypts, and any process's sweeper may decrypt.
+    """
+    keys = [key.strip() for key in environ.get("INDEXING_SECRETS_KEY", "").split(",") if key.strip()]
+    if not keys:
+        raise ConfigError(
+            "INDEXING_SECRETS_KEY is required by the Postgres indexing queue, which encrypts callback tokens with it. "
+            "Set the same Fernet key on the API and the queue workers."
+        )
+    if not all(is_valid_fernet_key(key) for key in keys):
+        raise ConfigError("INDEXING_SECRETS_KEY must contain valid Fernet keys.")
+    return keys
+
+
+__all__ = [
+    "QUEUE_DISPATCHER_AVAILABLE",
+    "check_indexing_backend",
+    "indexing_secrets_keys",
+    "local_whisper_formats",
+    "uses_ray",
+]

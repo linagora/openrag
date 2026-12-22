@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 from api.mcp import auth_context as ac
 from api.mcp import server
+from cryptography.fernet import Fernet
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -322,6 +323,7 @@ def _mcp_startup(monkeypatch, backend: str) -> list[str]:
     monkeypatch.setattr(server, "ServiceContainer", lambda _config: Container())
     monkeypatch.setattr(server, "_container", None)
     monkeypatch.delenv("RAY_ADDRESS", raising=False)
+    monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
     return calls
 
 
