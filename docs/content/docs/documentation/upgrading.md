@@ -190,8 +190,10 @@ migration Job (a `pre-upgrade` hook) runs the downgrade. Run it before rolling
 back, once this release is stopped, from this release's image, down to the last
 revision of the release you go back to, not only to `28e0fe341729-1`, the revision
 before this migration: this release adds others, which the previous release
-doesn't know either. The commands, and why this release must be stopped first,
-are in [Roll back from the OIDC UTC release](#roll-back-from-the-oidc-utc-release), steps 1 and 2.
+doesn't know either. Follow every step of
+[Roll back from the OIDC UTC release](#roll-back-from-the-oidc-utc-release), OIDC or
+not: it gives the commands, why this release must be stopped first, and how to
+start the previous one.
 
 Each new
 file's row still names its path, and the previous release offers it for "Save as"
@@ -667,19 +669,44 @@ serves:
    time, so its wait returns at once).
 4. Start the previous release: on Docker Compose, first remove this release's
    queue worker if you ran it, `$DC --profile queue rm -sf indexing-worker-cpu` from
-   this release's checkout (the previous release has none, so its `up` leaves it
-   running), then `$DC up -d` from the previous release's checkout;
+   this release's checkout (the previous release's compose file has no such
+   service, so its `up` would leave the stopped container behind as an orphan),
+   then `$DC up -d` from the previous release's checkout;
    on Kubernetes, the `helm upgrade` commands of upgrade steps 1 and 3 with the
    previous chart's `--version` and the values you deployed it with, recreating
-   the Ray pods between them as in upgrade step 1. Not `helm rollback`, which
-   brings the previous replicas back at once. Unless your values set
-   `postgresql.image`, add this release's image digest to the values file you
-   deploy the previous release with, as `postgresql.image.digest` (its value in
-   `helm show values oci://ghcr.io/linagora/openrag-stack --version "$CHART_VERSION"`),
-   and keep it there for its later upgrades: the previous chart runs the
-   sub-chart's `latest`, which follows the newest PostgreSQL, majors included,
-   and an image of another major than the data directory's does not start. Then
-   start the previous release's MCP server, if you run one.
+   the Ray pods between them as in upgrade step 1. Not `helm rollback`: without a
+   revision it goes back to the previous Helm revision, which, if you upgraded
+   with the numbered steps above, is the `helm upgrade` of upgrade step 1: this
+   release with no replica. When it does go back to the previous release, with
+   `ray.enabled: true` it starts that release's pods while the Ray pods still run
+   this release's template, since nothing recreates them.
+
+   Still on Kubernetes, with the bundled PostgreSQL, check the image those values
+   give it before you deploy them, as the previous chart does not pin one:
+
+   - If they set `postgresql.image.digest`, or a `postgresql.image.tag` other than
+     `latest`, compare that image's major version with the data directory's
+     (`PG_VERSION`, read as in
+     [the bundled PostgreSQL image](#openrag-unreleased-the-bundled-postgresql-image)).
+     Keep the image if they match. If they don't, for example because you restored
+     into PostgreSQL 18 for the upgrade and these values still pin 17, PostgreSQL
+     would not start: replace their `postgresql.image` with the registry,
+     repository, tag and digest of the image this release runs.
+   - Otherwise (a `registry` or `repository` alone pins nothing), add this release's
+     image digest to them as `postgresql.image.digest` (its value in
+     `helm show values oci://ghcr.io/linagora/openrag-stack --version "$CHART_VERSION"`),
+     and keep it there for the previous release's later upgrades. Without it, the
+     previous chart runs the sub-chart's `latest`, which follows the newest
+     PostgreSQL, majors included, and an image of another major than the data
+     directory's does not start.
+
+   If you add or replace a digest and the values take the image from a registry or
+   repository of your own (`postgresql.image.registry`,
+   `postgresql.image.repository` or `global.imageRegistry`), first check that it
+   serves that digest, or the PostgreSQL pod cannot pull its image; if it does not,
+   copy the image there with its digest unchanged (`skopeo copy --all`).
+
+   Then start the previous release's MCP server, if you run one.
 
 This keeps the previous release from misreading this release's sessions, but its
 own problem comes back: when the API and PostgreSQL are in different time zones,
