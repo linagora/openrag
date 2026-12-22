@@ -31,13 +31,15 @@ fence, quota slot and content claim, and sends its failure callback.
 - Requires admin role
 
 A job that already committed its file is left queued, and so is one whose locks
-stay busy. A committed job never ends `FAILED`: its file is indexed, and only its
-last steps are left (workspace attachment, topic tags, cleanup of the previous
-version). Until it ends, it keeps its file locked: a replace, a metadata update or
-a copy into that file is refused with 409, and deleting the file does not free it
-(the queued job takes the fence back). To finish it, run a queue worker for its
-lane once (`python -m di.indexing_worker --lane <lane>`, with
-`FILE_FENCES=postgres` and `INDEXING_SECRETS_KEY`), until `remaining` reaches 0.
+stay busy. A committed job never ends `FAILED`: its file is indexed. Until it ends,
+it keeps its file locked: a replace, a metadata update or a copy into that file is
+refused with 409. To finish it, run a queue worker for its lane
+(`python -m di.indexing_worker --lane <lane>`, with `FILE_FENCES=postgres` and
+`INDEXING_SECRETS_KEY`) until `remaining` reaches 0, stop it with SIGTERM, then call
+this route again: a job the worker had not finished is given back and counted again.
+The worker attaches the file to its workspaces and ends the job `COMPLETED`. It does
+not write the topic tags or remove what a replaced version left (its chunks and
+original). Deleting the file also ends the job, as `CANCELLED`, and removes the file.
 
 **Response:** `{"failed": <count>, "remaining": <count>}`, `remaining` being the jobs
 still waiting in a lane. Refused with 409 while the backend is `queue`.
