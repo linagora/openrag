@@ -8,6 +8,8 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from core.utils.exceptions import OpenRAGError
+from cryptography.fernet import Fernet
 from services.orchestrators.job_service import JobService
 
 
@@ -2249,6 +2251,7 @@ def _page(failed=(), examined=0, last_id=None, lock=True):
 
 @pytest.fixture
 def sent_callbacks(monkeypatch):
+    monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
     sent: list[str] = []
 
     async def fake_send(repo, job_id, sender):
@@ -2266,6 +2269,22 @@ async def test_failing_the_unserved_queue_jobs_sends_each_callback_and_counts_th
 
     assert (outcome.failed, outcome.remaining) == (3, 0)
     assert sent_callbacks == ["a", "b", "c"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", [None, "not-a-fernet-key"])
+async def test_no_job_is_failed_without_the_key_its_callback_needs(monkeypatch, sent_callbacks, key):
+    if key is None:
+        monkeypatch.delenv("INDEXING_SECRETS_KEY")
+    else:
+        monkeypatch.setenv("INDEXING_SECRETS_KEY", key)
+    repo = _UnservedRepo([_page(["a"], 1, "a")])
+
+    with pytest.raises(OpenRAGError) as refused:
+        await JobService(None, job_repo=repo).fail_unserved_queue_jobs()
+
+    assert (refused.value.code, refused.value.status_code) == ("INDEXING_SECRETS_KEY_REQUIRED", 409)
+    assert (repo.afters, sent_callbacks) == ([], [])
 
 
 @pytest.mark.asyncio

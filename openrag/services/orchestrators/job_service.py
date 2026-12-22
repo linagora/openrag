@@ -39,7 +39,7 @@ from core.models.stage_progress import (
 from core.observability.metric_specs import STAGE_VALUES
 from core.ports.job_repo import QueueLaneStats
 from core.utils.error_summary import summarize_task_error
-from core.utils.exceptions import ServiceUnavailableError
+from core.utils.exceptions import ConfigError, OpenRAGError, ServiceUnavailableError
 from core.utils.failure_kind import DEPENDENCY_UNAVAILABLE
 from core.utils.logging import get_logger
 
@@ -104,9 +104,24 @@ class JobService:
         through every candidate, so a job left queued (busy, or already
         committed) never hides the ones after it; ``remaining`` is what is still
         queued when it ends, so a zero is never a guess.
+
+        Refused without a valid ``INDEXING_SECRETS_KEY``, before any job is
+        failed: the callbacks' tokens couldn't be read, and a job once failed is
+        not selected again. Whoever ran the queue has the key, its workers need it.
         """
         if self._job_repo is None:
             return UnservedJobsOutcome(failed=0, remaining=0)
+        from services.persistence.queue_callback import queue_callback_cipher
+
+        try:
+            queue_callback_cipher()
+        except ConfigError as exc:
+            raise OpenRAGError(
+                "Set the INDEXING_SECRETS_KEY the queue ran with on the API, then try again: "
+                "the failure callbacks of these jobs need it. No job was failed.",
+                code="INDEXING_SECRETS_KEY_REQUIRED",
+                status_code=409,
+            ) from exc
         from services.workers.indexing_callback import send_indexing_callback
         from services.workers.queue_sweeper import send_queue_callback
 

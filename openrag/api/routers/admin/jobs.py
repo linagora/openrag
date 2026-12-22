@@ -35,14 +35,18 @@ stay busy. A committed job never ends `FAILED`: its file is indexed. Until it en
 it keeps its file locked: a replace, a metadata update or a copy into that file is
 refused with 409. To finish it, run a queue worker for its lane
 (`python -m di.indexing_worker --lane <lane>`, with `FILE_FENCES=postgres` and
-`INDEXING_SECRETS_KEY`) until `remaining` reaches 0, stop it with SIGTERM, then call
-this route again: a job the worker had not finished is given back and counted again.
-The worker attaches the file to its workspaces and ends the job `COMPLETED`. It does
-not write the topic tags or remove what a replaced version left (its chunks and
-original). Deleting the file also ends the job, as `CANCELLED`, and removes the file.
+`INDEXING_SECRETS_KEY`) until `remaining` reaches 0. Stop it with SIGTERM, wait for it
+to exit, then call this route again: a job the worker had not finished is given back
+and counted again (after its 90 s lease, if the worker was killed). The worker ends the
+job `COMPLETED`. For a new file it first tries to add it to the workspaces the upload
+named; check them, since the job completes even if that fails. It does not write the
+topic tags or remove what a replaced version left (its chunks and original). Deleting
+the file also ends the job, as `CANCELLED`, and removes the file.
 
 **Response:** `{"failed": <count>, "remaining": <count>}`, `remaining` being the jobs
-still waiting in a lane. Refused with 409 while the backend is `queue`.
+still waiting in a lane. Refused with 409 while the backend is `queue`, and when the API
+has no valid `INDEXING_SECRETS_KEY`: set the one the queue ran with, or the callbacks
+cannot carry their token.
 """,
 )
 async def fail_unserved_queue_jobs(
