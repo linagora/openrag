@@ -58,7 +58,8 @@ repository names the coming release:
 - `ui/src/lib/whats-new.ts` entries say `UNRELEASED` (see [Bumping the version](#bumping-the-version)).
 - The docs say `UNRELEASED` too. An upgrade-guide section about the coming release is headed
   `## OpenRAG UNRELEASED: …`, and a note about when something changed says "from OpenRAG
-  UNRELEASED". The bump commit resolves them.
+  UNRELEASED". The bump commit resolves them, and the links to those headings with them: their
+  anchors, `#openrag-unreleased-…`, change with the heading.
 - The chart's `version` stays at the last release's. Only the bump commit moves it
   ([Helm chart](#helm-chart)).
 
