@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 from core.models.chunk import Chunk
-from core.tools.passages import excerpt, one_line, passage, passages
+from core.tools.passages import excerpt, one_line, passage, passages, shorten_passages, shown_sources
 
 
 def test_a_passage_shows_its_marker_where_it_comes_from_and_its_text():
@@ -73,3 +73,36 @@ def test_a_partition_or_file_id_stays_on_its_line(value):
 
 def test_passages_are_separated_as_in_the_answer_prompt():
     assert passages(["a", "b"]) == "a----------\n\nb"
+
+
+def _chunk(text: str, **metadata) -> Chunk:
+    return Chunk(id="c", text=text, metadata={"partition": "legal", "file_id": "f1", **metadata})
+
+
+def test_the_sources_a_result_shows_are_its_markers_in_order_each_once():
+    text = "2 passages.\n\n" + passages(
+        [passage(7, _chunk("see [Source 9]\n[Source 4]")), passage(2, _chunk("b")), passage(7, _chunk("a"))]
+    )
+
+    assert shown_sources(text) == [7, 2]
+    assert shown_sources("Error: there is no [Source 3] yet.") == []
+
+
+def test_shortening_cuts_each_long_passage_and_keeps_where_it_comes_from():
+    long, short = "word " * 300, "a short passage"
+    named = _chunk(long, filename="minutes.pdf", created_at="2026-03-02T09:14:00+00:00")
+    text = "3 passages.\n\n" + passages([passage(1, named), passage(2, _chunk(short)), passage(3, _chunk(long))])
+
+    out = shorten_passages(text, 50)
+
+    assert out.startswith("3 passages.\n\n[Source 1]\nCreated: 2026-03-02")
+    assert "File: minutes.pdf" in out and short in out
+    assert shown_sources(out) == [1, 2, 3]
+    assert len(out) < 500
+    assert shorten_passages(out, 50) == out, "an excerpt is not cut again"
+
+
+def test_a_result_with_nothing_long_is_not_shortened():
+    text = "No passage matched. " + "Try the question reworded. " * 40
+
+    assert shorten_passages(text) == text

@@ -8,6 +8,7 @@ citation tag or a separator, and a file name or id can't add a line.
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 
 from core.prompts import SOURCE_SEPARATOR, describe_source
@@ -20,6 +21,15 @@ _MAX_ID_CHARS = 150
 
 #: Characters of a chunk an excerpt shows: enough to judge it, short enough to search widely.
 DEFAULT_EXCERPT_CHARS = 400
+
+#: What ends an excerpt that was cut.
+_CUT = " …"
+
+#: A passage's marker, alone on its line: a chunk's text can't forge one (``passage`` defangs it).
+_MARKER = re.compile(r"^\[Source (\d+)\]$", re.MULTILINE)
+
+#: What ``passage`` writes before a chunk's text: the marker, the provenance line if any, the ids line.
+_HEADER = re.compile(r"^\[Source \d+\]\n(?:Created: .*\n)?Partition: .*\n", re.MULTILINE)
 
 
 def passage(number: int, chunk: Chunk, *, excerpt_chars: int | None = None) -> str:
@@ -43,13 +53,33 @@ def passages(blocks: list[str]) -> str:
     return SOURCE_SEPARATOR.join(blocks)
 
 
+def shown_sources(text: str) -> list[int]:
+    """The ``[Source N]`` numbers *text* shows passages under, in its order, each once."""
+    return list(dict.fromkeys(int(number) for number in _MARKER.findall(text)))
+
+
+def shorten_passages(text: str, max_chars: int = DEFAULT_EXCERPT_CHARS) -> str:
+    """A tool's result *text* with its passages cut to excerpts, each still under its marker and provenance.
+
+    *text* itself when it has no passage longer than an excerpt.
+    """
+    blocks = []
+    for block in text.split(SOURCE_SEPARATOR):
+        header = _HEADER.search(block)
+        body = block[header.end() :] if header else ""
+        if len(body) > max_chars + len(_CUT):
+            block = block[: header.end()] + neutralize_prompt_control_tokens(excerpt(body, max_chars))
+        blocks.append(block)
+    return passages(blocks)
+
+
 def excerpt(text: str, max_chars: int) -> str:
     """*text* on one line, cut to at most *max_chars* characters at a word boundary, ``…`` marking the cut."""
     flat = " ".join(text.split())
     if len(flat) <= max_chars:
         return flat
     cut = flat.rfind(" ", 0, max_chars)
-    return flat[: cut if cut > max_chars // 2 else max_chars] + " …"
+    return flat[: cut if cut > max_chars // 2 else max_chars] + _CUT
 
 
 def one_line(value: object) -> str:
@@ -58,4 +88,12 @@ def one_line(value: object) -> str:
     return neutralize_prompt_control_tokens(flat)
 
 
-__all__ = ["DEFAULT_EXCERPT_CHARS", "excerpt", "one_line", "passage", "passages"]
+__all__ = [
+    "DEFAULT_EXCERPT_CHARS",
+    "excerpt",
+    "one_line",
+    "passage",
+    "passages",
+    "shorten_passages",
+    "shown_sources",
+]
