@@ -11,6 +11,9 @@ from collections.abc import Mapping
 from core.models.readiness import ReadinessSnapshot
 from core.observability.metric_specs import INGEST_TASK_STATE_VALUES
 from core.observability.metric_specs import INGEST_TASKS as INGEST_TASKS_SPEC
+from core.observability.metric_specs import JOBS_OLDEST_QUEUED_SECONDS as JOBS_OLDEST_QUEUED_SECONDS_SPEC
+from core.observability.metric_specs import JOBS_QUEUED as JOBS_QUEUED_SPEC
+from core.ports.job_repo import QueueLaneStats
 from prometheus_client import (
     REGISTRY,
     CollectorRegistry,
@@ -29,6 +32,11 @@ from prometheus_client import (
 ORPHAN_CHUNKS_DROPPED = Counter(
     "openrag_retrieval_orphan_chunks_dropped_total",
     "Chunk-drop occurrences for files absent from the catalog; repeated retrievals can count the same chunk again",
+)
+
+STALE_CHUNKS_DROPPED = Counter(
+    "openrag_retrieval_stale_chunks_dropped_total",
+    "Chunk-drop occurrences where the chunk timestamp differs from the catalog version",
 )
 
 REQUEST_COUNT = Counter(
@@ -130,6 +138,43 @@ def clear_ingest_task_counts() -> None:
     absent and the panel shows no data.
     """
     INGEST_TASKS.clear()
+
+
+# -- Indexing queue ---------------------------------------------------------
+# Sampled at scrape time from the ``jobs`` table, like ``openrag_ingest_tasks``:
+# the queue's state lives there, so a gauge maintained by hand would drift. The
+# API serves these because it is the process that is always up; a worker pool
+# scaled to zero has nothing to export them.
+
+JOBS_QUEUED = Gauge(JOBS_QUEUED_SPEC.name, JOBS_QUEUED_SPEC.description, list(JOBS_QUEUED_SPEC.labels))
+JOBS_OLDEST_QUEUED_SECONDS = Gauge(
+    JOBS_OLDEST_QUEUED_SECONDS_SPEC.name,
+    JOBS_OLDEST_QUEUED_SECONDS_SPEC.description,
+    list(JOBS_OLDEST_QUEUED_SECONDS_SPEC.labels),
+)
+
+
+def set_queue_lane_stats(stats: Mapping[str, QueueLaneStats]) -> None:
+    """Publish each lane's depth and oldest wait.
+
+    ``stats`` comes from ``JobService.get_queue_lane_stats``, which fills every
+    lane, so a lane never goes absent because it is empty. A lane with nothing
+    waiting for a worker reports an age of 0.
+    """
+    for lane, lane_stats in stats.items():
+        JOBS_QUEUED.labels(lane=lane).set(lane_stats.queued)
+        JOBS_OLDEST_QUEUED_SECONDS.labels(lane=lane).set(lane_stats.oldest_waiting_seconds or 0.0)
+
+
+def clear_queue_lane_stats() -> None:
+    """Withdraw both gauges when the queue could not be read.
+
+    A stale depth or age reported as current would hold KEDA's scale-out up, or
+    hide a stuck lane. The series go absent: a KEDA trigger with
+    ``ignoreNullValues: "false"`` then keeps its replicas (see metrics_reference.md).
+    """
+    JOBS_QUEUED.clear()
+    JOBS_OLDEST_QUEUED_SECONDS.clear()
 
 
 def get_metrics() -> bytes:

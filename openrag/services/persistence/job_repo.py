@@ -48,6 +48,7 @@ from core.ports.job_repo import (
     QueueCallback,
     QueueCancelOutcome,
     QueueFailOutcome,
+    QueueLaneStats,
     QueueSettleOutcome,
     QueueSweepResult,
     UnservedFailResult,
@@ -77,6 +78,39 @@ _COLUMNS = (
 )
 _QUALIFIED_COLUMNS = ", ".join(f"jobs.{column}" for column in _COLUMNS.split(", "))
 _TERMINAL_STATUSES = sorted(state.value for state in TERMINAL_TASK_STATES)
+
+
+def _replace_behind_a_fence(job: str, terminal_statuses: str) -> str:
+    """SQL: true for the queued job ``job`` a claim would refuse, its fence kept by another holder (I7).
+
+    Shared by the claim and the lane gauges, so a job the claim skips is never
+    counted as waiting for a worker. Only a replace can be queued without its
+    fence (T1: a first upload takes it or is refused), so only a replace is
+    looked up, one probe less per candidate. Only a certain refusal: an
+    expired fence, or one whose holder ended, stays for the claim.
+    ``terminal_statuses`` is the query's parameter holding the terminal statuses.
+    """
+    return f"""
+        COALESCE(({job}.payload ->> 'replace')::boolean, false)
+        AND EXISTS (
+            SELECT 1 FROM file_fences f
+              LEFT JOIN jobs h ON h.id = f.holder_id
+             WHERE f.partition_name = {job}.partition AND f.file_id = {job}.file_id
+               AND f.holder_id <> {job}.id
+               AND (
+                   (h.lane IS NOT NULL AND NOT (h.status = ANY({terminal_statuses}::text[])))
+                   OR (
+                       f.expires_at > clock_timestamp()
+                       AND NOT (
+                           f.holder_kind = 'index'
+                           AND COALESCE(h.status = ANY({terminal_statuses}::text[]), false)
+                       )
+                   )
+               )
+        )
+    """
+
+
 _MAX_ERROR_CHARS = 8_000
 _MAX_STAGE_BATCH_EVENTS = 32
 _MAX_STAGE_HISTORY_PAGE = 200
@@ -728,7 +762,8 @@ class PgJobRepository(JobRepository):
             # The partitions with queued jobs in each lane, walked one index
             # probe at a time (ix_jobs_queue_partition_claim), then each one's
             # next jobs, its running count and its turn.
-            candidate_sql = """
+            candidate_sql = (
+                """
                     WITH RECURSIVE requested_lanes AS MATERIALIZED (
                         SELECT DISTINCT lane FROM unnest($1::text[]) AS requested(lane)
                     ),
@@ -815,31 +850,10 @@ class PgJobRepository(JobRepository):
                               -- another holder keeps, as the claim statement
                               -- would refuse it. Left in, such jobs would fill
                               -- the window and push the claimable ones behind
-                              -- them out of every read. Only a replace can be
-                              -- queued without its fence (T1: a first upload
-                              -- takes it or is refused), so only a replace is
-                              -- looked up, one probe less per candidate. Only a
-                              -- certain refusal: an expired fence, or one
-                              -- whose holder ended, stays for the claim.
-                              AND (
-                                  NOT COALESCE((j.payload ->> 'replace')::boolean, false)
-                                  OR NOT EXISTS (
-                                  SELECT 1 FROM file_fences f
-                                    LEFT JOIN jobs h ON h.id = f.holder_id
-                                   WHERE f.partition_name = j.partition AND f.file_id = j.file_id
-                                     AND f.holder_id <> j.id
-                                     AND (
-                                         (h.lane IS NOT NULL AND NOT (h.status = ANY($6::text[])))
-                                         OR (
-                                             f.expires_at > clock_timestamp()
-                                             AND NOT (
-                                                 f.holder_kind = 'index'
-                                                 AND COALESCE(h.status = ANY($6::text[]), false)
-                                             )
-                                         )
-                                     )
-                                  )
-                              )
+                              -- them out of every read.
+                              AND NOT ("""
+                + _replace_behind_a_fence("j", "$6")
+                + """)
                             ORDER BY j.priority DESC, j.created_at, j.id
                             LIMIT $2
                        ) candidate
@@ -852,6 +866,7 @@ class PgJobRepository(JobRepository):
                      ORDER BY priority DESC, running + rn - 1, rn > 1, turn, created_at, id
                      LIMIT $5
             """
+            )
             claim_sql = """
                 WITH fence_lock AS MATERIALIZED (
                     SELECT holder_id, holder_kind, expires_at <= clock_timestamp() AS expired
@@ -2854,6 +2869,39 @@ class PgJobRepository(JobRepository):
     async def count_jobs(self) -> dict[str, int]:
         rows = await self.pool.fetch("SELECT status, COUNT(*)::int AS count FROM jobs GROUP BY status")
         return {row["status"]: int(row["count"]) for row in rows}
+
+    async def queue_lane_stats(self) -> dict[str, QueueLaneStats]:
+        # One pass over the partial index of QUEUED queue jobs. ``clock_timestamp``,
+        # not ``now()``: the age is read at the moment of the scrape. The age
+        # skips what a claim would skip: a job in its retry delay, a cancelled
+        # one, and a replace whose fence another holder keeps.
+        rows = await self.pool.fetch(
+            """
+            SELECT j.lane,
+                   COUNT(*)::int AS queued,
+                   EXTRACT(EPOCH FROM clock_timestamp() - MIN(j.available_at)
+                           FILTER (
+                               WHERE j.available_at <= clock_timestamp() AND NOT j.cancel_requested
+                                 AND NOT ("""
+            + _replace_behind_a_fence("j", "$1")
+            + """)
+                           )
+                   )::float8 AS oldest_waiting_seconds
+              FROM jobs j
+             WHERE j.status = 'QUEUED' AND j.lane IS NOT NULL
+             GROUP BY j.lane
+            """,
+            _TERMINAL_STATUSES,
+        )
+        return {
+            row["lane"]: QueueLaneStats(
+                queued=row["queued"],
+                oldest_waiting_seconds=None
+                if row["oldest_waiting_seconds"] is None
+                else max(0.0, row["oldest_waiting_seconds"]),
+            )
+            for row in rows
+        }
 
     async def get_job_states(
         self,

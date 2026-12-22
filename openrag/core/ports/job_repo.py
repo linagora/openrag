@@ -87,6 +87,22 @@ class UnservedFailResult:
 
 
 @dataclass(frozen=True)
+class QueueLaneStats:
+    """What one lane's queue looks like right now, for the metrics.
+
+    ``queued`` counts every ``QUEUED`` job of the lane, including one waiting
+    out a retry delay. ``oldest_waiting_seconds`` is how long the longest-waiting
+    job that a worker could claim now has been claimable (since its
+    ``available_at``), ``None`` when none can be: a job in its backoff, or one
+    with a cancel requested, is not waiting for a worker, so a dependency outage
+    does not read as a lane that has stopped draining.
+    """
+
+    queued: int
+    oldest_waiting_seconds: float | None
+
+
+@dataclass(frozen=True)
 class QueueSweepResult:
     """What one sweeper round did (IDX_03B_SPEC T8 and section 5).
 
@@ -449,6 +465,13 @@ class JobRepository(ABC):
     @abstractmethod
     async def count_jobs(self) -> dict[str, int]:
         """Return durable task counts grouped by status."""
+
+    @abstractmethod
+    async def queue_lane_stats(self) -> dict[str, QueueLaneStats]:
+        """The queue's depth and oldest wait for each lane that has a ``QUEUED`` job.
+
+        A lane with none is absent: the caller fills in the zeros.
+        """
 
     @abstractmethod
     async def get_job_states(
