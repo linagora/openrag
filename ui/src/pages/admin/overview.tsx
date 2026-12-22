@@ -40,7 +40,7 @@ import { StatusBadge } from "@/components/shared/status-badge";
 import { listPartitions } from "@/lib/api/partitions";
 import { listUsers } from "@/lib/api/users";
 import { listTasks, isActiveState, type TaskListItem } from "@/lib/api/jobs";
-import { healthCheck, getVersion, listActors } from "@/lib/api/system";
+import { healthCheck, getVersion, listActors, runsRayActors } from "@/lib/api/system";
 import { usePermissions } from "@/lib/permissions";
 
 const str = (v: unknown) => (v == null ? "" : String(v));
@@ -364,12 +364,14 @@ export default function OverviewPage() {
                     {versionQuery.data?.version ?? "—"}
                   </span>
                 </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-sm">Ray actors</span>
-                  <span className="text-sm font-mono text-muted-foreground">
-                    {actorsQuery.isLoading ? "—" : `${actorsAlive}/${actors.length} alive`}
-                  </span>
-                </div>
+                {runsRayActors(actorsQuery.data) && (
+                  <div className="flex items-center justify-between">
+                    <span className="text-sm">Ray actors</span>
+                    <span className="text-sm font-mono text-muted-foreground">
+                      {actorsQuery.isLoading ? "—" : `${actorsAlive}/${actors.length} alive`}
+                    </span>
+                  </div>
+                )}
               </div>
             </CardContent>
           </Card>

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -2948,9 +2949,15 @@ QUEUE_OWNER = "host-1-abc"
 class _QueueJobs:
     def __init__(self, *, cancel_requested: bool = False, settled: str = "settled", failed: str = "failed") -> None:
         self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.vector_writes: list[dict[str, Any]] = []
         self._cancel_requested = cancel_requested
         self._settled = settled
         self._failed = failed
+
+    @asynccontextmanager
+    async def vector_write_guard(self, **kwargs: Any):
+        self.vector_writes.append(kwargs)
+        yield
 
     async def heartbeat_jobs(self, **kwargs: Any) -> dict[str, bool]:
         self.calls.append(("heartbeat_jobs", kwargs))
@@ -3015,6 +3022,8 @@ async def test_a_queue_attempt_tags_its_chunks_and_commits_and_settles_under_its
     assert chunks[0].metadata[INDEXING_ATTEMPT_METADATA_KEY] == 2
     [commit] = docs.add_calls
     assert (commit["queue_attempt"], commit["queue_owner"]) == (2, QUEUE_OWNER)
+    [write] = jobs.vector_writes
+    assert (write["job_id"], write["attempt"], write["owner"]) == ("job-1", 2, QUEUE_OWNER)
     assert commit["quota_reservation_id"] == "job-1"
     assert [name for name, _ in jobs.calls] == ["heartbeat_jobs", "settle_job"]
     assert jobs.calls[1][1] == {
