@@ -107,17 +107,20 @@ sed -E "s/^( *\"[^\"]+\": *)\"UNRELEASED\"(,?) *\$/\1\"$VER\"\2/" "$registry" > 
   && mv "$registry.new" "$registry"
 
 # 3. resolve the docs' placeholders to it; in the docs the word is only ever a placeholder.
+#    Links to the renamed headings follow: an anchor drops the version's dots (2.3.7 -> 237).
 #    git grep exits 0 on a match, 1 on none, and above 1 when it cannot search.
-pages=$(git grep -lw UNRELEASED -- docs/content)
+ANCHOR=$(printf '%s' "$VER" | tr -d .)
+pages=$(git grep -lw -e UNRELEASED -e openrag-unreleased -- docs/content)
 [ $? -le 1 ] || { echo "cannot search docs/content — aborting"; exit 1; }
 for page in $pages; do
-  sed "s/UNRELEASED/$VER/g" "$page" > "$page.new" && mv "$page.new" "$page" \
+  sed -e "s/UNRELEASED/$VER/g" -e "s/#openrag-unreleased-/#openrag-$ANCHOR-/g" "$page" > "$page.new" \
+    && mv "$page.new" "$page" \
     || { echo "could not rewrite $page — aborting"; exit 1; }
 done
-git grep -nw UNRELEASED -- docs/content
+git grep -nw -e UNRELEASED -e openrag-unreleased -- docs/content
 case $? in
   1) echo "docs clean" ;;
-  0) echo "the docs above still say UNRELEASED — aborting"; exit 1 ;;
+  0) echo "the docs above still say UNRELEASED, or link to it — aborting"; exit 1 ;;
   *) echo "cannot search docs/content — aborting"; exit 1 ;;
 esac
 ```
@@ -139,7 +142,7 @@ refuses to publish GA images while any entry is still unresolved.
 A docs placeholder left unresolved would be published, and earlier than that: the site deploys when
 the release merges into `main`, before there is a tag. So the `Unreleased docs` job in
 `.github/workflows/ci.yml` fails a pull request into `main` while `docs/content` still says
-`UNRELEASED`.
+`UNRELEASED`, or links to an `#openrag-unreleased-…` anchor.
 
 Three deployment files name the released image tag and are bumped by hand in the same commit — they
 are what an operator actually pulls, so a missed one ships the previous release under the new

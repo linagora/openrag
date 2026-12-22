@@ -676,11 +676,12 @@ serves:
    previous chart's `--version` and the values you deployed it with, recreating
    the Ray pods between them as in upgrade step 1. Not `helm rollback`: without a
    revision it goes back to the previous Helm revision, the `helm upgrade` of
-   upgrade step 1, which is this release with no replica; and with
-   `ray.enabled: true`, it starts the previous release's pods while the Ray pods
-   still run this release's template, since nothing recreates them. Unless your
-   values set `postgresql.image`, add this release's image digest to the values
-   file you deploy the previous release with, as `postgresql.image.digest` (its value in
+   upgrade step 1, which is this release with no replica. Given the previous
+   release's revision, with `ray.enabled: true`, it starts that release's pods
+   while the Ray pods still run this release's template, since nothing recreates
+   them. Unless your values set `postgresql.image`, add this release's image
+   digest to the values file you deploy the previous release with, as
+   `postgresql.image.digest` (its value in
    `helm show values oci://ghcr.io/linagora/openrag-stack --version "$CHART_VERSION"`),
    and keep it there for its later upgrades: the previous chart runs the
    sub-chart's `latest`, which follows the newest PostgreSQL, majors included,
