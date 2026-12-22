@@ -114,12 +114,20 @@ Check the unverified findings and run the scan again once the grace period has p
 concluding there is nothing to do. The findings are diagnostic: `--repair` removes only aged orphans,
 so nothing deletes reported chunks for you. Search hides only the chunks an indexing task marked
 (`_openrag_indexing_task_id`); an unmarked chunk, from an older file, may be reported while search
-still serves it. Delete by hand only the reported chunks that carry that marker (query them by id in Milvus and
-keep those with a non-empty `_openrag_indexing_task_id`), and only once no
-upload or replace of that file is still running: a marker and a different time don't prove a replace
-has finished, and one still running can commit after the scan and point the catalog at the chunks
-you deleted. Wait until the partition has no unfinished indexing jobs, scan again, and delete only
-what that scan still reports.
+still serves it.
+
+To delete reported chunks by hand, keep writers out of the partition from before the scan until after
+the delete. A marker and a different time don't prove a replace has finished: one that is running, or
+that starts after you checked, can commit after the scan and point the catalog at the chunks you are
+about to delete, which removes the file's current content.
+
+1. Pause new indexing, copy, replace and delete operations on the partition, as for `--repair`.
+2. Wait until it has no unfinished indexing jobs, and until any copy under way has finished: a copy
+   has no indexing job.
+3. Scan again, with writers still paused. Ignore the results of earlier scans.
+4. Of the chunks that scan reports as `indexing_timestamp_mismatch`, delete only those that carry the
+   marker: query them by id in Milvus and keep those with a non-empty `_openrag_indexing_task_id`.
+5. Resume the operations you paused.
 
 ## Expect it to keep firing while you work
 
