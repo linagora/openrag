@@ -28,12 +28,15 @@ drops chunks of both versions for a moment (the new version's chunks until its c
 since the catalog doesn't carry their stamp yet; the old version's from that commit until its
 cleanup deletes them, when an indexing task marked them), and an hour-long `increase()` would keep
 a critical alert up after every replace. A replace commits its catalog write first and deletes the replaced chunks after,
-best-effort; when that delete fails, both versions stay in Milvus and search hides the older one if an indexing task marked it.
-The dashboard's "Older version" series is an hourly `increase()`, so it holds drops from replaces that
+best-effort; when that delete fails, both versions stay in Milvus and search hides the older one if
+an indexing task marked it. The hidden chunks can also be the newer ones: a replace whose catalog
+outcome is unknown keeps its chunks on purpose, and the cleanup of one that was refused is
+best-effort too.
+The dashboard's "Different version" series is an hourly `increase()`, so it holds drops from replaces that
 cleaned up fine too, and replaces less than an hour apart can keep it positive: a positive value is not
-proof of a failed cleanup. Confirm with reconciliation (see "Older versions" under Actions) before
-touching anything. Only chunks an indexing task wrote carry the stamp, so older chunks are never
-counted there.
+proof of a failed cleanup. Confirm with reconciliation (see "Different versions" under Actions) before
+touching anything. Only chunks an indexing task marked are compared, so chunks written before that
+marker existed are never counted there.
 
 Retrieval still answers, so nothing looks broken from outside — it is quietly returning
 fewer results than it should, and the dropped ones may have been the best matches.
@@ -99,11 +102,12 @@ Re-run deletion for the orphaned file ids so the vector store matches the catalo
 cause was a restore, expect drift proportional to the gap between the two backups, and
 reconcile rather than chasing individual files.
 
-### Older versions
+### Different versions
 
 When the stale series is positive and you want to know whether chunks remain: run
 `scripts/reconcile_catalog.py` (documented in `catalog_reconciliation.md`) for the partition. It reports
-older versions as `indexing_timestamp_mismatch`. No mismatch is not enough to call the drops transient:
+chunks whose time differs from their file's catalog time, older or newer, as
+`indexing_timestamp_mismatch`. No mismatch is not enough to call the drops transient:
 a file none of whose chunks carry its catalog time is reported as `unverified_catalog_timestamp`
 instead, and search may be hiding all of it, and chunks younger than the grace period are skipped.
 Check the unverified findings and run the scan again once the grace period has passed before
@@ -112,7 +116,7 @@ so nothing deletes reported chunks for you. Search hides only the chunks an inde
 (`_openrag_indexing_task_id`); an unmarked chunk, from an older file, may be reported while search
 still serves it. Delete by hand only the reported chunks that carry that marker (query them by id in Milvus and
 keep those with a non-empty `_openrag_indexing_task_id`), and only once no
-upload or replace of that file is still running: a marker and an older time don't prove a replace
+upload or replace of that file is still running: a marker and a different time don't prove a replace
 has finished, and one still running can commit after the scan and point the catalog at the chunks
 you deleted. Wait until the partition has no unfinished indexing jobs, scan again, and delete only
 what that scan still reports.

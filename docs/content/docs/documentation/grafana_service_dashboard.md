@@ -124,9 +124,10 @@ against an endpoint you run.
 ### Retrieval
 
 Catalog drift over the trailing hour, one series per cause: retrieval hits dropped because their
-file is gone from the catalog, and because they belong to an older version of a replaced file. Only
-the first feeds `OpenRagCatalogDriftDetected`: an older version shows briefly after any replace, so
-it is not paged on. The series is an hourly `increase()`, so it also holds drops from replaces that
+file is gone from the catalog, and because they belong to a different version of a file than the
+one the catalog holds: the old chunks of a replaced file, or the new ones of a replace that has not
+committed. Only the first feeds `OpenRagCatalogDriftDetected`: a different version shows briefly
+around any replace, so it is not paged on. The series is an hourly `increase()`, so it also holds drops from replaces that
 cleaned up fine; a positive value is not proof of a failed cleanup. A
 hit is dropped per query, so this is not a document count. Only non-zero
 matters; see [catalog reconciliation](/openrag/documentation/catalog_reconciliation/).
