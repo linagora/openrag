@@ -613,18 +613,19 @@ class TestAdminToken:
         await postgres_store.pool.execute("DELETE FROM users WHERE id = 1")
         tokens = [ADMIN_TOKEN, TOKEN_A, TOKEN_B]
 
-        async with postgres_store.pool.acquire() as conn:
+        # The group is the outer context: if the wait times out, the lock is
+        # released, then the boots are cancelled and awaited.
+        async with asyncio.TaskGroup() as group, postgres_store.pool.acquire() as conn:
             # SHARE lets every process read the empty table and holds back their
             # inserts, so they overlap whatever the timing.
             async with conn.transaction():
                 await conn.execute("LOCK TABLE users IN SHARE MODE")
-                boots = [asyncio.create_task(postgres_store.user_repo.ensure_admin_user(token)) for token in tokens]
+                boots = [group.create_task(postgres_store.user_repo.ensure_admin_user(token)) for token in tokens]
                 async with asyncio.timeout(10):
                     while await conn.fetchval(_WAITING_BACKENDS_SQL) < len(tokens):
                         await asyncio.sleep(0.01)
-        results = await asyncio.gather(*boots)
 
-        assert sorted(results) == sorted(tokens)
+        assert sorted(boot.result() for boot in boots) == sorted(tokens)
         stored = await postgres_store.pool.fetchval("SELECT token FROM users WHERE id = 1")
         retired = await postgres_store.pool.fetch("SELECT token_hash FROM retired_admin_tokens")
         assert {stored, *(row["token_hash"] for row in retired)} == {_hash_token(token) for token in tokens}

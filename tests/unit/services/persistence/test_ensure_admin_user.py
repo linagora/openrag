@@ -16,8 +16,9 @@ class _AsyncContext:
 
 
 class _FakeConn:
-    def __init__(self, existing: dict | None, retired: set[str] = frozenset()):
+    def __init__(self, existing: dict | None, retired: set[str] = frozenset(), last_auth: str | None = None):
         self.existing = existing
+        self.last_auth = last_auth
         self.retired = set(retired)
         self.executed: list[tuple[str, tuple]] = []
 
@@ -31,7 +32,7 @@ class _FakeConn:
 
     async def fetchval(self, query: str, *params):
         if "FROM last_auth_token" in query:
-            return None
+            return self.last_auth
         assert "retired_admin_tokens" in query
         return params[0] in self.retired
 
@@ -45,8 +46,8 @@ class _FakeConn:
 
 
 class _FakePool:
-    def __init__(self, existing: dict | None, retired: set[str] = frozenset()):
-        self.conn = _FakeConn(existing, retired)
+    def __init__(self, existing: dict | None, retired: set[str] = frozenset(), last_auth: str | None = None):
+        self.conn = _FakeConn(existing, retired, last_auth)
 
     def acquire(self):
         return _AsyncContext(self.conn)
@@ -99,6 +100,18 @@ async def test_restart_with_auth_token_syncs_db_to_env():
         "INSERT INTO retired_admin_tokens" in query and params == (_hash_token("or-old"),)
         for query, params in pool.conn.executed
     )
+
+
+@pytest.mark.asyncio
+async def test_a_new_auth_token_retires_the_regenerated_token_and_the_previous_auth_token():
+    from services.persistence.user_repo import PgUserRepository
+
+    pool = _FakePool(existing={"id": 1, "token": _hash_token("or-regenerated")}, last_auth=_hash_token("or-old"))
+    repo = PgUserRepository(pool_getter=lambda: pool)
+
+    assert await repo.ensure_admin_user("or-new") == "or-new"
+    retired = {params[0] for query, params in pool.conn.executed if "INSERT INTO retired_admin_tokens" in query}
+    assert retired == {_hash_token("or-regenerated"), _hash_token("or-old")}
 
 
 @pytest.mark.asyncio

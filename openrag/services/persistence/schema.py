@@ -710,10 +710,10 @@ Index(
 
 # The hash of each admin token (``users.id = 1``) that a new ``AUTH_TOKEN``
 # replaced at a startup: the stored one, and the previous ``AUTH_TOKEN`` if a
-# regenerated token had taken its place (``last_auth_token``). A process that starts later with one of these values
-# still holds a rotated-away secret (an old pod in a rolling update), so it
-# leaves the stored token alone instead of putting the old one back. See
-# ``PgUserRepository.ensure_admin_user``.
+# regenerated token had taken its place (``last_auth_token``). A process that
+# starts later with one of these values still holds a rotated-away secret (an
+# old pod in a rolling update), so it leaves the stored token alone instead of
+# putting the old one back. See ``PgUserRepository.ensure_admin_user``.
 retired_admin_tokens = Table(
     "retired_admin_tokens",
     metadata,
