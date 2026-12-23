@@ -2,8 +2,8 @@
 
 One process is one worker, with one ``lease_owner`` made when it starts. It
 first starts what its lanes parse with (a GPU lane's engine loads its models),
-then its loop claims, lane by lane, up to each lane's free concurrency and
-runs each job through the shared
+then its loop claims from all its lanes at once, up to each lane's free
+concurrency, and runs each job through the shared
 :class:`~services.workers.indexer_pool.IndexingRuntime`, reporting through
 :class:`~services.workers.jobs_task_state.JobsTaskState`. A heartbeat renews
 every lease it holds from a thread of its own, on a connection of its own, so
@@ -471,23 +471,27 @@ class QueueWorker:
         close.result()
 
     async def _claim(self) -> list[IndexationJob]:
-        """Claim, lane by lane, up to each lane's free concurrency."""
-        assert self._shutdown is not None
-        claimed: list[IndexationJob] = []
-        for lane in self._lanes:
-            if self._shutdown.is_set():
-                break
-            claimed.extend(await self._claim_lane(lane))
-        return claimed
+        """Claim from every lane at once, up to each lane's free concurrency.
 
-    async def _claim_lane(self, lane: str) -> list[IndexationJob]:
+        One claim, not one per lane: the repository then keeps a single order
+        across the lanes, so a solo job next in one of them stops the refills
+        of the others until this worker has drained for it. Claimed lane by
+        lane, a busy lane listed first would keep the solo job of a later one
+        waiting for as long as its own backlog lasted.
+        """
         assert self._shutdown is not None
-        running = sum(1 for run in self._runs.values() if run.job.lane == lane)
-        free = self._lane_limits[lane] - running
-        if free <= 0:
+        free = {lane: max(self._lane_limits[lane] - self._running_in(lane), 0) for lane in self._lanes}
+        total = sum(free.values())
+        if total == 0 or self._shutdown.is_set():
             return []
         claim = asyncio.ensure_future(
-            self._jobs.claim_jobs(lanes=[lane], limit=free, owner=self.owner, lease_seconds=self._lease_seconds)
+            self._jobs.claim_jobs(
+                lanes=list(self._lanes),
+                limit=total,
+                lane_limits=free,
+                owner=self.owner,
+                lease_seconds=self._lease_seconds,
+            )
         )
         stop = asyncio.ensure_future(self._shutdown.wait())
         try:
@@ -514,6 +518,9 @@ class QueueWorker:
         for job in claimed:
             self._start(job)
         return claimed
+
+    def _running_in(self, lane: str) -> int:
+        return sum(1 for run in self._runs.values() if run.job.lane == lane)
 
     async def _give_back_late_claim(self, claim: asyncio.Future[list[IndexationJob]]) -> None:
         try:

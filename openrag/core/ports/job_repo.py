@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -151,9 +151,21 @@ class JobRepository(ABC):
 
     @abstractmethod
     async def claim_jobs(
-        self, *, lanes: Sequence[str], limit: int, owner: str, lease_seconds: int
+        self,
+        *,
+        lanes: Sequence[str],
+        limit: int,
+        owner: str,
+        lease_seconds: int,
+        lane_limits: Mapping[str, int] | None = None,
     ) -> list[IndexationJob]:
-        """Atomically claim due jobs from any supported lane."""
+        """Atomically claim due jobs from any supported lane.
+
+        ``lane_limits`` caps what the claim takes from each lane it names,
+        within ``limit``, in one order across ``lanes``: a solo job whose turn
+        comes in a lane at its cap still stops the claim, so a worker serving
+        several lanes drains for it.
+        """
 
     @abstractmethod
     async def heartbeat_jobs(

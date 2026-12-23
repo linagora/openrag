@@ -106,6 +106,157 @@ async def test_claim_jobs_accepts_both_gpu_parser_lanes(postgres_store, submissi
     assert all(job.attempt == 1 and job.status == "SERIALIZING" for job in claimed)
 
 
+GPU_LANES = ["gpu-marker", "gpu-docling"]
+
+
+async def _queue_on_lanes(postgres_store, submission, *names_and_lanes: tuple[str, str]) -> dict[str, IndexationJob]:
+    """Queue one job per (name, lane), oldest first, for a user with room for all of them."""
+    user_id = await _create_user(postgres_store, file_quota=len(names_and_lanes))
+    queued = {}
+    for name, lane in names_and_lanes:
+        job = submission.model_copy(
+            update={
+                "id": f"{name}-job",
+                "file_id": f"{name}-file",
+                "lane": lane,
+                "object_key": _upload_key(name),
+                "user_id": user_id,
+            }
+        )
+        queued[name] = await postgres_store.job_repo.enqueue(job, default_quota=-1)
+    return queued
+
+
+async def test_lane_limits_cap_what_one_claim_takes_from_each_lane(postgres_store, submission):
+    await _queue_on_lanes(
+        postgres_store,
+        submission,
+        ("marker-1", "gpu-marker"),
+        ("marker-2", "gpu-marker"),
+        ("marker-3", "gpu-marker"),
+        ("docling-1", "gpu-docling"),
+        ("docling-2", "gpu-docling"),
+    )
+
+    claimed = await postgres_store.job_repo.claim_jobs(
+        lanes=GPU_LANES, limit=3, owner="dual", lease_seconds=90, lane_limits={"gpu-marker": 1, "gpu-docling": 2}
+    )
+
+    # Marker's second job comes before Docling's second: passed over, not an end.
+    assert sorted(job.id for job in claimed) == ["docling-1-job", "docling-2-job", "marker-1-job"]
+
+
+async def test_a_solo_job_next_in_one_lane_stops_the_refills_of_the_other(postgres_store, submission):
+    """A worker serving both GPU lanes, busy on Marker: a Docling solo job waits for it to drain, not for Marker's backlog (#1585)."""
+    repo = postgres_store.job_repo
+    queued = await _queue_on_lanes(
+        postgres_store, submission, ("marker-1", "gpu-marker"), ("solo", "gpu-docling"), ("marker-2", "gpu-marker")
+    )
+    await postgres_store.pool.execute("UPDATE jobs SET run_alone = true WHERE id = $1", queued["solo"].id)
+    [running] = await repo.claim_jobs(
+        lanes=GPU_LANES, limit=1, owner="dual", lease_seconds=90, lane_limits={"gpu-marker": 1, "gpu-docling": 0}
+    )
+    assert running.id == queued["marker-1"].id
+
+    # A Marker slot is free, and Marker has a job queued: the solo job is next, so nothing.
+    assert (
+        await repo.claim_jobs(
+            lanes=GPU_LANES, limit=2, owner="dual", lease_seconds=90, lane_limits={"gpu-marker": 1, "gpu-docling": 1}
+        )
+        == []
+    )
+
+    assert await repo.give_back_job(job_id=running.id, attempt=running.attempt, owner="dual") == DocumentStatus.QUEUED
+    claimed = await repo.claim_jobs(
+        lanes=GPU_LANES, limit=3, owner="dual", lease_seconds=90, lane_limits={"gpu-marker": 2, "gpu-docling": 1}
+    )
+
+    assert [job.id for job in claimed] == [queued["solo"].id]  # drained: the solo job alone
+
+
+async def test_a_solo_job_next_in_a_full_lane_still_stops_the_claim(postgres_store, submission):
+    """The full lane is read too: claiming only the lanes with room would refill Docling past Marker's solo job."""
+    repo = postgres_store.job_repo
+    queued = await _queue_on_lanes(
+        postgres_store, submission, ("marker-1", "gpu-marker"), ("solo", "gpu-marker"), ("docling-1", "gpu-docling")
+    )
+    [running] = await repo.claim_jobs(lanes=["gpu-marker"], limit=1, owner="dual", lease_seconds=90)
+    assert running.id == queued["marker-1"].id
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET run_alone = true, priority = priority + 1 WHERE id = $1", queued["solo"].id
+    )
+
+    claimed = await repo.claim_jobs(
+        lanes=GPU_LANES, limit=1, owner="dual", lease_seconds=90, lane_limits={"gpu-marker": 0, "gpu-docling": 1}
+    )
+
+    assert claimed == []
+
+
+async def test_a_solo_job_behind_a_full_lane_s_head_still_stops_the_claim(postgres_store, submission):
+    """Its lane's head passed over, the solo job behind it is next, before Docling's job."""
+    repo = postgres_store.job_repo
+    queued = await _queue_on_lanes(
+        postgres_store,
+        submission,
+        ("marker-0", "gpu-marker"),
+        ("marker-1", "gpu-marker"),
+        ("solo", "gpu-marker"),
+        ("docling-1", "gpu-docling"),
+    )
+    [running] = await repo.claim_jobs(lanes=["gpu-marker"], limit=1, owner="dual", lease_seconds=90)
+    assert running.id == queued["marker-0"].id
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET priority = priority + 1 WHERE id = ANY($1::text[])", [queued["marker-1"].id, queued["solo"].id]
+    )
+    await postgres_store.pool.execute("UPDATE jobs SET run_alone = true WHERE id = $1", queued["solo"].id)
+
+    claimed = await repo.claim_jobs(
+        lanes=GPU_LANES, limit=1, owner="dual", lease_seconds=90, lane_limits={"gpu-marker": 0, "gpu-docling": 1}
+    )
+
+    assert claimed == []
+
+
+async def test_a_solo_job_in_a_lane_with_no_room_stops_the_claim_with_nothing_running(postgres_store, submission):
+    """No room in its lane is reason enough: the worker's count of its runs may still hold one the rows have settled."""
+    repo = postgres_store.job_repo
+    queued = await _queue_on_lanes(postgres_store, submission, ("solo", "gpu-marker"), ("docling-1", "gpu-docling"))
+    await postgres_store.pool.execute("UPDATE jobs SET run_alone = true WHERE id = $1", queued["solo"].id)
+
+    claimed = await repo.claim_jobs(
+        lanes=GPU_LANES, limit=1, owner="dual", lease_seconds=90, lane_limits={"gpu-marker": 0, "gpu-docling": 1}
+    )
+
+    assert claimed == []
+
+
+async def test_a_full_lane_s_backlog_is_read_once_per_claim_not_paged_through(postgres_store, submission, monkeypatch):
+    """Its refills read only the lanes with room: read again, a full lane would yield one more skipped job per read."""
+    await _queue_on_lanes(
+        postgres_store,
+        submission,
+        *((f"marker-{index}", "gpu-marker") for index in range(60)),
+        ("docling-0", "gpu-docling"),
+    )
+    reads: list[list[str]] = []
+    fetch = asyncpg.connection.Connection.fetch
+
+    async def counting_reads(self, query, *args, **kwargs):
+        if "requested_lanes" in query:  # the candidate read
+            reads.append(list(args[0]))
+        return await fetch(self, query, *args, **kwargs)
+
+    monkeypatch.setattr(asyncpg.connection.Connection, "fetch", counting_reads)
+
+    claimed = await postgres_store.job_repo.claim_jobs(
+        lanes=GPU_LANES, limit=3, owner="dual", lease_seconds=90, lane_limits={"gpu-marker": 0, "gpu-docling": 3}
+    )
+
+    assert [job.id for job in claimed] == ["docling-0-job"]
+    assert reads == [GPU_LANES, ["gpu-docling"]]
+
+
 async def test_concurrent_claimers_return_a_job_only_once(postgres_store, submission):
     await postgres_store.job_repo.enqueue(submission, default_quota=-1)
 

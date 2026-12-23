@@ -2006,12 +2006,11 @@ class _LaneJobs(_Jobs):
     def __init__(self) -> None:
         super().__init__()
         self.claims: list[dict[str, Any]] = []
-        self.by_lane: dict[str, list[IndexationJob]] = {}
+        self.claimed: list[IndexationJob] = []
 
     async def claim_jobs(self, **kwargs: Any) -> list[IndexationJob]:
-        self.claims.append({"lanes": kwargs["lanes"], "limit": kwargs["limit"]})
-        [lane] = kwargs["lanes"]
-        return self.by_lane.get(lane, [])[: kwargs["limit"]]
+        self.claims.append({key: kwargs[key] for key in ("lanes", "limit", "lane_limits")})
+        return self.claimed[: kwargs["limit"]]
 
 
 def _lane_worker(jobs: _LaneJobs, **kwargs: Any) -> QueueWorker:
@@ -2032,8 +2031,12 @@ def _lane_worker(jobs: _LaneJobs, **kwargs: Any) -> QueueWorker:
 
 
 @pytest.mark.asyncio
-async def test_each_lane_claims_up_to_its_own_free_concurrency() -> None:
-    """Two GPU lanes on one host: a single limit of 4 could take 4 Marker jobs for 2 Marker slots."""
+async def test_every_lane_is_claimed_at_once_up_to_its_own_free_concurrency() -> None:
+    """Two GPU lanes on one host: a single limit of 4 could take 4 Marker jobs for 2 Marker slots.
+
+    One claim for both, so the repository keeps one order across them: a solo
+    job next in Docling stops the Marker refills too.
+    """
     jobs = _LaneJobs()
     worker = _lane_worker(
         jobs, lanes=["gpu-marker", "gpu-docling"], concurrency=4, lane_concurrency={"gpu-marker": 2, "gpu-docling": 1}
@@ -2041,11 +2044,13 @@ async def test_each_lane_claims_up_to_its_own_free_concurrency() -> None:
     _register(worker, _Run(job=_lane_job("gpu-marker", "running")))
 
     assert await worker._claim() == []
-    assert jobs.claims == [{"lanes": ["gpu-marker"], "limit": 1}, {"lanes": ["gpu-docling"], "limit": 1}]
+    assert jobs.claims == [
+        {"lanes": ["gpu-marker", "gpu-docling"], "limit": 2, "lane_limits": {"gpu-marker": 1, "gpu-docling": 1}}
+    ]
 
 
 @pytest.mark.asyncio
-async def test_a_full_lane_is_not_claimed_and_the_others_still_are() -> None:
+async def test_a_full_lane_is_still_named_with_no_room_so_its_solo_job_can_stop_the_claim() -> None:
     jobs = _LaneJobs()
     worker = _lane_worker(jobs, lanes=["gpu-marker", "cpu"], concurrency=3, lane_concurrency={"gpu-marker": 1})
     _register(worker, _Run(job=_lane_job("gpu-marker", "running")))
@@ -2053,12 +2058,24 @@ async def test_a_full_lane_is_not_claimed_and_the_others_still_are() -> None:
 
     await worker._claim()
 
-    assert jobs.claims == [{"lanes": ["cpu"], "limit": 2}]
+    assert jobs.claims == [{"lanes": ["gpu-marker", "cpu"], "limit": 2, "lane_limits": {"gpu-marker": 0, "cpu": 2}}]
 
 
 @pytest.mark.asyncio
-async def test_a_shutdown_during_one_lane_s_claim_skips_the_next_lanes() -> None:
+async def test_a_worker_with_every_lane_full_does_not_claim() -> None:
     jobs = _LaneJobs()
+    worker = _lane_worker(jobs, lanes=["gpu-marker", "gpu-docling"], concurrency=1)
+    _register(worker, _Run(job=_lane_job("gpu-marker", "marker")))
+    _register(worker, _Run(job=_lane_job("gpu-docling", "docling")))
+
+    assert await worker._claim() == []
+    assert jobs.claims == []
+
+
+@pytest.mark.asyncio
+async def test_a_shutdown_during_the_claim_gives_back_what_it_took() -> None:
+    jobs = _LaneJobs()
+    jobs.claimed = [_lane_job("gpu-marker", "late")]
     worker = _lane_worker(jobs, lanes=["gpu-marker", "gpu-docling"], concurrency=2)
     claim = jobs.claim_jobs
 
@@ -2069,7 +2086,9 @@ async def test_a_shutdown_during_one_lane_s_claim_skips_the_next_lanes() -> None
     jobs.claim_jobs = shutdown_during_the_claim
 
     assert await worker._claim() == []
-    assert jobs.claims == [{"lanes": ["gpu-marker"], "limit": 2}]
+    await asyncio.gather(*list(worker._pending))
+    assert [entry["job_id"] for entry in jobs.given_back] == ["late"]
+    assert len(jobs.claims) == 1
 
 
 def test_the_lane_limits_size_the_indexing_worker() -> None:

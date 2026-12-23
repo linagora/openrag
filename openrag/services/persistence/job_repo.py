@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import random
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime, timedelta
 from typing import Any, Literal
@@ -722,7 +722,13 @@ class PgJobRepository(JobRepository):
                 raise indexing_in_progress(job.file_id, job.partition, candidate["id"])
 
     async def claim_jobs(
-        self, *, lanes: Sequence[str], limit: int, owner: str, lease_seconds: int
+        self,
+        *,
+        lanes: Sequence[str],
+        limit: int,
+        owner: str,
+        lease_seconds: int,
+        lane_limits: Mapping[str, int] | None = None,
     ) -> list[IndexationJob]:
         """Claim due jobs in IDX_03B_SPEC I7's order, by partition (P7).
 
@@ -739,6 +745,15 @@ class PgJobRepository(JobRepository):
         alone. A worker running a solo job claims nothing. The claim never sets
         ``run_alone``: only a shared crash (T8) or a shared whole-file timeout
         (P6) does.
+
+        ``lane_limits`` caps what this claim takes from each lane it names,
+        within ``limit``; a lane it doesn't name has only ``limit``. The order
+        and the solo rule stay those of every lane together: a lane at its
+        cap takes nothing more, but its candidates keep their turns, and a
+        solo job whose turn comes there stops the claim, so a worker serving
+        several lanes drains for it whichever lane keeps it busy. Its refills
+        read only the lanes with room: what a full lane holds past its first
+        read waits behind that lane's own head anyway.
         """
         if lease_seconds <= 0:
             raise ValueError("Queue claim lease_seconds must be positive.")
@@ -955,11 +970,17 @@ class PgJobRepository(JobRepository):
 
             tried_ids: set[str] = set()
             fetch_cap = max(4 * limit, _CLAIM_FIRST_CANDIDATE_CAP)
+            claimed_by_lane: dict[str, int] = {}
 
-            async def fetch_candidates() -> list[asyncpg.Record]:
+            def lane_full(lane: str) -> bool:
+                if lane_limits is None or lane not in lane_limits:
+                    return False
+                return claimed_by_lane.get(lane, 0) >= lane_limits[lane]
+
+            async def fetch_candidates(fetch_lanes: Sequence[str]) -> list[asyncpg.Record]:
                 return await connection.fetch(
                     candidate_sql,
-                    list(lanes),
+                    list(fetch_lanes),
                     candidate_window,
                     list(selected_ids),
                     list(tried_ids),
@@ -1034,9 +1055,9 @@ class PgJobRepository(JobRepository):
             running_counts: dict[tuple[str, str], int] = {}
             turns: dict[tuple[str, str], datetime] = {}
 
-            async def load_candidates() -> bool:
+            async def load_candidates(fetch_lanes: Sequence[str]) -> bool:
                 """The next best candidates past those tried; whether more may exist."""
-                rows = await fetch_candidates()
+                rows = await fetch_candidates(fetch_lanes)
                 candidates_by_group.clear()
                 for row in rows:
                     group = (row["lane"], row["partition"])
@@ -1077,26 +1098,39 @@ class PgJobRepository(JobRepository):
                     candidate["id"],
                 )
 
-            more = await load_candidates()
+            # The first read takes every lane, a full one too: a solo job at the
+            # head of one of its partitions must still stop this claim.
+            more = await load_candidates(lanes)
             while len(claimed) < limit:
                 group_heads = [
                     (group, candidates[0]) for group, candidates in candidates_by_group.items() if candidates
                 ]
                 if not group_heads:
-                    if not more:
+                    open_lanes = [lane for lane in lanes if not lane_full(lane)]
+                    if not more or not open_lanes:
                         break
                     # Every fetched candidate was tried (taken, or locked by
-                    # another claimer): read the next ones, with fresh counts.
+                    # another claimer): read the next ones, with fresh counts,
+                    # from the lanes that can still take one.
                     fetch_cap = max(4 * limit, _CLAIM_REFILL_CANDIDATE_CAP)
-                    more = await load_candidates()
+                    more = await load_candidates(open_lanes)
                     continue
                 group, candidate = min(group_heads, key=order_key)
                 candidates_by_group[group].pop(0)
                 tried_ids.add(candidate["id"])
                 solo = candidate["run_alone"]
-                if solo and (worker_running or claimed):
-                    # Next in line, and this worker is busy: drain first.
+                full = lane_full(group[0])
+                if solo and (worker_running or claimed or full):
+                    # Next in line, and this worker is busy, or has no room in
+                    # its lane: drain first, in every lane.
                     break
+                if full:
+                    # Its lane takes no more in this claim. Passed over as if
+                    # taken, so the order goes on as it would have: the next
+                    # candidate of this partition there, a solo job too, is
+                    # still met in its turn.
+                    selected_counts[group] = selected_counts.get(group, 0) + 1
+                    continue
 
                 if partition_lock_results[candidate["partition"]]:
                     # The statement locks the fence before the job, then grants
@@ -1106,6 +1140,7 @@ class PgJobRepository(JobRepository):
                         claimed.append(job)
                         selected_counts[group] = selected_counts.get(group, 0) + 1
                         selected_ids.add(job.id)
+                        claimed_by_lane[group[0]] = claimed_by_lane.get(group[0], 0) + 1
                         if solo:
                             break
             if not claimed:
