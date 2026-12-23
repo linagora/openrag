@@ -40,10 +40,21 @@ async def test_the_check_reads_one_entry_of_the_queues_index(postgres_store):
     await PgJobRepository(lambda: _Pool()).check_queue_readable()
 
     [query] = ran
-    async with postgres_store.pool.acquire() as conn, conn.transaction():
-        # The test table is nearly empty, where a scan of it is always cheapest.
-        await conn.execute("SET LOCAL enable_seqscan = off")
-        plan = "\n".join(row[0] for row in await conn.fetch(f"EXPLAIN {query}"))
+    async with postgres_store.pool.acquire() as conn:
+        with pytest.raises(_Rollback):
+            async with conn.transaction():
+                # The planner picks by cost, from the statistics other tests left: on a
+                # nearly empty table every index costs the same. So give it a table where
+                # queued jobs are few among running and settled ones, and count it.
+                await conn.execute("""
+                    INSERT INTO jobs (id, partition, status, lane, file_id)
+                    SELECT 'plan-' || n, 'planned', CASE WHEN n <= 5 THEN 'QUEUED' WHEN n <= 1000 THEN 'SERIALIZING'
+                           ELSE 'COMPLETED' END, 'cpu', 'f' || n
+                      FROM generate_series(1, 2000) AS n
+                """)
+                await conn.execute("ANALYZE jobs")
+                plan = "\n".join(row[0] for row in await conn.fetch(f"EXPLAIN {query}"))
+                raise _Rollback
     assert plan.startswith("Limit"), plan
     # Either index that holds only the queued jobs serves it; the planner picks by cost.
     assert re.search(r"Scan using ix_jobs_queue_(partition_)?claim on jobs", plan), plan

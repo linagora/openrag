@@ -159,7 +159,17 @@ async def test_the_lookup_of_keyless_relative_sources_is_an_index_scan(postgres_
     await _add(postgres_store, "f1", "a", "../data/1713700000000_a1b2_old.pdf")
     async with postgres_store.document_repo.pool.acquire() as conn:
         async with conn.transaction():
+            # As above, the plan shows whether the query matches the index. But on a
+            # nearly empty table ``ix_files_object_key`` can cost the same, by the
+            # statistics other tests left: many keyless rows with an absolute source,
+            # which only that index holds, make this one the cheaper.
             await conn.execute("SET LOCAL enable_seqscan = off")
+            await conn.execute(
+                "INSERT INTO files (file_id, partition_name, file_metadata) "
+                "SELECT 'plan-' || n, 'a', json_build_object('source', '/data/' || n || '.pdf') "
+                "FROM generate_series(1, 2000) AS n"
+            )
+            await conn.execute("ANALYZE files")
             plan = await conn.fetch(
                 "EXPLAIN SELECT DISTINCT file_metadata ->> 'source' AS source FROM files "
                 f"WHERE {KEYLESS_RELATIVE_SOURCE} "
