@@ -2087,7 +2087,8 @@ async def test_active_task_counts_fall_back_to_actor_when_durable_counts_fail():
 
 
 @pytest.mark.asyncio
-async def test_get_queue_info_falls_back_when_durable_actor_lookup_fails():
+async def test_get_queue_info_keeps_durable_counts_when_live_rows_cannot_be_read():
+    """The live tasks take the actor's state; the other tasks are still counted."""
     from core.models.catalog import DocumentStatus
 
     tsm = FakeTSM(states={"live": "SERIALIZING", "done": "COMPLETED"})
@@ -2103,7 +2104,7 @@ async def test_get_queue_info_falls_back_when_durable_actor_lookup_fails():
         "active": 1,
         "active_statuses": {"QUEUED": 0, "SERIALIZING": 1},
         "total_cancelled": 0,
-        "total_completed": 1,
+        "total_completed": 5,
         "total_failed": 0,
     }
 

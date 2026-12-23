@@ -113,15 +113,14 @@ class JobService:
         The live tasks are left out of the durable count and each is resolved to
         one state here. The two reads see the table at different moments, so a
         row that settled between them would otherwise be missed or counted twice.
-        Falls back to the actor alone only when the durable rows cannot be read.
+        If only the live tasks' rows cannot be read, those tasks keep the actor's
+        state. If the count itself fails, the actor's tasks are all that is counted.
         """
         status_counts = await self._durable_status_counts(exclude_ids=list(all_states))
         if status_counts is None:
             return Counter(all_states.values())
 
-        durable_actor_states = await self._durable_task_states_for_ids(all_states)
-        if durable_actor_states is None:
-            return Counter(all_states.values())
+        durable_actor_states = await self._durable_task_states_for_ids(all_states) or {}
         for task_id, actor_state in all_states.items():
             status_counts[reconcile_task_state(actor_state, durable_actor_states.get(task_id))] += 1
         return status_counts
