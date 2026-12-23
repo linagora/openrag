@@ -16,6 +16,7 @@ from .entity_repo import EntityRepository
 from .file_fence_repo import FileFenceRepository
 from .idempotency_repo import IdempotencyRepository
 from .job_repo import JobRepository
+from .leader_lock import LeaderLock
 from .model_endpoint_repo import ModelEndpointRepository
 from .oidc_session_repo import OIDCSessionRepository
 from .partition_membership_repo import PartitionMembershipRepository
@@ -38,6 +39,10 @@ class CatalogStore(ABC):
 
     @abstractmethod
     async def shutdown(self) -> None: ...
+
+    @abstractmethod
+    def leader_lock(self, name: str) -> LeaderLock:
+        """The lock that lets one process at a time do the job called ``name``."""
 
     @property
     @abstractmethod
