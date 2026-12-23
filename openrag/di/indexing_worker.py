@@ -21,13 +21,14 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, NoReturn, get_args
 
 from core.config import load_config
-from core.config.indexing_backend import check_audio_without_ray
+from core.config.indexing_backend import local_whisper_formats
 from core.models.catalog import QueueLane
 from core.ports.job_repo import JobRepository
 from core.utils.exceptions import ConfigError
 from core.utils.logging import get_logger
 from di.container import ServiceContainer
 from di.indexing_runtime import create_indexing_runtime
+from services.inference.runtime import use_concurrency_limiter
 from services.persistence.queue_callback import queue_callback_cipher
 from services.storage.milvus_store import MilvusVectorStore
 from services.workers.indexing_worker import MAX_VECTOR_WRITE_WAIT_SECONDS, QueueWorker
@@ -90,7 +91,12 @@ def check_settings(settings: Settings) -> None:
     """What a queue worker refuses to start without."""
     if settings.loader.file_fences != "postgres":
         raise ConfigError("A queue worker needs FILE_FENCES=postgres: a queue job holds its file's fence.")
-    check_audio_without_ray(settings)
+    if local_whisper := local_whisper_formats(settings):
+        raise ConfigError(
+            f"A queue worker can't use LocalWhisperLoader, the loader of {', '.join(local_whisper)} (AUDIOLOADER, or "
+            "loader.file_loaders in the config file): it transcribes on Ray, which a worker never has. "
+            "Set AUDIOLOADER=OpenAIAudioLoader on the worker, with a speech-to-text endpoint."
+        )
     # The worker sends the callbacks of the jobs it settles, and its sweeper
     # those of the jobs it poisons: both decrypt the client's token.
     queue_callback_cipher()
@@ -132,6 +138,9 @@ async def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
     settings = worker_settings(load_config())
     check_settings(settings)
+    # Before the container: every service it builds that takes inference
+    # permits (the parser dispatcher, the chat summarizer) then finds the limiter.
+    use_concurrency_limiter(settings)
     # The queue owns backoff. Waiting for SDK retries here would hold a worker slot.
     container = ServiceContainer(settings, vector_store=MilvusVectorStore(settings.vectordb, retry_on_rate_limit=False))
     failure: BaseException | None = None

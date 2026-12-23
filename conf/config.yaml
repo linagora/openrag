@@ -37,10 +37,23 @@ vlm:
   api_key: ""
 
 # --- Semaphore (concurrency limits) ---
-# Env: LLM_SEMAPHORE, VLM_SEMAPHORE
+# Env: LLM_SEMAPHORE, VLM_SEMAPHORE, LLM_INDEXING_CONCURRENCY,
+#      EMBEDDER_GLOBAL_CONCURRENCY, CONCURRENCY_LIMITER_PODS
+# With INDEXING_BACKEND=ray, llm_semaphore bounds indexing and chat's
+# map-reduce together. With queue, it bounds chat's map-reduce only, and
+# indexing takes llm_indexing_concurrency (null: llm_semaphore's value).
+# embedder_global_concurrency (queue only) bounds indexing's embedding
+# batches across files; null is no limit. limiter_pods (queue only): how many
+# pods share each budget; each takes max(1, budget // limiter_pods). Set per
+# Deployment, counting a rolling update's extra pods. vlm_semaphore is also
+# used by the API (extractText): the API's and the workers' values add up at
+# the endpoint.
 semaphore:
   llm_semaphore: 10
   vlm_semaphore: 10
+  llm_indexing_concurrency: null
+  embedder_global_concurrency: null
+  limiter_pods: 1
 
 # --- Language detection (fast-langdetect) ---
 # Env: LANGDETECT_MODEL
