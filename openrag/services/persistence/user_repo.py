@@ -92,6 +92,11 @@ class SlotReleaseBusyError(Exception):
 #: booting together, the first boot included: there is no admin row to lock yet.
 _ADMIN_USER_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtext('users.admin_user'))"
 
+_SET_LAST_AUTH_TOKEN_SQL = """
+    INSERT INTO last_auth_token (id, token_hash) VALUES (1, $1)
+    ON CONFLICT (id) DO UPDATE SET token_hash = EXCLUDED.token_hash
+"""
+
 #: Serialises :meth:`PgUserRepository.ensure_seed_users` across API replicas
 #: booting together. Transaction-scoped: released on commit or rollback.
 _SEED_USERS_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtext('users.seed_users'))"
@@ -910,12 +915,13 @@ class PgUserRepository(UserRepository):
         is supplied. Returns whichever plaintext token is now valid, or ``""``
         when the stored one is kept and its plaintext is not known here.
 
-        The hash a new ``admin_token`` replaces is kept in
-        ``retired_admin_tokens``, and a token found there never replaces the
-        stored one: after a rotation, a process still holding the previous ``AUTH_TOKEN``
-        (an old pod in a rolling update) leaves the new one in place. A token
-        changed through ``regenerate_token`` is not retired by that call, so an
-        ``AUTH_TOKEN`` still overrides it at the next startup.
+        A new ``admin_token`` retires the stored hash and the last
+        ``AUTH_TOKEN`` written (``last_auth_token``; the two differ after a
+        ``regenerate_token``). A token in ``retired_admin_tokens`` never
+        replaces the stored one: after a rotation, a process still holding the
+        previous ``AUTH_TOKEN`` (an old pod in a rolling update) leaves the new
+        one in place. ``regenerate_token`` itself retires nothing, so the same
+        ``AUTH_TOKEN`` still overrides the regenerated token at the next startup.
         """
         async with self.pool.acquire() as conn:
             async with conn.transaction():
@@ -941,6 +947,8 @@ class PgUserRepository(UserRepository):
                     await conn.execute(
                         "SELECT setval(pg_get_serial_sequence('users','id'), GREATEST(1, (SELECT MAX(id) FROM users)))"
                     )
+                    if admin_token:
+                        await conn.execute(_SET_LAST_AUTH_TOKEN_SQL, _hash_token(admin_token))
                     return plaintext
                 if not admin_token:
                     # AUTH_TOKEN unset: preserve the previously stored token (and
@@ -953,8 +961,8 @@ class PgUserRepository(UserRepository):
                     "SELECT EXISTS (SELECT 1 FROM retired_admin_tokens WHERE token_hash = $1)", token_hash
                 ):
                     logger.warning(
-                        f"{ADMIN_TOKEN_ENV_VAR} is an admin token a newer one replaced: the stored token is "
-                        f"kept. To change the admin token, set {ADMIN_TOKEN_ENV_VAR} to a value not used before"
+                        f"{ADMIN_TOKEN_ENV_VAR} was the admin token before and has been replaced: the stored "
+                        f"token is kept. To change the admin token, set {ADMIN_TOKEN_ENV_VAR} to a value not used before"
                     )
                     await conn.execute("UPDATE users SET is_admin = TRUE WHERE id = 1")
                     return ""
@@ -972,11 +980,12 @@ class PgUserRepository(UserRepository):
                         f"{ADMIN_TOKEN_ENV_VAR} is also the token of a managed account: "
                         "its token is cleared, the admin keeps it"
                     )
-                if existing["token"] is not None and existing["token"] != token_hash:
+                last_auth_token = await conn.fetchval("SELECT token_hash FROM last_auth_token")
+                for replaced in {existing["token"], last_auth_token} - {None, token_hash}:
                     await conn.execute(
-                        "INSERT INTO retired_admin_tokens (token_hash) VALUES ($1) ON CONFLICT DO NOTHING",
-                        existing["token"],
+                        "INSERT INTO retired_admin_tokens (token_hash) VALUES ($1) ON CONFLICT DO NOTHING", replaced
                     )
+                await conn.execute(_SET_LAST_AUTH_TOKEN_SQL, token_hash)
                 await conn.execute(
                     "UPDATE users SET is_admin = TRUE, token = $1 WHERE id = 1",
                     token_hash,

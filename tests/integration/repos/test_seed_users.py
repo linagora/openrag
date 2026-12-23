@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from datetime import UTC, datetime, timedelta
 
 import asyncpg
@@ -596,7 +597,7 @@ class TestAdminToken:
 
         assert (await auth.get_user_by_token_for_request(TOKEN_A))["id"] == 1
         assert await auth.get_user_by_token_for_request(ADMIN_TOKEN) is None
-        assert any("an admin token a newer one replaced" in line for line in logs)
+        assert any("was the admin token before and has been replaced" in line for line in logs)
         assert not any(ADMIN_TOKEN in line or _hash_token(ADMIN_TOKEN) in line for line in logs)
 
         # A value never used before still rotates it, and restarting with the
@@ -628,6 +629,34 @@ class TestAdminToken:
         retired = await postgres_store.pool.fetch("SELECT token_hash FROM retired_admin_tokens")
         assert {stored, *(row["token_hash"] for row in retired)} == {_hash_token(token) for token in tokens}
         assert len(retired) == 2
+
+    async def test_regenerating_before_a_rotation_does_not_let_the_old_auth_token_back(
+        self, postgres_store: PostgresStore
+    ):
+        """The answer to a leak: regenerate to cut the token at once, then rotate
+        the secret. An old pod restarting with the leaked value changes nothing."""
+        repo = postgres_store.user_repo
+        auth = _auth_service(postgres_store)
+        regenerated = (await repo.regenerate_user_token(1))["token"]
+
+        assert await repo.ensure_admin_user(TOKEN_A) == TOKEN_A
+        assert await repo.ensure_admin_user(ADMIN_TOKEN) == ""
+        assert await repo.ensure_admin_user(TOKEN_A) == TOKEN_A
+
+        assert (await auth.get_user_by_token_for_request(TOKEN_A))["id"] == 1
+        assert await auth.get_user_by_token_for_request(ADMIN_TOKEN) is None
+        assert await auth.get_user_by_token_for_request(regenerated) is None
+
+    async def test_deleting_the_retired_hash_undoes_a_rotation(self, postgres_store: PostgresStore):
+        """The way back upgrading.md gives, with the hash computed outside OpenRAG."""
+        repo = postgres_store.user_repo
+        await repo.ensure_admin_user(TOKEN_A)
+        await postgres_store.pool.execute(
+            "DELETE FROM retired_admin_tokens WHERE token_hash = $1", hashlib.sha256(ADMIN_TOKEN.encode()).hexdigest()
+        )
+
+        assert await repo.ensure_admin_user(ADMIN_TOKEN) == ADMIN_TOKEN
+        assert await repo.ensure_admin_user(TOKEN_A) == ""
 
     async def test_auth_token_still_overrides_a_regenerated_admin_token(self, postgres_store: PostgresStore):
         """regenerate_token does not retire the token it replaces: the operator's

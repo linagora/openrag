@@ -30,6 +30,8 @@ class _FakeConn:
         return None
 
     async def fetchval(self, query: str, *params):
+        if "FROM last_auth_token" in query:
+            return None
         assert "retired_admin_tokens" in query
         return params[0] in self.retired
 
@@ -90,7 +92,7 @@ async def test_restart_with_auth_token_syncs_db_to_env():
     )
     # A managed account holding the same hash loses it first, before the
     # admin's write would hit the unique index (#1153).
-    clear, sync = (i for i, (query, _) in enumerate(pool.conn.executed) if "token" in query and "UPDATE" in query)
+    clear, sync = (i for i, (query, _) in enumerate(pool.conn.executed) if "token" in query and "UPDATE users" in query)
     assert "managed_by_config" in pool.conn.executed[clear][0] and clear < sync
     # The token it replaces is retired, so no later startup writes it back.
     assert any(
@@ -110,7 +112,7 @@ async def test_restart_with_a_retired_auth_token_keeps_the_stored_token():
 
     assert await repo.ensure_admin_user("or-old") == ""
     assert any("UPDATE users SET is_admin = TRUE WHERE id = 1" in query for query, _ in pool.conn.executed)
-    assert not any("token =" in query or "retired_admin_tokens" in query for query, _ in pool.conn.executed)
+    assert not any("token =" in query or "_token" in query for query, _ in pool.conn.executed)
 
 
 @pytest.mark.asyncio

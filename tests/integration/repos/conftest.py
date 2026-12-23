@@ -151,7 +151,8 @@ TRUNCATE TABLE
     files,
     partitions,
     users,
-    retired_admin_tokens
+    retired_admin_tokens,
+    last_auth_token
 RESTART IDENTITY CASCADE
 """
 
