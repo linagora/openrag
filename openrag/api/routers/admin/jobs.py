@@ -26,7 +26,9 @@ For a deployment that went back from `INDEXING_BACKEND=queue` to `ray`: jobs sti
 waiting in a lane have no worker, so they would stay `QUEUED` forever. Each ends
 `FAILED` with the retryable code `dependency_unavailable`, gives back its file
 fence, quota slot and content claim, and its failure callback is sent, once, as for any
-failed job: one not sent yet when the API stops is lost, and its client has to poll.
+failed job. The callbacks go out in the background, some after this answer, and a request
+cut short doesn't lose them; one not sent yet when the API stops is lost, and its client
+has to poll.
 
 **Permissions:**
 - Requires admin role

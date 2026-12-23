@@ -417,10 +417,12 @@ class ServiceContainer:
             sweeper_task.cancel()
             await asyncio.gather(sweeper_task, return_exceptions=True)
         sweeper, self._queue_sweeper = self._queue_sweeper, None
-        if sweeper is not None:
+        # The sweeper's callbacks, and those of POST /queue/fail-unserved.
+        drains = [source.drain() for source in (sweeper, self._job_service) if source is not None]
+        if drains:
             # Before the pool closes: a callback in flight clears its token.
             try:
-                await asyncio.wait_for(sweeper.drain(), timeout=10)
+                await asyncio.wait_for(asyncio.gather(*drains), timeout=10)
             except Exception:  # the hourly token sweep clears what is left
                 logger.warning("Queue callbacks still in flight at shutdown were dropped")
         try:

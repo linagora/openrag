@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 import types
 from contextlib import asynccontextmanager
@@ -2264,11 +2265,67 @@ def sent_callbacks(monkeypatch):
 @pytest.mark.asyncio
 async def test_failing_the_unserved_queue_jobs_sends_each_callback_and_counts_them(sent_callbacks):
     repo = _UnservedRepo([_page(["a", "b"], 2, "b"), _page(["c"], 1, "c")])
+    service = JobService(None, job_repo=repo)
 
-    outcome = await JobService(None, job_repo=repo).fail_unserved_queue_jobs(batch_size=2)
+    outcome = await service.fail_unserved_queue_jobs(batch_size=2)
+    await service.drain()
 
     assert (outcome.failed, outcome.remaining) == (3, 0)
     assert sent_callbacks == ["a", "b", "c"]
+
+
+@pytest.mark.asyncio
+async def test_a_slow_callback_target_does_not_delay_the_answer(monkeypatch, sent_callbacks):
+    """Andy on #1681: hundreds of slow targets would outlast a proxy's timeout, and hide ``failed`` and ``remaining``."""
+    release, running, peak = asyncio.Event(), 0, 0
+
+    async def slow_send(repo, job_id, sender):
+        nonlocal running, peak
+        running += 1
+        peak = max(peak, running)
+        await release.wait()
+        running -= 1
+        sent_callbacks.append(job_id)
+
+    monkeypatch.setattr("services.workers.queue_sweeper.send_queue_callback", slow_send)
+    jobs = [f"job-{index}" for index in range(30)]
+    service = JobService(None, job_repo=_UnservedRepo([_page(jobs, 30, jobs[-1])]))
+
+    outcome = await asyncio.wait_for(service.fail_unserved_queue_jobs(), timeout=5)
+
+    assert (outcome.failed, sent_callbacks) == (30, [])
+    await asyncio.sleep(0)
+    release.set()
+    await service.drain()
+    assert sorted(sent_callbacks) == sorted(jobs)
+    assert peak == 10  # bounded: each send takes a connection of the API's pool
+
+
+@pytest.mark.asyncio
+async def test_a_request_cut_short_while_its_page_commits_still_sends_the_callbacks(sent_callbacks):
+    """Andy on #1681: the jobs are FAILED once the page commits, and no later call or sweep selects them again."""
+    committing, answer = asyncio.Event(), asyncio.Event()
+
+    class _Repo(_UnservedRepo):
+        async def fail_unserved_queue_jobs(self, **kwargs):
+            result = await super().fail_unserved_queue_jobs(**kwargs)
+            committing.set()
+            await answer.wait()
+            return result
+
+    repo = _Repo([_page(["a", "b"], 2, "b"), _page(["c"], 1, "c")])
+    service = JobService(None, job_repo=repo)
+    request = asyncio.create_task(service.fail_unserved_queue_jobs(batch_size=2))
+    await committing.wait()
+
+    request.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await request
+    answer.set()
+    await service.drain()
+
+    assert sent_callbacks == ["a", "b"]
+    assert repo.afters == [None]  # the request stopped: no further page is failed
 
 
 @pytest.mark.asyncio
@@ -2291,8 +2348,10 @@ async def test_no_job_is_failed_without_the_key_its_callback_needs(monkeypatch, 
 async def test_it_pages_past_skipped_jobs_instead_of_stopping_at_a_short_answer(sent_callbacks):
     """A full page that failed fewer jobs than it examined (some busy or committed) is not the end."""
     repo = _UnservedRepo([_page(["a"], 3, "c"), _page(["d", "e"], 2, "e")], remaining=1)
+    service = JobService(None, job_repo=repo)
 
-    outcome = await JobService(None, job_repo=repo).fail_unserved_queue_jobs(batch_size=3)
+    outcome = await service.fail_unserved_queue_jobs(batch_size=3)
+    await service.drain()
 
     assert repo.afters == [None, "c"]  # the second page examined 2 < 3: the end
     assert (outcome.failed, outcome.remaining) == (3, 1)

@@ -232,7 +232,9 @@ async def test_the_command_pages_past_a_skipped_first_job_and_reports_what_remai
     committed = await _committed_and_requeued(postgres_store)
     assert committed.id == "job-1"  # the head of the id order: a page of one is all skipped
 
-    outcome = await JobService(None, job_repo=postgres_store.job_repo).fail_unserved_queue_jobs(batch_size=1)
+    service = JobService(None, job_repo=postgres_store.job_repo)
+    outcome = await service.fail_unserved_queue_jobs(batch_size=1)
+    await service.drain()
 
     assert (outcome.failed, outcome.remaining) == (1, 1)
     assert callbacks == ["job-2"]
@@ -255,7 +257,9 @@ async def test_a_busy_sweeper_lock_is_not_an_answer_of_zero(postgres_store, wait
                 await holder.execute("SELECT pg_advisory_unlock($1)", _SWEEPER_LOCK_KEY)
 
             release = asyncio.create_task(release_soon())
-            outcome = await JobService(None, job_repo=postgres_store.job_repo).fail_unserved_queue_jobs()
+            service = JobService(None, job_repo=postgres_store.job_repo)
+            outcome = await service.fail_unserved_queue_jobs()
+            await service.drain()
             await release
         finally:
             await holder.execute("SELECT pg_advisory_unlock_all()")

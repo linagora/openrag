@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
+from collections.abc import Coroutine
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -37,7 +38,7 @@ from core.models.stage_progress import (
     StageTaskPhase,
 )
 from core.observability.metric_specs import STAGE_VALUES
-from core.ports.job_repo import QueueLaneStats
+from core.ports.job_repo import QueueLaneStats, UnservedFailResult
 from core.utils.error_summary import summarize_task_error
 from core.utils.exceptions import ConfigError, OpenRAGError, ServiceUnavailableError
 from core.utils.failure_kind import DEPENDENCY_UNAVAILABLE
@@ -61,6 +62,8 @@ _UNSERVED_QUEUE_JOB_ERROR = (
 #: The sweeper holds its lock for a short round: wait for it rather than answer "none failed".
 _UNSERVED_LOCK_RETRIES = 50
 _UNSERVED_LOCK_RETRY_SECONDS = 0.2
+#: Callbacks of unserved jobs sent at once: a page can owe a hundred.
+_UNSERVED_CALLBACKS_AT_ONCE = 10
 
 _ACTIVE_STATES = ("QUEUED", "SERIALIZING")
 _DURABLE_TASK_LIMIT = 500
@@ -96,11 +99,16 @@ class JobService:
         self._timeout = timeout
         self._job_repo = job_repo
         self._stage_progress_manager = stage_progress_manager
+        # The unserved jobs' pages and callbacks still running, on their own.
+        self._detached: set[asyncio.Task[Any]] = set()
+        self._callback_slots = asyncio.Semaphore(_UNSERVED_CALLBACKS_AT_ONCE)
 
     async def fail_unserved_queue_jobs(self, *, batch_size: int = 100) -> UnservedJobsOutcome:
         """Fail the queue jobs a Ray backend will never run (IDX_03, rollback).
 
-        Each client gets its failure callback, as for any failed job. Pages
+        Each client gets its failure callback, as for any failed job, sent in
+        the background: a slow target doesn't delay the answer, and a request
+        cut short doesn't lose the callbacks of the jobs it failed. Pages
         through every candidate, so a job left queued (busy, or already
         committed) never hides the ones after it; ``remaining`` is what is still
         queued when it ends, so a zero is never a guess.
@@ -122,16 +130,11 @@ class JobService:
                 code="INDEXING_SECRETS_KEY_REQUIRED",
                 status_code=409,
             ) from exc
-        from services.workers.indexing_callback import send_indexing_callback
-        from services.workers.queue_sweeper import send_queue_callback
-
         total = 0
         after: str | None = None
         busy = 0
         while True:
-            result = await self._job_repo.fail_unserved_queue_jobs(
-                error=_UNSERVED_QUEUE_JOB_ERROR, limit=batch_size, after=after
-            )
+            result = await asyncio.shield(self._detach(self._fail_unserved_page(batch_size, after)))
             if not result.lock_acquired:
                 busy += 1
                 if busy > _UNSERVED_LOCK_RETRIES:
@@ -139,16 +142,41 @@ class JobService:
                 await asyncio.sleep(_UNSERVED_LOCK_RETRY_SECONDS)
                 continue
             busy = 0  # each page gets its own wait
-            for job_id in result.failed:
-                try:
-                    await send_queue_callback(self._job_repo, job_id, send_indexing_callback)
-                except Exception as exc:  # noqa: BLE001 - a callback never changes the outcome
-                    logger.warning("Queue callback was not sent", job_id=job_id, error_type=type(exc).__name__)
             total += len(result.failed)
             if result.examined < batch_size:
                 break
             after = result.last_id
         return UnservedJobsOutcome(failed=total, remaining=await self._job_repo.count_unserved_queue_jobs())
+
+    async def _fail_unserved_page(self, limit: int, after: str | None) -> UnservedFailResult:
+        """Fail one page and schedule its callbacks: one task, so no cancel falls between the two."""
+        result = await self._job_repo.fail_unserved_queue_jobs(
+            error=_UNSERVED_QUEUE_JOB_ERROR, limit=limit, after=after
+        )
+        for job_id in result.failed:
+            self._detach(self._send_unserved_callback(job_id))
+        return result
+
+    async def _send_unserved_callback(self, job_id: str) -> None:
+        from services.workers.indexing_callback import send_indexing_callback
+        from services.workers.queue_sweeper import send_queue_callback
+
+        async with self._callback_slots:
+            try:
+                await send_queue_callback(self._job_repo, job_id, send_indexing_callback)
+            except Exception as exc:  # noqa: BLE001 - a callback never changes the outcome
+                logger.warning("Queue callback was not sent", job_id=job_id, error_type=type(exc).__name__)
+
+    def _detach(self, work: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
+        task = asyncio.create_task(work)
+        self._detached.add(task)
+        task.add_done_callback(self._detached.discard)
+        return task
+
+    async def drain(self) -> None:
+        """Wait for the unserved jobs' callbacks still in flight, those a last page schedules included."""
+        while self._detached:
+            await asyncio.gather(*self._detached, return_exceptions=True)
 
     async def _call(self, submit: Any, task_description: str) -> Any:
         """Route TaskStateManager calls through the centralized Ray helper.

@@ -384,6 +384,30 @@ class TestCatalogStoreWiring:
                 await asyncio.gather(task, return_exceptions=True)
 
     @pytest.mark.asyncio
+    async def test_shutdown_waits_for_the_unserved_jobs_callbacks_before_the_pool_closes(self):
+        """They run after ``POST /queue/fail-unserved`` answered, and read and clear their token in Postgres."""
+        from di.container import ServiceContainer
+
+        order: list[str] = []
+
+        class _JobService:
+            async def drain(self):
+                await asyncio.sleep(0)
+                order.append("callbacks")
+
+        class _Store:
+            async def shutdown(self):
+                order.append("pool")
+
+        c = ServiceContainer()
+        c._job_service = _JobService()
+        c._catalog_store = _Store()
+
+        await c.shutdown()
+
+        assert order == ["callbacks", "pool"]
+
+    @pytest.mark.asyncio
     async def test_shutdown_cancels_the_superseded_upload_sweep(self):
         """The sweep loops for good: shutdown cancels it before closing the pool under it."""
         calls: list = []
