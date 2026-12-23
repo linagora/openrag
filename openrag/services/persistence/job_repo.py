@@ -994,7 +994,9 @@ class PgJobRepository(JobRepository):
             async def claim_candidate(candidate: asyncpg.Record) -> IndexationJob | None:
                 args = (
                     candidate["id"],
-                    list(lanes),
+                    # Its own lane only: a job given back on another lane since
+                    # the read is skipped, not counted under the lane it left.
+                    [candidate["lane"]],
                     candidate["partition"],
                     candidate["file_id"],
                     _TERMINAL_STATUSES,

@@ -250,6 +250,30 @@ async def test_a_solo_job_in_a_lane_with_no_room_stops_the_claim_with_nothing_ru
     assert claimed == []
 
 
+async def test_a_job_given_back_on_another_lane_after_the_read_is_not_claimed_there(
+    postgres_store, submission, monkeypatch
+):
+    """Read on Marker, moved to Docling before the claim: claimed, it would count against the wrong lane's room."""
+    queued = await _queue_on_lanes(postgres_store, submission, ("moved", "gpu-marker"))
+    fetchrow = asyncpg.connection.Connection.fetchrow
+    moved: list[str] = []
+
+    async def move_before_the_claim(self, query, *args, **kwargs):
+        if "candidate_lock" in query and not moved:
+            await self.execute("UPDATE jobs SET lane = 'gpu-docling' WHERE id = $1", queued["moved"].id)
+            moved.append(queued["moved"].id)
+        return await fetchrow(self, query, *args, **kwargs)
+
+    monkeypatch.setattr(asyncpg.connection.Connection, "fetchrow", move_before_the_claim)
+
+    claimed = await postgres_store.job_repo.claim_jobs(
+        lanes=GPU_LANES, limit=1, owner="dual", lease_seconds=90, lane_limits={"gpu-marker": 1, "gpu-docling": 0}
+    )
+
+    assert moved == [queued["moved"].id]
+    assert claimed == []
+
+
 async def test_a_full_lane_s_backlog_is_read_once_per_claim_not_paged_through(postgres_store, submission, monkeypatch):
     """Its refills read only the lanes with room: read again, a full lane would yield one more skipped job per read."""
     await _queue_on_lanes(
