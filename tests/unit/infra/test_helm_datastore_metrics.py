@@ -483,6 +483,28 @@ def test_the_production_values_run_the_api_against_the_ray_cluster(tmp_path: Pat
 
 
 @requires_helm
+@pytest.mark.parametrize(
+    ("values", "refused"),
+    [
+        # values-linagora.yaml with ray.enabled=false on top: its RAY_ADDRESS names
+        # the head Service of a RayCluster the chart no longer renders.
+        (["-f", str(CHART_DIR / "values-linagora.yaml"), "--set", "ray.enabled=false"], True),
+        (["--set", "env.config.RAY_ADDRESS=ray://openrag-raycluster-head-svc.rag.svc.cluster.local:10001"], True),
+        (["--set", "fullnameOverride=x", "--set", "env.config.RAY_ADDRESS=ray://x-raycluster-head-svc:10001"], True),
+        # The same name in another namespace is another release's cluster.
+        (["--set", "env.config.RAY_ADDRESS=ray://openrag-raycluster-head-svc.other:10001"], False),
+        (["--set", "env.config.RAY_ADDRESS=ray://my-head:10001"], False),
+    ],
+    ids=["overlay", "own-head-fqdn", "own-head-fullname", "other-namespace", "external"],
+)
+def test_an_address_naming_the_unrendered_head_is_refused(tmp_path: Path, values: list[str], refused: bool) -> None:
+    result = _render(_chart(tmp_path), *values)
+    assert (result.returncode != 0) is refused, result.stderr
+    if refused:
+        assert "that is the head Service of this release's RayCluster" in result.stderr
+
+
+@requires_helm
 def test_external_cluster_is_ignored_with_the_charts_own_ray_cluster(tmp_path: Path) -> None:
     """With ray.enabled=true the RayCluster is this release's: its PodMonitor
     stays, whatever ray.externalCluster says."""
@@ -760,13 +782,15 @@ def _ray_serve_policies(objects: list[dict]) -> list[dict]:
     return [o for o in objects if o["kind"] == "NetworkPolicy" and o["metadata"]["name"] == "openrag-ray-serve"]
 
 
+INGRESS_ON = ["--set", "openrag.ingress.enabled=true", "--set", "openrag.ingress.host=rag.example"]
+
+
 @requires_helm
 def test_ray_serve_opens_the_heads_serve_port_to_the_ingress(tmp_path: Path) -> None:
     """Under Ray Serve the Ingress targets the head's ray-serve port, which the
     default-deny policy only admits from this namespace (#1552). It is opened on
     the head pod alone: its Ray client, GCS and dashboard ports stay closed."""
-    ingress_on = ["--set", "openrag.ingress.enabled=true", "--set", "openrag.ingress.host=rag.example"]
-    objects = _objects(_chart(tmp_path), *RAY_SERVE, *ingress_on)
+    objects = _objects(_chart(tmp_path), *RAY_SERVE, *INGRESS_ON)
     [policy] = _ray_serve_policies(objects)
     assert policy["spec"]["podSelector"] == {
         "matchLabels": {"ray.io/cluster": "openrag-raycluster", "ray.io/node-type": "head"}
@@ -781,10 +805,26 @@ def test_ray_serve_opens_the_heads_serve_port_to_the_ingress(tmp_path: Path) -> 
 
 
 @requires_helm
+def test_the_serve_port_opens_to_the_listed_sources_only(tmp_path: Path) -> None:
+    peer = {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "ingress-nginx"}}}
+    objects = _objects(
+        _chart(tmp_path), *RAY_SERVE, *INGRESS_ON, "--set-json", f"networkPolicy.rayServe.from=[{json.dumps(peer)}]"
+    )
+    [policy] = _ray_serve_policies(objects)
+    assert policy["spec"]["ingress"] == [{"ports": [{"port": "ray-serve", "protocol": "TCP"}], "from": [peer]}]
+
+
+@requires_helm
 @pytest.mark.parametrize(
     "values",
-    [RAY_CLUSTER, [*RAY_SERVE, "--set", "networkPolicy.enabled=false"]],
-    ids=["uvicorn-api", "no-network-policy"],
+    [
+        [*RAY_CLUSTER, *INGRESS_ON],
+        [*RAY_SERVE, *INGRESS_ON, "--set", "networkPolicy.enabled=false"],
+        [*RAY_SERVE, *INGRESS_ON, "--set", "networkPolicy.rayServe.enabled=false"],
+        # Nothing outside the namespace needs the port without the API Ingress.
+        RAY_SERVE,
+    ],
+    ids=["uvicorn-api", "no-network-policy", "switched-off", "no-ingress"],
 )
-def test_the_serve_port_stays_closed_without_ray_serve(tmp_path: Path, values: list[str]) -> None:
+def test_the_serve_port_stays_closed_unless_the_ingress_needs_it(tmp_path: Path, values: list[str]) -> None:
     assert not _ray_serve_policies(_objects(_chart(tmp_path), *values))

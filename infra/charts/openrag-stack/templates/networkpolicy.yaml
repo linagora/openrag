@@ -31,15 +31,17 @@ spec:
         {{- end }}
     {{- end }}
 {{- end }}
-{{- if and .Values.networkPolicy.enabled (eq (include "openrag-stack.rayServeApi" .) "true") }}
+{{- if and .Values.networkPolicy.enabled .Values.networkPolicy.rayServe.enabled .Values.openrag.ingress.enabled (eq (include "openrag-stack.rayServeApi" .) "true") }}
 {{- /* Under Ray Serve the Ingress sends the API's traffic to the RayCluster
    head's ray-serve port, where Serve's HTTP proxy listens (#1552), not to the
    openrag pods' 8080 that networkPolicy.externalPorts opens. The default-deny
    policy above admits that port from this namespace only, so an Ingress
    controller in another one got no answer. This opens it on the head pod
-   alone, from any source, as externalPorts does for 8080: the proxy serves the
-   API, which authenticates its requests. The Ray client (10001), GCS (6379)
-   and dashboard (8265) on the same pod stay namespace-only. */}}
+   alone, and only with the API Ingress, which is what needs it: from any
+   source by default, as externalPorts does for 8080 (the proxy serves the API,
+   which authenticates its requests), or from networkPolicy.rayServe.from. The
+   Ray client (10001), GCS (6379) and dashboard (8265) on the same pod stay
+   namespace-only. */}}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -58,6 +60,10 @@ spec:
     - ports:
         - port: ray-serve
           protocol: TCP
+      {{- with .Values.networkPolicy.rayServe.from }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
 {{- end }}
 {{- if and .Values.networkPolicy.enabled .Values.networkPolicy.acmeHttp01.enabled }}
 {{- /* cert-manager answers an HTTP-01 challenge from a solver pod it starts in

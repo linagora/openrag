@@ -78,6 +78,19 @@ networkPolicy:
     #   - ipBlock:
     #       cidr: 10.0.0.0/24
     from: []
+  # Ray Serve's HTTP proxy on the RayCluster head (port ray-serve), where the API
+  # Ingress sends the API's traffic under Ray Serve (ray.enabled, RAY_ADDRESS and
+  # ENABLE_RAY_SERVE=true). Opens that port on the head pod only, and only with
+  # openrag.ingress.enabled: without the Ingress nothing outside the namespace
+  # needs it. The head's Ray client (10001), GCS (6379) and dashboard (8265)
+  # ports stay namespace-only. Turn it off to keep the port namespace-only, or to
+  # open it with your own policy.
+  rayServe:
+    enabled: true
+    # Empty means any source, as externalPorts does for 8080: the proxy serves the
+    # API, which authenticates its requests. Narrow it to the Ingress controller
+    # with standard NetworkPolicyPeers, as for acmeHttp01 above.
+    from: []
 
 # === Monitoring artifacts ===
 # One set of dashboards, dashboards/ in this chart — the directory the Compose

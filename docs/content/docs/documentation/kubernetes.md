@@ -415,10 +415,12 @@ error prints the exact address. Without it, the API would start its own Ray
 inside its pod, and with `ENABLE_RAY_SERVE=true` it would run Serve there too:
 the probes and the Ingress would reach a head that serves nothing, the
 RayCluster would do no work, and the Ray PodMonitor would scrape none of the
-indexing metrics. With `networkPolicy.enabled` (the default), the chart opens the
-head pod's `ray-serve` port to any source under Ray Serve, as
-`networkPolicy.externalPorts` does for 8080, so the Ingress controller reaches it
-from its own namespace; the head's other ports stay namespace-only. Put
+indexing metrics. With `networkPolicy.enabled` (the default) and the API Ingress
+(`openrag.ingress.enabled`), the chart opens the head pod's `ray-serve` port under
+Ray Serve, so the Ingress controller reaches it from its own namespace: to any
+source by default, as `networkPolicy.externalPorts` does for 8080, or to the
+peers in `networkPolicy.rayServe.from`; `networkPolicy.rayServe.enabled: false`
+keeps it namespace-only. The head's other ports stay namespace-only. Put
 `RAY_ADDRESS` in `env.config` even when `env.existingSecret` also carries it:
 the chart cannot read that Secret, and the Secret's copy still wins at runtime.
 Under Ray Serve the API runs in the Ray pods, which don't restart when the
@@ -602,10 +604,15 @@ still works, restart the API once more.
 With `ray.enabled: true`, also delete the Ray pods after any rotation, whichever provider
 you use. KubeRay never replaces a running Ray pod when the cluster's spec changes, so the
 head (which runs the API under Ray Serve) and the workers keep the old values until they
-are recreated:
+are recreated. Then, once the new Ray pods are Ready, restart the API: an OpenRAG pod
+connected to the old head does not reconnect, and stays live but not ready. This restart
+comes after the new head is up, whatever restarted the API before it:
 
 ```bash
 kubectl delete pod -n <release namespace> -l ray.io/cluster=<fullname>-raycluster
+until kubectl get pod -n <release namespace> -l ray.io/cluster=<fullname>-raycluster -o name | grep -q .; do sleep 5; done
+kubectl wait -n <release namespace> pod -l ray.io/cluster=<fullname>-raycluster --for=condition=Ready --timeout=10m
+kubectl rollout restart -n <release namespace> deploy/<fullname>-openrag
 ```
 
 `<fullname>` is `openrag` with the default `fullnameOverride`.
@@ -1056,6 +1063,9 @@ Three things can go wrong without failing the install:
   stays down until the head is recreated too. Recreating the head restarts the
   whole Ray cluster, so leave it for a maintenance window:
   `kubectl delete pod -n <release namespace> -l ray.io/cluster=<RayCluster name>,ray.io/node-type=head`.
+  Once the new head is Ready, restart the API too
+  (`kubectl rollout restart -n <release namespace> deploy/<fullname>-openrag`): an
+  OpenRAG pod connected to the old head does not reconnect.
 
 Once enabled, this should return 1 for every Ray node, the Postgres pod and the
 five Milvus pods:

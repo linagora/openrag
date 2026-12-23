@@ -14,6 +14,16 @@
 {{- if and .Values.ray.enabled (not (include "openrag-stack.rayAddress" .)) -}}
 {{- fail (printf "ray.enabled=true without a RAY_ADDRESS: the API would start its own Ray inside the openrag pod, Ray Serve included (ENABLE_RAY_SERVE=true serves the API from whatever Ray the API joins), so the probes and the Ingress would target a RayCluster head that serves nothing, the RayCluster would do no work, and the Ray PodMonitor would scrape a cluster holding none of the indexing metrics. Point the API at the cluster with env.config.RAY_ADDRESS: ray://%s-raycluster-head-svc:10001 (in env.config even when env.existingSecret also carries it)." (include "openrag-stack.fullname" .)) -}}
 {{- end -}}
+{{- /* And without the RayCluster, a RAY_ADDRESS naming its head Service (as
+   values-linagora.yaml sets it, with ray.enabled=false on top) names a Service
+   this release does not render: the API would wait on a head that never comes,
+   and the chart would take the address for an external cluster. The same
+   Service name in another namespace is another release's cluster, and allowed. */ -}}
+{{- $ownHead := printf "%s-raycluster-head-svc" (include "openrag-stack.fullname" .) -}}
+{{- $ownHeadAddress := printf "^(ray://)?%s(\\.%s(\\.svc(\\.[A-Za-z0-9.-]+)?)?)?(:[0-9]+)?/?$" (regexQuoteMeta $ownHead) (regexQuoteMeta .Release.Namespace) -}}
+{{- if and (not .Values.ray.enabled) (regexMatch $ownHeadAddress (include "openrag-stack.rayAddress" .)) -}}
+{{- fail (printf "ray.enabled=false with RAY_ADDRESS=%s: that is the head Service of this release's RayCluster, which ray.enabled=false does not render. Set ray.enabled=true, or remove RAY_ADDRESS to run the embedded Ray, or point it at a cluster you run yourself." (include "openrag-stack.rayAddress" .)) -}}
+{{- end -}}
 {{- /* With neither ray.enabled, nor a RAY_ADDRESS, nor ray.externalCluster
    (openrag-stack.embeddedRay), each openrag pod starts its own Ray: its own
    indexer workers, task state and Marker workers, sized to that pod's

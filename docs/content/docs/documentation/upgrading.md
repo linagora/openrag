@@ -164,35 +164,43 @@ chart cannot read that Secret, and the Secret's copy still wins at runtime.
 
 The Ray pods read the same ConfigMap, but only when they start, and nothing
 they run uses this `RAY_ADDRESS`: they need no restart for it, and run the same
-with it once they next restart. The upgrade also opens the head's
-`ray-serve` port to the Ingress controller when `networkPolicy.enabled` is on (the
-default): before, the default-deny policy admitted only port 8080 from outside the
-namespace, so an Ingress controller in another namespace got no answer.
+with it once they next restart. Under Ray Serve, the upgrade also opens the
+head's `ray-serve` port to the Ingress controller when `networkPolicy.enabled` (the
+default) and `openrag.ingress.enabled` are on: before, the default-deny policy
+admitted only port 8080 from outside the namespace, so an Ingress controller in
+another namespace got no answer. It opens to any source unless you list the
+controller in `networkPolicy.rayServe.from`; `networkPolicy.rayServe.enabled: false`
+leaves it closed.
 
 If you had already set `RAY_ADDRESS` (in an `env.existingSecret`, say) and ran
 Ray Serve on the `RayCluster`, and this upgrade turns Ray Serve off (with
-`values-linagora.yaml`, for one), two things change:
+`values-linagora.yaml`, for one), the previous release's API runs on the Ray head
+as the Ray Serve application `default`. The Ray pods don't restart for the
+upgrade, so it would go on serving with the previous release and its
+configuration, beside the new API, and each of its replicas holds a CPU of the
+cluster (Ray Serve's default), which indexing then lacks. Stop it before
+`helm upgrade`, not after:
 
-- **Capacity.** The API ran as `RAY_SERVE_NUM_REPLICAS` Serve replicas (`4` by
-  default); under uvicorn it runs one process per OpenRAG pod. Set
-  `openrag.replicas` to the capacity you need: each replica takes the OpenRAG
-  pod's `openrag.resources`, a GPU included by default.
-- **The application `default` keeps running** on the Ray head after the
-  OpenRAG pods have moved to uvicorn: the Ray pods don't restart for it. Its
-  replicas still run the API, background work included, with the previous
-  configuration, and each holds a CPU of the cluster (Ray Serve's default), which
-  indexing then lacks.
+1. Stop traffic and wait until no indexing task is active, as in
+   [where uploaded files are stored](#openrag-238-where-uploaded-files-are-stored).
+2. Scale OpenRAG to zero, so that no pod of the previous release deploys the
+   application again, and delete it. Wait until the last command prints
+   `Application "default" does not exist.` (`NS` and `FULLNAME` as in
+   [2.2.x to 2.3.0 on Kubernetes](#22x-to-230-on-kubernetes)):
 
-Delete the application as soon as the upgrade is done, and wait until the second
-command prints
-`Application "default" does not exist.` (`NS` and `FULLNAME` as in
-[2.2.x to 2.3.0 on Kubernetes](#22x-to-230-on-kubernetes)):
+   ```bash
+   kubectl scale -n "$NS" deploy/"$FULLNAME-openrag" --replicas=0
+   kubectl wait -n "$NS" pod -l app.kubernetes.io/name=openrag,app.kubernetes.io/instance="$FULLNAME" --for=delete --timeout=10m
+   HEAD_POD=$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster",ray.io/node-type=head -o name)
+   kubectl exec -n "$NS" "$HEAD_POD" -- /app/.venv/bin/serve shutdown -a http://localhost:8265 -y
+   kubectl exec -n "$NS" "$HEAD_POD" -- /app/.venv/bin/serve status -a http://localhost:8265 -n default
+   ```
 
-```bash
-HEAD_POD=$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster",ray.io/node-type=head -o name)
-kubectl exec -n "$NS" "$HEAD_POD" -- /app/.venv/bin/serve shutdown -a http://localhost:8265 -y
-kubectl exec -n "$NS" "$HEAD_POD" -- /app/.venv/bin/serve status -a http://localhost:8265 -n default
-```
+3. Run `helm upgrade`. It sets `openrag.replicas` back from your values. The API
+   ran as `RAY_SERVE_NUM_REPLICAS` Serve replicas (`4` by default); under uvicorn
+   it runs one process per OpenRAG pod, so set `openrag.replicas` to the capacity
+   you need first: each replica takes the OpenRAG pod's `openrag.resources`, a GPU
+   included by default.
 
 ## OpenRAG UNRELEASED: where uploaded files are stored
 
@@ -1006,10 +1014,14 @@ Start or recreate OpenRAG, so that it reads the new values: with Compose,
 `docker compose up -d`, since `docker compose restart` keeps the old ones. With
 `ray.enabled: true` on Kubernetes, also delete the Ray pods, which run the API
 under Ray Serve and keep the old values until recreated
-(`kubectl delete pod -n <release namespace> -l ray.io/cluster=<fullname>-raycluster`).
-With `env.existingSecret` or an external secrets provider, changing the Secret does
-not restart the API pod (the chart's `checksum/secret` only covers chart values):
-also run `kubectl rollout restart -n <release namespace> deployment/<fullname>-openrag`.
+(`kubectl delete pod -n <release namespace> -l ray.io/cluster=<fullname>-raycluster`),
+and once the new ones are Ready, restart the API pods:
+`kubectl rollout restart -n <release namespace> deployment/<fullname>-openrag`. An
+OpenRAG pod connected to the old Ray head does not reconnect, and stays live but not
+ready. The same command restarts the API pods with `env.existingSecret` or an external
+secrets provider, where changing the Secret does not restart them (the chart's
+`checksum/secret` only covers chart values); with `ray.enabled: true`, run it after the
+new Ray pods are Ready.
 Then check that account 1's old token is refused. If it still works, a process that
 started with the old value put it back, as an old pod can during a rolling update: once
 no old pod is left, restart the API once more (see
