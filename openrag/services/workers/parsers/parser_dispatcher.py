@@ -272,7 +272,15 @@ class ParserDispatcher(DocumentParser):
                 attachment_parsers[ext] = self._get(self._resolve_backend(dtype, ext))
             except Exception as exc:  # a missing backend must not break .eml parsing
                 logger.warning(f"EML attachment parser for '.{ext}' unavailable: {exc}")
-        return _create("core.indexing.parsers.eml_parser", "eml", attachment_parsers=attachment_parsers)
+        # Only the queue worker (``pdf_engines="local"``) retries an email whose
+        # attachment met an outage: on Ray it would be lost, so it completes
+        # without that attachment, as before.
+        return _create(
+            "core.indexing.parsers.eml_parser",
+            "eml",
+            attachment_parsers=attachment_parsers,
+            outage_fails_the_email=self._pdf_engines == "local",
+        )
 
     def _build_marker(self) -> DocumentParser:
         from services.workers.parsers.marker_workers import MarkerLoader, RayMarkerConversion

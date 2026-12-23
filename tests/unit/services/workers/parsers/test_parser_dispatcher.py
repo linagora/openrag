@@ -495,3 +495,15 @@ def test_lane_for_matches_parser_routing(filename, mimetype, pdf_loader, strateg
     lane = lane_for(filename, mimetype, preset, _config(pdf=pdf_loader, audio=audio_loader))
     assert lane == expected
     assert lane in QUEUE_LANES
+
+
+@pytest.mark.parametrize(("pdf_engines", "fails"), [("local", True), ("ray", False)])
+def test_only_the_queue_worker_fails_an_email_whose_attachment_met_an_outage(pdf_engines, fails) -> None:
+    """The queue retries such an email; on Ray nothing would, so it keeps completing without the attachment."""
+    dispatcher = ParserDispatcher(_config(pdf="PyMuPDFLoader", audio="OpenAIAudioLoader"), pdf_engines=pdf_engines)
+    dispatcher._get = lambda name: SimpleNamespace(name=name)
+
+    email_parser = dispatcher._build_eml()
+    nested = email_parser._attachment_parsers["eml"]
+
+    assert (email_parser._outage_fails_the_email, nested._outage_fails_the_email) == (fails, fails)
