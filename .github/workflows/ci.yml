@@ -7,7 +7,8 @@
 # skipped job reports success to the required checks, while a workflow that
 # never starts leaves them pending and blocks the merge. For the same reason
 # every dependent job runs unless `changes` explicitly reported "false", so a
-# failed `changes` job runs everything instead of skipping it.
+# failed `changes` job runs everything instead of skipping it. Only pull
+# requests are filtered: pushes and merge queue runs do every job.
 name: CI
 
 on:
@@ -40,7 +41,8 @@ jobs:
       ui: ${{ steps.areas.outputs.ui }}
       site: ${{ steps.areas.outputs.site }}
     steps:
-      # Pushes to main and develop run everything. On a pull request:
+      # Pushes to main and develop, and merge queue runs, run everything.
+      # On a pull request:
       #   backend  anything outside ui/, docs/ and the top-level *.md files
       #   unit     anything outside ui/ and the top-level *.md files, since
       #            unit tests read pages and env files under docs/
