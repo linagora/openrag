@@ -156,8 +156,9 @@ class CsvParser(TabularBatchParser):
                 newline="",
             )
         raw = document.raw_bytes or b""
-        encoding, errors = _detect_bytes_encoding(raw)
-        return io.StringIO(raw.decode(encoding, errors=errors).removeprefix("\ufeff"), newline="")
+        raw_stream = io.BytesIO(raw)
+        encoding, errors = _detect_stream_encoding(raw_stream)
+        return io.TextIOWrapper(raw_stream, encoding=encoding, errors=errors, newline="")
 
     def _delimiter_for(self, stream) -> str:
         if self.delimiter is not None:

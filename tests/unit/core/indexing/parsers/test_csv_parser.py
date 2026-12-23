@@ -593,3 +593,13 @@ async def test_fuzz_input_detected_as_euc_tw_is_decoded():
 
     with pytest.raises(NoIndexableContentError):
         await CsvParser().parse(Document(raw_bytes=raw))
+
+
+@pytest.mark.parametrize("raw", [b"\xef", b"\xef\xbb"])
+async def test_csv_truncated_bom_is_parsed_like_its_source_path_twin(raw, tmp_path):
+    """Truncated UTF-8 BOM prefixes match source_path without crashing raw_bytes (#1381)."""
+    path = tmp_path / "t.csv"
+    path.write_bytes(raw)
+    from_path = list(CsvParser().iter_batches(Document(id="d", filename="t.csv", source_path=str(path))))
+    from_bytes = list(CsvParser().iter_batches(Document(id="d", filename="t.csv", raw_bytes=raw)))
+    assert from_bytes == from_path == []
