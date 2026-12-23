@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -64,3 +65,17 @@ async def test_ray_lists_its_actors_and_names_its_backend(monkeypatch, async_cli
     }
     assert restarted.status_code == 200
     assert restarted.json()["actor_id"] == "actor-2"
+
+
+async def test_the_ray_listing_runs_off_the_event_loop(monkeypatch, async_client_factory, ray_routes):
+    """Ray's state API blocks, and the admin UI asks for this list often: it must not hold up other requests."""
+    listing, _ = ray_routes
+    ran_in: list[threading.Thread] = []
+    listing.side_effect = lambda: ran_in.append(threading.current_thread()) or {"actors": [], "complete": True}
+
+    async with async_client_factory(_app(monkeypatch, "ray")) as client:
+        assert (await client.get("/actors/")).status_code == 200
+
+    assert ran_in and ran_in[0] is not threading.current_thread()
+    # A thread of its own: a hung Ray dashboard must not use up the ones other blocking calls share.
+    assert ran_in[0].name.startswith("ray-actor-listing")
