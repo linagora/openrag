@@ -210,6 +210,45 @@ groups:
             about. Answers are quietly missing content, with no error to show for it.
           runbook_url: "https://github.com/linagora/openrag/blob/main/docs/deployment/runbooks/OpenRagCatalogDriftDetected.md"
 
+      - alert: OpenRagJobsWaitingOnDependency
+        # A queue job whose vector store, embedder or other service is down is
+        # not failed: it goes back to the queue and is tried again for a day, so
+        # no failure ratio moves and the depth may not either. The age counts
+        # from the job's first such failure, so the 15 minutes are in the
+        # threshold, not in `for`: a retry takes the job out of the gauge for
+        # the moment it runs, which would restart a 15-minute `for` each time.
+        #
+        # max, not by lane: one outage usually stops every lane, and it is one
+        # incident. Every API replica reads the same number from the jobs table.
+        # Reads 0 with INDEXING_BACKEND=ray, which queues nothing in a lane.
+        expr: max(openrag_jobs_oldest_waiting_dependency_seconds) > 900
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Indexing jobs are waiting for a service that is unavailable"
+          description: >-
+            An indexing job has been waiting for {{ $value | humanizeDuration }} for a service it needs
+            (vector store, embedder, database). Jobs are retried, then fail once
+            INDEXING_DEPENDENCY_RETRY_BUDGET is spent.
+          runbook_url: "https://github.com/linagora/openrag/blob/main/docs/deployment/runbooks/OpenRagJobsWaitingOnDependency.md"
+
+      - alert: OpenRagCommittedJobsUnfinished
+        # The catalog commit is a queue job's point of no return: whatever fails
+        # after it is retried with no limit and never fails the job, so a step
+        # that never succeeds is visible here and nowhere else. Counted from
+        # the commit, which a healthy job follows with its end within seconds.
+        expr: max(openrag_jobs_oldest_committed_unfinished_seconds) > 900
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "An indexed file's job cannot finish"
+          description: >-
+            A job committed its file {{ $value | humanizeDuration }} ago and has not completed. It is
+            retried with no limit, so it will not fail by itself.
+          runbook_url: "https://github.com/linagora/openrag/blob/main/docs/deployment/runbooks/OpenRagCommittedJobsUnfinished.md"
+
   # ── Inference ────────────────────────────────────────────────────────────
   - name: openrag-inference
     rules:

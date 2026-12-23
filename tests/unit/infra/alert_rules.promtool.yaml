@@ -359,6 +359,74 @@ tests:
         alertname: OpenRagCircuitBreakerOpen
         exp_alerts: []
 
+  # ── OpenRagJobsWaitingOnDependency ──────────────────────────────────
+  - interval: 1m
+    name: a job waits for a service past 15 minutes, then the service is back
+    input_series:
+      # Two API replicas export the same number: one alert, not two.
+      - series: 'openrag_jobs_oldest_waiting_dependency_seconds{lane="cpu",instance="a"}'
+        values: "0+60x20 0+0x10"
+      - series: 'openrag_jobs_oldest_waiting_dependency_seconds{lane="cpu",instance="b"}'
+        values: "0+60x20 0+0x10"
+      - series: 'openrag_jobs_oldest_waiting_dependency_seconds{lane="remote",instance="a"}'
+        values: "0+0x31"
+    alert_rule_test:
+      # 15 minutes exactly is not past the threshold.
+      - eval_time: 15m
+        alertname: OpenRagJobsWaitingOnDependency
+        exp_alerts: []
+      # Past it since 16m: pending until `for: 2m` is satisfied.
+      - eval_time: 17m
+        alertname: OpenRagJobsWaitingOnDependency
+        exp_alerts: []
+      - eval_time: 18m
+        alertname: OpenRagJobsWaitingOnDependency
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              description: "An indexing job has been waiting for 18m 0s for a service it needs (vector store, embedder, database). Jobs are retried, then fail once INDEXING_DEPENDENCY_RETRY_BUDGET is spent."
+              runbook_url: "https://github.com/linagora/openrag/blob/main/docs/deployment/runbooks/OpenRagJobsWaitingOnDependency.md"
+              summary: "Indexing jobs are waiting for a service that is unavailable"
+      # Back at 0: resolved.
+      - eval_time: 25m
+        alertname: OpenRagJobsWaitingOnDependency
+        exp_alerts: []
+
+  # ── OpenRagCommittedJobsUnfinished ──────────────────────────────────
+  - interval: 1m
+    name: a committed job stays unfinished past 15 minutes, then completes
+    input_series:
+      # Two API replicas export the same number: one alert, not two.
+      - series: 'openrag_jobs_oldest_committed_unfinished_seconds{lane="cpu",instance="a"}'
+        values: "0+60x20 0+0x10"
+      - series: 'openrag_jobs_oldest_committed_unfinished_seconds{lane="cpu",instance="b"}'
+        values: "0+60x20 0+0x10"
+      - series: 'openrag_jobs_oldest_committed_unfinished_seconds{lane="remote",instance="a"}'
+        values: "0+0x31"
+    alert_rule_test:
+      # 15 minutes exactly is not past the threshold.
+      - eval_time: 15m
+        alertname: OpenRagCommittedJobsUnfinished
+        exp_alerts: []
+      # Past it since 16m: pending until `for: 2m` is satisfied.
+      - eval_time: 17m
+        alertname: OpenRagCommittedJobsUnfinished
+        exp_alerts: []
+      - eval_time: 18m
+        alertname: OpenRagCommittedJobsUnfinished
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              description: "A job committed its file 18m 0s ago and has not completed. It is retried with no limit, so it will not fail by itself."
+              runbook_url: "https://github.com/linagora/openrag/blob/main/docs/deployment/runbooks/OpenRagCommittedJobsUnfinished.md"
+              summary: "An indexed file's job cannot finish"
+      # Back at 0: resolved.
+      - eval_time: 25m
+        alertname: OpenRagCommittedJobsUnfinished
+        exp_alerts: []
+
   # ── OpenRagCatalogDriftDetected ─────────────────────────────────────────
   - interval: 1m
     name: any sustained non-zero drop rate fires

@@ -46,6 +46,8 @@ KNOWN_METRICS: frozenset[str] = frozenset(
         "openrag_ingest_last_parse_completion_timestamp_seconds",
         "openrag_ingest_clock_skew_events_total",
         "openrag_ingest_tasks",
+        "openrag_jobs_oldest_waiting_dependency_seconds",
+        "openrag_jobs_oldest_committed_unfinished_seconds",
         "openrag_inference_requests_total",
         "openrag_inference_duration_seconds",
         "openrag_circuit_breaker_state",
@@ -505,6 +507,8 @@ _FOR = "monitoring.prometheusRule.for."
         # 2.54 cannot parse: the whole `openrag-ingestion` group is refused.
         (f"{_THRESHOLD}ingestIdleSeconds=20m", r"thresholds\.ingestIdleSeconds must be a whole number of seconds"),
         (f"{_THRESHOLD}ingestIdleSeconds=1h30m", r"thresholds\.ingestIdleSeconds must be a whole number of seconds"),
+        (f"{_THRESHOLD}dependencyWaitSeconds=15m", r"thresholds\.dependencyWaitSeconds must be a whole number of"),
+        (f"{_THRESHOLD}committedUnfinishedSeconds=0", r"thresholds\.committedUnfinishedSeconds must be a whole num"),
         # `for: 0s` fires on one bad evaluation; `30m1h` does not parse.
         (f"{_FOR}OpenRagIngestStalled=0s", r"for\.OpenRagIngestStalled must be a Prometheus duration greater than 0"),
         (f"{_FOR}OpenRagTargetDown=0m", r"for\.OpenRagTargetDown must be a Prometheus duration greater than 0"),
@@ -528,6 +532,8 @@ def test_each_threshold_accepts_only_the_form_its_expression_can_use(override: s
         (f"{_THRESHOLD}ingestVolumeFloor=12.5", "OpenRagIngestFailureRate", ">= 12.5"),
         (f"{_THRESHOLD}backlogDepth=200", "OpenRagBacklogGrowing", "> 200\n"),
         (f"{_THRESHOLD}ingestIdleSeconds=1800", "OpenRagIngestStalled", "[1800s]"),
+        (f"{_THRESHOLD}dependencyWaitSeconds=3600", "OpenRagJobsWaitingOnDependency", "> 3600"),
+        (f"{_THRESHOLD}committedUnfinishedSeconds=300", "OpenRagCommittedJobsUnfinished", "> 300"),
         (f"{_THRESHOLD}ingestIdleSeconds=5400", "OpenRagIngestStalled", "> 5400)"),
     ],
 )

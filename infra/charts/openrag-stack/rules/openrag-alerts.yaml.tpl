@@ -38,7 +38,7 @@ duration must list its units largest first (`1h30m`) — Prometheus refuses
 {{- $runbookBase := $cfg.runbookBaseUrl | default (printf "https://github.com/linagora/openrag/blob/%s/docs/deployment/runbooks" $runbookRef) }}
 {{- $number := `^[0-9]+(\.[0-9]+)?$` }}
 {{- $duration := `^([0-9]+y)?([0-9]+w)?([0-9]+d)?([0-9]+h)?([0-9]+m)?([0-9]+s)?([0-9]+ms)?$` }}
-{{- $t := dict "ingestIdleSeconds" 720 "ingestFailureRatio" 0.25 "ingestVolumeFloor" 5 "backlogDepth" 50 "inferenceErrorRatio" 0.5 "inferenceVolumeFloor" 5 }}
+{{- $t := dict "ingestIdleSeconds" 720 "ingestFailureRatio" 0.25 "ingestVolumeFloor" 5 "backlogDepth" 50 "dependencyWaitSeconds" 900 "committedUnfinishedSeconds" 900 "inferenceErrorRatio" 0.5 "inferenceVolumeFloor" 5 }}
 {{- range $name, $value := ($cfg.thresholds | default dict) }}
 {{- if not (hasKey $t $name) }}
 {{- fail (printf "monitoring.prometheusRule.thresholds.%s is not a threshold in this chart, so setting it would do nothing. Known thresholds: %s" $name (join ", " (keys $t | sortAlpha))) }}
@@ -49,9 +49,9 @@ duration must list its units largest first (`1h30m`) — Prometheus refuses
 {{- if not (and (regexMatch $number $v) (le (float64 $v) 1.0)) }}
 {{- fail (printf "monitoring.prometheusRule.thresholds.%s must be a plain number from 0 to 1 (e.g. 0.25), got %q. A duration or a value above 1 is a ratio the expression can never reach, and the alert silently never fires." $name $v) }}
 {{- end }}
-{{- else if eq $name "ingestIdleSeconds" }}
+{{- else if has $name (list "ingestIdleSeconds" "dependencyWaitSeconds" "committedUnfinishedSeconds") }}
 {{- if not (and (regexMatch `[1-9]` $v) (regexMatch `^[0-9]+$` $v)) }}
-{{- fail (printf "monitoring.prometheusRule.thresholds.%s must be a whole number of seconds greater than 0 (e.g. 720 for 12 minutes, 5400 for 1h30m), got %q. The rule compares it with time(), where a duration such as 1h30m needs Prometheus 2.54 or newer and any older one refuses the whole rule group; it is also the rule's range selector, and a zero range stops the group loading as well." $name $v) }}
+{{- fail (printf "monitoring.prometheusRule.thresholds.%s must be a whole number of seconds greater than 0 (e.g. 720 for 12 minutes, 5400 for 1h30m), got %q. The rule compares it with a number of seconds, where a duration such as 1h30m needs Prometheus 2.54 or newer and any older one refuses the whole rule group; ingestIdleSeconds is also its rule's range selector, and a zero range stops the group loading as well." $name $v) }}
 {{- end }}
 {{- else if not (regexMatch $number $v) }}
 {{- fail (printf "monitoring.prometheusRule.thresholds.%s must be a plain non-negative number (e.g. 50), got %q. It counts documents, calls or tasks, not time." $name $v) }}
@@ -59,7 +59,7 @@ duration must list its units largest first (`1h30m`) — Prometheus refuses
 {{- $_ := set $t $name $value }}
 {{- end }}
 {{- end }}
-{{- $for := dict "OpenRagIngestStalled" "2m" "OpenRagIngestFailureRate" "5m" "OpenRagBacklogGrowing" "25m" "OpenRagCatalogDriftDetected" "5m" "OpenRagInferenceProviderDown" "5m" "OpenRagCircuitBreakerOpen" "5m" "OpenRagTargetDown" "5m" }}
+{{- $for := dict "OpenRagIngestStalled" "2m" "OpenRagIngestFailureRate" "5m" "OpenRagBacklogGrowing" "25m" "OpenRagCatalogDriftDetected" "5m" "OpenRagJobsWaitingOnDependency" "2m" "OpenRagCommittedJobsUnfinished" "2m" "OpenRagInferenceProviderDown" "5m" "OpenRagCircuitBreakerOpen" "5m" "OpenRagTargetDown" "5m" }}
 {{- range $name, $value := ($cfg.for | default dict) }}
 {{- if not (hasKey $for $name) }}
 {{- fail (printf "monitoring.prometheusRule.for.%s is not an alert in this chart, so setting it would do nothing. Known alerts: %s" $name (join ", " (keys $for | sortAlpha))) }}
@@ -297,6 +297,45 @@ groups:
             Retrieval dropped chunks in the last hour for files the catalog does not know
             about. Answers are quietly missing content, with no error to show for it.
           runbook_url: "{{ $runbookBase }}/OpenRagCatalogDriftDetected.md"
+
+      - alert: OpenRagJobsWaitingOnDependency
+        # A queue job whose vector store, embedder or other service is down is
+        # not failed: it goes back to the queue and is tried again for a day, so
+        # no failure ratio moves and the depth may not either. The age counts
+        # from the job's first such failure, so the 15 minutes are in the
+        # threshold, not in `for`: a retry takes the job out of the gauge for
+        # the moment it runs, which would restart a 15-minute `for` each time.
+        #
+        # max, not by lane: one outage usually stops every lane, and it is one
+        # incident. Every API replica reads the same number from the jobs table.
+        # Reads 0 with INDEXING_BACKEND=ray, which queues nothing in a lane.
+        expr: max(openrag_jobs_oldest_waiting_dependency_seconds) > {{ $t.dependencyWaitSeconds }}
+        for: {{ $for.OpenRagJobsWaitingOnDependency }}
+        labels:
+          severity: warning
+        annotations:
+          summary: "Indexing jobs are waiting for a service that is unavailable"
+          description: >-
+            An indexing job has been waiting for {{ "{{ $value | humanizeDuration }}" }} for a service it needs
+            (vector store, embedder, database). Jobs are retried, then fail once
+            INDEXING_DEPENDENCY_RETRY_BUDGET is spent.
+          runbook_url: "{{ $runbookBase }}/OpenRagJobsWaitingOnDependency.md"
+
+      - alert: OpenRagCommittedJobsUnfinished
+        # The catalog commit is a queue job's point of no return: whatever fails
+        # after it is retried with no limit and never fails the job, so a step
+        # that never succeeds is visible here and nowhere else. Counted from
+        # the commit, which a healthy job follows with its end within seconds.
+        expr: max(openrag_jobs_oldest_committed_unfinished_seconds) > {{ $t.committedUnfinishedSeconds }}
+        for: {{ $for.OpenRagCommittedJobsUnfinished }}
+        labels:
+          severity: warning
+        annotations:
+          summary: "An indexed file's job cannot finish"
+          description: >-
+            A job committed its file {{ "{{ $value | humanizeDuration }}" }} ago and has not completed. It is
+            retried with no limit, so it will not fail by itself.
+          runbook_url: "{{ $runbookBase }}/OpenRagCommittedJobsUnfinished.md"
 
   # ── Inference ────────────────────────────────────────────────────────────
   - name: openrag-inference
