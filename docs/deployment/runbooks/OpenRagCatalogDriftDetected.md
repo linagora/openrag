@@ -147,8 +147,10 @@ about to delete, which removes the file's current content.
 
    Send the file's current content: a `PUT` doesn't check which version it replaces, so older bytes, or a
    user's replace in between, would lose the newer content. Send its `mimetype`, `language` and `source_url`
-   again too: a `PUT` keeps the rest of the metadata, but not those. A replace that succeeds deletes every
-   chunk the file had before, marked or not.
+   again too: a `PUT` keeps the rest of the metadata, but not those. Upload it under its current name, the
+   `original_filename` in its metadata: `filename` and `original_filename` are both set from the upload's
+   name, so another one renames the file. A replace that succeeds deletes every chunk the file had before,
+   marked or not.
 6. That delete is best-effort: wait for those jobs to finish, then scan again with `--grace-seconds 0` to
    check that the chunks are gone.
 7. Resume the operations you paused.
