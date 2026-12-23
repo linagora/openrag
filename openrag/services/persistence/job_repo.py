@@ -2973,8 +2973,11 @@ class PgJobRepository(JobRepository):
         # Through the queue's partial index: cheap however many jobs there are.
         await self.pool.fetchval("SELECT 1 FROM jobs WHERE lane IS NOT NULL AND status = 'QUEUED' LIMIT 1")
 
-    async def count_jobs(self) -> dict[str, int]:
-        rows = await self.pool.fetch("SELECT status, COUNT(*)::int AS count FROM jobs GROUP BY status")
+    async def count_jobs(self, *, exclude_ids: Sequence[str] = ()) -> dict[str, int]:
+        rows = await self.pool.fetch(
+            "SELECT status, COUNT(*)::int AS count FROM jobs WHERE id <> ALL($1::text[]) GROUP BY status",
+            list(exclude_ids),
+        )
         return {row["status"]: int(row["count"]) for row in rows}
 
     async def queue_lane_stats(self) -> dict[str, QueueLaneStats]:
