@@ -733,6 +733,24 @@ This keeps the previous release from misreading this release's sessions, but its
 own problem comes back: when the API and PostgreSQL are in different time zones,
 logins can fail, or a session can stay valid after its expiry.
 
+## OpenRAG UNRELEASED: LLM concurrency with `INDEXING_BACKEND=queue`
+
+This concerns you only if you move a deployment from `INDEXING_BACKEND=ray` to
+`queue`. With `ray`, indexing (contextualization, topic tags) and chat's
+map-reduce share `LLM_SEMAPHORE`. With `queue`, `LLM_SEMAPHORE` bounds chat's
+map-reduce only, and indexing has its own budget, `LLM_INDEXING_CONCURRENCY`,
+which is `LLM_SEMAPHORE` when unset. Indexing and the map-reduce together can
+then send up to twice `LLM_SEMAPHORE` at once. To keep the load your
+`LLM_SEMAPHORE` allowed, split it between the two: for example,
+`LLM_SEMAPHORE=10` becomes `LLM_SEMAPHORE=4` and `LLM_INDEXING_CONCURRENCY=6`.
+Chat's answers and the rewriting of the question take no permit, on either
+backend: leave the endpoint room for them on top of these two budgets.
+
+With `queue`, these budgets, `VLM_SEMAPHORE` and `EMBEDDER_GLOBAL_CONCURRENCY`
+are divided among `CONCURRENCY_LIMITER_PODS` pods, and a value below 1 stops the
+API or worker at startup. See `env_vars.md`. Speech to text is unchanged: each
+STT endpoint keeps its own limit.
+
 ## OpenRAG 2.3.7: the reranker model revision
 
 On 2026-11-21, `Alibaba-NLP/gte-multilingual-reranker-base`, the default reranker
