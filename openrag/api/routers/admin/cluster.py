@@ -1,3 +1,6 @@
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+
 from api.dependencies.auth import require_admin
 from core.config import load_config
 from core.config.indexing_backend import uses_ray
@@ -12,6 +15,11 @@ logger = get_logger()
 
 
 router = APIRouter(dependencies=[Depends(require_admin)])
+
+# One thread for the listing, as readiness has one for its Ray lookup: with a hung
+# dashboard each call blocks for minutes, and the admin UI keeps asking. The
+# threads the API's other blocking calls share stay free.
+_listing_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ray-actor-listing")
 
 
 def _backend() -> str:
@@ -49,7 +57,9 @@ async def list_ray_actors():
         return JSONResponse(
             status_code=status.HTTP_200_OK, content={"actors": [], "complete": True, "backend": "queue"}
         )
-    return JSONResponse(status_code=status.HTTP_200_OK, content={**list_ray_actor_states(), "backend": "ray"})
+    # Ray's state API blocks: in a thread, so a slow answer doesn't hold up every other request.
+    listing = await asyncio.get_running_loop().run_in_executor(_listing_executor, list_ray_actor_states)
+    return JSONResponse(status_code=status.HTTP_200_OK, content={**listing, "backend": "ray"})
 
 
 @router.post(
