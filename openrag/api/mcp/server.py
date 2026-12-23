@@ -499,12 +499,14 @@ def main():
 
     # Failed authentication is counted per client address: behind a proxy,
     # trust its X-Forwarded-For as the API does, or every client counts as it.
+    # A blank value, as an env file can leave it, means loopback too: uvicorn
+    # would trust no proxy at all, and the entrypoint only restores it for the API.
     uvicorn.run(
         create_mcp_http_app(),
         host=mcp_config.host,
         port=mcp_config.port,
         proxy_headers=True,
-        forwarded_allow_ips=os.environ.get("UVICORN_FORWARDED_ALLOW_IPS", "127.0.0.1"),
+        forwarded_allow_ips=os.environ.get("UVICORN_FORWARDED_ALLOW_IPS") or "127.0.0.1",
     )
 
 

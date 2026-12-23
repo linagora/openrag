@@ -307,6 +307,23 @@ def test_the_mcp_server_trusts_forwarded_headers_from_the_configured_proxies(mon
     assert calls[0]["forwarded_allow_ips"] == "127.0.0.1,10.0.0.5"
 
 
+@pytest.mark.parametrize("value", ["", None])
+def test_the_mcp_server_trusts_loopback_when_the_proxies_are_blank_or_unset(monkeypatch, value):
+    import uvicorn
+
+    calls: list[dict] = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.append(kwargs))
+    monkeypatch.setattr(server, "create_mcp_http_app", lambda: "app")
+    if value is None:
+        monkeypatch.delenv("UVICORN_FORWARDED_ALLOW_IPS", raising=False)
+    else:
+        monkeypatch.setenv("UVICORN_FORWARDED_ALLOW_IPS", value)
+
+    server.main()
+
+    assert calls[0]["forwarded_allow_ips"] == "127.0.0.1"
+
+
 @pytest.mark.asyncio
 async def test_a_retried_token_counts_once(monkeypatch):
     svc = _LookupService()

@@ -402,7 +402,7 @@ count on the client address, so behind a proxy it reads `X-Forwarded-For` from t
 addresses in `UVICORN_FORWARDED_ALLOW_IPS`, as the API does: an MCP server behind a
 proxy outside loopback needs that set, or all its clients share one count.
 
-Nothing to change on upgrade.
+Nothing to change on upgrade, except for an MCP server behind such a proxy.
 
 ## OpenRAG UNRELEASED: OIDC sessions outside UTC
 
