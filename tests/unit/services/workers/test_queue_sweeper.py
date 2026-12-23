@@ -225,3 +225,38 @@ async def test_with_no_collection_yet_a_pending_removal_completes_without_a_dele
 
     assert await sweeper.remove_pending_vectors() == 1
     assert repository.completed == ["job-1"]
+
+
+async def test_a_round_counts_the_jobs_it_ended(monkeypatch):
+    """#1601: no worker reports a poisoned or swept-cancelled job, so the round counts them."""
+    import services.workers.queue_sweeper as module
+
+    seen: list[str] = []
+    monkeypatch.setattr(module, "record_document_terminal", seen.append)
+    repository = _Repository(
+        [QueueSweepResult(lock_acquired=True, poisoned=("a", "b"), cancelled=1, reclaimed=3, committed=1)]
+    )
+    sweeper = QueueSweeper(repository, callback_sender=lambda *a, **k: asyncio.sleep(0))
+
+    await sweeper.run_once()
+    await sweeper.drain()
+
+    assert sorted(seen) == ["CANCELLED", "FAILED", "FAILED"]
+
+
+async def test_the_loop_starts_the_ingest_counters_at_zero(monkeypatch):
+    import services.workers.queue_sweeper as module
+
+    started: list[bool] = []
+    monkeypatch.setattr(module, "initialize_ingest_counters", lambda: started.append(True))
+    repository = _Repository([])
+    sweeper = QueueSweeper(repository, interval_seconds=0.01, callback_sender=lambda *a, **k: None)
+
+    task = asyncio.create_task(sweeper.run_forever())
+    while repository.rounds < 2:
+        await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert started == [True]
