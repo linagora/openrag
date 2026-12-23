@@ -254,6 +254,19 @@ def ensure_worker_bootstrap(settings: Any) -> None:
     initialize_worker_bootstrap(settings)
 
 
+def use_process_concurrency_limiter(settings: Any) -> None:
+    """Take this process's inference permits from its own ``ConcurrencyLimiter``, not the Ray actors.
+
+    For the API and the MCP server with ``INDEXING_BACKEND=queue``: chat's
+    map-reduce then takes ``llm_chat`` permits, with this pod's share of
+    ``LLM_SEMAPHORE``, instead of calling the Ray ``llmSemaphore``, which
+    would start a Ray of its own.
+    """
+    from services.inference.runtime import use_concurrency_limiter
+
+    use_concurrency_limiter(settings)
+
+
 def get_actor_creation_map() -> Mapping[str, Callable[[], Any]]:
     """Return the Ray actor restart factories created by worker bootstrap."""
     from services.workers.bootstrap import actor_creation_map

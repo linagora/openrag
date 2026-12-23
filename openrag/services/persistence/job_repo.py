@@ -52,12 +52,20 @@ from core.ports.job_repo import (
     QueueSettleOutcome,
     QueueSweepResult,
 )
-from core.utils.exceptions import AuthError, ConflictError, FileFenceLostError, OpenRAGError
+from core.utils.exceptions import (
+    AuthError,
+    ConflictError,
+    FileFenceLostError,
+    OpenRAGError,
+    PostgresError,
+    PostgresUnavailableError,
+)
 from core.utils.failure_kind import CANCELLED as CANCELLED_CODE
 from core.utils.failure_kind import DELETED as DELETED_CODE
 from core.utils.failure_kind import POISON, UNEXPECTED, Failure, failure_for_code
+from core.utils.logging import get_logger
 from cryptography.fernet import InvalidToken
-from services.persistence.errors import translates_postgres_errors
+from services.persistence.errors import session_closed, translate_postgres_error, translates_postgres_errors
 from services.persistence.file_fence_repo import PgFileFenceRepository
 from services.persistence.queue_callback import queue_callback_cipher
 from services.persistence.queue_cancel import (
@@ -68,6 +76,8 @@ from services.persistence.queue_cancel import (
 )
 from services.persistence.queue_locks import enqueue_session_lock, lock_enqueue_on
 from services.persistence.user_repo import PgUserRepository, SlotReleaseBusyError
+
+logger = get_logger()
 
 _COLUMNS = (
     "id, partition, file_id, filename, user_id, status, error, error_reason, degraded_stages, stage_tracking_version, "
@@ -1917,37 +1927,61 @@ class PgJobRepository(JobRepository):
                 raise ValueError("A queue worker needs at least two PostgreSQL pool connections.")
             self._vector_write_slots = asyncio.Semaphore(pool.get_max_size() - 1)
         async with self._vector_write_slots, pool.acquire() as conn:
-            await conn.execute(
-                "SELECT pg_advisory_lock_shared(hashtext($1), hashtext($2))",
-                f"openrag.queue.vector-write:{partition}",
-                file_id,
-            )
             try:
-                live = await conn.fetchval(
-                    """
-                    SELECT 1 FROM jobs AS j
-                    JOIN file_fences AS f ON f.partition_name = j.partition AND f.file_id = j.file_id
-                    WHERE j.partition = $1 AND j.file_id = $2 AND j.id = $3
-                      AND j.attempt = $4 AND j.lease_owner = $5
-                      AND j.lane IS NOT NULL AND j.status = 'SERIALIZING' AND NOT j.cancel_requested
-                      AND f.holder_kind = 'index' AND f.holder_id = j.id
-                    """,
-                    partition,
-                    file_id,
-                    job_id,
-                    attempt,
-                    owner,
-                )
+                try:
+                    await conn.execute(
+                        "SELECT pg_advisory_lock_shared(hashtext($1), hashtext($2))",
+                        f"openrag.queue.vector-write:{partition}",
+                        file_id,
+                    )
+                    live = await conn.fetchval(
+                        """
+                        SELECT 1 FROM jobs AS j
+                        JOIN file_fences AS f ON f.partition_name = j.partition AND f.file_id = j.file_id
+                        WHERE j.partition = $1 AND j.file_id = $2 AND j.id = $3
+                          AND j.attempt = $4 AND j.lease_owner = $5
+                          AND j.lane IS NOT NULL AND j.status = 'SERIALIZING' AND NOT j.cancel_requested
+                          AND f.holder_kind = 'index' AND f.holder_id = j.id
+                        """,
+                        partition,
+                        file_id,
+                        job_id,
+                        attempt,
+                        owner,
+                    )
+                except Exception as exc:
+                    if not isinstance(translate_postgres_error(exc), PostgresError):
+                        raise
+                    # No answer about the attempt, so no write. Any other Postgres
+                    # timeout charges the job a failure, and its last one ends it
+                    # with its upload; nothing of the file's is in these two
+                    # statements, so the job waits for Postgres instead.
+                    raise PostgresUnavailableError(
+                        f"Postgres could not admit a vector write ({type(exc).__name__})"
+                    ) from exc
                 if not live:
                     raise FileFenceLostError(file_id, partition)
                 yield
             finally:
-                if not conn.is_closed():
-                    await conn.execute(
-                        "SELECT pg_advisory_unlock_shared(hashtext($1), hashtext($2))",
-                        f"openrag.queue.vector-write:{partition}",
-                        file_id,
-                    )
+                # The write has ended, and its outcome is the caller's: failing
+                # here would have the worker remove vectors Milvus acknowledged,
+                # or hide why the write failed. The catalog commit checks the
+                # attempt again. Released here rather than by ``acquire``'s exit
+                # (then a no-op), whose session reset can fail too.
+                try:
+                    if not session_closed(conn):
+                        await conn.execute(
+                            "SELECT pg_advisory_unlock_shared(hashtext($1), hashtext($2))",
+                            f"openrag.queue.vector-write:{partition}",
+                            file_id,
+                        )
+                    await pool.release(conn)
+                except Exception as exc:  # noqa: BLE001 - ending the session frees the lock
+                    logger.bind(
+                        task_id=job_id, partition=partition, file_id=file_id, error=str(exc) or type(exc).__name__
+                    ).warning("Could not release a vector write lock: closing its connection")
+                    if not session_closed(conn):
+                        conn.terminate()
 
     async def has_running_file_job(self, partition: str, file_id: str) -> bool:
         """Probe after taking the delete fence, which prevents new writes."""
@@ -2922,8 +2956,11 @@ class PgJobRepository(JobRepository):
         # Through the queue's partial index: cheap however many jobs there are.
         await self.pool.fetchval("SELECT 1 FROM jobs WHERE lane IS NOT NULL AND status = 'QUEUED' LIMIT 1")
 
-    async def count_jobs(self) -> dict[str, int]:
-        rows = await self.pool.fetch("SELECT status, COUNT(*)::int AS count FROM jobs GROUP BY status")
+    async def count_jobs(self, *, exclude_ids: Sequence[str] = ()) -> dict[str, int]:
+        rows = await self.pool.fetch(
+            "SELECT status, COUNT(*)::int AS count FROM jobs WHERE id <> ALL($1::text[]) GROUP BY status",
+            list(exclude_ids),
+        )
         return {row["status"]: int(row["count"]) for row in rows}
 
     async def queue_lane_stats(self) -> dict[str, QueueLaneStats]:
