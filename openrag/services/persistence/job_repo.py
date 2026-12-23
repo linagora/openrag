@@ -3321,7 +3321,15 @@ class PgJobRepository(JobRepository):
         return True
 
     async def count_unserved_queue_jobs(self) -> int:
-        return await self.pool.fetchval("SELECT COUNT(*)::int FROM jobs WHERE lane IS NOT NULL AND status = 'QUEUED'")
+        # An expired lease goes back to QUEUED at the sweeper's next round, up
+        # to 15 s later: a count in between must not say nothing is left.
+        return await self.pool.fetchval(
+            """
+            SELECT COUNT(*)::int FROM jobs
+             WHERE lane IS NOT NULL
+               AND (status = 'QUEUED' OR (status = 'SERIALIZING' AND lease_expires_at < clock_timestamp()))
+            """
+        )
 
     async def fail_unserved_queue_jobs(
         self, *, error: str, limit: int = 100, after: str | None = None

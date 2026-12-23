@@ -354,7 +354,11 @@ class JobRepository(ABC):
 
     @abstractmethod
     async def count_unserved_queue_jobs(self) -> int:
-        """Queue jobs waiting in a lane (``QUEUED``), which a Ray backend never claims."""
+        """Queue jobs waiting in a lane, which a Ray backend never claims.
+
+        ``QUEUED`` ones, and running ones whose lease expired: their worker is
+        gone, and the sweeper is about to queue them again.
+        """
 
     @abstractmethod
     async def fail_unserved_queue_jobs(

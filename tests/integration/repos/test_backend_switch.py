@@ -177,6 +177,18 @@ async def test_a_running_queue_job_is_not_failed(postgres_store, waiting):
     assert (await _row(postgres_store, claimed[0].id))["status"] == "SERIALIZING"
 
 
+async def test_a_job_whose_worker_died_is_still_counted_before_the_sweeper_requeues_it(postgres_store, waiting):
+    """Otherwise a check right after the lease expires says 0, then the next sweep queues the job again."""
+    [running] = await _claim(postgres_store)
+    assert await postgres_store.job_repo.count_unserved_queue_jobs() == 1  # the other job; this one has a worker
+
+    await _expire(postgres_store, running.id)
+    assert await postgres_store.job_repo.count_unserved_queue_jobs() == 2
+
+    await postgres_store.job_repo.sweep_queue()
+    assert await postgres_store.job_repo.count_unserved_queue_jobs() == 2
+
+
 async def _committed_and_requeued(store, owner: str = "worker-a"):
     """A job whose catalog commit happened, then went back to QUEUED (an expired lease, I8)."""
     [job] = await _claim(store, owner=owner)
