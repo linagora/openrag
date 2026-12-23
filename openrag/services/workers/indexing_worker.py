@@ -46,6 +46,7 @@ from core.observability.ray_metrics import (
 )
 from core.ports.job_repo import JobRepository
 from core.ports.task_state import TaskRef
+from core.utils.consts import metadata_kept_on_replace
 from core.utils.error_summary import failure_reason_from_exception
 from core.utils.failure_kind import classify_failure
 from core.utils.logging import get_logger
@@ -742,6 +743,15 @@ class QueueWorker:
                 return
             if not await self._task_state.start(task):
                 return
+            if replace:
+                # What the caller gave the previous version, under this
+                # request's own keys, as on the Ray path (#1425). Read by each
+                # attempt, not at the enqueue: this job holds the file's fence
+                # now, so a replace that ran before it has committed, and no
+                # delete or metadata update can start before it ends. The
+                # callback reads the job's row, so it echoes the request alone.
+                stored = await self._documents.get_file_metadata(job.file_id, job.partition)
+                metadata = {**metadata_kept_on_replace(stored), **metadata}
             # The registry first: an endpoint registered since this worker
             # started is loaded here (reload on a miss), before the check
             # embeds through it. Nothing is parsed before the check.
