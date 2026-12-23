@@ -120,6 +120,16 @@ def _replace_behind_a_fence(job: str, terminal_statuses: str) -> str:
     """
 
 
+def _partition_of_the_job_exists(job: str) -> str:
+    """SQL: true while the job's partition is the one it was queued into.
+
+    A job of a deleted (or deleted and recreated) partition stays ``QUEUED``
+    until the sweeper cancels it; no claim takes it. Shared by the claim and
+    the lane gauges for the same reason as :func:`_replace_behind_a_fence`.
+    """
+    return f"EXISTS (SELECT 1 FROM partitions p WHERE p.partition = {job}.partition AND p.id = {job}.partition_id)"
+
+
 _MAX_ERROR_CHARS = 8_000
 _MAX_STAGE_BATCH_EVENTS = 32
 _MAX_STAGE_HISTORY_PAGE = 200
@@ -855,11 +865,9 @@ class PgJobRepository(JobRepository):
                             WHERE j.status = 'QUEUED' AND j.lane = state.lane
                               AND j.partition = state.partition AND j.available_at <= now()
                               AND NOT j.cancel_requested
-                              AND EXISTS (
-                                  SELECT 1 FROM partitions p
-                                   WHERE p.partition = j.partition
-                                     AND p.id = j.partition_id
-                              )
+                              AND """
+                + _partition_of_the_job_exists("j")
+                + """
                               AND NOT (j.id = ANY($4::text[]))
                               -- Claimable only (I7): not a job whose fence
                               -- another holder keeps, as the claim statement
@@ -2967,7 +2975,9 @@ class PgJobRepository(JobRepository):
         # One pass over the partial index of QUEUED queue jobs. ``clock_timestamp``,
         # not ``now()``: the age is read at the moment of the scrape. The age
         # skips what a claim would skip: a job in its retry delay, a cancelled
-        # one, and a replace whose fence another holder keeps.
+        # one, one whose partition was deleted (the sweeper cancels it), and a
+        # replace whose fence another holder keeps. ``COUNT(*)`` still counts
+        # every queued job.
         rows = await self.pool.fetch(
             """
             SELECT j.lane,
@@ -2975,6 +2985,9 @@ class PgJobRepository(JobRepository):
                    EXTRACT(EPOCH FROM clock_timestamp() - MIN(j.available_at)
                            FILTER (
                                WHERE j.available_at <= clock_timestamp() AND NOT j.cancel_requested
+                                 AND """
+            + _partition_of_the_job_exists("j")
+            + """
                                  AND NOT ("""
             + _replace_behind_a_fence("j", "$1")
             + """)
