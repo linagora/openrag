@@ -420,7 +420,7 @@ class TricklingProvider(ScriptedProvider):
 
 
 async def test_a_poll_still_trickling_in_at_the_deadline_is_cut_and_the_job_times_out(monkeypatch):
-    monkeypatch.setattr(remote_engine, "_CANCEL_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(remote_engine, "_SHORT_CALL_S", 0.05)
     provider = TricklingProvider("status", "cancel")
     job = FakeJob()
 
@@ -462,16 +462,51 @@ async def test_a_result_that_never_finishes_arriving_keeps_the_remote_job(monkey
     assert provider.cancels == []
 
 
+async def test_a_busy_provider_is_waited_out_for_a_result_past_the_deadline_but_not_for_ever():
+    def late_fetch(busy: int) -> tuple[ScriptedProvider, Clock, FakeJob]:
+        provider = ScriptedProvider(statuses=[RemoteStatus("succeeded")])
+        fetch, refusals = provider.fetch_result, [RemoteProviderBusyError("429", retry_after=100)] * busy
+
+        async def busy_first(remote_id, **kw):
+            if refusals:
+                raise refusals.pop()
+            return await fetch(remote_id, **kw)
+
+        provider.fetch_result = busy_first  # type: ignore[method-assign]
+        return provider, Clock(T0 + timedelta(hours=2)), FakeJob(ref=RemoteRef("fake", "r-old", T0, 1))
+
+    provider, clock, job = late_fetch(busy=2)
+    assert (await parse(engine(provider, clock, max_wait_s=3600), job)).page_count == 2
+    assert clock.sleeps == [100, 100]
+
+    provider, clock, job = late_fetch(busy=50)
+    with pytest.raises(RemoteProviderBusyError):
+        await parse(engine(provider, clock, max_wait_s=3600), job)
+    assert sum(clock.sleeps) < 300
+
+
+async def test_a_job_that_succeeded_is_fetched_by_an_attempt_past_the_deadline():
+    clock = Clock(T0 + timedelta(hours=2))
+    provider = ScriptedProvider(statuses=[RemoteStatus("succeeded")])
+    job = FakeJob(attempt_=4, ref=RemoteRef("fake", "r-old", T0, 3))
+
+    parsed = await parse(engine(provider, clock, max_wait_s=3600), job)
+
+    assert parsed.page_count == 2
+    assert (provider.fetches, provider.submits, provider.cancels) == (["r-old"], [], [])
+
+
 async def test_the_wait_counts_from_the_first_submission_across_attempts():
     clock = Clock(T0 + timedelta(hours=2))
-    provider = ScriptedProvider()
+    provider = ScriptedProvider(statuses=[RemoteStatus("running")])
     job = FakeJob(attempt_=4, ref=RemoteRef("fake", "r-old", T0, 3))
 
     with pytest.raises(RemoteParseTimeoutError):
         await parse(engine(provider, clock, max_wait_s=3600), job)
 
-    assert provider.status_calls == []
+    assert provider.status_calls == ["r-old"]
     assert provider.cancels == ["r-old"]
+    assert clock.sleeps == []
 
 
 async def test_a_cancel_seen_while_waiting_cancels_the_remote_job_once():

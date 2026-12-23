@@ -18,6 +18,9 @@ info:
     A finished job never changes status again. OpenRAG reads `404` on a job, and
     `cancelled` on a job it didn't cancel, as a job the Gateway lost: it submits
     the file again.
+
+    OpenRAG accepts plain or gzip answers and images (`Accept-Encoding: gzip`).
+    A gzip body is one whole member: OpenRAG refuses data after it.
 servers:
   - url: https://gateway.example/v1
 security:
