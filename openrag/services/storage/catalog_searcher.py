@@ -8,12 +8,15 @@ from threading import Lock
 from time import monotonic
 from typing import TYPE_CHECKING
 
+import grpc
 from core.models.chunk import Chunk
 from core.models.retrieval_trace import QueryRetrievalTrace, TraceRemovalReason, TraceStage
 from core.observability.monitoring import ORPHAN_CHUNKS_DROPPED, STALE_CHUNKS_DROPPED
 from core.ports.document_repo import DocumentRepository
 from core.retrieval.searcher import RetrievalSearcher
+from core.utils.exceptions import VDBError
 from core.utils.logging import get_logger
+from pymilvus.exceptions import MilvusException
 
 logger = get_logger()
 
@@ -25,12 +28,17 @@ if TYPE_CHECKING:
 _orphan_warning_lock = Lock()
 _next_orphan_warning_at = 0.0
 _next_stale_warning_at = 0.0
+_next_short_fill_warning_at = 0.0
 
 # Widening a read that came back short of its limit: each pass doubles the window, to at most
 # eight times the limit. Milvus refuses a query whose offset plus limit passes 16384.
 _FILL_GROWTH = 2
 _FILL_MAX_FACTOR = 8
 _FILL_MAX_WINDOW = 16_000
+
+# What a failed read of the vector store raises. The searcher also asks the catalog, for the files to
+# read: a catalog failure is none of these.
+_STORE_READ_ERRORS = (VDBError, MilvusException, grpc.RpcError)
 
 
 def _fill_window_cap(limit: int) -> int:
@@ -52,6 +60,25 @@ def _warn_stale(keys: set[tuple[str, str]], dropped_chunks: int) -> None:
         ],
     ).warning(
         "Dropped chunks of an older version of a file; file keys are sampled and truncated, "
+        "warnings limited to once per minute"
+    )
+
+
+def record_stale_chunks(keys: set[tuple[str, str]], dropped_chunks: int) -> None:
+    """Count and log chunks dropped for their version, by search or by a direct read (``committed_chunks``)."""
+    STALE_CHUNKS_DROPPED.inc(dropped_chunks)
+    _warn_stale(keys, dropped_chunks)
+
+
+def _warn_short_fill(*, limit: int, window: int, kept_chunks: int) -> None:
+    global _next_short_fill_warning_at
+    with _orphan_warning_lock:
+        now = monotonic()
+        if now < _next_short_fill_warning_at:
+            return
+        _next_short_fill_warning_at = now + 60.0
+    logger.bind(limit=limit, window=window, kept_chunks=kept_chunks).warning(
+        "A chunk read returned fewer chunks than asked for: leftover chunks fill its widest window; "
         "warnings limited to once per minute"
     )
 
@@ -135,8 +162,7 @@ class CatalogSearcher(RetrievalSearcher):
             ORPHAN_CHUNKS_DROPPED.inc(len(orphaned_chunks))
             _warn_orphans({(chunk.partition, chunk.document_id) for chunk in orphaned_chunks}, len(orphaned_chunks))
         if stale_chunks:
-            STALE_CHUNKS_DROPPED.inc(len(stale_chunks))
-            _warn_stale({(chunk.partition, chunk.document_id) for chunk in stale_chunks}, len(stale_chunks))
+            record_stale_chunks({(chunk.partition, chunk.document_id) for chunk in stale_chunks}, len(stale_chunks))
         if trace is not None and (orphaned_chunks or stale_chunks):
             orphan = TraceRemovalReason(
                 code="catalog_filter",
@@ -163,18 +189,36 @@ class CatalogSearcher(RetrievalSearcher):
         read comes back short while the store still has more, it is repeated with a wider window,
         up to ``_fill_window_cap``. The common case, nothing dropped, stays one read. What was
         dropped is recorded once, from the read that is returned.
+
+        With enough leftovers to fill the widest window, the result is short, even empty, and a
+        warning says so. When the store fails on a wider read, the chunks an earlier one kept are
+        returned: the catalog confirmed them, and the caller would otherwise lose them all. A
+        catalog failure propagates, as everywhere here.
         """
         if limit <= 0:
             return await self._filter(await fetch(limit))
         cap = _fill_window_cap(limit)
         window = limit
+        kept, orphaned_chunks, stale_chunks = [], [], []
         while True:
-            chunks = await fetch(window)
+            try:
+                chunks = await fetch(window)
+            except _STORE_READ_ERRORS as exc:
+                if not kept:
+                    raise
+                logger.bind(limit=limit, window=window, kept_chunks=len(kept)).warning(
+                    f"Widening a chunk read failed, returning what the narrower one kept: {exc}"
+                )
+                break
             kept, orphaned_chunks, stale_chunks = await self._classify(chunks)
-            if len(kept) >= limit or len(chunks) < window or window >= cap:
-                self._record(orphaned_chunks, stale_chunks)
-                return kept[:limit]
+            if len(kept) >= limit or len(chunks) < window:
+                break
+            if window >= cap:
+                _warn_short_fill(limit=limit, window=window, kept_chunks=len(kept))
+                break
             window = min(window * _FILL_GROWTH, cap)
+        self._record(orphaned_chunks, stale_chunks)
+        return kept[:limit]
 
     async def search(
         self,
@@ -277,4 +321,4 @@ class CatalogSearcher(RetrievalSearcher):
         )
 
 
-__all__ = ["CatalogSearcher"]
+__all__ = ["CatalogSearcher", "record_stale_chunks"]

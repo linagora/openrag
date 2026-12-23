@@ -1,11 +1,14 @@
 from datetime import UTC, datetime, timedelta, timezone
 from unittest.mock import AsyncMock, call
 
+import grpc
 import pytest
 from core.models.chunk import Chunk
 from core.retrieval.trace import RetrievalTraceBuilder
+from core.utils.exceptions import VDBConnectionError
 from loguru import logger
 from prometheus_client import REGISTRY
+from pymilvus.exceptions import MilvusException
 from services.storage import catalog_searcher
 from services.storage.catalog_searcher import CatalogSearcher
 from services.storage.vector_store_searcher import VectorStoreSearcher
@@ -164,6 +167,7 @@ def orphan_logs(monkeypatch):
     monkeypatch.setattr(catalog_searcher, "monotonic", lambda: now[0], raising=False)
     monkeypatch.setattr(catalog_searcher, "_next_orphan_warning_at", 0.0, raising=False)
     monkeypatch.setattr(catalog_searcher, "_next_stale_warning_at", 0.0, raising=False)
+    monkeypatch.setattr(catalog_searcher, "_next_short_fill_warning_at", 0.0, raising=False)
     sink = logger.add(
         lambda message: records.append(message.record), filter=lambda r: r["name"] == catalog_searcher.__name__
     )
@@ -393,15 +397,86 @@ async def test_nothing_dropped_is_one_read():
     assert store.windows == [4]
 
 
-async def test_a_read_that_cannot_fill_its_limit_stops_at_the_cap_and_returns_what_it_found():
+async def test_a_read_that_cannot_fill_its_limit_stops_at_the_cap_and_says_so(orphan_logs):
+    records, now = orphan_logs
     chunks, catalog_stamp = _versions(stale=100, current=1)
     store = _Store(chunks)
 
-    result = await _searcher_over(store, catalog_stamp).get_related_chunks(partition="a", relationship_id="r", limit=2)
+    searcher = _searcher_over(store, catalog_stamp)
+
+    result = await searcher.get_related_chunks(partition="a", relationship_id="r", limit=2)
 
     # Eight times the limit at most: 2, 4, 8, 16. The one current chunk sits past that.
     assert store.windows == [2, 4, 8, 16]
     assert result == []
+
+    def short_reads() -> list[dict]:
+        return [r["extra"] for r in records if r["message"].startswith("A chunk read returned fewer chunks")]
+
+    [extra] = short_reads()
+    assert (extra["limit"], extra["window"], extra["kept_chunks"]) == (2, 16, 0)
+    await searcher.get_related_chunks(partition="a", relationship_id="r", limit=2)
+    assert len(short_reads()) == 1, "limited to once per minute"
+    now[0] += 61
+    await searcher.get_related_chunks(partition="a", relationship_id="r", limit=2)
+    assert len(short_reads()) == 2
+
+
+def _failing_from(store: _Store, window: int, error: Exception):
+    """``store.read``, raising ``error`` for a window of ``window`` or wider."""
+
+    async def read(**kwargs):
+        if kwargs["limit"] >= window:
+            raise error
+        return await store.read(**kwargs)
+
+    return read
+
+
+@pytest.mark.parametrize("error", [VDBConnectionError("down"), MilvusException(message="too large"), grpc.RpcError()])
+async def test_a_failed_wider_read_returns_what_the_narrower_one_kept(orphan_logs, error):
+    records, _ = orphan_logs
+    chunks, catalog_stamp = _versions(stale=2, current=8)
+    store = _Store(chunks)
+    searcher = _searcher_over(store, catalog_stamp)
+    searcher._searcher.get_related_chunks.side_effect = _failing_from(store, 8, error)
+    metric = "openrag_retrieval_stale_chunks_dropped_total"
+    before = REGISTRY.get_sample_value(metric)
+
+    result = await searcher.get_related_chunks(partition="a", relationship_id="r", limit=4)
+
+    assert [c.id for c in result] == ["2", "3"]
+    assert any(record["message"].startswith("Widening a chunk read failed") for record in records)
+    assert REGISTRY.get_sample_value(metric) - before == 2
+
+
+async def test_a_failed_read_with_nothing_kept_propagates():
+    chunks, catalog_stamp = _versions(stale=4, current=4)
+    store = _Store(chunks)
+    for first_failing_window in (2, 4):
+        searcher = _searcher_over(store, catalog_stamp)
+        searcher._searcher.get_related_chunks.side_effect = _failing_from(
+            store, first_failing_window, VDBConnectionError("down")
+        )
+        with pytest.raises(VDBConnectionError):
+            await searcher.get_related_chunks(partition="a", relationship_id="r", limit=2)
+
+
+@pytest.mark.parametrize("where", ["checking the chunks", "listing the files to read"])
+async def test_a_catalog_failure_on_a_wider_read_propagates(where):
+    chunks, catalog_stamp = _versions(stale=1, current=5)
+    store = _Store(chunks)
+    searcher = _searcher_over(store, catalog_stamp)
+    if where == "checking the chunks":
+        searcher._document_repo.get_indexed_documents.side_effect = [
+            {("a", "f"): catalog_stamp},
+            ConnectionError("catalog down"),
+        ]
+    else:
+        searcher._searcher.get_related_chunks.side_effect = _failing_from(store, 4, ConnectionError("catalog down"))
+
+    with pytest.raises(ConnectionError):
+        await searcher.get_related_chunks(partition="a", relationship_id="r", limit=2)
 
 
 async def test_a_short_answer_from_the_store_ends_the_read_without_widening():
