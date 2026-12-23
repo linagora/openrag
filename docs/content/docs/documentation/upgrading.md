@@ -13,7 +13,7 @@ The commands are written for bash. In zsh, run `setopt interactive_comments sh_w
 first. Without it, zsh does not treat `#` as the start of a comment and does not
 split `$DC` into `docker compose`, so the commands below fail.
 
-## OpenRAG UNRELEASED: a replace keeps the file's metadata
+## OpenRAG 2.3.8: a replace keeps the file's metadata
 
 Replacing a file (`PUT /indexer/partition/{partition}/file/{file_id}`) now keeps the
 metadata the previous version had: `created_at`, `title`, `relationship_id`,
@@ -26,7 +26,7 @@ A client that relied on a replace to drop a key now keeps it. To change a kept v
 send the key again in the replace's `metadata`; this includes
 `relationship_id` and `parent_id`, which a replace without them no longer clears.
 
-## OpenRAG UNRELEASED: Marker memory on large PDFs
+## OpenRAG 2.3.8: Marker memory on large PDFs
 
 Marker no longer extracts the images of a PDF whose partition does not caption
 them: they were rendered, copied between processes and held until the file's
@@ -43,9 +43,10 @@ until now when memory held, loses the captions of the page ranges past it and is
 marked degraded at `caption`; its text is indexed in full. Set it to `0` to keep
 every image; the chart lists it, commented out, beside `MARKER_MAX_PAGE_MEGAPIXELS`.
 
-This release moves the indexer actors to a new generation, `v26`: the pipeline
+This release moves the indexer actors to a new generation, `v27`: the pipeline
 now tells the parser whether to extract images, which an older worker never does,
-and workers read uploads from the store `UPLOAD_STORE` picks.
+workers read uploads from the store `UPLOAD_STORE` picks, and they take the
+metadata a callback echoes, which an older worker refuses.
 With Ray inside the OpenRAG pod or container, the default, the upgrade restarts
 Ray and the indexer workers and the parser pools are replaced, so nothing more
 is needed. On a shared Ray cluster (`ray.enabled:
@@ -54,18 +55,27 @@ running: stop traffic and wait until no indexing task is active before the
 first replica of this release starts, as in
 [Upgrades that change the indexer generation](/openrag/documentation/kubernetes/#upgrades-that-change-the-indexer-generation).
 On an external cluster, retire the previous generation there (`v22` from 2.3.7,
-`v23` to `v25` on a build of `develop`), as described in
+`v23` to `v26` on a build of `develop`), as described in
 [Retire an old indexer actor generation](/openrag/documentation/deploy_ray_cluster/#retire-an-old-indexer-actor-generation).
 
 The `MarkerPool` actor is detached too, and is replaced by `MarkerPool-v2` in
-this release (see [where uploaded files are stored](#openrag-unreleased-where-uploaded-files-are-stored)):
+this release (see [where uploaded files are stored](#openrag-238-where-uploaded-files-are-stored)):
 the new pool extracts images only when needed. On an external Ray cluster, kill
 the previous `MarkerPool` once no previous replica indexes. From a build of
 `develop`, kill its `MarkerPool-v2` too: a pool from before
 `MARKER_MAX_IMAGE_MB_PER_DOCUMENT` returns a conversion this release's indexer
 workers can't read, and every PDF fails until it is replaced.
 
-## OpenRAG UNRELEASED: query expansion removed
+## OpenRAG 2.3.8: PDFs over 2,000 pages
+
+Every PDF parser now converts only the first 2,000 pages of a PDF and logs a warning
+with the PDF's page count. Until now only Marker did: PyMuPDF (the default), Docling
+and the OCR clients converted every page. A longer PDF indexed before the upgrade
+keeps all its chunks until it is indexed again; replacing it then drops what comes
+after page 2,000. To index such a PDF whole, split it into files of at most 2,000
+pages. No setting changes the limit.
+
+## OpenRAG 2.3.8: query expansion removed
 
 Retrieval no longer expands a query. The `multiQuery` retriever had the LLM write
 variants of each query and searched with all of them; the `hyde` retriever had it
@@ -95,7 +105,7 @@ The `hyde` and `multi_query` prompts are no longer used; they can still be liste
 edited and deleted, but not created. See
 [Pipeline Presets](/openrag/documentation/api/#-pipeline-presets).
 
-## OpenRAG UNRELEASED: the bundled PostgreSQL image
+## OpenRAG 2.3.8: the bundled PostgreSQL image
 
 The Helm chart now pins the bundled PostgreSQL image to PostgreSQL 18.7.0 by
 digest, instead of the bitnami sub-chart's `latest`
@@ -116,9 +126,9 @@ than `18`, set `postgresql.image.repository` and `tag` to an image of that major
 `postgresql.image.digest: ""`, or dump and restore into PostgreSQL 18. Docker
 Compose is not affected.
 
-## OpenRAG UNRELEASED on Kubernetes: `POSTGRES_AUTO_CREATE_DB` the chart refuses
+## OpenRAG 2.3.8 on Kubernetes: `POSTGRES_AUTO_CREATE_DB` the chart refuses
 
-From OpenRAG UNRELEASED, the chart checks `POSTGRES_AUTO_CREATE_DB` as it checks
+From OpenRAG 2.3.8, the chart checks `POSTGRES_AUTO_CREATE_DB` as it checks
 `POSTGRES_RUN_MIGRATIONS` (see
 [OpenRAG 2.3.2 on Kubernetes: migration settings the chart refuses](#openrag-232-on-kubernetes-migration-settings-the-chart-refuses)).
 Values that rendered before can now stop `helm upgrade`, before it changes anything
@@ -137,7 +147,7 @@ renders the Secret itself: a `POSTGRES_AUTO_CREATE_DB` in an `env.existingSecret
 in a secret from an external secrets operator replaces `autoCreateDatabase`
 unchecked.
 
-## OpenRAG UNRELEASED: where uploaded files are stored
+## OpenRAG 2.3.8: where uploaded files are stored
 
 Uploads, `index_url` downloads and `extractText` files are stored under new
 directories of `DATA_DIR`: `originals/<partition>/<file id>/<upload id>.<ext>`
@@ -165,7 +175,7 @@ embedded Ray (its `Recreate` strategy).
 
 On a shared Ray cluster (`ray.enabled: true`, or an external cluster set through
 `RAY_ADDRESS`) this is required, and not enough: this release moves the indexer
-to generation `v26`, so follow
+to generation `v27`, so follow
 [Upgrades that change the indexer generation](/openrag/documentation/kubernetes/#upgrades-that-change-the-indexer-generation).
 The chart replaces OpenRAG pods one at a time, and with
 `postgresProvisioning.migrationJob.enabled` the migration Job runs while the
@@ -190,8 +200,10 @@ migration Job (a `pre-upgrade` hook) runs the downgrade. Run it before rolling
 back, once this release is stopped, from this release's image, down to the last
 revision of the release you go back to, not only to `28e0fe341729-1`, the revision
 before this migration: this release adds others, which the previous release
-doesn't know either. The commands, and why this release must be stopped first,
-are in [Roll back from the OIDC UTC release](#roll-back-from-the-oidc-utc-release), steps 1 and 2.
+doesn't know either. Follow every step of
+[Roll back from the OIDC UTC release](#roll-back-from-the-oidc-utc-release), OIDC or
+not: it gives the commands, why this release must be stopped first, and how to
+start the previous one.
 
 Each new
 file's row still names its path, and the previous release offers it for "Save as"
@@ -366,7 +378,7 @@ the bucket was used are still under `DATA_DIR`:
 see [Uploaded files no catalog row uses](/openrag/documentation/catalog_reconciliation/#uploaded-files-no-catalog-row-uses)
 for that case.
 
-## OpenRAG UNRELEASED: a failed-auth lockout
+## OpenRAG 2.3.8: a failed-auth lockout
 
 A locked-out client address still has the credentials OpenRAG generates checked:
 user tokens (`or-` plus 32 lowercase hex digits) and OIDC session tokens. A valid
@@ -406,7 +418,18 @@ like other pages.
 
 Nothing to change on upgrade.
 
-## OpenRAG UNRELEASED: OIDC sessions outside UTC
+## OpenRAG 2.3.8: an OIDC login refused when group sync fails
+
+This concerns you only with OIDC group sync on. A sync step that takes access away
+(lowering a role, removing a membership with `OIDC_GROUP_SYNC_PRUNE=true`, or reading
+the memberships to know whether to) must now succeed. If it fails, the login answers
+`503` (`OIDC group sync failed`, with the cause in the server log); until now the
+session opened with the previous rights. The user can sign in again once the database
+is reachable. See [OIDC](/openrag/documentation/oidc/).
+
+Nothing to change on upgrade.
+
+## OpenRAG 2.3.8: OIDC sessions outside UTC
 
 This concerns you only with `AUTH_MODE=oidc`, and only if the API or PostgreSQL does
 not run in UTC. The Compose stack and the chart run both in UTC unless you changed
@@ -433,7 +456,7 @@ The commands use the variables of
 `CHART_VERSION` set to this release's chart version. To upgrade:
 
 1. Stop traffic and wait until no indexing task is active, as in
-   [where uploaded files are stored](#openrag-unreleased-where-uploaded-files-are-stored).
+   [where uploaded files are stored](#openrag-238-where-uploaded-files-are-stored).
    Then stop every API replica of the previous release, and keep the new one from
    starting. Stop a standalone MCP server (`openrag/api/mcp/server.py`) too, if
    you run one: it writes to the tables this release's migrations change.
@@ -452,7 +475,7 @@ The commands use the variables of
      this release's migration Job is a `pre-upgrade` hook, so it runs before Helm
      touches the Deployment, and the previous release would still serve during
      the migrations (see
-     [where uploaded files are stored](#openrag-unreleased-where-uploaded-files-are-stored)).
+     [where uploaded files are stored](#openrag-238-where-uploaded-files-are-stored)).
      Under Ray Serve (`ENABLE_RAY_SERVE=true`) with the OpenRAG pods attached to
      the chart's Ray cluster (`RAY_ADDRESS` set to its head), the API runs on the
      Ray head as the application `default`, and keeps serving after the OpenRAG
@@ -507,7 +530,7 @@ The commands use the variables of
      `$DC exec rdb psql -U "$PG_USER" -d "$DB" -c "DELETE FROM oidc_sessions"`;
    - **Kubernetes, with the bundled PostgreSQL:** the `helm upgrade` of step 1
      restarts it (see
-     [the bundled PostgreSQL image](#openrag-unreleased-the-bundled-postgresql-image)),
+     [the bundled PostgreSQL image](#openrag-238-the-bundled-postgresql-image)),
      so wait until it is back first:
 
      ```bash
@@ -547,7 +570,7 @@ The commands use the variables of
 ### Roll back from the OIDC UTC release
 
 These steps apply to every deployment, OIDC or not: the downgrade in step 2 is
-what [where uploaded files are stored](#openrag-unreleased-where-uploaded-files-are-stored)
+what [where uploaded files are stored](#openrag-238-where-uploaded-files-are-stored)
 requires. "Upgrade step" refers to the numbered list above. Nothing of either
 release may serve until the table is empty, and the downgrade runs while nothing
 serves:
@@ -598,7 +621,7 @@ serves:
    A previous release that applies migrations, at startup or through its chart's
    migration Job (a `pre-upgrade` hook running `upgrade head`), fails on a
    revision it doesn't know, and this release adds several,
-   [where uploaded files are stored](#openrag-unreleased-where-uploaded-files-are-stored)
+   [where uploaded files are stored](#openrag-238-where-uploaded-files-are-stored)
    among them. Run it only once this release is stopped: downgraded while it still
    serves, its code would write `object_key` to rows again, and a pod that
    restarts with `runMigrationsInApp` would upgrade the database again.
@@ -608,7 +631,7 @@ serves:
    `files.indexed_by_job`, each user's `unfinished_jobs_limit`, and
    `queue_superseded_uploads`, so the replaced uploads it lists for deletion stay
    in the store. What the upgrade changed in the retrieval presets stays changed
-   (see [query expansion removed](#openrag-unreleased-query-expansion-removed)):
+   (see [query expansion removed](#openrag-238-query-expansion-removed)):
    the `multiquery` and `hyde` presets it deleted don't come back, and a kept one
    no longer has a `type`, so the previous release runs it as `single`.
    - **Docker Compose**, from the checkout of this release:
@@ -667,19 +690,44 @@ serves:
    time, so its wait returns at once).
 4. Start the previous release: on Docker Compose, first remove this release's
    queue worker if you ran it, `$DC --profile queue rm -sf indexing-worker-cpu` from
-   this release's checkout (the previous release has none, so its `up` leaves it
-   running), then `$DC up -d` from the previous release's checkout;
+   this release's checkout (the previous release's compose file has no such
+   service, so its `up` would leave the stopped container behind as an orphan),
+   then `$DC up -d` from the previous release's checkout;
    on Kubernetes, the `helm upgrade` commands of upgrade steps 1 and 3 with the
    previous chart's `--version` and the values you deployed it with, recreating
-   the Ray pods between them as in upgrade step 1. Not `helm rollback`, which
-   brings the previous replicas back at once. Unless your values set
-   `postgresql.image`, add this release's image digest to the values file you
-   deploy the previous release with, as `postgresql.image.digest` (its value in
-   `helm show values oci://ghcr.io/linagora/openrag-stack --version "$CHART_VERSION"`),
-   and keep it there for its later upgrades: the previous chart runs the
-   sub-chart's `latest`, which follows the newest PostgreSQL, majors included,
-   and an image of another major than the data directory's does not start. Then
-   start the previous release's MCP server, if you run one.
+   the Ray pods between them as in upgrade step 1. Not `helm rollback`: without a
+   revision it goes back to the previous Helm revision, which, if you upgraded
+   with the numbered steps above, is the `helm upgrade` of upgrade step 1: this
+   release with no replica. When it does go back to the previous release, with
+   `ray.enabled: true` it starts that release's pods while the Ray pods still run
+   this release's template, since nothing recreates them.
+
+   Still on Kubernetes, with the bundled PostgreSQL, check the image those values
+   give it before you deploy them, as the previous chart does not pin one:
+
+   - If they set `postgresql.image.digest`, or a `postgresql.image.tag` other than
+     `latest`, compare that image's major version with the data directory's
+     (`PG_VERSION`, read as in
+     [the bundled PostgreSQL image](#openrag-238-the-bundled-postgresql-image)).
+     Keep the image if they match. If they don't, for example because you restored
+     into PostgreSQL 18 for the upgrade and these values still pin 17, PostgreSQL
+     would not start: replace their `postgresql.image` with the registry,
+     repository, tag and digest of the image this release runs.
+   - Otherwise (a `registry` or `repository` alone pins nothing), add this release's
+     image digest to them as `postgresql.image.digest` (its value in
+     `helm show values oci://ghcr.io/linagora/openrag-stack --version "$CHART_VERSION"`),
+     and keep it there for the previous release's later upgrades. Without it, the
+     previous chart runs the sub-chart's `latest`, which follows the newest
+     PostgreSQL, majors included, and an image of another major than the data
+     directory's does not start.
+
+   If you add or replace a digest and the values take the image from a registry or
+   repository of your own (`postgresql.image.registry`,
+   `postgresql.image.repository` or `global.imageRegistry`), first check that it
+   serves that digest, or the PostgreSQL pod cannot pull its image; if it does not,
+   copy the image there with its digest unchanged (`skopeo copy --all`).
+
+   Then start the previous release's MCP server, if you run one.
 
 This keeps the previous release from misreading this release's sessions, but its
 own problem comes back: when the API and PostgreSQL are in different time zones,
