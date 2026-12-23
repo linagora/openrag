@@ -70,7 +70,7 @@ def test_the_gpu_worker_gets_the_gpu_and_keeps_the_api_s_settings() -> None:
 
     assert worker["runtime"] == "nvidia"
     assert worker["deploy"] == api["deploy"]
-    assert worker["environment"] == api["environment"]
+    assert {key: value for key, value in worker["environment"].items() if key != "AUDIOLOADER"} == api["environment"]
     assert worker["shm_size"] == api["shm_size"]  # Marker's and Docling's children share tensors through /dev/shm
 
 
@@ -164,10 +164,11 @@ def test_every_queue_worker_is_in_the_s3_and_logging_overlays() -> None:
         assert re.fullmatch(kept, name)
 
 
-def test_the_worker_alone_sends_audio_to_the_speech_to_text_endpoint() -> None:
+@pytest.mark.parametrize("name", WORKERS)
+def test_the_worker_alone_sends_audio_to_the_speech_to_text_endpoint(name) -> None:
     """The local Whisper loader runs on Ray. Set on the worker, not in the shared env file, a Ray API keeps its own."""
     services = _services()
-    worker_env = services["indexing-worker-cpu"]["environment"]
+    worker_env = services[name]["environment"]
     api_env = services["openrag"]["environment"]
 
     assert worker_env["AUDIOLOADER"] == "OpenAIAudioLoader"

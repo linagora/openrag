@@ -260,6 +260,8 @@ services:
     runtime: nvidia
     environment:
       <<: *openrag_env
+      # Like the CPU worker: every queue worker refuses the local Whisper loader.
+      AUDIOLOADER: OpenAIAudioLoader
       NVIDIA_VISIBLE_DEVICES: all
       NVIDIA_DRIVER_CAPABILITIES: compute,utility
     ports: []
