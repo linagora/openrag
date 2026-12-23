@@ -643,6 +643,7 @@ def _with(**kw) -> Callable[[], RemoteOutput]:
         pytest.param(_with(images=[RemoteImage(ref="![](nowhere)", data=PNG)]), id="ref not in the text"),
         pytest.param(_with(images=[RemoteImage(ref="", data=PNG)]), id="empty ref"),
         pytest.param(_with(images=[RemoteImage(ref="![](img-1)", data=b"x" * 101)]), id="inline image over the cap"),
+        pytest.param(_with(images=[RemoteImage(ref="![](img-1)", data=b"")]), id="empty inline image"),
         pytest.param(
             _with(images=[RemoteImage(ref="![](img-1)", url="http://169.254.169.254/latest/meta-data")]),
             id="image host not allowed",
@@ -670,6 +671,11 @@ async def test_too_many_images_is_invalid():
 async def test_a_downloaded_image_over_the_cap_is_invalid():
     with pytest.raises(RemoteInvalidResultError):
         await parse(engine(ScriptedProvider(), Clock(), images=Images(data=b"x" * 101), max_image_bytes=100), FakeJob())
+
+
+async def test_a_downloaded_image_served_empty_is_invalid():
+    with pytest.raises(RemoteInvalidResultError, match="served empty"):
+        await parse(engine(ScriptedProvider(), Clock(), images=Images(data=b"")), FakeJob())
 
 
 async def test_a_result_over_the_size_cap_is_invalid():

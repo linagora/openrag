@@ -431,6 +431,8 @@ class RemoteParsingEngine:
             if not image.mime_type.startswith("image/"):
                 raise RemoteInvalidResultError(f"{name} returned an image of type {image.mime_type!r}.")
             if image.data is not None:
+                if not image.data:
+                    raise RemoteInvalidResultError(f"{name} returned an empty image for {image.ref[:80]!r}.")
                 if len(image.data) > self._settings.max_image_bytes:
                     raise RemoteInvalidResultError(
                         f"{name} returned an image of {len(image.data)} bytes, over {self._settings.max_image_bytes}."
@@ -461,6 +463,11 @@ class RemoteParsingEngine:
             assert image.url is not None and self._fetch_image is not None
             async with gate:
                 data, served_type = await self._fetch_image(image.url, max_bytes=self._settings.max_image_bytes)
+            if not data:
+                # Indexed, a block without bytes would drop the figure unseen.
+                raise RemoteInvalidResultError(
+                    f"An image of {self._provider.name} was served empty, for {image.ref[:80]!r}."
+                )
             if len(data) > self._settings.max_image_bytes:
                 raise RemoteInvalidResultError(
                     f"An image of {self._provider.name} is {len(data)} bytes, over {self._settings.max_image_bytes}."
