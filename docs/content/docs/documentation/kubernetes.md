@@ -590,13 +590,20 @@ The old token can still come back in two cases:
 
 - A process running a release without this protection starts with the old value. Replace all
   of them before you rely on it.
-- The old value was never recorded: it was replaced before the upgrade to a release with this
-  protection, or through `POST /users/1/regenerate_token`. A process that starts with it is
-  then taken for a rotation, and the token it replaces is ignored from then on.
+- The old value was replaced before the upgrade to a release with this protection, so it was
+  never recorded. A process that starts with it is then taken for a rotation, and the token
+  it replaces is ignored from then on.
 
 Once no old pod is left, check that the new token is accepted and the old one refused. If
 not, set `AUTH_TOKEN` to another value never used before: restarting with the same one may
 not be enough.
+
+If the token leaked, call `POST /users/1/regenerate_token` first: it cuts the old token at
+once. Then rotate `AUTH_TOKEN`. Between the two, a process that restarts with the old value
+still writes it back.
+
+To go back to the previous value on purpose, see
+[Undo a rotation](/openrag/documentation/upgrading/#undo-a-rotation).
 
 With `ray.enabled: true`, also delete the Ray pods after any rotation, whichever provider
 you use. KubeRay never replaces a running Ray pod when the cluster's spec changes, so the

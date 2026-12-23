@@ -331,7 +331,7 @@ await vectordb.list_partition_members.remote(partition)
 
 **Token Format**: `"or-" + secrets.token_hex(16)` (34-char string, shown only once on creation/regeneration)
 
-**Bootstrap**: On startup, ensures admin user (id=1) exists using `AUTH_TOKEN` env var or generates a random token. A token a startup replaced is recorded in `retired_admin_tokens` and never written back (`PgUserRepository.ensure_admin_user`), so a process still holding a rotated-away `AUTH_TOKEN` keeps the new one; a `regenerate_token` call retires nothing.
+**Bootstrap**: On startup, ensures admin user (id=1) exists using `AUTH_TOKEN` env var or generates a random token. A new `AUTH_TOKEN` records the token it replaces, and the previous `AUTH_TOKEN` (`last_auth_token`), in `retired_admin_tokens`; a value found there never replaces the stored token (`PgUserRepository.ensure_admin_user`), so a process still holding a rotated-away `AUTH_TOKEN` keeps the new one. It is still used to recreate a missing admin row. A `regenerate_token` call retires nothing.
 
 **Seed users** (#1153): `auth.seed_users` (or the `SEED_USERS` env var, rendered by the chart from `openrag.seedUsers`) declares operator-managed accounts, provisioned by `PgUserRepository.ensure_seed_users` at API startup only, with each token read from the env var the entry names. Seeding only upserts rows it created (`users.managed_by_config`) and listed memberships; it never deletes, and a removed entry just has its token revoked. Full semantics: `docs/content/docs/documentation/user_auth.md`.
 
