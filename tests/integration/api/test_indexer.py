@@ -837,6 +837,10 @@ class TestTaskCancellation:
         assert cancel_response.status_code == 200
         assert "Cancellation signal sent" in cancel_response.json()["message"]
 
+        if os.environ.get("INDEXING_BACKEND") == "queue":
+            # A job a worker already claimed is cancelled once that worker has stopped it.
+            wait_for_cancellation(api_client, task_id)
+
         # State must be CANCELLED right after the cancel endpoint returns
         status_response = api_client.get(f"/indexer/task/{task_id}")
         assert status_response.status_code == 200
@@ -878,8 +882,8 @@ class TestTaskCancellation:
 
 
 @pytest.mark.skipif(
-    os.environ.get("FILE_FENCES", "ray") != "postgres",
-    reason="Postgres file fences only (#1430)",
+    os.environ.get("FILE_FENCES", "ray") != "postgres" or os.environ.get("INDEXING_BACKEND") == "queue",
+    reason="Postgres file fences on the Ray path only (#1430)",
 )
 class TestPostgresFileFences:
     """Run by the api-tests-postgres-fences job, where it fails if FILE_FENCES never reached the API.
@@ -928,3 +932,32 @@ class TestPostgresFileFences:
         assert refused.json()["detail"].startswith("[DOCUMENT_INDEXING_IN_PROGRESS]")
         assert refused.json()["extra"]["existing_task_id"] == task_id
         wait_for_task(api_client, task_id)
+
+
+@pytest.mark.skipif(os.environ.get("INDEXING_BACKEND") != "queue", reason="the queue backend only (#1602)")
+class TestQueueReplace:
+    """Run by the api-tests-queue-backend job."""
+
+    def test_the_last_of_two_replaces_is_the_version_kept(self, api_client, created_partition):
+        """The queue refuses neither: a replace still waiting is cancelled, and one that runs is followed."""
+        url = f"/indexer/partition/{created_partition}/file/queued-replace-001"
+
+        def send(method: str, name: str) -> str:
+            response = api_client.request(
+                method,
+                url,
+                files={"file": (f"{name}.txt", f"The {name} version of the file.".encode(), "text/plain")},
+                data={"metadata": "{}"},
+            )
+            assert response.status_code in [201, 202], response.text
+            return get_task_id(response.json())
+
+        wait_for_task(api_client, send("POST", "original"))
+        second, third = send("PUT", "second"), send("PUT", "third")
+        wait_for_task(api_client, third)
+
+        state = api_client.get(f"/indexer/task/{second}").json()["task_state"]
+        assert state in {"CANCELLED", "COMPLETED"}
+        kept = api_client.get(f"/partition/{created_partition}/file/queued-replace-001")
+        assert kept.status_code == 200, kept.text
+        assert kept.json()["metadata"]["filename"] == "third.txt"
