@@ -559,6 +559,27 @@ async def test_an_older_version_is_left_out_of_the_next_read_however_many_chunks
     assert REGISTRY.get_sample_value(metric) - before == 10
 
 
+@pytest.mark.parametrize(
+    ("method", "arguments"),
+    [
+        ("get_ancestor_chunks", {"file_id": "f"}),
+        ("get_csv_row_chunks", {"file_id": "f", "row_number": 1}),
+    ],
+)
+async def test_the_ancestor_and_csv_row_reads_leave_an_older_version_out_too(method, arguments):
+    old = _stamped(100, _CATALOG_STAMP - timedelta(days=1), "old")
+    store = _FilteringStore([*old, *_stamped(5, _CATALOG_STAMP, "new")])
+    searcher = _searcher_over(store, _CATALOG_STAMP)
+    getattr(searcher._searcher, method).side_effect = store.read
+
+    chunks = await getattr(searcher, method)(partition="a", limit=10, filter="page > 1", **arguments)
+
+    # 100 older chunks fill every window (10 to 80): only the store's filter gets past them.
+    assert [chunk.id for chunk in chunks] == ["new0", "new1", "new2", "new3", "new4"]
+    assert store.filters[0] == "page > 1"
+    assert len(store.windows) == 2
+
+
 async def test_a_version_left_out_and_committed_since_is_let_back_in():
     """A replacement writes its chunks before its catalog row, so its version can be refused, then committed."""
     committed_first, replacement = _CATALOG_STAMP, _CATALOG_STAMP + timedelta(hours=1)
