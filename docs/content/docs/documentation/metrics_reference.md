@@ -24,7 +24,8 @@ worker serves them on its own port, behind the same `METRICS_TOKEN` as the API.
 The queries on this page cover them unchanged. A queue job is counted where it
 ends: by the worker that runs it, by the sweeper for the jobs it fails or
 cancels, and by the API for a queued job a user cancels. A queued job cancelled
-by a file or partition delete is not counted yet.
+by a file or partition delete, or superseded by a replacement upload, is not
+counted yet.
 
 Indexing runs in Ray actors, which are separate processes and often separate
 nodes; a `prometheus_client` counter incremented there is written to a registry
