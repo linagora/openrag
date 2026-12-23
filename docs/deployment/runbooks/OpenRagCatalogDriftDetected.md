@@ -108,10 +108,12 @@ a file none of whose chunks carry its catalog time is reported as `unverified_ca
 instead, and search may be hiding all of it. The scan also skips chunks younger than the grace period,
 and every chunk of a file whose catalog time is younger than that, such as one just replaced.
 Check the unverified findings and run the scan again once the grace period has passed before
-concluding there is nothing to do. The findings are diagnostic: `--repair` removes only aged orphans,
-so nothing deletes reported chunks for you. Search hides only the chunks an indexing task marked
-(`_openrag_indexing_task_id`); an unmarked chunk, from an older file, may be reported while search
-still serves it.
+concluding there is nothing to do. Check the `unknown_chunk_age` findings too: those chunks have no
+readable indexing time, so search doesn't hide them and the stale series doesn't count them, but they can
+be left from an older version. If their file is in the catalog, step 5 below replaces them.
+The findings are diagnostic: `--repair` removes only aged orphans, so nothing deletes reported chunks
+for you. Search hides only the chunks an indexing task marked (`_openrag_indexing_task_id`); an
+unmarked chunk, from an older file, may be reported while search still serves it.
 
 To delete reported chunks by hand, keep writers out of the partition from before the scan until after
 the delete. A marker and an older time don't prove a replace has finished: one that is running, or
@@ -128,11 +130,13 @@ about to delete, which removes the file's current content.
    and miss what their cleanup left. Zero is only safe while nothing is writing.
 4. Of the chunks that scan reports as `indexing_timestamp_mismatch`, delete only those that carry the
    marker: query them by id in Milvus and keep those with a non-empty `_openrag_indexing_task_id`.
-5. Resume the operations you paused.
-6. For each file with reported chunks that don't carry the marker, index it again with a `PUT`: these are
-   the ones search may still serve. A replace that succeeds deletes every chunk the file had before,
-   marked or not. That delete is best-effort, so scan once more after the grace period to check that they
-   are gone.
+5. With writers still paused, index again with a `PUT` each file with reported chunks that don't carry the
+   marker: these are the ones search may still serve. Send the file's current content: a `PUT` doesn't
+   check which version it replaces, so older bytes, or a user's replace in between, would lose the newer
+   content. A replace that succeeds deletes every chunk the file had before, marked or not.
+6. That delete is best-effort: wait for those jobs to finish, then scan again with `--grace-seconds 0` to
+   check that the chunks are gone.
+7. Resume the operations you paused.
 
 ## Expect it to keep firing while you work
 
