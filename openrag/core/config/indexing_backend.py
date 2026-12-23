@@ -20,11 +20,10 @@ if TYPE_CHECKING:
     from .root import Settings
 
 #: Whether the API can run with ``queue``. False until the API runs without
-#: Ray. Indexing, task state, readiness, the admin actor routes and the
-#: inference permits already follow the backend (#1682, #1600, #1588), and local
-#: Whisper is refused below. What is left takes at least ``extractText`` on a
-#: PDF with Marker or Docling, which converts on their Ray pools. The no-Ray
-#: acceptance test (#1602) passing is what removes this flag and its refusal.
+#: Ray. Indexing, task state, readiness, the admin actor routes, the inference
+#: permits and ``extractText`` already follow the backend (#1682, #1600, #1588),
+#: and local Whisper is refused below. The no-Ray acceptance test (#1602)
+#: passing is what removes this flag and its refusal.
 #: Lifted earlier, a request that reaches a Ray actor would start a default Ray,
 #: without the startup's loopback and dashboard settings.
 QUEUE_DISPATCHER_AVAILABLE = False
