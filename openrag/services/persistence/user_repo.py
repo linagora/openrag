@@ -88,6 +88,10 @@ class SlotReleaseBusyError(Exception):
     """
 
 
+#: Serialises :meth:`PgUserRepository.ensure_admin_user` across processes
+#: booting together, the first boot included: there is no admin row to lock yet.
+_ADMIN_USER_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtext('users.admin_user'))"
+
 #: Serialises :meth:`PgUserRepository.ensure_seed_users` across API replicas
 #: booting together. Transaction-scoped: released on commit or rollback.
 _SEED_USERS_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtext('users.seed_users'))"
@@ -915,8 +919,10 @@ class PgUserRepository(UserRepository):
         """
         async with self.pool.acquire() as conn:
             async with conn.transaction():
-                # FOR UPDATE: processes starting together with different values
-                # apply them one at a time, each seeing what the last one did.
+                # Processes starting together with different values apply them
+                # one at a time, each seeing what the last one did. FOR UPDATE
+                # also holds off a regenerate_token call on the admin row.
+                await conn.execute(_ADMIN_USER_LOCK_SQL)
                 existing = await conn.fetchrow("SELECT id, token FROM users WHERE id = 1 FOR UPDATE")
                 if existing is None:
                     plaintext = admin_token or f"or-{secrets.token_hex(16)}"
