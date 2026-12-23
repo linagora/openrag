@@ -32,6 +32,16 @@ class _Server(ThreadingMixIn, WSGIServer):
 class _QuietHandler(WSGIRequestHandler):
     """No access log on stderr: every scrape would write a line."""
 
+    #: Seconds a client may stay silent. Each connection holds a thread, and the token is only
+    #: checked once the request is read: without a limit, silent clients pile threads up.
+    timeout = 10
+
+    def handle(self) -> None:
+        try:
+            super().handle()
+        except TimeoutError:
+            pass  # A silent client: the socket is closed next, and a traceback would say nothing more.
+
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - the base class's name
         pass
 

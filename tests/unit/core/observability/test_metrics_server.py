@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import urllib.error
 import urllib.request
 from collections.abc import Iterator
@@ -10,7 +11,7 @@ from collections.abc import Iterator
 import pytest
 from core.config.infrastructure import ServerConfig
 from core.observability.metrics_access import DISABLED_DETAIL, INVALID_TOKEN_DETAIL, metrics_access_refusal
-from core.observability.metrics_server import start_metrics_server
+from core.observability.metrics_server import _QuietHandler, start_metrics_server
 from prometheus_client import CollectorRegistry, Counter
 
 
@@ -88,6 +89,19 @@ def test_the_worker_is_open_only_when_allowed() -> None:
         status, _ = _get(f"{url}/metrics")
 
     assert status == 200
+
+
+def test_a_silent_client_is_dropped_without_a_traceback(monkeypatch, capfd) -> None:
+    assert _QuietHandler.timeout == 10
+    monkeypatch.setattr(_QuietHandler, "timeout", 0.2)
+    running = start_metrics_server(0, ServerConfig(), host="127.0.0.1", registry=CollectorRegistry())
+    try:
+        with socket.create_connection(("127.0.0.1", running.port), timeout=5) as client:
+            # The server closes the connection, which ends its thread; without a limit, recv times out here.
+            assert client.recv(1) == b""
+    finally:
+        running.stop()
+    assert capfd.readouterr().err == ""
 
 
 def test_a_stopped_server_frees_its_port() -> None:
