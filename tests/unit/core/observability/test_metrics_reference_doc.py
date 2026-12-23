@@ -80,6 +80,8 @@ def test_documented_kind_and_labels_match_the_spec(spec: specs.MetricSpec) -> No
         ("method", specs.OBJECT_STORE_METHOD_VALUES),
         ("outcome on openrag_object_store_requests_total", specs.OBJECT_STORE_OUTCOME_VALUES),
         ("direction", specs.OBJECT_STORE_DIRECTION_VALUES),
+        ("mode", specs.ORPHAN_SWEEP_MODE_VALUES),
+        ("classification", specs.ORPHAN_SWEEP_CLASSIFICATION_VALUES),
     ],
 )
 def test_documented_label_values_match_the_spec(label: str, values: tuple[str, ...]) -> None:

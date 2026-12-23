@@ -104,6 +104,12 @@ Supporting metrics:
 | `openrag_ingest_stage_event_write_seconds` | histogram | — | Ray | Latency of each bounded database write attempt |
 | `openrag_ingest_stage_history_pending` | gauge | — | Ray | Task histories waiting for a durable acknowledgement |
 | `openrag_ingest_stage_history_incomplete` | gauge | — | Ray | Surviving histories known to have lost or conflicting stage observations |
+| `openrag_orphan_sweep_chunks` | gauge | `mode`, `classification` | `/metrics` | Leftover chunks the last sweep round found |
+| `openrag_orphan_sweep_unverified_files` | gauge | `mode` | `/metrics` | Files the last round left alone: no chunk at their catalog time |
+| `openrag_orphan_sweep_failed_partitions` | gauge | `mode` | `/metrics` | Partitions the last round could not finish |
+| `openrag_orphan_sweep_duration_seconds` | gauge | `mode` | `/metrics` | How long the last round took |
+| `openrag_orphan_sweep_last_round_timestamp_seconds` | gauge | `mode` | `/metrics` | Is the sweep still running |
+| `openrag_orphan_sweep_deleted_chunks_total` | counter | — | `/metrics` | Chunks the sweep removed |
 | `openrag_circuit_breaker_state` | gauge | `name` | both | 0 closed, 1 open, 2 half-open, -1 unknown |
 | `openrag_file_fence_conflicts_total` | counter | `file_operation`, `holder_kind` | both | Operations refused because another operation held the file |
 | `openrag_file_fence_commits_refused_total` | counter | — | both | Catalog writes refused because their operation lost the file's fence, most often an indexing task whose file was deleted meanwhile |
@@ -115,6 +121,13 @@ Supporting metrics:
 
 The three `openrag_file_fence_*` metrics exist only with `FILE_FENCES=postgres`;
 with the default `ray`, none of them is created.
+
+The `openrag_orphan_sweep_*` metrics exist since UNRELEASED. The gauges are absent
+with `ORPHAN_SWEEP=disabled`, the default, and until the first round ends. One API
+process runs the sweep, so one replica has them: aggregate with `max`. When another
+replica takes over, they are absent until its first round. The counts leave out
+the partitions counted in `openrag_orphan_sweep_failed_partitions`; the deleted
+counter doesn't.
 
 The four `openrag_object_store_*` metrics come from the store of uploaded
 files, whichever `UPLOAD_STORE` picks (`store` is `fs` or `s3`), in every process
@@ -154,6 +167,10 @@ Label values:
   key, range or argument the store refuses), `aborted` (the caller's stream failed: a client
   that went away, the upload size cap; not the store), `unavailable` (the store can't be
   reached, timed out, or answered 5xx or throttled: a job is retried on it), `error`, `cancelled`
+- `mode` — `report`, `delete`
+- `classification` — `orphan` (its file has no catalog row), `replaced` (older than its file's
+  catalog row), `provisional` (either one, but an operation that went silent may still commit
+  the file: a round that removes chunks waits for it instead), `newer` (newer than its file's catalog row: never removed)
 - `direction` — `in` (written to the store), `out` (read from it: the bytes a stream handed out, and the size of each local copy, which on the filesystem is the stored file itself, read or not)
 
 ## No metric carries `partition`

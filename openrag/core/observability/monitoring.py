@@ -6,13 +6,20 @@ via prometheus_client.
 """
 
 import threading
+import time
 from collections.abc import Mapping
 
 from core.models.readiness import ReadinessSnapshot
-from core.observability.metric_specs import INGEST_TASK_STATE_VALUES
+from core.observability.metric_specs import INGEST_TASK_STATE_VALUES, ORPHAN_SWEEP_CLASSIFICATION_VALUES
 from core.observability.metric_specs import INGEST_TASKS as INGEST_TASKS_SPEC
 from core.observability.metric_specs import JOBS_OLDEST_QUEUED_SECONDS as JOBS_OLDEST_QUEUED_SECONDS_SPEC
 from core.observability.metric_specs import JOBS_QUEUED as JOBS_QUEUED_SPEC
+from core.observability.metric_specs import ORPHAN_SWEEP_CHUNKS as ORPHAN_SWEEP_CHUNKS_SPEC
+from core.observability.metric_specs import ORPHAN_SWEEP_DELETED_CHUNKS_TOTAL as ORPHAN_SWEEP_DELETED_CHUNKS_TOTAL_SPEC
+from core.observability.metric_specs import ORPHAN_SWEEP_DURATION_SECONDS as ORPHAN_SWEEP_DURATION_SECONDS_SPEC
+from core.observability.metric_specs import ORPHAN_SWEEP_FAILED_PARTITIONS as ORPHAN_SWEEP_FAILED_PARTITIONS_SPEC
+from core.observability.metric_specs import ORPHAN_SWEEP_LAST_ROUND_TIMESTAMP as ORPHAN_SWEEP_LAST_ROUND_TIMESTAMP_SPEC
+from core.observability.metric_specs import ORPHAN_SWEEP_UNVERIFIED_FILES as ORPHAN_SWEEP_UNVERIFIED_FILES_SPEC
 from core.ports.job_repo import QueueLaneStats
 from prometheus_client import (
     REGISTRY,
@@ -175,6 +182,67 @@ def clear_queue_lane_stats() -> None:
     """
     JOBS_QUEUED.clear()
     JOBS_OLDEST_QUEUED_SECONDS.clear()
+
+
+# -- Orphan sweep -----------------------------------------------------------
+# One API process runs the sweep, so only that one has the gauges; they are
+# labelled by mode, which also keeps them absent everywhere else.
+
+
+ORPHAN_SWEEP_CHUNKS = Gauge(
+    ORPHAN_SWEEP_CHUNKS_SPEC.name, ORPHAN_SWEEP_CHUNKS_SPEC.description, list(ORPHAN_SWEEP_CHUNKS_SPEC.labels)
+)
+ORPHAN_SWEEP_UNVERIFIED_FILES = Gauge(
+    ORPHAN_SWEEP_UNVERIFIED_FILES_SPEC.name,
+    ORPHAN_SWEEP_UNVERIFIED_FILES_SPEC.description,
+    list(ORPHAN_SWEEP_UNVERIFIED_FILES_SPEC.labels),
+)
+ORPHAN_SWEEP_FAILED_PARTITIONS = Gauge(
+    ORPHAN_SWEEP_FAILED_PARTITIONS_SPEC.name,
+    ORPHAN_SWEEP_FAILED_PARTITIONS_SPEC.description,
+    list(ORPHAN_SWEEP_FAILED_PARTITIONS_SPEC.labels),
+)
+ORPHAN_SWEEP_DURATION_SECONDS = Gauge(
+    ORPHAN_SWEEP_DURATION_SECONDS_SPEC.name,
+    ORPHAN_SWEEP_DURATION_SECONDS_SPEC.description,
+    list(ORPHAN_SWEEP_DURATION_SECONDS_SPEC.labels),
+)
+ORPHAN_SWEEP_LAST_ROUND_TIMESTAMP = Gauge(
+    ORPHAN_SWEEP_LAST_ROUND_TIMESTAMP_SPEC.name,
+    ORPHAN_SWEEP_LAST_ROUND_TIMESTAMP_SPEC.description,
+    list(ORPHAN_SWEEP_LAST_ROUND_TIMESTAMP_SPEC.labels),
+)
+ORPHAN_SWEEP_DELETED_CHUNKS_TOTAL = Counter(
+    ORPHAN_SWEEP_DELETED_CHUNKS_TOTAL_SPEC.name, ORPHAN_SWEEP_DELETED_CHUNKS_TOTAL_SPEC.description
+)
+
+
+def set_orphan_sweep_stats(totals: Mapping[str, int], *, delete: bool, duration_seconds: float) -> None:
+    """Publish a finished round's counts (``OrphanSweeper.run_once``)."""
+    mode = "delete" if delete else "report"
+    for classification in ORPHAN_SWEEP_CLASSIFICATION_VALUES:
+        ORPHAN_SWEEP_CHUNKS.labels(mode=mode, classification=classification).set(totals[f"{classification}_chunks"])
+    ORPHAN_SWEEP_UNVERIFIED_FILES.labels(mode=mode).set(totals["unverified_files"])
+    ORPHAN_SWEEP_FAILED_PARTITIONS.labels(mode=mode).set(totals["failed_partitions"])
+    ORPHAN_SWEEP_DURATION_SECONDS.labels(mode=mode).set(duration_seconds)
+    ORPHAN_SWEEP_LAST_ROUND_TIMESTAMP.labels(mode=mode).set(time.time())
+
+
+def record_orphan_sweep_deleted_chunks(count: int) -> None:
+    """Count chunks as they are removed, so a round that then fails still counts them."""
+    ORPHAN_SWEEP_DELETED_CHUNKS_TOTAL.inc(count)
+
+
+def clear_orphan_sweep_stats() -> None:
+    """Withdraw the gauges when this process stops running the sweep."""
+    for gauge in (
+        ORPHAN_SWEEP_CHUNKS,
+        ORPHAN_SWEEP_UNVERIFIED_FILES,
+        ORPHAN_SWEEP_FAILED_PARTITIONS,
+        ORPHAN_SWEEP_DURATION_SECONDS,
+        ORPHAN_SWEEP_LAST_ROUND_TIMESTAMP,
+    ):
+        gauge.clear()
 
 
 def get_metrics() -> bytes:

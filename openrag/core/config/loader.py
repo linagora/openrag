@@ -135,6 +135,8 @@ _ENV_OVERRIDES: list[tuple[str, str, type]] = [
     ("SAVE_MARKDOWN", "loader.save_markdown", bool),
     ("SAVE_UPLOADED_FILES", "loader.save_uploaded_files", bool),
     ("CONTENT_DEDUPLICATION_ENABLED", "loader.content_deduplication_enabled", bool),
+    ("ORPHAN_SWEEP", "loader.orphan_sweep", str),
+    ("ORPHAN_SWEEP_INTERVAL_SECONDS", "loader.orphan_sweep_interval_seconds", float),
     ("FILE_FENCES", "loader.file_fences", str),
     ("INDEXING_BACKEND", "loader.indexing_backend", str),
     ("CSV_BATCH_SIZE", "loader.csv_batch_size", int),

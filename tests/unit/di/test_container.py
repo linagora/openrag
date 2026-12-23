@@ -366,6 +366,56 @@ class TestCatalogStoreWiring:
 
         assert c._superseded_upload_cleanup is None
 
+    def _orphan_sweep_container(self, mode: str, *, file_fences: str = "postgres") -> ServiceContainer:
+        c = self._seeding_container([], [], file_fences=file_fences)
+        loader = c._settings.loader.model_copy(update={"orphan_sweep": mode, "orphan_sweep_interval_seconds": 7200.0})
+        c._settings = c._settings.model_copy(update={"loader": loader})
+        store = c._catalog_store
+        store.document_repo = store.partition_repo = SimpleNamespace()
+        store.leader_lock = lambda name: SimpleNamespace(name=name)
+        return c
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("mode", "deletes"), [("report", False), ("delete", True)])
+    async def test_the_orphan_sweep_runs_as_configured_until_shutdown(self, mode, deletes, monkeypatch):
+        from services.workers.orphan_sweep_schedule import OrphanSweepSchedule
+
+        built: list = []
+
+        async def run_forever(schedule):
+            built.append(schedule)
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(OrphanSweepSchedule, "run_forever", run_forever)
+        c = self._orphan_sweep_container(mode)
+
+        await c.initialize(seed_users=True)
+        await c.initialize(seed_users=True)
+        await asyncio.sleep(0)
+        task = c._orphan_sweep_task
+        c._embedder_swap_service = None
+        c._catalog_store = None
+        await asyncio.wait_for(c.shutdown(), timeout=5)
+
+        (schedule,) = built
+        assert schedule._sweeper.deletes is deletes
+        assert schedule._sweeper._collection == c._settings.vectordb.collection_name
+        assert schedule._interval_seconds == 7200.0
+        assert schedule._lock.name == "orphan-sweep"
+        assert task.cancelled() and c._orphan_sweep_task is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("mode", "seed_users"), [("disabled", True), ("report", False)])
+    async def test_the_orphan_sweep_runs_only_when_on_and_in_the_api(self, mode, seed_users):
+        c = self._orphan_sweep_container(mode)
+
+        await c.initialize(seed_users=seed_users)
+
+        assert c._orphan_sweep_task is None
+        c._embedder_swap_service = None
+        c._catalog_store = None
+        await c.shutdown()
+
     @pytest.mark.asyncio
     async def test_a_second_initialize_keeps_the_running_sweep(self):
         calls: list = []

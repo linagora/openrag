@@ -34,6 +34,7 @@ from services.persistence.entity_repo import PgEntityRepository
 from services.persistence.file_fence_repo import PgFileFenceRepository
 from services.persistence.idempotency_repo import PgIdempotencyRepository
 from services.persistence.job_repo import PgJobRepository
+from services.persistence.leader_lock import PgLeaderLock
 from services.persistence.model_endpoint_repo import PgModelEndpointRepository
 from services.persistence.oidc_session_repo import PgOIDCSessionRepository
 from services.persistence.partition_membership_repo import PgPartitionMembershipRepository
@@ -55,6 +56,7 @@ if TYPE_CHECKING:
     from core.ports.file_fence_repo import FileFenceRepository
     from core.ports.idempotency_repo import IdempotencyRepository
     from core.ports.job_repo import JobRepository
+    from core.ports.leader_lock import LeaderLock
     from core.ports.model_endpoint_repo import ModelEndpointRepository
     from core.ports.oidc_session_repo import OIDCSessionRepository
     from core.ports.partition_membership_repo import PartitionMembershipRepository
@@ -148,6 +150,9 @@ class PostgresStore(CatalogStore):
     async def check_health(self) -> None:
         async with self.pool.acquire(timeout=2.0) as conn:
             await conn.fetchval("SELECT 1", timeout=2.0)
+
+    def leader_lock(self, name: str) -> LeaderLock:
+        return PgLeaderLock(self._conn.connect, name)
 
     # ------------------------------------------------------------------
     # Connection access (escape hatch for Phase 8 orchestrators)
