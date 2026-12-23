@@ -256,3 +256,39 @@ async def test_an_attachment_is_parsed_with_the_emails_image_hint(extract_images
     )
 
     assert seen == [extract_images]
+
+
+def _eml_with_a_pdf() -> bytes:
+    msg = email.message.EmailMessage()
+    msg["Subject"] = "Report"
+    msg.set_content("see attached")
+    msg.add_attachment(b"%PDF-1.4\n%%EOF\n", maintype="application", subtype="pdf", filename="report.pdf")
+    return msg.as_bytes()
+
+
+@pytest.mark.asyncio
+async def test_an_attachment_whose_parser_is_down_fails_the_email_retryable() -> None:
+    """Completed without it, the email would keep no trace of the attachment, and no retry would bring it back."""
+    from core.utils.exceptions import ServiceUnavailableError
+
+    class DownParser:
+        async def parse(self, document: Document):
+            raise ServiceUnavailableError("the PDF engine is closed")
+
+    with pytest.raises(ServiceUnavailableError):
+        await EmlParser(attachment_parsers={"pdf": DownParser()}).parse(
+            Document(filename="mail.eml", content_type=DocumentType.EML, raw_bytes=_eml_with_a_pdf())
+        )
+
+
+@pytest.mark.asyncio
+async def test_an_attachment_that_fails_to_parse_is_skipped_and_the_email_parses() -> None:
+    class BrokenParser:
+        async def parse(self, document: Document):
+            raise ValueError("not a PDF after all")
+
+    processed = await EmlParser(attachment_parsers={"pdf": BrokenParser()}).parse(
+        Document(filename="mail.eml", content_type=DocumentType.EML, raw_bytes=_eml_with_a_pdf())
+    )
+
+    assert "see attached" in processed.text_blocks[0].text

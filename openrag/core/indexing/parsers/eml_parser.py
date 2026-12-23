@@ -38,6 +38,7 @@ from email import policy
 from email.utils import parsedate_to_datetime
 
 from ...models.document import Document, DocumentType, ImageBlock, ProcessedDocument, TextBlock
+from ...utils.exceptions import ServiceUnavailableError
 from ..validators import CONTENT_SNIFF_BYTES, validate_content_matches_extension, validate_ooxml_package
 from .document_parser import DocumentParser
 from .html_parser import HtmlParser
@@ -293,6 +294,11 @@ class EmlParser(DocumentParser):
                     images = list(processed.images)
                 inline = f"Content:\n{content}\n" if content else ""
                 return inline, images
+            except ServiceUnavailableError:
+                # Not the attachment failing: what parses it is down (or its
+                # engine closed). The email fails, retryable, instead of
+                # completing without it.
+                raise
             except Exception as exc:
                 logger.warning("Attachment parser failed for %s: %s", attachment["filename"], exc)
 
