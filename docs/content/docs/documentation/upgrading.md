@@ -744,6 +744,18 @@ This keeps the previous release from misreading this release's sessions, but its
 own problem comes back: when the API and PostgreSQL are in different time zones,
 logins can fail, or a session can stay valid after its expiry.
 
+## OpenRAG UNRELEASED: rolling back with the GPU queue worker
+
+Compose has a second queue worker, `indexing-worker-gpu` (profile `queue-gpu`),
+for the `gpu-marker` and `gpu-docling` lanes. Going back to a release without it,
+stop and remove both queue workers from this release's checkout before the
+previous release starts:
+`$DC --profile queue --profile queue-gpu stop indexing-worker-cpu indexing-worker-gpu`,
+then `$DC --profile queue --profile queue-gpu rm -sf indexing-worker-cpu indexing-worker-gpu`.
+The previous release's compose file has no such service: a worker left running
+keeps writing to the database under it, and a stopped one stays behind as an
+orphan.
+
 ## OpenRAG UNRELEASED: LLM concurrency with `INDEXING_BACKEND=queue`
 
 This concerns you only if you move a deployment from `INDEXING_BACKEND=ray` to
