@@ -95,8 +95,14 @@ def embedder_url():
 
 @pytest.fixture
 def ray_calls(monkeypatch) -> list[str]:
-    """Every attempt to start Ray or to reach an actor; each one raises."""
+    """Every attempt to start Ray, or to ask it for an actor, its resources or its store; each one raises.
+
+    ``ray.init`` also catches what starts Ray by itself (``.remote()``, ``ray.get``). The others fail
+    without calling it, so a caller that swallows the error would go unseen.
+    """
     import ray
+    import ray.experimental.internal_kv as ray_kv
+    import ray.util.state as ray_state
 
     calls: list[str] = []
 
@@ -107,10 +113,15 @@ def ray_calls(monkeypatch) -> list[str]:
 
         return call
 
-    # Already started, Ray would answer calls that go through neither of the two below.
+    # Already started, Ray would answer calls that go through none of those below.
     assert not ray.is_initialized()
-    monkeypatch.setattr(ray, "init", refuse("ray.init"))
-    monkeypatch.setattr(ray, "get_actor", refuse("ray.get_actor"))
+    for module, names in (
+        (ray, ("init", "get_actor", "cluster_resources", "available_resources", "nodes")),
+        (ray_state, ("list_actors",)),
+        (ray_kv, ("_internal_kv_get", "_internal_kv_put", "_internal_kv_del", "_internal_kv_list")),
+    ):
+        for name in names:
+            monkeypatch.setattr(module, name, refuse(f"{module.__name__}.{name}"))
     return calls
 
 
