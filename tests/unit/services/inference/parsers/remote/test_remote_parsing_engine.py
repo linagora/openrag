@@ -678,6 +678,34 @@ async def test_a_downloaded_image_served_empty_is_invalid():
         await parse(engine(ScriptedProvider(), Clock(), images=Images(data=b"")), FakeJob())
 
 
+async def test_one_image_failing_stops_the_other_downloads():
+    started: list[str] = []
+    stopped: list[str] = []
+
+    async def fetch(url, *, max_bytes):
+        started.append(url)
+        if len(started) == 8:
+            return b"", "image/png"
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.append(url)
+
+    refs = [f"![](img-{n})" for n in range(12)]
+    output = RemoteOutput(
+        pages=[RemotePage(1, " ".join(refs))],
+        images=[RemoteImage(ref=ref, url=f"http://gateway.internal/{n}.png") for n, ref in enumerate(refs)],
+    )
+
+    with pytest.raises(RemoteInvalidResultError, match="served empty"):
+        await parse(engine(ScriptedProvider(output=output), Clock(), images=fetch), FakeJob())
+
+    # Every other download is over by the time the parse fails, the one that took the freed slot
+    # included, and those still waiting for a slot never start.
+    assert sorted(stopped) == sorted(url for url in started if url != started[7])
+    assert len(started) <= 9
+
+
 async def test_a_result_over_the_size_cap_is_invalid():
     provider = ScriptedProvider()
     provider.fetch_result = lambda remote_id, *, max_bytes: _raw(size=max_bytes + 1)  # type: ignore[method-assign]

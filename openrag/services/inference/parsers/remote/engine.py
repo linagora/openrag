@@ -475,7 +475,15 @@ class RemoteParsingEngine:
             mime_type = served_type if served_type and served_type.startswith("image/") else image.mime_type
             return self._image_block(image, data, mime_type)
 
-        return list(await asyncio.gather(*(one(image) for image in images)))
+        downloads = [asyncio.create_task(one(image)) for image in images]
+        try:
+            return list(await asyncio.gather(*downloads))
+        except BaseException:
+            # The parse has failed: the other downloads would run on for nothing.
+            for download in downloads:
+                download.cancel()
+            await asyncio.gather(*downloads, return_exceptions=True)
+            raise
 
     @staticmethod
     def _image_block(image: RemoteImage, data: bytes, mime_type: str) -> ImageBlock:

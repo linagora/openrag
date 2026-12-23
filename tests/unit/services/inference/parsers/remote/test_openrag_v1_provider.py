@@ -405,6 +405,16 @@ async def test_a_gzip_result_is_read_and_one_that_inflates_past_the_cap_is_refus
     assert peak < 4 << 20
 
 
+async def test_a_gzip_result_longer_than_the_cap_only_while_compressed_is_read():
+    body = json.dumps(result()).encode()
+    packed = gzip.compress(body, compresslevel=0)
+    assert len(packed) > len(body)
+    headers = GZIP | {"Content-Length": str(len(packed))}
+    _, handle = recorder(httpx.Response(200, stream=Streamed(packed), headers=headers))
+
+    assert (await provider(handle).fetch_result("gw-1", max_bytes=len(body))).data == result()
+
+
 WHOLE = gzip.compress(json.dumps(result()).encode())
 
 

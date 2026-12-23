@@ -33,12 +33,13 @@ async def read_capped(response: httpx.Response, max_bytes: int, what: str) -> by
     can hold megabytes. The body must be one whole gzip member: zlib would hold
     whatever follows it, uncounted, and leave a second member out unseen.
     """
-    declared = response.headers.get("content-length")
-    if declared is not None and declared.isdigit() and int(declared) > max_bytes:
-        raise RemoteInvalidResultError(f"{what} is {declared} bytes, over {max_bytes}.")
     encoding = response.headers.get("content-encoding", "").strip().lower()
     if encoding in ("", "identity"):
         inflater = None
+        # Only here: a gzip body's length is the compressed one, which can pass the decoded one.
+        declared = response.headers.get("content-length")
+        if declared is not None and declared.isdigit() and int(declared) > max_bytes:
+            raise RemoteInvalidResultError(f"{what} is {declared} bytes, over {max_bytes}.")
     elif encoding in ("gzip", "x-gzip"):
         inflater = zlib.decompressobj(16 + zlib.MAX_WBITS)
     else:
