@@ -352,7 +352,8 @@ instead (see
 written by another replace of the same file still running: a second replace reads the
 metadata as it was before the first one's write, and puts back a value the first one changed
 unless it sends that key itself. With `FILE_FENCES=postgres` the second replace is refused
-with `409 DOCUMENT_INDEXING_IN_PROGRESS` instead.
+with `409 DOCUMENT_INDEXING_IN_PROGRESS` instead, except with `INDEXING_BACKEND=queue`, which
+accepts it.
 
 **Parameters:** Same as POST endpoint
 **Request Body:** Same as POST endpoint
@@ -364,8 +365,8 @@ with `409 DOCUMENT_INDEXING_IN_PROGRESS` instead.
   - `DOCUMENT_CONTENT_EXISTS`: content deduplication finds the same bytes held by
     another file, or by a task still indexing this one (`extra.existing_file_id`).
     A replace is not refused for a task already indexing the file, so it never
-    returns `DOCUMENT_INDEXING_IN_PROGRESS`, except with `FILE_FENCES=postgres`:
-    see [Concurrent operations on one file](#concurrent-operations-on-one-file).
+    returns `DOCUMENT_INDEXING_IN_PROGRESS`, except with `FILE_FENCES=postgres`
+    on the Ray backend: see [Concurrent operations on one file](#concurrent-operations-on-one-file).
   - `DOCUMENT_CONTENT_CLAIM_LOST`: the content reservation taken for this upload
     expired before indexing started. Nothing was queued; retry the request.
   - `DOCUMENT_DELETE_IN_PROGRESS`: this `file_id` is being deleted. The content
@@ -441,6 +442,11 @@ Another one arriving meanwhile is answered:
 | Metadata update (`PATCH`) | `409 DOCUMENT_INDEXING_IN_PROGRESS` | `409 DOCUMENT_DELETE_IN_PROGRESS` | `409 DOCUMENT_METADATA_UPDATE_IN_PROGRESS` |
 | Copy, of this file | `409 DOCUMENT_INDEXING_IN_PROGRESS` | `409 DOCUMENT_DELETE_IN_PROGRESS` | `409 DOCUMENT_METADATA_UPDATE_IN_PROGRESS` |
 | Copy, into this `file_id` | `409 DOCUMENT_INDEXING_IN_PROGRESS` | `409 DOCUMENT_DELETE_IN_PROGRESS` | `409 DOCUMENT_METADATA_UPDATE_IN_PROGRESS` |
+
+Since UNRELEASED, with `INDEXING_BACKEND=queue`, a replace arriving while the file is indexed is
+accepted instead, and the last one sent is the version kept. It cancels the file's indexing tasks
+that no worker has started, which then send no callback, and waits for the one that is running. An
+upload (`POST`) is still refused.
 
 The code is the `[CODE]` prefix of `detail`. `DOCUMENT_INDEXING_IN_PROGRESS` carries
 `extra.existing_task_id` when an indexing task holds the file; a copy into it has no task to point
