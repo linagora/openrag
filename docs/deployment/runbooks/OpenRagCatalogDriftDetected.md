@@ -33,7 +33,8 @@ The dashboard's "Older version" series is an hourly `increase()`, so it holds dr
 cleaned up fine too, and replaces less than an hour apart can keep it positive: a positive value is not
 proof of a failed cleanup. Confirm with reconciliation (see "Older versions" under Actions) before
 touching anything. Only chunks an indexing task wrote carry the stamp, so older chunks are never
-counted there.
+counted there. Direct reads count there too, not only searches: a file's chunk list, one chunk by id, a
+partition export, the MCP chunk tools and an embedder swap.
 
 Retrieval still answers, so nothing looks broken from outside — it is quietly returning
 fewer results than it should, and the dropped ones may have been the best matches.

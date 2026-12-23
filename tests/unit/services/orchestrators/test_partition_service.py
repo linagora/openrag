@@ -17,6 +17,7 @@ from core.utils.exceptions import (
     UserNotFoundError,
     ValidationError,
 )
+from prometheus_client import REGISTRY
 from services.orchestrators.partition_service import PartitionService
 
 
@@ -309,7 +310,17 @@ class FakeVectorStore:
     async def query_chunks_by_filter(self, collection, filters, output_fields=None):
         self.last_chunk_filters = dict(filters)
         self.last_output_fields = output_fields
-        return [row for row in self._rows if all(row.get(key) == value for key, value in filters.items())]
+
+        def matches(row: dict) -> bool:
+            return all(row.get(k) in v if isinstance(v, list) else row.get(k) == v for k, v in filters.items())
+
+        # Only the fields asked for, as Milvus answers: a field a caller needs and doesn't ask for is missing.
+        every_field = not output_fields or "*" in output_fields
+        return [
+            {key: value for key, value in row.items() if every_field or key in output_fields}
+            for row in self._rows
+            if matches(row)
+        ]
 
 
 class FakeTopicTagRepo:
@@ -1659,6 +1670,49 @@ async def test_list_all_chunks_limit_counts_only_the_committed_version():
     out = await svc.list_all_chunks("p", include_embedding=False, file_id="f", limit=2)
 
     assert [c["metadata"]["_id"] for c in out] == ["f-4", "f-5"]
+
+
+def _replaced_during_the_first_read(vstore: FakeVectorStore, rows_after: list[dict]) -> list[dict]:
+    """Make ``vstore`` hold ``rows_after`` once its first chunk read is answered; return the filters asked."""
+    asked: list[dict] = []
+    query = vstore.query_chunks_by_filter
+
+    async def read(collection, filters, output_fields=None):
+        asked.append(dict(filters))
+        rows = await query(collection, filters, output_fields)
+        vstore._rows = rows_after
+        return rows
+
+    vstore.query_chunks_by_filter = read
+    return asked
+
+
+async def test_list_all_chunks_reads_again_a_file_replaced_while_the_partition_was_read():
+    """Its old chunks are stale by the time the catalog answers: without the second read the export omits it."""
+    untouched = _version_rows("a", stale=1, current=1)
+    vstore = FakeVectorStore(rows=untouched + _version_rows("b", stale=2, current=0))
+    asked = _replaced_during_the_first_read(vstore, untouched + _version_rows("b", stale=0, current=3))
+    repo = FakeDocumentRepo(indexed={("p", "a"): _COMMITTED, ("p", "b"): _COMMITTED})
+    svc = _svc(prepo=FakePartitionRepo({"p"}), drepo=repo, vstore=vstore)
+
+    out = await svc.list_all_chunks("p", include_embedding=False)
+
+    assert [c["metadata"]["_id"] for c in out] == ["a-1", "b-0", "b-1", "b-2"]
+    # File a kept a chunk, so only b is read again.
+    assert asked == [{"partition": "p"}, {"partition": "p", "file_id": ["b"]}]
+
+
+async def test_list_all_chunks_reads_a_file_with_only_older_chunks_twice_and_no_more():
+    vstore = FakeVectorStore(rows=_version_rows("f", stale=2, current=0))
+    asked = _replaced_during_the_first_read(vstore, vstore._rows)
+    svc = _svc(prepo=FakePartitionRepo({"p"}), drepo=FakeDocumentRepo(indexed={("p", "f"): _COMMITTED}), vstore=vstore)
+    metric = "openrag_retrieval_stale_chunks_dropped_total"
+    before = REGISTRY.get_sample_value(metric)
+
+    assert await svc.list_all_chunks("p", include_embedding=False) == []
+
+    assert len(asked) == 2
+    assert REGISTRY.get_sample_value(metric) - before == 2, "the two chunks are counted once, not once per read"
 
 
 async def test_drop_stale_chunk_rows_is_what_the_mcp_tools_use():

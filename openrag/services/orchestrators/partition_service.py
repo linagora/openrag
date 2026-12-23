@@ -1084,13 +1084,19 @@ class PartitionService:
         filters: dict[str, Any] = {"partition": partition}
         if file_id is not None:
             filters["file_id"] = file_id
-        rows = await self._vector_store.query_chunks_by_filter(
-            self._collection,
-            filters,
-            output_fields=["*"],
+
+        async def read(filters: dict[str, Any]) -> list[dict[str, Any]]:
+            return await self._vector_store.query_chunks_by_filter(self._collection, filters, output_fields=["*"])
+
+        # Only the committed version of each file, before the limit so it counts what is shown. A
+        # file replaced while the partition was being read is read again, or it would be missing.
+        rows = await drop_stale_rows(
+            self._document_repo,
+            await read(filters),
+            partition=partition,
+            file_id=file_id,
+            reread=lambda file_ids: read({"partition": partition, "file_id": file_ids}),
         )
-        # Only the committed version of each file, before the limit so it counts what is shown.
-        rows = await drop_stale_rows(self._document_repo, rows, partition=partition, file_id=file_id)
         if limit is not None and len(rows) > limit:
             rows = rows[:limit]
 
