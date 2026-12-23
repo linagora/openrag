@@ -48,10 +48,16 @@ named; check them, since the job completes even if that fails. It does not write
 topic tags or remove what a replaced version left (its chunks and original). Deleting
 the file also ends the job, as `CANCELLED`, and removes the file.
 
-**Response:** `{"failed": <count>, "remaining": <count>}`, `remaining` being the jobs
-still waiting in a lane. Refused with 409 while the backend is `queue`, and when the API
-has no valid `INDEXING_SECRETS_KEY`: set the one the queue ran with, or the callbacks
-cannot carry their token.
+The uploads of the failed jobs are deleted by an API that runs with
+`FILE_FENCES=postgres`; with `ray` they stay in storage until one does.
+
+**Response:** `{"failed": <count>, "remaining": <count>, "complete": <bool>}`, `remaining`
+being the jobs still waiting in a lane. `complete` is `false` when the queue's sweeper kept
+its lock for the whole wait, so some jobs were not looked at: call the route again.
+Refused with 409 while the backend is `queue`, and when the API has no valid
+`INDEXING_SECRETS_KEY`. Set the one the queue ran with before calling: another valid key
+is not detected, and the callbacks then go out without their `Authorization` header, for
+good, since a failed job is not selected again.
 """,
 )
 async def fail_unserved_queue_jobs(
@@ -66,7 +72,7 @@ async def fail_unserved_queue_jobs(
             status_code=409,
         )
     outcome = await service.fail_unserved_queue_jobs()
-    return {"failed": outcome.failed, "remaining": outcome.remaining}
+    return {"failed": outcome.failed, "remaining": outcome.remaining, "complete": outcome.complete}
 
 
 @router.get(

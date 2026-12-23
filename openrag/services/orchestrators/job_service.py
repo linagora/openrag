@@ -49,10 +49,15 @@ logger = get_logger()
 
 @dataclass(frozen=True)
 class UnservedJobsOutcome:
-    """``failed`` ended now; ``remaining`` still wait in a lane (busy, already committed, or the sweeper's lock never freed)."""
+    """``failed`` ended now; ``remaining`` still wait in a lane (busy, already committed, or not looked at).
+
+    ``complete`` is false when the sweeper's lock never freed, so some jobs
+    were not looked at: a zero in ``failed`` then says nothing about them.
+    """
 
     failed: int
     remaining: int
+    complete: bool = True
 
 
 _UNSERVED_QUEUE_JOB_ERROR = (
@@ -116,6 +121,8 @@ class JobService:
         Refused without a valid ``INDEXING_SECRETS_KEY``, before any job is
         failed: the callbacks' tokens couldn't be read, and a job once failed is
         not selected again. Whoever ran the queue has the key, its workers need it.
+        A valid key that isn't the queue's is not detected: those callbacks go
+        out without their token, as after a key rotation.
         """
         if self._job_repo is None:
             return UnservedJobsOutcome(failed=0, remaining=0)
@@ -133,11 +140,13 @@ class JobService:
         total = 0
         after: str | None = None
         busy = 0
+        complete = True
         while True:
             result = await asyncio.shield(self._detach(self._fail_unserved_page(batch_size, after)))
             if not result.lock_acquired:
                 busy += 1
                 if busy > _UNSERVED_LOCK_RETRIES:
+                    complete = False
                     break
                 await asyncio.sleep(_UNSERVED_LOCK_RETRY_SECONDS)
                 continue
@@ -146,7 +155,9 @@ class JobService:
             if result.examined < batch_size:
                 break
             after = result.last_id
-        return UnservedJobsOutcome(failed=total, remaining=await self._job_repo.count_unserved_queue_jobs())
+        return UnservedJobsOutcome(
+            failed=total, remaining=await self._job_repo.count_unserved_queue_jobs(), complete=complete
+        )
 
     async def _fail_unserved_page(self, limit: int, after: str | None) -> UnservedFailResult:
         """Fail one page and schedule its callbacks: one task, so no cancel falls between the two."""

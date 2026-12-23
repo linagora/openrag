@@ -2374,7 +2374,7 @@ async def test_it_pages_past_skipped_jobs_instead_of_stopping_at_a_short_answer(
     await service.drain()
 
     assert repo.afters == [None, "c"]  # the second page examined 2 < 3: the end
-    assert (outcome.failed, outcome.remaining) == (3, 1)
+    assert (outcome.failed, outcome.remaining, outcome.complete) == (3, 1, True)
     assert sent_callbacks == ["a", "d", "e"]
 
 
@@ -2419,4 +2419,4 @@ async def test_a_lock_that_never_frees_reports_what_remains_instead_of_zero_fail
 
     outcome = await JobService(None, job_repo=repo).fail_unserved_queue_jobs()
 
-    assert (outcome.failed, outcome.remaining) == (0, 7)
+    assert (outcome.failed, outcome.remaining, outcome.complete) == (0, 7, False)
