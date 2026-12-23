@@ -94,7 +94,9 @@ with jobs queued:
   than 50 queued jobs and 25 minutes of growth.
 
 No alert covers this yet. Until one does, watch `openrag_jobs_oldest_queued_seconds` on a queue
-deployment: the API exports it, so it keeps rising with no worker running.
+deployment: the API exports it, so it keeps rising with no worker running. It counts only jobs a
+worker could claim now, so `0` does not mean an empty queue: jobs waiting out a retry delay leave it
+at `0`. Check `openrag_jobs_queued` too, which counts every queued job.
 
 Wherever a Ray-side series *is* scraped from more than one process, it is summed across
 them, which is correct for counters. Scraping a Ray Serve API through its proxy would not
