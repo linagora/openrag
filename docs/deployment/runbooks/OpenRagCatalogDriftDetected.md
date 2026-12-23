@@ -22,22 +22,24 @@ Retrieval is returning chunks from the vector store for files the **catalog does
 about**, and dropping them. The two stores disagree: Milvus still holds vectors for a
 file Postgres no longer lists. This alert reads `openrag_retrieval_orphan_chunks_dropped_total`.
 
-A second counter, `openrag_retrieval_stale_chunks_dropped_total`, counts chunks of an **older
+A second counter, `openrag_retrieval_stale_chunks_dropped_total`, counts chunks of a **different
 version** of a file the catalog does know. It is not in this alert: a replace that succeeds still
 drops chunks of both versions for a moment (the new version's chunks until its catalog commit,
 since the catalog doesn't carry their stamp yet; the old version's from that commit until its
-cleanup deletes them), and an hour-long `increase()` would keep a critical alert up after every
-replace. A replace commits its catalog write first and deletes the replaced chunks after,
-best-effort; when that delete fails, both versions stay in Milvus and search hides the older one.
+cleanup deletes them, when an indexing task marked them), and an hour-long `increase()` would keep
+a critical alert up after every replace. A replace commits its catalog write first and deletes the replaced chunks after,
+best-effort; when that delete fails, both versions stay in Milvus and search hides the older one if an indexing task marked it.
 The dashboard's "Older version" series is an hourly `increase()`, so it holds drops from replaces that
 cleaned up fine too, and replaces less than an hour apart can keep it positive: a positive value is not
 proof of a failed cleanup. Confirm with reconciliation (see "Older versions" under Actions) before
 touching anything. Only chunks an indexing task wrote carry the stamp, so older chunks are never
-counted there. Direct reads count there too, not only searches: a file's chunk list, one chunk by id, a
-partition export, the MCP chunk tools and an embedder swap.
+counted there.
 
 Retrieval still answers, so nothing looks broken from outside — it is quietly returning
 fewer results than it should, and the dropped ones may have been the best matches.
+
+The older-version counter also covers direct reads, not only searches: a file's chunk list, one chunk
+by id, a partition export, the MCP chunk tools and an embedder swap.
 
 ## Read the threshold correctly
 
@@ -80,7 +82,7 @@ problem and gives you a foothold, but it is not an inventory — do not try to e
 the affected files from the logs. Query the two stores directly once you know which
 partition is involved.
 
-A drop of an older version logs its own line, "Dropped chunks of an older version of a
+A drop of a different version logs its own line, "Dropped chunks of a different version of a
 file", with the same `dropped_chunks` and `dropped_files` and a `stale_files_sample` of
 `{partition, file_id}` pairs, under the same once-per-minute limit. It does not fire this alert.
 
@@ -104,10 +106,40 @@ reconcile rather than chasing individual files.
 
 When the stale series is positive and you want to know whether chunks remain: run
 `scripts/reconcile_catalog.py` (documented in `catalog_reconciliation.md`) for the partition. It reports
-older versions as `indexing_timestamp_mismatch`; if it reports none, the drops were transient and there
-is nothing to do. That finding is diagnostic: `--repair` removes only aged orphans, so nothing deletes
-reported chunks for you. Search already hides them, so they cost storage, not wrong answers. Delete the
-reported chunks of the older version by hand, only once reconciliation has confirmed they remain.
+older versions as `indexing_timestamp_mismatch`. No mismatch is not enough to call the drops transient:
+a file none of whose chunks carry its catalog time is reported as `unverified_catalog_timestamp`
+instead, and search may be hiding all of it. The scan also skips chunks younger than the grace period,
+and every chunk of a file whose catalog time is younger than that, such as one just replaced.
+Check the unverified findings and run the scan again once the grace period has passed before
+concluding there is nothing to do. Check the `unknown_chunk_age` findings too: those chunks have no
+readable indexing time, so search doesn't hide them and the stale series doesn't count them, but they can
+be left from an older version. If their file is in the catalog, step 5 below replaces them.
+The findings are diagnostic: `--repair` removes only aged orphans, so nothing deletes reported chunks
+for you. Search hides only the chunks an indexing task marked (`_openrag_indexing_task_id`); an
+unmarked chunk, from an older file, may be reported while search still serves it.
+
+To delete reported chunks by hand, keep writers out of the partition from before the scan until after
+the delete. A marker and an older time don't prove a replace has finished: one that is running, or
+that starts after you checked, can commit after the scan and point the catalog at the chunks you are
+about to delete, which removes the file's current content.
+
+1. Pause new indexing, copy, replace, delete and metadata update operations on the partition, as for
+   `--repair`.
+2. Wait until it has no unfinished indexing jobs, and until any copy, delete or metadata update under
+   way has finished: those have no indexing job. A metadata update reads all of a file's chunks and
+   writes them back, so one still running can bring back the chunks you delete.
+3. Scan again with `--grace-seconds 0`, with writers still paused. Ignore the results of earlier scans.
+   The default would skip a file replaced within the last hour, such as by the replaces step 2 waited for,
+   and miss what their cleanup left. Zero is only safe while nothing is writing.
+4. Of the chunks that scan reports as `indexing_timestamp_mismatch`, delete only those that carry the
+   marker: query them by id in Milvus and keep those with a non-empty `_openrag_indexing_task_id`.
+5. With writers still paused, index again with a `PUT` each file with reported chunks that don't carry the
+   marker: these are the ones search may still serve. Send the file's current content: a `PUT` doesn't
+   check which version it replaces, so older bytes, or a user's replace in between, would lose the newer
+   content. A replace that succeeds deletes every chunk the file had before, marked or not.
+6. That delete is best-effort: wait for those jobs to finish, then scan again with `--grace-seconds 0` to
+   check that the chunks are gone.
+7. Resume the operations you paused.
 
 ## Expect it to keep firing while you work
 
