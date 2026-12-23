@@ -24,7 +24,8 @@ worker serves them on its own port, behind the same `METRICS_TOKEN` as the API.
 The queries on this page cover them unchanged. A queue job is counted where it
 ends: by the worker that runs it, by the sweeper for the jobs it fails or
 cancels, and by the API for a queued job a user cancels. A queued job cancelled
-by a file or partition delete is not counted yet.
+by a file or partition delete, or superseded by a replacement upload, is not
+counted yet.
 
 Indexing runs in Ray actors, which are separate processes and often separate
 nodes; a `prometheus_client` counter incremented there is written to a registry
@@ -253,18 +254,23 @@ because a worker pool scaled to zero has nothing to export them.
 
 - **`openrag_jobs_queued`** counts every `QUEUED` job of the lane, including one waiting out a retry
   delay. It reacts to a burst.
-- **`openrag_jobs_oldest_queued_seconds`** is how long the longest-waiting job that a worker could claim
-  now has been claimable. It reacts to a lane that has stopped draining, however small. A job in its
+- **`openrag_jobs_oldest_queued_seconds`** is the age, counted from its `available_at`, of the oldest
+  job a worker could claim now. It reacts to a lane that has stopped draining, however small. A job in its
   retry delay, such as one waiting for a service that is down, or with a cancel requested, is not
   waiting for a worker and does not count, so an outage does not read as a stuck lane. Neither does a
   replace queued while another job still holds its file, such as the first upload of a long PDF: no
-  worker can take it until that job ends, so scaling out would not help. A lane with
-  nothing claimable reports `0`.
+  worker can take it until that job ends, so scaling out would not help. Nor does a job whose
+  partition was deleted, which the sweeper cancels. A lane with nothing claimable reports `0`.
+- The age's clock is `available_at`, not the moment the job became claimable. A replace keeps its
+  enqueue time there, so once the job it waited behind ends, it reports its whole wait, the fenced
+  part included, until a worker claims it: expect a step up at that moment, not a slow climb. A job
+  of a partition a delete is holding is still counted, for the few seconds the delete takes.
 - Both are the same number on every API replica: aggregate with `max`, never `sum`.
 - Every lane is published, with `0` when empty, whatever the backend. Under `INDEXING_BACKEND=ray` no
   job is queued in a lane, so they stay at `0`.
 - If the `jobs` table cannot be read within two seconds, or the API booted degraded, both gauges are
-  withdrawn and the rest of `/metrics` is served. Absence means "could not be read", never "the queue
+  withdrawn. They are sampled at the same time as `openrag_ingest_tasks`, so the queue read adds no
+  wait of its own to a scrape and the rest of `/metrics` is served. Absence means "could not be read", never "the queue
   is empty". A KEDA Prometheus trigger holds its replicas on absence only if it sets
   `ignoreNullValues: "false"`, so the lane workers' scalers (#1589) set it: with the default `true`,
   an empty result counts as `0` and the lane can scale in. With `"false"` an empty
