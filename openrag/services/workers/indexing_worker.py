@@ -431,13 +431,25 @@ class QueueWorker:
 
         A start that fails closes what it started and raises: the worker
         exits with an error, having claimed nothing, and its deployment
-        restarts it. One stopped by a shutdown closes what it started too.
+        restarts it. One stopped by a shutdown, or cancelled, closes what it
+        started too.
         """
         assert self._shutdown is not None
         start = asyncio.ensure_future(self._runtime.start(self._lanes))
         stop = asyncio.ensure_future(self._shutdown.wait())
         try:
             await asyncio.wait({start, stop}, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            # Cancelled from outside (the process is going): the start stops,
+            # and what it started closes, before the cancel goes on.
+            start.cancel()
+            await asyncio.gather(start, return_exceptions=True)
+            try:
+                await self._close_engines()
+            except Exception:
+                # The cancel goes on, not this: the process is going anyway.
+                log.exception("Queue worker could not close its lanes' engines while cancelled")
+            raise
         finally:
             stop.cancel()
         if not start.done():

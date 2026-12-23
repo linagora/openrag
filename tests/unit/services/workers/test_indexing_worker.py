@@ -1984,6 +1984,60 @@ async def test_a_shutdown_while_the_lanes_start_closes_them_and_claims_nothing(m
 
 
 @pytest.mark.asyncio
+async def test_a_run_cancelled_while_the_lanes_start_stops_the_start_and_closes_them(monkeypatch) -> None:
+    worker = _queue_worker(lanes=["gpu-marker"])
+    runtime = worker._runtime
+    started: list = []
+    _quiet_heartbeat(worker, monkeypatch, started)
+    loading = asyncio.Event()
+    start_cancelled = asyncio.Event()
+
+    async def start(lanes) -> None:
+        loading.set()
+        try:
+            await asyncio.Event().wait()  # Marker's models, still loading
+        except asyncio.CancelledError:
+            start_cancelled.set()
+            raise
+
+    runtime.start = start
+    running = asyncio.create_task(worker.run())
+    await asyncio.wait_for(loading.wait(), 5)
+    running.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(running, 5)
+
+    assert start_cancelled.is_set()
+    assert runtime.lifecycle == [("close", ENGINE_CLOSE_GRACE_SECONDS)]
+    assert started == []
+
+
+@pytest.mark.asyncio
+async def test_a_close_that_fails_while_cancelled_does_not_swallow_the_cancel(monkeypatch) -> None:
+    worker = _queue_worker(lanes=["gpu-marker"])
+    runtime = worker._runtime
+    _quiet_heartbeat(worker, monkeypatch, [])
+    loading = asyncio.Event()
+
+    async def start(lanes) -> None:
+        loading.set()
+        await asyncio.Event().wait()
+
+    async def close(grace) -> None:
+        raise RuntimeError("engine already gone")
+
+    runtime.start = start
+    runtime.close = close
+    running = asyncio.create_task(worker.run())
+    await asyncio.wait_for(loading.wait(), 5)
+    running.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(running, 5)
+
+
+@pytest.mark.asyncio
 async def test_a_heartbeat_that_cannot_start_closes_the_lanes(monkeypatch) -> None:
     worker = _queue_worker(lanes=["gpu-marker"])
     runtime = worker._runtime
