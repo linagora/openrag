@@ -522,6 +522,16 @@ class QueueWorker:
         stop = asyncio.ensure_future(self._shutdown.wait())
         try:
             await asyncio.wait({claim, stop}, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            # Cancelled from outside: the claim stops too, rolled back unless
+            # it has committed. What it took by then goes straight back, as
+            # none of it started; a commit the cancel cut off before its
+            # answer leaves those leases to expire for the sweeper.
+            claim.cancel()
+            await asyncio.gather(claim, return_exceptions=True)
+            if not claim.cancelled() and claim.exception() is None:
+                await self._give_back_unstarted(claim.result())
+            raise
         finally:
             stop.cancel()
         if not claim.done():

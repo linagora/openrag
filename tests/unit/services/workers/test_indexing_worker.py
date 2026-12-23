@@ -823,6 +823,67 @@ async def test_jobs_claimed_after_a_shutdown_are_given_back_without_starting() -
 
 
 @pytest.mark.asyncio
+async def test_a_claim_that_commits_as_the_run_is_cancelled_gives_its_jobs_back() -> None:
+    """Started by nothing, in neither the claims nor the runs: left alone, they wait for their leases to expire."""
+    jobs = _Jobs()
+    jobs.claimed = [_job(1, "job-1")]
+    worker, _ = _decider(jobs)
+    worker._lane_limits = {"cpu": 1}
+    worker._shutdown = asyncio.Event()
+    claiming = asyncio.Event()
+
+    async def claim_that_commits_first(**_kwargs: Any) -> list[IndexationJob]:
+        claiming.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            pass  # committed before the cancel reached it
+        return jobs.claimed
+
+    jobs.claim_jobs = claim_that_commits_first
+    running = asyncio.create_task(worker._claim())
+    await asyncio.wait_for(claiming.wait(), 5)
+    running.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(running, 5)
+
+    assert worker._runs == {}
+    assert jobs.given_back == [{"job_id": "job-1", "attempt": 1, "owner": "me"}]
+
+
+@pytest.mark.asyncio
+async def test_a_claim_still_waiting_when_the_run_is_cancelled_is_cancelled_too() -> None:
+    jobs = _Jobs()
+    worker, _ = _decider(jobs)
+    worker._lane_limits = {"cpu": 1}
+    worker._shutdown = asyncio.Event()
+    claiming = asyncio.Event()
+    claim_cancelled = asyncio.Event()
+
+    async def claim_waiting_for_a_connection(**_kwargs: Any) -> list[IndexationJob]:
+        claiming.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            claim_cancelled.set()
+            raise
+        return []
+
+    jobs.claim_jobs = claim_waiting_for_a_connection
+    running = asyncio.create_task(worker._claim())
+    await asyncio.wait_for(claiming.wait(), 5)
+    running.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(running, 5)
+
+    assert claim_cancelled.is_set()
+    assert jobs.given_back == []
+    assert not worker._pending
+
+
+@pytest.mark.asyncio
 async def test_a_stalled_give_back_at_shutdown_does_not_hold_up_the_drain() -> None:
     jobs = _Jobs()
     jobs.claimed = [_job(1)]
