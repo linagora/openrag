@@ -90,6 +90,10 @@ async def list_tools():
 {
     "message": "<Tool output>"
 }
+
+With the queue backend (`INDEXING_BACKEND=queue`), a PDF whose loader is Marker
+or Docling, or an email with one attached, is refused: 409 with code
+`PDF_LOADER_NEEDS_RAY`.
 """,
 )
 async def execute_tool(
