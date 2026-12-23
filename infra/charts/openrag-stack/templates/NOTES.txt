@@ -70,7 +70,32 @@ them: run it before switching (docs/documentation/upgrading.md, "where uploaded 
 stored").
 {{- end }}
 
-{{- if and .Values.monitoring.bundled (not .Values.ray.enabled) (ne (include "openrag-stack.embeddedRay" .) "true") }}
+{{- $queue := eq (include "openrag-stack.queueBackend" .) "true" }}
+{{- if $queue }}
+
+Indexing
+--------
+The Postgres queue, without Ray (indexing.backend queue):
+{{- range $lane := include "openrag-stack.workerLanes" . | fromJsonArray }}
+  {{ $lane.lane }} lane: {{ (index $.Values.indexing.workers $lane.key).replicas }} pod(s) of {{ (index $.Values.indexing.workers $lane.key).concurrency }} jobs, Deployment {{ include "openrag-stack.fullname" $ }}-indexing-worker-{{ $lane.lane }}
+{{- end }}
+No worker serves the GPU lanes yet: PDFs sent to the local Marker or Docling wait.
+{{- $llm := include "openrag-stack.apiSetting" (dict "root" . "key" "LLM_SEMAPHORE" "default" "10") }}
+{{- $apiPods := include "openrag-stack.queueApiPods" . | int }}
+{{- $workerPods := include "openrag-stack.queueWorkerPods" . | int }}
+{{- range $budget := list
+  (list "LLM_SEMAPHORE" $llm $apiPods "API")
+  (list "LLM_INDEXING_CONCURRENCY" (include "openrag-stack.apiSetting" (dict "root" . "key" "LLM_INDEXING_CONCURRENCY" "default" $llm)) $workerPods "worker")
+  (list "VLM_SEMAPHORE" (include "openrag-stack.apiSetting" (dict "root" . "key" "VLM_SEMAPHORE" "default" "10")) $workerPods "worker")
+  (list "EMBEDDER_GLOBAL_CONCURRENCY" (include "openrag-stack.apiSetting" (dict "root" . "key" "EMBEDDER_GLOBAL_CONCURRENCY" "default" "")) $workerPods "worker") }}
+{{- if and (index $budget 1) (lt (int (index $budget 1)) (index $budget 2)) }}
+⚠  {{ index $budget 0 }} is {{ index $budget 1 }} for {{ index $budget 2 }} {{ index $budget 3 }} pods during a rollout: each still takes 1,
+   so the endpoint can see {{ index $budget 2 }} calls at once.
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{- if and .Values.monitoring.bundled (not $queue) (not .Values.ray.enabled) (ne (include "openrag-stack.embeddedRay" .) "true") }}
 
 ⚠  The API attaches to an external Ray cluster (RAY_ADDRESS), so the bundled
    Prometheus scrapes no Ray metrics: the ingestion alerts and the worker-side

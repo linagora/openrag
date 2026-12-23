@@ -379,6 +379,58 @@ uploadStore:
     # itself stays (helm.sh/resource-policy: keep).
     mountDataVolume: true
 
+# === What runs the indexing ===
+# ray: the Ray actors, in the openrag pod or a RayCluster (the ray section).
+# queue: jobs in Postgres, run by the worker Deployments below, without Ray.
+# The chart then renders no RayCluster and no RAY_* variable, and refuses the
+# settings that belong to Ray. The app doesn't accept queue yet: its API stops
+# at startup with INDEXING_BACKEND_UNAVAILABLE (#1602).
+# With queue, env.secrets.INDEXING_SECRETS_KEY is required, and the openrag pod
+# parses nothing, so it needs no GPU: see kubernetes.md, "Indexing without Ray".
+# Changing the backend restarts everything: see env_vars.md, INDEXING_BACKEND.
+indexing:
+  backend: ray
+  # Checked at render: every pool at full scale, one rollout pod per Deployment
+  # included, must fit the server. The chart can't read an external server's
+  # limit, nor a change to the bundled one's.
+  postgres:
+    # The server's max_connections; 100 is PostgreSQL's default.
+    maxConnections: 100
+    # Left to everything else: superuser sessions, an exporter, a migration.
+    reservedConnections: 10
+  workers:
+    # How long running jobs get to finish when a pod stops; the rest go back to
+    # the queue. terminationGracePeriodSeconds follows it.
+    shutdownGraceSeconds: 25
+    # The workers run the openrag image with its serviceAccountName and security
+    # contexts. openrag.extraEnv and its volumes are the API's alone: repeat
+    # here what the workers need too.
+    #
+    # The cpu lane: every file but the PDFs parsed by the local Marker or Docling.
+    cpu:
+      # At least 1. More than 1 needs ReadWriteMany for the venv and the model
+      # weights, and for the uploads unless uploadStore.type is s3.
+      replicas: 1
+      # Jobs one pod runs at once.
+      concurrency: 4
+      # Postgres connections one pod opens, plus one for its heartbeat. More
+      # than concurrency.
+      postgresPoolMaxSize: 8
+      resources:
+        requests:
+          cpu: "2"
+          memory: "8Gi"
+        limits:
+          cpu: "4"
+          memory: "8Gi"
+      nodeSelector: {}
+      tolerations: []
+      affinity: {}
+      extraEnv: []
+      extraVolumes: []
+      extraVolumeMounts: []
+      extraInitContainers: []
+
 # === Shared security defaults ===
 # Pod Security Standards "restricted" baseline, merged into each workload's
 # own podSecurityContext below via the openrag-stack.mergeSecurityContext
@@ -1426,6 +1478,9 @@ env:
     AUTH_TOKEN: "" # API KEY for OpenRAG
     METRICS_TOKEN: "" # Bearer for Prometheus on GET /metrics; empty = 403 unless METRICS_ALLOW_UNAUTHENTICATED
     HF_TOKEN: "" # HuggingFace token
+    # Required with indexing.backend queue: comma-separated Fernet keys, the current
+    # one first. Generate one with: openssl rand -base64 32 | tr '+/' '-_'
+    # INDEXING_SECRETS_KEY: ""
     RERANKER_API_KEY: "EMPTY"  # Set when using an external reranker that requires authentication
 
 # Arbitrary additional Kubernetes objects rendered at install time.

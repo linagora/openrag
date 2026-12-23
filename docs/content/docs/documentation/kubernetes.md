@@ -287,6 +287,62 @@ default, so set `ray.automountServiceAccountToken: true` too. Upgrades follow
 [Upgrades that change the indexer generation](#upgrades-that-change-the-indexer-generation).
 See [Deploy a Ray cluster](/openrag/documentation/deploy_ray_cluster/).
 
+## Indexing without Ray
+
+:::caution
+Not usable yet: the API refuses to start with `INDEXING_BACKEND=queue`. The chart
+can already render it.
+:::
+
+With `indexing.backend: queue`, uploads become jobs in PostgreSQL, and worker
+pods of their own index them. The chart renders no RayCluster and no `RAY_*`
+variable, and refuses the settings that belong to Ray. `ray` stays the default.
+
+```yaml
+indexing:
+  backend: queue
+  workers:
+    cpu:
+      replicas: 2
+      concurrency: 4
+
+openrag:
+  resources:          # the API parses nothing: it needs no GPU
+    requests: { cpu: "1", memory: "4Gi", nvidia.com/gpu: null }
+    limits: { cpu: "2", memory: "4Gi", nvidia.com/gpu: null }
+
+env:
+  secrets:
+    INDEXING_SECRETS_KEY: "" # openssl rand -base64 32 | tr '+/' '-_'
+```
+
+The `cpu` lane is the only one the chart deploys for now. It takes every file but
+the PDFs a preset sends to the local Marker or Docling, which wait until a GPU
+worker serves their lane. Audio goes to the speech-to-text endpoint: the chart
+sets `AUDIOLOADER=OpenAIAudioLoader`.
+
+- **Volumes.** The API and the workers share the `venv` and `model-weights`
+  volumes, and `data` unless [uploads are in a bucket](#uploaded-files-in-a-bucket).
+  The chart refuses more than one worker pod unless these are `ReadWriteMany`.
+- **Model endpoints.** Each budget (`LLM_SEMAPHORE`, `LLM_INDEXING_CONCURRENCY`,
+  `VLM_SEMAPHORE`, `EMBEDDER_GLOBAL_CONCURRENCY`) is divided among the pods: the
+  chart sets `CONCURRENCY_LIMITER_PODS` to the replicas plus one, the extra pod
+  of a rollout. A single worker therefore uses half of a budget. The API and the
+  workers divide the same values separately, so a budget both use
+  (`VLM_SEMAPHORE`) reaches its endpoint twice.
+- **PostgreSQL connections.** The chart adds up every pool at full scale and
+  refuses to render when the total exceeds `indexing.postgres.maxConnections`
+  (100, PostgreSQL's default). If your server accepts another number, set it
+  there. During a rollout, stopped workers that are still finishing their jobs
+  can briefly add to that total.
+- **Stopping.** A stopped worker gives its running jobs
+  `indexing.workers.shutdownGraceSeconds` to finish and puts the rest back in the
+  queue, so a pod can take up to about five and a half minutes to go.
+
+`openrag.extraEnv`, `openrag.extraVolumes` and `openrag.extraVolumeMounts` apply to
+the API only: repeat what the workers need, such as a CA bundle, under
+`indexing.workers.cpu`.
+
 ## Uploaded files in a bucket
 
 By default uploaded files are kept on the `data` volume (`DATA_DIR`, `/app/data`),

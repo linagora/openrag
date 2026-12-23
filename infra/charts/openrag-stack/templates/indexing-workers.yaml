@@ -1,0 +1,151 @@
+{{- /*
+The queue's workers (indexing.backend queue): a Deployment and a
+PodDisruptionBudget per lane. Same image, ServiceAccount and security contexts
+as the API, as the migration Job's. No probe yet: the worker serves no health
+route, and a worker that stops on an error exits, so Kubernetes restarts it.
+*/}}
+{{- if eq (include "openrag-stack.queueBackend" .) "true" }}
+{{- $workers := .Values.indexing.workers }}
+{{- $grace := int $workers.shutdownGraceSeconds }}
+{{- range $lane := include "openrag-stack.workerLanes" . | fromJsonArray }}
+{{- $worker := index $workers $lane.key }}
+{{- $component := printf "indexing-worker-%s" $lane.lane }}
+{{- $mountsData := eq (include "openrag-stack.mountsDataVolume" (dict "root" $ "pod" "worker")) "true" }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "openrag-stack.fullname" $ }}-{{ $component }}
+  labels:
+    {{- include "openrag-stack.componentLabels" (dict "component" $component "context" $) | nindent 4 }}
+spec:
+  replicas: {{ $worker.replicas }}
+  # One pod at a time, the old one first. A pod counts as replaced only once
+  # the old one's running jobs have finished or been given back, so at most one
+  # stopping pod still calls the models: CONCURRENCY_LIMITER_PODS counts it.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  minReadySeconds: {{ add $grace 5 }}
+  selector:
+    matchLabels:
+      {{- include "openrag-stack.componentSelectorLabels" (dict "component" $component "context" $) | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap-env.yaml") $ | sha256sum }}
+        {{- if and (not $.Values.env.existingSecret) (eq ($.Values.env.secretsProvider.type | default "values") "values") }}
+        checksum/secret: {{ include "openrag-stack.envSecretValues" $ | sha256sum }}
+        {{- end }}
+      labels:
+        {{- include "openrag-stack.componentSelectorLabels" (dict "component" $component "context" $) | nindent 8 }}
+    spec:
+      securityContext:
+        {{- include "openrag-stack.mergeSecurityContext" (dict "component" $.Values.openrag.podSecurityContext "default" $.Values.security.podSecurityContext) | nindent 8 }}
+      {{- with $.Values.openrag.serviceAccountName }}
+      serviceAccountName: {{ tpl . $ }}
+      {{- end }}
+      automountServiceAccountToken: {{ include "openrag-stack.securityFieldOverride" (dict "component" $.Values.openrag "key" "automountServiceAccountToken" "default" $.Values.security.automountServiceAccountToken) }}
+      # The worker's longest stop after its shutdown grace, about 260 s, is
+      # summed at the Compose service's stop_grace_period; the rest is margin.
+      # Killed sooner, it would leave its jobs to the sweeper.
+      terminationGracePeriodSeconds: {{ add $grace 305 }}
+      {{- with $worker.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $worker.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $worker.affinity }}
+      affinity: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      initContainers:
+        {{- with $worker.extraInitContainers }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- include "openrag-stack.syncVenvInitContainer" (dict "root" $ "workload" $worker) | nindent 8 }}
+      containers:
+        - name: indexing-worker
+          image: "{{ $.Values.openrag.image.registry | default $.Values.global.image.registry }}/{{ $.Values.openrag.image.repository }}:{{ $.Values.openrag.image.tag }}"
+          imagePullPolicy: {{ $.Values.openrag.image.pullPolicy }}
+          securityContext:
+            {{- include "openrag-stack.mergeSecurityContext" (dict "component" ($.Values.openrag.containerSecurityContext | default dict) "default" $.Values.security.containerSecurityContext) | nindent 12 }}
+          # args, not command: the entrypoint sets the umask, then runs them.
+          args:
+            - uv
+            - run
+            - --no-dev
+            - --no-sync
+            - -m
+            - di.indexing_worker
+            - --lane
+            - {{ $lane.lane }}
+            - --concurrency
+            - {{ $worker.concurrency | quote }}
+            - --shutdown-grace
+            - {{ $grace | quote }}
+          resources:
+            {{- toYaml $worker.resources | nindent 12 }}
+          env:
+            - name: CONCURRENCY_LIMITER_PODS
+              value: {{ include "openrag-stack.queueWorkerPods" $ | quote }}
+            - name: POSTGRES_POOL_MIN_SIZE
+              value: "1"
+            - name: POSTGRES_POOL_MAX_SIZE
+              value: {{ $worker.postgresPoolMaxSize | quote }}
+            {{- with include "openrag-stack.uploadStoreCredentialsEnv" $ | trim }}
+            {{- . | nindent 12 }}
+            {{- end }}
+            {{- with $worker.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          envFrom:
+            - configMapRef:
+                name: {{ include "openrag-stack.fullname" $ }}-env
+            - secretRef:
+                name: {{ include "openrag-stack.secretName" $ }}
+          volumeMounts:
+            - name: model-weights
+              mountPath: /app/model_weights
+            {{- if $mountsData }}
+            - name: data
+              mountPath: /app/data
+            {{- end }}
+            - name: venv
+              mountPath: /app/.venv
+            {{- with $worker.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: model-weights
+          persistentVolumeClaim:
+            claimName: {{ include "openrag-stack.fullname" $ }}-model-weights
+        {{- if $mountsData }}
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "openrag-stack.fullname" $ }}-data
+        {{- end }}
+        - name: venv
+          persistentVolumeClaim:
+            claimName: {{ include "openrag-stack.fullname" $ }}-venv
+        {{- with $worker.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+---
+# A node drain stops one worker of the lane at a time. maxUnavailable, not
+# minAvailable: a lane of one pod must not block the drain.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "openrag-stack.fullname" $ }}-{{ $component }}
+  labels:
+    {{- include "openrag-stack.componentLabels" (dict "component" $component "context" $) | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "openrag-stack.componentSelectorLabels" (dict "component" $component "context" $) | nindent 6 }}
+{{- end }}
+{{- end }}
