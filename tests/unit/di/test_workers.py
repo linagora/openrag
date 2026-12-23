@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+import threading
 from importlib import import_module
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
@@ -269,16 +270,25 @@ def test_a_serve_replica_with_a_ray_client_address_lists_from_the_cluster(monkey
     task.remote.assert_called_once_with()
 
 
+def _cancel_ended() -> None:
+    thread = di.workers._cancel_thread
+    assert thread is not None, "no cancel was started"
+    thread.join(5)
+    assert not thread.is_alive(), "the cancel never ended"
+
+
 def test_a_cluster_listing_that_times_out_is_cancelled_and_answers_503(monkeypatch) -> None:
     """A cluster that can't run the task in time yields a 503, and the task is cancelled."""
     from core.utils.exceptions import ServiceUnavailableError
     from ray.exceptions import GetTimeoutError
 
+    monkeypatch.setattr(di.workers, "_cancel_thread", None)
     _task, ref, cancel = _as_ray_client_driver(monkeypatch, get=Mock(side_effect=GetTimeoutError("timed out")))
 
     with pytest.raises(ServiceUnavailableError) as raised:
         list_ray_actors()
     assert raised.value.status_code == 503
+    _cancel_ended()
     cancel.assert_called_once_with(ref, force=True)
 
 
@@ -287,11 +297,81 @@ def test_a_cancel_that_fails_after_the_timeout_still_answers_503(monkeypatch) ->
     from core.utils.exceptions import ServiceUnavailableError
     from ray.exceptions import GetTimeoutError
 
+    monkeypatch.setattr(di.workers, "_cancel_thread", None)
     _task, _ref, cancel = _as_ray_client_driver(monkeypatch, get=Mock(side_effect=GetTimeoutError("timed out")))
     cancel.side_effect = ConnectionError("channel lost")
 
     with pytest.raises(ServiceUnavailableError):
         list_ray_actors()
+    _cancel_ended()
+    cancel.assert_called_once()
+
+
+def test_a_cancel_waiting_for_the_head_holds_neither_the_listing_nor_another_cancel(monkeypatch) -> None:
+    """Ray Client waits for a cancel's acknowledgement with no timeout: the 503 doesn't wait for it,
+    and a second timeout meanwhile starts no second waiting thread."""
+    from core.utils.exceptions import ServiceUnavailableError
+    from ray.exceptions import GetTimeoutError
+
+    monkeypatch.setattr(di.workers, "_cancel_thread", None)
+    _task, ref, cancel = _as_ray_client_driver(monkeypatch, get=Mock(side_effect=GetTimeoutError("timed out")))
+    acknowledged = threading.Event()
+    entered = threading.Event()
+
+    def cancel_waiting_for_the_head(*_args, **_kwargs) -> None:
+        entered.set()
+        acknowledged.wait(5)
+
+    cancel.side_effect = cancel_waiting_for_the_head
+
+    try:
+        for _ in range(2):
+            with pytest.raises(ServiceUnavailableError):
+                list_ray_actors()
+        thread = di.workers._cancel_thread
+        assert thread is not None and thread.is_alive() and thread.daemon
+        assert entered.wait(5)
+        cancel.assert_called_once_with(ref, force=True)
+    finally:
+        acknowledged.set()
+    _cancel_ended()
+
+
+def test_a_listing_whose_first_upload_failed_uploads_the_task_again(monkeypatch) -> None:
+    """Ray Client marks a function as uploading before it uploads, and leaves it so when the
+    upload raises: the same task then fails on every call. The next listing builds it afresh."""
+    import ray.util.client
+    from core.utils.exceptions import ServiceUnavailableError
+
+    monkeypatch.setattr(ray.util.client.ray, "is_connected", lambda: True)
+    listing = {"actors": [], "complete": True}
+    monkeypatch.setattr(ray, "get", Mock(return_value=listing))
+    uploads = []
+
+    class ClientRemoteFunc:  # what Ray 2.47.1's _ensure_ref leaves behind
+        def __init__(self) -> None:
+            self._ref = None
+
+        def remote(self):
+            if self._ref is not None:
+                raise AttributeError("'InProgressSentinel' object has no attribute 'id'")
+            self._ref = "in progress"
+            uploads.append(self)
+            if len(uploads) == 1:
+                raise RuntimeError("object store full")
+            self._ref = "uploaded"
+            return "ref"
+
+    monkeypatch.setattr(ray, "remote", lambda **_options: lambda _function: ClientRemoteFunc())
+    di.workers._cluster_listing_task.cache_clear()
+    try:
+        # A 503 that names the cause, not a bare 500.
+        with pytest.raises(ServiceUnavailableError, match="object store full"):
+            list_ray_actors()
+        assert list_ray_actors() == listing
+    finally:
+        di.workers._cluster_listing_task.cache_clear()
+    assert len(uploads) == 2 and uploads[0] is not uploads[1]
 
 
 @pytest.mark.parametrize("previous", [None, "ray://head:10001"], ids=["unset", "ray-client-address"])

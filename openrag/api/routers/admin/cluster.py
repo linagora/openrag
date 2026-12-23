@@ -1,6 +1,7 @@
 import asyncio
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from typing import Any
 
 from api.dependencies.auth import require_admin
@@ -20,15 +21,30 @@ logger = get_logger()
 # this one thread, not in the default executor the API's other ``to_thread``
 # calls share, and requests that arrive meanwhile wait for the listing in
 # flight instead of starting another: an admin page polling a hung cluster holds
-# one thread, whatever it does.
+# one thread, whatever it does (and, on the Ray Client path, the one thread a
+# timed-out listing's cancel waits on, ``di/workers.py``).
 _listing_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ray-actor-listing")
-_listing_lock = threading.Lock()
-_listing_in_flight: Future | None = None
 
-# How long a request waits for the listing. Past it the request answers 503 and
+
+@dataclass(frozen=True)
+class _Listing:
+    """One listing on the listing thread, and the one future every request waiting for it waits on."""
+
+    job: Future
+    outcome: asyncio.Future
+
+
+# Reentrant: a listing that has already ended when its cleanup is registered runs
+# that cleanup at once, on the thread holding the lock.
+_listing_lock = threading.RLock()
+_listing_in_flight: _Listing | None = None
+
+# How long a request waits for the listing it joins or starts, counted from its
+# arrival: a listing queued behind one still running (a restart forgets the
+# running one) spends that time waiting too. Past it the request answers 503 and
 # the listing goes on; the next request waits for that same one. Longer than the
-# Ray Client path's own 30 s, so a request that saw its listing start gets that
-# path's answer, with its task cancelled.
+# Ray Client path's own 30 s, so a request whose listing starts at once gets that
+# path's answer, with its task's cancel started.
 _LISTING_WAIT_SECONDS = 35.0
 
 
@@ -62,9 +78,16 @@ def _backend() -> str:
   Ray actors: `actors` is then always empty.
 
 **Errors:**
-- `503`: Ray did not list the actors within 35 seconds (with
-  `RAY_ADDRESS=ray://…`, a listing also gives up 30 seconds after it starts).
-  Try again later.
+- `503`: Ray did not list the actors within 35 seconds of the request. One
+  listing runs at a time, and requests that arrive meanwhile share it: right
+  after an actor restart, the listing that follows it waits behind the one
+  already running, and those 35 seconds include that wait. With
+  `RAY_ADDRESS=ray://…`, a listing also gives up when the head hasn't answered
+  30 seconds after it was submitted, so one that takes longer there (a slow
+  dashboard, many actor records) answers 503 every time. From a Ray Client
+  driver, it also fails when it can't be started on the cluster: a Ray image
+  there older than the API's, for one, which the message names. Otherwise, try
+  again later.
 
 **Note:** This shows the internal distributed computing actors used by OpenRAG.
 """,
@@ -81,37 +104,45 @@ async def list_ray_actors():
 
 async def _list_ray_actors_off_the_loop() -> dict[str, Any]:
     """The listing in flight, or a new one on the listing thread; 503 past ``_LISTING_WAIT_SECONDS``."""
-    global _listing_in_flight
-    with _listing_lock:
-        listing = _listing_in_flight
-        if listing is None:
-            listing = _listing_executor.submit(list_ray_actor_states)
-            _listing_in_flight = listing
-    # Outside the lock: on a listing already done, the callback runs here at once.
-    # Before ``wrap_future``, whose callback tells this request: callbacks run in
-    # the order they were added, so the listing is forgotten before any request
-    # reads its outcome, and the next one starts afresh.
-    listing.add_done_callback(_forget_listing)
-    waiting = asyncio.wrap_future(listing)
-    # Read whether or not this request still waits: one that timed out or was
-    # cancelled would leave a failure unread, which asyncio logs as an error.
-    waiting.add_done_callback(_discard_outcome)
-    # ``asyncio.wait`` cancels nothing: past the deadline, or when this request
-    # is cancelled, the listing goes on for the requests that share it.
-    done, _ = await asyncio.wait({waiting}, timeout=_LISTING_WAIT_SECONDS)
+    outcome = _listing_to_wait_for().outcome
+    # ``asyncio.wait`` cancels nothing, and takes its callback off ``outcome``
+    # when it returns, on a timeout or a cancel too: past the deadline, or when
+    # this request is cancelled, the listing goes on for the requests that share
+    # it, and holds nothing of this one.
+    done, _ = await asyncio.wait({outcome}, timeout=_LISTING_WAIT_SECONDS)
     if not done:
         raise ServiceUnavailableError(
             f"Ray did not list the actors within {_LISTING_WAIT_SECONDS:.0f} s. Try again later."
         )
-    return waiting.result()
+    return outcome.result()
 
 
-def _discard_outcome(waiting: asyncio.Future) -> None:
-    if not waiting.cancelled():
-        waiting.exception()
+def _listing_to_wait_for() -> _Listing:
+    """The listing in flight, or a new one: its callbacks are registered once, however many requests share it."""
+    global _listing_in_flight
+    with _listing_lock:
+        listing = _listing_in_flight
+        if listing is None:
+            job = _listing_executor.submit(list_ray_actor_states)
+            listing = _Listing(job=job, outcome=asyncio.wrap_future(job))
+            # Read even when every request waiting for it gave up: a failure left
+            # unread is logged by asyncio as an error.
+            listing.outcome.add_done_callback(_discard_outcome)
+            _listing_in_flight = listing
+            # After it is in flight, so a listing that has already ended is
+            # forgotten at once. A request arriving as it ends, before that,
+            # gets the outcome it has just had.
+            job.add_done_callback(lambda _job: _forget_listing(listing))
+        # Not ``_listing_in_flight``, which that cleanup may have cleared already.
+        return listing
 
 
-def _forget_listing(listing: Future) -> None:
+def _discard_outcome(outcome: asyncio.Future) -> None:
+    if not outcome.cancelled():
+        outcome.exception()
+
+
+def _forget_listing(listing: _Listing) -> None:
     """Let the next request start a listing of its own once this one has ended."""
     global _listing_in_flight
     with _listing_lock:
@@ -129,7 +160,8 @@ def _forget_started_listing() -> None:
     with _listing_lock:
         # ``done()`` too: a listing that has just ended, in the instant before its own
         # ``_forget_listing`` runs, began before the restart as well.
-        if _listing_in_flight is not None and (_listing_in_flight.running() or _listing_in_flight.done()):
+        job = None if _listing_in_flight is None else _listing_in_flight.job
+        if job is not None and (job.running() or job.done()):
             _listing_in_flight = None
 
 

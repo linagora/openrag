@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import os
+import threading
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -28,6 +29,15 @@ _CLUSTER_LISTING_TIMEOUT_SECONDS = 30.0
 
 # A resource Ray gives the head node alone; a task asking for a share of it runs there.
 _HEAD_NODE_RESOURCE = "node:__internal_head__"
+
+# The thread cancelling a listing task that timed out, while it runs. Ray Client
+# waits for the head to acknowledge a cancel with no timeout (2.47.1,
+# ``DataClient._blocking_send``): the cancel runs on this daemon thread, so it
+# holds neither the caller nor the process's exit (the listing thread, which is
+# no daemon, still can while a Ray call of its own blocks). One at a time: while
+# one still waits, the connection is stalled and another would wait alike.
+_cancel_lock = threading.Lock()
+_cancel_thread: threading.Thread | None = None
 
 
 def _list_openrag_actors_in(state: str) -> tuple[list[Any], bool]:
@@ -69,8 +79,13 @@ def list_ray_actors() -> dict[str, Any]:
     task on the head (``_list_ray_actors_on_cluster``) and comes back the same.
     Any other process attached to Ray lists here.
 
-    Through the task the whole listing has ``_CLUSTER_LISTING_TIMEOUT_SECONDS``:
-    past it the task is cancelled and the caller gets a 503.
+    Through the task, the head has ``_CLUSTER_LISTING_TIMEOUT_SECONDS`` to answer
+    once the task is submitted: past it the task is cancelled, in the background,
+    and the caller gets a 503. That bound is the head's: on a stalled Ray Client
+    connection, the function's first upload and ``ray.get``'s wait for the task's
+    id and its result can each block longer, as every other Ray call of the process
+    does then. The route bounds what a request waits for
+    (``api/routers/admin/cluster.py``).
     """
     import ray
     import ray.util.client
@@ -81,19 +96,46 @@ def list_ray_actors() -> dict[str, Any]:
     from core.utils.exceptions import ServiceUnavailableError
     from ray.exceptions import GetTimeoutError
 
-    ref = _cluster_listing_task().remote()
+    try:
+        # The first submission uploads the function to the head, which loads it
+        # there by name: an image on the cluster older than the API's fails here.
+        ref = _cluster_listing_task().remote()
+    except Exception as exc:
+        # Ray Client keeps a function whose upload raised as still uploading, and
+        # never uploads it again (2.47.1, ``ClientRemoteFunc._ensure_ref``): the
+        # next listing builds the task afresh.
+        _cluster_listing_task.cache_clear()
+        raise ServiceUnavailableError(f"Ray could not start the actor listing on the cluster: {exc}") from exc
     try:
         return ray.get(ref, timeout=_CLUSTER_LISTING_TIMEOUT_SECONDS)
     except GetTimeoutError as exc:
-        try:
-            ray.cancel(ref, force=True)
-        except Exception:
-            # The timeout may come from a lost connection, which the cancel then
-            # hits too: the caller still gets the 503, not this error.
-            logger.warning("Could not cancel the actor listing task", exc_info=True)
+        _cancel_in_background(ref)
         raise ServiceUnavailableError(
             f"Ray did not list the actors within {_CLUSTER_LISTING_TIMEOUT_SECONDS:.0f} s"
         ) from exc
+
+
+def _cancel_in_background(ref: Any) -> None:
+    """Cancel the listing task on ``_cancel_thread``, unless a cancel is still waiting there."""
+    global _cancel_thread
+    with _cancel_lock:
+        if _cancel_thread is not None and _cancel_thread.is_alive():
+            logger.warning("An earlier listing's cancel is still waiting; leaving this listing's task to end")
+            return
+        _cancel_thread = threading.Thread(
+            target=_cancel_listing_task, args=(ref,), name="ray-actor-listing-cancel", daemon=True
+        )
+        _cancel_thread.start()
+
+
+def _cancel_listing_task(ref: Any) -> None:
+    import ray
+
+    try:
+        ray.cancel(ref, force=True)
+    except Exception:
+        # The timeout may come from a lost connection, which the cancel then hits too.
+        logger.warning("Could not cancel the actor listing task", exc_info=True)
 
 
 @functools.cache
