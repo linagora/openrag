@@ -82,7 +82,26 @@ async def test_concurrent_retries_return_the_same_job_and_reserve_one_slot(postg
     assert fence.holder_id == submission.id
 
     with pytest.raises(ConflictError, match="INDEXING_JOB_ID_CONFLICT"):
-        await postgres_store.job_repo.enqueue(submission.model_copy(update={"lane": "gpu-marker"}), default_quota=-1)
+        await postgres_store.job_repo.enqueue(
+            submission.model_copy(update={"object_key": _upload_key("other")}), default_quota=-1
+        )
+
+
+async def test_a_retry_after_a_worker_moved_the_job_to_another_lane_returns_the_job(postgres_store, submission):
+    """The lane follows from the file and the settings: a worker's reroute (#1585) doesn't make a retry a new submission."""
+    await postgres_store.job_repo.enqueue(submission, default_quota=-1)
+    [claimed] = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=1, owner="cpu-worker", lease_seconds=90)
+    assert (
+        await postgres_store.job_repo.give_back_job(
+            job_id=claimed.id, attempt=claimed.attempt, owner="cpu-worker", lane="gpu-marker"
+        )
+        == DocumentStatus.QUEUED
+    )
+
+    retried = await postgres_store.job_repo.enqueue(submission, default_quota=-1)
+
+    assert (retried.id, retried.lane, retried.status) == (submission.id, "gpu-marker", DocumentStatus.QUEUED)
+    assert await _reservations(postgres_store, submission.user_id) == 1
 
 
 async def test_claim_jobs_accepts_both_gpu_parser_lanes(postgres_store, submission):

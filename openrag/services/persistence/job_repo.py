@@ -394,13 +394,15 @@ class PgJobRepository(JobRepository):
                         same_token = cipher.decrypt(encrypted.encode()).decode() == callback_token
                     except InvalidToken:
                         same_token = False
+                # Not the lane: it follows from the file and the settings, and a
+                # worker moves a job to the lane its parser now runs on (a loader
+                # change), so a retry of the same submission may no longer match it.
                 if (
                     existing.partition == job.partition
                     and existing.file_id == job.file_id
                     and existing.user_id == job.user_id
                     and existing.filename == job.filename
                     and existing.object_key == job.object_key
-                    and existing.lane == job.lane
                     and existing.max_attempts == job.max_attempts
                     and existing.priority == job.priority
                     and row["same_payload"]
