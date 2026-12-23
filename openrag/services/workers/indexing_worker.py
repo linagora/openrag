@@ -395,9 +395,14 @@ class QueueWorker:
         try:
             await asyncio.to_thread(self._heartbeat.start)
         except BaseException:
-            await self._close_engines()
+            try:
+                # Its thread may have started before the error or the cancel.
+                await asyncio.to_thread(self._heartbeat.stop)
+            finally:
+                await self._close_engines()
             raise
         log.info("Queue worker started", concurrency=self._lane_limits)
+        drained = False
         try:
             self._ready = True
             delay = self._poll_min
@@ -410,16 +415,23 @@ class QueueWorker:
                 delay = min(delay * 2, self._poll_max)
             self._ready = False
             await self._drain()
+            drained = True
             await self._close_stage_writer()
             await self._finish_held()
         finally:
             self._ready = False
             try:
-                # After the drain, which stopped every job; on an error, at once.
-                await self._close_engines()
+                if not drained:
+                    # An error or a cancel: the jobs stop before their engines
+                    # close, or a conversion cut short could pass for a file's
+                    # own failure (an email's attachment, skipped).
+                    await self._stop_runs()
             finally:
-                await asyncio.to_thread(self._heartbeat.stop)
-                log.info("Queue worker stopped")
+                try:
+                    await self._close_engines()
+                finally:
+                    await asyncio.to_thread(self._heartbeat.stop)
+                    log.info("Queue worker stopped")
         if self._heartbeat_error is not None:
             # Exit with an error: a worker that can't keep a lease must not run.
             raise RuntimeError("The queue heartbeat stopped or fenced: this worker can't keep its leases") from (
@@ -620,6 +632,25 @@ class QueueWorker:
                     "A stopped job's unwind outlasted the drain; abandoning it, its lease expires"
                 )
                 self._abandon(task)
+
+    async def _stop_runs(self) -> None:
+        """Stop every run at once and wait for its unwind, bounded as the drain's stops are.
+
+        The exit on an error or a cancel, which has no grace period: each
+        stopped run gives its lease back, as on a shutdown.
+        """
+        pending = {run.task for run in self._runs.values() if run.task is not None and not run.task.done()}
+        if not pending:
+            return
+        logger.warning("Queue worker stopping its jobs on its way out", jobs=len(pending))
+        for run in list(self._runs.values()):
+            self._stop_run(run, "shutdown")
+        _, stuck = await asyncio.wait(pending, timeout=self._vector_write_timeout + DRAIN_ABANDON_TIMEOUT_SECONDS)
+        for task in stuck:
+            logger.bind(task_id=task.get_name()).warning(
+                "A stopped job's unwind outlasted the stop; abandoning it, its lease expires"
+            )
+            self._abandon(task)
 
     async def _close_stage_writer(self) -> None:
         """Write the stage history the runs left buffered, before the catalog pool closes.

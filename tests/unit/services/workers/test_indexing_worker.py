@@ -2045,13 +2045,55 @@ async def test_a_heartbeat_that_cannot_start_closes_the_lanes(monkeypatch) -> No
     def no_connection() -> None:
         raise TimeoutError("The heartbeat could not open its database connection in time.")
 
+    stopped: list = []
     monkeypatch.setattr(worker._heartbeat, "start", no_connection)
-    monkeypatch.setattr(worker._heartbeat, "stop", lambda: None)
+    monkeypatch.setattr(worker._heartbeat, "stop", lambda: stopped.append(True))
 
     with pytest.raises(TimeoutError):
         await asyncio.wait_for(worker.run(), 5)
 
     assert runtime.lifecycle == [("start", ["gpu-marker"]), ("close", ENGINE_CLOSE_GRACE_SECONDS)]
+    assert stopped == [True]  # its thread may have started before the error
+
+
+@pytest.mark.asyncio
+async def test_a_loop_that_fails_stops_its_jobs_before_it_closes_their_engines(monkeypatch) -> None:
+    """Closed under a converting job, an engine would fail it as if the file had: an email would skip the attachment."""
+    worker = _queue_worker(lanes=["gpu-marker"])
+    runtime = worker._runtime
+    _quiet_heartbeat(worker, monkeypatch)
+    order: list[str] = []
+    converting = asyncio.Event()
+
+    async def job() -> None:
+        converting.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            order.append("job stopped")
+            raise
+
+    run = _register(worker, _Run(job=_lane_job("gpu-marker", "pdf")))
+
+    async def claim() -> list:
+        run.task = asyncio.create_task(job())
+        await converting.wait()
+        raise LookupError("unexpected")
+
+    close = runtime.close
+
+    async def recording_close(grace) -> None:
+        order.append("engines closed")
+        await close(grace)
+
+    worker._claim = claim
+    runtime.close = recording_close
+
+    with pytest.raises(LookupError):
+        await asyncio.wait_for(worker.run(), 5)
+
+    assert order == ["job stopped", "engines closed"]
+    assert run.stopped_by == "shutdown"
 
 
 @pytest.mark.asyncio
