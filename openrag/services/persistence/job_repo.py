@@ -25,6 +25,7 @@ from core.indexing.file_fences import delete_in_progress, indexing_in_progress, 
 from core.models.catalog import (
     FILE_FENCE_TTL_SECONDS,
     QUEUE_CONTENT_CLAIM_TOKEN_PREFIX,
+    QUEUE_LANES,
     TERMINAL_TASK_STATES,
     DocumentStatus,
     FileFenceKind,
@@ -2935,40 +2936,69 @@ class PgJobRepository(JobRepository):
         return {row["status"]: int(row["count"]) for row in rows}
 
     async def queue_lane_stats(self) -> dict[str, QueueLaneStats]:
-        # One pass over the partial index of QUEUED queue jobs. ``clock_timestamp``,
-        # not ``now()``: the age is read at the moment of the scrape. The age
-        # skips what a claim would skip: a job in its retry delay, a cancelled
-        # one, one whose partition was deleted (the sweeper cancels it), and a
-        # replace whose fence another holder keeps. ``COUNT(*)`` still counts
-        # every queued job.
+        # The depth is one pass over the QUEUED queue jobs. The age needs only
+        # the oldest job a claim would take, so it doesn't evaluate the claim's
+        # conditions (a fence probe, the payload) on every queued job, which
+        # takes seconds on a deep queue (#1703): it walks each lane in
+        # ``available_at`` order and stops at the first claimable one. The
+        # claim's index has the priority before ``available_at``, so ``heads``
+        # hops from one priority of the lane to the next and each is walked on
+        # its own. ``statement_timestamp()``, the moment of the scrape: unlike
+        # ``clock_timestamp()`` it bounds the index scan, so the jobs still in
+        # their retry delay aren't read either.
+        #
+        # The age skips what a claim would skip: a job in its retry delay, a
+        # cancelled one, one whose partition was deleted (the sweeper cancels
+        # it), and a replace whose fence another holder keeps. The depth still
+        # counts every queued job.
         rows = await self.pool.fetch(
             """
-            SELECT j.lane,
-                   COUNT(*)::int AS queued,
-                   EXTRACT(EPOCH FROM clock_timestamp() - MIN(j.available_at)
-                           FILTER (
-                               WHERE j.available_at <= clock_timestamp() AND NOT j.cancel_requested
-                                 AND """
+            WITH RECURSIVE depths AS (
+                SELECT lane, COUNT(*)::int AS queued
+                  FROM jobs
+                 WHERE status = 'QUEUED' AND lane IS NOT NULL
+                 GROUP BY lane
+            ),
+            heads(lane, priority) AS (
+                SELECT l.lane,
+                       (SELECT MAX(j.priority) FROM jobs j WHERE j.status = 'QUEUED' AND j.lane = l.lane)
+                  FROM unnest($2::text[]) AS l(lane)
+                UNION ALL
+                SELECT h.lane,
+                       (SELECT MAX(j.priority) FROM jobs j
+                         WHERE j.status = 'QUEUED' AND j.lane = h.lane AND j.priority < h.priority)
+                  FROM heads h
+                 WHERE h.priority IS NOT NULL
+            ),
+            oldest AS (
+                SELECT h.lane, MIN(first.available_at) AS available_at
+                  FROM heads h
+                 CROSS JOIN LATERAL (
+                       SELECT j.available_at
+                         FROM jobs j
+                        WHERE j.status = 'QUEUED' AND j.lane = h.lane AND j.priority = h.priority
+                          AND j.available_at <= statement_timestamp() AND NOT j.cancel_requested
+                          AND """
             + _partition_of_the_job_exists("j")
             + """
-                                 AND NOT ("""
+                          AND NOT ("""
             + _replace_behind_a_fence("j", "$1")
             + """)
-                           )
-                   )::float8 AS oldest_waiting_seconds
-              FROM jobs j
-             WHERE j.status = 'QUEUED' AND j.lane IS NOT NULL
-             GROUP BY j.lane
+                        ORDER BY j.available_at
+                        LIMIT 1
+                  ) first
+                 GROUP BY h.lane
+            )
+            SELECT d.lane, d.queued,
+                   EXTRACT(EPOCH FROM statement_timestamp() - o.available_at)::float8 AS oldest_waiting_seconds
+              FROM depths d
+              LEFT JOIN oldest o ON o.lane = d.lane
             """,
             _TERMINAL_STATUSES,
+            list(QUEUE_LANES),
         )
         return {
-            row["lane"]: QueueLaneStats(
-                queued=row["queued"],
-                oldest_waiting_seconds=None
-                if row["oldest_waiting_seconds"] is None
-                else max(0.0, row["oldest_waiting_seconds"]),
-            )
+            row["lane"]: QueueLaneStats(queued=row["queued"], oldest_waiting_seconds=row["oldest_waiting_seconds"])
             for row in rows
         }
 
