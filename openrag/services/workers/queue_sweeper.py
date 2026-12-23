@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from core.models.catalog import DocumentStatus
@@ -33,6 +34,11 @@ logger = get_logger()
 
 #: Seconds between rounds (IDX_03B_SPEC section 7).
 SWEEP_INTERVAL_SECONDS = 15.0
+
+#: What a Ray task left behind by a switch to the queue fails with.
+ABANDONED_RAY_JOB_ERROR = (
+    "The indexing backend was switched from Ray to the queue before this task finished, so it was not completed."
+)
 
 CallbackSender = Callable[..., Awaitable[None]]
 
@@ -79,6 +85,7 @@ class QueueSweeper:
         batch_size: int = 100,
         callback_sender: CallbackSender | None = None,
         vector_store: Any = None,
+        abandoned_ray_grace_seconds: float | None = None,
     ) -> None:
         if interval_seconds <= 0:
             raise ValueError("The sweeper interval must be positive.")
@@ -89,6 +96,9 @@ class QueueSweeper:
         self._sends: set[asyncio.Task[Any]] = set()
         self._vector_store = vector_store
         self._removal: asyncio.Task[int] | None = None
+        # Set only with ``INDEXING_BACKEND=queue``: no Ray tracker runs then, so
+        # a Ray task a switch left unfinished has no one to settle it.
+        self._abandoned_ray_grace = abandoned_ray_grace_seconds
 
     async def run_once(self) -> QueueSweepResult:
         """One round. Its callbacks are scheduled, not awaited."""
@@ -113,7 +123,29 @@ class QueueSweeper:
                 poisoned=len(result.poisoned),
                 cancelled=result.cancelled,
             )
+        await self._fail_abandoned_ray_jobs()
         return result
+
+    async def _fail_abandoned_ray_jobs(self) -> None:
+        """After the round's callbacks are scheduled: the round has committed, and an error here
+        must not cost those jobs their callback (the next round never returns them)."""
+        if self._abandoned_ray_grace is None:
+            return
+        try:
+            abandoned = await self._repository.fail_abandoned_ray_jobs(
+                error=ABANDONED_RAY_JOB_ERROR,
+                before=datetime.now(UTC) - timedelta(seconds=self._abandoned_ray_grace),
+                limit=self._batch_size,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - tried again next round
+            logger.warning(
+                "Ray tasks left by a switch to the queue not failed; will retry", error_type=type(exc).__name__
+            )
+            return
+        if abandoned:
+            logger.warning("Failed Ray tasks left unfinished by a switch to the queue", failed=abandoned)
 
     async def remove_pending_vectors(self) -> int:
         """Remove the chunks of ended jobs the settle recorded; returns how many jobs are done.
