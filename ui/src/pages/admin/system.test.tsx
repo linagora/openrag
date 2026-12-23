@@ -17,9 +17,11 @@ vi.mock("@tanstack/react-query", () => ({
   useQuery: ({
     queryKey,
     refetchOnMount,
+    enabled = true,
   }: {
     queryKey: unknown[];
     refetchOnMount?: unknown;
+    enabled?: boolean;
   }) => {
     const key = queryKey[0];
     if (key === "system-config") {
@@ -47,7 +49,8 @@ vi.mock("@tanstack/react-query", () => ({
     }
     if (key === "system-actors") {
       return {
-        data: systemConfig.actorsPending ? undefined : { actors: [], backend: systemConfig.backend },
+        // A disabled query has no answer: the page must ask for the backend itself.
+        data: systemConfig.actorsPending || !enabled ? undefined : { actors: [], backend: systemConfig.backend },
         isLoading: false,
       };
     }

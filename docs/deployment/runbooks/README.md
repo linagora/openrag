@@ -53,7 +53,7 @@ assumed:
 
 ## Topologies where alerts cannot fire
 
-The rules read two scrape targets, and each series lives on exactly one of them:
+The rules read three scrape targets. A process exports a series on one of them only:
 
 - **API `/metrics`** (`prometheus_client`): `openrag_ingest_tasks`, the HTTP metrics,
   `openrag_retrieval_orphan_chunks_dropped_total`, and — on the plain uvicorn API only —
@@ -62,6 +62,9 @@ The rules read two scrape targets, and each series lives on exactly one of them:
   `openrag_ingest_documents_total`, `openrag_ingest_last_parse_completion_timestamp_seconds`,
   and every inference call and breaker state recorded inside a Ray actor — the indexing
   workers, and under Ray Serve the API replicas too (`core/observability/inference_metrics.py`).
+- **The queue workers' `/metrics`** (`python -m di.indexing_worker`, port 9464 by default): without
+  Ray, the ingestion series above and the workers' own inference calls. The Compose overlay
+  scrapes it (`openrag-indexing-worker`).
 
 A series nobody scrapes is absent, and an absent series never breaches a threshold, so
 the alerts that depend on it stay silent **without anything saying so** —
@@ -80,6 +83,20 @@ Its gauge is per worker process and Ray drops a dead worker's series about two m
 after it exits, so the alert cannot fire while **no pool has completed or started a parse
 since the workers last started** (a pool seeds the gauge on its first use) — a new instance, and equally any worker restart or redeploy. See
 [OpenRagIngestStalled](OpenRagIngestStalled.md#known-blind-spot).
+
+**A queue worker that dies may page nobody.** The Compose overlay finds the workers by DNS, so a
+stopped container's target disappears instead of reporting `up == 0`. If the only worker dies
+with jobs queued:
+
+- `OpenRagTargetDown` has no target to report as down.
+- `OpenRagIngestStalled` goes silent: the last-parse gauge came from the worker that died.
+- `OpenRagBacklogGrowing` still works, since the API exports the queue's depth, but it needs more
+  than 50 queued jobs and 25 minutes of growth.
+
+No alert covers this yet. Until one does, watch `openrag_jobs_oldest_queued_seconds` on a queue
+deployment: the API exports it, so it keeps rising with no worker running. It counts only jobs a
+worker could claim now, so `0` does not mean an empty queue: jobs waiting out a retry delay leave it
+at `0`. Check `openrag_jobs_queued` too, which counts every queued job.
 
 Wherever a Ray-side series *is* scraped from more than one process, it is summed across
 them, which is correct for counters. Scraping a Ray Serve API through its proxy would not
