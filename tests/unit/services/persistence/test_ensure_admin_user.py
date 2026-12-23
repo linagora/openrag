@@ -122,3 +122,18 @@ async def test_restart_with_the_stored_auth_token_retires_nothing():
 
     assert await repo.ensure_admin_user("or-same") == "or-same"
     assert not any("INSERT INTO retired_admin_tokens" in query for query, _ in pool.conn.executed)
+
+
+@pytest.mark.asyncio
+async def test_a_missing_admin_row_is_created_with_a_retired_auth_token():
+    """The row was deleted by hand: a generated token, which nobody would learn,
+    would lock the admin out."""
+    from services.persistence.user_repo import PgUserRepository
+
+    pool = _FakePool(existing=None, retired={_hash_token("or-old")})
+    repo = PgUserRepository(pool_getter=lambda: pool)
+
+    assert await repo.ensure_admin_user("or-old") == "or-old"
+    assert any(
+        "INSERT INTO users" in query and params == (_hash_token("or-old"),) for query, params in pool.conn.executed
+    )

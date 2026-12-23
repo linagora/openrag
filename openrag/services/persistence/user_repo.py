@@ -911,8 +911,8 @@ class PgUserRepository(UserRepository):
         when the stored one is kept and its plaintext is not known here.
 
         The hash a new ``admin_token`` replaces is kept in
-        ``retired_admin_tokens``, and a token found there is never written back:
-        after a rotation, a process still holding the previous ``AUTH_TOKEN``
+        ``retired_admin_tokens``, and a token found there never replaces the
+        stored one: after a rotation, a process still holding the previous ``AUTH_TOKEN``
         (an old pod in a rolling update) leaves the new one in place. A token
         changed through ``regenerate_token`` is not retired by that call, so an
         ``AUTH_TOKEN`` still overrides it at the next startup.
@@ -925,6 +925,9 @@ class PgUserRepository(UserRepository):
                 await conn.execute(_ADMIN_USER_LOCK_SQL)
                 existing = await conn.fetchrow("SELECT id, token FROM users WHERE id = 1 FOR UPDATE")
                 if existing is None:
+                    # A retired AUTH_TOKEN is used here too: there is no newer
+                    # token to protect, and nobody would learn a generated one
+                    # (startup drops the return value).
                     plaintext = admin_token or f"or-{secrets.token_hex(16)}"
                     await conn.execute(
                         """
