@@ -1,3 +1,4 @@
+import re
 from datetime import UTC, datetime, timedelta, timezone
 from unittest.mock import AsyncMock, call
 
@@ -383,7 +384,7 @@ async def test_a_limit_is_filled_from_current_chunks_when_the_store_returns_olde
     # Without the widening, a window of 3 held only older versions and the result was empty.
     assert [c.id for c in result] == ["5", "6", "7"]
     assert store.windows == [3, 6, 12]
-    # Counted once, from the read that is returned (5 older chunks), not once per pass (3 + 5 + 5).
+    # Each of the 5 older chunks is counted once, not once per read it was in (3 + 5 + 5).
     assert REGISTRY.get_sample_value(metric) - before == 5
 
 
@@ -503,3 +504,113 @@ async def test_the_csv_row_read_fills_its_limit_after_filtering_and_trims_to_it(
     assert [c.id for c in result] == ["3", "4"]
     # 2 held only older chunks; 4 held one current one; 8 held all 7 and ended the read.
     assert store.windows == [2, 4, 8]
+
+
+class _FilteringStore(_Store):
+    """A store that also applies the versions its filter leaves out, as Milvus does."""
+
+    def __init__(self, rows: list[Chunk]) -> None:
+        super().__init__(rows)
+        self.filters: list[str | None] = []
+
+    async def read(self, **kwargs):
+        self.filters.append(kwargs["filter"])
+        left_out = set(
+            re.findall(
+                r'\(file_id != "([^"]*)" or indexed_at is null or indexed_at != "([^"]*)"\)', kwargs["filter"] or ""
+            )
+        )
+        self.windows.append(kwargs["limit"])
+        rows = [row for row in self.rows if (row.document_id, row.metadata.get("indexed_at")) not in left_out]
+        return rows[: kwargs["limit"]]
+
+
+_CATALOG_STAMP = datetime(2026, 12, 2, tzinfo=UTC)
+
+
+def _stamped(count: int, stamp: datetime | None, prefix: str) -> list[Chunk]:
+    chunks = []
+    for index in range(count):
+        metadata = {} if stamp is None else {"indexed_at": stamp.isoformat()}
+        chunk = Chunk(id=f"{prefix}{index}", document_id="f", partition="a", text="t", metadata=metadata)
+        chunk._generation = stamp
+        chunks.append(chunk)
+    return chunks
+
+
+async def _related(searcher: CatalogSearcher, limit: int, filter: str | None = None) -> list[str]:
+    chunks = await searcher.get_related_chunks(partition="a", relationship_id="r", limit=limit, filter=filter)
+    return [chunk.id for chunk in chunks]
+
+
+async def test_an_older_version_is_left_out_of_the_next_read_however_many_chunks_it_left():
+    old = _stamped(100, _CATALOG_STAMP - timedelta(days=1), "old")
+    # A chunk without a stamp can't be told stale: the filter must not hide it either.
+    store = _FilteringStore([*old, *_stamped(5, _CATALOG_STAMP, "new"), *_stamped(1, None, "legacy")])
+    searcher = _searcher_over(store, _CATALOG_STAMP)
+    metric = "openrag_retrieval_stale_chunks_dropped_total"
+    before = REGISTRY.get_sample_value(metric)
+
+    result = await _related(searcher, limit=10)
+
+    assert result == ["new0", "new1", "new2", "new3", "new4", "legacy0"]
+    assert len(store.windows) == 2
+    # The second read no longer holds the older chunks: they are counted from the first.
+    assert REGISTRY.get_sample_value(metric) - before == 10
+
+
+async def test_a_version_left_out_and_committed_since_is_let_back_in():
+    """A replacement writes its chunks before its catalog row, so its version can be refused, then committed."""
+    committed_first, replacement = _CATALOG_STAMP, _CATALOG_STAMP + timedelta(hours=1)
+    store = _FilteringStore([*_stamped(4, replacement, "new"), *_stamped(4, committed_first, "old")])
+    searcher = _searcher_over(store, committed_first)
+    searcher._document_repo.get_indexed_documents.side_effect = [
+        {("a", "f"): committed_first},
+        {("a", "f"): replacement},
+        {("a", "f"): replacement},
+    ]
+
+    assert await _related(searcher, limit=4) == ["new0", "new1", "new2", "new3"]
+
+
+async def test_a_version_left_out_and_committed_since_is_let_back_in_after_an_empty_read():
+    """The replaced chunks can be gone by then: the catalog is asked about the file all the same."""
+    committed_first, replacement = _CATALOG_STAMP, _CATALOG_STAMP + timedelta(hours=1)
+    store = _FilteringStore(_stamped(4, replacement, "new"))
+    searcher = _searcher_over(store, committed_first)
+    searcher._document_repo.get_indexed_documents.side_effect = [
+        {("a", "f"): committed_first},
+        {("a", "f"): replacement},
+        {("a", "f"): replacement},
+    ]
+
+    assert await _related(searcher, limit=4) == ["new0", "new1", "new2", "new3"]
+
+
+async def test_the_callers_filter_still_applies_and_ids_are_quoted():
+    old = _stamped(2, _CATALOG_STAMP - timedelta(days=1), "old")
+    for chunk in old:
+        chunk.document_id = 'a "quoted" \\ name'
+    store = _FilteringStore(old)
+    searcher = _searcher_over(store, _CATALOG_STAMP)
+    searcher._document_repo.get_indexed_documents.return_value = {("a", old[0].document_id): _CATALOG_STAMP}
+
+    await _related(searcher, limit=2, filter="page > 1 or page < 0")
+
+    stamp = old[0].metadata["indexed_at"]
+    assert store.filters[0] == "page > 1 or page < 0"
+    assert store.filters[1] == (
+        "(page > 1 or page < 0) and "
+        f'(file_id != "a \\"quoted\\" \\\\ name" or indexed_at is null or indexed_at != "{stamp}")'
+    )
+
+
+async def test_the_reads_and_the_versions_left_out_are_bounded(monkeypatch):
+    monkeypatch.setattr(catalog_searcher, "_FILL_MAX_LEFT_OUT", 3)
+    old = [chunk for day in range(1, 200) for chunk in _stamped(1, _CATALOG_STAMP - timedelta(days=day), f"old{day}-")]
+    store = _FilteringStore(old)
+
+    assert await _related(_searcher_over(store, _CATALOG_STAMP), limit=2) == []
+
+    assert store.windows == [2, 4, 8, 16]
+    assert [(f or "").count("file_id !=") for f in store.filters] == [0, 2, 3, 3]

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
+from datetime import datetime
 from itertools import islice
 from threading import Lock
 from time import monotonic
@@ -17,6 +18,7 @@ from core.retrieval.searcher import RetrievalSearcher
 from core.utils.exceptions import VDBError
 from core.utils.logging import get_logger
 from pymilvus.exceptions import MilvusException
+from services.storage.milvus_store import MilvusVectorStore
 
 logger = get_logger()
 
@@ -35,6 +37,9 @@ _next_short_fill_warning_at = 0.0
 _FILL_GROWTH = 2
 _FILL_MAX_FACTOR = 8
 _FILL_MAX_WINDOW = 16_000
+_FILL_MAX_READS = 4
+# How many older versions a repeated read leaves out in the store: each one lengthens its filter.
+_FILL_MAX_LEFT_OUT = 50
 
 # What a failed read of the vector store raises. The searcher also asks the catalog, for the files to
 # read: a catalog failure is none of these.
@@ -43,6 +48,21 @@ _STORE_READ_ERRORS = (VDBError, MilvusException, grpc.RpcError)
 
 def _fill_window_cap(limit: int) -> int:
     return max(limit, min(limit * _FILL_MAX_FACTOR, _FILL_MAX_WINDOW))
+
+
+def _leaving_out(filter: str | None, versions: Iterable[tuple[str, str]]) -> str | None:
+    """``filter``, leaving out versions the catalog refused, each a file id and the raw ``indexed_at`` of its chunks.
+
+    A chunk without ``indexed_at`` is kept, as the catalog check keeps it: ``!=`` alone would drop it.
+    """
+    literal = MilvusVectorStore._format_value
+    refused = [
+        f"(file_id != {literal(file_id)} or indexed_at is null or indexed_at != {literal(stamp)})"
+        for file_id, stamp in versions
+    ]
+    if not refused:
+        return filter
+    return " and ".join([f"({filter})", *refused] if filter else refused)
 
 
 def _warn_stale(keys: set[tuple[str, str]], dropped_chunks: int) -> None:
@@ -135,11 +155,16 @@ class CatalogSearcher(RetrievalSearcher):
         self._searcher = searcher
         self._document_repo = document_repo
 
-    async def _classify(self, chunks: list[Chunk]) -> tuple[list[Chunk], list[Chunk], list[Chunk]]:
-        """Split chunks into the ones to keep, the orphaned and the stale, without recording anything."""
-        if not chunks:
-            return [], [], []
-        keys = {(chunk.partition, chunk.document_id) for chunk in chunks}
+    async def _classify(
+        self, chunks: list[Chunk], also: Iterable[tuple[str, str]] = ()
+    ) -> tuple[list[Chunk], list[Chunk], list[Chunk], dict[tuple[str, str], datetime]]:
+        """Split chunks into the ones to keep, the orphaned and the stale, without recording anything.
+
+        Also returns the catalog's answer, for the chunks' files and those in ``also``.
+        """
+        keys = {(chunk.partition, chunk.document_id) for chunk in chunks} | set(also)
+        if not keys:
+            return [], [], [], {}
         # No fallback or cache: a catalog outage must never expose deleted files.
         existing = await self._document_repo.get_indexed_documents(keys)
         result, orphaned_chunks, stale_chunks = [], [], []
@@ -151,7 +176,7 @@ class CatalogSearcher(RetrievalSearcher):
                 stale_chunks.append(chunk)
             else:
                 result.append(chunk)
-        return result, orphaned_chunks, stale_chunks
+        return result, orphaned_chunks, stale_chunks, existing
 
     @staticmethod
     def _record(
@@ -177,32 +202,44 @@ class CatalogSearcher(RetrievalSearcher):
             _mark_trace_removals(trace, reasons)
 
     async def _filter(self, chunks: list[Chunk], *, trace: RetrievalTraceBuilder | None = None) -> list[Chunk]:
-        result, orphaned_chunks, stale_chunks = await self._classify(chunks)
+        result, orphaned_chunks, stale_chunks, _ = await self._classify(chunks)
         self._record(orphaned_chunks, stale_chunks, trace)
         return result
 
-    async def _fill(self, fetch: Callable[[int], Awaitable[list[Chunk]]], limit: int) -> list[Chunk]:
-        """Return up to ``limit`` chunks the catalog accepts, widening the read past the ones it drops.
+    async def _fill(
+        self, fetch: Callable[[int, str | None], Awaitable[list[Chunk]]], limit: int, filter: str | None
+    ) -> list[Chunk]:
+        """Return up to ``limit`` chunks the catalog accepts, reading again past the ones it drops.
 
         A limit applied by the store counts orphaned and older-version chunks that are dropped
         afterwards, so a file with a leftover older version could return fewer than it holds. When a
-        read comes back short while the store still has more, it is repeated with a wider window,
-        up to ``_fill_window_cap``. The common case, nothing dropped, stays one read. What was
-        dropped is recorded once, from the read that is returned.
+        read comes back short while the store still has more, it is repeated with a wider window, up
+        to ``_fill_window_cap``, and with the older versions it met left out in the store: however
+        many chunks such a version left, they take no place in the next read. The common case,
+        nothing dropped, stays one read. Each chunk dropped is recorded once, whichever read it was in.
 
-        With enough leftovers to fill the widest window, the result is short, even empty, and a
-        warning says so. When the store fails on a wider read, the chunks an earlier one kept are
-        returned: the catalog confirmed them, and the caller would otherwise lose them all. A
-        catalog failure propagates, as everywhere here.
+        A version is refused against the catalog of that moment. A replacement writes its chunks
+        before its catalog row, so a version left out may be committed by the next read: it is let
+        back in, and the read is repeated.
+
+        When leftovers still fill the last read, the result is short, even empty, and a warning says
+        so. When the store fails on a repeated read, the chunks an earlier one kept are returned:
+        the catalog confirmed them, and the caller would otherwise lose them all. A catalog failure
+        propagates, as everywhere here.
         """
         if limit <= 0:
-            return await self._filter(await fetch(limit))
+            return await self._filter(await fetch(limit, filter))
         cap = _fill_window_cap(limit)
         window = limit
-        kept, orphaned_chunks, stale_chunks = [], [], []
-        while True:
+        kept: list[Chunk] = []
+        orphaned: dict[str, Chunk] = {}
+        stale: dict[str, Chunk] = {}
+        # (partition, file id, raw stamp) of each version left out, and the instant it stands for.
+        left_out: dict[tuple[str, str, str], datetime] = {}
+        for reads in range(1, _FILL_MAX_READS + 1):
+            versions = ((file_id, stamp) for _, file_id, stamp in left_out)
             try:
-                chunks = await fetch(window)
+                chunks = await fetch(window, _leaving_out(filter, versions))
             except _STORE_READ_ERRORS as exc:
                 if not kept:
                     raise
@@ -210,15 +247,40 @@ class CatalogSearcher(RetrievalSearcher):
                     f"Widening a chunk read failed, returning what the narrower one kept: {exc}"
                 )
                 break
-            kept, orphaned_chunks, stale_chunks = await self._classify(chunks)
-            if len(kept) >= limit or len(chunks) < window:
+            files_left_out = {(partition, file_id) for partition, file_id, _ in left_out}
+            kept, orphaned_now, stale_now, existing = await self._classify(chunks, also=files_left_out)
+            orphaned.update((chunk.id, chunk) for chunk in orphaned_now)
+            stale.update((chunk.id, chunk) for chunk in stale_now)
+            if len(kept) >= limit:
                 break
-            if window >= cap:
+            committed = [version for version, instant in left_out.items() if existing.get(version[:2]) == instant]
+            for version in committed:
+                del left_out[version]
+            if len(chunks) < window and not committed:
+                break
+            refused = self._versions(stale_now, _FILL_MAX_LEFT_OUT - len(left_out))
+            left_out.update(refused)
+            if reads == _FILL_MAX_READS or (window >= cap and not refused and not committed):
                 _warn_short_fill(limit=limit, window=window, kept_chunks=len(kept))
                 break
             window = min(window * _FILL_GROWTH, cap)
-        self._record(orphaned_chunks, stale_chunks)
+        for chunk in kept:
+            orphaned.pop(chunk.id, None)
+            stale.pop(chunk.id, None)
+        self._record(list(orphaned.values()), list(stale.values()))
         return kept[:limit]
+
+    @staticmethod
+    def _versions(stale_chunks: list[Chunk], room: int) -> dict[tuple[str, str, str], datetime]:
+        """The versions ``stale_chunks`` belong to, at most ``room`` of them."""
+        versions: dict[tuple[str, str, str], datetime] = {}
+        for chunk in stale_chunks:
+            if len(versions) >= room:
+                break
+            stamp = chunk.metadata.get("indexed_at")
+            if isinstance(stamp, str) and chunk._generation is not None:
+                versions[(chunk.partition, chunk.document_id, stamp)] = chunk._generation
+        return versions
 
     async def search(
         self,
@@ -268,16 +330,17 @@ class CatalogSearcher(RetrievalSearcher):
         filter: str | None = None,
     ) -> list[Chunk]:
         return await self._fill(
-            lambda window: self._searcher.get_csv_row_chunks(
+            lambda window, narrowed: self._searcher.get_csv_row_chunks(
                 partition=partition,
                 file_id=file_id,
                 row_number=row_number,
                 limit=window,
                 allowed_file_ids=allowed_file_ids,
                 table_id=table_id,
-                filter=filter,
+                filter=narrowed,
             ),
             limit,
+            filter,
         )
 
     async def get_related_chunks(
@@ -289,14 +352,15 @@ class CatalogSearcher(RetrievalSearcher):
         filter: str | None = None,
     ) -> list[Chunk]:
         return await self._fill(
-            lambda window: self._searcher.get_related_chunks(
+            lambda window, narrowed: self._searcher.get_related_chunks(
                 partition=partition,
                 relationship_id=relationship_id,
                 limit=window,
                 allowed_file_ids=allowed_file_ids,
-                filter=filter,
+                filter=narrowed,
             ),
             limit,
+            filter,
         )
 
     async def get_ancestor_chunks(
@@ -309,15 +373,16 @@ class CatalogSearcher(RetrievalSearcher):
         filter: str | None = None,
     ) -> list[Chunk]:
         return await self._fill(
-            lambda window: self._searcher.get_ancestor_chunks(
+            lambda window, narrowed: self._searcher.get_ancestor_chunks(
                 partition=partition,
                 file_id=file_id,
                 limit=window,
                 max_ancestor_depth=max_ancestor_depth,
                 allowed_file_ids=allowed_file_ids,
-                filter=filter,
+                filter=narrowed,
             ),
             limit,
+            filter,
         )
 
 
