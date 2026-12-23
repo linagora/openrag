@@ -158,7 +158,9 @@ write them.
 Each process applies the configuration it booted with, so the last one to start wins. A
 replica still on the old configuration or token during a rollout, or a Ray pod that was
 not restarted, re-applies the old list or token hash when it boots. After changing the
-seed users or a token, complete the rollout and restart the Ray pods.
+seed users or a token, complete the rollout and restart the Ray pods, then, once they are
+Ready, the API pods: an API attached to the Ray cluster through `RAY_ADDRESS=ray://…` does
+not reconnect to a new Ray head (see [Rotating a secret](/openrag/documentation/kubernetes/#rotating-a-secret)).
 
 The token is hashed exactly as the environment variable holds it, as for `AUTH_TOKEN`: a
 trailing newline in the Secret becomes part of the token and the client's bearer no longer

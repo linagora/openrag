@@ -219,9 +219,11 @@ an orphaned task can still release its file while its worker runs. The API then
 logs a warning that the running Ray actors predate the fence.
 
 Recreate them once, at a time when no indexing is running. With `ray.enabled:
-true`, delete every Ray pod, head included, as in step 4 of the
-[upgrade guide](/openrag/documentation/upgrading/#4-upgrade-the-release). Restart
-an external Ray cluster yourself. With `ray.enabled: false` (the default) Ray runs
+true`, scale OpenRAG down, delete every Ray pod, head included, and scale OpenRAG
+back up once the new ones are Ready, as in
+[recreate the Ray pods](/openrag/documentation/upgrading/#openrag-235-on-kubernetes-recreate-the-ray-pods):
+an OpenRAG pod attached to the old head does not reconnect. Restart an external
+Ray cluster yourself, then the OpenRAG pods attached to it. With `ray.enabled: false` (the default) Ray runs
 inside the OpenRAG pod, so the pod restart of the upgrade recreates the actors.
 
 ## Sizing indexing
@@ -430,7 +432,7 @@ configuration changes and don't get `openrag.extraEnv`, `extraVolumes` or
 the API then runs in the OpenRAG pods and indexing on the `RayCluster`. Those pods
 are Ray Client drivers, and one connected to a Ray head that restarts does not
 reconnect: it stays live but not ready. Restart them once the new head is up,
-`kubectl rollout restart deploy/<fullname>-openrag`.
+`kubectl rollout restart -n <release namespace> deploy/<fullname>-openrag`.
 Readiness returns 503 when startup is incomplete or PostgreSQL, Milvus, or Ray is
 unavailable. Model checks are reported in the response but do not gate the whole
 API, so optional VLM/STT and partition-specific model endpoints do not remove
@@ -644,7 +646,9 @@ A change to `openrag.seedUsers` changes the ConfigMap checksum and rolls the API
 Deployment. A rotated token is picked up on the next restart: `vaultStaticSecret` restarts
 the Deployment itself, while with `externalSecret` the Secret refreshes on its
 `refreshInterval` and the pods need a `kubectl rollout restart`. Under Ray Serve the API
-runs on the Ray head, which neither mechanism restarts: cycle the head pod after a change.
+runs on the Ray head, which neither mechanism restarts: cycle the head pod after a change,
+then restart the API pods, which otherwise deploy the API again only once their liveness
+probe fails.
 Do not also set `SEED_USERS` in `env.config`; the render fails when both are present, and
 it also fails when an entry carries any key besides `external_user_id`, `display_name`,
 `token_env`, `is_admin` and `partitions` (`name` and `role` inside `partitions`), so a
@@ -654,7 +658,9 @@ Each API process applies the list it booted with, so the last pod to start wins.
 still running the old ConfigMap or Secret mid-rollout, or a Ray pod that was not cycled,
 re-applies the old list or the old token hash when it restarts. After changing
 `openrag.seedUsers` or a token, let the rollout complete and restart the Ray pods, so every
-process that can boot carries the new values.
+process that can boot carries the new values, then, once they are Ready, the API pods, as in
+[Rotating a secret](#rotating-a-secret): an API pod attached to the Ray cluster does not
+reconnect to a new Ray head.
 
 The Secret value is hashed exactly as stored, as for `AUTH_TOKEN`: a trailing newline
 (common with `echo` piped into `base64`) becomes part of the token and the client's bearer

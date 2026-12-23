@@ -50,7 +50,10 @@ env:
     # The API runs under uvicorn in the openrag pods, which the probes and the
     # Ingress target, and sends indexing to the RayCluster. Not Ray Serve: it
     # would run the API in the Ray pods, which don't restart when this
-    # configuration changes and don't get openrag.extraEnv or its volumes.
+    # configuration changes and don't get openrag.extraEnv or its volumes. One
+    # uvicorn process per openrag pod: raise openrag.replicas for capacity (Serve
+    # ran RAY_SERVE_NUM_REPLICAS replicas); each pod takes openrag.resources, its
+    # GPU request included.
     RAY_ADDRESS: 'ray://{{ include "openrag-stack.fullname" . }}-raycluster-head-svc:10001'
     ENABLE_RAY_SERVE: "false"
 

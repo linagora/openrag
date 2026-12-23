@@ -20,9 +20,10 @@
    and the chart would take the address for an external cluster. The same
    Service name in another namespace is another release's cluster, and allowed. */ -}}
 {{- $ownHead := printf "%s-raycluster-head-svc" (include "openrag-stack.fullname" .) -}}
-{{- $ownHeadAddress := printf "^(ray://)?%s(\\.%s(\\.svc(\\.[A-Za-z0-9.-]+)?)?)?(:[0-9]+)?/?$" (regexQuoteMeta $ownHead) (regexQuoteMeta .Release.Namespace) -}}
+{{- /* Case-insensitive, as DNS is, and with or without the root's trailing dot. */ -}}
+{{- $ownHeadAddress := printf "(?i)^(ray://)?%s(\\.%s(\\.svc(\\.[A-Za-z0-9-]+)*)?)?\\.?(:[0-9]+)?/?$" (regexQuoteMeta $ownHead) (regexQuoteMeta .Release.Namespace) -}}
 {{- if and (not .Values.ray.enabled) (regexMatch $ownHeadAddress (include "openrag-stack.rayAddress" .)) -}}
-{{- fail (printf "ray.enabled=false with RAY_ADDRESS=%s: that is the head Service of this release's RayCluster, which ray.enabled=false does not render. Set ray.enabled=true, or remove RAY_ADDRESS to run the embedded Ray, or point it at a cluster you run yourself." (include "openrag-stack.rayAddress" .)) -}}
+{{- fail (printf "ray.enabled=false with a RAY_ADDRESS naming %s: that is the head Service of this release's RayCluster, which ray.enabled=false does not render. Set ray.enabled=true, or remove RAY_ADDRESS to run the embedded Ray, or point it at a cluster you run yourself." $ownHead) -}}
 {{- end -}}
 {{- /* With neither ray.enabled, nor a RAY_ADDRESS, nor ray.externalCluster
    (openrag-stack.embeddedRay), each openrag pod starts its own Ray: its own

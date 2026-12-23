@@ -162,6 +162,11 @@ env:
 Put it in `env.config` even when an `env.existingSecret` already carries it: the
 chart cannot read that Secret, and the Secret's copy still wins at runtime.
 
+The reverse is refused too: `ray.enabled: false` with a `RAY_ADDRESS` naming this
+release's own head Service (`values-linagora.yaml` with `ray.enabled: false` on
+top, say), which the chart then doesn't render. Set `ray.enabled: true`, or remove
+`RAY_ADDRESS` to run the embedded Ray, or point it at a cluster you run yourself.
+
 The Ray pods read the same ConfigMap, but only when they start, and nothing
 they run uses this `RAY_ADDRESS`: they need no restart for it, and run the same
 with it once they next restart. Under Ray Serve, the upgrade also opens the
@@ -181,26 +186,39 @@ configuration, beside the new API, and each of its replicas holds a CPU of the
 cluster (Ray Serve's default), which indexing then lacks. Stop it before
 `helm upgrade`, not after:
 
-1. Stop traffic and wait until no indexing task is active, as in
+`NS`, `RELEASE`, `FULLNAME` and `VALUES` are as in
+[2.2.x to 2.3.0 on Kubernetes](#22x-to-230-on-kubernetes), and `CHART_VERSION`
+is this release's chart version.
+
+1. Set `openrag.replicas` in your values to the capacity you need. The API ran
+   as `RAY_SERVE_NUM_REPLICAS` Serve replicas (`4` by default); under uvicorn it
+   runs one process per OpenRAG pod, and each pod takes `openrag.resources`, a
+   GPU included by default. Then check that this release's chart renders your
+   values, before the API stops: it refuses `ray.enabled: true` without a
+   `RAY_ADDRESS` in `env.config`, among others. Pass every `--set` you deploy
+   with:
+
+   ```bash
+   helm upgrade "$RELEASE" oci://ghcr.io/linagora/openrag-stack --version "$CHART_VERSION" -n "$NS" -f "$VALUES" --dry-run > /dev/null
+   ```
+
+   Then stop traffic and wait until no indexing task is active, as in
    [where uploaded files are stored](#openrag-238-where-uploaded-files-are-stored).
 2. Scale OpenRAG to zero, so that no pod of the previous release deploys the
-   application again, and delete it. Wait until the last command prints
-   `Application "default" does not exist.` (`NS` and `FULLNAME` as in
-   [2.2.x to 2.3.0 on Kubernetes](#22x-to-230-on-kubernetes)):
+   application again, and wait for its pods to be gone (if `kubectl wait` reports
+   no matching resources, they already are). Then delete the application, and
+   wait until it is gone: `serve shutdown` only sends the request.
 
    ```bash
    kubectl scale -n "$NS" deploy/"$FULLNAME-openrag" --replicas=0
    kubectl wait -n "$NS" pod -l app.kubernetes.io/name=openrag,app.kubernetes.io/instance="$FULLNAME" --for=delete --timeout=10m
    HEAD_POD=$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster",ray.io/node-type=head -o name)
    kubectl exec -n "$NS" "$HEAD_POD" -- /app/.venv/bin/serve shutdown -a http://localhost:8265 -y
-   kubectl exec -n "$NS" "$HEAD_POD" -- /app/.venv/bin/serve status -a http://localhost:8265 -n default
+   until kubectl exec -n "$NS" "$HEAD_POD" -- /app/.venv/bin/serve status -a http://localhost:8265 -n default 2>&1 | grep -q 'does not exist'; do sleep 5; done
    ```
 
-3. Run `helm upgrade`. It sets `openrag.replicas` back from your values. The API
-   ran as `RAY_SERVE_NUM_REPLICAS` Serve replicas (`4` by default); under uvicorn
-   it runs one process per OpenRAG pod, so set `openrag.replicas` to the capacity
-   you need first: each replica takes the OpenRAG pod's `openrag.resources`, a GPU
-   included by default.
+3. Run `helm upgrade` with the same values and flags, without `--dry-run`. It
+   sets `openrag.replicas` back from your values.
 
 ## OpenRAG UNRELEASED: where uploaded files are stored
 
@@ -406,7 +424,8 @@ in the database changes. Files no row names are not copied.
    keep the store they were created with, and the Ray pods the environment they
    started with: delete every Ray pod after the upgrade, as in
    [recreate the Ray pods](#openrag-235-on-kubernetes-recreate-the-ray-pods), and
-   restart an external cluster with the new settings.
+   restart an external cluster with the new settings, then the OpenRAG pods
+   attached to it.
    The Ray pods no longer mount the data volume; the `openrag` pods keep it until
    you set `uploadStore.s3.mountDataVolume: false`.
 7. Remove the copies of files deleted before the switch. The script deletes nothing
@@ -848,7 +867,9 @@ The fence that holds a file while an orphaned indexing worker may still write to
 it lives in the Ray actors, and these upgrades keep the indexer generation `v13`,
 so actors already running are not replaced. On a shared Ray cluster
 (`ray.enabled: true`, or an external cluster) restart the Ray cluster once after
-the upgrade, at a time when no indexing is running, so the actors are recreated.
+the upgrade, at a time when no indexing is running, so the actors are recreated,
+then OpenRAG, which does not reconnect to a new Ray head: with the chart's cluster,
+as in [recreate the Ray pods](#openrag-235-on-kubernetes-recreate-the-ray-pods).
 Until then the API logs a warning that the running Ray actors predate the fence.
 With Ray inside the OpenRAG pod or container (`ray.enabled: false`, or Docker
 Compose without a separate Ray cluster), the upgrade restarts Ray and recreates

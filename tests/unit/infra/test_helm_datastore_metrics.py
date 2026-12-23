@@ -491,17 +491,22 @@ def test_the_production_values_run_the_api_against_the_ray_cluster(tmp_path: Pat
         (["-f", str(CHART_DIR / "values-linagora.yaml"), "--set", "ray.enabled=false"], True),
         (["--set", "env.config.RAY_ADDRESS=ray://openrag-raycluster-head-svc.rag.svc.cluster.local:10001"], True),
         (["--set", "fullnameOverride=x", "--set", "env.config.RAY_ADDRESS=ray://x-raycluster-head-svc:10001"], True),
+        # DNS is case-insensitive, and the root's trailing dot names the same host.
+        (["--set", "env.config.RAY_ADDRESS=ray://OPENRAG-RAYCLUSTER-HEAD-SVC:10001"], True),
+        (["--set", "env.config.RAY_ADDRESS=ray://openrag-raycluster-head-svc.rag.:10001"], True),
         # The same name in another namespace is another release's cluster.
         (["--set", "env.config.RAY_ADDRESS=ray://openrag-raycluster-head-svc.other:10001"], False),
         (["--set", "env.config.RAY_ADDRESS=ray://my-head:10001"], False),
     ],
-    ids=["overlay", "own-head-fqdn", "own-head-fullname", "other-namespace", "external"],
+    ids=["overlay", "own-head-fqdn", "own-head-fullname", "uppercase", "trailing-dot", "other-namespace", "external"],
 )
 def test_an_address_naming_the_unrendered_head_is_refused(tmp_path: Path, values: list[str], refused: bool) -> None:
     result = _render(_chart(tmp_path), *values)
     assert (result.returncode != 0) is refused, result.stderr
     if refused:
         assert "that is the head Service of this release's RayCluster" in result.stderr
+        # The Service it names, not the value, which may come from env.secrets.
+        assert "RAY_ADDRESS=" not in result.stderr
 
 
 @requires_helm
