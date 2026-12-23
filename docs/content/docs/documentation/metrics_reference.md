@@ -305,9 +305,10 @@ Since UNRELEASED. They describe `INDEXING_BACKEND=queue`; with `ray` they stay a
   be read within two seconds. They have a query of their own, so a slow one never withdraws the two
   gauges KEDA scales on.
 - **The five counters** are counted by the process that made the change, once its transaction has
-  committed: aggregate with `sum(rate(...))`. `worker` means the queue worker's own registry, which no
-  endpoint serves yet, so only what the API counts can be scraped: supersessions, and the expired
-  leases whose sweeper round an API process ran. Until then, tell a dead worker from the gauges.
+  committed: aggregate with `sum(rate(...))` over the API and the queue workers. Claims and lost
+  leases come from the workers' own `/metrics` (port `9464`) only. Reclaimed jobs come from
+  whichever process ran the sweeper's round, and poisoned ones from that process or the worker that
+  ran the job, so without the workers' target part of them is missing. A deployment that doesn't scrape the workers can still tell a dead one from the gauges.
 - `openrag_jobs_reclaimed_total` doesn't count a worker that shuts down: it gives its jobs back itself.
   A job reclaimed after its worker died runs once more alone, so one bad file can't take others down
   with it again.
