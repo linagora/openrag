@@ -115,6 +115,13 @@ ENGINE_CLOSE_TIMEOUT_SECONDS = ENGINE_CLOSE_GRACE_SECONDS + 10.0
 #: two workers whose settings disagree, in a rolling deploy, would otherwise
 #: send it back and forth as fast as they claim (#1585).
 REROUTE_DELAY_SECONDS = 5.0
+#: How long a reroute waits after a give-back that failed, doubled each time
+#: up to the longest. The run keeps
+#: its claim meanwhile, so the heartbeat keeps the lease: left to expire, the
+#: lease would come back through the sweeper, which can't tell an attempt that
+#: never started, and charges a solo job a failure for it.
+REROUTE_RETRY_FIRST_SECONDS = 1.0
+REROUTE_RETRY_MAX_SECONDS = 30.0
 
 #: Opens a job repository on a connection of the caller's thread's event loop,
 #: and returns it with the coroutine that closes it.
@@ -337,7 +344,7 @@ class QueueWorker:
         self._vectors = vector_store
         self._lanes = list(lanes)
         self._lane_limits = {lane: lane_concurrency.get(lane, concurrency) for lane in self._lanes}
-        # Whether the lanes have started and the loop claims: what a probe reads.
+        # Whether the lanes have started and the loop claims (``ready``).
         self._ready = False
         self._lease_seconds = lease_seconds
         self._grace = shutdown_grace_seconds
@@ -539,7 +546,12 @@ class QueueWorker:
             # unwinding past it gives its jobs back if it ends before the
             # process does, or leaves their leases to expire.
             claim.cancel()
-            await asyncio.wait({claim}, timeout=CLEANUP_TIMEOUT_SECONDS)
+            try:
+                await asyncio.wait({claim}, timeout=CLEANUP_TIMEOUT_SECONDS)
+            except asyncio.CancelledError:
+                # Cancelled again while it waits: the claim is held all the same.
+                self._hold(asyncio.ensure_future(self._give_back_late_claim(claim)))
+                raise
             if not claim.done():
                 self._hold(asyncio.ensure_future(self._give_back_late_claim(claim)))
             elif not claim.cancelled() and claim.exception() is None:
@@ -569,7 +581,9 @@ class QueueWorker:
         return claimed
 
     def _running_in(self, lane: str) -> int:
-        return sum(1 for run in self._runs.values() if run.job.lane == lane)
+        # Not a run whose report has ended its job: its parse and its writes are
+        # done, and only its callback and its upload's settlement are left.
+        return sum(1 for run in self._runs.values() if run.job.lane == lane and run.ended is None)
 
     async def _give_back_late_claim(self, claim: asyncio.Future[list[IndexationJob]]) -> None:
         try:
@@ -922,8 +936,11 @@ class QueueWorker:
             # unstarted and uncharged. A parser that needs none (the cpu lane's)
             # runs on any worker, so that job runs here: given back, it would
             # wait on a deployment that runs no cpu worker.
-            if job.filename is not None:
-                lane = self._runtime.lane_for(job.filename, metadata.get("mimetype"), indexation_config)
+            # By the name the parse detects the type from, not the stored one:
+            # sanitized, a name such as ``.pdf`` loses the extension the parse sees.
+            parsed_name = metadata.get("original_filename") or job.filename
+            if parsed_name is not None:
+                lane = self._runtime.lane_for(parsed_name, metadata.get("mimetype"), indexation_config)
                 if lane != job.lane and (lane in self._lanes or backend_for_lane(lane) is not None):
                     await self._reroute(run, lane, log)
                     return
@@ -1063,9 +1080,15 @@ class QueueWorker:
         once every worker runs the same settings.
         """
         log.warning("The job's file now parses on another lane; giving it back there", lane=run.job.lane, to_lane=lane)
-        await self._return_lease(run, log, lane=lane)
+        # Until it is given back, or the run is stopped: a lost lease, or the
+        # drain, whose stop gives the job back on its old lane.
+        retry = REROUTE_RETRY_FIRST_SECONDS
+        while not await self._return_lease(run, log, lane=lane):
+            await asyncio.sleep(retry)
+            retry = min(retry * 2, REROUTE_RETRY_MAX_SECONDS)
 
-    async def _return_lease(self, run: _Run, log: Any, *, lane: str | None = None) -> None:
+    async def _return_lease(self, run: _Run, log: Any, *, lane: str | None = None) -> bool:
+        """False when the give-back failed, and the job is still this attempt's."""
         job = run.job
         try:
             async with asyncio.timeout(GIVE_BACK_TIMEOUT_SECONDS):
@@ -1081,7 +1104,7 @@ class QueueWorker:
                     )
         except Exception as exc:  # noqa: BLE001 - the sweeper reclaims it once its lease expires
             log.warning("Could not give a stopped queue job back", error=str(exc) or type(exc).__name__)
-            return
+            return False
         log.info(
             "Job given back on shutdown" if lane is None else "Job given back on its new lane",
             outcome=outcome.value if outcome is not None else "stale",
@@ -1092,6 +1115,7 @@ class QueueWorker:
             # settle. Told by the give-back's own transaction, so a read that
             # fails afterwards can't lose it.
             run.ended = DocumentStatus.CANCELLED
+        return True
 
     async def _after_run(self, run: _Run, path: str, log: Any) -> None:
         """Once this attempt's own report ended the job: its callback, then its upload.

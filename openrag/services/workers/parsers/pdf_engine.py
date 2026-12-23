@@ -238,6 +238,9 @@ class LocalPdfEngine:
             return
         if self._preparing is None:
             self._preparing = asyncio.create_task(self._prepare())
+            # Read even when the start that awaited it was cancelled (the
+            # worker's stop, its start timeout): the shield leaves it running.
+            self._preparing.add_done_callback(_retrieve_outcome)
         await asyncio.shield(self._preparing)
         # Closed while preparing: its threads are shut down.
         if self._closed:

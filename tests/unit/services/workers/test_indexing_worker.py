@@ -921,6 +921,40 @@ async def test_a_claim_slow_to_unwind_from_a_cancel_does_not_hold_up_the_run(mon
 
 
 @pytest.mark.asyncio
+async def test_a_claim_whose_bounded_wait_is_cancelled_again_still_gives_its_jobs_back() -> None:
+    jobs = _Jobs()
+    jobs.claimed = [_job(1, "job-1")]
+    worker, _ = _decider(jobs)
+    worker._lane_limits = {"cpu": 1}
+    worker._shutdown = asyncio.Event()
+    claiming = asyncio.Event()
+    unwinding = asyncio.Event()
+    unwound = asyncio.Event()
+
+    async def claim_slow_to_unwind(**_kwargs: Any) -> list[IndexationJob]:
+        claiming.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            unwinding.set()
+            await unwound.wait()
+        return jobs.claimed
+
+    jobs.claim_jobs = claim_slow_to_unwind
+    running = asyncio.create_task(worker._claim())
+    await asyncio.wait_for(claiming.wait(), 5)
+    running.cancel()
+    await asyncio.wait_for(unwinding.wait(), 5)
+    running.cancel()  # again, while it waits for the claim
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(running, 5)
+    unwound.set()
+    await worker._finish_held()
+    assert jobs.given_back == [{"job_id": "job-1", "attempt": 1, "owner": "me"}]
+
+
+@pytest.mark.asyncio
 async def test_a_stalled_give_back_at_shutdown_does_not_hold_up_the_drain() -> None:
     jobs = _Jobs()
     jobs.claimed = [_job(1)]
@@ -1187,6 +1221,61 @@ async def test_a_job_goes_to_its_new_lane_when_that_lane_s_engine_is_elsewhere_o
     assert runtime.routed == [(filename, mimetype, None)]
     assert [(entry["lane"], entry["delay_seconds"]) for entry in jobs.given_back] == [(now_on, REROUTE_DELAY_SECONDS)]
     assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_reroute_whose_give_back_fails_keeps_the_job_and_tries_again(monkeypatch) -> None:
+    """Left to its lease, the job would come back through the sweeper, which charges a solo job that never ran."""
+    import services.workers.indexing_worker as indexing_worker
+
+    monkeypatch.setattr(indexing_worker, "REROUTE_RETRY_FIRST_SECONDS", 0.01)
+    jobs = _Jobs()
+    worker, runtime = _decider(jobs)
+    calls: list[str] = []
+    _ordered(worker, runtime, calls)
+    runtime.lane = "gpu-marker"
+    failures = [ConnectionError("stalled"), ConnectionError("stalled")]
+    give_back = jobs.give_back_job
+
+    async def give_back_after_two_failures(**kwargs: Any) -> DocumentStatus | None:
+        if failures:
+            raise failures.pop()
+        return await give_back(**kwargs)
+
+    jobs.give_back_job = give_back_after_two_failures
+
+    await worker._run_attempt(
+        _pdf_run(), {}, {"file_id": "f1", "mimetype": "application/pdf"}, "/data/a.pdf", MagicMock()
+    )
+
+    assert [entry["lane"] for entry in jobs.given_back] == ["gpu-marker"]
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_job_routes_by_the_name_its_parse_reads() -> None:
+    """Sanitized, ``.pdf`` is stored as ``pdf``: no extension, though the parse reads it as a PDF."""
+    jobs = _Jobs()
+    worker, runtime = _decider(jobs)
+    calls: list[str] = []
+    _ordered(worker, runtime, calls)
+    runtime.lane = "gpu-marker"
+
+    await worker._run_attempt(
+        _pdf_run(filename="pdf"), {}, {"file_id": "f1", "original_filename": ".pdf"}, "/data/pdf", MagicMock()
+    )
+
+    assert runtime.routed == [(".pdf", None, None)]
+
+
+def test_a_run_whose_report_ended_its_job_frees_its_lane_slot() -> None:
+    """Its callback and its upload's settlement are left: its parse and writes are done."""
+    worker, _ = _decider(_Jobs(), lanes=["gpu-marker"])
+    running, ended = _pdf_run("gpu-marker"), _pdf_run("gpu-marker")
+    ended.ended = DocumentStatus.COMPLETED
+    worker._runs = {("job-1", 1): running, ("job-2", 1): ended}
+
+    assert worker._running_in("gpu-marker") == 1
 
 
 @pytest.mark.asyncio

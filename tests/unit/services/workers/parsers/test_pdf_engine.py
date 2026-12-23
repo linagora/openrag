@@ -308,6 +308,38 @@ async def test_a_caller_cancelled_while_the_backend_loads_leaves_one_load(engine
     assert len(loads) == 1
 
 
+async def test_a_load_that_fails_after_its_start_was_cancelled_leaves_no_unread_error():
+    """The shield keeps the load running past the cancelled start: its error is read all the same."""
+    loading = threading.Event()
+    release = threading.Event()
+
+    def prepare():
+        loading.set()
+        release.wait(5)
+        raise ValueError("no model")
+
+    engine = _engine(prepare=prepare)
+    unread: list[dict] = []
+    loop = asyncio.get_running_loop()
+    loop.set_exception_handler(lambda _loop, context: unread.append(context))
+    try:
+        start = asyncio.create_task(engine.start())
+        await _until(loading.is_set)
+        start.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await start
+        preparing = engine._preparing
+        release.set()
+        await asyncio.wait({preparing})
+        del preparing
+        gc.collect()
+    finally:
+        loop.set_exception_handler(None)
+        await engine.close(grace=0)
+
+    assert unread == []
+
+
 async def test_a_conversion_waiting_on_the_first_start_stops_when_the_engine_closes(tmp_path):
     loading = threading.Event()
 
