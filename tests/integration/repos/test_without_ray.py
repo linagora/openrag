@@ -107,6 +107,8 @@ def ray_calls(monkeypatch) -> list[str]:
 
         return call
 
+    # Already started, Ray would answer calls that go through neither of the two below.
+    assert not ray.is_initialized()
     monkeypatch.setattr(ray, "init", refuse("ray.init"))
     monkeypatch.setattr(ray, "get_actor", refuse("ray.get_actor"))
     return calls
