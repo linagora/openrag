@@ -4,7 +4,7 @@
 import json
 import sys
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import IO, Any
 
 from _bootstrap import ensure_openrag_source_path
@@ -28,7 +28,7 @@ def _list_partitions(conn) -> list[dict]:
 
 
 def _add_file_to_partition(
-    conn, file_id: str, partition: str, file_metadata: dict, user_id: int, indexed_at: datetime | None = None
+    conn, file_id: str, partition: str, file_metadata: dict, user_id: int, indexed_at: datetime
 ) -> bool:
     existing = conn.execute(
         select(files_table.c.id).where(
@@ -58,7 +58,7 @@ def _add_file_to_partition(
             created_by=user_id,
             relationship_id=file_metadata.get("relationship_id"),
             parent_id=file_metadata.get("parent_id"),
-            **({"indexed_at": indexed_at} if indexed_at else {}),
+            indexed_at=indexed_at,
         )
     )
     conn.execute(
@@ -78,7 +78,7 @@ def read_rdb_section(
     user_id: int,
     verbose: bool = False,
     dry_run: bool = False,
-    undated: set[tuple[str, str]] | None = None,
+    undated: dict[tuple[str, str], datetime] | None = None,
 ) -> None:
     """
     Reads and restores a relational database (RDB) section from the backup file.
@@ -93,7 +93,7 @@ def read_rdb_section(
         user_id:              User id to pass to PartitionFileManager
         verbose:              If True, logs additional info.
         dry_run:              If True, no changes are made to the database.
-        undated:              Collects the (partition, file_id) of added files whose backup has no indexing time.
+        undated:              Collects the added files whose backup has no indexing time, with the time stored for now.
     """
     try:
         line = next(fh)
@@ -124,10 +124,11 @@ def read_rdb_section(
             raise
 
         indexed_at = parse_indexed_at(doc.pop("_openrag_indexed_at", None))
+        stored_at = indexed_at or datetime.now(UTC)
 
         if not dry_run:
             try:
-                res = _add_file_to_partition(conn, doc["file_id"], part["name"], doc, user_id, indexed_at)
+                res = _add_file_to_partition(conn, doc["file_id"], part["name"], doc, user_id, stored_at)
             except Exception as e:
                 logger.exception(
                     f"{type(e)} in _add_file_to_partition({doc['file_id']}, {part['name']}, ...)\n" + str(e)
@@ -141,7 +142,7 @@ def read_rdb_section(
                 added_documents[part["name"]] = set()
             added_documents[part["name"]].add(doc["file_id"])
             if indexed_at is None and undated is not None:
-                undated.add((part["name"], doc["file_id"]))
+                undated[part["name"], doc["file_id"]] = stored_at
         else:
             logger.error(f"Can't add file {doc['file_id']} to partition {part['name']}")
 
@@ -191,7 +192,7 @@ def read_vdb_section(
     verbose: bool = False,
     dry_run: bool = False,
     conn=None,
-    undated: set[tuple[str, str]] | None = None,
+    undated: dict[tuple[str, str], datetime] | None = None,
 ) -> None:
     """
     Reads and restores a vector database (VDB) section from the backup file.
@@ -244,7 +245,7 @@ def read_vdb_section(
     if len(batch) > 0:
         insert_into_vdb(client, collection_name, batch, logger, verbose, dry_run)
 
-    if newest and not dry_run:
+    if newest:
         for (partition, file_id), (_, stamp) in newest.items():
             if len(generations.get((partition, file_id), ())) > 1:
                 logger.warning(
@@ -252,12 +253,18 @@ def read_vdb_section(
                     f"does not say which one was current: using the newest, {stamp.isoformat()}. "
                     "Index the file again if that version was never completed."
                 )
-            conn.execute(
-                files_table.update()
-                .where(files_table.c.partition_name == partition, files_table.c.file_id == file_id)
-                .values(indexed_at=stamp)
-            )
-        conn.commit()
+            if not dry_run:
+                conn.execute(
+                    files_table.update()
+                    .where(
+                        files_table.c.partition_name == partition,
+                        files_table.c.file_id == file_id,
+                        files_table.c.indexed_at == undated[partition, file_id],
+                    )
+                    .values(indexed_at=stamp)
+                )
+        if not dry_run:
+            conn.commit()
 
 
 def open_backup_file(file_name: str, logger: Any) -> IO[str]:
@@ -374,7 +381,7 @@ def main():
     try:
         with open_backup_file(args.input, logger) as fh, create_engine(database_url).connect() as conn:
             added_documents = {}
-            undated: set[tuple[str, str]] = set()
+            undated: dict[tuple[str, str], datetime] = {}
 
             for line in fh:
                 line = line.strip()

@@ -49,7 +49,9 @@ class FakeCatalog:
             row = {"indexed_at": RESTORED, **params}
             self.files[row["partition_name"], row["file_id"]] = row
         elif sql.startswith("UPDATE files"):
-            self.files[params["partition_name_1"], params["file_id_1"]]["indexed_at"] = params["indexed_at"]
+            row = self.files[params["partition_name_1"], params["file_id_1"]]
+            if row["indexed_at"] == params["indexed_at_1"]:
+                row["indexed_at"] = params["indexed_at"]
         result = MagicMock()
         result.first.return_value = None
         return result
@@ -65,9 +67,15 @@ def _chunk(stamp, file_id="report", marked=True):
     return chunk
 
 
-def _restore(restore, documents, chunks, batch_size=2, dry_run=False, logger=None):
-    catalog, client, added, undated = FakeCatalog(), MagicMock(), {}, set()
-    client.insert.side_effect = lambda collection_name, data: {"insert_count": len(data)}
+def _restore(restore, documents, chunks, batch_size=2, dry_run=False, logger=None, on_insert=None):
+    catalog, client, added, undated = FakeCatalog(), MagicMock(), {}, {}
+
+    def insert(collection_name, data):
+        if on_insert:
+            on_insert(catalog)
+        return {"insert_count": len(data)}
+
+    client.insert.side_effect = insert
     rdb = [{"name": "docs"}, *documents]
     restore.read_rdb_section(
         io.StringIO("".join(json.dumps(line) + "\n" for line in rdb) + "\n"),
@@ -154,6 +162,8 @@ async def test_an_older_backup_takes_the_time_of_the_newest_marked_chunk(restore
 
 
 def test_an_older_backup_of_unmarked_chunks_takes_the_newest_time(restore):
+    started = datetime.now(UTC)
+
     catalog, _ = _restore(
         restore,
         [{"file_id": "report"}, {"file_id": "undated"}],
@@ -161,10 +171,22 @@ def test_an_older_backup_of_unmarked_chunks_takes_the_newest_time(restore):
     )
 
     assert catalog.files["docs", "report"]["indexed_at"] == INDEXED
-    assert catalog.files["docs", "undated"]["indexed_at"] == RESTORED
+    assert catalog.files["docs", "undated"]["indexed_at"] >= started
 
 
-def test_an_older_backup_with_several_marked_versions_warns_per_file(restore):
+def test_a_file_replaced_during_the_restore_keeps_its_new_time(restore):
+    replaced = INDEXED + timedelta(days=30)
+
+    def replace(catalog):
+        catalog.files["docs", "report"]["indexed_at"] = replaced
+
+    catalog, _ = _restore(restore, [{"file_id": "report"}], [_chunk(INDEXED)], on_insert=replace)
+
+    assert catalog.files["docs", "report"]["indexed_at"] == replaced
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_an_older_backup_with_several_marked_versions_warns_per_file(restore, dry_run):
     logger = MagicMock()
 
     _restore(
@@ -178,6 +200,7 @@ def test_an_older_backup_with_several_marked_versions_warns_per_file(restore):
             _chunk(INDEXED + timedelta(days=1), file_id="clean", marked=False),
         ],
         logger=logger,
+        dry_run=dry_run,
     )
 
     (message,) = (call.args[0] for call in logger.warning.call_args_list)
