@@ -26,6 +26,7 @@ from core.ports.remote_provider import (
 from core.utils.exceptions import (
     ConfigError,
     InferenceConnectionError,
+    InferenceTimeoutError,
     RemoteInvalidResultError,
     RemoteParseCancelledError,
     RemoteParseFailedError,
@@ -33,6 +34,7 @@ from core.utils.exceptions import (
     RemoteProviderBusyError,
 )
 from core.utils.failure_kind import classify_failure
+from services.inference.parsers.remote import engine as remote_engine
 from services.inference.parsers.remote.engine import RemoteEngineSettings, RemoteParsingEngine
 
 T0 = datetime(2026, 12, 16, 9, 0, tzinfo=UTC)
@@ -386,6 +388,78 @@ async def test_a_job_past_max_wait_is_cancelled_remotely_and_times_out():
     assert clock.t - T0 == timedelta(seconds=60)
     failure = classify_failure(raised.value)
     assert (failure.error_code, failure.retryable) == ("remote_timeout", True)
+
+
+class TricklingProvider(ScriptedProvider):
+    """Takes ``seconds`` over each call of ``slow``, as a provider sending its answer byte by byte."""
+
+    def __init__(self, *slow: str, seconds: float = 30.0, **kw) -> None:
+        super().__init__(**kw)
+        self.slow = slow
+        self.seconds = seconds
+
+    async def _trickle(self, operation: str) -> None:
+        if operation in self.slow:
+            await asyncio.sleep(self.seconds)
+
+    async def submit(self, *args, **kw):
+        await self._trickle("submit")
+        return await super().submit(*args, **kw)
+
+    async def status(self, remote_id):
+        await self._trickle("status")
+        return await super().status(remote_id)
+
+    async def fetch_result(self, remote_id, **kw):
+        await self._trickle("fetch")
+        return await super().fetch_result(remote_id, **kw)
+
+    async def cancel(self, remote_id):
+        await super().cancel(remote_id)
+        await self._trickle("cancel")
+
+
+async def test_a_poll_still_trickling_in_at_the_deadline_is_cut_and_the_job_times_out(monkeypatch):
+    monkeypatch.setattr(remote_engine, "_CANCEL_TIMEOUT_S", 0.05)
+    provider = TricklingProvider("status", "cancel")
+    job = FakeJob()
+
+    async with asyncio.timeout(5):
+        with pytest.raises(RemoteParseTimeoutError):
+            await parse(engine(provider, Clock(), max_wait_s=0.05), job)
+
+    assert provider.cancels == ["r-1"]
+    assert job.ref is None
+
+
+async def test_a_submission_still_trickling_in_at_the_deadline_is_an_outage():
+    async with asyncio.timeout(5):
+        with pytest.raises(InferenceTimeoutError) as raised:
+            await parse(engine(TricklingProvider("submit"), Clock(), max_wait_s=0.05), FakeJob())
+
+    assert classify_failure(raised.value).error_code == "dependency_unavailable"
+
+
+async def test_a_succeeded_jobs_result_may_arrive_past_the_deadline():
+    provider = TricklingProvider("fetch", seconds=0.2, statuses=[RemoteStatus("succeeded")])
+
+    parsed = await parse(engine(provider, Clock(), max_wait_s=0.05), FakeJob())
+
+    assert parsed.page_count == 2
+    assert provider.cancels == []
+
+
+async def test_a_result_that_never_finishes_arriving_keeps_the_remote_job(monkeypatch):
+    monkeypatch.setattr(remote_engine, "_FETCH_GRACE_S", 0.05)
+    provider = TricklingProvider("fetch", statuses=[RemoteStatus("succeeded")])
+    job = FakeJob()
+
+    async with asyncio.timeout(5):
+        with pytest.raises(InferenceTimeoutError):
+            await parse(engine(provider, Clock(), max_wait_s=0.05), job)
+
+    assert job.ref is not None and job.ref.remote_id == "r-1"
+    assert provider.cancels == []
 
 
 async def test_the_wait_counts_from_the_first_submission_across_attempts():

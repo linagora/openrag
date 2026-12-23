@@ -12,7 +12,9 @@ provider's API. This engine runs a parse through any of them, the same way:
   (``gone``) is submitted again, once.
 - **Wait.** Polls every ``poll_interval_s`` with jitter, until ``max_wait_s``
   after the first submission, counted across attempts. Past it, the remote job
-  is cancelled and the parse fails as ``remote_timeout``.
+  is cancelled and the parse fails as ``remote_timeout``. A call the provider
+  answers too slowly is cut there too; only the result of a job that succeeded
+  gets a few minutes more.
 - **Cancel.** A cancel of the job, seen between polls, cancels the remote job
   and ends the parse. A parse whose own task is cancelled (its worker lost the
   lease, or is shutting down) leaves the remote job running: the next attempt
@@ -55,6 +57,7 @@ from core.ports.remote_provider import (
 )
 from core.utils.exceptions import (
     ConfigError,
+    InferenceTimeoutError,
     OpenRAGError,
     RemoteInvalidResultError,
     RemoteParseCancelledError,
@@ -69,6 +72,14 @@ logger = get_logger()
 _MIB = 1024 * 1024
 _READ_CHUNK = _MIB
 _IMAGE_FETCH_CONCURRENCY = 8
+#: What fetching a result may take, however near the deadline: the parse is done.
+_FETCH_GRACE_S = 300.0
+#: What a cancel may take. It is sent past the deadline, which can't bound it.
+_CANCEL_TIMEOUT_S = 30.0
+
+
+class _CallCutError(InferenceTimeoutError):
+    """A provider call the engine cut at its bound, rather than the adapter at its own."""
 
 
 class ImageFetcher(Protocol):
@@ -173,7 +184,9 @@ class RemoteParsingEngine:
             if await self._wait(job, ref) == "succeeded":
                 deadline = self._deadline(ref)
                 return await self._ask(
-                    lambda: provider.fetch_result(ref.remote_id, max_bytes=self._settings.max_result_bytes), deadline
+                    lambda: provider.fetch_result(ref.remote_id, max_bytes=self._settings.max_result_bytes),
+                    deadline,
+                    at_least=_FETCH_GRACE_S,
                 )
             # gone
             if resubmissions >= 1:
@@ -227,12 +240,11 @@ class RemoteParsingEngine:
                 await self._cancel_remote(ref)
                 raise RemoteParseCancelledError(f"The job was cancelled while {provider.name} parsed it.")
             if self._now() >= deadline:
-                await self._cancel_remote(ref)
-                await self._forget(job)
-                raise RemoteParseTimeoutError(
-                    f"{provider.name} did not finish within {self._settings.max_wait_s:g} s of the submission."
-                )
-            status = await self._ask(lambda: provider.status(ref.remote_id), deadline)
+                raise await self._give_up(job, ref)
+            try:
+                status = await self._ask(lambda: provider.status(ref.remote_id), deadline)
+            except _CallCutError as exc:
+                raise await self._give_up(job, ref) from exc
             if status.state == "succeeded":
                 return "succeeded"
             if status.state == "gone":
@@ -246,11 +258,30 @@ class RemoteParsingEngine:
                 )
             await self._pause(self._jittered(self._settings.poll_interval_s), deadline)
 
-    async def _ask[T](self, call: Callable[[], Awaitable[T]], deadline: datetime) -> T:
-        """``call()``, waiting out a ``429`` as long as the deadline allows."""
+    async def _give_up(self, job: ParseJob, ref: RemoteRef) -> RemoteParseTimeoutError:
+        """Cancel a remote job past ``max_wait_s``; the error to raise."""
+        await self._cancel_remote(ref)
+        await self._forget(job)
+        return RemoteParseTimeoutError(
+            f"{self._provider.name} did not finish within {self._settings.max_wait_s:g} s of the submission."
+        )
+
+    async def _ask[T](self, call: Callable[[], Awaitable[T]], deadline: datetime, *, at_least: float = 0.0) -> T:
+        """``call()``, waiting out a ``429`` as long as the deadline allows.
+
+        The call itself is cut at the deadline, or after ``at_least`` seconds if
+        that is later: an adapter's timeouts bound each read, so an answer that
+        keeps trickling in passes them all.
+        """
         while True:
+            bound = asyncio.timeout(max((deadline - self._now()).total_seconds(), at_least))
             try:
-                return await call()
+                async with bound:
+                    return await call()
+            except TimeoutError as exc:
+                if not bound.expired():
+                    raise
+                raise _CallCutError(f"{self._provider.name} did not finish answering in time.") from exc
             except RemoteProviderBusyError as busy:
                 wait = busy.retry_after if busy.retry_after is not None else self._settings.poll_interval_s
                 wait = min(max(wait, 0.0), self._settings.max_busy_wait_s)
@@ -261,7 +292,8 @@ class RemoteParsingEngine:
 
     async def _cancel_remote(self, ref: RemoteRef) -> None:
         try:
-            await self._provider.cancel(ref.remote_id)
+            async with asyncio.timeout(_CANCEL_TIMEOUT_S):
+                await self._provider.cancel(ref.remote_id)
         except Exception as exc:  # noqa: BLE001 - the parse ends anyway; the provider's retention ends the job
             logger.bind(provider=self._provider.name, remote_id=ref.remote_id).warning(
                 "Could not cancel the remote job", error=repr(exc)
