@@ -98,6 +98,8 @@ class QueueSweepResult:
     ``reclaimed``: expired solo runs charged and requeued with their backoff.
     ``sent_solo``: expired shared runs requeued uncharged, with ``run_alone``.
     ``committed``: expired runs of committed jobs, requeued uncharged (I8).
+    ``unstarted``: expired attempts their worker never started, requeued
+    uncharged with ``run_alone`` unchanged.
     ``poisoned``: ids of the jobs the round failed as poison, whose callback
     the sweeper sends after the round's transaction, outside its lock.
     """
@@ -108,6 +110,7 @@ class QueueSweepResult:
     poisoned: tuple[str, ...] = field(default_factory=tuple)
     cancelled: int = 0
     committed: int = 0
+    unstarted: int = 0
     released_slots: int = 0
     released_fences: int = 0
     released_claims: int = 0
@@ -171,6 +174,18 @@ class JobRepository(ABC):
         claim was renewed without a cancellation request; ``True`` means it
         was renewed with cancellation requested. A missing job ID means the
         claim was not renewed.
+        """
+
+    @abstractmethod
+    async def start_job(self, *, job_id: str, attempt: int, owner: str, lease_seconds: int) -> bool | None:
+        """Renew a live claim as :meth:`heartbeat_jobs` does, and record that its attempt started.
+
+        Returns what :meth:`heartbeat_jobs` gives for it: ``None`` when the claim
+        was not renewed, else whether a cancel was requested. Until this call
+        the sweeper requeues the attempt uncharged if its lease expires: none
+        of the job's parse has run, so the job can't have caused it. A job
+        whose catalog commit happened is handled before that rule, as
+        committed, whether its attempt started or not.
         """
 
     @abstractmethod

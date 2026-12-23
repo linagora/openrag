@@ -2963,6 +2963,10 @@ class _QueueJobs:
         self.calls.append(("heartbeat_jobs", kwargs))
         return {job_id: self._cancel_requested for job_id, _ in kwargs["claims"]}
 
+    async def start_job(self, **kwargs: Any) -> bool | None:
+        self.calls.append(("start_job", kwargs))
+        return self._cancel_requested
+
     async def settle_job(self, **kwargs: Any) -> str:
         self.calls.append(("settle_job", kwargs))
         return self._settled
@@ -3025,7 +3029,7 @@ async def test_a_queue_attempt_tags_its_chunks_and_commits_and_settles_under_its
     [write] = jobs.vector_writes
     assert (write["job_id"], write["attempt"], write["owner"]) == ("job-1", 2, QUEUE_OWNER)
     assert commit["quota_reservation_id"] == "job-1"
-    assert [name for name, _ in jobs.calls] == ["heartbeat_jobs", "settle_job"]
+    assert [name for name, _ in jobs.calls] == ["start_job", "settle_job"]
     assert jobs.calls[1][1] == {
         "job_id": "job-1",
         "attempt": 2,
@@ -3081,7 +3085,7 @@ async def test_a_stale_attempt_leaves_the_topic_tags_to_its_successor(tmp_path, 
 
     assert len(tags.queue_replaced) == 1
     assert (tags.deleted, tags.inserted) == ([], [])
-    assert [name for name, _ in jobs.calls] == ["heartbeat_jobs", "settle_job"]
+    assert [name for name, _ in jobs.calls] == ["start_job", "settle_job"]
     assert callbacks.statuses == []
 
 
@@ -3109,7 +3113,7 @@ async def test_a_job_cancelled_before_its_start_runs_nothing_and_calls_nothing_b
     with pytest.raises(RuntimeError, match="cancelled before indexing started"):
         await _run_queue_attempt(worker, tmp_path)
 
-    assert [name for name, _ in jobs.calls] == ["heartbeat_jobs", "settle_job"]
+    assert [name for name, _ in jobs.calls] == ["start_job", "settle_job"]
     assert jobs.calls[1][1]["status"] == DocumentStatus.CANCELLED
     assert docs.add_calls == []
     assert callbacks.statuses == []

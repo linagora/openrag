@@ -937,6 +937,7 @@ class PgJobRepository(JobRepository):
                 claimed AS (
                     UPDATE jobs j
                        SET attempt = j.attempt + 1, status = 'SERIALIZING', lease_owner = $6,
+                           unstarted_attempt = j.attempt + 1,
                            claimed_at = grant_time.granted_at,
                            lease_expires_at = grant_time.granted_at + make_interval(secs => $7),
                            heartbeat_at = grant_time.granted_at,
@@ -1158,6 +1159,15 @@ class PgJobRepository(JobRepository):
     async def heartbeat_jobs(
         self, *, claims: Sequence[tuple[str, int]], owner: str, lease_seconds: int
     ) -> dict[str, bool]:
+        return await self._renew(claims=claims, owner=owner, lease_seconds=lease_seconds, start=False)
+
+    async def start_job(self, *, job_id: str, attempt: int, owner: str, lease_seconds: int) -> bool | None:
+        renewed = await self._renew(claims=[(job_id, attempt)], owner=owner, lease_seconds=lease_seconds, start=True)
+        return renewed.get(job_id)
+
+    async def _renew(
+        self, *, claims: Sequence[tuple[str, int]], owner: str, lease_seconds: int, start: bool
+    ) -> dict[str, bool]:
         if lease_seconds <= 0:
             raise ValueError("Queue heartbeat lease_seconds must be positive.")
         if not claims:
@@ -1194,7 +1204,8 @@ class PgJobRepository(JobRepository):
                 renewed AS (
                     UPDATE jobs j
                        SET lease_expires_at = live.checked_at + make_interval(secs => $4),
-                           heartbeat_at = live.checked_at, updated_at = live.checked_at
+                           heartbeat_at = live.checked_at, updated_at = live.checked_at,
+                           unstarted_attempt = CASE WHEN $5::boolean THEN NULL ELSE j.unstarted_attempt END
                       FROM live
                      WHERE j.id = live.id
                     RETURNING j.id, j.cancel_requested
@@ -1205,6 +1216,7 @@ class PgJobRepository(JobRepository):
                 attempts,
                 owner,
                 lease_seconds,
+                start,
             )
         return {row["id"]: row["cancel_requested"] for row in rows}
 
@@ -2099,7 +2111,7 @@ class PgJobRepository(JobRepository):
     async def sweep_queue(self, *, batch_size: int = 100, retention_days: int = 30) -> QueueSweepResult:
         if batch_size <= 0:
             raise ValueError("Queue sweep batch_size must be positive.")
-        reclaimed = sent_solo = cancelled = committed = 0
+        reclaimed = sent_solo = cancelled = committed = unstarted = 0
         poisoned: list[str] = []
         async with self.pool.acquire() as connection, connection.transaction():
             if not await connection.fetchval("SELECT pg_try_advisory_xact_lock($1)", _SWEEPER_LOCK_KEY):
@@ -2140,6 +2152,8 @@ class PgJobRepository(JobRepository):
                     cancelled += 1
                 elif outcome == "committed":
                     committed += 1
+                elif outcome == "unstarted":
+                    unstarted += 1
 
             # The repair of a partition deleted without its queued jobs being
             # cancelled (a process that died in between). The claim skips
@@ -2296,6 +2310,7 @@ class PgJobRepository(JobRepository):
             poisoned=tuple(poisoned),
             cancelled=cancelled,
             committed=committed,
+            unstarted=unstarted,
             released_slots=released_slots,
             released_fences=released_fences,
             released_claims=released_claims,
@@ -2358,7 +2373,9 @@ class PgJobRepository(JobRepository):
 
         The lease is read again under the job's row lock: a heartbeat that
         committed first wins (R9), and one that holds the row now is skipped
-        until the next round. Only a solo run is charged (P3).
+        until the next round. Only a solo run is charged (P3), and only once its
+        worker started it: an attempt still marked ``unstarted_attempt`` ran
+        nothing of the job.
         """
         partition_held = await connection.fetchval(
             "SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE SKIP LOCKED", candidate["partition"]
@@ -2388,7 +2405,8 @@ class PgJobRepository(JobRepository):
         row = await connection.fetchrow(
             """
             SELECT id, failures, max_attempts, run_alone, cancel_requested, cancel_reason, first_failed_at,
-                   object_key, error, error_reason, error_code, clock_timestamp() AS now
+                   object_key, error, error_reason, error_code, clock_timestamp() AS now,
+                   unstarted_attempt IS NOT DISTINCT FROM attempt AS unstarted
               FROM jobs
              WHERE id = $1 AND status = 'SERIALIZING' AND lease_expires_at < clock_timestamp()
                FOR UPDATE SKIP LOCKED
@@ -2462,6 +2480,22 @@ class PgJobRepository(JobRepository):
         if partition_gone:
             await end(DocumentStatus.CANCELLED, DELETED_CODE, charge=False)
             return "cancelled"
+        if row["unstarted"]:
+            # Its worker never started it (a claim whose answer it never read,
+            # or a give-back that failed): nothing of this job ran, so it can't
+            # have caused the expiry. Back as it was, solo or shared, uncharged.
+            await self._requeue(
+                connection,
+                job_id=row["id"],
+                error=row["error"],
+                error_reason=row["error_reason"],
+                error_code=row["error_code"],
+                charge=False,
+                first_failed_at=row["first_failed_at"],
+                run_alone=row["run_alone"],
+                available_at=row["now"],
+            )
+            return "unstarted"
         if row["run_alone"]:
             failures = row["failures"] + 1
             if failures >= row["max_attempts"]:

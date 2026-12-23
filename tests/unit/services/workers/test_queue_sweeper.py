@@ -173,6 +173,29 @@ async def test_a_round_counts_the_jobs_it_ended(monkeypatch):
     assert sorted(seen) == ["CANCELLED", "FAILED", "FAILED"]
 
 
+async def test_a_round_that_only_requeued_unstarted_attempts_says_so(monkeypatch):
+    """#1750: an attempt that keeps expiring before its start is requeued uncharged every lease; the
+    round's line is the only sign of it."""
+    import services.workers.queue_sweeper as module
+
+    lines: list[tuple[str, dict]] = []
+
+    class _Logger:
+        def info(self, message: str, **fields) -> None:
+            lines.append((message, fields))
+
+    monkeypatch.setattr(module, "logger", _Logger())
+    repository = _Repository([QueueSweepResult(lock_acquired=True, unstarted=2)])
+    sweeper = QueueSweeper(repository, callback_sender=lambda *a, **k: asyncio.sleep(0))
+
+    await sweeper.run_once()
+    await sweeper.drain()
+
+    assert [(message, fields["unstarted"]) for message, fields in lines] == [
+        ("Queue sweeper reclaimed expired leases", 2)
+    ]
+
+
 async def test_the_loop_starts_the_ingest_counters_at_zero(monkeypatch):
     import services.workers.queue_sweeper as module
 

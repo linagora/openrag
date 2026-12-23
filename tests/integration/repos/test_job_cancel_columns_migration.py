@@ -1,4 +1,4 @@
-"""The queue job columns (`cancel_reason`, `partition_id`, `workspace_attachment`) against Postgres: down and up again, and the same schema
+"""The queue job columns (`cancel_reason`, `partition_id`, `workspace_attachment`, `unstarted_attempt`) against Postgres: down and up again, and the same schema
 whether Alembic or `create_all` builds it."""
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")
 
 BEFORE = "e4e31f11a82d"
 # The head: the jobs table compared with ``schema.py`` must have every column the later migrations add.
-AFTER = "335031c96fd2"
+AFTER = "e5a9c3d71b42"
 
 _COLUMNS_SQL = """
 SELECT column_name, data_type, is_nullable, column_default
@@ -76,6 +76,24 @@ async def test_the_cancel_columns_go_up_down_and_up_again(migrated_db):
 
     await asyncio.to_thread(command.upgrade, cfg, AFTER)
     assert {"cancel_reason", "partition_id", "workspace_attachment"} <= await _job_columns(conn)
+
+
+async def test_the_unstarted_attempt_column_goes_up_down_and_up_again_over_a_running_job(migrated_db):
+    """Guarded both ways; a job claimed before the column has none, so its expiry is charged as before."""
+    conn, cfg = migrated_db
+    await asyncio.to_thread(command.upgrade, cfg, "335031c96fd2")
+    await conn.execute(
+        "INSERT INTO jobs (id, partition, status, lane, attempt) VALUES ('old-job', 'p', 'SERIALIZING', 'cpu', 1)"
+    )
+    for _ in range(2):
+        await asyncio.to_thread(command.upgrade, cfg, "e5a9c3d71b42")
+        assert await conn.fetchval("SELECT unstarted_attempt IS NULL FROM jobs WHERE id = 'old-job'")
+        await asyncio.to_thread(command.downgrade, cfg, "335031c96fd2")
+        assert "unstarted_attempt" not in await _job_columns(conn)
+    # The column already there, as ``create_all`` makes it at startup: the upgrade leaves it.
+    await conn.execute("ALTER TABLE jobs ADD COLUMN unstarted_attempt integer")
+    await asyncio.to_thread(command.upgrade, cfg, "e5a9c3d71b42")
+    assert "unstarted_attempt" in await _job_columns(conn)
 
 
 async def _create_all_columns(table: str) -> list[tuple]:

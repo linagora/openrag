@@ -57,9 +57,13 @@ async def _fence_holder(store, file_id: str) -> str | None:
 
 async def test_a_claimed_attempt_starts_and_completes_with_its_degraded_stages(postgres_store, running):
     state = _state(postgres_store)
+    unstarted = "SELECT unstarted_attempt FROM jobs WHERE id = $1"
+    assert await postgres_store.pool.fetchval(unstarted, running.id) == running.attempt
 
     assert await state.start(_task(running)) is True
     assert (await _row(postgres_store, running.id))["status"] == "SERIALIZING"
+    # #1750: from here an expiry is this attempt's crash.
+    assert await postgres_store.pool.fetchval(unstarted, running.id) is None
     assert await state.complete(_task(running), ["captioning", "topic_tagging"]) == "completed"
 
     row = await _row(postgres_store, running.id)
