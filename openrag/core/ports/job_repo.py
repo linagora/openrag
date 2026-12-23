@@ -91,11 +91,17 @@ class QueueLaneStats:
     """What one lane's queue looks like right now, for the metrics.
 
     ``queued`` counts every ``QUEUED`` job of the lane, including one waiting
-    out a retry delay. ``oldest_waiting_seconds`` is how long the longest-waiting
-    job that a worker could claim now has been claimable (since its
-    ``available_at``), ``None`` when none can be: a job in its backoff, or one
-    with a cancel requested, is not waiting for a worker, so a dependency outage
-    does not read as a lane that has stopped draining.
+    out a retry delay. ``oldest_waiting_seconds`` is the age, since its
+    ``available_at``, of the oldest job a worker could claim now; ``None`` when
+    none can be: a job in its backoff, one with a cancel requested, one whose
+    partition was deleted, and a replace behind another job's fence are not
+    waiting for a worker, so a dependency outage does not read as a lane that
+    has stopped draining.
+
+    The clock is ``available_at``, not the moment the job became claimable: a
+    replace has its enqueue time there, so once the fence it waited behind is
+    released it counts its whole fenced wait, until a worker claims it. The
+    stored state has no release time to start from.
     """
 
     queued: int
