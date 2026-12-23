@@ -4,12 +4,14 @@
 import json
 import sys
 import time
+from datetime import datetime
 from typing import IO, Any
 
 from _bootstrap import ensure_openrag_source_path
 
 ensure_openrag_source_path()
 
+from core.models.chunk import chunk_generation, parse_indexed_at
 from core.utils.logging import get_logger
 from pymilvus import MilvusClient
 from services.persistence.schema import files as files_table
@@ -25,7 +27,9 @@ def _list_partitions(conn) -> list[dict]:
     return [{"partition": r.partition, "created_at": r.created_at.isoformat()} for r in rows]
 
 
-def _add_file_to_partition(conn, file_id: str, partition: str, file_metadata: dict, user_id: int) -> bool:
+def _add_file_to_partition(
+    conn, file_id: str, partition: str, file_metadata: dict, user_id: int, indexed_at: datetime | None = None
+) -> bool:
     existing = conn.execute(
         select(files_table.c.id).where(
             files_table.c.file_id == file_id,
@@ -54,6 +58,7 @@ def _add_file_to_partition(conn, file_id: str, partition: str, file_metadata: di
             created_by=user_id,
             relationship_id=file_metadata.get("relationship_id"),
             parent_id=file_metadata.get("parent_id"),
+            **({"indexed_at": indexed_at} if indexed_at else {}),
         )
     )
     conn.execute(
@@ -73,6 +78,7 @@ def read_rdb_section(
     user_id: int,
     verbose: bool = False,
     dry_run: bool = False,
+    undated: set[tuple[str, str]] | None = None,
 ) -> None:
     """
     Reads and restores a relational database (RDB) section from the backup file.
@@ -87,6 +93,7 @@ def read_rdb_section(
         user_id:              User id to pass to PartitionFileManager
         verbose:              If True, logs additional info.
         dry_run:              If True, no changes are made to the database.
+        undated:              Collects the (partition, file_id) of added files whose backup has no indexing time.
     """
     try:
         line = next(fh)
@@ -116,9 +123,11 @@ def read_rdb_section(
             logger.exception(f"Failed while parsing the following json:\n{line}\n" + str(e))
             raise
 
+        indexed_at = parse_indexed_at(doc.pop("_openrag_indexed_at", None))
+
         if not dry_run:
             try:
-                res = _add_file_to_partition(conn, doc["file_id"], part["name"], doc, user_id)
+                res = _add_file_to_partition(conn, doc["file_id"], part["name"], doc, user_id, indexed_at)
             except Exception as e:
                 logger.exception(
                     f"{type(e)} in _add_file_to_partition({doc['file_id']}, {part['name']}, ...)\n" + str(e)
@@ -131,6 +140,8 @@ def read_rdb_section(
             if part["name"] not in added_documents:
                 added_documents[part["name"]] = set()
             added_documents[part["name"]].add(doc["file_id"])
+            if indexed_at is None and undated is not None:
+                undated.add((part["name"], doc["file_id"]))
         else:
             logger.error(f"Can't add file {doc['file_id']} to partition {part['name']}")
 
@@ -179,6 +190,8 @@ def read_vdb_section(
     logger: Any,
     verbose: bool = False,
     dry_run: bool = False,
+    conn=None,
+    undated: set[tuple[str, str]] | None = None,
 ) -> None:
     """
     Reads and restores a vector database (VDB) section from the backup file.
@@ -192,6 +205,8 @@ def read_vdb_section(
         logger:           Logger for status and error reporting.
         verbose:          If True, logs additional info.
         dry_run:          If True, no changes are made to the database.
+        conn:             Catalog connection, used to date the files listed in ``undated``.
+        undated:          Files that take their indexing time from their newest chunk, task-marked ones first.
     """
     assert batch_size > 0
 
@@ -199,6 +214,7 @@ def read_vdb_section(
         logger.info("Read vdb section")
 
     batch = []
+    newest: dict[tuple[str, str], tuple[bool, datetime]] = {}
     for line in fh:
         # End of section
         if 0 == len(line):
@@ -214,8 +230,25 @@ def read_vdb_section(
             chunk.pop("_id", None)
             batch.append(chunk)
 
+            key = (chunk["partition"], chunk["file_id"])
+            if undated and key in undated:
+                generation = chunk_generation(chunk)
+                stamp = generation or parse_indexed_at(chunk.get("indexed_at"))
+                if stamp:
+                    candidate = (generation is not None, stamp)
+                    newest[key] = max(newest.get(key, candidate), candidate)
+
     if len(batch) > 0:
         insert_into_vdb(client, collection_name, batch, logger, verbose, dry_run)
+
+    if newest and not dry_run:
+        for (partition, file_id), (_, stamp) in newest.items():
+            conn.execute(
+                files_table.update()
+                .where(files_table.c.partition_name == partition, files_table.c.file_id == file_id)
+                .values(indexed_at=stamp)
+            )
+        conn.commit()
 
 
 def open_backup_file(file_name: str, logger: Any) -> IO[str]:
@@ -332,6 +365,7 @@ def main():
     try:
         with open_backup_file(args.input, logger) as fh, create_engine(database_url).connect() as conn:
             added_documents = {}
+            undated: set[tuple[str, str]] = set()
 
             for line in fh:
                 line = line.strip()
@@ -347,6 +381,7 @@ def main():
                         args.user_id,
                         args.verbose,
                         args.dry_run,
+                        undated,
                     )
 
                 if line in ["vdb"]:
@@ -359,6 +394,8 @@ def main():
                         logger,
                         args.verbose,
                         args.dry_run,
+                        conn,
+                        undated,
                     )
     except Exception as e:
         logger.error("Error: " + str(e))
