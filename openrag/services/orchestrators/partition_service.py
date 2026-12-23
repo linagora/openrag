@@ -1089,7 +1089,7 @@ class PartitionService:
             return await self._vector_store.query_chunks_by_filter(self._collection, filters, output_fields=["*"])
 
         # Only the committed version of each file, before the limit so it counts what is shown. A
-        # file replaced while the partition was being read is read again, or it would be missing.
+        # file replaced while the partition was being read is read again, or it would be missing or cut short.
         rows = await drop_stale_rows(
             self._document_repo,
             await read(filters),

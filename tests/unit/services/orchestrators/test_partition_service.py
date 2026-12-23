@@ -1689,7 +1689,7 @@ def _replaced_during_the_first_read(vstore: FakeVectorStore, rows_after: list[di
 
 async def test_list_all_chunks_reads_again_a_file_replaced_while_the_partition_was_read():
     """Its old chunks are stale by the time the catalog answers: without the second read the export omits it."""
-    untouched = _version_rows("a", stale=1, current=1)
+    untouched = _version_rows("a", stale=0, current=2)
     vstore = FakeVectorStore(rows=untouched + _version_rows("b", stale=2, current=0))
     asked = _replaced_during_the_first_read(vstore, untouched + _version_rows("b", stale=0, current=3))
     repo = FakeDocumentRepo(indexed={("p", "a"): _COMMITTED, ("p", "b"): _COMMITTED})
@@ -1697,9 +1697,22 @@ async def test_list_all_chunks_reads_again_a_file_replaced_while_the_partition_w
 
     out = await svc.list_all_chunks("p", include_embedding=False)
 
-    assert [c["metadata"]["_id"] for c in out] == ["a-1", "b-0", "b-1", "b-2"]
-    # File a kept a chunk, so only b is read again.
+    assert [c["metadata"]["_id"] for c in out] == ["a-0", "a-1", "b-0", "b-1", "b-2"]
+    # File a had nothing dropped, so only b is read again.
     assert asked == [{"partition": "p"}, {"partition": "p", "file_id": ["b"]}]
+
+
+async def test_list_all_chunks_returns_the_whole_file_when_the_first_read_caught_part_of_its_replacement():
+    """A large file is inserted in batches: the first one, already current, must not stand for the whole file."""
+    vstore = FakeVectorStore(rows=_version_rows("f", stale=2, current=1))
+    asked = _replaced_during_the_first_read(vstore, _version_rows("f", stale=2, current=3))
+    svc = _svc(prepo=FakePartitionRepo({"p"}), drepo=FakeDocumentRepo(indexed={("p", "f"): _COMMITTED}), vstore=vstore)
+
+    out = await svc.list_all_chunks("p", include_embedding=False)
+
+    # Each chunk once: the second read replaces the first one's row, it isn't added to it.
+    assert [c["metadata"]["_id"] for c in out] == ["f-2", "f-3", "f-4"]
+    assert len(asked) == 2
 
 
 async def test_list_all_chunks_reads_a_file_with_only_older_chunks_twice_and_no_more():

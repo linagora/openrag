@@ -40,10 +40,11 @@ async def drop_stale_rows(
     and not at all when no row is marked. A catalog failure propagates: a read must not show what
     the catalog can't confirm.
 
-    ``reread`` is for a listing of several files: a file replaced between the store read and the
-    catalog's answer has only its old chunks in ``rows``, all stale by then, and would vanish from
-    the listing. It is given the ids of the files left without a row, once, and its rows are
-    checked the same way.
+    ``reread`` is for a listing of several files. A file replaced between the store read and the
+    catalog's answer has its old chunks in ``rows``, stale by then, and none of its new ones, or
+    only the first batches of them: it would be missing from the listing, or cut short. ``reread``
+    is given the ids of the files that had a stale row, once. What it returns takes the place of
+    their rows and is checked the same way.
     """
     keyed = [((row.get("partition", partition), row.get("file_id", file_id)), row) for row in rows]
     marked = {key for key, row in keyed if key[0] is not None and key[1] is not None and chunk_generation(row)}
@@ -58,14 +59,13 @@ async def drop_stale_rows(
             stale_keys.append(key)
         else:
             kept.append((key, row))
-    emptied = set(stale_keys) - {key for key, _ in kept}
-    if emptied and reread is not None:
-        # Recorded by the second check if it finds them stale again, so not here as well.
-        stale_keys = [key for key in stale_keys if key not in emptied]
-        rows_again = await reread(sorted(file for _, file in emptied))
-        again = await drop_stale_rows(document_repo, rows_again, partition=partition, file_id=file_id)
-    else:
-        again = []
-    if stale_keys:
-        record_stale_chunks(set(stale_keys), len(stale_keys))
-    return [row for _, row in kept] + again
+    if not stale_keys:
+        return [row for _, row in kept]
+    stale_files = set(stale_keys)
+    if reread is None:
+        record_stale_chunks(stale_files, len(stale_keys))
+        return [row for _, row in kept]
+    # The second check records what it still finds stale, so nothing is recorded here.
+    rows_again = await reread(sorted(file for _, file in stale_files))
+    again = await drop_stale_rows(document_repo, rows_again, partition=partition, file_id=file_id)
+    return [row for key, row in kept if key not in stale_files] + again
