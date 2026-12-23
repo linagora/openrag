@@ -663,6 +663,17 @@ async def test_a_result_breaking_a_rule_is_invalid_and_nothing_is_indexed(output
     assert (failure.error_code, failure.retryable) == ("remote_invalid_result", False)
 
 
+async def test_a_refused_image_host_is_named_without_the_rest_of_its_presigned_url():
+    url = "https://user:pass@other.internal:9000/r/img-1.png?X-Amz-Signature=abc123"
+    output = _with(images=[RemoteImage(ref="![](img-1)", url=url)])
+
+    with pytest.raises(RemoteInvalidResultError) as raised:
+        await parse(engine(ScriptedProvider(output=output), Clock()), FakeJob())
+
+    assert "'https://other.internal:9000'" in str(raised.value)
+    assert not any(secret in str(raised.value) for secret in ("pass", "img-1.png", "abc123"))
+
+
 async def test_too_many_images_is_invalid():
     with pytest.raises(RemoteInvalidResultError):
         await parse(engine(ScriptedProvider(), Clock(), max_images=1), FakeJob())

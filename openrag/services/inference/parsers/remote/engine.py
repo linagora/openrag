@@ -440,7 +440,10 @@ class RemoteParsingEngine:
             elif image.url is None:
                 raise RemoteInvalidResultError(f"{name} returned an image with neither bytes nor a URL.")
             elif not self._host_allowed(image.url):
-                raise RemoteInvalidResultError(f"{name} returned an image from a host not allowed: {image.url[:200]!r}")
+                # The host alone: the rest of a presigned URL gives access to the image.
+                parts = urlsplit(image.url)
+                host = f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}"
+                raise RemoteInvalidResultError(f"{name} returned an image from a host not allowed: {host[:200]!r}")
 
     def _host_allowed(self, url: str) -> bool:
         parts = urlsplit(url)
