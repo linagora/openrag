@@ -55,6 +55,13 @@ DELETE FROM retired_admin_tokens WHERE token_hash = '<hash>';
 Set `AUTH_TOKEN` to that value and restart OpenRAG. The token it replaces is now the one
 that is ignored.
 
+If you change your mind before that restart, put the hash back, or a process that still holds
+the previous value could write it:
+
+```sql
+INSERT INTO retired_admin_tokens (token_hash) VALUES ('<hash>');
+```
+
 ## OpenRAG 2.3.8: a replace keeps the file's metadata
 
 Replacing a file (`PUT /indexer/partition/{partition}/file/{file_id}`) now keeps the

@@ -586,7 +586,7 @@ The old token works until then and is refused afterwards. A process that starts 
 the old value, during a rolling update or in an old Ray pod, leaves the new token in place
 and logs a warning. To rotate, pick a value never used before: a previous one is ignored.
 
-The old token can still come back in three cases:
+The old token can still come back in these cases:
 
 - A process running a release without this protection starts with the old value. Replace all
   of them before you rely on it.
@@ -595,6 +595,8 @@ The old token can still come back in three cases:
   it replaces is ignored from then on.
 - The database schema was downgraded, which drops the record of replaced values, even if it
   was upgraded again afterwards.
+- The admin row (`users.id = 1`) was deleted from the database by hand. The next process to
+  start creates it again with the `AUTH_TOKEN` it holds, even a replaced one.
 
 Once no old pod is left, check that the new token is accepted and the old one refused. If
 not, set `AUTH_TOKEN` to another value never used before: restarting with the same one may
