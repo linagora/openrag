@@ -64,7 +64,7 @@ _RETRYABLE_REQUEST_CODES = frozenset({"SOURCE_MISMATCH"})
 _MESSAGE_CHARS = 300
 #: Job ids the contract forbids: in a path, a dot segment names another endpoint, even percent-encoded.
 _UNUSABLE_IDS = frozenset({"", ".", ".."})
-#: Any answer but the result: a job, an error, the parser list.
+#: The contract's limit, decoded, for any answer but the result: a job, an error, the parser list.
 _ANSWER_BYTES = 1 << 20
 
 

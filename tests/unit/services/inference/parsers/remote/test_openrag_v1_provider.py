@@ -373,6 +373,20 @@ async def test_a_result_over_the_cap_is_refused_before_it_is_read_whole():
         await provider(handle).fetch_result("gw-1", max_bytes=1000)
 
 
+async def test_a_plain_result_past_the_cap_is_refused_without_copying_the_whole_chunk():
+    # No Content-Length to refuse it by: only the chunk itself says it is too long.
+    _, handle = recorder(httpx.Response(200, stream=Streamed(b"0" * (16 << 20))))
+    gateway = provider(handle)
+    tracemalloc.start()
+    try:
+        with pytest.raises(RemoteInvalidResultError, match="over 1000 bytes"):
+            await gateway.fetch_result("gw-1", max_bytes=1000)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 4 << 20
+
+
 async def test_a_gzip_result_is_read_and_one_that_inflates_past_the_cap_is_refused():
     data = result()
     _, handle = recorder(httpx.Response(200, stream=Streamed(gzip.compress(json.dumps(data).encode())), headers=GZIP))
@@ -438,6 +452,13 @@ async def test_an_answer_over_its_cap_is_invalid_and_a_refusal_over_it_keeps_its
     with pytest.raises(RemoteParseFailedError) as raised:
         await provider(handle).fetch_result("gw-1", max_bytes=MAX)
     assert raised.value.provider_code == "HTTP_403"
+
+    # Past the contract's 1 MiB, padding included, the code is not read either.
+    padded = json.dumps({"code": "SOURCE_MISMATCH", "message": "size differs"}).encode() + b" " * (1 << 20)
+    _, handle = recorder(httpx.Response(400, content=padded))
+    with pytest.raises(RemoteParseFailedError) as raised:
+        await provider(handle).submit(url_source(), None, "k", max_bytes=MAX)
+    assert (raised.value.provider_code, raised.value.retryable) == ("HTTP_400", False)
 
 
 async def test_a_result_that_is_not_json_is_invalid():

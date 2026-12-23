@@ -48,7 +48,8 @@ async def read_capped(response: httpx.Response, max_bytes: int, what: str) -> by
     try:
         async for raw in response.aiter_raw():
             # One byte past the cap is enough to know the body is over it.
-            body += raw if inflater is None else inflater.decompress(raw, max_bytes - len(body) + 1)
+            room = max_bytes - len(body) + 1
+            body += raw[:room] if inflater is None else inflater.decompress(raw, room)
             if len(body) > max_bytes:
                 raise RemoteInvalidResultError(f"{what} is over {max_bytes} bytes.")
             if inflater is not None and inflater.unused_data:

@@ -21,6 +21,10 @@ info:
 
     OpenRAG accepts plain or gzip answers and images (`Accept-Encoding: gzip`).
     A gzip body is one whole member: OpenRAG refuses data after it.
+
+    Every JSON body but a result is at most 1 MiB (1,048,576 bytes) once decoded,
+    whitespace included. OpenRAG reads no further: past it, a job or a parser list
+    is invalid, and an error counts by its HTTP status alone, without its `code`.
 servers:
   - url: https://gateway.example/v1
 security:
