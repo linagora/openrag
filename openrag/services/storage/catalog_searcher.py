@@ -40,7 +40,7 @@ def _warn_stale(keys: set[tuple[str, str]], dropped_chunks: int) -> None:
             {"partition": partition[:128], "file_id": file_id[:128]} for partition, file_id in islice(keys, 10)
         ],
     ).warning(
-        "Dropped chunks of an older version of a file; file keys are sampled and truncated, "
+        "Dropped chunks of a different version of a file; file keys are sampled and truncated, "
         "warnings limited to once per minute"
     )
 

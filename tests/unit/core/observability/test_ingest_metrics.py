@@ -493,24 +493,30 @@ def test_ingest_counters_start_every_status_and_the_skew_counter_at_zero(monkeyp
     failure after every restart was missing from ``OpenRagIngestFailureRate``."""
     from core.observability.metric_specs import INGEST_STATUS_VALUES
 
-    started: list[tuple[object, dict | None]] = []
-    monkeypatch.setattr(
-        ray_metrics, "start_counter_at_zero", lambda counter, tags=None: started.append((counter, tags))
-    )
+    class _Starts:
+        def __init__(self) -> None:
+            self.started: list[dict[str, str] | None] = []
+
+        def start_at_zero(self, tags: dict[str, str] | None = None) -> None:
+            self.started.append(tags)
+
+    docs, skew = _Starts(), _Starts()
+    monkeypatch.setattr(ray_metrics, "_DOCUMENTS_TOTAL", docs)
+    monkeypatch.setattr(ray_metrics, "_CLOCK_SKEW_TOTAL", skew)
 
     ray_metrics.initialize_ingest_counters()
 
-    assert [tags for counter, tags in started if counter is ray_metrics._DOCUMENTS_TOTAL] == [
-        {"status": status} for status in INGEST_STATUS_VALUES
-    ]
-    assert (ray_metrics._CLOCK_SKEW_TOTAL, None) in started
+    assert docs.started == [{"status": status} for status in INGEST_STATUS_VALUES]
+    assert skew.started == [None]
 
 
 def test_a_failed_zero_start_never_stops_the_actor(monkeypatch: pytest.MonkeyPatch) -> None:
-    def _boom(counter: object, tags: dict | None = None) -> None:
-        raise RuntimeError("private Ray API changed")
+    class _Boom:
+        def start_at_zero(self, tags: dict | None = None) -> None:
+            raise RuntimeError("private Ray API changed")
 
-    monkeypatch.setattr(ray_metrics, "start_counter_at_zero", _boom)
+    monkeypatch.setattr("core.observability._reporting._reported", set())
+    monkeypatch.setattr(ray_metrics, "_DOCUMENTS_TOTAL", _Boom())
 
     ray_metrics.initialize_ingest_counters()
 

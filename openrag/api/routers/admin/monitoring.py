@@ -20,15 +20,17 @@ The admin UI does not read ``/metrics``: it uses ``GET /monitoring/metrics``
 """
 
 import asyncio
-import secrets
 
 from api.dependencies.auth import require_admin
 from core.config import load_config
 from core.config.infrastructure import ServerConfig
+from core.observability.metrics_access import metrics_access_refusal
 from core.observability.monitoring import (
     clear_ingest_task_counts,
+    clear_queue_lane_stats,
     get_metrics,
     set_ingest_task_counts,
+    set_queue_lane_stats,
 )
 from core.utils.logging import get_logger
 from di.providers import get_job_service
@@ -68,6 +70,22 @@ async def _refresh_ingest_tasks(request: Request) -> None:
         logger.debug(f"ingest task gauge not sampled for this scrape: {exc}")
 
 
+async def _refresh_queue_lane_stats(request: Request) -> None:
+    """Sample the queue's depth and oldest wait per lane for ``openrag_jobs_*``.
+
+    Same contract as :func:`_refresh_ingest_tasks`: a failure withdraws these
+    two gauges and the rest of the scrape is served.
+    """
+    try:
+        service = get_job_service(request)
+        set_queue_lane_stats(
+            await asyncio.wait_for(service.get_queue_lane_stats(), timeout=_QUEUE_INFO_TIMEOUT_SECONDS)
+        )
+    except Exception as exc:  # noqa: BLE001 - the scrape must survive any of this
+        clear_queue_lane_stats()
+        logger.debug(f"queue lane gauges not sampled for this scrape: {exc}")
+
+
 #: Serialises refresh-then-collect. ``openrag_ingest_tasks`` is a process-global
 #: gauge, so two concurrent scrapes can interleave: one clears or overwrites the
 #: snapshot the other is about to serialise, and a response goes out describing
@@ -78,10 +96,6 @@ async def _refresh_ingest_tasks(request: Request) -> None:
 #: race is between one request's sample and another's exposition, so guarding
 #: only the sampling would leave it intact.
 _scrape_lock = asyncio.Lock()
-
-_DISABLED_DETAIL = (
-    "Metrics endpoint disabled: set METRICS_TOKEN, or METRICS_ALLOW_UNAUTHENTICATED=true to serve it without a token"
-)
 
 
 def get_metrics_access() -> ServerConfig:
@@ -109,15 +123,10 @@ def describe_metrics_access(server: ServerConfig) -> str | None:
 
 
 def require_metrics_token(request: Request, server: ServerConfig = Depends(get_metrics_access)) -> None:
-    """Reject the request unless it carries the configured metrics bearer."""
-    expected = server.metrics_token
-    if expected is None:
-        if server.metrics_allow_unauthenticated:
-            return
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_DISABLED_DETAIL)
-    scheme, _, credential = request.headers.get("Authorization", "").partition(" ")
-    if scheme.lower() != "bearer" or not secrets.compare_digest(credential.strip().encode(), expected.encode()):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid metrics token")
+    """Reject the request unless it carries the configured metrics bearer (``metrics_access``)."""
+    refusal = metrics_access_refusal(server, request.headers.get("Authorization"))
+    if refusal is not None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=refusal)
 
 
 async def _render_metrics(request: Request) -> Response:
@@ -135,6 +144,7 @@ async def _render_metrics(request: Request) -> Response:
                 # A scrape must remain available while readiness dependencies fail.
                 pass
         await _refresh_ingest_tasks(request)
+        await _refresh_queue_lane_stats(request)
         content = await asyncio.to_thread(get_metrics)
     return Response(content=content, media_type="text/plain; version=0.0.4; charset=utf-8")
 

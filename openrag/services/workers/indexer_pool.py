@@ -1808,16 +1808,17 @@ def _build_contextualizer_factory(cfg: Settings) -> Any:
     (URL, model, or any ``extra`` such as the api_key) changes, so an edit yields
     a fresh client after the registry reloads. The superseded client is dropped
     from the cache but not explicitly closed — acceptable since endpoint edits
-    are rare and the actor reclaims it on exit. Every contextualizer shares the
-    cluster-wide ``llmSemaphore`` so contextualization LLM calls obey the same
-    global concurrency limit as query-time calls.
+    are rare and the actor reclaims it on exit. Every contextualizer takes its
+    permits from the indexing LLM budget (``llm_indexing_permits``): with Ray,
+    the cluster-wide ``llmSemaphore`` that query-time map-reduce shares;
+    without, the limiter's ``llm_indexing``.
     """
     import services.inference.ollama_client  # noqa: F401
     import services.inference.vllm_client  # noqa: F401
     from core.indexing.contextualize import ChunkContextualizer
     from core.llm import llm_registry
     from core.prompts import load_template_by_key
-    from services.inference.runtime import inference_semaphore
+    from services.inference.runtime import llm_indexing_permits
 
     models = getattr(cfg, "models", None)
     named_llms = models.llm if models is not None else {}
@@ -1852,11 +1853,11 @@ def _build_contextualizer_factory(cfg: Settings) -> Any:
                 # leave it half-initialised (which would later raise a stray
                 # KeyError on the missing key, misread as an unresolvable LLM).
                 system_prompt = load_template_by_key(cfg.paths.prompts_dir, cfg.prompts, "chunk_contextualizer")
-                # Built from ``cfg``: runtime.get_llm_semaphore() would read the
-                # global config instead of the one this factory was given.
-                llm_semaphore = inference_semaphore("llmSemaphore", cfg.semaphore.llm_semaphore)
+                # Built from ``cfg``: with Ray, the semaphore is created with
+                # this factory's limit, not the global config's.
+                llm_permit = llm_indexing_permits(cfg)
                 shared["system_prompt"] = system_prompt
-                shared["llm_semaphore"] = llm_semaphore
+                shared["llm_permit"] = llm_permit
             impl_kwargs = {key: value for key, value in model_cfg.extra.items() if key not in CONTROL_EXTRA_KEYS}
             impl = model_cfg.extra.get("implementation", "vllm")
             llm = set_provider_name(
@@ -1874,7 +1875,7 @@ def _build_contextualizer_factory(cfg: Settings) -> Any:
                 shared["system_prompt"],
                 timeout_seconds=cfg.chunker.contextualization_timeout,
                 batch_size=cfg.chunker.max_concurrent_contextualization,
-                llm_semaphore=shared["llm_semaphore"],
+                llm_permit=shared["llm_permit"],
             )
             cache[name] = (identity, contextualizer)
             return contextualizer
@@ -1889,15 +1890,15 @@ def _build_topic_tagger_factory(cfg: Settings) -> Any:
     DB-hydrated ``cfg.models.llm`` registry, global fallback for ``default``,
     a ``KeyError`` on an unresolvable name (skipped by the pipeline), a
     one-entry-per-name client cache replaced on endpoint change, and a lazily
-    loaded prompt. Every tagger shares the cluster-wide ``llmSemaphore``, like
-    the contextualizers, so topic tagging counts against the same LLM limit.
+    loaded prompt. Every tagger takes its permits from the indexing LLM budget,
+    like the contextualizers, so topic tagging counts against the same limit.
     """
     import services.inference.ollama_client  # noqa: F401
     import services.inference.vllm_client  # noqa: F401
     from core.indexing.topic_tags import TopicTagger
     from core.llm import llm_registry
     from core.prompts import load_template_by_key
-    from services.inference.runtime import inference_semaphore
+    from services.inference.runtime import llm_indexing_permits
 
     models = getattr(cfg, "models", None)
     named_llms = models.llm if models is not None else {}
@@ -1926,9 +1927,9 @@ def _build_topic_tagger_factory(cfg: Settings) -> Any:
                 # Both built before publishing to `shared`, as in
                 # _build_contextualizer_factory.
                 system_prompt = load_template_by_key(cfg.paths.prompts_dir, cfg.prompts, "topic_tagger")
-                llm_semaphore = inference_semaphore("llmSemaphore", cfg.semaphore.llm_semaphore)
+                llm_permit = llm_indexing_permits(cfg)
                 shared["system_prompt"] = system_prompt
-                shared["llm_semaphore"] = llm_semaphore
+                shared["llm_permit"] = llm_permit
             impl_kwargs = {key: value for key, value in model_cfg.extra.items() if key not in CONTROL_EXTRA_KEYS}
             impl = model_cfg.extra.get("implementation", "vllm")
             llm = set_provider_name(
@@ -1945,7 +1946,7 @@ def _build_topic_tagger_factory(cfg: Settings) -> Any:
                 llm,
                 shared["system_prompt"],
                 timeout_seconds=model_cfg.timeout,
-                llm_semaphore=shared["llm_semaphore"],
+                llm_permit=shared["llm_permit"],
             )
             cache[name] = (identity, tagger)
             return tagger
