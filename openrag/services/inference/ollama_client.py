@@ -16,6 +16,7 @@ from collections.abc import AsyncIterator
 
 import httpx
 from core.embeddings import Embedder, embedder_registry
+from core.embeddings.embedder import embedding_request_permit
 from core.llm import LLM, llm_registry
 from core.utils.exceptions import (
     EmbeddingAPIError,
@@ -240,7 +241,8 @@ class OllamaEmbedder(Embedder):
 
         vectors: list[list[float]] = []
         for start in range(0, len(texts), self._batch_size):
-            vectors.extend(await self._embed_batch(texts[start : start + self._batch_size]))
+            async with embedding_request_permit():
+                vectors.extend(await self._embed_batch(texts[start : start + self._batch_size]))
         return vectors
 
     @with_inference_metrics("embed")

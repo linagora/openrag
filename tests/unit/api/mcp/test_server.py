@@ -320,7 +320,15 @@ def _mcp_startup(monkeypatch, backend: str) -> list[str]:
     monkeypatch.setattr(server.ray, "is_initialized", lambda: False)
     monkeypatch.setattr(server.ray, "init", lambda *args, **kwargs: calls.append("ray.init"))
     monkeypatch.setattr(server, "ensure_worker_bootstrap", lambda settings: calls.append("worker bootstrap"))
-    monkeypatch.setattr(server, "ServiceContainer", lambda _config: Container())
+
+    def build_container(_config):
+        from services.inference import runtime
+
+        # Whether the services the container builds find a concurrency limiter.
+        calls.append("container built with a limiter" if runtime.concurrency_limiter() else "container built")
+        return Container()
+
+    monkeypatch.setattr(server, "ServiceContainer", build_container)
     monkeypatch.setattr(server, "_container", None)
     monkeypatch.delenv("RAY_ADDRESS", raising=False)
     monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
@@ -336,7 +344,7 @@ async def test_the_queue_backend_starts_the_mcp_server_without_ray(monkeypatch):
 
     await server._startup()
 
-    assert calls == ["container"]
+    assert calls == ["container built with a limiter", "container"]
     assert server._container is not None
 
 
@@ -346,7 +354,7 @@ async def test_the_ray_backend_starts_ray_for_the_mcp_server(monkeypatch):
 
     await server._startup()
 
-    assert calls == ["ray.init", "worker bootstrap", "container"]
+    assert calls == ["ray.init", "worker bootstrap", "container built", "container"]
 
 
 @pytest.mark.asyncio
