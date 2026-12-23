@@ -25,7 +25,8 @@ router = APIRouter()
 For a deployment that went back from `INDEXING_BACKEND=queue` to `ray`: jobs still
 waiting in a lane have no worker, so they would stay `QUEUED` forever. Each ends
 `FAILED` with the retryable code `dependency_unavailable`, gives back its file
-fence, quota slot and content claim, and sends its failure callback.
+fence, quota slot and content claim, and its failure callback is sent, once, as for any
+failed job: one not sent yet when the API stops is lost, and its client has to poll.
 
 **Permissions:**
 - Requires admin role
@@ -33,7 +34,8 @@ fence, quota slot and content claim, and sends its failure callback.
 A job that already committed its file is left queued, and so is one whose locks
 stay busy. A committed job never ends `FAILED`: its file is indexed. Until it ends,
 it keeps its file locked: a replace, a metadata update or a copy into that file is
-refused with 409. To finish it, run a queue worker for its lane
+refused with 409, if the API runs with `FILE_FENCES=postgres`: keep it on every replica
+until `remaining` is 0. With `ray` these requests are accepted. To finish it, run a queue worker for its lane
 (`python -m di.indexing_worker --lane <lane>`, with `FILE_FENCES=postgres`,
 `INDEXING_SECRETS_KEY` and `AUDIOLOADER=OpenAIAudioLoader`: it refuses to start with the
 default `LocalWhisperLoader`, even on the Ray backend) until `remaining` reaches 0. Stop
