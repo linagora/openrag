@@ -122,7 +122,8 @@ def _dead(pid: int) -> bool:
         return False
     try:
         status = Path(f"/proc/{pid}/status").read_text()
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
+        # Gone before the open, or between the open and the read.
         return True
     return "\nState:\tZ" in status
 
