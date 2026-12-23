@@ -1423,6 +1423,12 @@ curl -X POST http://localhost:8080/v1/tools/execute \
 }
 ```
 
+Since UNRELEASED, with `INDEXING_BACKEND=queue` and `PDFLOADER` set to
+`MarkerLoader` or `DoclingLoader`, `extractText` refuses a PDF, and an email
+with a PDF attached, with `409` and the code `PDF_LOADER_NEEDS_RAY`: those
+loaders then run in the indexing workers only. Other files, and indexing the
+PDF, are not affected.
+
 ## 💡 Usage Examples
 
 #### Bulk File Indexing

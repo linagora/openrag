@@ -953,7 +953,7 @@ class ServiceContainer:
 
         The serializer is the in-process ``ParserFileSerializer`` — it runs the
         parser dispatcher directly (GPU backends still dispatch to their pool
-        actors) and implements the ``FileSerializer`` port, so the orchestrator
+        actors, or are refused without Ray) and implements the ``FileSerializer`` port, so the orchestrator
         stays decoupled from the parser/Ray infrastructure.
         """
         if self._conversion_service is None:
