@@ -123,7 +123,7 @@ def result(**kw) -> dict:
             {"text": "", "page_number": 2, "block_type": "page"},
         ],
         "images": [
-            {"ref": "![](img_0)", "page_number": 1, "mime_type": "image/png", "url": "http://gateway.test/i/0.png"}
+            {"ref": "![](img_0)", "page_number": 1, "mime_type": "image/png", "url": "https://gateway.test/i/0.png"}
         ],
         "metadata": {"parser": "marker", "parser_version": "1.8.2"},
     } | kw
@@ -217,8 +217,9 @@ async def test_an_upload_cut_midway_closes_the_source_before_the_outage_is_raise
     assert closed == [True]
 
 
-async def test_a_job_without_an_id_is_invalid():
-    _, handle = recorder(httpx.Response(202, json={"id": "", "status": "queued"}))
+@pytest.mark.parametrize("remote_id", ["", ".", ".."])
+async def test_a_job_id_that_names_no_job_url_is_invalid(remote_id):
+    _, handle = recorder(httpx.Response(202, json={"id": remote_id, "status": "queued"}))
 
     with pytest.raises(RemoteInvalidResultError):
         await provider(handle).submit(url_source(), None, "k", max_bytes=MAX)
@@ -349,7 +350,7 @@ async def test_a_result_is_fetched_whole_and_mapped_onto_pages_and_images():
     assert raw.size == len(body)
     assert [(page.page_number, page.text) for page in output.pages] == [(1, "# Title\n\n![](img_0)"), (2, "")]
     assert [(image.ref, image.page_number, image.url) for image in output.images] == [
-        ("![](img_0)", 1, "http://gateway.test/i/0.png")
+        ("![](img_0)", 1, "https://gateway.test/i/0.png")
     ]
     assert output.page_count == 2
 
@@ -390,6 +391,31 @@ async def test_a_gzip_result_is_read_and_one_that_inflates_past_the_cap_is_refus
     assert peak < 4 << 20
 
 
+WHOLE = gzip.compress(json.dumps(result()).encode())
+
+
+@pytest.mark.parametrize(
+    ("chunks", "why"),
+    [
+        ([WHOLE, gzip.compress(b"more")], "after its gzip body"),
+        ([WHOLE + b"padding"], "after its gzip body"),
+        ([WHOLE[:-10]], "cut short"),
+    ],
+    ids=["second member", "trailing bytes", "truncated"],
+)
+async def test_a_gzip_result_that_is_not_one_whole_member_is_invalid(chunks, why):
+    _, handle = recorder(httpx.Response(200, stream=Streamed(*chunks), headers=GZIP))
+
+    with pytest.raises(RemoteInvalidResultError, match=why):
+        await provider(handle).fetch_result("gw-1", max_bytes=MAX)
+
+
+async def test_an_empty_answer_marked_gzip_is_read_as_empty():
+    _, handle = recorder(httpx.Response(204, headers=GZIP))
+
+    await provider(handle).cancel("gw-1")
+
+
 async def test_a_result_in_an_encoding_not_asked_for_is_invalid():
     seen, handle = recorder(httpx.Response(200, content=b"...", headers={"Content-Encoding": "br"}))
 
@@ -428,6 +454,7 @@ async def test_a_result_that_is_not_json_is_invalid():
         {k: v for k, v in result().items() if k != "text_blocks"},
         result(text_blocks=[{"text": "x", "page_number": 1, "block_type": "paragraph"}]),
         result(images=[{"ref": "![](img_0)", "page_number": 1, "mime_type": "image/png"}]),
+        result(images=[{**result()["images"][0], "url": "http://gateway.test/i/0.png?sig=1"}]),
         ["not", "an", "object"],
     ],
 )

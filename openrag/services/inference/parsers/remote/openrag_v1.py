@@ -62,6 +62,8 @@ SCHEMA_VERSION = 1
 #: A ``400`` the next attempt can heal: it sends the file again.
 _RETRYABLE_REQUEST_CODES = frozenset({"SOURCE_MISMATCH"})
 _MESSAGE_CHARS = 300
+#: Job ids the contract forbids: in a path, a dot segment names another endpoint, even percent-encoded.
+_UNUSABLE_IDS = frozenset({"", ".", ".."})
 #: Any answer but the result: a job, an error, the parser list.
 _ANSWER_BYTES = 1 << 20
 
@@ -204,8 +206,8 @@ class OpenRagV1Provider(RemoteProvider):
         if response.status_code not in (200, 202):
             self._raise_for(response, body, "submit")
         job = self._model(_Job, body, "submission")
-        if not job.id:
-            raise RemoteInvalidResultError(f"{NAME} accepted a job without an id.")
+        if job.id in _UNUSABLE_IDS:
+            raise RemoteInvalidResultError(f"{NAME} accepted a job with an unusable id, {job.id!r}.")
         return Submitted(remote_id=job.id)
 
     async def status(self, remote_id: str) -> RemoteStatus:
@@ -265,6 +267,12 @@ class OpenRagV1Provider(RemoteProvider):
             raise RemoteInvalidResultError(
                 f"The result of {NAME} is schema_version {result.schema_version}, not {SCHEMA_VERSION}."
             )
+        for image in result.images:
+            # The contract's rule: over plain HTTP, the URL's signature travels in clear.
+            if not image.url.lower().startswith("https://"):
+                raise RemoteInvalidResultError(
+                    f"{NAME} returned an image URL that is not HTTPS, for {image.ref[:80]!r}."
+                )
         return RemoteOutput(
             pages=[RemotePage(page_number=block.page_number, text=block.text) for block in result.text_blocks],
             images=[

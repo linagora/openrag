@@ -30,7 +30,8 @@ async def read_capped(response: httpx.Response, max_bytes: int, what: str) -> by
 
     A gzip body is inflated here, no further than the cap: httpx inflates a
     whole network chunk before handing it over, and a few kilobytes of gzip
-    can hold megabytes.
+    can hold megabytes. The body must be one whole gzip member: zlib would hold
+    whatever follows it, uncounted, and leave a second member out unseen.
     """
     declared = response.headers.get("content-length")
     if declared is not None and declared.isdigit() and int(declared) > max_bytes:
@@ -43,14 +44,19 @@ async def read_capped(response: httpx.Response, max_bytes: int, what: str) -> by
     else:
         raise RemoteInvalidResultError(f"{what} came as {encoding[:40]!r}, which is not read.")
     body = bytearray()
+    raw = b""
     try:
         async for raw in response.aiter_raw():
             # One byte past the cap is enough to know the body is over it.
             body += raw if inflater is None else inflater.decompress(raw, max_bytes - len(body) + 1)
             if len(body) > max_bytes:
                 raise RemoteInvalidResultError(f"{what} is over {max_bytes} bytes.")
+            if inflater is not None and inflater.unused_data:
+                raise RemoteInvalidResultError(f"{what} has data after its gzip body.")
     except zlib.error as exc:
         raise RemoteInvalidResultError(f"{what} is not valid gzip.") from exc
+    if inflater is not None and raw and not inflater.eof:
+        raise RemoteInvalidResultError(f"{what} is cut short.")
     return bytes(body)
 
 

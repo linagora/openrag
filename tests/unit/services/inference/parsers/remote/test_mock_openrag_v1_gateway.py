@@ -7,6 +7,7 @@ OpenAPI file, so these tests also check that the adapter's requests keep it.
 from __future__ import annotations
 
 import hashlib
+import json
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -99,7 +100,12 @@ def test_the_validator_rejects_what_breaks_the_contract():
     assert contract_errors(
         "Job", {"id": "gw-1", "status": "paused", "parser": "m", "created_at": "2026-12-21T09:00:00Z"}
     )
+    assert contract_errors("Job", {"id": "..", "status": "queued", "parser": "m", "created_at": "2026-12-21T09:00:00Z"})
     assert contract_errors("JobRequest", {"source": {"url": SOURCE_URL, "content_type": "a/b"}, "parser": "m"})
+    image = {"ref": "![](img_0)", "page_number": 1, "mime_type": "image/png", "url": "https://gateway.test/0.png"}
+    assert contract_errors("Image", image) == []
+    assert contract_errors("Image", image | {"url": "http://gateway.test/0.png"})
+    assert contract_errors("Error", {"code": "SOURCE_MISMATCH", "message": "x" * 1001})
 
 
 # -- a parse, start to end ----------------------------------------------------
@@ -173,6 +179,20 @@ async def test_a_request_breaking_the_contract_is_refused_and_recorded(gateway):
 
     assert (response.status_code, response.json()["code"]) == (400, "CONTRACT_VIOLATION")
     assert len(gateway.violations) == 1
+
+
+@pytest.mark.parametrize("extra", ["note", "request"])
+async def test_a_multipart_submission_with_another_part_breaks_the_contract(gateway, extra):
+    request = json.dumps({"source": {"content_type": "application/pdf"}, "parser": "marker"})
+    async with httpx.AsyncClient(transport=gateway.transport, base_url=BASE_URL) as client:
+        response = await client.post(
+            "/v1/jobs",
+            files=[("request", (None, request)), ("file", ("report.pdf", DOCUMENT)), (extra, (None, request))],
+            headers={"Authorization": f"Bearer {gateway.token}", "Idempotency-Key": "k"},
+        )
+
+    assert (response.status_code, response.json()["code"]) == (400, "CONTRACT_VIOLATION")
+    assert gateway.created == 0
 
 
 @pytest.mark.parametrize(

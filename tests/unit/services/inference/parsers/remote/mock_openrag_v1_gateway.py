@@ -52,7 +52,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 CONTRACT_PATH = Path(__file__).parents[6] / "docs" / "remote-parsing" / "openrag-v1.openapi.yaml"
-BASE_URL = "http://gateway.test"
+BASE_URL = "https://gateway.test"
 PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 24
 _FIGURE = re.compile(r"!\[\]\((img_\d+)\)")
 _FINAL = frozenset({"succeeded", "failed", "cancelled"})
@@ -201,6 +201,8 @@ class MockGateway:
             mode = "url"
         elif content_type.startswith("multipart/form-data"):
             form = await request.form()
+            if (names := sorted(name for name, _ in form.multi_items())) != ["file", "request"]:
+                return self._violation(f"UploadJobRequest: the parts are {names}, not one `request` and one `file`.")
             part, upload = form.get("request"), form.get("file")
             if not isinstance(part, str) or not isinstance(upload, UploadFile):
                 return self._violation("A multipart submission needs a `request` field and a `file` file.")

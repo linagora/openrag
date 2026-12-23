@@ -310,6 +310,10 @@ components:
       properties:
         id:
           type: string
+          minLength: 1
+          not:
+            enum: [".", ".."]
+          description: One path segment of the job's URLs, percent-encoded there. Never `.` or `..`, which a path resolves away.
         status:
           $ref: "#/components/schemas/JobStatus"
         parser:
@@ -357,6 +361,7 @@ components:
           enum: [UNSUPPORTED_DOCUMENT, TOO_MANY_PAGES, PARSE_FAILED, OUT_OF_MEMORY, TIMEOUT, INTERNAL]
         message:
           type: string
+          maxLength: 1000
           description: Shown to OpenRAG's administrator; plain words, no stack trace or internal host names.
         retryable:
           type: boolean
@@ -414,7 +419,8 @@ components:
         url:
           type: string
           format: uri
-          description: Presigned HTTPS GET URL, valid at least until the result expires.
+          pattern: "^https://"
+          description: Presigned HTTPS GET URL, valid at least until the result expires. OpenRAG refuses a result with any other.
         size_bytes:
           type: integer
           minimum: 1
@@ -478,6 +484,8 @@ components:
       properties:
         code:
           type: string
+          maxLength: 80
           examples: [SOURCE_UNREACHABLE, SOURCE_MISMATCH, UNKNOWN_PARSER, IDEMPOTENCY_KEY_REUSED]
         message:
           type: string
+          maxLength: 1000
