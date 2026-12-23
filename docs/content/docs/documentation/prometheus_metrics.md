@@ -27,6 +27,7 @@ Everything below applies to both.
 | `openrag_ingest_tasks` | gauge | `state` | Indexing tasks in flight (`QUEUED`, `SERIALIZING`), sampled at scrape time. The same cluster-wide number on every replica: aggregate with `max`, not `sum`. |
 | `openrag_jobs_queued` | gauge | `lane` | Indexing jobs waiting in the queue, per lane, sampled at scrape time. Aggregate with `max`, not `sum`. |
 | `openrag_jobs_oldest_queued_seconds` | gauge | `lane` | How long the longest-waiting claimable job of a lane has waited for a worker; `0` when none. Aggregate with `max`. |
+| `openrag_orphan_sweep_*` | gauges, counter | `mode`, `classification` | The last round of the orphan sweep (`ORPHAN_SWEEP`), on the one replica that runs it. Since UNRELEASED. |
 | `openrag_inference_requests_total` | counter | `provider`, `operation`, `outcome` | Calls to inference endpoints made by the API process. |
 | `openrag_inference_duration_seconds` | histogram | `provider`, `operation` | Latency of those calls. |
 | `openrag_llm_tokens_total` | counter | `operation`, `kind` | Tokens reported by the LLM for those calls. |
@@ -37,7 +38,7 @@ The indexing workers make their own calls to the same endpoints (embedding,
 captioning, contextualization, topic tagging); those, and every other metric
 produced inside a Ray actor, are exported by Ray's metrics agent, not by this
 endpoint. Under `ENABLE_RAY_SERVE=true` the API is itself a Ray actor, and only
-the HTTP metrics, `openrag_ingest_tasks` and the queue's `openrag_jobs_*` remain here. The
+the HTTP metrics, `openrag_ingest_tasks`, the queue's `openrag_jobs_*` and `openrag_orphan_sweep_*` remain here. The
 [metrics reference](/openrag/documentation/metrics_reference/) lists every
 metric, which target exports it, and how to query both together.
 

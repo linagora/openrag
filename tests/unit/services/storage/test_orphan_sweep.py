@@ -37,6 +37,10 @@ class Vectors:
         self.deleted = []
         self.metadata_reads = 0
         self.closed = 0
+        self.collection = True
+
+    async def collection_exists(self, name):
+        return self.collection
 
     async def iter_chunk_metadata(self, collection, *, partition, file_ids=None, batch_size=500):
         self.metadata_reads += 1
@@ -310,7 +314,7 @@ async def test_a_round_reports_every_live_and_deleted_partition_and_removes_noth
     from services.storage.orphan_sweep import OrphanSweeper
 
     old = datetime.now(UTC) - timedelta(days=1)
-    catalog = Catalog({"f": (old, False), "copying": (None, False, True)})
+    catalog = Catalog({"f": (old, False), "copying": (None, False, True), "unverified": (old, False)})
     vectors = Vectors(
         [
             row(1, "f", old - timedelta(days=1)),
@@ -318,6 +322,8 @@ async def test_a_round_reports_every_live_and_deleted_partition_and_removes_noth
             row(3, "orphan", old),
             row(4, "left", old, partition="gone"),
             row(5, "copying", old),
+            row(6, "f", old + timedelta(hours=1)),
+            row(7, "unverified", old - timedelta(days=1)),
         ]
     )
     sweeper = OrphanSweeper(catalog, _Partitions("a"), _Jobs("gone"), vectors, "collection")
@@ -330,6 +336,9 @@ async def test_a_round_reports_every_live_and_deleted_partition_and_removes_noth
         "orphan_chunks": 2,
         "replaced_chunks": 1,
         "provisional_chunks": 1,
+        "newer_chunks": 1,
+        "unverified_files": 1,
+        "deleted_chunks": 0,
     }
     assert vectors.deleted == []
 
@@ -359,5 +368,45 @@ async def test_a_partition_that_fails_doesnt_stop_the_round():
         "orphan_chunks": 1,
         "replaced_chunks": 0,
         "provisional_chunks": 0,
+        "newer_chunks": 0,
+        "unverified_files": 0,
+        "deleted_chunks": 0,
     }
     assert vectors.deleted == []
+
+
+async def test_a_deployment_that_indexed_nothing_yet_has_no_failed_partition():
+    from services.storage.orphan_sweep import OrphanSweeper
+
+    vectors = Vectors([])
+    vectors.collection = False
+
+    totals = await OrphanSweeper(Catalog(), _Partitions("a"), _Jobs(), vectors, "collection").run_once()
+
+    assert set(totals.values()) == {0}
+    assert vectors.metadata_reads == 0
+
+
+async def test_a_deleting_round_counts_what_it_removed_even_in_a_partition_that_then_fails(monkeypatch):
+    from services.storage.orphan_sweep import OrphanSweeper
+
+    class FailsAfterOnePage(Vectors):
+        async def iter_chunk_metadata(self, collection, *, partition, file_ids=None, batch_size=500):
+            async for page in super().iter_chunk_metadata(
+                collection, partition=partition, file_ids=file_ids, batch_size=batch_size
+            ):
+                yield page
+                if partition == "broken":
+                    raise RuntimeError("milvus down")
+
+    counted = []
+    monkeypatch.setattr(orphan_sweep, "record_orphan_sweep_deleted_chunks", counted.append)
+    old = datetime.now(UTC) - timedelta(days=1)
+    vectors = FailsAfterOnePage([row(1, "orphan", old, partition="broken"), row(2, "orphan", old)])
+    sweeper = OrphanSweeper(Catalog(), _Partitions("broken", "a"), _Jobs(), vectors, "collection", delete=True)
+
+    totals = await sweeper.run_once()
+
+    assert vectors.deleted == ["1", "2"]
+    assert (totals["failed_partitions"], totals["orphan_chunks"], totals["deleted_chunks"]) == (1, 1, 2)
+    assert counted == [1, 1]

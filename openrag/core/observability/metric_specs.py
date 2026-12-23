@@ -408,6 +408,55 @@ JOBS_OLDEST_QUEUED_SECONDS = MetricSpec(
     labels=("lane",),
 )
 
+#: What a round of the orphan sweep finds, by what it makes of the chunk.
+#: ``orphan`` and ``replaced`` are the removable ones; ``provisional`` waits
+#: for an operation whose holder went silent; ``newer`` is only reported.
+ORPHAN_SWEEP_CLASSIFICATION_VALUES: tuple[str, ...] = ("orphan", "replaced", "provisional", "newer")
+#: Whether the round removed what it found (``ORPHAN_SWEEP``).
+ORPHAN_SWEEP_MODE_VALUES: tuple[str, ...] = ("report", "delete")
+
+ORPHAN_SWEEP_CHUNKS = MetricSpec(
+    name="openrag_orphan_sweep_chunks",
+    description="Chunks the last round of the orphan sweep found, by classification",
+    kind="gauge",
+    labels=("mode", "classification"),
+)
+
+ORPHAN_SWEEP_UNVERIFIED_FILES = MetricSpec(
+    name="openrag_orphan_sweep_unverified_files",
+    description="Files the last round of the orphan sweep left alone: no chunk at their catalog time",
+    kind="gauge",
+    labels=("mode",),
+)
+
+ORPHAN_SWEEP_FAILED_PARTITIONS = MetricSpec(
+    name="openrag_orphan_sweep_failed_partitions",
+    description="Partitions the last round of the orphan sweep could not finish",
+    kind="gauge",
+    labels=("mode",),
+)
+
+ORPHAN_SWEEP_DURATION_SECONDS = MetricSpec(
+    name="openrag_orphan_sweep_duration_seconds",
+    description="How long the last round of the orphan sweep took",
+    kind="gauge",
+    labels=("mode",),
+)
+
+ORPHAN_SWEEP_LAST_ROUND_TIMESTAMP = MetricSpec(
+    name="openrag_orphan_sweep_last_round_timestamp_seconds",
+    description="Unix time the last round of the orphan sweep ended",
+    kind="gauge",
+    labels=("mode",),
+)
+
+ORPHAN_SWEEP_DELETED_CHUNKS_TOTAL = MetricSpec(
+    name="openrag_orphan_sweep_deleted_chunks_total",
+    description="Chunks the orphan sweep removed",
+    kind="counter",
+    labels=(),
+)
+
 
 # ---------------------------------------------------------------------------
 # Tier 1 — produced on BOTH sides
@@ -537,6 +586,12 @@ ALL_SPECS: tuple[MetricSpec, ...] = (
     INGEST_TASKS,
     JOBS_QUEUED,
     JOBS_OLDEST_QUEUED_SECONDS,
+    ORPHAN_SWEEP_CHUNKS,
+    ORPHAN_SWEEP_UNVERIFIED_FILES,
+    ORPHAN_SWEEP_FAILED_PARTITIONS,
+    ORPHAN_SWEEP_DURATION_SECONDS,
+    ORPHAN_SWEEP_LAST_ROUND_TIMESTAMP,
+    ORPHAN_SWEEP_DELETED_CHUNKS_TOTAL,
     INFERENCE_REQUESTS_TOTAL,
     INFERENCE_DURATION_SECONDS,
     LLM_TOKENS_TOTAL,
@@ -592,6 +647,14 @@ __all__ = [
     "JOBS_OLDEST_QUEUED_SECONDS",
     "JOBS_QUEUED",
     "LLM_TOKENS_TOTAL",
+    "ORPHAN_SWEEP_CHUNKS",
+    "ORPHAN_SWEEP_CLASSIFICATION_VALUES",
+    "ORPHAN_SWEEP_DELETED_CHUNKS_TOTAL",
+    "ORPHAN_SWEEP_DURATION_SECONDS",
+    "ORPHAN_SWEEP_FAILED_PARTITIONS",
+    "ORPHAN_SWEEP_LAST_ROUND_TIMESTAMP",
+    "ORPHAN_SWEEP_MODE_VALUES",
+    "ORPHAN_SWEEP_UNVERIFIED_FILES",
     "PARSER_POOL_VALUES",
     "STAGE_VALUES",
     "TOKEN_KIND_VALUES",
