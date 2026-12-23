@@ -8,7 +8,10 @@ text blocks.
 
 No Ray-actor hop — the GPU backends (marker/docling/whisper) still dispatch to
 their pool actors from inside the dispatcher, so only the lightweight dispatch
-and CPU parsers run in-process. Replaces the former ``DocSerializer`` Ray actor
+and CPU parsers run in-process. Without Ray (``INDEXING_BACKEND=queue``) there
+is no such pool, and an API process doesn't load the models itself: a PDF read
+by Marker or Docling, alone or attached to an email, is refused with
+``PdfLoaderNeedsRayError``, and startup refuses local Whisper. Replaces the former ``DocSerializer`` Ray actor
 + ``DocSerializerAdapter`` (the Phase-9 shim that indexing no longer shares).
 """
 
@@ -34,6 +37,7 @@ class ParserFileSerializer(FileSerializer):
         ) = None,
     ) -> None:
         from core.config import load_config
+        from core.config.indexing_backend import uses_ray
         from services.workers.parsers.parser_dispatcher import (
             build_caption_vlm,
             build_parser_dispatcher,
@@ -45,6 +49,7 @@ class ParserFileSerializer(FileSerializer):
             config,
             transcription_prompt_resolver=transcription_prompt_resolver,
             transcription_endpoint_resolver=transcription_endpoint_resolver,
+            pdf_engines="ray" if uses_ray(config) else "none",
         )
         self._vlm = build_caption_vlm(config)
         self._caption_prompt = load_caption_prompt(config) if self._vlm is not None else None

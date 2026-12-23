@@ -37,9 +37,9 @@ import hashlib
 import os
 import re
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from functools import partial
 from typing import Any, Literal, NamedTuple
 from urllib.parse import quote
@@ -50,7 +50,7 @@ from core.utils.consts import DEFAULT_ADMIN_USER_ID
 from core.utils.logging import get_logger
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
-from limits import RateLimitItem, parse
+from limits import RateLimitItem, WindowStats, parse
 from limits.aio.storage import MemoryStorage
 from limits.aio.strategies import MovingWindowRateLimiter
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -227,6 +227,9 @@ class _Gate(NamedTuple):
     #: Answered without counting: they already failed within the window, or
     #: none was refused for certain.
     repeated: bool
+    #: Some of the request's credentials were left out, never checked: one may
+    #: be valid, so a failure is answered ``429``, not as a refusal.
+    unchecked: bool = False
 
 
 class _CheckSlot:
@@ -245,7 +248,9 @@ class _ChecksInFlight:
 
     def __init__(self) -> None:
         self.running = 0
-        self.waiting = 0
+        #: In order of arrival: a failure freed goes to the first, so a
+        #: request arriving as one settles doesn't take it from those waiting.
+        self.waiting: deque[object] = deque()
         self.settled = asyncio.Condition()
 
 
@@ -316,7 +321,8 @@ class AuthFailureRateLimiter:
         checked at once all find the window open before any of them fails, so
         each check holds a failure until it settles: no more run at once than
         could fail before the lockout. With ``wait``, one finding them all
-        held waits for one to settle, unless too many wait already.
+        held waits for one to settle, unless too many wait already. Those
+        waiting get them in order of arrival.
         """
         if slot.held or not self.enabled or self._limit is None:
             return True
@@ -324,21 +330,50 @@ class AuthFailureRateLimiter:
         checks = self._checks.get(identity)
         if checks is None:
             checks = self._checks[identity] = _ChecksInFlight()
-        checks.waiting += 1
+        # In line before taking the lock, so the entry isn't forgotten meanwhile.
+        turn = object()
+        checks.waiting.append(turn)
+        # The cap turns away the one arriving, never one already in line.
+        line_full = len(checks.waiting) > _MAX_WAITING_CHECKS
         try:
             async with checks.settled:
-                while True:
-                    stats = await self._limiter.get_window_stats(self._limit, "auth-failure", identity)
-                    if checks.running < stats.remaining:
-                        checks.running += 1
-                        slot.held = True
-                        return True
-                    if stats.remaining <= 0 or not wait or checks.waiting > _MAX_WAITING_CHECKS:
-                        return False
-                    await checks.settled.wait()
+                try:
+                    while True:
+                        stats = await self._limiter.get_window_stats(self._limit, "auth-failure", identity)
+                        if checks.waiting[0] is turn and checks.running < stats.remaining:
+                            checks.running += 1
+                            slot.held = True
+                            return True
+                        if stats.remaining <= 0 or not wait or line_full:
+                            return False
+                        await self._wait_for_a_failure(checks, stats)
+                finally:
+                    first = checks.waiting[0] is turn
+                    checks.waiting.remove(turn)
+                    if first and checks.waiting:
+                        # The next in line may find a failure free now.
+                        checks.settled.notify_all()
         finally:
-            checks.waiting -= 1
-            self._forget_idle_checks(identity, checks)
+            if turn in checks.waiting:
+                # Cancelled while taking the lock: out of line, and the next
+                # one in it told, as above.
+                checks.waiting.remove(turn)
+                await asyncio.shield(self._wake_waiting_checks(identity, checks))
+            else:
+                self._forget_idle_checks(identity, checks)
+
+    async def _wait_for_a_failure(self, checks: _ChecksInFlight, stats: WindowStats) -> None:
+        """Wait, holding ``checks.settled``, until a failure may have been freed."""
+        assert self._limit is not None
+        if stats.remaining >= self._limit.amount:
+            # No failure in the window: only a check settling frees one.
+            await checks.settled.wait()
+            return
+        # A check settling frees one, and so does the oldest failure in the
+        # window expiring, at its reset time.
+        with suppress(TimeoutError):
+            async with asyncio.timeout(stats.reset_time - time.time()):
+                await checks.settled.wait()
 
     async def release_check(self, request: Request, slot: _CheckSlot) -> None:
         """Give back the failure a check held, once its failure, if any, is counted."""
@@ -358,7 +393,7 @@ class AuthFailureRateLimiter:
         self._forget_idle_checks(identity, checks)
 
     def _forget_idle_checks(self, identity: str, checks: _ChecksInFlight) -> None:
-        if checks.running == 0 and checks.waiting == 0 and self._checks.get(identity) is checks:
+        if checks.running == 0 and not checks.waiting and self._checks.get(identity) is checks:
             del self._checks[identity]
 
     async def checks_exhausted(self, request: Request) -> bool:
@@ -424,9 +459,10 @@ class AuthFailureRateLimiter:
         )
         if stats.remaining > 0:
             # Not locked out: the failures left are all held by checks running,
-            # and too many wait for them. One settles in moments.
+            # with too many waiting for them, or the window reopened after a
+            # credential was left out. Either settles in moments.
             retry_after = 1
-            log.warning("Auth failure checks all held, too many waiting")
+            log.warning("Auth failure check deferred, retry shortly")
         else:
             retry_after = max(1, int(stats.reset_time - time.time()))
             log.warning("Auth failure rate limit exceeded")
@@ -682,6 +718,12 @@ class AuthMiddleware(BaseHTTPMiddleware):
             if locked_out:
                 return await limiter.limited_response(request)
             return JSONResponse(status_code=status_code, content={"detail": detail})
+        if gate.unchecked:
+            # The window may have reopened meanwhile, but a credential was never
+            # checked: a refusal would make its client drop it (the Admin UI
+            # does on a 401), so the failure counts and the answer is a 429.
+            limited = await limiter.record_failure(request, gate.fingerprint)
+            return limited if limited is not None else await limiter.limited_response(request)
         return await self._auth_failure(request, status_code=status_code, detail=detail, fingerprint=gate.fingerprint)
 
     async def _page_failure(self, request: Request, path: str, gate: _Gate) -> Response:
@@ -863,15 +905,19 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
         When the window reopens while the lockout narrowed the request, the
         credentials it left out are checked too, as they would be now, if one
-        of the failures left can be held for them without waiting.
+        of the failures left can be held for them without waiting. A request
+        with a credential never checked, which only a lockout leaves out, fails
+        as ``unchecked``: that one may be valid.
         """
         limiter = self._auth_failure_limiter
         identity = limiter.identity(request)
         refused: list[_Credential] = []
+        tried: set[_Credential] = set()
         unsettled = False
         pending = gate.credentials
         while pending:
             for credential in pending:
+                tried.add(credential)
                 result, settled = await check(credential)
                 if result is not None:
                     self._note_success(identity, credential, refused)
@@ -884,7 +930,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
                     if locked_out:
                         break
             pending = tuple(credential for credential in credentials if credential not in gate.credentials)
-            if locked_out and not unsettled and pending and await limiter.hold_check(request, slot, wait=False):
+            if locked_out and not unsettled and pending and await self._may_check_left_out(request, pending, slot):
                 locked_out = False
                 gate = _Gate(credentials, _credentials_fingerprint(credentials), repeated=False)
             else:
@@ -893,7 +939,19 @@ class AuthMiddleware(BaseHTTPMiddleware):
             if not refused:
                 return None, gate._replace(credentials=(), repeated=True), locked_out
             gate = _Gate(tuple(refused), _credentials_fingerprint(tuple(refused)), repeated=False)
-        return None, gate, locked_out
+        unchecked = any(credential not in tried for credential in credentials)
+        return None, gate._replace(unchecked=unchecked), locked_out
+
+    async def _may_check_left_out(self, request: Request, pending: tuple[_Credential, ...], slot: _CheckSlot) -> bool:
+        """Whether the credentials a lockout left out may be checked now that the window may have reopened.
+
+        Generated ones hold nothing, as in :meth:`_locked_out`: the window being
+        open is enough. Any other takes a failure left, without waiting.
+        """
+        limiter = self._auth_failure_limiter
+        if all(_is_unguessable(value) for value, _kind in pending):
+            return not await limiter.is_limited(request)
+        return await limiter.hold_check(request, slot, wait=False)
 
     async def _locked_out(self, request: Request, credentials: tuple[_Credential, ...], slot: _CheckSlot) -> bool:
         """Whether the address is locked out for this request.

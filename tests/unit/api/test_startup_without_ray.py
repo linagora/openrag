@@ -17,6 +17,8 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from core.config import indexing_backend
 from core.utils.exceptions import ConfigError
+from cryptography.fernet import Fernet
+from services.inference import runtime
 
 
 @pytest.fixture(scope="module")
@@ -68,18 +70,40 @@ def startup(main, monkeypatch):
     monkeypatch.setattr(main.ray, "is_initialized", lambda: False)
     monkeypatch.setattr(main.ray, "init", ray_init)
     monkeypatch.setattr(main, "ensure_worker_bootstrap", bootstrap)
-    monkeypatch.setattr(main, "ServiceContainer", lambda settings: container)
+
+    def build_container(settings):
+        # Whether the services the container builds find a concurrency limiter.
+        calls.append("container built with a limiter" if runtime.concurrency_limiter() else "container built")
+        return container
+
+    monkeypatch.setattr(main, "ServiceContainer", build_container)
     monkeypatch.setattr(main, "prime_max_model_tokens", AsyncMock())
     monkeypatch.setattr(main, "set_container", lambda live: None)
     monkeypatch.delenv("RAY_ADDRESS", raising=False)
+    monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
     return calls
+
+
+def _audio_through_an_endpoint(settings, backend: str):
+    """The queue backend refuses the local Whisper loader, which transcribes on Ray."""
+    file_loaders = settings.loader.file_loaders
+    if backend != "queue":
+        return file_loaders
+    local = {ext for ext, loader in file_loaders.model_dump().items() if loader == "LocalWhisperLoader"}
+    return file_loaders.model_copy(update=dict.fromkeys(local, "OpenAIAudioLoader"))
 
 
 def _backend(main, monkeypatch, backend: str) -> None:
     """Run with *backend* and Ray Serve off, whatever the environment sets."""
     settings = main.settings
     fences = "postgres" if backend == "queue" else settings.loader.file_fences
-    loader = settings.loader.model_copy(update={"indexing_backend": backend, "file_fences": fences})
+    loader = settings.loader.model_copy(
+        update={
+            "indexing_backend": backend,
+            "file_fences": fences,
+            "file_loaders": _audio_through_an_endpoint(settings, backend),
+        }
+    )
     ray_settings = settings.ray.model_copy(update={"serve": settings.ray.serve.model_copy(update={"enable": False})})
     monkeypatch.setattr(main, "settings", settings.model_copy(update={"loader": loader, "ray": ray_settings}))
 
@@ -95,7 +119,19 @@ async def test_the_queue_backend_starts_the_api_without_ray(main, monkeypatch, s
 
     await _run_lifespan(main)
 
-    assert startup == ["container"]
+    # Chat's map-reduce takes its permits from the process's limiter, not the Ray llmSemaphore.
+    assert startup == ["container built with a limiter", "container"]
+
+
+async def test_the_queue_backend_without_the_callback_key_stops_the_startup(main, monkeypatch, startup):
+    monkeypatch.setattr(indexing_backend, "QUEUE_DISPATCHER_AVAILABLE", True)
+    _backend(main, monkeypatch, "queue")
+    monkeypatch.delenv("INDEXING_SECRETS_KEY")
+
+    with pytest.raises(ConfigError, match="INDEXING_SECRETS_KEY"):
+        await _run_lifespan(main)
+
+    assert startup == []
 
 
 async def test_the_ray_backend_starts_ray_then_the_workers_then_the_container(main, monkeypatch, startup):
@@ -104,7 +140,7 @@ async def test_the_ray_backend_starts_ray_then_the_workers_then_the_container(ma
 
     await _run_lifespan(main)
 
-    assert startup == ["ray.init", "worker bootstrap", "container"]
+    assert startup == ["ray.init", "worker bootstrap", "container built", "container"]
 
 
 async def test_a_backend_refused_stops_the_startup_before_anything_starts(main, monkeypatch, startup):

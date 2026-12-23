@@ -647,7 +647,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Retrieval hits dropped in the last hour because their file is missing from the catalog: the vector store and Postgres disagree. Any non-zero value needs a reconciliation run.",
+      "description": "Retrieval hits dropped in the last hour because their file is missing from the catalog: the vector store and Postgres disagree. Any non-zero value needs a reconciliation run. Older versions of replaced files are counted apart, in the Catalog drift panel below.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -2019,7 +2019,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Retrieval hits dropped over the trailing hour because their file is gone from the catalog, the window OpenRagCatalogDriftDetected reads. A hit is dropped per query, so this is not a document count: only non-zero matters.",
+      "description": "Retrieval hits dropped over the trailing hour. File missing from the catalog is the series OpenRagCatalogDriftDetected reads. Older version is a chunk whose stamp differs from the catalog's: a replaced file's old chunks until their cleanup has run, or a replacement's new chunks until its catalog commit. It shows briefly after any replace, so it is not paged on, and the hourly window also holds drops from replaces that cleaned up fine: a positive value does not prove a failed cleanup, so confirm with reconciliation. A hit is dropped per query, so this is not a document count.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -2061,13 +2061,28 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "Dropped hits, trailing hour"
+              "options": "File missing, trailing hour"
             },
             "properties": [
               {
                 "id": "color",
                 "value": {
                   "fixedColor": "orange",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Older version, trailing hour"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "yellow",
                   "mode": "fixed"
                 }
               }
@@ -2105,8 +2120,19 @@
           },
           "editorMode": "code",
           "expr": "sum(increase(openrag_retrieval_orphan_chunks_dropped_total[1h]))",
-          "legendFormat": "Dropped hits, trailing hour",
+          "legendFormat": "File missing, trailing hour",
           "refId": "A",
+          "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum(increase(openrag_retrieval_stale_chunks_dropped_total[1h]))",
+          "legendFormat": "Older version, trailing hour",
+          "refId": "B",
           "range": true
         }
       ],
@@ -2189,8 +2215,8 @@
           "type": "prometheus",
           "uid": "${DS_PROMETHEUS}"
         },
-        "definition": "label_values({__name__=~\"(ray_)?openrag_ingest_documents_total\"}, job)",
-        "description": "Scrape job of Ray's metrics agent, read from a counter only OpenRAG's Ray actors export: openrag-ray on Compose, the Ray PodMonitor's job on Kubernetes. Like the API scrape job, it carries no All value, so All is the jobs this query returns.",
+        "definition": "label_values({__name__=~\"(ray_)?openrag_ingest_documents_total\", WorkerId!=\"\"}, job)",
+        "description": "Scrape job of Ray's metrics agent, read from the documents counter's series that carry WorkerId, a label only Ray's exporter adds (the API and the queue workers export that counter too): openrag-ray on Compose, the Ray PodMonitor's job on Kubernetes. Like the API scrape job, it carries no All value, so All is the jobs this query returns.",
         "hide": 2,
         "includeAll": true,
         "label": "Ray scrape job",
@@ -2198,7 +2224,7 @@
         "name": "ray_job",
         "options": [],
         "query": {
-          "query": "label_values({__name__=~\"(ray_)?openrag_ingest_documents_total\"}, job)",
+          "query": "label_values({__name__=~\"(ray_)?openrag_ingest_documents_total\", WorkerId!=\"\"}, job)",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
         "refresh": 2,

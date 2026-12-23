@@ -48,6 +48,13 @@ class DoclingBackend:
     def chunk_args(self, page_range: list[int] | None) -> tuple[list[int] | None]:
         return (page_range,)
 
+    def joiner(self, file_name: str) -> DoclingBackend:
+        return self
+
+    @staticmethod
+    def admit(chunk: DoclingPages) -> DoclingPages:
+        return chunk
+
     def join(self, chunks: list[DoclingPages]) -> list[DoclingPages]:
         return chunks
 

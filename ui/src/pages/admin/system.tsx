@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { Circle, ExternalLink, RotateCcw } from "lucide-react";
@@ -8,6 +9,7 @@ import {
   getMetrics,
   listActors,
   restartActor,
+  runsRayActors,
 } from "@/lib/api/system";
 import { PageHeader } from "@/components/shared/page-header";
 import { ConfirmDialog } from "@/components/shared/confirm-dialog";
@@ -52,17 +54,26 @@ export default function SystemPage() {
   const grafanaUrl = hasRuntimeGrafanaConfig
     ? runtimeGrafanaUrl
     : BUILD_TIME_GRAFANA_URL;
+  // The same query as the Actors tab: the queue backend has no actors to show.
+  const { data: actorList } = useQuery({ queryKey: ["system-actors"], queryFn: listActors });
+  const showActors = runsRayActors(actorList);
+  // Actors shows until the backend is known: if it was opened and the backend
+  // turns out to be the queue, Status takes its place instead of an empty page.
+  const [tab, setTab] = useState("status");
+  const selectedTab = tab === "actors" && !showActors ? "status" : tab;
   return (
     <div>
       <PageHeader
         title="System"
-        description="Status, Ray actors, metrics and configuration"
+        description={
+          showActors ? "Status, Ray actors, metrics and configuration" : "Status, metrics and configuration"
+        }
       />
 
-      <Tabs defaultValue="status">
+      <Tabs value={selectedTab} onValueChange={setTab}>
         <TabsList>
           <TabsTrigger value="status">Status</TabsTrigger>
-          <TabsTrigger value="actors">Actors</TabsTrigger>
+          {showActors && <TabsTrigger value="actors">Actors</TabsTrigger>}
           <TabsTrigger value="metrics">Metrics</TabsTrigger>
           <TabsTrigger value="config">Config</TabsTrigger>
         </TabsList>
@@ -70,9 +81,11 @@ export default function SystemPage() {
         <TabsContent value="status">
           <StatusTab />
         </TabsContent>
-        <TabsContent value="actors">
-          <ActorsTab />
-        </TabsContent>
+        {showActors && (
+          <TabsContent value="actors">
+            <ActorsTab />
+          </TabsContent>
+        )}
         <TabsContent value="metrics">
           <MetricsTab grafanaUrl={grafanaUrl} />
         </TabsContent>

@@ -115,7 +115,10 @@ _MISSING_WORKER_REF_ERROR = "Indexer worker did not receive a registered task re
 # the parser pools the upload's key. A v25 worker reused by name builds the
 # filesystem store whatever the setting, and can't read an upload kept in a
 # bucket.
-_INDEXER_ACTOR_PROTOCOL_VERSION = "v26"
+# v27: process_file takes callback_metadata, what the callback echoes when a
+# replace indexes the previous version's metadata too (#1425). A v26 worker
+# reused by name rejects it.
+_INDEXER_ACTOR_PROTOCOL_VERSION = "v27"
 _INDEXER_POOL_DISPATCHER_ACTOR_NAME = f"IndexerPoolDispatcher-{_INDEXER_ACTOR_PROTOCOL_VERSION}"
 
 # Detached actors default to max_restarts=0, so one that dies — an OOM on a
@@ -787,9 +790,14 @@ class IndexerWorkerActor(IndexingRuntime):
         require_existing_partition: bool = False,
         fence_holder_id: str | None = None,
         object_key: str | None = None,
+        callback_metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         content_claim_token = metadata.get(CONTENT_CLAIM_TOKEN_METADATA_KEY)
         worker_metadata = {key: value for key, value in metadata.items() if key != CONTENT_CLAIM_TOKEN_METADATA_KEY}
+        # What the callback echoes: the request's own metadata, when a replace
+        # added the previous version's keys to the metadata indexed.
+        if callback_metadata is None:
+            callback_metadata = worker_metadata
         stage_progress_manager = self._get_stage_progress_manager()
         # Started before anything else, so the first renewal also tells the
         # task state this task left the actor's queue. Until the finally below,
@@ -860,7 +868,7 @@ class IndexerWorkerActor(IndexingRuntime):
                     exc,
                     traceback.format_exc(),
                     partition=partition,
-                    worker_metadata=worker_metadata,
+                    callback_metadata=callback_metadata,
                     callback_url=callback_url,
                     callback_token=callback_token,
                 )
@@ -896,6 +904,7 @@ class IndexerWorkerActor(IndexingRuntime):
                     embedder_name=embedder_name,
                     callback_url=callback_url,
                     callback_token=callback_token,
+                    callback_metadata=callback_metadata,
                     require_existing_partition=require_existing_partition,
                     resolved_prompts=resolved_prompts,
                     on_failure_report=stop_lease_interrupting,
@@ -936,7 +945,7 @@ class IndexerWorkerActor(IndexingRuntime):
                 lost,
                 "".join(traceback.format_exception(lost)),
                 partition=partition,
-                worker_metadata=worker_metadata,
+                callback_metadata=callback_metadata,
                 callback_url=callback_url,
                 callback_token=callback_token,
             )
@@ -1018,12 +1027,12 @@ class IndexerWorkerActor(IndexingRuntime):
         tb: str,
         *,
         partition: str,
-        worker_metadata: dict[str, Any],
+        callback_metadata: dict[str, Any],
         callback_url: str | None,
         callback_token: str | None,
     ) -> None:
         error_reason = failure_reason_from_exception(exc)
-        log = self._logger.bind(file_id=worker_metadata.get("file_id", ""), partition=partition, task_id=task_id)
+        log = self._logger.bind(file_id=callback_metadata.get("file_id", ""), partition=partition, task_id=task_id)
         try:
             was_failed = await retry_idempotent_ray_actor_method(
                 lambda: submit_task_failure(
@@ -1044,9 +1053,9 @@ class IndexerWorkerActor(IndexingRuntime):
             await send_indexing_callback(
                 callback_url,
                 partition,
-                worker_metadata.get("file_id", ""),
+                callback_metadata.get("file_id", ""),
                 "error",
-                worker_metadata,
+                callback_metadata,
                 callback_token=callback_token,
                 failure=classify_failure(exc),
             )
@@ -1799,16 +1808,17 @@ def _build_contextualizer_factory(cfg: Settings) -> Any:
     (URL, model, or any ``extra`` such as the api_key) changes, so an edit yields
     a fresh client after the registry reloads. The superseded client is dropped
     from the cache but not explicitly closed — acceptable since endpoint edits
-    are rare and the actor reclaims it on exit. Every contextualizer shares the
-    cluster-wide ``llmSemaphore`` so contextualization LLM calls obey the same
-    global concurrency limit as query-time calls.
+    are rare and the actor reclaims it on exit. Every contextualizer takes its
+    permits from the indexing LLM budget (``llm_indexing_permits``): with Ray,
+    the cluster-wide ``llmSemaphore`` that query-time map-reduce shares;
+    without, the limiter's ``llm_indexing``.
     """
     import services.inference.ollama_client  # noqa: F401
     import services.inference.vllm_client  # noqa: F401
     from core.indexing.contextualize import ChunkContextualizer
     from core.llm import llm_registry
     from core.prompts import load_template_by_key
-    from services.inference.runtime import inference_semaphore
+    from services.inference.runtime import llm_indexing_permits
 
     models = getattr(cfg, "models", None)
     named_llms = models.llm if models is not None else {}
@@ -1843,11 +1853,11 @@ def _build_contextualizer_factory(cfg: Settings) -> Any:
                 # leave it half-initialised (which would later raise a stray
                 # KeyError on the missing key, misread as an unresolvable LLM).
                 system_prompt = load_template_by_key(cfg.paths.prompts_dir, cfg.prompts, "chunk_contextualizer")
-                # Built from ``cfg``: runtime.get_llm_semaphore() would read the
-                # global config instead of the one this factory was given.
-                llm_semaphore = inference_semaphore("llmSemaphore", cfg.semaphore.llm_semaphore)
+                # Built from ``cfg``: with Ray, the semaphore is created with
+                # this factory's limit, not the global config's.
+                llm_permit = llm_indexing_permits(cfg)
                 shared["system_prompt"] = system_prompt
-                shared["llm_semaphore"] = llm_semaphore
+                shared["llm_permit"] = llm_permit
             impl_kwargs = {key: value for key, value in model_cfg.extra.items() if key not in CONTROL_EXTRA_KEYS}
             impl = model_cfg.extra.get("implementation", "vllm")
             llm = set_provider_name(
@@ -1865,7 +1875,7 @@ def _build_contextualizer_factory(cfg: Settings) -> Any:
                 shared["system_prompt"],
                 timeout_seconds=cfg.chunker.contextualization_timeout,
                 batch_size=cfg.chunker.max_concurrent_contextualization,
-                llm_semaphore=shared["llm_semaphore"],
+                llm_permit=shared["llm_permit"],
             )
             cache[name] = (identity, contextualizer)
             return contextualizer
@@ -1880,15 +1890,15 @@ def _build_topic_tagger_factory(cfg: Settings) -> Any:
     DB-hydrated ``cfg.models.llm`` registry, global fallback for ``default``,
     a ``KeyError`` on an unresolvable name (skipped by the pipeline), a
     one-entry-per-name client cache replaced on endpoint change, and a lazily
-    loaded prompt. Every tagger shares the cluster-wide ``llmSemaphore``, like
-    the contextualizers, so topic tagging counts against the same LLM limit.
+    loaded prompt. Every tagger takes its permits from the indexing LLM budget,
+    like the contextualizers, so topic tagging counts against the same limit.
     """
     import services.inference.ollama_client  # noqa: F401
     import services.inference.vllm_client  # noqa: F401
     from core.indexing.topic_tags import TopicTagger
     from core.llm import llm_registry
     from core.prompts import load_template_by_key
-    from services.inference.runtime import inference_semaphore
+    from services.inference.runtime import llm_indexing_permits
 
     models = getattr(cfg, "models", None)
     named_llms = models.llm if models is not None else {}
@@ -1917,9 +1927,9 @@ def _build_topic_tagger_factory(cfg: Settings) -> Any:
                 # Both built before publishing to `shared`, as in
                 # _build_contextualizer_factory.
                 system_prompt = load_template_by_key(cfg.paths.prompts_dir, cfg.prompts, "topic_tagger")
-                llm_semaphore = inference_semaphore("llmSemaphore", cfg.semaphore.llm_semaphore)
+                llm_permit = llm_indexing_permits(cfg)
                 shared["system_prompt"] = system_prompt
-                shared["llm_semaphore"] = llm_semaphore
+                shared["llm_permit"] = llm_permit
             impl_kwargs = {key: value for key, value in model_cfg.extra.items() if key not in CONTROL_EXTRA_KEYS}
             impl = model_cfg.extra.get("implementation", "vllm")
             llm = set_provider_name(
@@ -1936,7 +1946,7 @@ def _build_topic_tagger_factory(cfg: Settings) -> Any:
                 llm,
                 shared["system_prompt"],
                 timeout_seconds=model_cfg.timeout,
-                llm_semaphore=shared["llm_semaphore"],
+                llm_permit=shared["llm_permit"],
             )
             cache[name] = (identity, tagger)
             return tagger

@@ -2736,10 +2736,260 @@ async def test_a_request_resumed_as_the_window_reopens_waits_for_no_failure_anot
     for _ in range(3):
         await asyncio.sleep(0)
     release_tokens.set()
-    await asyncio.gather(resumed, holder)
+    answer, _ = await asyncio.gather(resumed, holder)
 
     assert "hand-chosen-left-out" not in looked_up
+    # Never checked, so not refused: a 401 would make the Admin UI drop it.
+    assert answer.status_code == 429
     assert middleware._auth_failure_limiter._checks == {}
+
+
+@pytest.mark.asyncio
+async def test_a_lockout_that_checked_every_credential_is_refused_if_the_window_reopens_meanwhile(monkeypatch) -> None:
+    """Nothing was left out: the refusal stands, as a 401, not a 429 asking for a retry."""
+    import time
+    from unittest.mock import AsyncMock
+
+    now = [1000.0]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    monkeypatch.setenv("AUTH_MODE", "oidc")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
+    svc = _lockout_service()
+
+    async def stale_session(_token):
+        now[0] += 61  # The window reopens while the lookup runs.
+        return None
+
+    svc.get_oidc_session_by_token_for_request = AsyncMock(side_effect=stale_session)
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    client = ("192.0.2.10", 1)
+    await _lock_out(middleware, client=client)
+    headers = {"cookie": f"{SESSION_COOKIE_NAME}={_SESSION_TOKEN}"}
+
+    response = await middleware.dispatch(_request(headers=headers, client=client), _unused_call_next)
+
+    assert response.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_a_waiting_check_resumes_as_a_failure_expires_while_another_check_runs(monkeypatch) -> None:
+    monkeypatch.setenv("AUTH_MODE", "token")
+    monkeypatch.setenv("AUTH_TOKEN", "x")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "2/second")
+    svc, release, looked_up = _held_lookup_service(valid={"hand-chosen-admin"})
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    limiter = middleware._auth_failure_limiter
+    await limiter.record_failure(_token_request("earlier"))  # One failure left in the window.
+
+    running = asyncio.ensure_future(middleware.dispatch(_token_request("hand-chosen-admin"), _unused_call_next))
+    queued = asyncio.ensure_future(middleware.dispatch(_token_request("hand-chosen-admin"), _unused_call_next))
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert len(looked_up) == 1  # The second waits for the one failure left.
+
+    async def second_lookup_started() -> None:
+        while len(looked_up) < 2:
+            await asyncio.sleep(0.05)
+
+    # The earlier failure expires within the second: the queued check runs
+    # while the first one still holds its failure.
+    await asyncio.wait_for(second_lookup_started(), timeout=3)
+    assert not running.done()
+    release.set()
+    assert [(await running).status_code, (await queued).status_code] == [200, 200]
+    assert limiter._checks == {}
+
+
+@pytest.mark.asyncio
+async def test_a_check_waiting_with_no_failure_in_the_window_sleeps_until_one_settles(monkeypatch) -> None:
+    """No failure can expire to free one: the waiter is woken by a check settling, not by a timer.
+
+    The storage keeps a failure past its window until it next sweeps, and reports
+    its reset time, already past, as the window's: waiting for it would spin.
+    """
+    monkeypatch.setenv("AUTH_MODE", "token")
+    monkeypatch.setenv("AUTH_TOKEN", "x")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/second")
+    svc, release, _looked_up = _held_lookup_service(valid={"hand-chosen-admin"})
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    limiter = middleware._auth_failure_limiter
+    await limiter.record_failure(_token_request("earlier"))
+    await asyncio.sleep(1.1)  # Out of the window, still stored.
+    stats = limiter._limiter.get_window_stats
+    reads = [0]
+
+    async def counted_stats(*args, **kwargs):
+        reads[0] += 1
+        return await stats(*args, **kwargs)
+
+    monkeypatch.setattr(limiter._limiter, "get_window_stats", counted_stats)
+
+    running = asyncio.ensure_future(middleware.dispatch(_token_request("hand-chosen-admin"), _unused_call_next))
+    queued = asyncio.ensure_future(middleware.dispatch(_token_request("hand-chosen-admin"), _unused_call_next))
+    await asyncio.sleep(0.2)
+    assert reads[0] == 2  # One read each: the waiter doesn't poll.
+    release.set()
+    assert [(await running).status_code, (await queued).status_code] == [200, 200]
+    assert limiter._checks == {}
+
+
+def _one_failure_limiter(monkeypatch):
+    from api.middleware.auth import AuthFailureRateLimiter
+
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
+    return AuthFailureRateLimiter(), _request(client=("192.0.2.10", 1))
+
+
+@pytest.mark.asyncio
+async def test_a_request_arriving_as_a_check_settles_doesnt_take_the_failure_from_one_waiting(monkeypatch) -> None:
+    from api.middleware.auth import _CheckSlot
+
+    limiter, request = _one_failure_limiter(monkeypatch)
+    running, waiting, newcomer = _CheckSlot(), _CheckSlot(), _CheckSlot()
+    assert await limiter.hold_check(request, running, wait=True)
+    queued = asyncio.ensure_future(limiter.hold_check(request, waiting, wait=True))
+    await asyncio.sleep(0)
+    checks = limiter._checks[limiter.identity(request)]
+    # The running check settles and wakes the one waiting; before that one
+    # resumes, a new request asks for the failure just freed.
+    running.held = False
+    checks.running -= 1
+    async with checks.settled:
+        checks.settled.notify_all()
+
+    assert not await limiter.hold_check(request, newcomer, wait=False)
+    assert await queued
+    await limiter.release_check(request, waiting)
+    assert limiter._checks == {}
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_waiter_leaves_the_line(monkeypatch) -> None:
+    from api.middleware.auth import _CheckSlot
+
+    limiter, request = _one_failure_limiter(monkeypatch)
+    running, cancelled, later = _CheckSlot(), _CheckSlot(), _CheckSlot()
+    assert await limiter.hold_check(request, running, wait=True)
+    first_waiter = asyncio.ensure_future(limiter.hold_check(request, cancelled, wait=True))
+    await asyncio.sleep(0)
+    second_waiter = asyncio.ensure_future(limiter.hold_check(request, later, wait=True))
+    await asyncio.sleep(0)
+    first_waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first_waiter
+
+    await limiter.release_check(request, running)
+    # The one behind it is first now, and gets the failure freed.
+    assert await asyncio.wait_for(second_waiter, timeout=1)
+    assert not cancelled.held
+    await limiter.release_check(request, later)
+    assert limiter._checks == {}
+
+
+@pytest.mark.asyncio
+async def test_a_request_cancelled_while_taking_the_lock_leaves_the_line(monkeypatch) -> None:
+    from api.middleware.auth import _CheckSlot
+
+    limiter, request = _one_failure_limiter(monkeypatch)
+    running, cancelled, later = _CheckSlot(), _CheckSlot(), _CheckSlot()
+    assert await limiter.hold_check(request, running, wait=True)
+    checks = limiter._checks[limiter.identity(request)]
+    await checks.settled.acquire()  # Taken elsewhere: the next request waits for it.
+    blocked = asyncio.ensure_future(limiter.hold_check(request, cancelled, wait=True))
+    await asyncio.sleep(0)
+    assert len(checks.waiting) == 1
+    blocked.cancel()
+    await asyncio.sleep(0)
+    checks.settled.release()
+    with pytest.raises(asyncio.CancelledError):
+        await blocked
+
+    assert not checks.waiting
+    behind = asyncio.ensure_future(limiter.hold_check(request, later, wait=True))
+    await asyncio.sleep(0)
+    await limiter.release_check(request, running)
+    assert await asyncio.wait_for(behind, timeout=1)
+    await limiter.release_check(request, later)
+    assert limiter._checks == {}
+
+
+@pytest.mark.asyncio
+async def test_the_waiting_cap_turns_away_the_one_arriving_not_one_already_in_line(monkeypatch) -> None:
+    from api.middleware.auth import _CheckSlot
+
+    monkeypatch.setattr(auth_module, "_MAX_WAITING_CHECKS", 1)
+    limiter, request = _one_failure_limiter(monkeypatch)
+    running, in_line, arriving = _CheckSlot(), _CheckSlot(), _CheckSlot()
+    assert await limiter.hold_check(request, running, wait=True)
+    waiter = asyncio.ensure_future(limiter.hold_check(request, in_line, wait=True))
+    await asyncio.sleep(0)
+    checks = limiter._checks[limiter.identity(request)]
+    # The one in line is woken while the lock is taken elsewhere, and a new
+    # request joins the line before it can look again.
+    await checks.settled.acquire()
+    checks.settled.notify_all()
+    await asyncio.sleep(0)
+    newcomer = asyncio.ensure_future(limiter.hold_check(request, arriving, wait=True))
+    await asyncio.sleep(0)
+    assert len(checks.waiting) == 2
+    checks.settled.release()
+
+    assert not await asyncio.wait_for(newcomer, timeout=1)  # Over the cap on arrival: answered as locked out.
+    assert not waiter.done()  # Still in line, nothing freed yet.
+    await limiter.release_check(request, running)
+    assert await asyncio.wait_for(waiter, timeout=1)
+    await limiter.release_check(request, in_line)
+    assert limiter._checks == {}
+
+
+@pytest.mark.asyncio
+async def test_generated_credentials_a_spent_budget_left_out_hold_nothing_as_the_window_reopens(monkeypatch) -> None:
+    """Checked once the window is open, as in a lockout: not answered 429 because other checks hold its failures."""
+    import time
+    from unittest.mock import AsyncMock
+
+    from api.middleware.auth import _ChecksInFlight
+
+    now = [1000.0]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    monkeypatch.setenv("AUTH_MODE", "oidc")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", "1/minute")
+    svc = _lockout_service(tokens={_GENERATED_TOKEN: {"id": 1}})
+    revoked = [False]
+
+    async def session_lookup(token):
+        if token != _SESSION_TOKEN:
+            return None
+        if not revoked[0]:
+            return {"id": 3, "user_id": 2}
+        now[0] += 31  # The base window reopens while the lookup runs; the spent budget doesn't.
+        return None
+
+    svc.get_oidc_session_by_token_for_request = AsyncMock(side_effect=session_lookup)
+    svc.get_user_for_request = AsyncMock(return_value={"id": 2})
+    middleware = AuthMiddleware(lambda scope, receive, send: None, get_auth_service=lambda _r: svc)
+    client = ("192.0.2.10", 1)
+    cookie = {"cookie": f"{SESSION_COOKIE_NAME}={_SESSION_TOKEN}"}
+    assert (await middleware.dispatch(_request(headers=cookie, client=client), _unused_call_next)).status_code == 200
+    await _spend_lockout_budget(middleware, client=client)  # Both windows hold failures from 1000 on.
+    now[0] = 1050.0  # Still locked out, the budget spent; the lookup moves on to 1081.
+    revoked[0] = True
+    limiter = middleware._auth_failure_limiter
+    held = limiter._checks.setdefault(limiter.identity(_request(client=client)), _ChecksInFlight())
+    held.running = 1  # A hand-chosen check holds the failure the window reopens with.
+
+    response = await middleware.dispatch(
+        _request(headers={**cookie, "authorization": f"Bearer {_GENERATED_TOKEN}"}, client=client),
+        _unused_call_next,
+    )
+
+    assert response.status_code == 200
+    assert held.running == 1
 
 
 @pytest.mark.asyncio

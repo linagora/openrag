@@ -16,7 +16,7 @@ import {
 } from "@/lib/api/users";
 import type { UserResponse } from "@/lib/api/users";
 import { getConfig } from "@/lib/api/system";
-import { listPartitions, type PartitionRole } from "@/lib/api/partitions";
+import { listPartitionsIncludingNonMember, type PartitionRole } from "@/lib/api/partitions";
 import { PageHeader } from "@/components/shared/page-header";
 import { ConfirmDialog } from "@/components/shared/confirm-dialog";
 import { QuotaUsageMeter } from "@/components/shared/quota-usage-meter";
@@ -281,7 +281,11 @@ function PartitionsTab({ userId }: { userId: number }) {
   });
   const memberships = membershipsQuery.data?.memberships ?? [];
 
-  const partitionsQuery = useQuery({ queryKey: ["partitions"], queryFn: listPartitions });
+  // Only admins open this page, and they grant access to partitions they aren't in too.
+  const partitionsQuery = useQuery({
+    queryKey: ["partitions", "include-non-member"],
+    queryFn: listPartitionsIncludingNonMember,
+  });
   const assigned = new Set(memberships.map((m) => m.partition));
   const unavailable = new Set(membershipsQuery.data?.unavailablePartitions ?? []);
   const available = (partitionsQuery.data?.partitions ?? []).filter(
@@ -293,6 +297,9 @@ function PartitionsTab({ userId }: { userId: number }) {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["user-memberships", userId] });
       queryClient.invalidateQueries({ queryKey: ["user", String(userId)] });
+      // The admin may have granted themselves access, which opens the partition to them.
+      queryClient.invalidateQueries({ queryKey: ["partitions"] });
+      queryClient.invalidateQueries({ queryKey: ["partition", partition] });
       toast.success(`Granted ${role} on ${partition}`);
       setDialogOpen(false);
       setPartition("");

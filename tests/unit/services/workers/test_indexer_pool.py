@@ -201,7 +201,7 @@ def test_build_indexer_pool_uses_current_protocol_dispatcher_name(
     opts = options_calls[0]
     # A protocol-specific name prevents a rolling deployment from attaching to
     # a detached actor that still runs the previous claim implementation.
-    assert opts["name"] == "IndexerPoolDispatcher-v26"
+    assert opts["name"] == "IndexerPoolDispatcher-v27"
     assert opts["namespace"] == "openrag"
     assert opts["get_if_exists"] is True
     assert opts["lifetime"] == "detached"
@@ -242,9 +242,9 @@ def test_indexer_pool_actor_spawns_pool_size_detached_workers(
     # One detached worker actor per pool_size slot, each capped at max_tasks_per_worker.
     assert len(pool._workers) == 3
     assert {c["name"] for c in calls} == {
-        "IndexerWorker-v26-0",
-        "IndexerWorker-v26-1",
-        "IndexerWorker-v26-2",
+        "IndexerWorker-v27-0",
+        "IndexerWorker-v27-1",
+        "IndexerWorker-v27-2",
     }
     for c in calls:
         assert c["lifetime"] == "detached"
@@ -290,8 +290,8 @@ def test_build_topic_tagger_factory_resolves_named_llm(monkeypatch: pytest.Monke
     assert tagger._llm.kwargs["temperature"] == 0.1
     # Topic tagging counts against the same cluster-wide LLM limit as
     # contextualization (#1364).
-    assert (tagger._semaphore._name, tagger._semaphore._namespace) == ("llmSemaphore", "openrag")
-    assert tagger._semaphore._max_concurrent_ops == 7
+    assert (tagger._permit()._name, tagger._permit()._namespace) == ("llmSemaphore", "openrag")
+    assert tagger._permit()._max_concurrent_ops == 7
 
 
 def test_worker_factories_do_not_forward_the_env_managed_marker(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1192,8 +1192,8 @@ def test_build_contextualizer_factory_uses_global_llm_fallback(tmp_path) -> None
     assert contextualizer._llm._enable_thinking is False
     # _batch_size drives the per-document loop; _llm.chat is gated by the
     # injected cluster-wide "llmSemaphore".
-    assert contextualizer._semaphore._name == "llmSemaphore"
-    assert contextualizer._semaphore._max_concurrent_ops == 7
+    assert contextualizer._permit()._name == "llmSemaphore"
+    assert contextualizer._permit()._max_concurrent_ops == 7
 
 
 def test_build_contextualizer_factory_uses_named_llm_endpoint(tmp_path) -> None:
@@ -1240,8 +1240,8 @@ def test_build_contextualizer_factory_uses_named_llm_endpoint(tmp_path) -> None:
             "api_key": "ctx-key",
             "temperature": 0.2,
         }
-        assert contextualizer._semaphore._name == "llmSemaphore"
-        assert contextualizer._semaphore._max_concurrent_ops == 7
+        assert contextualizer._permit()._name == "llmSemaphore"
+        assert contextualizer._permit()._max_concurrent_ops == 7
     finally:
         # FakeLLM lives only for this test — drop it so the shared llm_registry
         # doesn't leak into other tests in the same process.
@@ -1374,7 +1374,7 @@ async def test_pool_drain_rejects_new_work_and_reports_accepted_work(monkeypatch
     await pool.submit(task_id="accepted-before-drain")
 
     assert await pool.begin_drain() == {
-        "protocol_version": "v26",
+        "protocol_version": "v27",
         "accepting_tasks": False,
         "inflight_jobs": 1,
         "worker_names": ["test-worker-0"],
@@ -1407,7 +1407,7 @@ async def test_pool_drain_rejects_new_work_and_reports_accepted_work(monkeypatch
 
     await _settle_pool_release_tasks(pool, worker.futures[0])
     assert await pool.status() == {
-        "protocol_version": "v26",
+        "protocol_version": "v27",
         "accepting_tasks": False,
         "inflight_jobs": 0,
         "worker_names": ["test-worker-0"],
@@ -1442,7 +1442,7 @@ async def test_pool_abort_drain_restores_acceptance() -> None:
         await pool.submit(task_id="rejected-while-draining")
 
     assert await pool.abort_drain() == {
-        "protocol_version": "v26",
+        "protocol_version": "v27",
         "accepting_tasks": True,
         "inflight_jobs": 0,
         "worker_names": ["test-worker-0"],
@@ -1457,7 +1457,7 @@ async def test_pool_abort_drain_restores_acceptance() -> None:
 async def test_pool_reports_current_protocol_version() -> None:
     pool = _bare_pool([_FakeWorker()])
 
-    assert await pool.protocol_version() == "v26"
+    assert await pool.protocol_version() == "v27"
 
 
 @pytest.mark.asyncio
@@ -2583,6 +2583,22 @@ async def test_actor_releases_content_claim_after_indexing(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sent", [None, {"file_id": "f"}])
+async def test_actor_hands_the_worker_what_its_callback_echoes(tmp_path, sent) -> None:
+    path = tmp_path / "doc.txt"
+    path.write_bytes(b"x")
+    worker = _RecordingWorker()
+    actor = _bare_worker_actor(save_uploaded_files=True, worker=worker)
+    metadata = {"file_id": "f", "doc_rev": "3-abc", CONTENT_CLAIM_TOKEN_METADATA_KEY: "attempt-1"}
+
+    await actor.process_file(task_id="t", path=str(path), metadata=metadata, partition="p", callback_metadata=sent)
+
+    # Without one, the callback echoes the metadata indexed, as before.
+    expected = sent if sent is not None else {"file_id": "f", "doc_rev": "3-abc"}
+    assert worker.last_kwargs["callback_metadata"] == expected
+
+
+@pytest.mark.asyncio
 async def test_actor_purges_upload_when_disabled(tmp_path) -> None:
     path = tmp_path / "doc.txt"
     path.write_bytes(b"x")
@@ -2849,6 +2865,39 @@ async def test_preflight_failure_sends_the_error_callback_and_sets_failed(tmp_pa
         callback_token="jwt",
         failure=Failure("fatal", "unexpected", retryable=False),
     )
+
+
+@pytest.mark.asyncio
+async def test_preflight_failure_of_a_replace_echoes_the_callers_own_metadata(tmp_path, monkeypatch) -> None:
+    import services.workers.indexer_pool as module
+
+    path = tmp_path / "doc.txt"
+    path.write_bytes(b"x")
+    worker = _RecordingWorker()
+    actor = _bare_worker_actor(save_uploaded_files=True, worker=worker)
+
+    async def _boom(*_a, **_k):
+        raise RuntimeError("postgres down")
+
+    actor._ensure_catalog = _boom
+    actor._await_worker_ref_registration = AsyncMock(return_value=None)
+    callback = AsyncMock()
+    monkeypatch.setattr(module, "send_indexing_callback", callback)
+    monkeypatch.setattr(module, "retry_idempotent_ray_actor_method", AsyncMock(return_value=True))
+    sent = {"file_id": "f"}
+
+    with pytest.raises(RuntimeError, match="postgres down"):
+        await actor.process_file(
+            task_id="t",
+            path=str(path),
+            metadata={**sent, "doc_rev": "3-abc"},
+            partition="p",
+            replace=True,
+            callback_url="https://cozy.example.com/ai/index/status",
+            callback_metadata=sent,
+        )
+
+    assert callback.await_args.args == ("https://cozy.example.com/ai/index/status", "p", "f", "error", sent)
 
 
 @pytest.mark.asyncio
@@ -3370,6 +3419,46 @@ async def test_actor_stops_before_its_lease_lapses_when_renewals_keep_failing(mo
     assert worker.calls == 0
     set_failed.assert_awaited_once()
     end.assert_awaited_once_with("t")
+
+
+@pytest.mark.asyncio
+async def test_a_lost_lease_of_a_replace_echoes_the_callers_own_metadata(monkeypatch, tmp_path) -> None:
+    import services.workers.indexer_pool as module
+    from services.workers.worker_lease import WorkerLeaseLostError
+
+    _lease_timing(monkeypatch, interval=0.05, ttl=0.3)
+    actor = _bare_worker_actor(save_uploaded_files=True, worker=_StartRecordingWorker())
+    renewals = 0
+
+    async def renew(_task_id: str) -> bool:
+        nonlocal renewals
+        renewals += 1
+        if renewals > 2:
+            raise RuntimeError("task state unavailable")
+        return True
+
+    actor._task_state_manager.renew_worker_lease = SimpleNamespace(remote=renew)
+    actor._task_state_manager.end_worker_lease = SimpleNamespace(remote=AsyncMock())
+    actor._tsm = SimpleNamespace(set_failed_if_not_cancelled=SimpleNamespace(remote=AsyncMock(return_value=True)))
+    callback = AsyncMock()
+    monkeypatch.setattr(module, "send_indexing_callback", callback)
+    sent = {"file_id": "f"}
+
+    with pytest.raises(WorkerLeaseLostError):
+        await asyncio.wait_for(
+            actor.process_file(
+                task_id="t",
+                path=str(tmp_path / "doc.txt"),
+                metadata={**sent, "doc_rev": "3-abc"},
+                partition="p",
+                replace=True,
+                callback_url="https://cozy.example.com/ai/index/status",
+                callback_metadata=sent,
+            ),
+            timeout=5,
+        )
+
+    assert callback.await_args.args == ("https://cozy.example.com/ai/index/status", "p", "f", "error", sent)
 
 
 @pytest.mark.asyncio

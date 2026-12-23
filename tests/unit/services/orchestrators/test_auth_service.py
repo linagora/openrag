@@ -1367,3 +1367,27 @@ async def test_request_partitions_skip_reserved_names():
     )
     partitions = await _service(membership_repo=repo).list_user_partitions_for_request(7)
     assert [(p["partition"], p["role"]) for p in partitions] == [("team", "editor")]
+
+
+def test_authorize_manage_members_owner_or_admin_only():
+    """#287: an admin manages any partition's members; otherwise only its owner."""
+    owner_of_legal = [{"partition": "legal", "role": "owner"}, {"partition": "hr", "role": "editor"}]
+    resource = {"partition": "legal", "user_partitions": owner_of_legal}
+    assert AuthService.authorize(
+        user={"id": 7, "is_admin": False}, action="partition:manage_members", resource=resource
+    )
+    assert AuthService.authorize(
+        user={"id": 1, "is_admin": True},
+        action="partition:manage_members",
+        resource={"partition": "legal", "user_partitions": []},
+    )
+    for partition in ("hr", "secret"):
+        assert not AuthService.authorize(
+            user={"id": 7, "is_admin": False},
+            action="partition:manage_members",
+            resource={"partition": partition, "user_partitions": owner_of_legal},
+        )
+    assert not AuthService.authorize(user={"id": 7, "is_admin": False}, action="partition:manage_members")
+    assert not AuthService.authorize(
+        user=None, action="partition:manage_members", resource=resource | {"user_partitions": []}
+    )

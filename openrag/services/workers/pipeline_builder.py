@@ -36,7 +36,7 @@ from services.workers.stages._common import raise_if_stop_requested, run_with_op
 from services.workers.stages.caption import caption_stage, drop_uncaptioned_image_refs
 from services.workers.stages.chunk import chunk_stage
 from services.workers.stages.contextualize import contextualize_stage
-from services.workers.stages.embed import embed_stage
+from services.workers.stages.embed import embed_stage, indexing_embedding_permits
 from services.workers.stages.parse import parse_stage
 from services.workers.stages.store import store_stage
 from services.workers.stages.topic_tag import topic_tag_stage
@@ -347,7 +347,11 @@ class IndexingPipeline:
                 # run ends here, before the markdown copy or any later write.
                 raise
             except Exception as exc:  # noqa: BLE001 - enrichment must not fail the file
-                row.setdefault("degraded_stages", {})[name] = str(exc)
+                degraded = row.setdefault("degraded_stages", {})
+                # The parser may have degraded the stage already (images it
+                # dropped): keep its reason beside this one.
+                previous = degraded.get(name)
+                degraded[name] = f"{previous}; {exc}" if previous else str(exc)
                 logger.bind(
                     task_id=row.get("task_id"),
                     filename=row.get("filename", ""),
@@ -783,10 +787,14 @@ class IndexingPipeline:
         (an HTTP 200 with ``{"data": []}``) raises ``EmbeddingAPIError`` with a
         503: the service is up but can't embed, a dependency failure, found
         here rather than by the embed stage after the parse.
+
+        The request takes an ``embed_indexing`` permit, as the embed stage's
+        do: it reaches the same endpoint, ahead of a file's batches.
         """
         from core.utils.exceptions import EmbeddingAPIError
 
-        vectors = await self._select_embedder({"embedder_name": embedder_name}).embed(["health check"])
+        with indexing_embedding_permits():
+            vectors = await self._select_embedder({"embedder_name": embedder_name}).embed(["health check"])
         if not isinstance(vectors, list) or len(vectors) != 1 or not vectors[0]:
             count = len(vectors) if isinstance(vectors, list) else type(vectors).__name__
             raise EmbeddingAPIError(
@@ -1005,10 +1013,18 @@ def _render_markdown(processed: ProcessedDocument) -> str:
 
 
 def _raise_nothing_to_index(row: MutableMapping[str, Any], *, caption_ran: bool) -> NoReturn:
+    processed = row.get("processed_document")
     caption_error = (row.get("degraded_stages") or {}).get("caption")
-    if caption_error is not None:
+    # What the parser degraded itself, such as images it dropped uncaptioned:
+    # the file's own outcome, not a captioning failure.
+    parser_reason = (getattr(processed, "degraded_stages", None) or {}).get("caption")
+    if caption_error is not None and caption_error != parser_reason:
         raise PipelineError(f"Nothing to index: image captioning failed: {caption_error}")
-    images = getattr(row.get("processed_document"), "images", None) or []
+    if parser_reason is not None:
+        raise NoIndexableContentError(
+            f"No text was extracted and the document's images were not captioned: {parser_reason}"
+        )
+    images = getattr(processed, "images", None) or []
     if images and not caption_ran:
         raise NoIndexableContentError(
             f"No text was extracted and the document's {len(images)} image(s) were not captioned."
