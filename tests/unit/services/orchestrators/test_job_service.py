@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 import types
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from core.utils.exceptions import OpenRAGError
+from cryptography.fernet import Fernet
 from services.orchestrators.job_service import JobService
 
 
@@ -2300,3 +2303,178 @@ async def test_get_task_details_uses_available_actor_details_when_database_is_un
     service = JobService(FakeTSM(info=info), job_repo=FakeJobRepo(broken=True))
 
     assert await service.get_task_details("t-live") == {"user_id": 7}
+
+
+class _UnservedRepo:
+    """Pages of ``UnservedFailResult``, recording the cursor each call was given."""
+
+    def __init__(self, pages, remaining=0):
+        self.pages = list(pages)
+        self.afters: list[str | None] = []
+        self.remaining = remaining
+
+    async def fail_unserved_queue_jobs(self, *, error, limit, after=None):
+        assert "Upload the file again" in error
+        self.afters.append(after)
+        return self.pages.pop(0)
+
+    async def count_unserved_queue_jobs(self):
+        return self.remaining
+
+
+def _page(failed=(), examined=0, last_id=None, lock=True):
+    from core.ports.job_repo import UnservedFailResult
+
+    return UnservedFailResult(lock_acquired=lock, failed=tuple(failed), examined=examined, last_id=last_id)
+
+
+@pytest.fixture
+def sent_callbacks(monkeypatch):
+    monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
+    sent: list[str] = []
+
+    async def fake_send(repo, job_id, sender):
+        sent.append(job_id)
+
+    monkeypatch.setattr("services.workers.queue_sweeper.send_queue_callback", fake_send)
+    return sent
+
+
+@pytest.mark.asyncio
+async def test_failing_the_unserved_queue_jobs_sends_each_callback_and_counts_them(sent_callbacks):
+    repo = _UnservedRepo([_page(["a", "b"], 2, "b"), _page(["c"], 1, "c")])
+    service = JobService(None, job_repo=repo)
+
+    outcome = await service.fail_unserved_queue_jobs(batch_size=2)
+    await service.drain()
+
+    assert (outcome.failed, outcome.remaining) == (3, 0)
+    assert sent_callbacks == ["a", "b", "c"]
+
+
+@pytest.mark.asyncio
+async def test_a_slow_callback_target_does_not_delay_the_answer(monkeypatch, sent_callbacks):
+    """Andy on #1681: hundreds of slow targets would outlast a proxy's timeout, and hide ``failed`` and ``remaining``."""
+    release, running, peak = asyncio.Event(), 0, 0
+
+    async def slow_send(repo, job_id, sender):
+        nonlocal running, peak
+        running += 1
+        peak = max(peak, running)
+        await release.wait()
+        running -= 1
+        sent_callbacks.append(job_id)
+
+    monkeypatch.setattr("services.workers.queue_sweeper.send_queue_callback", slow_send)
+    jobs = [f"job-{index}" for index in range(30)]
+    service = JobService(None, job_repo=_UnservedRepo([_page(jobs, 30, jobs[-1])]))
+
+    outcome = await asyncio.wait_for(service.fail_unserved_queue_jobs(), timeout=5)
+
+    assert (outcome.failed, sent_callbacks) == (30, [])
+    await asyncio.sleep(0)
+    release.set()
+    await service.drain()
+    assert sorted(sent_callbacks) == sorted(jobs)
+    assert peak == 10  # bounded: each send takes a connection of the API's pool
+
+
+@pytest.mark.asyncio
+async def test_a_request_cut_short_while_its_page_commits_still_sends_the_callbacks(sent_callbacks):
+    """Andy on #1681: the jobs are FAILED once the page commits, and no later call or sweep selects them again."""
+    committing, answer = asyncio.Event(), asyncio.Event()
+
+    class _Repo(_UnservedRepo):
+        async def fail_unserved_queue_jobs(self, **kwargs):
+            result = await super().fail_unserved_queue_jobs(**kwargs)
+            committing.set()
+            await answer.wait()
+            return result
+
+    repo = _Repo([_page(["a", "b"], 2, "b"), _page(["c"], 1, "c")])
+    service = JobService(None, job_repo=repo)
+    request = asyncio.create_task(service.fail_unserved_queue_jobs(batch_size=2))
+    await committing.wait()
+
+    request.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await request
+    answer.set()
+    await service.drain()
+
+    assert sent_callbacks == ["a", "b"]
+    assert repo.afters == [None]  # the request stopped: no further page is failed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", [None, "not-a-fernet-key"])
+async def test_no_job_is_failed_without_the_key_its_callback_needs(monkeypatch, sent_callbacks, key):
+    if key is None:
+        monkeypatch.delenv("INDEXING_SECRETS_KEY")
+    else:
+        monkeypatch.setenv("INDEXING_SECRETS_KEY", key)
+    repo = _UnservedRepo([_page(["a"], 1, "a")])
+
+    with pytest.raises(OpenRAGError) as refused:
+        await JobService(None, job_repo=repo).fail_unserved_queue_jobs()
+
+    assert (refused.value.code, refused.value.status_code) == ("INDEXING_SECRETS_KEY_REQUIRED", 409)
+    assert (repo.afters, sent_callbacks) == ([], [])
+
+
+@pytest.mark.asyncio
+async def test_it_pages_past_skipped_jobs_instead_of_stopping_at_a_short_answer(sent_callbacks):
+    """A full page that failed fewer jobs than it examined (some busy or committed) is not the end."""
+    repo = _UnservedRepo([_page(["a"], 3, "c"), _page(["d", "e"], 2, "e")], remaining=1)
+    service = JobService(None, job_repo=repo)
+
+    outcome = await service.fail_unserved_queue_jobs(batch_size=3)
+    await service.drain()
+
+    assert repo.afters == [None, "c"]  # the second page examined 2 < 3: the end
+    assert (outcome.failed, outcome.remaining, outcome.complete) == (3, 1, True)
+    assert sent_callbacks == ["a", "d", "e"]
+
+
+@pytest.mark.asyncio
+async def test_a_busy_sweeper_lock_is_waited_for_not_answered_as_zero(monkeypatch, sent_callbacks):
+    sleeps: list[float] = []
+
+    async def no_sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr("services.orchestrators.job_service.asyncio.sleep", no_sleep)
+    repo = _UnservedRepo([_page(lock=False), _page(lock=False), _page(["a"], 1, "a")])
+
+    outcome = await JobService(None, job_repo=repo).fail_unserved_queue_jobs(batch_size=100)
+
+    assert (outcome.failed, len(sleeps)) == (1, 2)
+    assert repo.afters == [None, None, None]
+
+
+@pytest.mark.asyncio
+async def test_each_page_gets_its_own_wait_for_the_sweeper_lock(monkeypatch, sent_callbacks):
+    async def no_sleep(seconds):
+        return None
+
+    monkeypatch.setattr("services.orchestrators.job_service.asyncio.sleep", no_sleep)
+    monkeypatch.setattr("services.orchestrators.job_service._UNSERVED_LOCK_RETRIES", 2)
+    busy = [_page(lock=False)] * 2
+    repo = _UnservedRepo([*busy, _page(["a"], 1, "a"), *busy, _page([], 0, None)])
+
+    outcome = await JobService(None, job_repo=repo).fail_unserved_queue_jobs(batch_size=1)
+
+    assert (outcome.failed, len(repo.afters)) == (1, 6)
+
+
+@pytest.mark.asyncio
+async def test_a_lock_that_never_frees_reports_what_remains_instead_of_zero_failed(monkeypatch, sent_callbacks):
+    async def no_sleep(seconds):
+        return None
+
+    monkeypatch.setattr("services.orchestrators.job_service.asyncio.sleep", no_sleep)
+    repo = _UnservedRepo([_page(lock=False)] * 200, remaining=7)
+
+    outcome = await JobService(None, job_repo=repo).fail_unserved_queue_jobs()
+
+    assert (outcome.failed, outcome.remaining, outcome.complete) == (0, 7, False)

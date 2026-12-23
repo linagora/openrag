@@ -70,6 +70,23 @@ QueueCancelOutcome = Literal["cancelled", "requested", "committed", "already_ter
 
 
 @dataclass(frozen=True)
+class UnservedFailResult:
+    """What one pass of failing the jobs a Ray backend will never run did.
+
+    ``examined`` and ``last_id`` let the caller page through the candidates
+    (``after=last_id``) without meeting the same skipped job again; a pass that
+    examined fewer than its limit reached the end. ``lock_acquired`` is false
+    when the sweeper's lock was busy: nothing was examined, so a zero is not an
+    answer.
+    """
+
+    lock_acquired: bool = False
+    failed: tuple[str, ...] = field(default_factory=tuple)
+    examined: int = 0
+    last_id: str | None = None
+
+
+@dataclass(frozen=True)
 class QueueLaneStats:
     """What one lane's queue looks like right now, for the metrics.
 
@@ -347,6 +364,45 @@ class JobRepository(ABC):
         left on rows settled over an hour ago, and purges settled queue rows
         past retention. Skips, with ``lock_acquired=False``, when another
         process holds the lock.
+        """
+
+    @abstractmethod
+    async def fail_abandoned_ray_jobs(self, *, error: str, before: datetime, limit: int = 100) -> int:
+        """Fail the Ray tasks a switch to the queue left unfinished; returns how many.
+
+        With ``INDEXING_BACKEND=queue`` no Ray tracker runs, so a Ray row
+        (``lane IS NULL``) still unfinished and untouched since ``before`` has
+        no one left to settle it (IDX_03, "Switching a deployment between
+        backends"). Each ends ``FAILED`` and gives back its fence and quota slot.
+        One whose worker still renews its file's fence is running, however old
+        its row, and is left alone until that lease lapses.
+        A task that died between its catalog commit and its report ends ``FAILED``
+        too, with its file indexed: nothing records which Ray task wrote a file,
+        and ``fail_orphaned_jobs`` ends it the same way on the Ray backend.
+        """
+
+    @abstractmethod
+    async def count_unserved_queue_jobs(self) -> int:
+        """Queue jobs waiting in a lane, which a Ray backend never claims.
+
+        ``QUEUED`` ones, and running ones whose lease expired: their worker is
+        gone, and the sweeper is about to queue them again.
+        """
+
+    @abstractmethod
+    async def fail_unserved_queue_jobs(
+        self, *, error: str, limit: int = 100, after: str | None = None
+    ) -> UnservedFailResult:
+        """Fail the ``QUEUED`` queue jobs, for a deployment that went back to Ray.
+
+        Ends each ``FAILED`` with ``dependency_unavailable`` (a retryable code),
+        releases its fence, slot and content claim, and records its upload for
+        cleanup. Returns the ids failed, whose callbacks the caller sends.
+        Looks at ``limit`` candidates after id ``after``. A job whose locks are
+        busy, and one that already committed its file (I8: it never ends
+        ``FAILED``), is left queued. Such a job keeps its file's fence, so the
+        file refuses a replace, a metadata update and a copy into it until a
+        queue worker finishes the job or the file is deleted, which cancels it.
         """
 
     @abstractmethod
