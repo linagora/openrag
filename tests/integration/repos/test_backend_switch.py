@@ -50,8 +50,8 @@ async def test_a_ray_task_left_unfinished_is_failed_and_gives_back_its_slot(post
 
     row = await _row(postgres_store, "ray-1")
     assert (failed, row["status"], row["error"]) == (1, "FAILED", "switched")
-    # The code in ``error_reason`` and ``error_code``, as on the unserved path; the message stays in ``error``.
-    assert (row["error_code"], row["error_reason"]) == ("dependency_unavailable", "dependency_unavailable")
+    # The message in ``error_reason``, as on the rest of the Ray path: the admin task list shows it.
+    assert (row["error_code"], row["error_reason"]) == ("dependency_unavailable", "switched")
     assert await _reservations(postgres_store, user_id) == 0
 
 
