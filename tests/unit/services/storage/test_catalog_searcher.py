@@ -204,7 +204,7 @@ async def test_a_stale_version_logs_its_own_bounded_warning_apart_from_the_orpha
 
     assert await searcher.search("q", ["p"], 5) == []
     by_message = {record["message"].split(";")[0]: record["extra"] for record in records}
-    stale_extra = by_message["Dropped chunks of an older version of a file"]
+    stale_extra = by_message["Dropped chunks of a different version of a file"]
     assert (stale_extra["dropped_chunks"], stale_extra["dropped_files"]) == (1, 1)
     [key] = stale_extra["stale_files_sample"]
     assert len(key["partition"]) <= 128 and len(key["file_id"]) <= 128

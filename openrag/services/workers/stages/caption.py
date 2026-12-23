@@ -303,12 +303,13 @@ async def _caption_document(
                 ref = image.metadata.get("markdown_ref") or "without a ref"
                 logger.warning(f"Document {label}: image {ref} has no bytes; skipping captioning")
             return None
-        # Bound the fan-out cluster-wide so every indexer actor shares one VLM budget.
+        # A permit of the VLM budget every indexing process shares: the Ray
+        # ``vlmSemaphore``, or the limiter's ``vlm`` (its pod's share).
         async with limiter, get_vlm_semaphore():
             return await vlm.caption_image(image.image_bytes, prompt=prompt)
 
     # gather cancels and awaits every child if it is itself cancelled (stage
-    # timeout), so nothing keeps holding the shared VLM semaphore afterwards.
+    # timeout), so nothing keeps holding a VLM permit afterwards.
     results = await gather_with_progress(
         *(caption_one(index, image) for index, image in enumerate(images)),
         desc=f"Captioning images of *{label}*",

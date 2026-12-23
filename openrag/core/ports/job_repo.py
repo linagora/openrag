@@ -485,9 +485,9 @@ class JobRepository(ABC):
     async def count_jobs(self) -> dict[str, int]:
         """Return durable task counts grouped by status."""
 
+    @abstractmethod
     async def check_queue_readable(self) -> None:
         """Raise unless the queue's table can be read: readiness with the queue backend."""
-        raise NotImplementedError
 
     @abstractmethod
     async def queue_lane_stats(self) -> dict[str, QueueLaneStats]:
