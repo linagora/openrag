@@ -18,6 +18,7 @@ from core.models.catalog import (
     IndexationJob,
     reconcile_task_state,
 )
+from core.observability.ray_metrics import record_document_terminal
 from core.utils.consts import metadata_kept_on_replace
 from core.utils.error_summary import extract_task_error_reason, failure_reason_from_exception
 from core.utils.exceptions import (
@@ -915,6 +916,10 @@ class WorkerDispatcher(FileOperations):
                 raise ConflictError(
                     "Indexing has committed and cannot be cancelled.", code="INDEXING_ALREADY_COMMITTED"
                 )
+            if outcome == "cancelled":
+                # No task-state actor saw this one end; a running one is
+                # counted by the worker that stops it.
+                record_document_terminal(DocumentStatus.CANCELLED.value)
             return outcome in {"cancelled", "requested"}
         # Fetching the ref made this process borrow it, and a task already
         # settled returns below without reading it.

@@ -17,14 +17,15 @@ class _Settings:
 
 
 class _Service:
-    def __init__(self, failed: int, remaining: int = 0) -> None:
+    def __init__(self, failed: int, remaining: int = 0, complete: bool = True) -> None:
         self.failed = failed
         self.remaining = remaining
+        self.complete = complete
         self.calls = 0
 
     async def fail_unserved_queue_jobs(self) -> UnservedJobsOutcome:
         self.calls += 1
-        return UnservedJobsOutcome(failed=self.failed, remaining=self.remaining)
+        return UnservedJobsOutcome(failed=self.failed, remaining=self.remaining, complete=self.complete)
 
 
 def _client(service: _Service, backend: str) -> TestClient:
@@ -44,7 +45,15 @@ def test_it_fails_the_waiting_jobs_and_reports_how_many_with_the_ray_backend():
 
     response = _client(service, "ray").post("/queue/fail-unserved")
 
-    assert (response.status_code, response.json(), service.calls) == (200, {"failed": 3, "remaining": 2}, 1)
+    assert (response.status_code, service.calls) == (200, 1)
+    assert response.json() == {"failed": 3, "remaining": 2, "complete": True}
+
+
+def test_it_says_when_it_gave_up_on_the_sweepers_lock():
+    """``failed: 0`` alone reads as "nothing to fail"."""
+    response = _client(_Service(failed=0, remaining=7, complete=False), "ray").post("/queue/fail-unserved")
+
+    assert response.json() == {"failed": 0, "remaining": 7, "complete": False}
 
 
 def test_it_refuses_while_the_backend_is_the_queue():

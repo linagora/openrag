@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
+from collections.abc import Coroutine
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -37,7 +38,7 @@ from core.models.stage_progress import (
     StageTaskPhase,
 )
 from core.observability.metric_specs import STAGE_VALUES
-from core.ports.job_repo import QueueLaneStats
+from core.ports.job_repo import QueueLaneStats, UnservedFailResult
 from core.utils.error_summary import summarize_task_error
 from core.utils.exceptions import ConfigError, OpenRAGError, ServiceUnavailableError
 from core.utils.failure_kind import DEPENDENCY_UNAVAILABLE
@@ -48,10 +49,15 @@ logger = get_logger()
 
 @dataclass(frozen=True)
 class UnservedJobsOutcome:
-    """``failed`` ended now; ``remaining`` still wait in a lane (busy, already committed, or the sweeper's lock never freed)."""
+    """``failed`` ended now; ``remaining`` still wait in a lane (busy, already committed, or not looked at).
+
+    ``complete`` is false when the sweeper's lock never freed, so some jobs
+    were not looked at: a zero in ``failed`` then says nothing about them.
+    """
 
     failed: int
     remaining: int
+    complete: bool = True
 
 
 _UNSERVED_QUEUE_JOB_ERROR = (
@@ -61,6 +67,8 @@ _UNSERVED_QUEUE_JOB_ERROR = (
 #: The sweeper holds its lock for a short round: wait for it rather than answer "none failed".
 _UNSERVED_LOCK_RETRIES = 50
 _UNSERVED_LOCK_RETRY_SECONDS = 0.2
+#: Callbacks of unserved jobs sent at once: a page can owe a hundred.
+_UNSERVED_CALLBACKS_AT_ONCE = 10
 
 _ACTIVE_STATES = ("QUEUED", "SERIALIZING")
 _DURABLE_TASK_LIMIT = 500
@@ -96,11 +104,16 @@ class JobService:
         self._timeout = timeout
         self._job_repo = job_repo
         self._stage_progress_manager = stage_progress_manager
+        # The unserved jobs' pages and callbacks still running, on their own.
+        self._detached: set[asyncio.Task[Any]] = set()
+        self._callback_slots = asyncio.Semaphore(_UNSERVED_CALLBACKS_AT_ONCE)
 
     async def fail_unserved_queue_jobs(self, *, batch_size: int = 100) -> UnservedJobsOutcome:
         """Fail the queue jobs a Ray backend will never run (IDX_03, rollback).
 
-        Each client gets its failure callback, as for any failed job. Pages
+        Each client gets its failure callback, as for any failed job, sent in
+        the background: a slow target doesn't delay the answer, and a request
+        cut short doesn't lose the callbacks of the jobs it failed. Pages
         through every candidate, so a job left queued (busy, or already
         committed) never hides the ones after it; ``remaining`` is what is still
         queued when it ends, so a zero is never a guess.
@@ -108,6 +121,8 @@ class JobService:
         Refused without a valid ``INDEXING_SECRETS_KEY``, before any job is
         failed: the callbacks' tokens couldn't be read, and a job once failed is
         not selected again. Whoever ran the queue has the key, its workers need it.
+        A valid key that isn't the queue's is not detected: those callbacks go
+        out without their token, as after a key rotation.
         """
         if self._job_repo is None:
             return UnservedJobsOutcome(failed=0, remaining=0)
@@ -122,33 +137,57 @@ class JobService:
                 code="INDEXING_SECRETS_KEY_REQUIRED",
                 status_code=409,
             ) from exc
-        from services.workers.indexing_callback import send_indexing_callback
-        from services.workers.queue_sweeper import send_queue_callback
-
         total = 0
         after: str | None = None
         busy = 0
+        complete = True
         while True:
-            result = await self._job_repo.fail_unserved_queue_jobs(
-                error=_UNSERVED_QUEUE_JOB_ERROR, limit=batch_size, after=after
-            )
+            result = await asyncio.shield(self._detach(self._fail_unserved_page(batch_size, after)))
             if not result.lock_acquired:
                 busy += 1
                 if busy > _UNSERVED_LOCK_RETRIES:
+                    complete = False
                     break
                 await asyncio.sleep(_UNSERVED_LOCK_RETRY_SECONDS)
                 continue
             busy = 0  # each page gets its own wait
-            for job_id in result.failed:
-                try:
-                    await send_queue_callback(self._job_repo, job_id, send_indexing_callback)
-                except Exception as exc:  # noqa: BLE001 - a callback never changes the outcome
-                    logger.warning("Queue callback was not sent", job_id=job_id, error_type=type(exc).__name__)
             total += len(result.failed)
             if result.examined < batch_size:
                 break
             after = result.last_id
-        return UnservedJobsOutcome(failed=total, remaining=await self._job_repo.count_unserved_queue_jobs())
+        return UnservedJobsOutcome(
+            failed=total, remaining=await self._job_repo.count_unserved_queue_jobs(), complete=complete
+        )
+
+    async def _fail_unserved_page(self, limit: int, after: str | None) -> UnservedFailResult:
+        """Fail one page and schedule its callbacks: one task, so no cancel falls between the two."""
+        result = await self._job_repo.fail_unserved_queue_jobs(
+            error=_UNSERVED_QUEUE_JOB_ERROR, limit=limit, after=after
+        )
+        for job_id in result.failed:
+            self._detach(self._send_unserved_callback(job_id))
+        return result
+
+    async def _send_unserved_callback(self, job_id: str) -> None:
+        from services.workers.indexing_callback import send_indexing_callback
+        from services.workers.queue_sweeper import send_queue_callback
+
+        async with self._callback_slots:
+            try:
+                await send_queue_callback(self._job_repo, job_id, send_indexing_callback)
+            except Exception as exc:  # noqa: BLE001 - a callback never changes the outcome
+                logger.warning("Queue callback was not sent", job_id=job_id, error_type=type(exc).__name__)
+
+    def _detach(self, work: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
+        task = asyncio.create_task(work)
+        self._detached.add(task)
+        task.add_done_callback(self._detached.discard)
+        return task
+
+    async def drain(self) -> None:
+        """Wait for the unserved jobs' callbacks still in flight, those a last page schedules included."""
+        while self._detached:
+            await asyncio.gather(*self._detached, return_exceptions=True)
 
     async def _call(self, submit: Any, task_description: str) -> Any:
         """Route TaskStateManager calls through the centralized Ray helper.
@@ -179,29 +218,21 @@ class JobService:
         return await self._call(lambda: self._tsm.get_all_states.remote(), "get_all_states")
 
     async def _task_status_counts(self, all_states: dict[str, str | None]) -> Counter[str]:
-        """Per-state task totals: durable counts first, reconciled with the live actor.
+        """Per-state task totals: the live tasks, plus the durable rows of all the others.
 
-        Falls back to the actor alone only when the durable counts are
-        unavailable. The in-flight states are counted by ``_active_task_counts``
-        instead: adjusting a count taken at one moment with rows read at another
-        can subtract a row the count never included.
+        The live tasks are left out of the durable count and each is resolved to
+        one state here. The two reads see the table at different moments, so a
+        row that settled between them would otherwise be missed or counted twice.
+        If only the live tasks' rows cannot be read, those tasks keep the actor's
+        state. If the count itself fails, the actor's tasks are all that is counted.
         """
-        status_counts = await self._durable_status_counts()
-        if not status_counts:
+        status_counts = await self._durable_status_counts(exclude_ids=list(all_states))
+        if status_counts is None:
             return Counter(all_states.values())
 
-        durable_actor_states = await self._durable_task_states_for_ids(all_states)
-        if durable_actor_states is None:
-            return Counter(all_states.values())
+        durable_actor_states = await self._durable_task_states_for_ids(all_states) or {}
         for task_id, actor_state in all_states.items():
-            durable_state = durable_actor_states.get(task_id)
-            if durable_state is None:
-                status_counts[actor_state] += 1
-                continue
-            effective_state = reconcile_task_state(actor_state, durable_state)
-            if effective_state != durable_state:
-                status_counts[durable_state] -= 1
-                status_counts[effective_state] += 1
+            status_counts[reconcile_task_state(actor_state, durable_actor_states.get(task_id))] += 1
         return status_counts
 
     async def _active_task_counts(self, all_states: dict[str, str | None]) -> dict[str, int]:
@@ -970,11 +1001,11 @@ class JobService:
             return None
         return {job.id: job.status.value for job in jobs}
 
-    async def _durable_status_counts(self) -> Counter[str] | None:
+    async def _durable_status_counts(self, *, exclude_ids: list[str]) -> Counter[str] | None:
         if self._job_repo is None:
             return None
         try:
-            counts = await self._job_repo.count_jobs()
+            counts = await self._job_repo.count_jobs(exclude_ids=exclude_ids)
         except Exception as exc:
             logger.warning("Failed to count durable jobs", error=str(exc))
             return None

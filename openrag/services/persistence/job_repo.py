@@ -54,12 +54,20 @@ from core.ports.job_repo import (
     QueueSweepResult,
     UnservedFailResult,
 )
-from core.utils.exceptions import AuthError, ConflictError, FileFenceLostError, OpenRAGError
+from core.utils.exceptions import (
+    AuthError,
+    ConflictError,
+    FileFenceLostError,
+    OpenRAGError,
+    PostgresError,
+    PostgresUnavailableError,
+)
 from core.utils.failure_kind import CANCELLED as CANCELLED_CODE
 from core.utils.failure_kind import DELETED as DELETED_CODE
 from core.utils.failure_kind import DEPENDENCY_UNAVAILABLE, POISON, UNEXPECTED, Failure, failure_for_code
+from core.utils.logging import get_logger
 from cryptography.fernet import InvalidToken
-from services.persistence.errors import translates_postgres_errors
+from services.persistence.errors import session_closed, translate_postgres_error, translates_postgres_errors
 from services.persistence.file_fence_repo import PgFileFenceRepository
 from services.persistence.queue_callback import queue_callback_cipher
 from services.persistence.queue_cancel import (
@@ -70,6 +78,8 @@ from services.persistence.queue_cancel import (
 )
 from services.persistence.queue_locks import enqueue_session_lock, lock_enqueue_on
 from services.persistence.user_repo import PgUserRepository, SlotReleaseBusyError
+
+logger = get_logger()
 
 _COLUMNS = (
     "id, partition, file_id, filename, user_id, status, error, error_reason, degraded_stages, stage_tracking_version, "
@@ -110,6 +120,16 @@ def _replace_behind_a_fence(job: str, terminal_statuses: str) -> str:
                )
         )
     """
+
+
+def _partition_of_the_job_exists(job: str) -> str:
+    """SQL: true while the job's partition is the one it was queued into.
+
+    A job of a deleted (or deleted and recreated) partition stays ``QUEUED``
+    until the sweeper cancels it; no claim takes it. Shared by the claim and
+    the lane gauges for the same reason as :func:`_replace_behind_a_fence`.
+    """
+    return f"EXISTS (SELECT 1 FROM partitions p WHERE p.partition = {job}.partition AND p.id = {job}.partition_id)"
 
 
 _MAX_ERROR_CHARS = 8_000
@@ -848,11 +868,9 @@ class PgJobRepository(JobRepository):
                             WHERE j.status = 'QUEUED' AND j.lane = state.lane
                               AND j.partition = state.partition AND j.available_at <= now()
                               AND NOT j.cancel_requested
-                              AND EXISTS (
-                                  SELECT 1 FROM partitions p
-                                   WHERE p.partition = j.partition
-                                     AND p.id = j.partition_id
-                              )
+                              AND """
+                + _partition_of_the_job_exists("j")
+                + """
                               AND NOT (j.id = ANY($4::text[]))
                               -- Claimable only (I7): not a job whose fence
                               -- another holder keeps, as the claim statement
@@ -1934,37 +1952,61 @@ class PgJobRepository(JobRepository):
                 raise ValueError("A queue worker needs at least two PostgreSQL pool connections.")
             self._vector_write_slots = asyncio.Semaphore(pool.get_max_size() - 1)
         async with self._vector_write_slots, pool.acquire() as conn:
-            await conn.execute(
-                "SELECT pg_advisory_lock_shared(hashtext($1), hashtext($2))",
-                f"openrag.queue.vector-write:{partition}",
-                file_id,
-            )
             try:
-                live = await conn.fetchval(
-                    """
-                    SELECT 1 FROM jobs AS j
-                    JOIN file_fences AS f ON f.partition_name = j.partition AND f.file_id = j.file_id
-                    WHERE j.partition = $1 AND j.file_id = $2 AND j.id = $3
-                      AND j.attempt = $4 AND j.lease_owner = $5
-                      AND j.lane IS NOT NULL AND j.status = 'SERIALIZING' AND NOT j.cancel_requested
-                      AND f.holder_kind = 'index' AND f.holder_id = j.id
-                    """,
-                    partition,
-                    file_id,
-                    job_id,
-                    attempt,
-                    owner,
-                )
+                try:
+                    await conn.execute(
+                        "SELECT pg_advisory_lock_shared(hashtext($1), hashtext($2))",
+                        f"openrag.queue.vector-write:{partition}",
+                        file_id,
+                    )
+                    live = await conn.fetchval(
+                        """
+                        SELECT 1 FROM jobs AS j
+                        JOIN file_fences AS f ON f.partition_name = j.partition AND f.file_id = j.file_id
+                        WHERE j.partition = $1 AND j.file_id = $2 AND j.id = $3
+                          AND j.attempt = $4 AND j.lease_owner = $5
+                          AND j.lane IS NOT NULL AND j.status = 'SERIALIZING' AND NOT j.cancel_requested
+                          AND f.holder_kind = 'index' AND f.holder_id = j.id
+                        """,
+                        partition,
+                        file_id,
+                        job_id,
+                        attempt,
+                        owner,
+                    )
+                except Exception as exc:
+                    if not isinstance(translate_postgres_error(exc), PostgresError):
+                        raise
+                    # No answer about the attempt, so no write. Any other Postgres
+                    # timeout charges the job a failure, and its last one ends it
+                    # with its upload; nothing of the file's is in these two
+                    # statements, so the job waits for Postgres instead.
+                    raise PostgresUnavailableError(
+                        f"Postgres could not admit a vector write ({type(exc).__name__})"
+                    ) from exc
                 if not live:
                     raise FileFenceLostError(file_id, partition)
                 yield
             finally:
-                if not conn.is_closed():
-                    await conn.execute(
-                        "SELECT pg_advisory_unlock_shared(hashtext($1), hashtext($2))",
-                        f"openrag.queue.vector-write:{partition}",
-                        file_id,
-                    )
+                # The write has ended, and its outcome is the caller's: failing
+                # here would have the worker remove vectors Milvus acknowledged,
+                # or hide why the write failed. The catalog commit checks the
+                # attempt again. Released here rather than by ``acquire``'s exit
+                # (then a no-op), whose session reset can fail too.
+                try:
+                    if not session_closed(conn):
+                        await conn.execute(
+                            "SELECT pg_advisory_unlock_shared(hashtext($1), hashtext($2))",
+                            f"openrag.queue.vector-write:{partition}",
+                            file_id,
+                        )
+                    await pool.release(conn)
+                except Exception as exc:  # noqa: BLE001 - ending the session frees the lock
+                    logger.bind(
+                        task_id=job_id, partition=partition, file_id=file_id, error=str(exc) or type(exc).__name__
+                    ).warning("Could not release a vector write lock: closing its connection")
+                    if not session_closed(conn):
+                        conn.terminate()
 
     async def has_running_file_job(self, partition: str, file_id: str) -> bool:
         """Probe after taking the delete fence, which prevents new writes."""
@@ -2939,15 +2981,20 @@ class PgJobRepository(JobRepository):
         # Through the queue's partial index: cheap however many jobs there are.
         await self.pool.fetchval("SELECT 1 FROM jobs WHERE lane IS NOT NULL AND status = 'QUEUED' LIMIT 1")
 
-    async def count_jobs(self) -> dict[str, int]:
-        rows = await self.pool.fetch("SELECT status, COUNT(*)::int AS count FROM jobs GROUP BY status")
+    async def count_jobs(self, *, exclude_ids: Sequence[str] = ()) -> dict[str, int]:
+        rows = await self.pool.fetch(
+            "SELECT status, COUNT(*)::int AS count FROM jobs WHERE id <> ALL($1::text[]) GROUP BY status",
+            list(exclude_ids),
+        )
         return {row["status"]: int(row["count"]) for row in rows}
 
     async def queue_lane_stats(self) -> dict[str, QueueLaneStats]:
         # One pass over the partial index of QUEUED queue jobs. ``clock_timestamp``,
         # not ``now()``: the age is read at the moment of the scrape. The age
         # skips what a claim would skip: a job in its retry delay, a cancelled
-        # one, and a replace whose fence another holder keeps.
+        # one, one whose partition was deleted (the sweeper cancels it), and a
+        # replace whose fence another holder keeps. ``COUNT(*)`` still counts
+        # every queued job.
         rows = await self.pool.fetch(
             """
             SELECT j.lane,
@@ -2955,6 +3002,9 @@ class PgJobRepository(JobRepository):
                    EXTRACT(EPOCH FROM clock_timestamp() - MIN(j.available_at)
                            FILTER (
                                WHERE j.available_at <= clock_timestamp() AND NOT j.cancel_requested
+                                 AND """
+            + _partition_of_the_job_exists("j")
+            + """
                                  AND NOT ("""
             + _replace_behind_a_fence("j", "$1")
             + """)
@@ -3268,11 +3318,10 @@ class PgJobRepository(JobRepository):
             candidates = await connection.fetch(
                 """
                 SELECT id, partition, file_id FROM jobs
-                 WHERE lane IS NULL AND status <> ALL($1::text[]) AND updated_at < $2
-                   AND ($4::text IS NULL OR id > $4)
-                 ORDER BY id LIMIT $3
+                 WHERE lane IS NULL AND status IN ('QUEUED', 'SERIALIZING') AND updated_at < $1
+                   AND ($3::text IS NULL OR id > $3)
+                 ORDER BY id LIMIT $2
                 """,
-                _TERMINAL_STATUSES,
                 before,
                 limit,
                 self._abandoned_ray_cursor,
@@ -3291,10 +3340,14 @@ class PgJobRepository(JobRepository):
     ) -> bool:
         if not await self._try_lock_queue_file(connection, job["partition"], job["file_id"]):
             return False
+        # Under the fence's lock: the worker's own renewal waits for it, the
+        # pool's (``renew_all``) skips the fence and renews it next time.
+        if await self._holds_live_fence(connection, job["partition"], job["file_id"], job["id"]):
+            return False
         row = await connection.fetchval(
             """
             UPDATE jobs
-               SET status = 'FAILED', error = $2, error_reason = $5::text, error_code = $5::text,
+               SET status = 'FAILED', error = $2, error_reason = $2, error_code = $5::text,
                    completed_at = now(), updated_at = now()
              WHERE id = $1 AND lane IS NULL AND status <> ALL($3::text[]) AND updated_at < $4
                AND id IN (SELECT id FROM jobs WHERE id = $1 FOR UPDATE SKIP LOCKED)
@@ -3304,7 +3357,6 @@ class PgJobRepository(JobRepository):
             error[:_MAX_ERROR_CHARS],
             _TERMINAL_STATUSES,
             before,
-            # The code, as the unserved path writes it: the message is in ``error``.
             DEPENDENCY_UNAVAILABLE,
         )
         if row is None:
@@ -3320,8 +3372,41 @@ class PgJobRepository(JobRepository):
         )
         return True
 
+    @staticmethod
+    async def _holds_live_fence(
+        connection: asyncpg.Connection, partition: str, file_id: str | None, job_id: str
+    ) -> bool:
+        """Whether a Ray task still runs: its worker renews its file's fence.
+
+        A Ray row only moves with its status, so a long parse looks as old as
+        a dead task. Only the lease tells them apart: a dead task's lapses
+        within ``FILE_FENCE_TTL_SECONDS``, and a later round fails it.
+        """
+        if file_id is None:
+            return False
+        return bool(
+            await connection.fetchval(
+                """
+                SELECT 1 FROM file_fences
+                 WHERE partition_name = $1 AND file_id = $2 AND holder_kind = 'index' AND holder_id = $3
+                   AND expires_at > now()
+                """,
+                partition,
+                file_id,
+                job_id,
+            )
+        )
+
     async def count_unserved_queue_jobs(self) -> int:
-        return await self.pool.fetchval("SELECT COUNT(*)::int FROM jobs WHERE lane IS NOT NULL AND status = 'QUEUED'")
+        # An expired lease goes back to QUEUED at the sweeper's next round, up
+        # to 15 s later: a count in between must not say nothing is left.
+        return await self.pool.fetchval(
+            """
+            SELECT COUNT(*)::int FROM jobs
+             WHERE lane IS NOT NULL
+               AND (status = 'QUEUED' OR (status = 'SERIALIZING' AND lease_expires_at < clock_timestamp()))
+            """
+        )
 
     async def fail_unserved_queue_jobs(
         self, *, error: str, limit: int = 100, after: str | None = None
@@ -3355,14 +3440,17 @@ class PgJobRepository(JobRepository):
     async def _fail_unserved(self, connection: asyncpg.Connection, job: asyncpg.Record, error: str) -> bool:
         if not await self._try_lock_queue_file(connection, job["partition"], job["file_id"]):
             return False
-        if await self._committed_by(connection, job["partition"], job["file_id"], job["id"]):
-            # Its file is indexed: a requeued committed attempt only has its
-            # last steps left, and I8 never ends it FAILED. It waits for a worker.
-            return False
         if not await connection.fetchval(
             "SELECT 1 FROM jobs WHERE id = $1 AND status = 'QUEUED' AND lane IS NOT NULL FOR UPDATE SKIP LOCKED",
             job["id"],
         ):
+            return False
+        # Under the row's lock: a replacement left without a fence locks nothing
+        # above, so a last worker could claim it, commit and requeue it after an
+        # earlier check.
+        if await self._committed_by(connection, job["partition"], job["file_id"], job["id"]):
+            # Its file is indexed: a requeued committed attempt only has its
+            # last steps left, and I8 never ends it FAILED. It waits for a worker.
             return False
         return await self._cancel_queued(
             connection, job["id"], DEPENDENCY_UNAVAILABLE, skip_locked=True, fail_with=error

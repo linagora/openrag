@@ -3,7 +3,8 @@
 Same image and settings as the API. The process builds the API's service
 container without Ray, opens what indexing reads, starts the queue's sweeper,
 and runs a :class:`~services.workers.indexing_worker.QueueWorker` on the given
-lanes until SIGTERM or SIGINT, then drains.
+lanes until SIGTERM or SIGINT, then drains. Its metrics are served on
+``--metrics-port`` (``core.observability.metrics_server``).
 
 It lives in ``di`` because it composes the container; the loop itself is
 ``services.workers.indexing_worker``.
@@ -21,13 +22,15 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, NoReturn, get_args
 
 from core.config import indexing_backend, load_config
-from core.config.indexing_backend import check_audio_without_ray
+from core.config.indexing_backend import local_whisper_formats
 from core.models.catalog import QueueLane
+from core.observability.metrics_server import MetricsServer, start_metrics_server
 from core.ports.job_repo import JobRepository
 from core.utils.exceptions import ConfigError
 from core.utils.logging import get_logger
 from di.container import ServiceContainer
 from di.indexing_runtime import create_indexing_runtime
+from services.inference.runtime import use_concurrency_limiter
 from services.persistence.queue_callback import queue_callback_cipher
 from services.storage.milvus_store import MilvusVectorStore
 from services.workers.indexing_worker import MAX_VECTOR_WRITE_WAIT_SECONDS, QueueWorker
@@ -48,6 +51,9 @@ CONTAINER_SHUTDOWN_TIMEOUT_SECONDS = 20.0
 EXIT_WATCHDOG_SECONDS = 5.0
 
 LANES: tuple[str, ...] = get_args(QueueLane)
+#: Where the worker serves ``/metrics`` by default: the port Prometheus
+#: exporters conventionally take. Never published by the deployments.
+DEFAULT_METRICS_PORT = 9464
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -66,7 +72,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=25.0,
         help="Seconds the running jobs get to finish after SIGTERM before they are given back (default 25).",
     )
+    parser.add_argument(
+        "--metrics-port",
+        type=int,
+        default=DEFAULT_METRICS_PORT,
+        help=f"The port /metrics is served on, behind METRICS_TOKEN (default {DEFAULT_METRICS_PORT}); 0 serves none.",
+    )
     args = parser.parse_args(argv)
+    if not 0 <= args.metrics_port <= 65535:
+        parser.error("--metrics-port must be a port number, or 0 to serve none")
     if args.concurrency < 1:
         parser.error("--concurrency must be at least 1")
     # inf would never cut the drain off, and nan compares false to everything.
@@ -107,7 +121,12 @@ def check_settings(settings: Settings) -> None:
             "INDEXING_BACKEND=queue is not available yet: a worker started with it would fail the Ray tasks "
             "of an API on the Ray backend. Unset it, or use INDEXING_BACKEND=ray."
         )
-    check_audio_without_ray(settings)
+    if local_whisper := local_whisper_formats(settings):
+        raise ConfigError(
+            f"A queue worker can't use LocalWhisperLoader, the loader of {', '.join(local_whisper)} (AUDIOLOADER, or "
+            "loader.file_loaders in the config file): it transcribes on Ray, which a worker never has. "
+            "Set AUDIOLOADER=OpenAIAudioLoader on the worker, with a speech-to-text endpoint."
+        )
     # The worker sends the callbacks of the jobs it settles, and its sweeper
     # those of the jobs it poisons: both decrypt the client's token.
     queue_callback_cipher()
@@ -145,12 +164,36 @@ def heartbeat_repository_opener(
     return open_repository
 
 
+def serve_metrics(port: int, settings: Settings) -> MetricsServer | None:
+    """Serve this worker's ``/metrics``, or say why not; a worker never stops for its metrics."""
+    if port == 0:
+        return None
+    server = settings.server
+    if server.metrics_token is None:
+        if server.metrics_allow_unauthenticated:
+            logger.warning("The worker's /metrics is open to anyone reaching its port", port=port)
+        else:
+            logger.warning(
+                "The worker's /metrics answers 403: set METRICS_TOKEN, or METRICS_ALLOW_UNAUTHENTICATED=true",
+                port=port,
+            )
+    try:
+        return start_metrics_server(port, server)
+    except Exception as exc:  # noqa: BLE001 - a port taken, or anything else: the worker runs without it
+        logger.error("The worker's /metrics is not served", port=port, error=str(exc) or type(exc).__name__)
+        return None
+
+
 async def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
     settings = worker_settings(load_config())
     check_settings(settings)
+    # Before the container: every service it builds that takes inference
+    # permits (the parser dispatcher, the chat summarizer) then finds the limiter.
+    use_concurrency_limiter(settings)
     # The queue owns backoff. Waiting for SDK retries here would hold a worker slot.
     container = ServiceContainer(settings, vector_store=MilvusVectorStore(settings.vectordb, retry_on_rate_limit=False))
+    metrics = serve_metrics(args.metrics_port, settings)
     failure: BaseException | None = None
     try:
         await container.initialize_indexing_worker()
@@ -173,6 +216,9 @@ async def main(argv: Sequence[str] | None = None) -> None:
         failure = exc
         raise
     finally:
+        if metrics is not None:
+            # Before the container's shutdown, which may end the process at once.
+            await asyncio.to_thread(metrics.stop)
         await _shut_down_within_deadline(container, failure)
 
 

@@ -417,10 +417,12 @@ class ServiceContainer:
             sweeper_task.cancel()
             await asyncio.gather(sweeper_task, return_exceptions=True)
         sweeper, self._queue_sweeper = self._queue_sweeper, None
-        if sweeper is not None:
+        # The sweeper's callbacks, and those of POST /queue/fail-unserved.
+        drains = [source.drain() for source in (sweeper, self._job_service) if source is not None]
+        if drains:
             # Before the pool closes: a callback in flight clears its token.
             try:
-                await asyncio.wait_for(sweeper.drain(), timeout=10)
+                await asyncio.wait_for(asyncio.gather(*drains), timeout=10)
             except Exception:  # the hourly token sweep clears what is left
                 logger.warning("Queue callbacks still in flight at shutdown were dropped")
         try:
@@ -951,7 +953,7 @@ class ServiceContainer:
 
         The serializer is the in-process ``ParserFileSerializer`` — it runs the
         parser dispatcher directly (GPU backends still dispatch to their pool
-        actors) and implements the ``FileSerializer`` port, so the orchestrator
+        actors, or are refused without Ray) and implements the ``FileSerializer`` port, so the orchestrator
         stays decoupled from the parser/Ray infrastructure.
         """
         if self._conversion_service is None:

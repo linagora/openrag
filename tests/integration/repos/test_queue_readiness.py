@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import re
+
 import asyncpg
 import pytest
 from services.persistence.job_repo import PgJobRepository
+
+from .query_plans import explain_with_only_indexes
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")]
 
@@ -25,3 +29,41 @@ async def test_a_missing_jobs_table_fails_the_check(postgres_store):
                 with pytest.raises(asyncpg.UndefinedTableError):
                     await PgJobRepository(lambda: conn).check_queue_readable()
                 raise _Rollback  # puts the table back
+
+
+async def test_the_check_reads_one_entry_of_the_queues_index(postgres_store):
+    """Readiness is probed all the time: the check may not scan the table, however many jobs it holds."""
+    ran: list[str] = []
+
+    class _Pool:
+        async def fetchval(self, query, *args):
+            ran.append(query)
+
+    await PgJobRepository(lambda: _Pool()).check_queue_readable()
+
+    [query] = ran
+    # Either index that holds only the queued jobs serves it.
+    plan = await explain_with_only_indexes(
+        postgres_store.pool, "jobs", {"ix_jobs_queue_claim", "ix_jobs_queue_partition_claim"}, query
+    )
+    assert plan.startswith("Limit"), plan
+    assert re.search(r"Index (Only )?Scan using ix_jobs_queue_(partition_)?claim on jobs", plan), plan
+
+
+async def test_unfinished_partition_jobs_are_the_queues_queued_and_running_ones(postgres_store):
+    """The 409 before an embedder change counts them: a running job as much as a queued one, and no Ray row."""
+    async with postgres_store.pool.acquire() as conn:
+        with pytest.raises(_Rollback):
+            async with conn.transaction():
+                await conn.execute("""
+                    INSERT INTO jobs (id, partition, status, lane, file_id) VALUES
+                        ('count-queued', 'counted', 'QUEUED', 'cpu', 'a'),
+                        ('count-running', 'counted', 'SERIALIZING', 'cpu', 'b'),
+                        ('count-completed', 'counted', 'COMPLETED', 'cpu', 'c'),
+                        ('count-failed', 'counted', 'FAILED', 'cpu', 'd'),
+                        ('count-cancelled', 'counted', 'CANCELLED', 'cpu', 'e'),
+                        ('count-ray', 'counted', 'QUEUED', NULL, 'f'),
+                        ('count-elsewhere', 'other', 'QUEUED', 'cpu', 'a')
+                """)
+                assert await PgJobRepository(lambda: conn).count_unfinished_partition_jobs("counted") == 2
+                raise _Rollback

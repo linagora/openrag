@@ -91,11 +91,17 @@ class QueueLaneStats:
     """What one lane's queue looks like right now, for the metrics.
 
     ``queued`` counts every ``QUEUED`` job of the lane, including one waiting
-    out a retry delay. ``oldest_waiting_seconds`` is how long the longest-waiting
-    job that a worker could claim now has been claimable (since its
-    ``available_at``), ``None`` when none can be: a job in its backoff, or one
-    with a cancel requested, is not waiting for a worker, so a dependency outage
-    does not read as a lane that has stopped draining.
+    out a retry delay. ``oldest_waiting_seconds`` is the age, since its
+    ``available_at``, of the oldest job a worker could claim now; ``None`` when
+    none can be: a job in its backoff, one with a cancel requested, one whose
+    partition was deleted, and a replace behind another job's fence are not
+    waiting for a worker, so a dependency outage does not read as a lane that
+    has stopped draining.
+
+    The clock is ``available_at``, not the moment the job became claimable: a
+    replace has its enqueue time there, so once the fence it waited behind is
+    released it counts its whole fenced wait, until a worker claims it. The
+    stored state has no release time to start from.
     """
 
     queued: int
@@ -347,6 +353,8 @@ class JobRepository(ABC):
         (``lane IS NULL``) still unfinished and untouched since ``before`` has
         no one left to settle it (IDX_03, "Switching a deployment between
         backends"). Each ends ``FAILED`` and gives back its fence and quota slot.
+        One whose worker still renews its file's fence is running, however old
+        its row, and is left alone until that lease lapses.
         A task that died between its catalog commit and its report ends ``FAILED``
         too, with its file indexed: nothing records which Ray task wrote a file,
         and ``fail_orphaned_jobs`` ends it the same way on the Ray backend.
@@ -354,7 +362,11 @@ class JobRepository(ABC):
 
     @abstractmethod
     async def count_unserved_queue_jobs(self) -> int:
-        """Queue jobs waiting in a lane (``QUEUED``), which a Ray backend never claims."""
+        """Queue jobs waiting in a lane, which a Ray backend never claims.
+
+        ``QUEUED`` ones, and running ones whose lease expired: their worker is
+        gone, and the sweeper is about to queue them again.
+        """
 
     @abstractmethod
     async def fail_unserved_queue_jobs(
@@ -478,12 +490,12 @@ class JobRepository(ABC):
         """Open one repeatable-read snapshot for task-list metadata and page reads."""
 
     @abstractmethod
-    async def count_jobs(self) -> dict[str, int]:
-        """Return durable task counts grouped by status."""
+    async def count_jobs(self, *, exclude_ids: Sequence[str] = ()) -> dict[str, int]:
+        """Return durable task counts grouped by status, without the ``exclude_ids`` rows."""
 
+    @abstractmethod
     async def check_queue_readable(self) -> None:
         """Raise unless the queue's table can be read: readiness with the queue backend."""
-        raise NotImplementedError
 
     @abstractmethod
     async def queue_lane_stats(self) -> dict[str, QueueLaneStats]:
