@@ -28,9 +28,9 @@ Ray is confined to the modules listed in RAY_MODULES (#1602): only they may
 import ray. A listed module that no longer imports Ray fails the guard too, so
 the list stays exact; a unit test pins it, so every change to it is seen in
 review. A module can also reach Ray without importing it, by calling an actor
-through a handle it is given (``handle.method.remote()``): outside RAY_MODULES,
-only the modules in RAY_HANDLE_CALLERS may, and that list is kept exact the same
-way. This catches what the no-Ray acceptance test can't: a Ray call on a path
+through a handle it is given (``handle.method.remote()``, or ``.remote`` passed
+on for a helper to call): outside RAY_MODULES, only the modules in
+RAY_HANDLE_CALLERS may, and that list is kept exact the same way. This catches what the no-Ray acceptance test can't: a Ray call on a path
 it never runs.
 
 LangGraph only wires the chat workflows; the nodes call OpenRag's own LLM
@@ -120,8 +120,8 @@ RAY_MODULES: tuple[str, ...] = (
 )
 
 #: The modules outside RAY_MODULES that call a Ray actor through a handle given
-#: to them (``handle.method.remote()``, or ``getattr(method, "remote")``),
-#: without importing Ray (#1602). Kept exact like RAY_MODULES: a listed module
+#: to them (any read of ``.remote``, called there or not, or
+#: ``getattr(method, "remote")``), without importing Ray (#1602). Kept exact like RAY_MODULES: a listed module
 #: that stops calling one fails the guard, and tests/unit/test_layer_imports.py
 #: pins the list. Each note names what hands the module its actor, and what
 #: keeps that from happening on ``INDEXING_BACKEND=queue``.
@@ -198,27 +198,27 @@ def stale_confinements() -> list[str]:
 
 
 def iter_actor_calls(tree: ast.AST):
-    """Yield the line of every call that reaches a Ray actor through a handle.
+    """Yield the line of every read of ``.remote``, which reaches a Ray actor through a handle.
 
-    ``x.remote(...)``, ``.options(...).remote(...)`` included, and
-    ``getattr(x, "remote")``, the same call spelled so it can be checked for
-    first. Only calls: a docstring or a comment naming ``.remote()`` is not one.
+    Called on the spot (``x.m.remote(...)``, ``.options(...).remote(...)``
+    included) or not: passed bare to a helper (``call(x.m.remote, timeout=1)``)
+    or stored, it is the same call, made elsewhere. ``getattr(x, "remote")`` too,
+    spelled so it can be checked for first. A docstring or a comment naming
+    ``.remote()`` is not a read, nor is assigning an attribute of that name.
 
-    What it doesn't see: ``.remote`` read without being called there
-    (``call = x.m.remote``, ``functools.partial(x.m.remote, ...)``), a
-    ``getattr`` whose name is computed, and a helper of a Ray module called on
-    a handle (``worker_lease._remote_method``). The codebase calls actors as
-    ``lambda: x.m.remote(...)``; one of these forms is review's to catch.
+    What it doesn't see: a ``getattr`` whose name is computed, and a helper of a
+    Ray module called on a handle (``worker_lease._remote_method``). Those are
+    review's to catch.
     """
     for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        func = node.func
-        if isinstance(func, ast.Attribute) and func.attr == "remote":
-            yield node.lineno
+        if isinstance(node, ast.Attribute):
+            if node.attr == "remote" and isinstance(node.ctx, ast.Load):
+                # Where ``remote`` is written, on a chain split over several lines.
+                yield node.end_lineno or node.lineno
         elif (
-            isinstance(func, ast.Name)
-            and func.id == "getattr"
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
             and len(node.args) >= 2
             and isinstance(node.args[1], ast.Constant)
             and node.args[1].value == "remote"
@@ -237,7 +237,7 @@ def check_ray_calls(path: Path, tree: ast.AST) -> list[str]:
         return []
     rel = path.relative_to(REPO_ROOT)
     return [
-        f"{rel}:{lineno}  calls a Ray actor (.remote()) outside the Ray modules; "
+        f"{rel}:{lineno}  calls a Ray actor (.remote) outside the Ray modules; "
         "list it in RAY_HANDLE_CALLERS in scripts/check_layer_imports.py, with what keeps it off the queue backend"
         for lineno in sorted(set(iter_actor_calls(tree)))
     ]

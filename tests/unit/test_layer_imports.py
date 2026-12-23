@@ -343,10 +343,15 @@ def _write(tmp_path, relative_path, source):
         # The same call spelled so it can be checked for first.
         ("def f(tsm):\n    remote = getattr(tsm.renew, 'remote', None)\n", True),
         ("def f(tsm):\n    return getattr(tsm, 'remote')\n", True),
+        # Passed on or stored, for something else to call (Ahmath on #1702).
+        ("async def f(call, tsm):\n    await call(tsm.get_all_info.remote, timeout=1.0)\n", True),
+        ("def f(tsm):\n    return tsm.remote\n", True),
+        ("def f(tsm):\n    send = tsm.get_state.remote\n", True),
+        # An attribute of that name being set is no actor.
+        ("def f(o):\n    o.remote = True\n", False),
         # Naming it is not calling it.
         ('"""Awaits ``vectordb.get_user.remote()``."""\n', False),
         ("# tsm.get_state.remote()\nx = 1\n", False),
-        ("def f(tsm):\n    return tsm.remote\n", False),
         ("def f(client):\n    return client.remote_url()\n", False),
         ("def f(o):\n    return getattr(o, 'remote_url')\n", False),
     ],
@@ -359,7 +364,7 @@ def test_an_actor_call_outside_the_ray_lists_is_refused(tmp_path, monkeypatch, c
     if rejected:
         out = capsys.readouterr().out
         assert "openrag/services/orchestrators/example.py:" in out
-        assert "calls a Ray actor (.remote()) outside the Ray modules" in out
+        assert "calls a Ray actor (.remote) outside the Ray modules" in out
 
 
 @pytest.mark.parametrize(
