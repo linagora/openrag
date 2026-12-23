@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 from core.indexing.parsers.parse_job import ParseJob, RemoteRef, bind_parse_job, current_parse_job
 from core.models.document import Document, DocumentType
+from core.ports.object_store import ObjectInfo
 from core.ports.remote_provider import (
     RawResult,
     RemoteImage,
@@ -25,6 +26,7 @@ from core.ports.remote_provider import (
 from core.utils.exceptions import (
     ConfigError,
     InferenceConnectionError,
+    InferenceTimeoutError,
     RemoteInvalidResultError,
     RemoteParseCancelledError,
     RemoteParseFailedError,
@@ -32,6 +34,7 @@ from core.utils.exceptions import (
     RemoteProviderBusyError,
 )
 from core.utils.failure_kind import classify_failure
+from services.inference.parsers.remote import engine as remote_engine
 from services.inference.parsers.remote.engine import RemoteEngineSettings, RemoteParsingEngine
 
 T0 = datetime(2026, 12, 16, 9, 0, tzinfo=UTC)
@@ -152,10 +155,16 @@ class ScriptedProvider(RemoteProvider):
 
 
 class FakeStore:
-    def __init__(self, *, url: str | None = None, data: bytes = b"%PDF-1.7 stored") -> None:
+    def __init__(
+        self, *, url: str | None = None, data: bytes = b"%PDF-1.7 stored", sha256: str | None = "ab" * 32
+    ) -> None:
         self.url = url
         self.data = data
+        self.sha256 = sha256
         self.presigned: list[tuple[str, int]] = []
+
+    async def stat(self, key):
+        return ObjectInfo(key=key, size=len(self.data), sha256=self.sha256)
 
     async def presign_get(self, key, ttl_seconds, **_):
         self.presigned.append((key, ttl_seconds))
@@ -381,16 +390,123 @@ async def test_a_job_past_max_wait_is_cancelled_remotely_and_times_out():
     assert (failure.error_code, failure.retryable) == ("remote_timeout", True)
 
 
+class TricklingProvider(ScriptedProvider):
+    """Takes ``seconds`` over each call of ``slow``, as a provider sending its answer byte by byte."""
+
+    def __init__(self, *slow: str, seconds: float = 30.0, **kw) -> None:
+        super().__init__(**kw)
+        self.slow = slow
+        self.seconds = seconds
+
+    async def _trickle(self, operation: str) -> None:
+        if operation in self.slow:
+            await asyncio.sleep(self.seconds)
+
+    async def submit(self, *args, **kw):
+        await self._trickle("submit")
+        return await super().submit(*args, **kw)
+
+    async def status(self, remote_id):
+        await self._trickle("status")
+        return await super().status(remote_id)
+
+    async def fetch_result(self, remote_id, **kw):
+        await self._trickle("fetch")
+        return await super().fetch_result(remote_id, **kw)
+
+    async def cancel(self, remote_id):
+        await super().cancel(remote_id)
+        await self._trickle("cancel")
+
+
+async def test_a_poll_still_trickling_in_at_the_deadline_is_cut_and_the_job_times_out(monkeypatch):
+    monkeypatch.setattr(remote_engine, "_SHORT_CALL_S", 0.05)
+    provider = TricklingProvider("status", "cancel")
+    job = FakeJob()
+
+    async with asyncio.timeout(5):
+        with pytest.raises(RemoteParseTimeoutError):
+            await parse(engine(provider, Clock(), max_wait_s=0.05), job)
+
+    assert provider.cancels == ["r-1"]
+    assert job.ref is None
+
+
+async def test_a_submission_still_trickling_in_at_the_deadline_is_an_outage():
+    async with asyncio.timeout(5):
+        with pytest.raises(InferenceTimeoutError) as raised:
+            await parse(engine(TricklingProvider("submit"), Clock(), max_wait_s=0.05), FakeJob())
+
+    assert classify_failure(raised.value).error_code == "dependency_unavailable"
+
+
+async def test_a_succeeded_jobs_result_may_arrive_past_the_deadline():
+    provider = TricklingProvider("fetch", seconds=0.2, statuses=[RemoteStatus("succeeded")])
+
+    parsed = await parse(engine(provider, Clock(), max_wait_s=0.05), FakeJob())
+
+    assert parsed.page_count == 2
+    assert provider.cancels == []
+
+
+async def test_a_result_that_never_finishes_arriving_keeps_the_remote_job(monkeypatch):
+    monkeypatch.setattr(remote_engine, "_FETCH_GRACE_S", 0.05)
+    provider = TricklingProvider("fetch", statuses=[RemoteStatus("succeeded")])
+    job = FakeJob()
+
+    async with asyncio.timeout(5):
+        with pytest.raises(InferenceTimeoutError):
+            await parse(engine(provider, Clock(), max_wait_s=0.05), job)
+
+    assert job.ref is not None and job.ref.remote_id == "r-1"
+    assert provider.cancels == []
+
+
+async def test_a_busy_provider_is_waited_out_for_a_result_past_the_deadline_but_not_for_ever():
+    def late_fetch(busy: int) -> tuple[ScriptedProvider, Clock, FakeJob]:
+        provider = ScriptedProvider(statuses=[RemoteStatus("succeeded")])
+        fetch, refusals = provider.fetch_result, [RemoteProviderBusyError("429", retry_after=100)] * busy
+
+        async def busy_first(remote_id, **kw):
+            if refusals:
+                raise refusals.pop()
+            return await fetch(remote_id, **kw)
+
+        provider.fetch_result = busy_first  # type: ignore[method-assign]
+        return provider, Clock(T0 + timedelta(hours=2)), FakeJob(ref=RemoteRef("fake", "r-old", T0, 1))
+
+    provider, clock, job = late_fetch(busy=2)
+    assert (await parse(engine(provider, clock, max_wait_s=3600), job)).page_count == 2
+    assert clock.sleeps == [100, 100]
+
+    provider, clock, job = late_fetch(busy=50)
+    with pytest.raises(RemoteProviderBusyError):
+        await parse(engine(provider, clock, max_wait_s=3600), job)
+    assert sum(clock.sleeps) < 300
+
+
+async def test_a_job_that_succeeded_is_fetched_by_an_attempt_past_the_deadline():
+    clock = Clock(T0 + timedelta(hours=2))
+    provider = ScriptedProvider(statuses=[RemoteStatus("succeeded")])
+    job = FakeJob(attempt_=4, ref=RemoteRef("fake", "r-old", T0, 3))
+
+    parsed = await parse(engine(provider, clock, max_wait_s=3600), job)
+
+    assert parsed.page_count == 2
+    assert (provider.fetches, provider.submits, provider.cancels) == (["r-old"], [], [])
+
+
 async def test_the_wait_counts_from_the_first_submission_across_attempts():
     clock = Clock(T0 + timedelta(hours=2))
-    provider = ScriptedProvider()
+    provider = ScriptedProvider(statuses=[RemoteStatus("running")])
     job = FakeJob(attempt_=4, ref=RemoteRef("fake", "r-old", T0, 3))
 
     with pytest.raises(RemoteParseTimeoutError):
         await parse(engine(provider, clock, max_wait_s=3600), job)
 
-    assert provider.status_calls == []
+    assert provider.status_calls == ["r-old"]
     assert provider.cancels == ["r-old"]
+    assert clock.sleeps == []
 
 
 async def test_a_cancel_seen_while_waiting_cancels_the_remote_job_once():
@@ -460,7 +576,19 @@ async def test_a_store_that_signs_urls_hands_the_provider_a_url():
 
     source = provider.submits[0][0]
     assert (source.mode, source.url, source.mime_type) == ("url", store.url, "application/pdf")
+    assert (source.size, source.sha256) == (len(store.data), store.sha256)
     assert store.presigned == [("originals/x.pdf", 600)]
+
+
+async def test_a_url_source_takes_the_uploads_sha256_when_the_store_keeps_none():
+    provider = ScriptedProvider(modes=frozenset({"url"}))
+    store = FakeStore(url="https://s3.example/originals/report.pdf?sig=1", sha256=None)
+    document = pdf(object_key="originals/x.pdf", metadata={"content_sha256": "cd" * 32})
+
+    await parse(engine(provider, Clock(), store=store), FakeJob(), document)
+    await parse(engine(provider, Clock(), store=store), FakeJob(id_="job-2"), pdf(object_key="originals/x.pdf"))
+
+    assert [source.sha256 for source, _, _ in provider.submits] == ["cd" * 32, None]
 
 
 async def test_a_store_that_cannot_sign_streams_the_object_instead():
@@ -515,6 +643,7 @@ def _with(**kw) -> Callable[[], RemoteOutput]:
         pytest.param(_with(images=[RemoteImage(ref="![](nowhere)", data=PNG)]), id="ref not in the text"),
         pytest.param(_with(images=[RemoteImage(ref="", data=PNG)]), id="empty ref"),
         pytest.param(_with(images=[RemoteImage(ref="![](img-1)", data=b"x" * 101)]), id="inline image over the cap"),
+        pytest.param(_with(images=[RemoteImage(ref="![](img-1)", data=b"")]), id="empty inline image"),
         pytest.param(
             _with(images=[RemoteImage(ref="![](img-1)", url="http://169.254.169.254/latest/meta-data")]),
             id="image host not allowed",
@@ -534,6 +663,17 @@ async def test_a_result_breaking_a_rule_is_invalid_and_nothing_is_indexed(output
     assert (failure.error_code, failure.retryable) == ("remote_invalid_result", False)
 
 
+async def test_a_refused_image_host_is_named_without_the_rest_of_its_presigned_url():
+    url = "https://user:pass@other.internal:9000/r/img-1.png?X-Amz-Signature=abc123"
+    output = _with(images=[RemoteImage(ref="![](img-1)", url=url)])
+
+    with pytest.raises(RemoteInvalidResultError) as raised:
+        await parse(engine(ScriptedProvider(output=output), Clock()), FakeJob())
+
+    assert "'https://other.internal:9000'" in str(raised.value)
+    assert not any(secret in str(raised.value) for secret in ("pass", "img-1.png", "abc123"))
+
+
 async def test_too_many_images_is_invalid():
     with pytest.raises(RemoteInvalidResultError):
         await parse(engine(ScriptedProvider(), Clock(), max_images=1), FakeJob())
@@ -542,6 +682,39 @@ async def test_too_many_images_is_invalid():
 async def test_a_downloaded_image_over_the_cap_is_invalid():
     with pytest.raises(RemoteInvalidResultError):
         await parse(engine(ScriptedProvider(), Clock(), images=Images(data=b"x" * 101), max_image_bytes=100), FakeJob())
+
+
+async def test_a_downloaded_image_served_empty_is_invalid():
+    with pytest.raises(RemoteInvalidResultError, match="served empty"):
+        await parse(engine(ScriptedProvider(), Clock(), images=Images(data=b"")), FakeJob())
+
+
+async def test_one_image_failing_stops_the_other_downloads():
+    started: list[str] = []
+    stopped: list[str] = []
+
+    async def fetch(url, *, max_bytes):
+        started.append(url)
+        if len(started) == 8:
+            return b"", "image/png"
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.append(url)
+
+    refs = [f"![](img-{n})" for n in range(12)]
+    output = RemoteOutput(
+        pages=[RemotePage(1, " ".join(refs))],
+        images=[RemoteImage(ref=ref, url=f"http://gateway.internal/{n}.png") for n, ref in enumerate(refs)],
+    )
+
+    with pytest.raises(RemoteInvalidResultError, match="served empty"):
+        await parse(engine(ScriptedProvider(output=output), Clock(), images=fetch), FakeJob())
+
+    # Every other download is over by the time the parse fails, the one that took the freed slot
+    # included, and those still waiting for a slot never start.
+    assert sorted(stopped) == sorted(url for url in started if url != started[7])
+    assert len(started) <= 9
 
 
 async def test_a_result_over_the_size_cap_is_invalid():
@@ -649,3 +822,5 @@ def test_a_source_carries_what_its_mode_needs():
         Source(mode="url", filename="a.pdf")
     with pytest.raises(ValueError, match="open_stream"):
         Source(mode="upload", filename="a.pdf")
+    with pytest.raises(ValueError, match="size"):
+        Source(mode="url", filename="a.pdf", url="https://s3.example/a.pdf")

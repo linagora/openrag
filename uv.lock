@@ -2962,6 +2962,7 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "jsonschema" },
     { name = "langchain-openai" },
     { name = "markdown-it-py" },
     { name = "pytest" },
@@ -3042,6 +3043,7 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "jsonschema", specifier = ">=4.24" },
     { name = "langchain-openai", specifier = ">=1.1.9" },
     { name = "markdown-it-py", specifier = ">=3.0.0" },
     { name = "pytest", specifier = ">=8.4.1" },

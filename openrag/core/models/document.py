@@ -248,6 +248,11 @@ class Document(BaseModel):
         """Detect DocumentType from the extension ``type_extension`` resolves, else plain text."""
         return _EXTENSION_TYPES.get(Document.type_extension(filename, mimetype), DocumentType.TEXT)
 
+    @staticmethod
+    def type_for_extension(extension: str) -> DocumentType | None:
+        """The type a file with this extension (with or without its dot) is parsed as; ``None`` if unknown."""
+        return _EXTENSION_TYPES.get(extension.lstrip(".").lower())
+
     @classmethod
     def from_langchain(cls, doc: Any) -> Document:
         """Convert a LangChain Document to a domain Document."""

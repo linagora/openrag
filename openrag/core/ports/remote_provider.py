@@ -66,12 +66,17 @@ class Source:
     ``url`` is set for ``url``, ``key`` for ``key``, ``open_stream`` for
     ``upload``: ``async with source.open_stream() as chunks: async for chunk
     in chunks``. It can be opened more than once.
+
+    ``size`` and ``sha256`` (hex), when known, let the provider check the copy
+    it takes. A ``url`` source always has its size: a provider that copies the
+    URL can't otherwise tell a cut transfer from the whole file.
     """
 
     mode: SourceMode
     filename: str
     mime_type: str | None = None
     size: int | None = None
+    sha256: str | None = None
     url: str | None = None
     key: str | None = None
     open_stream: ByteStreamOpener | None = field(default=None, repr=False, compare=False)
@@ -80,6 +85,8 @@ class Source:
         needed = {"url": "url", "key": "key", "upload": "open_stream"}[self.mode]
         if getattr(self, needed) is None:
             raise ValueError(f"A {self.mode!r} source needs its {needed}.")
+        if self.mode == "url" and self.size is None:
+            raise ValueError("A 'url' source needs its size.")
 
 
 @dataclass(frozen=True, slots=True)
