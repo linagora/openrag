@@ -955,6 +955,46 @@ async def test_a_claim_whose_bounded_wait_is_cancelled_again_still_gives_its_job
 
 
 @pytest.mark.asyncio
+async def test_a_cancel_during_the_give_back_of_a_committed_claim_does_not_cut_it_off() -> None:
+    jobs = _Jobs()
+    jobs.claimed = [_job(1, "job-1")]
+    worker, _ = _decider(jobs)
+    worker._lane_limits = {"cpu": 1}
+    worker._shutdown = asyncio.Event()
+    claiming = asyncio.Event()
+    giving_back = asyncio.Event()
+    release = asyncio.Event()
+    give_back = jobs.give_back_job
+
+    async def slow_give_back(**kwargs: Any) -> DocumentStatus | None:
+        giving_back.set()
+        await release.wait()
+        return await give_back(**kwargs)
+
+    async def claim_that_commits(**_kwargs: Any) -> list[IndexationJob]:
+        claiming.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            pass  # the commit's answer arrives with the cancel
+        return jobs.claimed
+
+    jobs.claim_jobs = claim_that_commits
+    jobs.give_back_job = slow_give_back
+    running = asyncio.create_task(worker._claim())
+    await asyncio.wait_for(claiming.wait(), 5)
+    running.cancel()
+    await asyncio.wait_for(giving_back.wait(), 5)
+    running.cancel()  # again, during the give-back
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(running, 5)
+    release.set()
+    await worker._finish_held()
+    assert jobs.given_back == [{"job_id": "job-1", "attempt": 1, "owner": "me"}]
+
+
+@pytest.mark.asyncio
 async def test_a_stalled_give_back_at_shutdown_does_not_hold_up_the_drain() -> None:
     jobs = _Jobs()
     jobs.claimed = [_job(1)]
@@ -1250,6 +1290,63 @@ async def test_a_reroute_whose_give_back_fails_keeps_the_job_and_tries_again(mon
 
     assert [entry["lane"] for entry in jobs.given_back] == ["gpu-marker"]
     assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_reroute_whose_give_back_keeps_failing_gives_up_after_a_lease(monkeypatch) -> None:
+    """The heartbeat would renew the lease for good: past one lease, it is left to expire for the sweeper."""
+    import services.workers.indexing_worker as indexing_worker
+
+    monkeypatch.setattr(indexing_worker, "REROUTE_RETRY_FIRST_SECONDS", 0.01)
+    jobs = _Jobs()
+    jobs.give_back_error = ConnectionError("stalled")
+    worker, runtime = _decider(jobs)
+    worker._lease_seconds = 0.05
+    calls: list[str] = []
+    _ordered(worker, runtime, calls)
+    runtime.lane = "gpu-marker"
+
+    await asyncio.wait_for(
+        worker._run_attempt(
+            _pdf_run(), {}, {"file_id": "f1", "mimetype": "application/pdf"}, "/data/a.pdf", MagicMock()
+        ),
+        5,
+    )
+
+    assert jobs.given_back == []
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_reroute_retrying_its_give_back_stops_with_its_run(monkeypatch) -> None:
+    """A lost lease or the drain cancels it while it waits to retry."""
+    import services.workers.indexing_worker as indexing_worker
+
+    monkeypatch.setattr(indexing_worker, "REROUTE_RETRY_FIRST_SECONDS", 60.0)
+    jobs = _Jobs()
+    jobs.give_back_error = ConnectionError("stalled")
+    tried = asyncio.Event()
+    give_back = jobs.give_back_job
+
+    async def failing_give_back(**kwargs: Any) -> DocumentStatus | None:
+        tried.set()
+        return await give_back(**kwargs)
+
+    jobs.give_back_job = failing_give_back
+    worker, runtime = _decider(jobs)
+    _ordered(worker, runtime, [])
+    runtime.lane = "gpu-marker"
+    run = asyncio.create_task(
+        worker._run_attempt(
+            _pdf_run(), {}, {"file_id": "f1", "mimetype": "application/pdf"}, "/data/a.pdf", MagicMock()
+        )
+    )
+    await asyncio.wait_for(tried.wait(), 5)
+    await asyncio.sleep(0)
+    run.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(run, 5)
 
 
 @pytest.mark.asyncio

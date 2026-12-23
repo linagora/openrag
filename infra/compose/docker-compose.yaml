@@ -239,8 +239,9 @@ services:
   # its engine can start; the chunks of those jobs still share the slots. Both
   # engines load at start: a host that uses only one parser runs it with that
   # lane alone, and a PDFLOADER or preset that picks the other then leaves its
-  # jobs waiting, with no error, until a worker serves that lane. A host with a GPU per parser runs one service per lane instead
-  # (`--lane gpu-marker`, `--lane gpu-docling`). Off until the queue is the
+  # jobs waiting, with no error, until a worker serves that lane. A host with a
+  # GPU per parser runs one service per lane instead (`--lane gpu-marker`,
+  # `--lane gpu-docling`). Off until the queue is the
   # default backend, like the CPU worker, and under its own `queue-gpu`
   # profile, so a CPU host's `--profile cpu --profile queue` leaves it out; a
   # model that can't load exits with an error, and Compose restarts it. With

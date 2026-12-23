@@ -68,6 +68,16 @@ async def submit(queue, task="one", file="file", digest=None, *, extra_metadata=
     )
 
 
+async def test_a_job_is_queued_on_the_lane_of_the_name_its_parse_reads(queue, postgres_store):
+    """Sanitized, ``.pdf`` is stored as ``pdf``: no extension, though the parse reads it as a PDF."""
+    _, user, _ = queue
+    await postgres_store.user_repo.try_reserve_file_slot(user, "dotfile", default_quota=5)
+    await submit(queue, task="dotfile", extra_metadata={"filename": "pdf", "original_filename": ".pdf"})
+
+    [job] = await postgres_store.job_repo.claim_jobs(lanes=["gpu-marker"], limit=1, owner="worker", lease_seconds=60)
+    assert job.id == "dotfile"
+
+
 async def test_worker_receives_snapshot_and_encrypted_callback(queue, postgres_store, monkeypatch):
     monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
     dispatcher, user, _ = queue

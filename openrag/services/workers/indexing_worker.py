@@ -555,7 +555,10 @@ class QueueWorker:
             if not claim.done():
                 self._hold(asyncio.ensure_future(self._give_back_late_claim(claim)))
             elif not claim.cancelled() and claim.exception() is None:
-                await self._give_back_unstarted(claim.result())
+                # Held, so a cancel during the give-back doesn't cut it off.
+                give_back = asyncio.ensure_future(self._give_back_unstarted(claim.result()))
+                self._hold(give_back)
+                await asyncio.shield(give_back)
             raise
         finally:
             stop.cancel()
@@ -1080,10 +1083,17 @@ class QueueWorker:
         once every worker runs the same settings.
         """
         log.warning("The job's file now parses on another lane; giving it back there", lane=run.job.lane, to_lane=lane)
-        # Until it is given back, or the run is stopped: a lost lease, or the
-        # drain, whose stop gives the job back on its old lane.
+        # Until it is given back, or the run is stopped (a lost lease, or the
+        # drain, whose stop gives the job back on its old lane), for one lease
+        # at most: a give-back that keeps failing while the heartbeat renews
+        # would hold the old lane's slot for good. Past it the lease is left to
+        # expire, and the sweeper recovers the job.
+        give_up_at = time.monotonic() + self._lease_seconds
         retry = REROUTE_RETRY_FIRST_SECONDS
         while not await self._return_lease(run, log, lane=lane):
+            if time.monotonic() + retry > give_up_at:
+                log.warning("Giving up giving the job back on its new lane; its lease will expire", to_lane=lane)
+                return
             await asyncio.sleep(retry)
             retry = min(retry * 2, REROUTE_RETRY_MAX_SECONDS)
 
@@ -1103,7 +1113,12 @@ class QueueWorker:
                         delay_seconds=REROUTE_DELAY_SECONDS,
                     )
         except Exception as exc:  # noqa: BLE001 - the sweeper reclaims it once its lease expires
-            log.warning("Could not give a stopped queue job back", error=str(exc) or type(exc).__name__)
+            log.warning(
+                "Could not give a stopped queue job back"
+                if lane is None
+                else "Could not give the job back on its new lane",
+                error=str(exc) or type(exc).__name__,
+            )
             return False
         log.info(
             "Job given back on shutdown" if lane is None else "Job given back on its new lane",
