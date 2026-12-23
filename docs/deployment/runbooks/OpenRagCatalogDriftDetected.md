@@ -131,13 +131,24 @@ about to delete, which removes the file's current content.
    writes them back, so one still running can bring back the chunks you delete.
 3. Scan again with `--grace-seconds 0`, with writers still paused. Ignore the results of earlier scans.
    The default would skip a file replaced within the last hour, such as by the replaces step 2 waited for,
-   and miss what their cleanup left. Zero is only safe while nothing is writing.
-4. Of the chunks that scan reports as `indexing_timestamp_mismatch`, delete only those that carry the
-   marker: query them by id in Milvus and keep those with a non-empty `_openrag_indexing_task_id`.
-5. With writers still paused, index again with a `PUT` each file with reported chunks that don't carry the
-   marker: these are the ones search may still serve. Send the file's current content: a `PUT` doesn't
-   check which version it replaces, so older bytes, or a user's replace in between, would lose the newer
-   content. A replace that succeeds deletes every chunk the file had before, marked or not.
+   and miss what their cleanup left. Zero is only safe while nothing is writing. The scan compares its own
+   machine's clock with times the workers wrote: if a worker's clock runs ahead, a file it just replaced
+   is skipped, so check that the clocks agree.
+4. The scan reports mismatched chunks by id only: query them in Milvus for `_openrag_indexing_task_id` (the
+   marker) and `file_id`. Of the chunks reported as `indexing_timestamp_mismatch`, delete only those with
+   a non-empty marker, and note the files of the others for step 5.
+5. With writers still paused, index these files again with a `PUT`, if the catalog has them:
+   - the files noted in step 4: search may still serve their unmarked chunks;
+   - the files of the `unknown_chunk_age` chunks, marked or not: search doesn't hide those either (query
+     them by id for `file_id`);
+   - the `unverified_catalog_timestamp` files whose chunks carry the marker: search hides those chunks,
+     which may be all the file has. Don't take them for obsolete: only the catalog's time may be wrong.
+     Unmarked chunks of such a file are still served, and need nothing if their content is current.
+
+   Send the file's current content: a `PUT` doesn't check which version it replaces, so older bytes, or a
+   user's replace in between, would lose the newer content. Send its `mimetype`, `language` and `source_url`
+   again too: a `PUT` keeps the rest of the metadata, but not those. A replace that succeeds deletes every
+   chunk the file had before, marked or not.
 6. That delete is best-effort: wait for those jobs to finish, then scan again with `--grace-seconds 0` to
    check that the chunks are gone.
 7. Resume the operations you paused.
