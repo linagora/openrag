@@ -215,6 +215,7 @@ def read_vdb_section(
 
     batch = []
     newest: dict[tuple[str, str], tuple[bool, datetime]] = {}
+    generations: dict[tuple[str, str], set[datetime]] = {}
     for line in fh:
         # End of section
         if 0 == len(line):
@@ -234,6 +235,8 @@ def read_vdb_section(
             if undated and key in undated:
                 generation = chunk_generation(chunk)
                 stamp = generation or parse_indexed_at(chunk.get("indexed_at"))
+                if generation:
+                    generations.setdefault(key, set()).add(generation)
                 if stamp:
                     candidate = (generation is not None, stamp)
                     newest[key] = max(newest.get(key, candidate), candidate)
@@ -243,6 +246,12 @@ def read_vdb_section(
 
     if newest and not dry_run:
         for (partition, file_id), (_, stamp) in newest.items():
+            if len(generations.get((partition, file_id), ())) > 1:
+                logger.warning(
+                    f'File "{file_id}" in partition "{partition}" has chunks of several versions and the backup '
+                    f"does not say which one was current: using the newest, {stamp.isoformat()}. "
+                    "Index the file again if that version was never completed."
+                )
             conn.execute(
                 files_table.update()
                 .where(files_table.c.partition_name == partition, files_table.c.file_id == file_id)

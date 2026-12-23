@@ -65,7 +65,7 @@ def _chunk(stamp, file_id="report", marked=True):
     return chunk
 
 
-def _restore(restore, documents, chunks, batch_size=2, dry_run=False):
+def _restore(restore, documents, chunks, batch_size=2, dry_run=False, logger=None):
     catalog, client, added, undated = FakeCatalog(), MagicMock(), {}, set()
     client.insert.side_effect = lambda collection_name, data: {"insert_count": len(data)}
     rdb = [{"name": "docs"}, *documents]
@@ -86,7 +86,7 @@ def _restore(restore, documents, chunks, batch_size=2, dry_run=False):
         added,
         client,
         batch_size,
-        MagicMock(),
+        logger or MagicMock(),
         dry_run=dry_run,
         conn=catalog,
         undated=undated,
@@ -162,6 +162,27 @@ def test_an_older_backup_of_unmarked_chunks_takes_the_newest_time(restore):
 
     assert catalog.files["docs", "report"]["indexed_at"] == INDEXED
     assert catalog.files["docs", "undated"]["indexed_at"] == RESTORED
+
+
+def test_an_older_backup_with_several_marked_versions_warns_per_file(restore):
+    logger = MagicMock()
+
+    _restore(
+        restore,
+        [{"file_id": "report"}, {"file_id": "clean"}],
+        [
+            _chunk(INDEXED - timedelta(days=1)),
+            _chunk(INDEXED),
+            _chunk(INDEXED, file_id="clean"),
+            _chunk(INDEXED, file_id="clean"),
+            _chunk(INDEXED + timedelta(days=1), file_id="clean", marked=False),
+        ],
+        logger=logger,
+    )
+
+    (message,) = (call.args[0] for call in logger.warning.call_args_list)
+    assert 'File "report" in partition "docs"' in message
+    assert INDEXED.isoformat() in message
 
 
 def test_a_dry_run_writes_nothing_to_the_catalog(restore):
