@@ -95,14 +95,17 @@ def test_ray_keeps_the_ray_dispatcher_and_actor_reads(tmp_path, monkeypatch):
     import services.workers.dispatcher as dispatcher
 
     ray_dispatcher, task_state, stage_progress = object(), object(), object()
-    monkeypatch.setattr(dispatcher, "from_ray_namespace", lambda **_kwargs: ray_dispatcher)
+    from_ray_namespace = MagicMock(return_value=ray_dispatcher)
+    monkeypatch.setattr(dispatcher, "from_ray_namespace", from_ray_namespace)
     monkeypatch.setattr(bootstrap, "get_task_state_manager", lambda: task_state)
     monkeypatch.setattr(bootstrap, "get_stage_progress_manager", lambda: stage_progress)
     container = _container(tmp_path, backend="ray")
 
     assert container.indexing_service._dispatcher is ray_dispatcher
+    assert from_ray_namespace.call_args.kwargs["job_repo"] is container.job_repo
     assert container.job_service._tsm is task_state
     assert container.job_service._stage_progress_manager is stage_progress
     assert container.partition_service._task_state_manager_factory is bootstrap.get_task_state_manager
+    assert container.embedder_swap_service._task_state_manager_factory is bootstrap.get_task_state_manager
     assert container.partition_service._count_unfinished_jobs is None
     assert container.embedder_swap_service._count_unfinished_jobs is None
