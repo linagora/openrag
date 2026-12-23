@@ -84,9 +84,9 @@ def _backend() -> str:
   already running, and those 35 seconds include that wait. With
   `RAY_ADDRESS=ray://…`, a listing also gives up when the head hasn't answered
   30 seconds after it was submitted, so one that takes longer there (a slow
-  dashboard, many actor records) answers 503 every time. From a Ray Client
-  driver, it also fails when it can't be started on the cluster: a Ray image
-  there older than the API's, for one, which the message names. Otherwise, try
+  dashboard, many actor records) answers 503 every time. It also answers 503
+  when it can't be started on the cluster, a Ray image there older than the
+  API's for one, with Ray's error in the message. Otherwise, try
   again later.
 
 **Note:** This shows the internal distributed computing actors used by OpenRAG.
