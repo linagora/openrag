@@ -43,7 +43,7 @@ remove it from the replaced values first. Compute its hash locally, so that the 
 out of the `psql` history and the PostgreSQL logs:
 
 ```bash
-printf %s "$OLD_AUTH_TOKEN" | sha256sum
+printf %s "$OLD_AUTH_TOKEN" | sha256sum | cut -d' ' -f1
 ```
 
 Then, in OpenRAG's database:

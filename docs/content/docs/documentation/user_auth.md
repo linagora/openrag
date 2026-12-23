@@ -33,7 +33,7 @@ When `AUTH_TOKEN` is set:
    is one the admin token had before and a newer `AUTH_TOKEN` replaced: a process still
    holding a rotated-away value (an old pod during a rolling update) keeps the new token and
    logs a warning. To rotate, pick a value never used before, then check that the old token
-   is refused: [it can still come back in two cases](/openrag/documentation/kubernetes/#rotating-a-secret).
+   is refused: [it can still come back in three cases](/openrag/documentation/kubernetes/#rotating-a-secret).
 
 This admin user serves as the global entry point for bootstrapping the system.
 
