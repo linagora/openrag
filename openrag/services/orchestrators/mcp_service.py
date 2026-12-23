@@ -310,6 +310,9 @@ class MCPService:
             {"partition": partition, "file_id": file_id},
             output_fields=["*"],
         )
+        # The committed version only: an older one's chunks can outlive a replacement until cleanup runs,
+        # and would be counted here and could supply the metadata.
+        rows = await self._partitions.drop_stale_chunk_rows(rows, partition=partition, file_id=file_id)
         metadata = _public_chunk_metadata(rows[0], exclude=("_id", "text")) if rows else {}
         return {
             "partition": partition,
@@ -342,6 +345,7 @@ class MCPService:
             {"partition": partition, "file_id": file_id},
             output_fields=["*"],
         )
+        rows = await self._partitions.drop_stale_chunk_rows(rows, partition=partition, file_id=file_id)
         # Milvus _id is INT64; guard against missing/non-int values so a
         # malformed row can't raise a TypeError mid-sort.
         rows.sort(key=lambda r: r["_id"] if isinstance(r.get("_id"), int) else 0)
