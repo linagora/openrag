@@ -147,18 +147,23 @@ async def test_the_scrape_samples_the_queue(monkeypatch: pytest.MonkeyPatch) -> 
         sampled.append("queue")
 
     monkeypatch.setattr(route, "_refresh_ingest_tasks", _noop)
+
+    async def _health(_request: Any) -> None:
+        sampled.append("health")
+
     monkeypatch.setattr(route, "_refresh_queue_lane_stats", _queue)
+    monkeypatch.setattr(route, "_refresh_queue_lane_health", _health)
     monkeypatch.setattr(route, "get_metrics", lambda: "")
 
     await route._render_metrics(_Request())
 
-    assert sampled == ["queue"]
+    assert sorted(sampled) == ["health", "queue"]
 
 
 @pytest.mark.asyncio
 async def test_the_scrape_waits_for_the_slower_sample_only_not_both_in_turn(monkeypatch: pytest.MonkeyPatch) -> None:
     """CodeRabbit on #1680: the queue read must not add its own wait to the scrape's budget, nor to the lock
-    the next scrape waits on. The two samples run at once, so the scrape waits for the slower one."""
+    the next scrape waits on. The samples run at once, so the scrape waits for the slower one."""
     import api.routers.admin.monitoring as route
 
     running: list[str] = []
@@ -167,7 +172,7 @@ async def test_the_scrape_waits_for_the_slower_sample_only_not_both_in_turn(monk
     async def _sample(name: str) -> None:
         running.append(name)
         await asyncio.sleep(0.05)
-        overlapped.append(len(running) == 2)
+        overlapped.append(len(running) == 3)
 
     async def _ingest(_request: Any) -> None:
         await _sample("ingest")
@@ -175,15 +180,19 @@ async def test_the_scrape_waits_for_the_slower_sample_only_not_both_in_turn(monk
     async def _queue(_request: Any) -> None:
         await _sample("queue")
 
+    async def _health(_request: Any) -> None:
+        await _sample("health")
+
+    monkeypatch.setattr(route, "_refresh_queue_lane_health", _health)
     monkeypatch.setattr(route, "_refresh_ingest_tasks", _ingest)
     monkeypatch.setattr(route, "_refresh_queue_lane_stats", _queue)
     monkeypatch.setattr(route, "get_metrics", lambda: "")
 
     await route._render_metrics(_Request())
 
-    # Both had started before either finished: no sample waited for the other one.
-    assert sorted(running) == ["ingest", "queue"]
-    assert overlapped == [True, True]
+    # All had started before any finished: no sample waited for another one.
+    assert sorted(running) == ["health", "ingest", "queue"]
+    assert overlapped == [True, True, True]
 
 
 def test_the_lanes_are_a_closed_set() -> None:

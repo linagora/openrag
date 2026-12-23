@@ -27,6 +27,11 @@ Everything below applies to both.
 | `openrag_ingest_tasks` | gauge | `state` | Indexing tasks in flight (`QUEUED`, `SERIALIZING`), sampled at scrape time. The same cluster-wide number on every replica: aggregate with `max`, not `sum`. |
 | `openrag_jobs_queued` | gauge | `lane` | Indexing jobs waiting in the queue, per lane, sampled at scrape time. Aggregate with `max`, not `sum`. |
 | `openrag_jobs_oldest_queued_seconds` | gauge | `lane` | Age, from its `available_at`, of the oldest job of a lane a worker could claim now; `0` when none. A replace released from a fence counts its fenced wait too. Aggregate with `max`. |
+| `openrag_jobs_expired_leases`, `openrag_job_heartbeat_lag_seconds` | gauge | `lane` | The queue's leases: expired ones not taken back yet, and the longest time since a running job's heartbeat. Aggregate with `max`. |
+| `openrag_jobs_waiting_dependency`, `openrag_jobs_oldest_waiting_dependency_seconds` | gauge | `lane` | Queued jobs waiting for a service that is down, and for how long. Aggregate with `max`. |
+| `openrag_jobs_committed_unfinished`, `openrag_jobs_oldest_committed_unfinished_seconds` | gauge | `lane` | Jobs whose file is indexed but that haven't completed, and since when. Aggregate with `max`. |
+| `openrag_jobs_superseded_total` | counter | — | Queued jobs cancelled by a newer replace of the same file. |
+| `openrag_jobs_reclaimed_total`, `openrag_jobs_poison_total` | counter | `lane` | Expired leases put back in the queue, and jobs failed after using up their attempts, by this process's sweeper. |
 | `openrag_inference_requests_total` | counter | `provider`, `operation`, `outcome` | Calls to inference endpoints made by the API process. |
 | `openrag_inference_duration_seconds` | histogram | `provider`, `operation` | Latency of those calls. |
 | `openrag_llm_tokens_total` | counter | `operation`, `kind` | Tokens reported by the LLM for those calls. |

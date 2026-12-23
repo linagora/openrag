@@ -1961,6 +1961,23 @@ async def test_queue_lane_stats_fill_every_lane_and_zero_the_empty_ones():
 
 
 @pytest.mark.asyncio
+async def test_queue_lane_health_fills_every_lane():
+    from core.models.catalog import QUEUE_LANES
+    from core.ports.job_repo import QueueLaneHealth
+
+    class _Repo(FakeJobRepo):
+        async def queue_lane_health(self):
+            return {"cpu": QueueLaneHealth(expired_leases=2)}
+
+    health = await JobService(FakeTSM(), job_repo=_Repo([])).get_queue_lane_health()
+
+    assert health == {lane: QueueLaneHealth(expired_leases=2 if lane == "cpu" else 0) for lane in QUEUE_LANES}
+    assert await JobService(FakeTSM(), job_repo=None).get_queue_lane_health() == dict.fromkeys(
+        QUEUE_LANES, QueueLaneHealth()
+    )
+
+
+@pytest.mark.asyncio
 async def test_queue_lane_stats_without_a_job_repo_are_every_lane_empty():
     from core.models.catalog import QUEUE_LANES
 

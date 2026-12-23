@@ -353,6 +353,27 @@ async def test_self_fencing_stops_every_run() -> None:
     assert all(run.task.cancelled() for run in runs)
 
 
+def _leases_lost() -> float:
+    from core.observability.queue_metrics import JOB_LEASE_LOST_TOTAL
+
+    return sum(s.value for m in JOB_LEASE_LOST_TOTAL.collect() for s in m.samples if s.name.endswith("_total"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("reason", "counted"), [("lost", 1), ("self_fenced", 1), ("shutdown", 0)])
+async def test_a_stopped_run_counts_one_lost_lease_unless_the_worker_shuts_down(reason: str, counted: int) -> None:
+    worker = _queue_worker()
+    run = _register(worker, _run_of())
+    run.task = asyncio.create_task(asyncio.Event().wait())
+    before = _leases_lost()
+
+    worker._stop_run(run, reason)
+    worker._stop_run(run, reason)  # already stopped
+    await asyncio.gather(run.task, return_exceptions=True)
+
+    assert _leases_lost() - before == counted
+
+
 @pytest.mark.asyncio
 async def test_a_dead_heartbeat_stops_every_run_and_the_worker() -> None:
     worker = _queue_worker()
