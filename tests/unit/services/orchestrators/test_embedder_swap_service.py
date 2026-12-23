@@ -109,7 +109,11 @@ class FakeVectorStore:
         self.on_searchable = lambda field: None
 
     async def query_chunks_by_filter(self, collection, filters, output_fields=None):
-        return [dict(row) for row in self.chunks.get(filters["file_id"], [])]
+        # Only the fields asked for, as Milvus answers: a field a caller needs and doesn't ask for is missing.
+        return [
+            {key: value for key, value in row.items() if output_fields is None or key in output_fields}
+            for row in self.chunks.get(filters["file_id"], [])
+        ]
 
     async def ensure_vector_field(self, field: str, dimension: int) -> bool:
         self.ensured[field] = dimension
@@ -895,3 +899,21 @@ async def test_an_older_versions_chunks_are_not_re_embedded(monkeypatch):
     assert parts["store"].written[TARGET_FIELD].keys() == {"3", "4"}
     # The file is still recorded as moved: the older chunks stay hidden whatever their vectors.
     assert parts["documents"].recorded.keys() == {"a", "b"}
+
+
+async def test_a_file_with_only_another_versions_chunks_is_not_recorded_as_moved(monkeypatch):
+    """Recorded, it would have no vector in the new field and a later swap would skip it for good."""
+    committed, older = datetime(2026, 12, 2, tzinfo=UTC), datetime(2026, 12, 1, tzinfo=UTC)
+    stale = {"_id": 1, "text": "older", "_openrag_indexing_task_id": "t", "indexed_at": older.isoformat()}
+    # File b has no chunks at all: there is nothing to embed, so it is recorded.
+    service, parts = _make(chunks={"a": [stale], "b": []}, monkeypatch=monkeypatch)
+    parts["documents"].indexed = {("p1", "a"): committed, ("p1", "b"): committed}
+
+    await service.start("p1", "bge-m3")
+    await _finish(service)
+
+    assert parts["documents"].recorded.keys() == {"b"}
+    assert parts["embedder"].calls == []
+    # The rest of the partition still moves, and the progress shows a file was left out.
+    swap = parts["repo"].swap
+    assert (swap["status"], swap["files_done"], swap["files_total"]) == ("completed", 1, 2)

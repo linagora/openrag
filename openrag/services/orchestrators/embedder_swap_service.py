@@ -294,8 +294,10 @@ class EmbedderSwapService:
         over_window = swap.get("chunks_over_window") or 0
         await self._progress(partition, run_id, files_total=done + len(files), files_done=done)
         for file in files:
-            over_window += await self._reembed_file(partition, file["file_id"], target, embedder, field, window)
-            done += 1
+            file_over_window = await self._reembed_file(partition, file["file_id"], target, embedder, field, window)
+            if file_over_window is not None:
+                over_window += file_over_window
+                done += 1
             # Doubles as the cancellation check: the update only applies to a
             # swap that is still running, and still this run.
             await self._progress(partition, run_id, files_done=done, chunks_over_window=over_window)
@@ -316,16 +318,28 @@ class EmbedderSwapService:
 
     async def _reembed_file(
         self, partition: str, file_id: str, target: str, embedder: Embedder, field: str, window: int | None
-    ) -> int:
-        """Re-embed one file's chunks into *field*; return how many exceed *window*."""
-        rows = await self._vector_store.query_chunks_by_filter(
+    ) -> int | None:
+        """Re-embed one file's chunks into *field*; return how many exceed *window*.
+
+        ``None`` for a file left as it was: it has chunks, none of the version the catalog holds.
+        """
+        stored = await self._vector_store.query_chunks_by_filter(
             self._collection,
             {"partition": partition, "file_id": file_id},
             output_fields=["_id", "text", "token_count", *STAMP_FIELDS],
         )
         # An older version's chunks, left by a replacement whose cleanup hasn't run, are hidden from
         # search whatever their vectors: embedding them would only cost the endpoint.
-        rows = await drop_stale_rows(self._document_repo, rows, partition=partition, file_id=file_id)
+        rows = await drop_stale_rows(self._document_repo, stored, partition=partition, file_id=file_id)
+        if stored and not rows:
+            # The catalog and the store disagree on this file, and search already hides it. Recorded as
+            # moved, it would have no vector in the new field and no later run would look at it again.
+            # Failing the swap instead would block the partition on one file nothing can embed.
+            logger.bind(partition=partition, file_id=file_id, target_embedder=target).warning(
+                "Not re-embedding a file: none of its chunks belong to the version in the catalog. It stays "
+                "recorded with its previous embedder; index it again"
+            )
+            return None
         over_window = _count_over_window(rows, window)
         if over_window:
             logger.bind(partition=partition, file_id=file_id, target_embedder=target, embedder_window=window).warning(
