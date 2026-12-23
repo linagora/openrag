@@ -37,13 +37,13 @@ To upgrade a running release to 2.3.0, follow [Upgrading OpenRAG — 2.2.x to 2.
    helm upgrade\
       --install openrag oci://ghcr.io/linagora/openrag-stack\
       -f ./values.yaml\
-      --version 0.7.17
+      --version 0.7.18
    ```
 
    - `openrag` is the Helm release name.
    - `oci://ghcr.io/linagora/openrag-stack` is the remote chart location.
    - `-f ./values.yaml` specifies your custom configuration.
-   - `--version 0.7.17` deploys the chart published with OpenRAG 2.3.7. To deploy another release, use the chart version published with it.
+   - `--version 0.7.18` deploys the chart published with OpenRAG 2.3.8. To deploy another release, use the chart version published with it.
 
 ---
 
@@ -400,7 +400,10 @@ deleted and created again, with its content copied first.
 ## Notes
 
 For the default direct-API deployment, startup and liveness probes use
-`/health_check`, while the readiness probe uses `/ready`. When
+`/health_check`, while the readiness probe uses `/ready`. With
+`INDEXING_BACKEND=queue`, `/ready` checks that the `jobs` table can be read
+(`checks.queue`) instead of Ray (`checks.ray`), and `GET /actors/` answers an
+empty list with `"backend": "queue"`. When
 `ENABLE_RAY_SERVE=true`, the chart automatically uses exec probes against the
 Ray head because the Ray Serve HTTP proxy does not run on the API pod, on the
 same paths. Ray

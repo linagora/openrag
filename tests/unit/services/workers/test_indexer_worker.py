@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -1413,6 +1414,67 @@ async def test_process_file_success_sends_callback_with_status_and_metadata(
     callback_mock.assert_awaited_once_with(
         "https://cozy.example.com/callback", "p", "f1", "success", metadata, callback_token=None
     )
+
+
+@pytest.mark.asyncio
+async def test_a_replace_stores_the_metadata_indexed_and_echoes_the_callers_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "doc.txt"
+    path.write_bytes(b"content")
+    processed = ProcessedDocument(document_id="d1", text_blocks=[TextBlock(text="content")])
+    chunks = [Chunk(id="c1", text="content", partition="p")]
+    repo = FakeDocumentRepo()
+    worker = IndexerWorker(
+        pipeline=_make_pipeline(processed, chunks), task_state=RayTaskState(_fake_tsm()), document_repo=repo
+    )
+    callback_mock = AsyncMock()
+    monkeypatch.setattr("services.workers.indexer_actor.send_indexing_callback", callback_mock)
+    sent = {"file_id": "f1", "author": "alice"}
+
+    await worker.process_file(
+        task_id="t-cb-replace",
+        path=str(path),
+        metadata={**sent, "doc_rev": "3-abc"},
+        partition="p",
+        replace=True,
+        callback_url="https://cozy.example.com/callback",
+        callback_metadata=sent,
+    )
+
+    assert repo.update_calls[0]["file_metadata"]["doc_rev"] == "3-abc"
+    callback_mock.assert_awaited_once_with(
+        "https://cozy.example.com/callback", "p", "f1", "success", sent, callback_token=None
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_failed_replace_echoes_the_callers_own_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "empty.txt"
+    path.write_bytes(b"")
+    worker = IndexerWorker(
+        pipeline=_make_pipeline(ProcessedDocument(document_id="d1", text_blocks=[]), []),
+        task_state=RayTaskState(_fake_tsm()),
+        document_repo=FakeDocumentRepo(),
+    )
+    callback_mock = AsyncMock()
+    monkeypatch.setattr("services.workers.indexer_actor.send_indexing_callback", callback_mock)
+    sent = {"file_id": "f1"}
+
+    with pytest.raises(NoIndexableContentError):
+        await worker.process_file(
+            task_id="t-cb-replace-failed",
+            path=str(path),
+            metadata={**sent, "doc_rev": "3-abc"},
+            partition="p",
+            replace=True,
+            callback_url="https://cozy.example.com/callback",
+            callback_metadata=sent,
+        )
+
+    assert callback_mock.await_args.args[3:] == ("error", sent)
 
 
 @pytest.mark.asyncio
@@ -2887,9 +2949,15 @@ QUEUE_OWNER = "host-1-abc"
 class _QueueJobs:
     def __init__(self, *, cancel_requested: bool = False, settled: str = "settled", failed: str = "failed") -> None:
         self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.vector_writes: list[dict[str, Any]] = []
         self._cancel_requested = cancel_requested
         self._settled = settled
         self._failed = failed
+
+    @asynccontextmanager
+    async def vector_write_guard(self, **kwargs: Any):
+        self.vector_writes.append(kwargs)
+        yield
 
     async def heartbeat_jobs(self, **kwargs: Any) -> dict[str, bool]:
         self.calls.append(("heartbeat_jobs", kwargs))
@@ -2954,6 +3022,8 @@ async def test_a_queue_attempt_tags_its_chunks_and_commits_and_settles_under_its
     assert chunks[0].metadata[INDEXING_ATTEMPT_METADATA_KEY] == 2
     [commit] = docs.add_calls
     assert (commit["queue_attempt"], commit["queue_owner"]) == (2, QUEUE_OWNER)
+    [write] = jobs.vector_writes
+    assert (write["job_id"], write["attempt"], write["owner"]) == ("job-1", 2, QUEUE_OWNER)
     assert commit["quota_reservation_id"] == "job-1"
     assert [name for name, _ in jobs.calls] == ["heartbeat_jobs", "settle_job"]
     assert jobs.calls[1][1] == {

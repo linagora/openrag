@@ -178,6 +178,58 @@ async def test_a_file_is_free_again_once_the_worker_releases_it(store):
     await _upload(again, replace=True)
 
 
+async def test_a_replace_whose_file_is_deleted_and_recreated_after_its_read_writes_nothing(store, monkeypatch):
+    """The delete takes the replace's fence: the deleted row's metadata can't reach the new file."""
+    await store.document_repo.add_file_to_partition(
+        file_id=FILE_ID,
+        partition=PARTITION,
+        file_metadata={"file_id": FILE_ID, "title": "Annual report", "relationship_id": "thread-7"},
+        relationship_id="thread-7",
+    )
+    replacing, replace_pool = _dispatcher(store)
+    recreating, recreate_pool = _dispatcher(store)
+    read = store.document_repo.get_file_metadata
+
+    async def read_then_delete_and_recreate(file_id: str, partition: str) -> dict | None:
+        stored = await read(file_id, partition)
+        await replacing.delete_file(file_id, partition)
+        await recreating.dispatch_indexing(
+            path="/data/doc.txt",
+            metadata={"file_id": FILE_ID, "filename": "doc.txt"},
+            partition=PARTITION,
+            user=None,
+            workspace_ids=None,
+            replace=False,
+        )
+        holder = recreate_pool.submit.remote.call_args.kwargs["fence_holder_id"]
+        assert await store.document_repo.add_file_to_partition(
+            file_id=FILE_ID, partition=PARTITION, file_metadata={"file_id": FILE_ID}, fence_holder_id=holder
+        )
+        await store.file_fence_repo.release(partition=PARTITION, file_id=FILE_ID, holder_id=holder)
+        return stored
+
+    monkeypatch.setattr(store.document_repo, "get_file_metadata", read_then_delete_and_recreate)
+    await _upload(replacing, replace=True)
+    submitted = replace_pool.submit.remote.call_args.kwargs
+
+    assert submitted["metadata"]["relationship_id"] == "thread-7"
+    with pytest.raises(FileFenceLostError):
+        await store.document_repo.update_file_in_partition(
+            file_id=FILE_ID,
+            partition=PARTITION,
+            file_metadata=submitted["metadata"],
+            relationship_id=submitted["metadata"]["relationship_id"],
+            fence_holder_id=submitted["fence_holder_id"],
+        )
+    row = await store.pool.fetchrow(
+        "SELECT relationship_id, file_metadata FROM files WHERE partition_name = $1 AND file_id = $2",
+        PARTITION,
+        FILE_ID,
+    )
+    assert row["relationship_id"] is None
+    assert "relationship_id" not in (row["file_metadata"] or {})
+
+
 # ── PR 3: metadata update, copy, workspace delete ────────────────────
 
 

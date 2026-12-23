@@ -411,9 +411,12 @@ async def delete_file(
 - `metadata`: Optional metadata as JSON string
 
 **Behavior:**
-- Deletes the existing file
-- Uploads and indexes the new file
-- Preserves the file_id
+- Uploads and indexes the new file under the same file_id
+- Keeps the previous version until the new one is written to the catalog:
+  a replace that fails before that keeps it
+- Keeps the previous version's metadata; keys sent in `metadata` replace it.
+  The file name, size and content hash come from the new file, and `mimetype`,
+  `language` and `source_url` only if sent. The callback echoes only the metadata sent
 
 **Metadata Format:**
 JSON string containing file metadata. Example:

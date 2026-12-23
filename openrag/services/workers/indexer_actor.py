@@ -201,6 +201,7 @@ class IndexerWorker:
         embedder_name: str | None = None,
         callback_url: str | None = None,
         callback_token: str | None = None,
+        callback_metadata: dict[str, Any] | None = None,
         require_existing_partition: bool = False,
         resolved_prompts: dict[str, str] | None = None,
         on_failure_report: Callable[[], None] | None = None,
@@ -219,7 +220,8 @@ class IndexerWorker:
 
         When *callback_url* is provided, a best-effort ``POST`` notification is
         sent to it once the task reaches a terminal state; never affects the
-        indexing outcome.
+        indexing outcome. It echoes *callback_metadata* when given, *metadata*
+        otherwise.
 
         *on_failure_report* is called once the failed run is cleaned up, right
         before its failure is reported.
@@ -264,6 +266,8 @@ class IndexerWorker:
                     "A queue attempt needs a positive attempt, a lease owner and its job id as fence holder"
                 )
         file_id = metadata.get("file_id", "")
+        if callback_metadata is None:
+            callback_metadata = metadata
         task = TaskRef(
             task_id=task_id,
             partition=partition,
@@ -330,6 +334,7 @@ class IndexerWorker:
             }
             if attempt is not None:
                 row["attempt"] = attempt
+                row["vector_write_guard"] = lambda: self._task_state.vector_write_guard(task)
             # DB-resolved enrichment prompts (contextualizer/topic-tagger/caption)
             # for this partition; each stage prefers its row value over the
             # process-wide disk default. Absent keys leave the disk fallback.
@@ -498,7 +503,7 @@ class IndexerWorker:
                     partition,
                     file_id,
                     "error",
-                    metadata,
+                    callback_metadata,
                     callback_token=callback_token,
                     failure=failure,
                 )
@@ -509,7 +514,7 @@ class IndexerWorker:
             # a failed run.
             log.info("File indexed successfully.")
             await send_indexing_callback(
-                callback_url, partition, file_id, "success", metadata, callback_token=callback_token
+                callback_url, partition, file_id, "success", callback_metadata, callback_token=callback_token
             )
             return {
                 "stored_count": row.get("stored_count", 0),

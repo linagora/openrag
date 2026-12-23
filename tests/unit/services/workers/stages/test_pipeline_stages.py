@@ -504,6 +504,30 @@ async def test_caption_stage_keeps_other_captions_when_one_image_fails():
 
 
 @pytest.mark.asyncio
+async def test_caption_stage_keeps_the_parsers_caption_degradation_beside_its_own():
+    """Images the parser dropped (#1533) stay in the reason when captioning fails too."""
+
+    class OneFailingVLM(VLM):
+        async def caption_image(self, image_bytes: bytes, prompt: str | None = None) -> str:
+            if image_bytes == b"fail":
+                raise RuntimeError("caption failed")
+            return "caption"
+
+        async def caption_images_batch(self, images: list[bytes], prompt: str | None = None) -> list[str]:
+            return [await self.caption_image(image, prompt=prompt) for image in images]
+
+    images = [ImageBlock(image_bytes=b"ok", page_number=1), ImageBlock(image_bytes=b"fail", page_number=1)]
+    row = {
+        "processed_document": ProcessedDocument(document_id="doc-1", images=images),
+        "degraded_stages": {"caption": "2 image(s) not captioned"},
+    }
+
+    await caption_stage(row, OneFailingVLM())
+
+    assert row["degraded_stages"]["caption"].startswith("2 image(s) not captioned; 1/2 image(s) failed captioning")
+
+
+@pytest.mark.asyncio
 async def test_caption_stage_encodes_deferred_images_off_the_event_loop(monkeypatch):
     """Encoding a figure-heavy PDF must not starve other coroutines (worker
     lease renewals) running on the same loop."""
@@ -799,6 +823,68 @@ async def test_store_stage_stamps_a_queue_attempt_next_to_the_task_id():
 
     assert chunks[0].metadata["_openrag_indexing_task_id"] == "job-1"
     assert chunks[0].metadata["_openrag_indexing_attempt"] == 3
+
+
+class _EventStore(FakeVectorStore):
+    """Records the order of the guard's entry and exit around the store's upsert."""
+
+    def __init__(self, events: list[str]) -> None:
+        super().__init__(count=1)
+        self.events = events
+
+    async def upsert(self, chunks, collection="default", **kwargs) -> int:
+        self.events.append("upsert")
+        return await super().upsert(chunks, collection, **kwargs)
+
+
+def _guard_recording(events: list[str], *, refuse: Exception | None = None):
+    @asynccontextmanager
+    async def guard():
+        events.append("enter")
+        if refuse is not None:
+            raise refuse
+        try:
+            yield
+        finally:
+            events.append("exit")
+
+    return guard
+
+
+@pytest.mark.asyncio
+async def test_store_stage_upserts_only_while_it_holds_the_vector_write_guard():
+    events: list[str] = []
+    row = {"chunks": [Chunk(id="c1", text="alpha", embedding=[1.0])], "vector_write_guard": _guard_recording(events)}
+
+    await store_stage(row, _EventStore(events))
+
+    assert events == ["enter", "upsert", "exit"]
+    assert row["stage"] == "stored"
+
+
+@pytest.mark.asyncio
+async def test_store_stage_does_not_upsert_when_the_guard_refuses_the_attempt():
+    events: list[str] = []
+    refusal = RuntimeError("attempt no longer live")
+    row = {
+        "chunks": [Chunk(id="c1", text="alpha", embedding=[1.0])],
+        "vector_write_guard": _guard_recording(events, refuse=refusal),
+    }
+
+    with pytest.raises(RuntimeError, match="no longer live"):
+        await store_stage(row, _EventStore(events))
+
+    assert events == ["enter"]
+
+
+@pytest.mark.asyncio
+async def test_store_stage_takes_no_guard_for_a_write_of_no_chunks():
+    events: list[str] = []
+    row = {"chunks": [], "vector_write_guard": _guard_recording(events)}
+
+    await store_stage(row, _EventStore(events))
+
+    assert "enter" not in events
 
 
 @pytest.mark.asyncio
