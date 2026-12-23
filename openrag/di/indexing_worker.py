@@ -21,12 +21,14 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, NoReturn, get_args
 
 from core.config import load_config
+from core.config.indexing_backend import local_whisper_formats
 from core.models.catalog import QueueLane
 from core.ports.job_repo import JobRepository
 from core.utils.exceptions import ConfigError
 from core.utils.logging import get_logger
 from di.container import ServiceContainer
 from di.indexing_runtime import create_indexing_runtime
+from services.inference.runtime import use_concurrency_limiter
 from services.persistence.queue_callback import queue_callback_cipher
 from services.storage.milvus_store import MilvusVectorStore
 from services.workers.indexing_worker import MAX_VECTOR_WRITE_WAIT_SECONDS, QueueWorker
@@ -81,7 +83,17 @@ def worker_settings(settings: Settings) -> Settings:
     Started together (``--profile queue up``), both would run ``alembic upgrade
     head`` at once on an upgrade. Until the API has migrated, a worker's claims
     and sweeps fail, are logged and are tried again.
+
+    A pool too small for the vector write guard is refused here, before the
+    worker claims anything: each write would raise, and fail its job for good.
     """
+    from services.persistence.job_repo import MIN_VECTOR_WRITE_POOL_SIZE
+
+    if settings.rdb.pool_max_size < MIN_VECTOR_WRITE_POOL_SIZE:
+        raise ConfigError(
+            f"A queue worker needs POSTGRES_POOL_MAX_SIZE of at least {MIN_VECTOR_WRITE_POOL_SIZE}: "
+            "each vector write holds a connection, and claims and reports need another."
+        )
     return settings.model_copy(update={"rdb": settings.rdb.model_copy(update={"run_migrations": False})})
 
 
@@ -89,6 +101,12 @@ def check_settings(settings: Settings) -> None:
     """What a queue worker refuses to start without."""
     if settings.loader.file_fences != "postgres":
         raise ConfigError("A queue worker needs FILE_FENCES=postgres: a queue job holds its file's fence.")
+    if local_whisper := local_whisper_formats(settings):
+        raise ConfigError(
+            f"A queue worker can't use LocalWhisperLoader, the loader of {', '.join(local_whisper)} (AUDIOLOADER, or "
+            "loader.file_loaders in the config file): it transcribes on Ray, which a worker never has. "
+            "Set AUDIOLOADER=OpenAIAudioLoader on the worker, with a speech-to-text endpoint."
+        )
     # The worker sends the callbacks of the jobs it settles, and its sweeper
     # those of the jobs it poisons: both decrypt the client's token.
     queue_callback_cipher()
@@ -130,6 +148,9 @@ async def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
     settings = worker_settings(load_config())
     check_settings(settings)
+    # Before the container: every service it builds that takes inference
+    # permits (the parser dispatcher, the chat summarizer) then finds the limiter.
+    use_concurrency_limiter(settings)
     # The queue owns backoff. Waiting for SDK retries here would hold a worker slot.
     container = ServiceContainer(settings, vector_store=MilvusVectorStore(settings.vectordb, retry_on_rate_limit=False))
     failure: BaseException | None = None

@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 
 import pytest
@@ -95,6 +95,12 @@ async def test_search_forwards_request_local_trace_to_inner_searcher():
 
 async def test_search_marks_catalog_orphans_in_recorded_stages_without_changing_live_hits():
     live_chunk = Chunk(id="live", document_id="live-file", partition="a", text="live")
+    from core.observability.monitoring import ORPHAN_CHUNKS_DROPPED, STALE_CHUNKS_DROPPED
+
+    before_orphan = ORPHAN_CHUNKS_DROPPED._value.get()
+    before_stale = STALE_CHUNKS_DROPPED._value.get()
+    stale_chunk = Chunk(id="stale", document_id="live-file", partition="a", text="old")
+    stale_chunk._generation = datetime(2000, 1, 1, tzinfo=UTC)
     orphan_chunk = Chunk(id="orphan", document_id="deleted-file", partition="a", text="orphan")
     inner = AsyncMock()
 
@@ -103,9 +109,9 @@ async def test_search_marks_catalog_orphans_in_recorded_stages_without_changing_
         trace.record_stage(
             "dense_before_threshold",
             status="complete",
-            candidates=trace.project_chunks("dense_before_threshold", [live_chunk, orphan_chunk]),
+            candidates=trace.project_chunks("dense_before_threshold", [live_chunk, orphan_chunk, stale_chunk]),
         )
-        return [live_chunk, orphan_chunk]
+        return [live_chunk, orphan_chunk, stale_chunk]
 
     inner.search.side_effect = _search
     repo = AsyncMock()
@@ -118,6 +124,9 @@ async def test_search_marks_catalog_orphans_in_recorded_stages_without_changing_
     assert result == [live_chunk]
     assert result[0] is live_chunk
     candidates = {candidate.id: candidate for candidate in trace.stages["dense_before_threshold"].candidates}
+    assert candidates["stale"].removal_reason.code == "stale_generation"
+    assert ORPHAN_CHUNKS_DROPPED._value.get() == before_orphan + 1
+    assert STALE_CHUNKS_DROPPED._value.get() == before_stale + 1
     assert candidates["orphan"].removal_reason.code == "catalog_filter"
     assert candidates["live"].removal_reason is None
 
@@ -147,6 +156,7 @@ def orphan_logs(monkeypatch):
     now = [100.0]
     monkeypatch.setattr(catalog_searcher, "monotonic", lambda: now[0], raising=False)
     monkeypatch.setattr(catalog_searcher, "_next_orphan_warning_at", 0.0, raising=False)
+    monkeypatch.setattr(catalog_searcher, "_next_stale_warning_at", 0.0, raising=False)
     sink = logger.add(
         lambda message: records.append(message.record), filter=lambda r: r["name"] == catalog_searcher.__name__
     )
@@ -180,6 +190,34 @@ async def test_orphan_warning_deduplicates_keys_and_bounds_payload(orphan_logs):
     assert "private content" not in str(record)
 
 
+async def test_a_stale_version_logs_its_own_bounded_warning_apart_from_the_orphan_one(orphan_logs):
+    """The stale counter feeds an alert: without a line saying which files, nobody knows to reconcile (#1656 review)."""
+    records, now = orphan_logs
+    stale = Chunk(id="stale", partition="p" * 1000, document_id="f" * 1000, text="private content")
+    stale._generation = datetime(2000, 1, 1, tzinfo=UTC)
+    orphan = Chunk(id="orphan", partition="a", document_id="gone", text="orphan")
+    inner = AsyncMock()
+    inner.search.return_value = [stale, orphan]
+    repo = AsyncMock()
+    repo.get_indexed_documents.return_value = {("p" * 1000, "f" * 1000): datetime(2026, 1, 1, tzinfo=UTC)}
+    searcher = CatalogSearcher(inner, repo)
+
+    assert await searcher.search("q", ["p"], 5) == []
+    by_message = {record["message"].split(";")[0]: record["extra"] for record in records}
+    stale_extra = by_message["Dropped chunks of a different version of a file"]
+    assert (stale_extra["dropped_chunks"], stale_extra["dropped_files"]) == (1, 1)
+    [key] = stale_extra["stale_files_sample"]
+    assert len(key["partition"]) <= 128 and len(key["file_id"]) <= 128
+    assert "private content" not in str(records)
+    assert len(records) == 2, "the orphan warning is not spent by the stale one, nor the other way round"
+
+    assert await searcher.search("q", ["p"], 5) == []
+    assert len(records) == 2, "each kind is limited to once per minute"
+    now[0] += 61
+    assert await searcher.search("q", ["p"], 5) == []
+    assert len(records) == 4
+
+
 async def test_log_throttle_is_shared_without_suppressing_checks_or_metric(orphan_logs):
     records, now = orphan_logs
     inner = AsyncMock()
@@ -211,3 +249,80 @@ async def test_unknown_search_argument_is_rejected_before_delegating():
     with pytest.raises(TypeError):
         await CatalogSearcher(inner, AsyncMock()).search("q", ["a"], 5, misspelled_filter={})
     inner.search.assert_not_awaited()
+
+
+async def test_only_task_marked_chunks_must_match_the_catalog_generation():
+    from services.storage.vector_store_searcher import _dict_to_chunk
+
+    repo = AsyncMock()
+    repo.get_indexed_documents.return_value = {("a", "f"): datetime(2026, 1, 1, tzinfo=UTC)}
+    searcher = CatalogSearcher(AsyncMock(), repo)
+    row = {"file_id": "f", "partition": "a", "text": "chunk", "indexed_at": "2025-01-01T00:00:00Z"}
+    legacy = _dict_to_chunk(row)
+    stale = _dict_to_chunk({**row, "$meta": {"_openrag_indexing_task_id": "old"}})
+    live = _dict_to_chunk({**row, "indexed_at": "2026-01-01T01:00:00+01:00", "_openrag_indexing_task_id": "new"})
+    # A stamp without a time zone can't be compared: the chunk is kept, as without a marker.
+    naive = _dict_to_chunk({**row, "indexed_at": "2025-01-01T00:00:00", "_openrag_indexing_task_id": "old"})
+    malformed = _dict_to_chunk({**row, "indexed_at": "bad date", "_openrag_indexing_task_id": "old"})
+    dynamic = _dict_to_chunk(
+        {
+            "file_id": "f",
+            "partition": "a",
+            "$meta": {"_openrag_indexing_task_id": "old", "indexed_at": row["indexed_at"]},
+        }
+    )
+    assert await searcher._filter([stale, dynamic, malformed]) == [malformed]
+    assert await searcher._filter([legacy, stale, live, naive]) == [legacy, live, naive]
+    assert "_generation" not in live.model_dump()
+    assert "_openrag_indexing_task_id" not in live.metadata
+
+
+@pytest.mark.parametrize(
+    "stamp",
+    [
+        datetime(2026, 12, 1, 10, 52, 56, 123456, tzinfo=UTC),
+        # isoformat() leaves the fraction out when it is zero.
+        datetime(2026, 12, 1, 10, 52, 56, tzinfo=UTC),
+        # The catalog hands back UTC whatever offset the run wrote.
+        datetime(2026, 12, 1, 12, 52, 56, 987654, tzinfo=timezone(timedelta(hours=2))),
+    ],
+)
+@pytest.mark.parametrize("in_dynamic_field", [False, True])
+async def test_a_stamp_written_to_milvus_reads_back_as_the_catalog_instant(stamp, in_dynamic_field):
+    """Visibility rests on the stamp a run writes to Milvus equalling, once read back, the one the catalog holds.
+
+    A drift in format or precision between the two would hide every chunk of a file from search,
+    so the round trip is pinned here: the entity as the store builds it, the row as a read returns
+    it (declared field or ``$meta``), and the catalog's value as asyncpg returns it (UTC).
+    """
+    from core.models.catalog import INDEXING_TASK_ID_METADATA_KEY
+    from services.storage.milvus_store import MilvusVectorStore
+    from services.storage.vector_store_searcher import _dict_to_chunk
+
+    chunk = Chunk(
+        document_id="f",
+        partition="a",
+        text="t",
+        embedding=[0.1],
+        metadata={INDEXING_TASK_ID_METADATA_KEY: "task"},
+    )
+    row = MilvusVectorStore._chunk_to_entity(chunk, indexed_at=stamp.isoformat(), order={}, vector_field="vector")
+    if in_dynamic_field:
+        row = {
+            "file_id": row["file_id"],
+            "partition": row["partition"],
+            "text": row["text"],
+            "$meta": {INDEXING_TASK_ID_METADATA_KEY: "task", "indexed_at": row["indexed_at"]},
+        }
+    catalog_stamp = stamp.astimezone(UTC)
+
+    repo = AsyncMock()
+    searcher = CatalogSearcher(AsyncMock(), repo)
+    repo.get_indexed_documents.return_value = {("a", "f"): catalog_stamp}
+    read_back = _dict_to_chunk(row)
+    assert read_back._generation == catalog_stamp
+    assert await searcher._filter([read_back]) == [read_back]
+
+    # The same read must fail against a catalog one microsecond away: the comparison is exact.
+    repo.get_indexed_documents.return_value = {("a", "f"): catalog_stamp + timedelta(microseconds=1)}
+    assert await searcher._filter([read_back]) == []

@@ -46,6 +46,25 @@ def test_a_zero_grace_is_an_immediate_drain_cutoff() -> None:
     assert indexing_worker.parse_args(["--lane", "cpu", "--shutdown-grace", "0"]).shutdown_grace == 0.0
 
 
+@pytest.mark.parametrize(("pool_max_size", "refused"), [(1, True), (2, False), (20, False)])
+def test_the_worker_refuses_a_pool_too_small_for_its_vector_writes(pool_max_size, refused) -> None:
+    """CodeRabbit on #1667: each vector write holds a connection. With one, every write would raise and fail its job
+    for good, after the worker had started and claimed it."""
+    from core.config.infrastructure import RDBConfig, VectorDBConfig
+    from core.config.root import Settings
+
+    settings = Settings(
+        rdb=RDBConfig(password="x", pool_min_size=1, pool_max_size=pool_max_size),
+        vectordb=VectorDBConfig(collection_name="c"),
+    )
+
+    if refused:
+        with pytest.raises(ConfigError, match="POSTGRES_POOL_MAX_SIZE of at least 2"):
+            indexing_worker.worker_settings(settings)
+    else:
+        assert indexing_worker.worker_settings(settings).rdb.pool_max_size == pool_max_size
+
+
 def test_the_worker_leaves_the_migrations_to_the_api() -> None:
     """Started with the API, both would run alembic upgrade head at once."""
     from core.config.infrastructure import RDBConfig, VectorDBConfig
@@ -60,8 +79,10 @@ def test_the_worker_leaves_the_migrations_to_the_api() -> None:
     assert create_catalog_store(worker)._run_migrations is False
 
 
-def _settings(file_fences: str = "postgres") -> SimpleNamespace:
-    return SimpleNamespace(loader=SimpleNamespace(file_fences=file_fences))
+def _settings(file_fences: str = "postgres", audio: str = "OpenAIAudioLoader") -> SimpleNamespace:
+    loaders = {"pdf": "MarkerLoader", "mp3": audio, "wav": audio}
+    file_loaders = SimpleNamespace(model_dump=lambda: dict(loaders))
+    return SimpleNamespace(loader=SimpleNamespace(file_fences=file_fences, file_loaders=file_loaders))
 
 
 def test_it_refuses_to_start_without_postgres_fences(monkeypatch) -> None:
@@ -82,6 +103,34 @@ def test_it_starts_with_both(monkeypatch) -> None:
     monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
 
     indexing_worker.check_settings(_settings())
+
+
+def test_it_refuses_the_local_whisper_loader(monkeypatch) -> None:
+    """It transcribes in a Ray actor, which a queue worker doesn't have."""
+    monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
+
+    with pytest.raises(ConfigError, match="AUDIOLOADER=OpenAIAudioLoader") as refused:
+        indexing_worker.check_settings(_settings(audio="LocalWhisperLoader"))
+
+    # The worker doesn't read the switch: neither value of it would let it start.
+    assert "INDEXING_BACKEND" not in refused.value.message
+
+
+@pytest.mark.asyncio
+async def test_main_checks_the_settings_before_it_builds_anything(monkeypatch) -> None:
+    from core.config.root import Settings
+
+    settings = Settings()
+    assert settings.loader.file_fences != "postgres"
+    container = MagicMock()
+    monkeypatch.setattr(indexing_worker, "load_config", lambda: settings)
+    monkeypatch.setattr(indexing_worker, "MilvusVectorStore", MagicMock())
+    monkeypatch.setattr(indexing_worker, "ServiceContainer", container)
+
+    with pytest.raises(ConfigError, match="FILE_FENCES=postgres"):
+        await indexing_worker.main(["--lane", "cpu"])
+
+    container.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -327,6 +376,34 @@ async def test_worker_drain_uses_the_configured_vector_write_timeout(monkeypatch
     await indexing_worker.main(["--lane", "cpu"])
 
     assert worker.call_args.kwargs["vector_write_timeout"] == 73
+
+
+@pytest.mark.asyncio
+async def test_the_worker_installs_the_concurrency_limiter_before_it_builds_the_container(monkeypatch):
+    """The services the container builds (the parser dispatcher, the summarizer) find the limiter."""
+    from core.config.root import Settings
+    from services.inference import runtime
+
+    monkeypatch.setattr(indexing_worker, "load_config", lambda: Settings())
+    monkeypatch.setattr(indexing_worker, "check_settings", lambda _: None)
+    monkeypatch.setattr(indexing_worker, "MilvusVectorStore", MagicMock())
+    container = MagicMock(initialize_indexing_worker=AsyncMock(), shutdown=AsyncMock())
+    seen: list[object] = []
+
+    def build_container(*args, **kwargs):
+        seen.append(runtime.concurrency_limiter())
+        return container
+
+    monkeypatch.setattr(indexing_worker, "ServiceContainer", build_container)
+    monkeypatch.setattr(indexing_worker, "create_indexing_runtime", MagicMock())
+    worker = MagicMock()
+    worker.return_value.run = AsyncMock()
+    monkeypatch.setattr(indexing_worker, "QueueWorker", worker)
+    monkeypatch.setattr(asyncio.get_running_loop(), "add_signal_handler", MagicMock())
+
+    await indexing_worker.main(["--lane", "cpu"])
+
+    assert len(seen) == 1 and seen[0] is not None
 
 
 def test_the_vector_write_wait_is_capped_for_the_stop_budget():

@@ -9,15 +9,19 @@ const systemConfig = vi.hoisted(() => ({
   runtimeConfigPresent: true,
   metricsLoading: false,
   refetchOnMount: undefined as unknown,
+  backend: undefined as "ray" | "queue" | undefined,
+  actorsPending: false,
 }));
 
 vi.mock("@tanstack/react-query", () => ({
   useQuery: ({
     queryKey,
     refetchOnMount,
+    enabled = true,
   }: {
     queryKey: unknown[];
     refetchOnMount?: unknown;
+    enabled?: boolean;
   }) => {
     const key = queryKey[0];
     if (key === "system-config") {
@@ -45,7 +49,8 @@ vi.mock("@tanstack/react-query", () => ({
     }
     if (key === "system-actors") {
       return {
-        data: { actors: [] },
+        // A disabled query has no answer: the page must ask for the backend itself.
+        data: systemConfig.actorsPending || !enabled ? undefined : { actors: [], backend: systemConfig.backend },
         isLoading: false,
       };
     }
@@ -75,6 +80,39 @@ describe("SystemPage Grafana action", () => {
     systemConfig.metricsLoading = false;
     systemConfig.refetchOnMount = undefined;
     systemConfig.runtimeConfigPresent = true;
+    systemConfig.backend = undefined;
+    systemConfig.actorsPending = false;
+  });
+
+  it.each([["ray" as const], [undefined]])("shows the Actors tab with backend %s", (backend) => {
+    systemConfig.backend = backend;
+
+    render(<SystemPage />);
+
+    expect(screen.getByRole("tab", { name: "Actors" })).not.toBeNull();
+  });
+
+  it("hides the Actors tab with the queue backend, which runs no Ray actors", () => {
+    systemConfig.backend = "queue";
+
+    render(<SystemPage />);
+
+    expect(screen.queryByRole("tab", { name: "Actors" })).toBeNull();
+    expect(screen.getByText("Status, metrics and configuration")).not.toBeNull();
+  });
+
+  it("shows Status when the open Actors tab turns out to have no actors", async () => {
+    systemConfig.actorsPending = true;
+    const { rerender } = render(<SystemPage />);
+    await userEvent.click(screen.getByRole("tab", { name: "Actors" }));
+
+    systemConfig.actorsPending = false;
+    systemConfig.backend = "queue";
+    rerender(<SystemPage />);
+
+    expect(screen.queryByRole("tab", { name: "Actors" })).toBeNull();
+    expect(screen.getByRole("tab", { name: "Status" }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByText("API Status")).not.toBeNull();
   });
 
   it("refetches runtime configuration whenever the page mounts", () => {

@@ -6,8 +6,10 @@ import { request } from "./client";
 //   GET  /config                 → loaded settings (admin)
 //   GET  /monitoring/metrics     → Prometheus text (admin; /metrics itself is
 //                                  scraper-only, gated by METRICS_TOKEN)
-//   GET  /actors/                → { actors: [...] } Ray actors (admin)
-//   POST /actors/{name}/restart  → { message, actor_name, actor_id } (admin)
+//   GET  /actors/                → { actors: [...], complete, backend } Ray actors
+//                                  (admin); always empty with backend "queue"
+//   POST /actors/{name}/restart  → { message, actor_name, actor_id } (admin);
+//                                  409 with backend "queue"
 
 export interface VersionResponse {
   version: string;
@@ -43,8 +45,23 @@ export function getMetrics() {
   return request<string>("/monitoring/metrics");
 }
 
+/** The indexing backend. The queue backend runs no Ray actors. */
+export type IndexingBackend = "ray" | "queue";
+
+export interface ActorList {
+  actors: RayActor[];
+  complete?: boolean;
+  /** Absent from an API older than the queue backend: read it as "ray". */
+  backend?: IndexingBackend;
+}
+
 export function listActors() {
-  return request<{ actors: RayActor[] }>("/actors/");
+  return request<ActorList>("/actors/");
+}
+
+/** Whether the actor views apply: not with the queue backend, which has none. */
+export function runsRayActors(list: ActorList | undefined): boolean {
+  return list?.backend !== "queue";
 }
 
 export function restartActor(name: string) {
