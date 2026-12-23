@@ -3,8 +3,10 @@
 ``INDEXING_BACKEND`` (``loader.indexing_backend``) is read once, into the
 settings. Every process that would start or join Ray asks :func:`uses_ray`, so
 no caller spells the condition itself, and runs :func:`check_indexing_backend`
-first, so a deployment that mixes the two backends stops at startup with the
-setting to fix instead of failing at the first request.
+first, so a process whose settings mix the two backends stops at startup with
+the setting to fix instead of failing at the first request. It sees its own
+process only: nothing stops one on ``queue`` from running next to an API on
+``ray``, whose unfinished tasks its sweeper would fail.
 """
 
 from __future__ import annotations

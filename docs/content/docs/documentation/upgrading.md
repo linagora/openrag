@@ -793,7 +793,8 @@ To move a Docker Compose deployment to `queue`, from `infra/compose/`:
    ```
 
 3. Start the API and the worker. Name both profiles: `--profile queue` alone starts the
-   worker but leaves the API as it was, on `ray`.
+   worker but leaves the API as it was, on `ray`. The worker then fails that API's tasks
+   that take over 5 minutes, even while they run, and nothing at startup warns of it.
 
    ```sh
    docker compose --profile "" --profile queue up -d    # GPU deployment

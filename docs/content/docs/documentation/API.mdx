@@ -367,8 +367,9 @@ back: the kept metadata is read once the replace holds the file, after the one b
   - `DOCUMENT_CONTENT_EXISTS`: content deduplication finds the same bytes held by
     another file, or by a task still indexing this one (`extra.existing_file_id`).
     A replace is not refused for a task already indexing the file, so it never
-    returns `DOCUMENT_INDEXING_IN_PROGRESS`, except with `FILE_FENCES=postgres`
-    on the Ray backend: see [Concurrent operations on one file](#concurrent-operations-on-one-file).
+    returns `DOCUMENT_INDEXING_IN_PROGRESS`, except with `FILE_FENCES=postgres`:
+    on the Ray backend for any replace, on the queue for one identical to a replace
+    not finished yet. See [Concurrent operations on one file](#concurrent-operations-on-one-file).
   - `DOCUMENT_CONTENT_CLAIM_LOST`: the content reservation taken for this upload
     expired before indexing started. Nothing was queued; retry the request.
   - `DOCUMENT_DELETE_IN_PROGRESS`: this `file_id` is being deleted. The content
@@ -447,10 +448,11 @@ Another one arriving meanwhile is answered:
 
 Since UNRELEASED, with `INDEXING_BACKEND=queue`, a replace arriving while the file is indexed is
 accepted instead, and the last one sent is the version kept. The exception is a replace identical to
-one not finished yet (same bytes, metadata, workspaces, callback and indexing options): it answers
-`409 DOCUMENT_INDEXING_IN_PROGRESS` with that task's id. An accepted replace cancels the file's indexing tasks
-that no worker has started, which then send no callback, and waits for the one that is running. An
-upload (`POST`) is still refused.
+one not finished yet (same bytes, metadata, workspaces, callback URL and token, and indexing
+options): it answers `409 DOCUMENT_INDEXING_IN_PROGRESS` with that task's id. With
+`CONTENT_DEDUPLICATION_ENABLED=false` it is accepted too. An accepted replace cancels the file's
+indexing tasks that no worker has started, which then send no callback, and waits for the one that
+is running. An upload (`POST`) is still refused.
 
 The code is the `[CODE]` prefix of `detail`. `DOCUMENT_INDEXING_IN_PROGRESS` carries
 `extra.existing_task_id` when an indexing task holds the file; a copy into it has no task to point

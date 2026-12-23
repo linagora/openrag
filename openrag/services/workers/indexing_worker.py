@@ -748,7 +748,8 @@ class QueueWorker:
                 # request's own keys, as on the Ray path (#1425). Read by each
                 # attempt, not at the enqueue: this job holds the file's fence
                 # now, so a replace that ran before it has committed, and no
-                # delete or metadata update can start before it ends. The
+                # metadata update can start before it ends. A delete can: it
+                # takes the fence, and this job's commit is then refused. The
                 # callback reads the job's row, so it echoes the request alone.
                 stored = await self._documents.get_file_metadata(job.file_id, job.partition)
                 metadata = {**metadata_kept_on_replace(stored), **metadata}
