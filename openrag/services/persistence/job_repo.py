@@ -3396,14 +3396,17 @@ class PgJobRepository(JobRepository):
     async def _fail_unserved(self, connection: asyncpg.Connection, job: asyncpg.Record, error: str) -> bool:
         if not await self._try_lock_queue_file(connection, job["partition"], job["file_id"]):
             return False
-        if await self._committed_by(connection, job["partition"], job["file_id"], job["id"]):
-            # Its file is indexed: a requeued committed attempt only has its
-            # last steps left, and I8 never ends it FAILED. It waits for a worker.
-            return False
         if not await connection.fetchval(
             "SELECT 1 FROM jobs WHERE id = $1 AND status = 'QUEUED' AND lane IS NOT NULL FOR UPDATE SKIP LOCKED",
             job["id"],
         ):
+            return False
+        # Under the row's lock: a replacement left without a fence locks nothing
+        # above, so a last worker could claim it, commit and requeue it after an
+        # earlier check.
+        if await self._committed_by(connection, job["partition"], job["file_id"], job["id"]):
+            # Its file is indexed: a requeued committed attempt only has its
+            # last steps left, and I8 never ends it FAILED. It waits for a worker.
             return False
         return await self._cancel_queued(
             connection, job["id"], DEPENDENCY_UNAVAILABLE, skip_locked=True, fail_with=error

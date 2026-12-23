@@ -215,6 +215,31 @@ async def test_a_committed_job_is_left_queued_not_failed_as_never_run(postgres_s
     assert await postgres_store.job_repo.count_unserved_queue_jobs() == 1
 
 
+async def test_a_job_a_last_worker_commits_during_the_check_is_not_failed(postgres_store, waiting, monkeypatch):
+    """A replacement whose predecessor ended has no fence to lock: only its own row keeps a worker out."""
+    replacement = waiting[1]
+    await postgres_store.pool.execute("DELETE FROM file_fences WHERE file_id = $1", replacement.file_id)
+    repo = postgres_store.job_repo
+    committed_by = repo._committed_by
+
+    async def then_a_worker_runs_it(connection, partition, file_id, job_id):
+        committed = await committed_by(connection, partition, file_id, job_id)
+        for job in await _claim(postgres_store, owner="last-worker"):
+            assert await _commit(postgres_store, job)
+            await repo.give_back_job(job_id=job.id, attempt=job.attempt, owner=job.lease_owner)
+        return committed
+
+    monkeypatch.setattr(repo, "_committed_by", then_a_worker_runs_it)
+    # After job-1, so that only the replacement is examined; job-1 is held elsewhere.
+    async with postgres_store.pool.acquire() as holder, holder.transaction():
+        await holder.execute("SELECT 1 FROM jobs WHERE id = $1 FOR UPDATE", waiting[0].id)
+        await repo.fail_unserved_queue_jobs(error="back to ray", after=waiting[0].id)
+
+    status = (await _row(postgres_store, replacement.id))["status"]
+    indexed_by = await postgres_store.document_repo.get_indexed_by_job(replacement.file_id, PARTITION)
+    assert (status, indexed_by) == ("FAILED", None)
+
+
 @pytest.fixture
 def callbacks(monkeypatch):
     sent: list[str] = []
