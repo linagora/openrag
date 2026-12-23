@@ -3302,11 +3302,10 @@ class PgJobRepository(JobRepository):
             candidates = await connection.fetch(
                 """
                 SELECT id, partition, file_id FROM jobs
-                 WHERE lane IS NULL AND status <> ALL($1::text[]) AND updated_at < $2
-                   AND ($4::text IS NULL OR id > $4)
-                 ORDER BY id LIMIT $3
+                 WHERE lane IS NULL AND status IN ('QUEUED', 'SERIALIZING') AND updated_at < $1
+                   AND ($3::text IS NULL OR id > $3)
+                 ORDER BY id LIMIT $2
                 """,
-                _TERMINAL_STATUSES,
                 before,
                 limit,
                 self._abandoned_ray_cursor,
@@ -3324,6 +3323,9 @@ class PgJobRepository(JobRepository):
         self, connection: asyncpg.Connection, job: asyncpg.Record, error: str, before: datetime
     ) -> bool:
         if not await self._try_lock_queue_file(connection, job["partition"], job["file_id"]):
+            return False
+        # Under the fence's lock, which a renewal waits for.
+        if await self._holds_live_fence(connection, job["partition"], job["file_id"], job["id"]):
             return False
         row = await connection.fetchval(
             """
@@ -3352,6 +3354,31 @@ class PgJobRepository(JobRepository):
             f"{INDEXING_CONTENT_CLAIM_TOKEN_PREFIX}{job['id']}",
         )
         return True
+
+    @staticmethod
+    async def _holds_live_fence(
+        connection: asyncpg.Connection, partition: str, file_id: str | None, job_id: str
+    ) -> bool:
+        """Whether a Ray task still runs: its worker renews its file's fence.
+
+        A Ray row only moves with its status, so a long parse looks as old as
+        a dead task. Only the lease tells them apart: a dead task's lapses
+        within ``FILE_FENCE_TTL_SECONDS``, and a later round fails it.
+        """
+        if file_id is None:
+            return False
+        return bool(
+            await connection.fetchval(
+                """
+                SELECT 1 FROM file_fences
+                 WHERE partition_name = $1 AND file_id = $2 AND holder_kind = 'index' AND holder_id = $3
+                   AND expires_at > now()
+                """,
+                partition,
+                file_id,
+                job_id,
+            )
+        )
 
     async def count_unserved_queue_jobs(self) -> int:
         # An expired lease goes back to QUEUED at the sweeper's next round, up

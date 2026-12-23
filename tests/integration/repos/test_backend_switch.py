@@ -95,6 +95,58 @@ async def test_a_busy_abandoned_ray_task_does_not_hold_back_the_next_one(postgre
     assert (await _row(postgres_store, "ray-1"))["status"] == "FAILED"
 
 
+async def _ray_fence(store, job_id: str, *, ttl_seconds: float = 120.0) -> None:
+    """The fence a Ray task holds on its file, renewed by its worker while it runs."""
+    fence = await store.file_fence_repo.acquire(
+        partition=PARTITION,
+        file_id=f"file-{job_id}",
+        kind=FileFenceKind.INDEX,
+        holder_id=job_id,
+        ttl_seconds=ttl_seconds,
+    )
+    assert fence.holder_id == job_id
+
+
+async def test_a_ray_task_whose_worker_still_renews_its_fence_is_left_running(postgres_store):
+    """A parse of over 5 minutes: its row is as old as a dead task's, only its lease shows it runs."""
+    await postgres_store.partition_repo.create_partition(PARTITION)
+    user_id = await _ray_job(postgres_store, "ray-1")
+    await postgres_store.user_repo.try_reserve_file_slot(user_id, "ray-1", default_quota=50)
+    await _ray_fence(postgres_store, "ray-1")
+
+    assert await postgres_store.job_repo.fail_abandoned_ray_jobs(error="switched", before=_five_minutes_ago()) == 0
+
+    assert (await _row(postgres_store, "ray-1"))["status"] == "SERIALIZING"
+    assert await _fence_holder(postgres_store, "file-ray-1") == "ray-1"
+    assert await _reservations(postgres_store, user_id) == 1
+
+    # Its worker dies: the lease lapses, and a later round fails it and gives the file back.
+    await postgres_store.pool.execute("UPDATE file_fences SET expires_at = now() - interval '1 second'")
+    assert await postgres_store.job_repo.fail_abandoned_ray_jobs(error="switched", before=_five_minutes_ago()) == 1
+
+    assert (await _row(postgres_store, "ray-1"))["status"] == "FAILED"
+    assert await _fence_holder(postgres_store, "file-ray-1") is None
+    assert await _reservations(postgres_store, user_id) == 0
+
+
+async def test_another_writers_live_fence_does_not_keep_a_dead_ray_task(postgres_store):
+    """The file was taken over since: the task is failed, and the other writer keeps the file."""
+    await postgres_store.partition_repo.create_partition(PARTITION)
+    await _ray_job(postgres_store, "ray-1")
+    await postgres_store.file_fence_repo.acquire(
+        partition=PARTITION,
+        file_id="file-ray-1",
+        kind=FileFenceKind.INDEX,
+        holder_id="another-task",
+        ttl_seconds=120.0,
+    )
+
+    assert await postgres_store.job_repo.fail_abandoned_ray_jobs(error="switched", before=_five_minutes_ago()) == 1
+
+    assert (await _row(postgres_store, "ray-1"))["status"] == "FAILED"
+    assert await _fence_holder(postgres_store, "file-ray-1") == "another-task"
+
+
 async def _content_claims(store) -> list[str]:
     rows = await store.pool.fetch("SELECT claim_token FROM file_content_claims ORDER BY claim_token")
     return [row["claim_token"] for row in rows]

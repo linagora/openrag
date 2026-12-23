@@ -347,6 +347,8 @@ class JobRepository(ABC):
         (``lane IS NULL``) still unfinished and untouched since ``before`` has
         no one left to settle it (IDX_03, "Switching a deployment between
         backends"). Each ends ``FAILED`` and gives back its fence and quota slot.
+        One whose worker still renews its file's fence is running, however old
+        its row, and is left alone until that lease lapses.
         A task that died between its catalog commit and its report ends ``FAILED``
         too, with its file indexed: nothing records which Ray task wrote a file,
         and ``fail_orphaned_jobs`` ends it the same way on the Ray backend.
