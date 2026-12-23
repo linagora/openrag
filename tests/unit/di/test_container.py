@@ -479,6 +479,18 @@ class TestCatalogStoreWiring:
         assert [record["extra"].get("queued_jobs") for record in records] == ([waiting] if logged else [])
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(("seed_users", "reports"), [(True, 1), (False, 0)])
+    async def test_only_the_api_startup_reports_the_unserved_jobs(self, monkeypatch, seed_users, reports):
+        calls: list = []
+        c = self._seeding_container([], [])
+        monkeypatch.setattr(c, "_start_queue_sweeper", lambda: None)
+        monkeypatch.setattr(c, "_report_unserved_queue_jobs", lambda: _async_call(calls, "report"))
+
+        await c.initialize(seed_users=seed_users)
+
+        assert calls == ["report"] * reports
+
+    @pytest.mark.asyncio
     async def test_a_failed_count_of_the_unserved_jobs_does_not_fail_startup(self):
         async def count_unserved_queue_jobs():
             raise RuntimeError("no database")

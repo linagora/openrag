@@ -129,6 +129,30 @@ async def test_a_ray_task_whose_worker_still_renews_its_fence_is_left_running(po
     assert await _reservations(postgres_store, user_id) == 0
 
 
+async def test_a_renewal_in_flight_keeps_the_ray_task_and_its_fence(postgres_store):
+    """Andy on #1681: the lease just lapsed and the worker's renewal isn't committed yet. Read without the fence's
+    lock, the old expiry would fail the task, and its release would delete the fence once renewed."""
+    await postgres_store.partition_repo.create_partition(PARTITION)
+    await _ray_job(postgres_store, "ray-1")
+    await _ray_fence(postgres_store, "ray-1")
+    await postgres_store.pool.execute("UPDATE file_fences SET expires_at = now() - interval '1 second'")
+
+    async with postgres_store.pool.acquire() as worker:
+        renewal = worker.transaction()
+        await renewal.start()
+        await worker.execute("UPDATE file_fences SET expires_at = now() + interval '120 seconds'")
+        sweep = asyncio.create_task(
+            postgres_store.job_repo.fail_abandoned_ray_jobs(error="switched", before=_five_minutes_ago())
+        )
+        # Skipped at once with the lock; without it, the sweep waits here to delete the fence.
+        await asyncio.wait({sweep}, timeout=1)
+        await renewal.commit()
+
+    assert await asyncio.wait_for(sweep, timeout=10) == 0
+    assert (await _row(postgres_store, "ray-1"))["status"] == "SERIALIZING"
+    assert await _fence_holder(postgres_store, "file-ray-1") == "ray-1"
+
+
 async def test_another_writers_live_fence_does_not_keep_a_dead_ray_task(postgres_store):
     """The file was taken over since: the task is failed, and the other writer keeps the file."""
     await postgres_store.partition_repo.create_partition(PARTITION)

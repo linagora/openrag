@@ -3340,7 +3340,8 @@ class PgJobRepository(JobRepository):
     ) -> bool:
         if not await self._try_lock_queue_file(connection, job["partition"], job["file_id"]):
             return False
-        # Under the fence's lock, which a renewal waits for.
+        # Under the fence's lock: the worker's own renewal waits for it, the
+        # pool's (``renew_all``) skips the fence and renews it next time.
         if await self._holds_live_fence(connection, job["partition"], job["file_id"], job["id"]):
             return False
         row = await connection.fetchval(
