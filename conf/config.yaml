@@ -199,7 +199,8 @@ prompts:
 # --- Document loader ---
 loader:
   # Env: IMAGE_CAPTIONING, SAVE_MARKDOWN, SAVE_UPLOADED_FILES,
-  #      CONTENT_DEDUPLICATION_ENABLED, FILE_FENCES, INDEXING_BACKEND, CSV_BATCH_SIZE,
+  #      CONTENT_DEDUPLICATION_ENABLED, ORPHAN_SWEEP,
+  #      ORPHAN_SWEEP_INTERVAL_SECONDS, FILE_FENCES, INDEXING_BACKEND, CSV_BATCH_SIZE,
   #      CSV_DELIMITER, XLSX_BATCH_SIZE, XLSX_CHARTS
   csv_batch_size: 10000
   # Null enables delimiter sniffing. Set one character to force a delimiter.
@@ -217,6 +218,9 @@ loader:
   save_uploaded_files: true
   # Reject identical content inside the same partition before indexing.
   content_deduplication_enabled: true
+  # disabled | report | delete. Leftover chunks in Milvus; see ORPHAN_SWEEP.
+  orphan_sweep: disabled
+  orphan_sweep_interval_seconds: 21600
   # ray | postgres. Where the per-file fences live; see FILE_FENCES.
   file_fences: ray
   # ray | queue. Which runtime indexes files; see INDEXING_BACKEND.

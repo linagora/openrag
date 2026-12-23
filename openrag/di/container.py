@@ -119,6 +119,7 @@ class ServiceContainer:
         self._superseded_upload_cleanup: asyncio.Task[None] | None = None
         self._queue_sweeper: Any = None
         self._queue_sweeper_task: asyncio.Task[None] | None = None
+        self._orphan_sweep_task: asyncio.Task[None] | None = None
         self._initialized = False
         self._inference_clients: list[Any] = []
         self._client_caches: list[dict[str, Any]] = []
@@ -257,7 +258,8 @@ class ServiceContainer:
         separate process, and the accounts must have one writer. With
         ``FILE_FENCES=postgres`` it also starts the sweep that deletes the
         uploads of superseded queue jobs, so that sweep runs in each API
-        process; ``shutdown()`` cancels it.
+        process, and with ``ORPHAN_SWEEP`` on, the orphan sweep, which one of
+        them runs; ``shutdown()`` cancels both.
         """
         if self._catalog_store is not None:
             await self._initialize_step("initializing catalog store", self._catalog_store.initialize)
@@ -301,6 +303,8 @@ class ServiceContainer:
                 )
             if seed_users and self._queue_sweeper_task is None:
                 self._start_queue_sweeper()
+            if seed_users and self._orphan_sweep_task is None:
+                self._start_orphan_sweep()
         self._initialized = True
 
     async def initialize_indexing_worker(self) -> None:
@@ -341,6 +345,33 @@ class ServiceContainer:
             self._queue_sweeper = None
             self._queue_sweeper_task = None
 
+    def _start_orphan_sweep(self) -> None:
+        """Run the orphan sweep in this API process, or wait to, unless it is disabled."""
+        if self._settings is None or self._settings.loader.orphan_sweep == "disabled" or self._vector_store is None:
+            return
+        from services.storage.orphan_sweep import OrphanSweeper
+        from services.workers.orphan_sweep_schedule import OrphanSweepSchedule
+
+        loader = self._settings.loader
+        if loader.file_fences != "postgres":
+            logger.warning(
+                "The orphan sweep can't see the fences Ray holds (FILE_FENCES=ray): "
+                "it may count the chunks of a copy still running"
+            )
+        schedule = OrphanSweepSchedule(
+            OrphanSweeper(
+                self.document_repo,
+                self.partition_repo,
+                self.job_repo,
+                self._vector_store,
+                self._settings.vectordb.collection_name,
+                delete=loader.orphan_sweep == "delete",
+            ),
+            self.catalog_store.leader_lock("orphan-sweep"),
+            interval_seconds=loader.orphan_sweep_interval_seconds,
+        )
+        self._orphan_sweep_task = asyncio.create_task(schedule.run_forever(), name="orphan-sweep")
+
     async def _ensure_seed_users(self) -> None:
         """Provision ``auth.seed_users``; a failure is logged, never raised.
 
@@ -375,6 +406,11 @@ class ServiceContainer:
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+        orphan_task, self._orphan_sweep_task = self._orphan_sweep_task, None
+        if orphan_task is not None:
+            # Before the pool closes under a round, and so another replica takes over at once.
+            orphan_task.cancel()
+            await asyncio.gather(orphan_task, return_exceptions=True)
         sweeper_task, self._queue_sweeper_task = self._queue_sweeper_task, None
         if sweeper_task is not None:
             sweeper_task.cancel()

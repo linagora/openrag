@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from .base import ConfigMixin
 
@@ -195,6 +195,15 @@ class LoaderConfig(ConfigMixin):
             raise ValueError(f"Unknown xlsx_limits keys: {sorted(unknown)}")
         return value
 
+    @model_validator(mode="after")
+    def _validate_orphan_sweep(self) -> LoaderConfig:
+        if self.orphan_sweep == "delete" and self.file_fences != "postgres":
+            raise ValueError(
+                "ORPHAN_SWEEP=delete needs FILE_FENCES=postgres: the sweep can't see the fences Ray holds, "
+                "and could remove the chunks of a copy still running. Use ORPHAN_SWEEP=report meanwhile."
+            )
+        return self
+
     image_captioning: bool = True
     save_markdown: bool = False
     # Keep the raw uploaded file in ``paths.data_dir`` after indexation. Default
@@ -207,6 +216,13 @@ class LoaderConfig(ConfigMixin):
     # embedding, and storage. The upload hash is calculated while streaming the
     # file to disk, so this does not add a second read for HTTP uploads.
     content_deduplication_enabled: bool = True
+    # The orphan sweep (#1651): chunks in Milvus that no file will ever claim
+    # again. ``report`` counts them, ``delete`` removes them, both in one API
+    # process at a time, every ``orphan_sweep_interval_seconds``. Not ``off``:
+    # YAML reads a bare ``off`` as a boolean.
+    orphan_sweep: Literal["disabled", "report", "delete"] = "disabled"
+    # A round reads the chunks of every partition, hence hours, not seconds.
+    orphan_sweep_interval_seconds: float = Field(default=21600.0, ge=60, allow_inf_nan=False)
     # Where the per-file fences live (#1430). ``ray``: the TaskStateManager
     # fences only, as before. ``postgres``: a Postgres fence too, which also
     # covers a replace and refuses a catalog write whose fence was taken.
