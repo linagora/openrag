@@ -534,10 +534,15 @@ class QueueWorker:
             # Cancelled from outside: the claim stops too, rolled back unless
             # it has committed. What it took by then goes straight back, as
             # none of it started; a commit the cancel cut off before its
-            # answer leaves those leases to expire for the sweeper.
+            # answer leaves those leases to expire for the sweeper. The wait
+            # for it is bounded, as the stop budget counts: a claim still
+            # unwinding past it gives its jobs back if it ends before the
+            # process does, or leaves their leases to expire.
             claim.cancel()
-            await asyncio.gather(claim, return_exceptions=True)
-            if not claim.cancelled() and claim.exception() is None:
+            await asyncio.wait({claim}, timeout=CLEANUP_TIMEOUT_SECONDS)
+            if not claim.done():
+                self._hold(asyncio.ensure_future(self._give_back_late_claim(claim)))
+            elif not claim.cancelled() and claim.exception() is None:
                 await self._give_back_unstarted(claim.result())
             raise
         finally:

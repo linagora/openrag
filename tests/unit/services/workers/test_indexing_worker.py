@@ -884,6 +884,43 @@ async def test_a_claim_still_waiting_when_the_run_is_cancelled_is_cancelled_too(
 
 
 @pytest.mark.asyncio
+async def test_a_claim_slow_to_unwind_from_a_cancel_does_not_hold_up_the_run(monkeypatch) -> None:
+    """The wait is bounded; the claim's jobs go back once it ends."""
+    import services.workers.indexing_worker as indexing_worker
+
+    monkeypatch.setattr(indexing_worker, "CLEANUP_TIMEOUT_SECONDS", 0.05)
+    jobs = _Jobs()
+    jobs.claimed = [_job(1, "job-1")]
+    worker, _ = _decider(jobs)
+    worker._lane_limits = {"cpu": 1}
+    worker._shutdown = asyncio.Event()
+    claiming = asyncio.Event()
+    unwound = asyncio.Event()
+
+    async def claim_slow_to_unwind(**_kwargs: Any) -> list[IndexationJob]:
+        claiming.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await unwound.wait()  # a rollback that takes its time, then the commit's answer
+        return jobs.claimed
+
+    jobs.claim_jobs = claim_slow_to_unwind
+    running = asyncio.create_task(worker._claim())
+    await asyncio.wait_for(claiming.wait(), 5)
+    running.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(running, 5)
+    assert jobs.given_back == []
+
+    unwound.set()
+    await worker._finish_held()
+    assert worker._runs == {}
+    assert jobs.given_back == [{"job_id": "job-1", "attempt": 1, "owner": "me"}]
+
+
+@pytest.mark.asyncio
 async def test_a_stalled_give_back_at_shutdown_does_not_hold_up_the_drain() -> None:
     jobs = _Jobs()
     jobs.claimed = [_job(1)]
