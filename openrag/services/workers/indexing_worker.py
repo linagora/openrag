@@ -125,7 +125,8 @@ REROUTE_DELAY_SECONDS = 5.0
 #: up to the longest. The run keeps
 #: its claim meanwhile, so the heartbeat keeps the lease: left to expire, the
 #: lease would come back through the sweeper, which can't tell an attempt that
-#: never started, and charges a solo job a failure for it.
+#: never started: it sends a shared job back solo, and charges a solo job a
+#: failure (#1750).
 REROUTE_RETRY_FIRST_SECONDS = 1.0
 REROUTE_RETRY_MAX_SECONDS = 30.0
 
@@ -1100,7 +1101,8 @@ class QueueWorker:
         # drain, whose stop gives the job back on its old lane), for one lease
         # at most: a give-back that keeps failing while the heartbeat renews
         # would hold the old lane's slot for good. Past it the lease is left to
-        # expire, and the sweeper recovers the job.
+        # expire, and the sweeper recovers the job as a crash: it comes back
+        # solo, on its old lane, and a solo job is charged (#1750).
         give_up_at = time.monotonic() + self._lease_seconds
         retry = REROUTE_RETRY_FIRST_SECONDS
         while not await self._return_lease(run, log, lane=lane):

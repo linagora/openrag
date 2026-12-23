@@ -114,7 +114,7 @@ Supporting metrics:
 
 | Metric | Type | Labels | Target | Answers |
 |---|---|---|---|---|
-| `openrag_ingest_queue_wait_seconds` | histogram | — | Ray or queue worker | Admission-to-processing latency |
+| `openrag_ingest_queue_wait_seconds` | histogram | — | Ray or queue worker | Admission-to-processing latency. On the queue, the enqueue to the first claim: a job moved to another lane, or retried, is not observed again |
 | `openrag_ingest_last_parse_completion_timestamp_seconds` | gauge | `pool` | Ray or queue worker | Progress watchdog — is a parser pool wedged. Last completed parse, or the pool's first use in the process |
 | `openrag_ingest_clock_skew_events_total` | counter | — | Ray or queue worker | Queue-wait measurements that came out negative |
 | `openrag_ingest_stage_event_queue_size` | gauge | — | Ray or queue worker | Stage transitions waiting for durable write |
