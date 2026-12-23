@@ -22,6 +22,7 @@ from core.utils.consts import metadata_kept_on_replace
 from core.utils.error_summary import extract_task_error_reason, failure_reason_from_exception
 from core.utils.exceptions import (
     ConflictError,
+    FileFenceUnavailableError,
     ServiceUnavailableError,
     mark_indexing_worker_may_be_running,
 )
@@ -52,6 +53,7 @@ from services.workers.task_state import (
 logger = get_logger()
 
 DEFAULT_TIMEOUT = 60.0
+_QUEUE_DRAIN_POLL_SECONDS = 0.1
 _FILE_DELETE_FENCE_RENEW_INTERVAL_SECONDS = 30.0
 _REQUIRE_EXISTING_PARTITION_KWARG = "require_existing_partition"
 
@@ -310,7 +312,7 @@ class WorkerDispatcher(FileOperations):
                 file_id=file_id,
                 holder_id=fence_id,
                 holder_kind=FileFenceKind.DELETE,
-                work=lambda: self._delete_file_with_fence(file_id=file_id, partition=partition),
+                work=lambda: self._delete_file_with_fence(file_id=file_id, partition=partition, fence_id=fence_id),
             )
         )
         renewal_task = asyncio.create_task(
@@ -737,7 +739,7 @@ class WorkerDispatcher(FileOperations):
                 if not delete_failed:
                     raise
 
-    async def _delete_file_with_fence(self, *, file_id: str, partition: str) -> None:
+    async def _delete_file_with_fence(self, *, file_id: str, partition: str, fence_id: str) -> None:
         cancelled = await cancel_active_indexing_tasks(
             self._tsm,
             partition=partition,
@@ -747,7 +749,40 @@ class WorkerDispatcher(FileOperations):
         if cancelled:
             logger.info("Cancelled active indexing tasks before deleting file", file_id=file_id, partition=partition)
 
+        await self._stop_queue_jobs(file_id=file_id, partition=partition, fence_id=fence_id)
         await self._delete_storage(file_id=file_id, partition=partition)
+
+    async def _stop_queue_jobs(self, *, file_id: str, partition: str, fence_id: str) -> None:
+        """Stop the file's queue jobs, and wait until none can still write its vectors (#1683).
+
+        Back on Ray after the queue backend, a queue worker may still be
+        running one: a batch it sent that landed after the storage delete would
+        bring the deleted file's chunks back. The catalog delete cancels these
+        jobs too, but only once the chunks are gone.
+
+        Cancelled before the wait, whatever ``FILE_FENCES`` says: a running
+        attempt then starts no other write, and a queued job is never claimed.
+        An attempt whose worker died ends through the queue's sweeper, which
+        runs in every API process on either backend.
+        """
+        if self._job_repo is None:
+            return
+        await self._job_repo.cancel_file_jobs(partition, file_id)
+        waited = False
+        try:
+            async with asyncio.timeout(self._timeout):
+                while await self._job_repo.has_running_file_job(partition, file_id):
+                    waited = True
+                    await asyncio.sleep(_QUEUE_DRAIN_POLL_SECONDS)
+        except Exception as exc:
+            # Still running, or Postgres can't say: nothing is deleted yet. The
+            # fence is left to expire, as ``QueueDispatcher`` leaves it.
+            raise FileFenceUnavailableError(
+                file_id, partition, message="Indexing is still stopping. Please retry deletion."
+            ) from exc
+        # The wait can outlast the lease: confirm the file is still this delete's.
+        if waited and not await self._file_fences.renew(partition=partition, file_id=file_id, holder_id=fence_id):
+            raise FileFenceUnavailableError(file_id, partition)
 
     async def _record_job(
         self,
