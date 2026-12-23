@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 from core.config.indexation_pipeline import IndexationPipelineConfig
 from core.models.document import Document, DocumentType, ProcessedDocument, TextBlock
+from core.utils.exceptions import PdfLoaderNeedsRayError
 from services.workers.parsers.parser_dispatcher import (
     ParserDispatcher,
     build_caption_vlm,
@@ -507,3 +508,31 @@ def test_only_the_queue_worker_fails_an_email_whose_attachment_met_an_outage(pdf
     nested = email_parser._attachment_parsers["eml"]
 
     assert (email_parser._outage_fails_the_email, nested._outage_fails_the_email) == (fails, fails)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("loader", ["MarkerLoader", "DoclingLoader"])
+async def test_a_process_with_no_engine_refuses_the_pdfs_that_need_one(monkeypatch, loader) -> None:
+    """Nothing converts, and the refused loader doesn't start the parse watchdog's series:
+    it would never move again."""
+    import core.observability.ray_metrics as rm
+
+    stamped: list[str] = []
+    monkeypatch.setattr(rm, "_WATCHDOG_SEEDED", set())
+    monkeypatch.setattr(rm, "record_parse_completion", lambda pool, **_: stamped.append(pool) or True)
+    disp = ParserDispatcher(_config(pdf=loader), pdf_engines="none")
+
+    with pytest.raises(PdfLoaderNeedsRayError, match=loader) as refused:
+        await disp.parse(Document(filename="a.pdf", content_type=DocumentType.PDF, raw_bytes=b"%PDF-1.4"))
+
+    assert (refused.value.status_code, refused.value.code) == (409, "PDF_LOADER_NEEDS_RAY")
+    assert stamped == []
+
+
+@pytest.mark.asyncio
+async def test_a_process_with_no_engine_still_parses_the_rest() -> None:
+    disp = ParserDispatcher(_config(pdf="MarkerLoader"), pdf_engines="none")
+
+    processed = await disp.parse(_text_document())
+
+    assert [block.text for block in processed.text_blocks] == ["x"]

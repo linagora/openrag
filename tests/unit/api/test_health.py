@@ -255,10 +255,11 @@ async def test_readiness_without_model_discovery_does_not_gate_on_the_embedder(a
     assert response.status_code == 200
 
 
-@pytest.mark.parametrize("queue_status,expected_status", [("ok", 200), ("unavailable", 503), ("timeout", 503)])
-async def test_the_queue_check_gates_readiness_as_ray_does(async_client_factory, queue_status, expected_status):
+@pytest.mark.parametrize("backend_check", ["ray", "queue"])
+@pytest.mark.parametrize("check_status,expected_status", [("ok", 200), ("unavailable", 503), ("timeout", 503)])
+async def test_the_backends_check_gates_readiness(async_client_factory, backend_check, check_status, expected_status):
     """With INDEXING_BACKEND=queue, the jobs table replaces the task-state actor; the answer keeps its shape (#1600)."""
-    checks = {"postgres": "ok", "milvus": "ok", "queue": queue_status}
+    checks = {"postgres": "ok", "milvus": "ok", backend_check: check_status}
     app = FastAPI()
     app.include_router(router)
     app.state.container = SimpleNamespace(

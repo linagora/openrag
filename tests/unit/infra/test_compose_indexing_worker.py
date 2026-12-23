@@ -83,6 +83,23 @@ def test_the_worker_publishes_nothing_and_does_not_answer_for_the_api(name) -> N
     assert worker["networks"] == {"default": {}}
 
 
+def test_prometheus_scrapes_every_worker_on_its_metrics_port_with_the_api_bearer() -> None:
+    """#1601: without Ray the ingestion metrics are recorded in the worker. A scrape on another port, or without the
+    bearer, leaves the ingestion panels and OpenRagIngestFailureRate reading nothing."""
+    from di.indexing_worker import DEFAULT_METRICS_PORT
+
+    config = yaml.safe_load((COMPOSE_DIR / "prometheus/prometheus.yml").read_text(encoding="utf-8"))
+    jobs = {job["job_name"]: job for job in config["scrape_configs"]}
+    worker = jobs["openrag-indexing-worker"]
+
+    assert worker["authorization"] == jobs["openrag"]["authorization"]
+    assert worker["dns_sd_configs"] == [{"names": list(WORKERS), "type": "A", "port": DEFAULT_METRICS_PORT}]
+    for name in WORKERS:
+        assert "--metrics-port" not in _services()[name]["command"]
+    # OpenRagTargetDown watches job=~".*openrag.*".
+    assert re.fullmatch(".*openrag.*", worker["job_name"])
+
+
 @pytest.mark.parametrize("name", WORKERS)
 def test_compose_waits_for_the_longest_stop_the_worker_can_take(name) -> None:
     """A job still running past --shutdown-grace is cleaned up and given back before Compose kills the worker (#1103).

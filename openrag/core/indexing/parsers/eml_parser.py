@@ -23,7 +23,10 @@ Attachment dispatch contract:
 - Unknown non-image attachments include only the manifest header.
 
 Failures are tolerated: a single attachment that errors does not
-propagate; we log and continue.
+propagate; we log and continue. The exceptions are a PDF no loader of this
+process can read (:class:`PdfLoaderNeedsRayError`): every email with a PDF
+would lose its text without a word, so the email is refused; and, on the queue
+worker, an attachment whose parser is down, which fails the email for a retry.
 """
 
 from __future__ import annotations
@@ -38,6 +41,7 @@ from email import policy
 from email.utils import parsedate_to_datetime
 
 from ...models.document import Document, DocumentType, ImageBlock, ProcessedDocument, TextBlock
+from ...utils.exceptions import PdfLoaderNeedsRayError
 from ...utils.failure_kind import DEPENDENCY_UNAVAILABLE, classify_failure
 from ..validators import CONTENT_SNIFF_BYTES, validate_content_matches_extension, validate_ooxml_package
 from .document_parser import DocumentParser
@@ -307,6 +311,8 @@ class EmlParser(DocumentParser):
                     images = list(processed.images)
                 inline = f"Content:\n{content}\n" if content else ""
                 return inline, images
+            except PdfLoaderNeedsRayError:
+                raise
             except Exception as exc:
                 if self._outage_fails_the_email and classify_failure(exc).error_code == DEPENDENCY_UNAVAILABLE:
                     # Not the attachment failing: what parses it is down. The

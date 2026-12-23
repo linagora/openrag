@@ -8,7 +8,14 @@ from typing import Any
 
 from core.config.indexation_pipeline import IndexationPipelineConfig
 from core.indexing.file_fences import indexing_in_progress
-from core.models.catalog import QUEUE_CONTENT_CLAIM_TOKEN_PREFIX, TERMINAL_TASK_STATES, FileFenceKind, IndexationJob
+from core.models.catalog import (
+    QUEUE_CONTENT_CLAIM_TOKEN_PREFIX,
+    TERMINAL_TASK_STATES,
+    DocumentStatus,
+    FileFenceKind,
+    IndexationJob,
+)
+from core.observability.ray_metrics import record_document_terminal
 from core.ports.job_repo import JobRepository
 from core.ports.partition_repo import PartitionRepository
 from core.utils.cancellation import wait_out
@@ -217,6 +224,10 @@ class QueueDispatcher(FileOperations):
         outcome = await self._jobs.cancel_job(task_id)
         if outcome == "committed":
             raise ConflictError("Indexing has committed and cannot be cancelled.", code="INDEXING_ALREADY_COMMITTED")
+        if outcome == "cancelled":
+            # A queued job, ended here. A running one ("requested") is counted
+            # by the worker that stops it.
+            record_document_terminal(DocumentStatus.CANCELLED.value)
         return outcome in {"cancelled", "requested"}
 
     async def get_task_state(self, task_id: str) -> str | None:

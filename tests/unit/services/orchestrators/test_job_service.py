@@ -1525,15 +1525,21 @@ class FakeJobRepo:
             if (statuses is None or job.status.value in statuses) and (job_ids is None or job.id in job_ids)
         }
 
-    async def count_jobs(self):
+    async def count_jobs(self, *, exclude_ids=()):
         self.calls.append("count_jobs")
         if self._broken:
             raise RuntimeError("jobs table is missing")
         if self._counts is not None:
-            return dict(self._counts)
+            # A count of the whole table: take the excluded rows out of it.
+            counts = dict(self._counts)
+            for job in self._jobs.values():
+                if job.id in exclude_ids and counts.get(job.status.value):
+                    counts[job.status.value] -= 1
+            return counts
         counts = {}
         for job in self._jobs.values():
-            counts[job.status.value] = counts.get(job.status.value, 0) + 1
+            if job.id not in exclude_ids:
+                counts[job.status.value] = counts.get(job.status.value, 0) + 1
         return counts
 
     async def get_stage_progress_summaries(self, task_ids):
@@ -1925,6 +1931,26 @@ async def test_active_task_counts_include_durable_rows_a_restarted_actor_forgot(
 
 
 @pytest.mark.asyncio
+async def test_active_task_counts_without_the_actor_count_the_jobs_rows():
+    """#1601: without Ray the ingest-task gauge reads the ``jobs`` table alone, by status."""
+    from core.models.catalog import DocumentStatus
+
+    repo = FakeJobRepo(
+        [
+            _job(id="q1", status=DocumentStatus.QUEUED, completed_at=None),
+            _job(id="s1", status=DocumentStatus.SERIALIZING, completed_at=None),
+            _job(id="s2", status=DocumentStatus.SERIALIZING, completed_at=None),
+            _job(id="done"),
+        ]
+    )
+
+    counts = await JobService(None, job_repo=repo).get_active_task_counts()
+
+    assert counts == {"QUEUED": 1, "SERIALIZING": 2}
+    assert repo.calls == ["count_jobs"]
+
+
+@pytest.mark.asyncio
 async def test_active_task_counts_reconcile_like_get_queue_info():
     """Actor-only tasks add to the durable counts; a live terminal state wins over a stale durable one."""
     from core.models.catalog import DocumentStatus
@@ -2011,6 +2037,40 @@ async def test_queue_info_active_counts_never_go_negative():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("settles_after", ["count_jobs", "get_jobs"])
+async def test_queue_info_counts_a_task_settled_between_the_two_reads_once(settles_after):
+    """The row turns CANCELLED after whichever read comes first: still one cancelled task."""
+    from core.models.catalog import DocumentStatus
+
+    class _SettlesBetweenReads(FakeJobRepo):
+        def _settle_after(self, read):
+            if read == settles_after:
+                self._jobs["x"] = _job(id="x", status=DocumentStatus.CANCELLED)
+
+        async def count_jobs(self, **kwargs):
+            counts = await super().count_jobs(**kwargs)
+            self._settle_after("count_jobs")
+            return counts
+
+        async def get_jobs(self, job_ids):
+            jobs = await super().get_jobs(job_ids)
+            self._settle_after("get_jobs")
+            return jobs
+
+    repo = _SettlesBetweenReads(
+        [
+            _job(id="x", status=DocumentStatus.SERIALIZING, completed_at=None),
+            _job(id="earlier", status=DocumentStatus.CANCELLED),
+        ]
+    )
+
+    tasks = (await JobService(FakeTSM(states={"x": "CANCELLED"}), job_repo=repo).get_queue_info())["tasks"]
+
+    assert tasks["total_cancelled"] == 2
+    assert tasks["active"] == 0
+
+
+@pytest.mark.asyncio
 async def test_active_task_counts_read_only_in_flight_rows():
     """The scrape runs this every interval: no whole-table count, no full rows."""
     from core.models.catalog import DocumentStatus
@@ -2047,7 +2107,8 @@ async def test_active_task_counts_fall_back_to_actor_when_durable_counts_fail():
 
 
 @pytest.mark.asyncio
-async def test_get_queue_info_falls_back_when_durable_actor_lookup_fails():
+async def test_get_queue_info_keeps_durable_counts_when_live_rows_cannot_be_read():
+    """The live tasks take the actor's state; the other tasks are still counted."""
     from core.models.catalog import DocumentStatus
 
     tsm = FakeTSM(states={"live": "SERIALIZING", "done": "COMPLETED"})
@@ -2063,7 +2124,7 @@ async def test_get_queue_info_falls_back_when_durable_actor_lookup_fails():
         "active": 1,
         "active_statuses": {"QUEUED": 0, "SERIALIZING": 1},
         "total_cancelled": 0,
-        "total_completed": 1,
+        "total_completed": 5,
         "total_failed": 0,
     }
 
