@@ -647,6 +647,22 @@ class TestAdminToken:
         assert await auth.get_user_by_token_for_request(ADMIN_TOKEN) is None
         assert await auth.get_user_by_token_for_request(regenerated) is None
 
+    async def test_regenerating_between_two_rotations_does_not_let_the_middle_auth_token_back(
+        self, postgres_store: PostgresStore
+    ):
+        """Each rotation records its AUTH_TOKEN as the last one written, not only
+        the first: the second rotation retires the value of the first."""
+        repo = postgres_store.user_repo
+        auth = _auth_service(postgres_store)
+        assert await repo.ensure_admin_user(TOKEN_A) == TOKEN_A
+        await repo.regenerate_user_token(1)
+
+        assert await repo.ensure_admin_user(TOKEN_B) == TOKEN_B
+        assert await repo.ensure_admin_user(TOKEN_A) == ""
+
+        assert (await auth.get_user_by_token_for_request(TOKEN_B))["id"] == 1
+        assert await auth.get_user_by_token_for_request(TOKEN_A) is None
+
     async def test_deleting_the_retired_hash_undoes_a_rotation(self, postgres_store: PostgresStore):
         """The way back upgrading.md gives, with the hash computed outside OpenRAG."""
         repo = postgres_store.user_repo
