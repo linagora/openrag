@@ -162,3 +162,15 @@ def test_every_queue_worker_is_in_the_s3_and_logging_overlays() -> None:
         assert "s3-bucket" in s3[name]["depends_on"]
         assert logging[name]["environment"]["LOG_FORMAT"] == "json"
         assert re.fullmatch(kept, name)
+
+
+def test_the_worker_alone_sends_audio_to_the_speech_to_text_endpoint() -> None:
+    """The local Whisper loader runs on Ray. Set on the worker, not in the shared env file, a Ray API keeps its own."""
+    services = _services()
+    worker_env = services["indexing-worker-cpu"]["environment"]
+    api_env = services["openrag"]["environment"]
+
+    assert worker_env["AUDIOLOADER"] == "OpenAIAudioLoader"
+    assert "AUDIOLOADER" not in api_env
+    # The worker keeps the env every API variant shares.
+    assert {key: value for key, value in worker_env.items() if key != "AUDIOLOADER"}.items() <= api_env.items()

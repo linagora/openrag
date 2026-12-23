@@ -70,6 +70,22 @@ QueueCancelOutcome = Literal["cancelled", "requested", "committed", "already_ter
 
 
 @dataclass(frozen=True)
+class QueueLaneStats:
+    """What one lane's queue looks like right now, for the metrics.
+
+    ``queued`` counts every ``QUEUED`` job of the lane, including one waiting
+    out a retry delay. ``oldest_waiting_seconds`` is how long the longest-waiting
+    job that a worker could claim now has been claimable (since its
+    ``available_at``), ``None`` when none can be: a job in its backoff, or one
+    with a cancel requested, is not waiting for a worker, so a dependency outage
+    does not read as a lane that has stopped draining.
+    """
+
+    queued: int
+    oldest_waiting_seconds: float | None
+
+
+@dataclass(frozen=True)
 class QueueSweepResult:
     """What one sweeper round did (IDX_03B_SPEC T8 and section 5).
 
@@ -230,6 +246,12 @@ class JobRepository(ABC):
         job's row can fail after the commit.
         """
 
+    def vector_write_guard(
+        self, *, partition: str, file_id: str, job_id: str, attempt: int, owner: str
+    ) -> AbstractAsyncContextManager[None]:
+        """Hold an attempt's vector write reservation independently of its lease."""
+        raise NotImplementedError
+
     @abstractmethod
     async def cancel_job(self, job_id: str) -> QueueCancelOutcome:
         """Cancel one queue job, queued or held by a worker.
@@ -242,6 +264,10 @@ class JobRepository(ABC):
 
     async def has_running_file_job(self, partition: str, file_id: str) -> bool:
         """Whether a queue attempt can still have vector writes in flight."""
+        raise NotImplementedError
+
+    async def count_unfinished_partition_jobs(self, partition: str) -> int:
+        """How many queue jobs of *partition* are queued or running: Ray's active tasks, for the queue."""
         raise NotImplementedError
 
     @abstractmethod
@@ -410,6 +436,17 @@ class JobRepository(ABC):
     @abstractmethod
     async def count_jobs(self) -> dict[str, int]:
         """Return durable task counts grouped by status."""
+
+    async def check_queue_readable(self) -> None:
+        """Raise unless the queue's table can be read: readiness with the queue backend."""
+        raise NotImplementedError
+
+    @abstractmethod
+    async def queue_lane_stats(self) -> dict[str, QueueLaneStats]:
+        """The queue's depth and oldest wait for each lane that has a ``QUEUED`` job.
+
+        A lane with none is absent: the caller fills in the zeros.
+        """
 
     @abstractmethod
     async def get_job_states(

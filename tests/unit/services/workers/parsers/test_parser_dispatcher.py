@@ -22,6 +22,8 @@ def _config(
     vlm_base_url="",
     vlm_enable_thinking=None,
     openai_loader_enable_thinking=None,
+    whisper_lang_detector=False,
+    indexing_backend="ray",
 ) -> SimpleNamespace:
     file_loaders = SimpleNamespace(
         pdf=pdf,
@@ -44,7 +46,7 @@ def _config(
         model_name="asr-model",
         timeout=60,
         direct_upload_suffixes={".mp3", ".wav"},
-        use_whisper_lang_detector=False,
+        use_whisper_lang_detector=whisper_lang_detector,
         max_concurrent_chunks=1,
     )
     loader = SimpleNamespace(
@@ -52,6 +54,7 @@ def _config(
         image_captioning=image_captioning,
         openai=openai,
         transcriber=transcriber,
+        indexing_backend=indexing_backend,
         xlsx_batch_size=512,
         xlsx_limits={"max_batch_bytes": 1024},
         xlsx_charts="without_hidden_data",
@@ -165,6 +168,27 @@ def test_audio_client_receives_live_stt_endpoint_resolver(monkeypatch: pytest.Mo
     )._build_audio_client()
 
     assert client._transcription_endpoint_resolver is resolver
+
+
+@pytest.mark.parametrize(
+    ("backend", "engines", "detects"),
+    [("ray", "ray", True), ("queue", "ray", False), ("ray", "local", False)],
+    ids=["ray api", "queue api", "queue worker with a ray environment"],
+)
+def test_the_whisper_language_detector_runs_only_on_ray(
+    monkeypatch: pytest.MonkeyPatch, backend: str, engines: str, detects: bool
+) -> None:
+    """It is a Ray actor: without Ray the speech-to-text endpoint's language, or its own detection, applies."""
+    import services.workers.parsers.parser_dispatcher as dispatcher
+
+    monkeypatch.setattr(dispatcher, "_create", lambda _module, _name, **kwargs: kwargs["client"])
+
+    client = ParserDispatcher(
+        _config(audio="OpenAIAudioLoader", whisper_lang_detector=True, indexing_backend=backend),
+        pdf_engines=engines,
+    )._build_audio_client()
+
+    assert (client._language_detector is not None) is detects
 
 
 def test_unsupported_pdf_config_raises() -> None:
