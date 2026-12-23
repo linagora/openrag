@@ -55,7 +55,7 @@ GET /ready
 ```
 
 Readiness returns 503 when PostgreSQL, Milvus, or the indexing backend is
-unavailable: `checks.ray` with `INDEXING_BACKEND=ray`, or since UNRELEASED
+unavailable: `checks.ray` with `INDEXING_BACKEND=ray`, or since 2.3.8
 `checks.queue`, whether the `jobs` table can be read, with `queue`. It also
 reports the health of default and partition-referenced inference endpoints, plus
 broken preset references. Those model findings are informational because one
@@ -73,7 +73,7 @@ POST /actors/{actor_name}/restart
 ```
 
 The list answers `actors`, `complete` (`false` when Ray could not return every
-record) and, since UNRELEASED, `backend`: `ray` or `queue`, the
+record) and, since 2.3.8, `backend`: `ray` or `queue`, the
 `INDEXING_BACKEND` in use. The queue backend runs no Ray actors: `actors` is
 then empty, and a restart answers `409` with `QUEUE_BACKEND_HAS_NO_ACTORS`.
 
