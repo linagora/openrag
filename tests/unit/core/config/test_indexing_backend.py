@@ -146,6 +146,8 @@ def test_the_queue_backend_refuses_a_missing_or_malformed_callback_key(value):
         check_indexing_backend(_settings("queue"), environ)
 
     assert "not-a-key" not in refused.value.message
+    assert refused.value.code == "INDEXING_BACKEND_CONFLICT"
+    assert "INDEXING_BACKEND=ray" in refused.value.message
 
 
 @pytest.mark.usefixtures("queue_dispatcher")

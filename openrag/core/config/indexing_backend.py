@@ -45,10 +45,11 @@ def check_indexing_backend(settings: Settings, environ: Mapping[str, str] = os.e
     it would hide. A queue job holds its file's fence in Postgres, so the fences
     must be there too (``FILE_FENCES=postgres``), as the queue worker requires.
     So must ``INDEXING_SECRETS_KEY``, for the callback tokens: without it an
-    upload with one would fail when it is enqueued, and this process's sweeper
-    couldn't send the callback of a job it fails. The local Whisper loader
-    transcribes in a Ray actor, which no queue worker has: audio goes to a
-    speech-to-text endpoint (``OpenAIAudioLoader``) instead.
+    upload with one would fail when it is enqueued, and the API's sweeper
+    couldn't send the callback of a job it fails. The MCP server uses no key,
+    but is refused alike: every process of a deployment gets one configuration.
+    The local Whisper loader transcribes in a Ray actor, which no queue worker
+    has: audio goes to a speech-to-text endpoint (``OpenAIAudioLoader``) instead.
     """
     if uses_ray(settings):
         return
@@ -77,7 +78,12 @@ def check_indexing_backend(settings: Settings, environ: Mapping[str, str] = os.e
             "Set FILE_FENCES=postgres, or set INDEXING_BACKEND=ray.",
             code="INDEXING_BACKEND_CONFLICT",
         )
-    indexing_secrets_keys(environ)
+    try:
+        indexing_secrets_keys(environ)
+    except ConfigError as exc:
+        # Raised again with this switch's code and way out: the worker and the
+        # cipher, which read the keys too, have no backend to go back to.
+        raise ConfigError(f"{exc.message} Or set INDEXING_BACKEND=ray.", code="INDEXING_BACKEND_CONFLICT") from exc
     if local_whisper := local_whisper_formats(settings):
         raise ConfigError(
             f"LocalWhisperLoader is the loader of {', '.join(local_whisper)} (AUDIOLOADER, or "
@@ -96,14 +102,14 @@ def local_whisper_formats(settings: Settings) -> list[str]:
 def indexing_secrets_keys(environ: Mapping[str, str] = os.environ) -> list[str]:
     """The Fernet keys of ``INDEXING_SECRETS_KEY``, the current one first; refused when missing or malformed.
 
-    They encrypt the uploads' callback tokens in ``jobs``. Every process of the
-    queue needs them: the API encrypts, and any process's sweeper may decrypt.
+    They encrypt the uploads' callback tokens in ``jobs``: the API encrypts, and
+    the sweeper of an API process or of a queue worker may decrypt.
     """
     keys = [key.strip() for key in environ.get("INDEXING_SECRETS_KEY", "").split(",") if key.strip()]
     if not keys:
         raise ConfigError(
             "INDEXING_SECRETS_KEY is required by the Postgres indexing queue, which encrypts callback tokens with it. "
-            "Set the same Fernet key on the API and the queue workers."
+            "Set the same Fernet key on the API, the MCP server and the queue workers."
         )
     if not all(is_valid_fernet_key(key) for key in keys):
         raise ConfigError("INDEXING_SECRETS_KEY must contain valid Fernet keys.")

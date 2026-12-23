@@ -77,3 +77,5 @@ async def test_the_ray_listing_runs_off_the_event_loop(monkeypatch, async_client
         assert (await client.get("/actors/")).status_code == 200
 
     assert ran_in and ran_in[0] is not threading.current_thread()
+    # A thread of its own: a hung Ray dashboard must not use up the ones other blocking calls share.
+    assert ran_in[0].name.startswith("ray-actor-listing")

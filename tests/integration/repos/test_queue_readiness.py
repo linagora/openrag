@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import asyncpg
 import pytest
 from services.persistence.job_repo import PgJobRepository
@@ -43,7 +45,8 @@ async def test_the_check_reads_one_entry_of_the_queues_index(postgres_store):
         await conn.execute("SET LOCAL enable_seqscan = off")
         plan = "\n".join(row[0] for row in await conn.fetch(f"EXPLAIN {query}"))
     assert plan.startswith("Limit"), plan
-    assert "ix_jobs_queue" in plan, plan
+    # Either index that holds only the queued jobs serves it; the planner picks by cost.
+    assert re.search(r"Scan using ix_jobs_queue_(partition_)?claim on jobs", plan), plan
 
 
 async def test_unfinished_partition_jobs_are_the_queues_queued_and_running_ones(postgres_store):
