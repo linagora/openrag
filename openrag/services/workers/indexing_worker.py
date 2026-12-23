@@ -318,6 +318,7 @@ class QueueWorker:
         poll_min_seconds: float = CLAIM_POLL_MIN_SECONDS,
         poll_max_seconds: float = CLAIM_POLL_MAX_SECONDS,
         callback_sender: Any = None,
+        start_timeout: float | None = None,
     ) -> None:
         if not lanes:
             raise ValueError("A queue worker needs at least one lane.")
@@ -341,6 +342,7 @@ class QueueWorker:
         self._lease_seconds = lease_seconds
         self._grace = shutdown_grace_seconds
         self._vector_write_timeout = vector_write_timeout
+        self._start_timeout = start_timeout
         self._poll_min = poll_min_seconds
         self._poll_max = poll_max_seconds
         self._callback_sender = callback_sender
@@ -441,16 +443,16 @@ class QueueWorker:
     async def _start_lanes(self, log: Any) -> bool:
         """Start what the lanes parse with, before the first claim; False when asked to stop first.
 
-        A start that fails closes what it started and raises: the worker
-        exits with an error, having claimed nothing, and its deployment
-        restarts it. One stopped by a shutdown, or cancelled, closes what it
-        started too.
+        A start that fails, or outlasts ``start_timeout`` (a model load that
+        hangs), closes what it started and raises: the worker exits with an
+        error, having claimed nothing, and its deployment restarts it. One
+        stopped by a shutdown, or cancelled, closes what it started too.
         """
         assert self._shutdown is not None
         start = asyncio.ensure_future(self._runtime.start(self._lanes))
         stop = asyncio.ensure_future(self._shutdown.wait())
         try:
-            await asyncio.wait({start, stop}, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait({start, stop}, timeout=self._start_timeout, return_when=asyncio.FIRST_COMPLETED)
         except asyncio.CancelledError:
             # Cancelled from outside (the process is going): the start stops,
             # and what it started closes, before the cancel goes on.
@@ -465,11 +467,17 @@ class QueueWorker:
         finally:
             stop.cancel()
         if not start.done():
-            log.info("Queue worker asked to stop while its lanes started")
+            stopping = self._shutdown.is_set()
+            if stopping:
+                log.info("Queue worker asked to stop while its lanes started")
+            else:
+                log.error("The queue worker's lanes did not start in time", timeout_seconds=self._start_timeout)
             start.cancel()
             await asyncio.gather(start, return_exceptions=True)
             await self._close_engines()
-            return False
+            if stopping:
+                return False
+            raise TimeoutError(f"The queue worker's lanes did not start within {self._start_timeout:g} s")
         try:
             start.result()
         except BaseException:

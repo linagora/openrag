@@ -182,6 +182,9 @@ async def main(argv: Sequence[str] | None = None) -> None:
             open_heartbeat_repository=heartbeat_repository_opener(settings),
             shutdown_grace_seconds=args.shutdown_grace,
             vector_write_timeout=_vector_write_wait(settings.vectordb.timeout),
+            # The bound a model load had inside a file's conversion, before a
+            # worker started its engines ahead of the first claim.
+            start_timeout=settings.loader.parse_timeout,
         )
         loop = asyncio.get_running_loop()
         for signum in (signal.SIGTERM, signal.SIGINT):

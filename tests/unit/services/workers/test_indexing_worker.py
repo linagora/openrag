@@ -2045,6 +2045,37 @@ async def test_a_shutdown_while_the_lanes_start_closes_them_and_claims_nothing(m
 
 
 @pytest.mark.asyncio
+async def test_lanes_that_outlast_the_start_timeout_close_and_fail_the_worker(monkeypatch) -> None:
+    """A model load that hangs: the worker exits with an error, and its deployment restarts it."""
+    worker = _queue_worker(lanes=["gpu-marker"], start_timeout=0.05)
+    runtime = worker._runtime
+    started: list = []
+    _quiet_heartbeat(worker, monkeypatch, started)
+    start_cancelled = asyncio.Event()
+
+    async def start(lanes) -> None:
+        try:
+            await asyncio.Event().wait()  # an initializer that never returns
+        except asyncio.CancelledError:
+            start_cancelled.set()
+            raise
+
+    async def claim() -> list:
+        raise AssertionError("claimed before the lanes started")
+
+    runtime.start = start
+    worker._claim = claim
+
+    with pytest.raises(TimeoutError, match="did not start within 0.05 s"):
+        await asyncio.wait_for(worker.run(), 5)
+
+    assert start_cancelled.is_set()
+    assert runtime.lifecycle == [("close", ENGINE_CLOSE_GRACE_SECONDS)]
+    assert started == []
+    assert not worker.ready
+
+
+@pytest.mark.asyncio
 async def test_a_run_cancelled_while_the_lanes_start_stops_the_start_and_closes_them(monkeypatch) -> None:
     worker = _queue_worker(lanes=["gpu-marker"])
     runtime = worker._runtime
