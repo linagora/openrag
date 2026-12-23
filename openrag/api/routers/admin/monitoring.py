@@ -143,8 +143,13 @@ async def _render_metrics(request: Request) -> Response:
             except Exception:
                 # A scrape must remain available while readiness dependencies fail.
                 pass
-        await _refresh_ingest_tasks(request)
-        await _refresh_queue_lane_stats(request)
+        # At once, not one after the other: each is bounded by
+        # ``_QUEUE_INFO_TIMEOUT_SECONDS`` and never raises, so the scrape waits
+        # for the slower one only and keeps the budget it had before the queue
+        # gauges, for the rest of the exposition and for the next scrape
+        # waiting on the lock. ``return_exceptions``: a cancelled scrape keeps the
+        # lock until both have stopped, not only the first.
+        await asyncio.gather(_refresh_ingest_tasks(request), _refresh_queue_lane_stats(request), return_exceptions=True)
         content = await asyncio.to_thread(get_metrics)
     return Response(content=content, media_type="text/plain; version=0.0.4; charset=utf-8")
 
