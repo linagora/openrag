@@ -12,6 +12,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+import services.workers.indexing_worker as indexing_worker_module
 from core.models.catalog import DocumentStatus, IndexationJob
 from core.ports.task_state import TaskRef
 from services.workers.indexing_worker import Heartbeat, QueueWorker, _Run, new_lease_owner
@@ -669,7 +670,7 @@ async def test_a_failed_cleanup_still_gives_the_lease_back() -> None:
     [(DocumentStatus.CANCELLED, [("k", False)]), (DocumentStatus.QUEUED, []), (None, [])],
     ids=["ended", "requeued", "stale"],
 )
-async def test_a_give_back_that_ended_the_job_settles_its_upload(outcome, settled) -> None:
+async def test_a_give_back_that_ended_the_job_settles_its_upload(monkeypatch, outcome, settled) -> None:
     """A cancel asked before the commit: the give-back ends it CANCELLED under this attempt's token, and says so
     itself (CodeRabbit on #1614). The job's row isn't read: a read failing after the give-back's commit would lose
     the settlement, with the job already ended."""
@@ -678,6 +679,8 @@ async def test_a_give_back_that_ended_the_job_settles_its_upload(outcome, settle
         async def get_job(self, job_id: str) -> Any:
             raise ConnectionResetError("connection lost after the give-back's commit")
 
+    counted: list[str] = []
+    monkeypatch.setattr(indexing_worker_module, "record_document_terminal", counted.append)
     jobs = _Unreadable()
     jobs.give_back_outcome = outcome
     worker, runtime = _decider(jobs)
@@ -689,6 +692,8 @@ async def test_a_give_back_that_ended_the_job_settles_its_upload(outcome, settle
 
     assert run.ended == (DocumentStatus.CANCELLED if outcome == DocumentStatus.CANCELLED else None)
     assert runtime.settled == settled
+    # #1601: the give-back's own end is counted, once; no task-state actor sees it.
+    assert counted == (["CANCELLED"] if outcome == DocumentStatus.CANCELLED else [])
 
 
 class _Sent:
@@ -787,6 +792,54 @@ async def test_the_worker_learns_how_its_own_completion_ended_the_job(outcome, e
     await worker._task_state.complete(task, [])
 
     assert run.reporting and run.ended == ended
+
+
+@pytest.mark.asyncio
+async def test_a_first_claim_records_how_long_the_job_waited_in_the_queue(monkeypatch) -> None:
+    """#1601: from the enqueue to the first claim, both on the database's clock. A retry waited out its backoff,
+    not the queue."""
+    from datetime import UTC, datetime, timedelta
+
+    waits: list[tuple[str, datetime]] = []
+    monkeypatch.setattr(
+        indexing_worker_module, "observe_queue_wait_from", lambda created_at, *, now: waits.append((created_at, now))
+    )
+    created = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    first = _job(1, "job-1").model_copy(update={"created_at": created, "claimed_at": created + timedelta(seconds=7)})
+    retry = _job(2, "job-2").model_copy(update={"created_at": created, "claimed_at": created + timedelta(hours=1)})
+    jobs = _Jobs()
+    jobs.claimed = [first, retry]
+    worker, _ = _decider(jobs)
+    worker._concurrency = 2
+    worker._shutdown = asyncio.Event()
+    started: list[str] = []
+    worker._start = lambda job: started.append(job.id)
+
+    assert await worker._claim() == [first, retry]
+
+    assert waits == [(created.isoformat(), created + timedelta(seconds=7))]
+    assert started == ["job-1", "job-2"]
+
+
+@pytest.mark.asyncio
+async def test_a_worker_starts_its_ingest_counters_at_zero(monkeypatch) -> None:
+    """#1601: a series first scraped at 1 loses that event to ``increase()``."""
+    started: list[str] = []
+    monkeypatch.setattr(indexing_worker_module, "initialize_ingest_counters", lambda: started.append("ingest"))
+    monkeypatch.setattr(indexing_worker_module, "initialize_stage_writer_counters", lambda: started.append("stages"))
+    worker = _queue_worker()
+    monkeypatch.setattr(worker._heartbeat, "start", lambda: None)
+    monkeypatch.setattr(worker._heartbeat, "stop", lambda: None)
+
+    async def claim() -> list:
+        worker.request_shutdown()
+        return []
+
+    worker._claim = claim
+
+    await asyncio.wait_for(worker.run(), 5)
+
+    assert started == ["ingest", "stages"]
 
 
 @pytest.mark.asyncio

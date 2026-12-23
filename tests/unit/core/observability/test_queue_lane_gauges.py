@@ -195,6 +195,40 @@ async def test_the_scrape_waits_for_the_slower_sample_only_not_both_in_turn(monk
     assert overlapped == [True, True, True]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("slow", ["_refresh_ingest_tasks", "_refresh_queue_lane_stats", "_refresh_queue_lane_health"])
+async def test_a_cancelled_scrape_keeps_the_lock_until_every_sample_stopped(
+    monkeypatch: pytest.MonkeyPatch, slow: str
+) -> None:
+    """A sample still cleaning up must not clear a gauge the next scrape has just set."""
+    import api.routers.admin.monitoring as route
+
+    started = asyncio.Event()
+    lock_held_at_the_end: list[bool] = []
+
+    async def _quick(_request: Any) -> None:
+        await asyncio.sleep(60)
+
+    async def _slow_to_stop(_request: Any) -> None:
+        started.set()
+        try:
+            await asyncio.sleep(60)
+        finally:
+            await asyncio.sleep(0.05)
+            lock_held_at_the_end.append(route._scrape_lock.locked())
+
+    for sample in ("_refresh_ingest_tasks", "_refresh_queue_lane_stats", "_refresh_queue_lane_health"):
+        monkeypatch.setattr(route, sample, _slow_to_stop if sample == slow else _quick)
+
+    scrape = asyncio.create_task(route._render_metrics(_Request()))
+    await started.wait()
+    scrape.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await scrape
+
+    assert lock_held_at_the_end == [True]
+
+
 def test_the_lanes_are_a_closed_set() -> None:
     """The ``lane`` label is bounded by the code, which is what makes it safe to export."""
     assert set(QUEUE_LANES) == {"cpu", "gpu-marker", "gpu-docling", "remote"}

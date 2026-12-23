@@ -19,6 +19,13 @@ def _no_exit_watchdog(request, monkeypatch):
         monkeypatch.setattr(indexing_worker, "_arm_exit_watchdog", lambda failure: None)
 
 
+@pytest.fixture(autouse=True)
+def _no_metrics_port(request, monkeypatch):
+    """An in-process ``main`` would otherwise bind the default metrics port inside pytest."""
+    if "metrics" not in request.node.name:
+        monkeypatch.setattr(indexing_worker, "serve_metrics", lambda port, settings: None)
+
+
 def test_lanes_are_repeatable_and_deduplicated() -> None:
     args = indexing_worker.parse_args(["--lane", "cpu", "--lane", "remote", "--lane", "cpu"])
 
@@ -40,6 +47,56 @@ def test_lanes_are_repeatable_and_deduplicated() -> None:
 def test_bad_arguments_are_refused(argv) -> None:
     with pytest.raises(SystemExit):
         indexing_worker.parse_args(argv)
+
+
+def test_the_metrics_port_defaults_to_the_exporter_port_and_0_serves_none() -> None:
+    assert indexing_worker.parse_args(["--lane", "cpu"]).metrics_port == indexing_worker.DEFAULT_METRICS_PORT
+    assert indexing_worker.parse_args(["--lane", "cpu", "--metrics-port", "0"]).metrics_port == 0
+    assert indexing_worker.serve_metrics(0, SimpleNamespace()) is None
+
+
+@pytest.mark.parametrize("port", ["-1", "65536", "nine"])
+def test_a_bad_metrics_port_is_refused(port) -> None:
+    with pytest.raises(SystemExit):
+        indexing_worker.parse_args(["--lane", "cpu", "--metrics-port", port])
+
+
+def test_the_worker_serves_metrics_behind_the_scrape_token() -> None:
+    import socket
+    import urllib.error
+    import urllib.request
+
+    from core.config.infrastructure import ServerConfig
+
+    settings = SimpleNamespace(server=ServerConfig(metrics_token="s3cret"))
+    # A free port: bind one, then let the worker take it.
+    with socket.socket() as probe:
+        probe.bind(("", 0))
+        port = probe.getsockname()[1]
+    running = indexing_worker.serve_metrics(port, settings)
+    assert running is not None
+    try:
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=5)  # noqa: S310 - local
+        assert refused.value.code == 403
+        request = urllib.request.Request(f"http://127.0.0.1:{port}/metrics", headers={"Authorization": "Bearer s3cret"})
+        with urllib.request.urlopen(request, timeout=5) as response:  # noqa: S310 - local
+            assert response.status == 200
+    finally:
+        running.stop()
+
+
+@pytest.mark.parametrize("error", [OSError(98, "Address already in use"), ValueError("bad host")])
+def test_a_metrics_server_that_cannot_start_never_stops_the_worker(monkeypatch, error) -> None:
+    """It starts before the worker's shutdown is armed: anything it raised would skip that shutdown."""
+    from core.config.infrastructure import ServerConfig
+
+    def fails(port, server):
+        raise error
+
+    monkeypatch.setattr(indexing_worker, "start_metrics_server", fails)
+
+    assert indexing_worker.serve_metrics(9464, SimpleNamespace(server=ServerConfig(metrics_token="t"))) is None
 
 
 def test_a_zero_grace_is_an_immediate_drain_cutoff() -> None:
@@ -109,8 +166,28 @@ def test_it_refuses_the_local_whisper_loader(monkeypatch) -> None:
     """It transcribes in a Ray actor, which a queue worker doesn't have."""
     monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
 
-    with pytest.raises(ConfigError, match="AUDIOLOADER=OpenAIAudioLoader"):
+    with pytest.raises(ConfigError, match="AUDIOLOADER=OpenAIAudioLoader") as refused:
         indexing_worker.check_settings(_settings(audio="LocalWhisperLoader"))
+
+    # The worker doesn't read the switch: neither value of it would let it start.
+    assert "INDEXING_BACKEND" not in refused.value.message
+
+
+@pytest.mark.asyncio
+async def test_main_checks_the_settings_before_it_builds_anything(monkeypatch) -> None:
+    from core.config.root import Settings
+
+    settings = Settings()
+    assert settings.loader.file_fences != "postgres"
+    container = MagicMock()
+    monkeypatch.setattr(indexing_worker, "load_config", lambda: settings)
+    monkeypatch.setattr(indexing_worker, "MilvusVectorStore", MagicMock())
+    monkeypatch.setattr(indexing_worker, "ServiceContainer", container)
+
+    with pytest.raises(ConfigError, match="FILE_FENCES=postgres"):
+        await indexing_worker.main(["--lane", "cpu"])
+
+    container.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -244,7 +321,7 @@ async def shutdown(container):
 
 ServiceContainer.initialize_indexing_worker = initialize
 ServiceContainer.shutdown = shutdown
-asyncio.run(indexing_worker.main(["--lane", "cpu"]))
+asyncio.run(indexing_worker.main(["--lane", "cpu", "--metrics-port", "0"]))
 """
 
 

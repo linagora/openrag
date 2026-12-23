@@ -455,12 +455,12 @@ class JobRepository(ABC):
         """Open one repeatable-read snapshot for task-list metadata and page reads."""
 
     @abstractmethod
-    async def count_jobs(self) -> dict[str, int]:
-        """Return durable task counts grouped by status."""
+    async def count_jobs(self, *, exclude_ids: Sequence[str] = ()) -> dict[str, int]:
+        """Return durable task counts grouped by status, without the ``exclude_ids`` rows."""
 
+    @abstractmethod
     async def check_queue_readable(self) -> None:
         """Raise unless the queue's table can be read: readiness with the queue backend."""
-        raise NotImplementedError
 
     @abstractmethod
     async def queue_lane_stats(self) -> dict[str, QueueLaneStats]:
