@@ -754,8 +754,12 @@ class PgJobRepository(JobRepository):
         cap takes nothing more, but its candidates keep their turns, and a
         solo job whose turn comes there stops the claim, so a worker serving
         several lanes drains for it whichever lane keeps it busy. Its refills
-        read only the lanes with room: what a full lane holds past its first
-        read waits behind that lane's own head anyway.
+        read only the lanes with room. A solo job of a full lane that the
+        first read missed, past rows this claim could not take, then lets it
+        take jobs of other lanes queued after that job. Rows other claims took
+        have left the queue, so the next claim's first read meets the solo job;
+        rows of a partition being deleted keep that up until the delete ends
+        them.
         """
         if lease_seconds <= 0:
             raise ValueError("Queue claim lease_seconds must be positive.")

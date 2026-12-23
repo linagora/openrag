@@ -3,7 +3,7 @@
 #   docker compose -f docker-compose.yaml -f s3.docker-compose.yaml up -d                # GPU
 #   docker compose -f docker-compose.yaml -f s3.docker-compose.yaml --profile cpu up -d  # CPU
 #
-# It applies to the API and to the queue worker alike. Without it the stack keeps UPLOAD_STORE=fs. By default the bucket is
+# It applies to the API and to the queue workers alike. Without it the stack keeps UPLOAD_STORE=fs. By default the bucket is
 # S3_BUCKET (openrag-uploads) on the stack's own SILO, the store Milvus already
 # uses, reached with its MINIO_* credentials. Point S3_ENDPOINT_URL,
 # AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in .env at another S3-compatible
