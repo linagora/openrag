@@ -714,8 +714,9 @@ class QueueWorker:
             if indexed_by_job == job.id:
                 # An earlier attempt committed and died before settling. It
                 # redoes the workspace attachment and settles with the degraded
-                # stages its commit recorded on the job. A replace's leftovers
-                # (the old chunks, original and topic tags) stay, for later cleanup.
+                # stages its commit recorded on the job. The topic tags were
+                # written with that commit. A replace's leftovers (the old
+                # chunks and original) stay, for later cleanup.
                 # A catalog lookup can outlast the lease. Verify ownership before
                 # writing workspace membership. A late cancel cannot undo a commit.
                 renewed = await self._jobs.heartbeat_jobs(

@@ -1017,7 +1017,7 @@ class PartitionService:
         """Return the document-level topic tags stored for one file.
 
         Reads through the existing topic-tag repository (populated at indexing
-        by ``indexer_actor._replace_topic_tags_if_needed``). An empty list
+        by the worker, a queue attempt's with its catalog commit). An empty list
         means the file has no tags — tagging disabled, not yet run, or the
         tagger returned nothing. Repository errors propagate like any other
         catalog read failure; they are never masked as "no tags".
