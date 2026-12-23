@@ -6,7 +6,7 @@ import asyncio
 import re
 import threading
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from typing import Any
 from unittest.mock import MagicMock
@@ -534,7 +534,12 @@ def _row(status: str, *, attempt: int = 2, owner: str | None = "me", error_code:
 
 
 def _decider(
-    jobs: _Jobs, *, indexed_by_job: str | None = None, sender: Any = None, vectors: _Vectors | None = None
+    jobs: _Jobs,
+    *,
+    indexed_by_job: str | None = None,
+    sender: Any = None,
+    vectors: _Vectors | None = None,
+    lanes: Sequence[str] = ("cpu",),
 ) -> tuple[QueueWorker, Any]:
     async def open_repository():
         raise AssertionError("not started")
@@ -545,7 +550,7 @@ def _decider(
         job_repo=jobs,
         document_repo=_Documents(indexed_by_job),
         vector_store=vectors or _Vectors(),
-        lanes=["cpu"],
+        lanes=list(lanes),
         concurrency=1,
         open_heartbeat_repository=open_repository,
         owner="me",
@@ -1021,8 +1026,8 @@ async def test_a_recovered_commit_attaches_its_workspaces_under_its_token() -> N
     assert runtime.attach_to_workspaces.await_args.kwargs["queue_attempt"] == (2, worker.owner)
 
 
-def _pdf_run() -> _Run:
-    job = IndexationJob(id="job-1", partition="p", file_id="f1", filename="a.pdf", attempt=1, lane="cpu")
+def _pdf_run(lane: str = "cpu", filename: str = "a.pdf") -> _Run:
+    job = IndexationJob(id="job-1", partition="p", file_id="f1", filename=filename, attempt=1, lane=lane)
     return _Run(job=job)
 
 
@@ -1055,6 +1060,51 @@ async def test_a_job_whose_file_now_parses_on_another_lane_is_given_back_there_u
         }
     ]
     assert calls == []  # not started, not prepared, no failure reported
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("lanes", "queued_on", "filename", "mimetype", "now_on"),
+    [
+        # An email routes by its PDF attachments' backend: Docling, which this Marker worker doesn't load.
+        (["gpu-marker"], "gpu-marker", "m.eml", "message/rfc822", "gpu-docling"),
+        # A worker serving both lanes: the job moves to the one it now parses on, its slot counted there.
+        (["gpu-marker", "cpu"], "gpu-marker", "a.pdf", "application/pdf", "cpu"),
+    ],
+    ids=["email-to-an-engine-this-worker-lacks", "to-this-worker-s-other-lane"],
+)
+async def test_a_job_goes_to_its_new_lane_when_that_lane_s_engine_is_elsewhere_or_this_worker_serves_it(
+    lanes, queued_on, filename, mimetype, now_on
+) -> None:
+    jobs = _Jobs()
+    worker, runtime = _decider(jobs, lanes=lanes)
+    calls: list[str] = []
+    _ordered(worker, runtime, calls)
+    runtime.lane = now_on
+
+    await worker._run_attempt(
+        _pdf_run(queued_on, filename), {}, {"file_id": "f1", "mimetype": mimetype}, "/data/f", MagicMock()
+    )
+
+    assert runtime.routed == [(filename, mimetype, None)]
+    assert [(entry["lane"], entry["delay_seconds"]) for entry in jobs.given_back] == [(now_on, REROUTE_DELAY_SECONDS)]
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_gpu_job_whose_file_now_parses_on_cpu_runs_here() -> None:
+    """The cpu lane's parsers need no engine and run on any worker: given back, the job would wait for a cpu worker."""
+    jobs = _Jobs()
+    worker, runtime = _decider(jobs, lanes=["gpu-marker"])
+    calls: list[str] = []
+    stop = _ordered(worker, runtime, calls)
+    runtime.lane = "cpu"  # the PDF loader became PyMuPDF since the enqueue
+
+    with pytest.raises(stop):
+        await worker._run_attempt(_pdf_run("gpu-marker"), {}, {"file_id": "f1"}, "/data/a.pdf", MagicMock())
+
+    assert jobs.given_back == []
+    assert calls == ["start", "prepare", "check"]
 
 
 @pytest.mark.asyncio

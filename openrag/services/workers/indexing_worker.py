@@ -14,9 +14,10 @@ a stage that holds the event loop for minutes doesn't lose its lease.
   chunks unless it committed.
 - A job whose cancel is requested stops before its next pipeline stage and
   ends ``CANCELLED``.
-- A job whose file now parses on another lane than the one it was queued on
-  (the PDF loader changed since) is given back on that lane before it runs,
-  uncharged.
+- A job whose file now parses with an engine this worker doesn't run, or on
+  another of its own lanes (the PDF loader changed since it was queued), is
+  given back on that lane before it runs, uncharged. One whose parser now
+  needs no engine (the cpu lane's) runs here.
 - A heartbeat that fails for a full lease stops every job (self-fencing), at
   that deadline: the sweeper may already have handed them to another worker.
   The worker then exits with an error, as when the heartbeat thread dies.
@@ -50,6 +51,7 @@ from core.utils.error_summary import failure_reason_from_exception
 from core.utils.failure_kind import classify_failure
 from core.utils.logging import get_logger
 from services.workers.jobs_task_state import JobsTaskState
+from services.workers.parsers.routing import backend_for_lane
 from services.workers.queue_sweeper import send_queue_callback
 from services.workers.stages.store import remove_attempt_vectors, remove_earlier_attempt_vectors
 
@@ -849,14 +851,16 @@ class QueueWorker:
             # The lane was chosen at the enqueue, from the PDF loader the API
             # had then; the parse resolves it again from this worker's. A job
             # queued before the loader changed would fail on the lane guard
-            # (a PDF), or lose its PDF attachments (an email): it goes to its
-            # new lane instead, unstarted and uncharged.
-            lane = job.lane
+            # (a PDF), or lose its PDF attachments (an email), when its parser
+            # now needs an engine: it goes to that engine's lane instead,
+            # unstarted and uncharged. A parser that needs none (the cpu lane's)
+            # runs on any worker, so that job runs here: given back, it would
+            # wait on a deployment that runs no cpu worker.
             if job.filename is not None:
                 lane = self._runtime.lane_for(job.filename, metadata.get("mimetype"), indexation_config)
-            if lane != job.lane:
-                await self._reroute(run, lane, log)
-                return
+                if lane != job.lane and (lane in self._lanes or backend_for_lane(lane) is not None):
+                    await self._reroute(run, lane, log)
+                    return
             if not await self._task_state.start(task):
                 return
             # The registry first: an endpoint registered since this worker
