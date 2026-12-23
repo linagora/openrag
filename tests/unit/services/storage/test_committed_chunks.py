@@ -44,6 +44,19 @@ async def test_rows_of_a_file_the_catalog_does_not_list_are_kept():
     assert REGISTRY.get_sample_value(_METRIC) - before == 1
 
 
+async def test_a_short_file_is_read_again_without_counting_anything_as_stale():
+    repo = _catalog({("p", "f"): _COMMITTED})
+    repo.get_indexed_versions.return_value = {("p", "f"): (_COMMITTED, 2)}
+    reread = AsyncMock(return_value=[_row(1, "f", _COMMITTED), _row(2, "f", _COMMITTED)])
+    before = REGISTRY.get_sample_value(_METRIC)
+
+    kept = await drop_stale_rows(repo, [_row(1, "f", _COMMITTED)], partition="p", reread=reread)
+
+    assert [row["_id"] for row in kept] == [1, 2]
+    reread.assert_awaited_once_with(["f"])
+    assert REGISTRY.get_sample_value(_METRIC) == before
+
+
 async def test_a_catalog_failure_propagates():
     """Showing the rows unchecked could show a version that was replaced."""
     repo = AsyncMock()

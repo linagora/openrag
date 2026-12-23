@@ -1081,6 +1081,10 @@ class PartitionService:
         to the vector store so the document detail view costs O(file) instead of
         O(partition). ``limit`` caps the number of chunks returned (a defensive
         bound for pathologically large files).
+
+        Only each file's committed version is returned. A file the store read
+        caught part-way through an upload or a replacement that has committed
+        since is read once more (see ``drop_stale_rows``).
         """
         _validate_limit(limit)
         await self._ensure_partition(partition)
@@ -1097,8 +1101,9 @@ class PartitionService:
         async def read(filters: dict[str, Any]) -> list[dict[str, Any]]:
             return await self._vector_store.query_chunks_by_filter(self._collection, filters, output_fields=["*"])
 
-        # Only the committed version of each file, before the limit so it counts what is shown. A
-        # file replaced while the partition was being read is read again, or it would be missing or cut short.
+        # Only the committed version of each file, before the limit so it counts what is shown. A file
+        # uploaded or replaced while the partition was being read is read again, or it would be missing
+        # or cut short.
         rows = await drop_stale_rows(
             self._document_repo,
             await read(filters),

@@ -253,16 +253,21 @@ class FakeDocumentRepo:
         listing: dict | None = None,
         metadata: dict | None = None,
         indexed: dict | None = None,
+        chunk_counts: dict | None = None,
     ):
         self._files = files or set()
         self._listing = listing if listing is not None else {}
         self._metadata = metadata
         #: ``indexed_at`` of the catalog row by ``(partition, file_id)``, as ``get_indexed_documents`` returns it.
         self._indexed = indexed or {}
+        self._chunk_counts = chunk_counts or {}
         self.list_calls: list[dict] = []
 
     async def get_indexed_documents(self, keys) -> dict:
         return {key: self._indexed[key] for key in keys if key in self._indexed}
+
+    async def get_indexed_versions(self, keys) -> dict:
+        return {key: (self._indexed[key], self._chunk_counts.get(key)) for key in keys if key in self._indexed}
 
     async def file_exists_in_partition(self, file_id: str, partition: str) -> bool:
         return (file_id, partition) in self._files
@@ -1726,6 +1731,63 @@ async def test_list_all_chunks_reads_a_file_with_only_older_chunks_twice_and_no_
 
     assert len(asked) == 2
     assert REGISTRY.get_sample_value(metric) - before == 2, "the two chunks are counted once, not once per read"
+
+
+def _counted_repo(**counts: int | None) -> FakeDocumentRepo:
+    """A catalog of partition ``p`` listing each file at the committed version with its ``chunk_count``."""
+    keys = {("p", file_id): count for file_id, count in counts.items()}
+    return FakeDocumentRepo(indexed=dict.fromkeys(keys, _COMMITTED), chunk_counts=keys)
+
+
+async def test_list_all_chunks_returns_the_whole_file_when_the_first_read_caught_part_of_its_first_upload():
+    """No row is stale then: only the catalog's chunk count shows that the file is cut short."""
+    vstore = FakeVectorStore(rows=_version_rows("f", stale=0, current=1))
+    asked = _replaced_during_the_first_read(vstore, _version_rows("f", stale=0, current=3))
+    svc = _svc(prepo=FakePartitionRepo({"p"}), drepo=_counted_repo(f=3), vstore=vstore)
+
+    out = await svc.list_all_chunks("p", include_embedding=False)
+
+    assert [c["metadata"]["_id"] for c in out] == ["f-0", "f-1", "f-2"]
+    assert asked == [{"partition": "p"}, {"partition": "p", "file_id": ["f"]}]
+
+
+@pytest.mark.parametrize("count", [3, None])
+async def test_list_all_chunks_reads_once_a_complete_file_or_one_with_no_chunk_count(count):
+    vstore = FakeVectorStore(rows=_version_rows("f", stale=0, current=3))
+    asked = _replaced_during_the_first_read(vstore, vstore._rows)
+    svc = _svc(prepo=FakePartitionRepo({"p"}), drepo=_counted_repo(f=count), vstore=vstore)
+
+    assert len(await svc.list_all_chunks("p", include_embedding=False)) == 3
+
+    assert len(asked) == 1
+
+
+async def test_list_all_chunks_reads_stale_and_short_files_again_together():
+    complete = _version_rows("a", stale=0, current=2)
+    vstore = FakeVectorStore(
+        rows=complete + _version_rows("b", stale=2, current=0) + _version_rows("c", stale=0, current=1)
+    )
+    asked = _replaced_during_the_first_read(
+        vstore, complete + _version_rows("b", stale=0, current=2) + _version_rows("c", stale=0, current=2)
+    )
+    svc = _svc(prepo=FakePartitionRepo({"p"}), drepo=_counted_repo(a=2, b=2, c=2), vstore=vstore)
+
+    out = await svc.list_all_chunks("p", include_embedding=False)
+
+    assert [c["metadata"]["_id"] for c in out] == ["a-0", "a-1", "b-0", "b-1", "c-0", "c-1"]
+    assert asked == [{"partition": "p"}, {"partition": "p", "file_id": ["b", "c"]}]
+
+
+async def test_list_all_chunks_returns_a_file_still_short_after_one_more_read():
+    """Chunks lost from the store must not be read for again and again, nor hide the ones left."""
+    vstore = FakeVectorStore(rows=_version_rows("f", stale=0, current=2))
+    asked = _replaced_during_the_first_read(vstore, vstore._rows)
+    svc = _svc(prepo=FakePartitionRepo({"p"}), drepo=_counted_repo(f=3), vstore=vstore)
+
+    out = await svc.list_all_chunks("p", include_embedding=False)
+
+    assert [c["metadata"]["_id"] for c in out] == ["f-0", "f-1"]
+    assert len(asked) == 2
 
 
 async def test_drop_stale_chunk_rows_is_what_the_mcp_tools_use():
