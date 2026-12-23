@@ -83,14 +83,16 @@ is this release's chart version.
 2. Scale OpenRAG to zero, so that no pod of the previous release deploys the
    application again, and wait for its pods to be gone (if `kubectl wait` reports
    no matching resources, they already are). Then delete the application, and
-   wait until it is gone: `serve shutdown` only sends the request.
+   wait until it is gone: `serve shutdown` only sends the request. The loop
+   prints `deleted` within 10 minutes; if it doesn't, run the `serve status`
+   command by hand and go on only once it says the application does not exist.
 
    ```bash
    kubectl scale -n "$NS" deploy/"$FULLNAME-openrag" --replicas=0
    kubectl wait -n "$NS" pod -l app.kubernetes.io/name=openrag,app.kubernetes.io/instance="$FULLNAME" --for=delete --timeout=10m
    HEAD_POD=$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster",ray.io/node-type=head -o name)
    kubectl exec -n "$NS" "$HEAD_POD" -- /app/.venv/bin/serve shutdown -a http://localhost:8265 -y
-   until kubectl exec -n "$NS" "$HEAD_POD" -- /app/.venv/bin/serve status -a http://localhost:8265 -n default 2>&1 | grep -q 'does not exist'; do sleep 5; done
+   for _ in $(seq 120); do kubectl exec -n "$NS" "$HEAD_POD" -- /app/.venv/bin/serve status -a http://localhost:8265 -n default 2>&1 | grep -q 'does not exist' && echo deleted && break; sleep 5; done
    ```
 
 3. Run `helm upgrade` with the same values and flags, without `--dry-run`. It
