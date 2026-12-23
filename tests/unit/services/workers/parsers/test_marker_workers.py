@@ -133,6 +133,8 @@ def test_force_kill_executor_treats_a_crashed_child_as_gone(monkeypatch):
     executor = concurrent.futures.ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("fork"))
     with pytest.raises(concurrent.futures.process.BrokenProcessPool):
         executor.submit(os._exit, 9).result(timeout=60)
+    # The future fails before the pool's own thread reaps the child: wait for it.
+    executor._executor_manager_thread.join(timeout=60)
     crashed = next(iter(executor._processes.values()))
     assert crashed.exitcode == 9
 
