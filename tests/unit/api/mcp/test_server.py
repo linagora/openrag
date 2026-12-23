@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 from api.mcp import auth_context as ac
 from api.mcp import server
+from cryptography.fernet import Fernet
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -283,6 +284,15 @@ async def test_startup_shuts_down_container_when_initialize_fails(monkeypatch):
     assert server._container is None
 
 
+def _audio_through_an_endpoint(settings, backend: str):
+    """The queue backend refuses the local Whisper loader, which transcribes on Ray."""
+    file_loaders = settings.loader.file_loaders
+    if backend != "queue":
+        return file_loaders
+    local = {ext for ext, loader in file_loaders.model_dump().items() if loader == "LocalWhisperLoader"}
+    return file_loaders.model_copy(update=dict.fromkeys(local, "OpenAIAudioLoader"))
+
+
 def _mcp_startup(monkeypatch, backend: str) -> list[str]:
     """Run with *backend*; Ray and the worker bootstrap record a call, and fail if they are not expected."""
     calls: list[str] = []
@@ -296,7 +306,13 @@ def _mcp_startup(monkeypatch, backend: str) -> list[str]:
 
     # Ray Serve off, whatever the environment sets.
     fences = "postgres" if backend == "queue" else server.config.loader.file_fences
-    loader = server.config.loader.model_copy(update={"indexing_backend": backend, "file_fences": fences})
+    loader = server.config.loader.model_copy(
+        update={
+            "indexing_backend": backend,
+            "file_fences": fences,
+            "file_loaders": _audio_through_an_endpoint(server.config, backend),
+        }
+    )
     ray_settings = server.config.ray.model_copy(
         update={"serve": server.config.ray.serve.model_copy(update={"enable": False})}
     )
@@ -304,9 +320,18 @@ def _mcp_startup(monkeypatch, backend: str) -> list[str]:
     monkeypatch.setattr(server.ray, "is_initialized", lambda: False)
     monkeypatch.setattr(server.ray, "init", lambda *args, **kwargs: calls.append("ray.init"))
     monkeypatch.setattr(server, "ensure_worker_bootstrap", lambda settings: calls.append("worker bootstrap"))
-    monkeypatch.setattr(server, "ServiceContainer", lambda _config: Container())
+
+    def build_container(_config):
+        from services.inference import runtime
+
+        # Whether the services the container builds find a concurrency limiter.
+        calls.append("container built with a limiter" if runtime.concurrency_limiter() else "container built")
+        return Container()
+
+    monkeypatch.setattr(server, "ServiceContainer", build_container)
     monkeypatch.setattr(server, "_container", None)
     monkeypatch.delenv("RAY_ADDRESS", raising=False)
+    monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
     return calls
 
 
@@ -319,7 +344,7 @@ async def test_the_queue_backend_starts_the_mcp_server_without_ray(monkeypatch):
 
     await server._startup()
 
-    assert calls == ["container"]
+    assert calls == ["container built with a limiter", "container"]
     assert server._container is not None
 
 
@@ -329,7 +354,7 @@ async def test_the_ray_backend_starts_ray_for_the_mcp_server(monkeypatch):
 
     await server._startup()
 
-    assert calls == ["ray.init", "worker bootstrap", "container"]
+    assert calls == ["ray.init", "worker bootstrap", "container built", "container"]
 
 
 @pytest.mark.asyncio

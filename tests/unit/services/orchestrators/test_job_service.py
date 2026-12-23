@@ -1925,6 +1925,26 @@ async def test_active_task_counts_include_durable_rows_a_restarted_actor_forgot(
 
 
 @pytest.mark.asyncio
+async def test_active_task_counts_without_the_actor_count_the_jobs_rows():
+    """#1601: without Ray the ingest-task gauge reads the ``jobs`` table alone, by status."""
+    from core.models.catalog import DocumentStatus
+
+    repo = FakeJobRepo(
+        [
+            _job(id="q1", status=DocumentStatus.QUEUED, completed_at=None),
+            _job(id="s1", status=DocumentStatus.SERIALIZING, completed_at=None),
+            _job(id="s2", status=DocumentStatus.SERIALIZING, completed_at=None),
+            _job(id="done"),
+        ]
+    )
+
+    counts = await JobService(None, job_repo=repo).get_active_task_counts()
+
+    assert counts == {"QUEUED": 1, "SERIALIZING": 2}
+    assert repo.calls == ["count_jobs"]
+
+
+@pytest.mark.asyncio
 async def test_active_task_counts_reconcile_like_get_queue_info():
     """Actor-only tasks add to the durable counts; a live terminal state wins over a stale durable one."""
     from core.models.catalog import DocumentStatus
@@ -1942,6 +1962,32 @@ async def test_active_task_counts_reconcile_like_get_queue_info():
 
     assert counts == {"QUEUED": 2, "SERIALIZING": 0}
     assert counts == (await service.get_queue_info())["tasks"]["active_statuses"]
+
+
+@pytest.mark.asyncio
+async def test_queue_lane_stats_fill_every_lane_and_zero_the_empty_ones():
+    from core.models.catalog import QUEUE_LANES
+    from core.ports.job_repo import QueueLaneStats
+
+    class _Repo(FakeJobRepo):
+        async def queue_lane_stats(self):
+            return {"cpu": QueueLaneStats(queued=4, oldest_waiting_seconds=12.0)}
+
+    stats = await JobService(FakeTSM(), job_repo=_Repo([])).get_queue_lane_stats()
+
+    assert set(stats) == set(QUEUE_LANES)
+    assert stats["cpu"] == QueueLaneStats(queued=4, oldest_waiting_seconds=12.0)
+    assert stats["gpu-marker"] == QueueLaneStats(queued=0, oldest_waiting_seconds=None)
+
+
+@pytest.mark.asyncio
+async def test_queue_lane_stats_without_a_job_repo_are_every_lane_empty():
+    from core.models.catalog import QUEUE_LANES
+
+    stats = await JobService(FakeTSM(), job_repo=None).get_queue_lane_stats()
+
+    assert set(stats) == set(QUEUE_LANES)
+    assert all(lane.queued == 0 and lane.oldest_waiting_seconds is None for lane in stats.values())
 
 
 class _RowWrittenBetweenReads(FakeJobRepo):
