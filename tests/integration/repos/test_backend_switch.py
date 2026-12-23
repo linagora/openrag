@@ -13,6 +13,7 @@ import pytest
 import pytest_asyncio
 from core.models.catalog import DocumentStatus, FileFenceKind, IndexationJob
 from cryptography.fernet import Fernet
+from services.persistence.job_repo import PgJobRepository
 
 from .test_file_quota_reservations import _create_user, _reservations
 from .test_job_cancellation import _upload_cleanups
@@ -160,13 +161,14 @@ async def test_a_renewal_committed_just_before_the_fences_lock_keeps_the_ray_tas
     await _ray_job(postgres_store, "ray-1")
     await _ray_fence(postgres_store, "ray-1")
     await postgres_store.pool.execute("UPDATE file_fences SET expires_at = now() - interval '1 second'")
-    take_lock = postgres_store.job_repo._try_lock_queue_file
+    take_lock = PgJobRepository._try_lock_queue_file
 
     async def renewed_then_locked(connection, partition, file_id):
         await postgres_store.pool.execute("UPDATE file_fences SET expires_at = now() + interval '120 seconds'")
         return await take_lock(connection, partition, file_id)
 
-    monkeypatch.setattr(postgres_store.job_repo, "_try_lock_queue_file", renewed_then_locked)
+    # On the class: undone on the shared repository, the patch would leave an attribute that hides later ones.
+    monkeypatch.setattr(PgJobRepository, "_try_lock_queue_file", staticmethod(renewed_then_locked))
 
     failed = await postgres_store.job_repo.fail_abandoned_ray_jobs(error="switched", before=_five_minutes_ago())
 
