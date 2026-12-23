@@ -603,3 +603,20 @@ async def test_csv_truncated_bom_is_parsed_like_its_source_path_twin(raw, tmp_pa
     from_path = list(CsvParser().iter_batches(Document(id="d", filename="t.csv", source_path=str(path))))
     from_bytes = list(CsvParser().iter_batches(Document(id="d", filename="t.csv", raw_bytes=raw)))
     assert from_bytes == from_path == []
+
+
+@pytest.mark.parametrize("source_kind", ["bytes", "path"])
+async def test_csv_double_bom_before_quoted_header_is_stripped(tmp_path, source_kind):
+    """Repeated leading UTF-8 BOMs still leave a clean quoted first header across delimiter sniffing."""
+    raw = b'\xef\xbb\xbf\xef\xbb\xbf"id",name\n1,Alice\n'
+    if source_kind == "path":
+        path = tmp_path / "double-bom.csv"
+        path.write_bytes(raw)
+        document = Document(id="d", filename="double-bom.csv", source_path=str(path))
+    else:
+        document = Document(id="d", filename="double-bom.csv", raw_bytes=raw)
+
+    result = await CsvParser().parse(document)
+
+    assert result.text_blocks[0].metadata["csv_columns"] == ["id", "name"]
+    assert result.text_blocks[0].text == "| id | name |\n| --- | --- |\n| 1 | Alice |"
