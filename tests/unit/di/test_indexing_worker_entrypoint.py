@@ -166,8 +166,28 @@ def test_it_refuses_the_local_whisper_loader(monkeypatch) -> None:
     """It transcribes in a Ray actor, which a queue worker doesn't have."""
     monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
 
-    with pytest.raises(ConfigError, match="AUDIOLOADER=OpenAIAudioLoader"):
+    with pytest.raises(ConfigError, match="AUDIOLOADER=OpenAIAudioLoader") as refused:
         indexing_worker.check_settings(_settings(audio="LocalWhisperLoader"))
+
+    # The worker doesn't read the switch: neither value of it would let it start.
+    assert "INDEXING_BACKEND" not in refused.value.message
+
+
+@pytest.mark.asyncio
+async def test_main_checks_the_settings_before_it_builds_anything(monkeypatch) -> None:
+    from core.config.root import Settings
+
+    settings = Settings()
+    assert settings.loader.file_fences != "postgres"
+    container = MagicMock()
+    monkeypatch.setattr(indexing_worker, "load_config", lambda: settings)
+    monkeypatch.setattr(indexing_worker, "MilvusVectorStore", MagicMock())
+    monkeypatch.setattr(indexing_worker, "ServiceContainer", container)
+
+    with pytest.raises(ConfigError, match="FILE_FENCES=postgres"):
+        await indexing_worker.main(["--lane", "cpu"])
+
+    container.assert_not_called()
 
 
 @pytest.mark.asyncio
