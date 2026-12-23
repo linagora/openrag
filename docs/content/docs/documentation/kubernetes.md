@@ -584,8 +584,19 @@ after a `METRICS_TOKEN` change. `AUTH_TOKEN` is different: the admin token is st
 database, and the first OpenRAG process that initializes with the new value writes it there.
 The old token works until then and is refused afterwards. A process that starts later with
 the old value, during a rolling update or in an old Ray pod, leaves the new token in place
-and logs a warning. So does any value the admin token had before: to rotate, pick a value
-never used before.
+and logs a warning. To rotate, pick a value never used before: a previous one is ignored.
+
+The old token can still come back in two cases:
+
+- A process running a release without this protection starts with the old value. Replace all
+  of them before you rely on it.
+- The old value was never recorded: it was replaced before the upgrade to a release with this
+  protection, or through `POST /users/1/regenerate_token`. A process that starts with it is
+  then taken for a rotation, and the token it replaces is ignored from then on.
+
+Once no old pod is left, check that the new token is accepted and the old one refused. If
+not, set `AUTH_TOKEN` to another value never used before: restarting with the same one may
+not be enough.
 
 With `ray.enabled: true`, also delete the Ray pods after any rotation, whichever provider
 you use. KubeRay never replaces a running Ray pod when the cluster's spec changes, so the

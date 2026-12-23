@@ -21,9 +21,16 @@ earlier value leaves the new token in place and logs a warning, where it used to
 own value back. This is what happened during a rolling update, or in an old Ray pod, after a
 rotation: clients using the new token were refused.
 
-The values recorded are those replaced from this release on. To rotate, pick a value never
-used before: setting `AUTH_TOKEN` back to a previous one, to undo a rotation for instance, is
-now ignored. `AUTH_TOKEN` still overrides a token regenerated through
+To rotate, pick a value never used before: setting `AUTH_TOKEN` back to a previous one, to
+undo a rotation for instance, is now ignored.
+
+The protection starts once every process runs this release: an older one still writes its own
+value back. Finish the upgrade before you rotate. Values replaced before the upgrade, or
+through `POST /users/1/regenerate_token`, are not recorded, so one of them can still come
+back. After a rotation, check that the new token is accepted and the old one refused; if not,
+set `AUTH_TOKEN` to another value never used before.
+
+`AUTH_TOKEN` still overrides a token regenerated through
 `POST /users/1/regenerate_token` at the next start, as before.
 
 ## OpenRAG 2.3.8: a replace keeps the file's metadata
