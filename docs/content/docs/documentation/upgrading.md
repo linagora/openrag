@@ -758,14 +758,18 @@ What differs on `queue`:
   `gpu-marker` or `gpu-docling`, and so does every email when `PDFLOADER` is one of
   them. Compose has a worker for the `cpu` lane only:
   keep `PDFLOADER=PyMuPDFLoader`, and no preset with another parser, unless you run
-  such a worker yourself (`python -m di.indexing_worker --lane gpu-marker`). A file
-  whose lane has no worker stays `QUEUED`.
+  such a worker yourself (`python -m di.indexing_worker --lane gpu-marker`). The
+  `legal` and `finance` presets created at startup are such presets: they read PDFs with
+  Marker, so change their `parsing_strategy` before using them. A file whose lane has no
+  worker stays `QUEUED`, and `/ready` doesn't report it.
 - **`extractText`** refuses a PDF whose loader is Marker or Docling with
   `409 PDF_LOADER_NEEDS_RAY`.
 - **A second replace of a file being indexed** is accepted, and the last one wins.
   See [Concurrent operations on one file](/openrag/documentation/api/#concurrent-operations-on-one-file).
 - **Ray Serve and Ray clusters** don't apply: the API refuses to start with
   `ENABLE_RAY_SERVE=true` or a `RAY_ADDRESS`.
+- **LLM concurrency** is split between chat and indexing. See
+  [LLM concurrency with `INDEXING_BACKEND=queue`](#openrag-unreleased-llm-concurrency-with-indexing_backendqueue).
 
 The Helm chart does not deploy queue workers yet: keep `ray` on Kubernetes.
 
@@ -788,15 +792,22 @@ To move a Docker Compose deployment to `queue`, from `infra/compose/`:
    AUDIOLOADER=OpenAIAudioLoader
    ```
 
-3. Start the API and the worker, with the profiles you already use:
-   `docker compose --profile queue up -d`.
+3. Start the API and the worker. Name both profiles: `--profile queue` alone starts the
+   worker but leaves the API as it was, on `ray`.
+
+   ```sh
+   docker compose --profile "" --profile queue up -d    # GPU deployment
+   docker compose --profile cpu --profile queue up -d   # CPU deployment
+   ```
+
 4. Check that `GET /ready` lists `queue` instead of `ray`, then send a file and follow
    its task until `COMPLETED`.
 
 To go back, stop sending files, and wait until no task is active with the worker still
 running: nothing on `ray` runs the jobs left in the queue. Then stop the worker
 (`docker compose --profile queue stop indexing-worker-cpu`), set `INDEXING_BACKEND=ray`
-and `AUDIOLOADER` as before, and run `docker compose up -d`. Keep `FILE_FENCES=postgres`
+and `AUDIOLOADER` as before, and run `docker compose up -d` (`docker compose --profile cpu up -d`
+on a CPU deployment). Keep `FILE_FENCES=postgres`
 and `INDEXING_SECRETS_KEY`. If jobs were left in the queue, the API logs an error with their
 count at startup: an admin fails them with `POST /queue/fail-unserved`, which sends their
 callbacks. See `INDEXING_BACKEND` in `env_vars.md`.

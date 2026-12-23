@@ -352,8 +352,10 @@ instead (see
 written by another replace of the same file still running: a second replace reads the
 metadata as it was before the first one's write, and puts back a value the first one changed
 unless it sends that key itself. With `FILE_FENCES=postgres` the second replace is refused
-with `409 DOCUMENT_INDEXING_IN_PROGRESS` instead, except with `INDEXING_BACKEND=queue`, which
-accepts it.
+with `409 DOCUMENT_INDEXING_IN_PROGRESS` instead.
+
+Since UNRELEASED, with `INDEXING_BACKEND=queue`, the second replace is accepted and nothing is put
+back: the kept metadata is read once the replace holds the file, after the one before it has ended.
 
 **Parameters:** Same as POST endpoint
 **Request Body:** Same as POST endpoint
@@ -444,7 +446,9 @@ Another one arriving meanwhile is answered:
 | Copy, into this `file_id` | `409 DOCUMENT_INDEXING_IN_PROGRESS` | `409 DOCUMENT_DELETE_IN_PROGRESS` | `409 DOCUMENT_METADATA_UPDATE_IN_PROGRESS` |
 
 Since UNRELEASED, with `INDEXING_BACKEND=queue`, a replace arriving while the file is indexed is
-accepted instead, and the last one sent is the version kept. It cancels the file's indexing tasks
+accepted instead, and the last one sent is the version kept. The exception is a replace identical to
+one not finished yet (same bytes, metadata, workspaces, callback and indexing options): it answers
+`409 DOCUMENT_INDEXING_IN_PROGRESS` with that task's id. An accepted replace cancels the file's indexing tasks
 that no worker has started, which then send no callback, and waits for the one that is running. An
 upload (`POST`) is still refused.
 
