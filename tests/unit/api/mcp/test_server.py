@@ -337,9 +337,6 @@ def _mcp_startup(monkeypatch, backend: str) -> list[str]:
 
 @pytest.mark.asyncio
 async def test_the_queue_backend_starts_the_mcp_server_without_ray(monkeypatch):
-    from core.config import indexing_backend
-
-    monkeypatch.setattr(indexing_backend, "QUEUE_DISPATCHER_AVAILABLE", True)
     calls = _mcp_startup(monkeypatch, "queue")
 
     await server._startup()
@@ -358,12 +355,13 @@ async def test_the_ray_backend_starts_ray_for_the_mcp_server(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_backend_refused_stops_the_mcp_server_before_anything_starts(monkeypatch):
+async def test_a_refused_configuration_stops_the_mcp_server_before_anything_starts(monkeypatch):
     from core.utils.exceptions import ConfigError
 
     calls = _mcp_startup(monkeypatch, "queue")
+    monkeypatch.delenv("INDEXING_SECRETS_KEY")
 
-    with pytest.raises(ConfigError, match="INDEXING_BACKEND=queue"):
+    with pytest.raises(ConfigError, match="INDEXING_SECRETS_KEY"):
         await server._startup()
 
     assert calls == []
