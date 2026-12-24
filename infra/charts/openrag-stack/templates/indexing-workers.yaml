@@ -52,6 +52,10 @@ spec:
       serviceAccountName: {{ tpl . $ }}
       {{- end }}
       automountServiceAccountToken: {{ include "openrag-stack.securityFieldOverride" (dict "component" $.Values.openrag "key" "automountServiceAccountToken" "default" $.Values.security.automountServiceAccountToken) }}
+      {{- /* Unset, the API's: a sandbox chosen for file parsing must follow it here. */}}
+      {{- with kindIs "invalid" $worker.runtimeClassName | ternary $.Values.openrag.runtimeClassName $worker.runtimeClassName }}
+      runtimeClassName: {{ . }}
+      {{- end }}
       # The worker's longest stop after its shutdown grace, about 260 s, is
       # summed at the Compose service's stop_grace_period; the rest is margin.
       # Killed sooner, it would leave its jobs to the sweeper.

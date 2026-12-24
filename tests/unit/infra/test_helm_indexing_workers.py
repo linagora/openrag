@@ -256,6 +256,17 @@ def test_the_worker_runs_as_the_api_does_and_without_a_gpu(tmp_path):
         assert "nvidia.com/gpu" not in str(container["resources"])
 
 
+def test_the_worker_parses_under_the_apis_runtime_class_unless_told_otherwise(tmp_path):
+    def runtime_class(*values: dict) -> str | None:
+        return _pod(_render(tmp_path, QUEUE, *values), WORKER).get("runtimeClassName")
+
+    sandboxed = {"openrag": {"runtimeClassName": "gvisor"}}
+    assert runtime_class() is None
+    assert runtime_class(sandboxed) == "gvisor"
+    assert runtime_class(sandboxed, _cpu(runtimeClassName="kata")) == "kata"
+    assert runtime_class(sandboxed, _cpu(runtimeClassName="")) is None
+
+
 def test_the_disruption_budget_selects_the_worker_and_never_blocks_a_drain(tmp_path):
     documents = _render(tmp_path, QUEUE)
     spec = documents["PodDisruptionBudget", WORKER]["spec"]
@@ -438,6 +449,15 @@ def test_the_notes_warn_when_there_are_more_pods_than_permits(tmp_path):
     notes = _notes(tmp_path, QUEUE, {"openrag": {"replicas": 2}}, _config(VLM_SEMAPHORE="2"))
     assert "VLM_SEMAPHORE is 2 for 3 API pods" in notes
     assert "VLM_SEMAPHORE is 2 for 2 worker pods" not in notes
+
+
+def test_the_notes_warn_when_the_api_still_asks_for_a_gpu(tmp_path):
+    warning = "The API asks for a GPU"
+    no_gpu = {"nvidia.com/gpu": None}
+    assert warning in _notes(tmp_path, QUEUE)
+    assert warning in _notes(tmp_path, QUEUE, {"openrag": {"resources": {"requests": no_gpu}}})
+    assert warning not in _notes(tmp_path, QUEUE, {"openrag": {"resources": {"requests": no_gpu, "limits": no_gpu}}})
+    assert warning not in _notes(tmp_path)
 
 
 def test_the_notes_read_what_each_deployment_overrides(tmp_path):

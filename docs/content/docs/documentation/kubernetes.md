@@ -331,7 +331,9 @@ sets `AUDIOLOADER=OpenAIAudioLoader`.
 - **Model endpoints.** Each budget (`LLM_SEMAPHORE`, `LLM_INDEXING_CONCURRENCY`,
   `VLM_SEMAPHORE`, `EMBEDDER_GLOBAL_CONCURRENCY`) is divided among the pods: the
   chart sets `CONCURRENCY_LIMITER_PODS` to the replicas plus one, the extra pod
-  of a rollout. A single worker therefore uses half of a budget. The API and the
+  of a rollout. A single worker therefore uses half of a budget. Shares are rounded
+  down, but a pod always gets at least 1: with a budget smaller than that number of
+  pods, the endpoint can see more calls than the budget. The API and the
   workers divide the same values separately, so a budget both use
   (`VLM_SEMAPHORE`) reaches its endpoint twice.
 - **PostgreSQL connections.** The chart adds up every pool at full scale and
@@ -353,7 +355,9 @@ sets `AUDIOLOADER=OpenAIAudioLoader`.
 
 `openrag.extraEnv`, `openrag.extraVolumes` and `openrag.extraVolumeMounts` apply to
 the API only: repeat what the workers need, such as a CA bundle, under
-`indexing.workers.cpu`.
+`indexing.workers.cpu`. The workers do run under `openrag.runtimeClassName`, unless
+`indexing.workers.cpu.runtimeClassName` sets another class, or `""` for the cluster's
+default.
 
 ## Uploaded files in a bucket
 
@@ -654,6 +658,17 @@ What restarts the pods after a credential in the env Secret changes (`AUTH_TOKEN
   ```bash
   kubectl rollout restart -n <release namespace> deploy/<fullname>-indexing-worker-cpu
   ```
+
+**`INDEXING_SECRETS_KEY`** needs more than one step. It encrypts the callback tokens of the
+queued uploads: if you simply replace it, the callbacks of the jobs already queued are sent
+without their token. It takes several keys separated by commas, encrypts with the first and
+decrypts with all of them. After each change, wait until every API and worker pod has
+restarted:
+
+1. Set `<old>,<new>`, so that every pod can read both.
+2. Set `<new>,<old>`, so that new tokens use the new key.
+3. Once every job queued before the end of step 2 has finished and its callback was sent,
+   set `<new>` alone.
 
 Until it restarts, a pod keeps the value it started with: Prometheus scrapes fail with 403
 after a `METRICS_TOKEN` change. `AUTH_TOKEN` is different: the admin token is stored in the

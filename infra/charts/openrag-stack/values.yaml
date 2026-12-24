@@ -441,6 +441,10 @@ indexing:
       nodeSelector: {}
       tolerations: []
       affinity: {}
+      # Unset, the workers run under openrag.runtimeClassName, so files are
+      # parsed in the same sandbox as before. Set another class, or "" for the
+      # cluster's default, e.g. when the API's is nvidia.
+      runtimeClassName:
       extraEnv: []
       extraVolumes: []
       extraVolumeMounts: []
