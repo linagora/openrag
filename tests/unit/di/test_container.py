@@ -31,6 +31,7 @@ from core.ports.topic_tag_repo import TopicTagRepository
 from core.ports.user_repo import UserRepository
 from core.ports.workspace_repo import WorkspaceRepository
 from core.rerankers import reranker_registry
+from core.utils.exceptions import ConfigError
 from core.vlm import vlm_registry
 from di.container import ServiceContainer
 from di.object_stores import create_upload_store
@@ -46,6 +47,10 @@ def _settings(database: str | None = None, collection: str = "vdb_test") -> Sett
         rdb=RDBConfig(password="x", database=database),
         vectordb=VectorDBConfig(collection_name=collection),
     )
+
+
+async def _async_result(value: object) -> object:
+    return value
 
 
 async def _async_call(calls: list, value: object) -> None:
@@ -458,6 +463,43 @@ class TestCatalogStoreWiring:
         await c._queue_sweeper_task
 
         assert [kwargs["abandoned_ray_grace_seconds"] for kwargs in started] == [grace]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("process", ["api", "mcp", "worker"])
+    @pytest.mark.parametrize(
+        ("backend", "chosen", "ray_jobs", "refused"),
+        [
+            ("queue", None, True, True),
+            ("queue", " ", True, True),
+            ("queue", "queue", True, False),
+            ("queue", None, False, False),
+            ("ray", None, True, False),
+        ],
+    )
+    async def test_a_deployment_that_indexed_on_ray_is_not_moved_to_the_queue_unasked(
+        self, monkeypatch, process, backend, chosen, ray_jobs, refused
+    ):
+        """The default changed (#1590), and an INDEXING_SECRETS_KEY gen_env.py added is no choice."""
+        if chosen is None:
+            monkeypatch.delenv("INDEXING_BACKEND", raising=False)
+        else:
+            monkeypatch.setenv("INDEXING_BACKEND", chosen)
+        calls: list = []
+        c = self._seeding_container(calls, [], indexing_backend=backend)
+        monkeypatch.setattr(c, "_start_queue_sweeper", lambda: calls.append("sweeper"))
+        c._catalog_store.job_repo.has_ray_jobs = lambda: _async_result(ray_jobs)
+
+        async def start():
+            await (c.initialize_indexing_worker() if process == "worker" else c.initialize(seed_users=process == "api"))
+
+        if refused:
+            with pytest.raises(ConfigError, match="INDEXING_BACKEND=ray to stay on Ray"):
+                await start()
+            # Nothing ran after the store opened: no sweeper fails the Ray tasks.
+            assert calls == ["initialize"]
+        else:
+            await start()
+            assert c.is_initialized
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

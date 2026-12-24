@@ -27,6 +27,15 @@ def uses_ray(settings: Settings) -> bool:
     return settings.loader.indexing_backend == "ray"
 
 
+def queue_by_default(settings: Settings, environ: Mapping[str, str] = os.environ) -> bool:
+    """Whether this process is on the queue without ``INDEXING_BACKEND`` saying so.
+
+    The variable only: the shipped ``conf/config.yaml`` names the default, so
+    its value there doesn't show a choice.
+    """
+    return not uses_ray(settings) and not environ.get("INDEXING_BACKEND", "").strip()
+
+
 def check_indexing_backend(settings: Settings, environ: Mapping[str, str] = os.environ) -> None:
     """Refuse a configuration that mixes the two backends, with the settings to fix.
 
@@ -105,5 +114,6 @@ __all__ = [
     "check_indexing_backend",
     "indexing_secrets_keys",
     "local_whisper_formats",
+    "queue_by_default",
     "uses_ray",
 ]

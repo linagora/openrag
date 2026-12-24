@@ -362,6 +362,10 @@ class JobRepository(ABC):
         """
 
     @abstractmethod
+    async def has_ray_jobs(self) -> bool:
+        """Whether ``jobs`` holds a task the Ray backend ran, finished ones included."""
+
+    @abstractmethod
     async def count_unserved_queue_jobs(self) -> int:
         """Queue jobs waiting in a lane, which a Ray backend never claims.
 

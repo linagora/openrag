@@ -3398,6 +3398,9 @@ class PgJobRepository(JobRepository):
             )
         )
 
+    async def has_ray_jobs(self) -> bool:
+        return await self.pool.fetchval("SELECT EXISTS (SELECT 1 FROM jobs WHERE lane IS NULL)")
+
     async def count_unserved_queue_jobs(self) -> int:
         # An expired lease goes back to QUEUED at the sweeper's next round, up
         # to 15 s later: a count in between must not say nothing is left.

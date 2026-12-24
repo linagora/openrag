@@ -225,6 +225,7 @@ async def test_the_worker_startup_opens_the_store_loads_endpoints_and_starts_the
 
     container = ServiceContainer.__new__(ServiceContainer)
     calls: list[str] = []
+    container._settings = None
     container._catalog_store = SimpleNamespace(initialize=AsyncMock(side_effect=lambda: calls.append("store")))
     container._model_endpoint_service = SimpleNamespace(
         load_all=AsyncMock(side_effect=lambda: calls.append("endpoints"))
