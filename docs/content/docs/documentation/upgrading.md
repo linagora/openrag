@@ -40,12 +40,19 @@ chart cannot read that Secret, and the Secret's copy still wins at runtime.
 
 The reverse is refused too: `ray.enabled: false` with a `RAY_ADDRESS` naming this
 release's own head Service (`values-linagora.yaml` with `ray.enabled: false` on
-top, say), which the chart then doesn't render. Set `ray.enabled: true`, or remove
-`RAY_ADDRESS` to run the embedded Ray, or point it at a cluster you run yourself.
+top, say), which the chart then doesn't render. Set `ray.enabled: true`, or set
+`env.config.RAY_ADDRESS: ""` to run the embedded Ray, or point it at a cluster you
+run yourself. Not `null`: Helm keeps a `null` for a key the chart doesn't define,
+and the chart refuses one in `env.config` or `env.secrets`, which would reach the
+pods as the string `<nil>`.
 
-The Ray pods read the same ConfigMap, but only when they start, and nothing
-they run uses this `RAY_ADDRESS`: they need no restart for it, and run the same
-with it once they next restart. Under Ray Serve, the upgrade also opens the
+The Ray pods read the same ConfigMap, but this `RAY_ADDRESS` doesn't reach their
+Ray: KubeRay sets its own on the Ray containers, which wins over the ConfigMap's.
+They do need recreating in the upgrade, though: KubeRay doesn't recreate Ray
+pods when the chart changes, so they would keep the previous release's image
+and configuration, and the new API attaches to them. With the previous
+`values-linagora.yaml` they did no work, and may run an older image still. The
+steps below recreate them while OpenRAG is down. Under Ray Serve, the upgrade also opens the
 head's `ray-serve` port to the Ingress controller when `networkPolicy.enabled` (the
 default) and `openrag.ingress.enabled` are on: before, the default-deny policy
 admitted only port 8080 from outside the namespace, so an Ingress controller in
@@ -56,11 +63,12 @@ leaves it closed.
 If you had already set `RAY_ADDRESS` (in an `env.existingSecret`, say) and ran
 Ray Serve on the `RayCluster`, and this upgrade turns Ray Serve off (with
 `values-linagora.yaml`, for one), the previous release's API runs on the Ray head
-as the Ray Serve application `default`. The Ray pods don't restart for the
-upgrade, so it would go on serving with the previous release and its
-configuration, beside the new API, and each of its replicas holds a CPU of the
-cluster (Ray Serve's default), which indexing then lacks. Stop it before
-`helm upgrade`, not after:
+as the Ray Serve application `default`. Until the Ray pods are recreated it would
+go on serving with the previous release and its configuration, beside the new
+API, and each of its replicas holds a CPU of the cluster (Ray Serve's default),
+which indexing then lacks. Step 2 stops it before `helm upgrade`, not after.
+
+With `ray.enabled: true`:
 
 `NS`, `RELEASE`, `FULLNAME` and `VALUES` are as in
 [2.2.x to 2.3.0 on Kubernetes](#22x-to-230-on-kubernetes), and `CHART_VERSION`
@@ -81,22 +89,42 @@ is this release's chart version.
    Then stop traffic and wait until no indexing task is active, as in
    [where uploaded files are stored](#openrag-238-where-uploaded-files-are-stored).
 2. Scale OpenRAG to zero, so that no pod of the previous release deploys the
-   application again, and wait for its pods to be gone (if `kubectl wait` reports
-   no matching resources, they already are). Then delete the application, and
-   wait until it is gone: `serve shutdown` only sends the request. The loop
-   prints `deleted` within 10 minutes; if it doesn't, run the `serve status`
-   command by hand and go on only once it says the application does not exist.
+   application again or holds a connection to the Ray head, and wait for its pods
+   to be gone (if `kubectl wait` reports no matching resources, they already are):
 
    ```bash
    kubectl scale -n "$NS" deploy/"$FULLNAME-openrag" --replicas=0
    kubectl wait -n "$NS" pod -l app.kubernetes.io/name=openrag,app.kubernetes.io/instance="$FULLNAME" --for=delete --timeout=10m
+   ```
+
+   If you ran Ray Serve on the `RayCluster`, delete the application and wait
+   until it is gone: `serve shutdown` only sends the request. The loop prints
+   `deleted` within 10 minutes; if it doesn't, run the `serve status` command by
+   hand and go on only once it says the application does not exist.
+
+   ```bash
    HEAD_POD=$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster",ray.io/node-type=head -o name)
    kubectl exec -n "$NS" "$HEAD_POD" -- /app/.venv/bin/serve shutdown -a http://localhost:8265 -y
    for _ in $(seq 120); do kubectl exec -n "$NS" "$HEAD_POD" -- /app/.venv/bin/serve status -a http://localhost:8265 -n default 2>&1 | grep -q 'does not exist' && echo deleted && break; sleep 5; done
    ```
 
-3. Run `helm upgrade` with the same values and flags, without `--dry-run`. It
-   sets `openrag.replicas` back from your values.
+3. Run `helm upgrade` with the same values and flags, without `--dry-run`, and
+   with `--set openrag.replicas=0` last, so OpenRAG stays down while the Ray pods
+   are replaced. Then delete every Ray pod, head included (`kubectl delete` waits
+   until they are gone), and wait for KubeRay to create the head and every
+   worker of the new release and for them to be Ready:
+
+   ```bash
+   kubectl delete pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster"
+   WORKERS=$(kubectl get raycluster -n "$NS" "$FULLNAME-raycluster" -o jsonpath='{.status.desiredWorkerReplicas}')
+   until [ "$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | wc -l)" -ge $((1 + ${WORKERS:-0})) ]; do sleep 5; done
+   kubectl wait -n "$NS" pod -l ray.io/cluster="$FULLNAME-raycluster" --for=condition=Ready --timeout=10m
+   ```
+
+4. Run `helm upgrade` again with the same values and flags, without
+   `--set openrag.replicas=0`: it sets `openrag.replicas` back from your values.
+   Resume indexing once `kubectl rollout status -n "$NS" deploy/"$FULLNAME-openrag"`
+   returns.
 
 ## OpenRAG 2.3.8: a replace keeps the file's metadata
 
@@ -592,7 +620,8 @@ The commands use the variables of
 
      ```bash
      kubectl delete pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster"
-     until kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | grep -q .; do sleep 5; done
+     WORKERS=$(kubectl get raycluster -n "$NS" "$FULLNAME-raycluster" -o jsonpath='{.status.desiredWorkerReplicas}')
+     until [ "$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | wc -l)" -ge $((1 + ${WORKERS:-0})) ]; do sleep 5; done
      kubectl wait -n "$NS" pod -l ray.io/cluster="$FULLNAME-raycluster" --for=condition=Ready --timeout=10m
      ```
 
@@ -1074,8 +1103,8 @@ describes.
 
 Start or recreate OpenRAG, so that it reads the new values: with Compose,
 `docker compose up -d`, since `docker compose restart` keeps the old ones. With
-`ray.enabled: true` on Kubernetes, also delete the Ray pods, which run the API
-under Ray Serve and keep the old values until recreated
+`ray.enabled: true` on Kubernetes, also delete the Ray pods, which keep the old
+values until recreated (and run the API under Ray Serve)
 (`kubectl delete pod -n <release namespace> -l ray.io/cluster=<fullname>-raycluster`),
 and once the new ones are Ready, restart the API pods:
 `kubectl rollout restart -n <release namespace> deployment/<fullname>-openrag`. An
@@ -1190,8 +1219,9 @@ kubectl scale -n "$NS" deploy/"$FULLNAME-openrag" --replicas=0
 kubectl wait -n "$NS" pod -l app.kubernetes.io/name=openrag,app.kubernetes.io/instance="$FULLNAME" \
   --for=delete --timeout=10m
 kubectl delete pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster"
-# Wait for KubeRay to create the new pods, then for them to be Ready (fails after 10m).
-until kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | grep -q .; do sleep 5; done
+# Wait for KubeRay to create the head and every worker, then for them to be Ready (fails after 10m).
+WORKERS=$(kubectl get raycluster -n "$NS" "$FULLNAME-raycluster" -o jsonpath='{.status.desiredWorkerReplicas}')
+until [ "$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | wc -l)" -ge $((1 + ${WORKERS:-0})) ]; do sleep 5; done
 kubectl wait -n "$NS" pod -l ray.io/cluster="$FULLNAME-raycluster" --for=condition=Ready --timeout=10m
 kubectl scale -n "$NS" deploy/"$FULLNAME-openrag" --replicas="$REPLICAS"
 kubectl rollout status -n "$NS" deploy/"$FULLNAME-openrag"   # before resuming indexing

@@ -605,14 +605,15 @@ still works, restart the API once more.
 
 With `ray.enabled: true`, also delete the Ray pods after any rotation, whichever provider
 you use. KubeRay never replaces a running Ray pod when the cluster's spec changes, so the
-head (which runs the API under Ray Serve) and the workers keep the old values until they
+head (and, under Ray Serve, the API on it) and the workers keep the old values until they
 are recreated. Then, once the new Ray pods are Ready, restart the API: an OpenRAG pod
 connected to the old head does not reconnect, and stays live but not ready. This restart
 comes after the new head is up, whatever restarted the API before it:
 
 ```bash
 kubectl delete pod -n <release namespace> -l ray.io/cluster=<fullname>-raycluster
-until kubectl get pod -n <release namespace> -l ray.io/cluster=<fullname>-raycluster -o name | grep -q .; do sleep 5; done
+WORKERS=$(kubectl get raycluster -n <release namespace> <fullname>-raycluster -o jsonpath='{.status.desiredWorkerReplicas}')
+until [ "$(kubectl get pod -n <release namespace> -l ray.io/cluster=<fullname>-raycluster -o name | wc -l)" -ge $((1 + ${WORKERS:-0})) ]; do sleep 5; done
 kubectl wait -n <release namespace> pod -l ray.io/cluster=<fullname>-raycluster --for=condition=Ready --timeout=10m
 kubectl rollout restart -n <release namespace> deploy/<fullname>-openrag
 ```
@@ -655,8 +656,8 @@ it also fails when an entry carries any key besides `external_user_id`, `display
 `token` or any other stray value never lands in the ConfigMap.
 
 Each API process applies the list it booted with, so the last pod to start wins. A replica
-still running the old ConfigMap or Secret mid-rollout, or a Ray pod that was not cycled,
-re-applies the old list or the old token hash when it restarts. After changing
+still running the old ConfigMap or Secret mid-rollout, or, under Ray Serve, a Ray pod that
+was not cycled, re-applies the old list or the old token hash when it restarts. After changing
 `openrag.seedUsers` or a token, let the rollout complete and restart the Ray pods, so every
 process that can boot carries the new values, then, once they are Ready, the API pods, as in
 [Rotating a secret](#rotating-a-secret): an API pod attached to the Ray cluster does not

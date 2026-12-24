@@ -480,6 +480,15 @@ def test_the_production_values_run_the_api_against_the_ray_cluster(tmp_path: Pat
         backend = ingress["spec"]["rules"][0]["http"]["paths"][-1]["backend"]["service"]
         assert backend == {"name": f"{fullname}-openrag", "port": {"name": "openrag"}}
         assert f"{fullname}-ray-serve" not in [o["metadata"]["name"] for o in objects if o["kind"] == "NetworkPolicy"]
+        # uvicorn answers in the openrag pod: HTTP probes and a scrape there, not the
+        # exec probes against the head that Ray Serve needs.
+        (deployment,) = [
+            o for o in objects if o["kind"] == "Deployment" and o["metadata"]["name"] == f"{fullname}-openrag"
+        ]
+        (container,) = [c for c in deployment["spec"]["template"]["spec"]["containers"] if c["name"] == "openrag"]
+        for probe in ("startupProbe", "readinessProbe", "livenessProbe"):
+            assert container[probe]["httpGet"]["port"] == "openrag"
+        assert deployment["spec"]["template"]["metadata"]["annotations"]["prometheus.io/scrape"] == "true"
 
 
 @requires_helm
@@ -507,6 +516,144 @@ def test_an_address_naming_the_unrendered_head_is_refused(tmp_path: Path, values
         assert "that is the head Service of this release's RayCluster" in result.stderr
         # The Service it names, not the value, which may come from env.secrets.
         assert "RAY_ADDRESS=" not in result.stderr
+        assert 'set env.config.RAY_ADDRESS: "" to run the embedded Ray' in result.stderr
+
+
+def _values_file(tmp_path: Path, text: str) -> list[str]:
+    path = tmp_path / "values-override.yaml"
+    path.write_text(text, encoding="utf-8")
+    return ["-f", str(path)]
+
+
+OVERLAY = ["-f", str(CHART_DIR / "values-linagora.yaml")]
+NULL_ADDRESS = "env:\n  config:\n    RAY_ADDRESS: null\n"
+
+
+@requires_helm
+@pytest.mark.parametrize(
+    ("values", "override", "key"),
+    [
+        # Helm keeps a null for a key the chart's values.yaml doesn't define, as
+        # RAY_ADDRESS: the overlay's address taken away in a second values file,
+        # without the RayCluster, with it (a blank value is a null), or with
+        # several replicas: no guard may be passed by the string "<nil>".
+        (OVERLAY, "ray:\n  enabled: false\n" + NULL_ADDRESS, "config.RAY_ADDRESS"),
+        (OVERLAY, "env:\n  config:\n    RAY_ADDRESS:\n", "config.RAY_ADDRESS"),
+        ([*OVERLAY, "--set", "openrag.replicas=2"], "ray:\n  enabled: false\n" + NULL_ADDRESS, "config.RAY_ADDRESS"),
+        (["--set", "env.config.RAY_ADDRESS=null"], None, "config.RAY_ADDRESS"),
+        (["--set", "env.secrets.SOME_KEY=null"], None, "secrets.SOME_KEY"),
+    ],
+    ids=["overlay-without-ray", "overlay-blank", "overlay-replicas", "set-null", "secret"],
+)
+def test_a_null_env_value_is_refused(tmp_path: Path, values: list[str], override: str | None, key: str) -> None:
+    """A null would reach the pods as the string "<nil>": the API would take it
+    for a Ray address. Refused, naming the key and the fix."""
+    extra = _values_file(tmp_path, override) if override else []
+    result = _render(_chart(tmp_path), *values, *extra)
+    assert result.returncode != 0
+    assert f'env.{key} is null, which would reach the pods as the string "<nil>": set it to ""' in result.stderr
+
+
+@requires_helm
+def test_an_empty_address_on_the_overlay_runs_the_embedded_ray(tmp_path: Path) -> None:
+    """RAY_ADDRESS: "" takes the overlay's address away: the API starts the embedded
+    Ray (as Ray itself does on an empty RAY_ADDRESS), and its guards apply."""
+    values = [
+        "-f",
+        str(CHART_DIR / "values-linagora.yaml"),
+        *_values_file(tmp_path, 'ray:\n  enabled: false\nenv:\n  config:\n    RAY_ADDRESS: ""\n'),
+    ]
+    container = _openrag_container(_objects(_chart(tmp_path / "one"), *values))
+    assert "ray-metrics" in [p.get("name") for p in container["ports"]]
+    result = _render(_chart(tmp_path / "two"), *values, "--set", "openrag.replicas=2")
+    assert result.returncode != 0
+    assert "openrag.replicas=2 with the embedded Ray" in result.stderr
+
+
+SHARED_RAY_CLUSTER = [
+    "--set",
+    "ray.enabled=true",
+    "--set",
+    "env.config.RAY_ADDRESS=ray://openrag-raycluster-head-svc:10001",
+]
+
+
+def test_the_container_starts_ray_serve_on_exactly_true() -> None:
+    """The chart renders the Serve probes and Ingress on the same rule the
+    entrypoint starts Serve on: if this changes, openrag-stack.rayServeEnabled
+    must follow."""
+    entrypoint = (ROOT / "infra" / "scripts" / "entrypoint.sh").read_text(encoding="utf-8")
+    assert '[[ "${ENABLE_RAY_SERVE}" == "true" ]]' in entrypoint
+
+
+@requires_helm
+@pytest.mark.parametrize(
+    ("switch", "serve"),
+    [
+        (["--set-string", "env.config.ENABLE_RAY_SERVE=true"], True),
+        (["--set", "env.config.ENABLE_RAY_SERVE=true"], True),
+        (["--set-string", "env.secrets.ENABLE_RAY_SERVE=true"], True),
+        (["--set-string", "env.config.ENABLE_RAY_SERVE=false"], False),
+        (["--set-string", "env.config.ENABLE_RAY_SERVE=False"], False),
+        (["--set-string", "env.config.ENABLE_RAY_SERVE=0"], False),
+        (["--set-string", "env.config.ENABLE_RAY_SERVE=no"], False),
+        (["--set-string", "env.config.ENABLE_RAY_SERVE="], False),
+    ],
+    ids=["string", "boolean", "secret", "false", "False", "0", "no", "blank"],
+)
+def test_ray_serve_renders_on_the_value_the_container_reads(tmp_path: Path, switch: list[str], serve: bool) -> None:
+    container = _openrag_container(_objects(_chart(tmp_path / "cluster"), *SHARED_RAY_CLUSTER, *switch))
+    assert ("exec" in container["startupProbe"]) is serve
+    result = _render(_chart(tmp_path / "alone"), *switch)
+    assert (result.returncode != 0) is serve, result.stderr
+    if serve:
+        assert "ENABLE_RAY_SERVE=true requires ray.enabled=true" in result.stderr
+
+
+@requires_helm
+@pytest.mark.parametrize("value", ["True", "TRUE", "1", "yes", "on"])
+def test_a_ray_serve_value_the_container_and_the_app_read_apart_is_refused(tmp_path: Path, value: str) -> None:
+    """The entrypoint would start uvicorn while the app's loader reads Ray Serve on
+    (True, 1, yes), or refuses to start (on): either way the chart can't tell
+    which probes and Ingress the pod needs."""
+    switch = ["--set-string", f"env.config.ENABLE_RAY_SERVE={value}"]
+    result = _render(_chart(tmp_path), *SHARED_RAY_CLUSTER, *switch)
+    assert result.returncode != 0
+    assert f'ENABLE_RAY_SERVE is "{value}": set it to true or false.' in result.stderr
+
+
+@requires_helm
+@pytest.mark.parametrize(
+    ("address", "refused"),
+    [
+        ("ray://other-head:10001", True),
+        ("ray://openrag-raycluster-head-svc.other:10001", True),
+        ("ray://openrag-raycluster-head-svc.rag.svc.cluster.local:10001", False),
+        ('ray://{{ include "openrag-stack.fullname" . }}-raycluster-head-svc:10001', False),
+    ],
+    ids=["other-cluster", "other-namespace", "own-head-fqdn", "own-head-template"],
+)
+def test_ray_serve_must_run_on_the_head_the_probes_target(tmp_path: Path, address: str, refused: bool) -> None:
+    """Under Ray Serve the probes and the Ingress target this release's head, and
+    Serve runs on the cluster the API joins: another one leaves the head serving
+    nothing. Under uvicorn the API may use any cluster."""
+    address_value = ["--set-json", f"env.config.RAY_ADDRESS={json.dumps(address)}"]
+    serve = ["--set", "ray.enabled=true", *address_value, "--set-string", "env.config.ENABLE_RAY_SERVE=true"]
+    result = _render(_chart(tmp_path / "serve"), *serve)
+    assert (result.returncode != 0) is refused, result.stderr
+    if refused:
+        assert "ENABLE_RAY_SERVE=true with a RAY_ADDRESS that doesn't name openrag-raycluster-head-svc" in result.stderr
+    uvicorn = _render(_chart(tmp_path / "uvicorn"), "--set", "ray.enabled=true", *address_value)
+    assert uvicorn.returncode == 0, uvicorn.stderr
+
+
+@requires_helm
+@pytest.mark.parametrize("address", ["ray://my-head:10001 ", " ray://my-head:10001", "ray://my-head:10001\n"])
+def test_an_address_with_surrounding_whitespace_is_refused(tmp_path: Path, address: str) -> None:
+    """The guards read the address trimmed, the API passes it to Ray untouched."""
+    result = _render(_chart(tmp_path), "--set-json", f"env.config.RAY_ADDRESS={json.dumps(address)}")
+    assert result.returncode != 0
+    assert "RAY_ADDRESS starts or ends with whitespace" in result.stderr
 
 
 @requires_helm

@@ -1,4 +1,5 @@
-{{- $rayServeEnabled := eq (toString .Values.env.config.ENABLE_RAY_SERVE) "true" -}}
+{{- include "openrag-stack.refuseNullEnvValues" . -}}
+{{- $rayServeEnabled := eq (include "openrag-stack.rayServeEnabled" .) "true" -}}
 {{- if and $rayServeEnabled (not .Values.ray.enabled) -}}
 {{- fail "ENABLE_RAY_SERVE=true requires ray.enabled=true" -}}
 {{- end -}}
@@ -23,7 +24,18 @@
 {{- /* Case-insensitive, as DNS is, and with or without the root's trailing dot. */ -}}
 {{- $ownHeadAddress := printf "(?i)^(ray://)?%s(\\.%s(\\.svc(\\.[A-Za-z0-9-]+)*)?)?\\.?(:[0-9]+)?/?$" (regexQuoteMeta $ownHead) (regexQuoteMeta .Release.Namespace) -}}
 {{- if and (not .Values.ray.enabled) (regexMatch $ownHeadAddress (include "openrag-stack.rayAddress" .)) -}}
-{{- fail (printf "ray.enabled=false with a RAY_ADDRESS naming %s: that is the head Service of this release's RayCluster, which ray.enabled=false does not render. Set ray.enabled=true, or remove RAY_ADDRESS to run the embedded Ray, or point it at a cluster you run yourself." $ownHead) -}}
+{{- fail (printf "ray.enabled=false with a RAY_ADDRESS naming %s: that is the head Service of this release's RayCluster, which ray.enabled=false does not render. Set ray.enabled=true, or set env.config.RAY_ADDRESS: \"\" to run the embedded Ray, or point it at a cluster you run yourself." $ownHead) -}}
+{{- end -}}
+{{- /* Under Ray Serve the probes and the Ingress target this release's head,
+   while Serve runs on the cluster the API joins: any other cluster leaves the
+   head serving nothing. */ -}}
+{{- if and $rayServeEnabled (include "openrag-stack.rayAddress" .) (not (regexMatch $ownHeadAddress (include "openrag-stack.rayAddress" .))) -}}
+{{- fail (printf "ENABLE_RAY_SERVE=true with a RAY_ADDRESS that doesn't name %s: Serve would run on that other cluster, while the probes and the Ingress target this release's head. Point RAY_ADDRESS at ray://%s:10001, or set ENABLE_RAY_SERVE=false." $ownHead $ownHead) -}}
+{{- end -}}
+{{- /* The guards read the address trimmed; the API passes it to Ray as it is. */ -}}
+{{- $rawRayAddress := include "openrag-stack.envValue" (dict "root" . "key" "RAY_ADDRESS") -}}
+{{- if ne $rawRayAddress (trim $rawRayAddress) -}}
+{{- fail "RAY_ADDRESS starts or ends with whitespace, which the API passes to Ray as it is: remove it." -}}
 {{- end -}}
 {{- /* With neither ray.enabled, nor a RAY_ADDRESS, nor ray.externalCluster
    (openrag-stack.embeddedRay), each openrag pod starts its own Ray: its own
