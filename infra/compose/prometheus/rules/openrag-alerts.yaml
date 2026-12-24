@@ -216,6 +216,7 @@ groups:
         # no failure ratio moves and the depth may not either. The age runs
         # from the job's first such failure to its last, so a job that only
         # waits for a free worker once the service is back adds nothing to it.
+        # It belongs to the job: tries that found different services down add up.
         #
         # The gauge keeps its value between two tries and loses the job while one
         # runs. The highest value of the last 15 minutes keeps the alert up
@@ -235,7 +236,8 @@ groups:
           summary: "Indexing jobs are waiting for a service that is unavailable"
           description: >-
             For {{ $value | humanizeDuration }}, an indexing job has found a service it needs unavailable at
-            each try (vector store, embedder, database). Jobs are retried, then fail once
+            each try (vector store, embedder, database), not always the same one: its last error names the
+            current one. Jobs are retried, then fail once
             INDEXING_DEPENDENCY_RETRY_BUDGET is spent.
           runbook_url: "https://github.com/linagora/openrag/blob/main/docs/deployment/runbooks/OpenRagJobsWaitingOnDependency.md"
 

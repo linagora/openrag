@@ -162,11 +162,12 @@ monitoring:
       ingestVolumeFloor: ""    # 5 — terminal documents in 15m before judging the ratio
       backlogDepth: ""         # 50 — queue depth below which growth is not worth alerting on
       # 900 — whole seconds, as above: how long a queue job's tries may keep
-      # finding a service down, from the first to the last, before someone is
-      # told (INDEXING_BACKEND=queue).
+      # finding a service down, not always the same one, from the first to the
+      # last, before someone is told (INDEXING_BACKEND=queue).
       dependencyWaitSeconds: ""
-      # 900 — whole seconds: how long after its catalog commit a queue job may
-      # still be unfinished (INDEXING_BACKEND=queue).
+      # 900 — whole seconds: how long after it began writing its file
+      # (files.indexed_at, a bit before its catalog commit) a committed queue
+      # job may still be unfinished (INDEXING_BACKEND=queue).
       committedUnfinishedSeconds: ""
       inferenceErrorRatio: ""  # 0.5 — share of a provider's calls erroring or timing out
       inferenceVolumeFloor: "" # 5 — calls to a provider in 10m before judging its ratio

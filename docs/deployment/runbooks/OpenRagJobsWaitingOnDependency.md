@@ -28,10 +28,18 @@ So during an outage nothing fails and `OpenRagIngestFailureRate` stays quiet: th
 tells you. **Nothing is lost while it fires**, and the jobs finish by themselves once the service is
 back, unless the outage outlasts the budget.
 
-The age runs from a job's first failure on the service to its last one, so it grows only when a try
+The age runs from a job's first failure on a service to its last one, so it grows only when a try
 fails again. With few jobs waiting, tries are up to 12 minutes apart, and the alert can fire up to
-30 minutes into the outage. It takes the highest value of the last 15 minutes, so a try shorter than
-that doesn't resolve it. A longer one can, with the service still down: when Milvus answers but
+30 minutes into the outage. That holds when a worker is free to take each try and the try fails
+quickly: tries that wait for a worker, or parse a long file before they fail, delay it further. With
+no worker running nothing is tried, so the age doesn't grow and this alert stays quiet.
+
+The age belongs to the job, not to one service. A job that found the embedder down, then Milvus,
+counts from the embedder's failure: the alert can fire soon after Milvus went down. The last error
+says which service to look at now, not how long it has been down.
+
+The alert takes the highest value of the last 15 minutes, so a try shorter than that doesn't
+resolve it. A longer one can, with the service still down: when Milvus answers but
 refuses writes, each try parses the file again. The alert resolves up to 15 minutes after the last
 waiting job is tried again with success. After a long outage with a deep queue, that can be a while
 after the service came back.
@@ -57,6 +65,8 @@ SELECT left(error_reason, 120) AS reason, count(*), min(first_failed_at)
  WHERE status = 'QUEUED' AND lane IS NOT NULL AND error_code = 'dependency_unavailable'
  GROUP BY 1 ORDER BY 2 DESC;
 ```
+
+`error_reason` is each job's last error, while `first_failed_at` is its first failure on any service.
 
 ## Likely causes
 
