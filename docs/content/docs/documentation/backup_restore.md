@@ -107,6 +107,13 @@ service went down, the partitions it created are incomplete, and running it agai
 they already exist. Delete each partition that restore created
 (`DELETE /partition/{partition}`), then run the restore again.
 
+:::caution
+A backup does not contain the uploaded original files. With `FILE_FENCES=postgres`, deleting a
+partition also deletes, in the background, the originals its files name, and restoring again does not
+bring them back. If the upload store holds those originals, copy them somewhere else before deleting
+the partition, and put them back once the restore is done.
+:::
+
 # Backup dump format
 
 Backups are stored in plain text, with optional xz compression. A backup file consists of multiple sections separated by an empty line.
