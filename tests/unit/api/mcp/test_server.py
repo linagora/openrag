@@ -351,10 +351,25 @@ async def test_the_queue_backend_starts_the_mcp_server_without_ray(monkeypatch):
 @pytest.mark.asyncio
 async def test_the_ray_backend_starts_ray_for_the_mcp_server(monkeypatch):
     calls = _mcp_startup(monkeypatch, "ray")
+    monkeypatch.setenv("RAY_ADDRESS", "ray://head:10001")
 
     await server._startup()
 
     assert calls == ["ray.init", "worker bootstrap", "container built", "container"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ray_address", [None, "", "   ", "local", " local ", "LOCAL"])
+async def test_the_ray_backend_refuses_to_start_the_mcp_server_without_shared_ray_address(monkeypatch, ray_address):
+    calls = _mcp_startup(monkeypatch, "ray")
+    if ray_address is not None:
+        monkeypatch.setenv("RAY_ADDRESS", ray_address)
+
+    with pytest.raises(RuntimeError, match="RAY_ADDRESS"):
+        await server._startup()
+
+    assert calls == []
+    assert server._container is None
 
 
 @pytest.mark.asyncio
@@ -381,20 +396,25 @@ def _ray_init_calls(monkeypatch, *, initialized: bool, address: str | None) -> l
     return calls
 
 
-def test_the_mcp_server_starts_an_embedded_ray_on_loopback(monkeypatch):
-    calls = _ray_init_calls(monkeypatch, initialized=False, address=None)
+@pytest.mark.parametrize("address", [None, "", "   ", "local", " local ", "LOCAL"])
+def test_the_mcp_server_refuses_without_shared_ray_address(monkeypatch, address):
+    calls = _ray_init_calls(monkeypatch, initialized=False, address=address)
+
+    with pytest.raises(RuntimeError, match="RAY_ADDRESS"):
+        server._start_ray()
+
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("raw_address", "expected_address"), [("  ray://head:10001  ", "ray://head:10001"), ("auto", "auto")]
+)
+def test_the_mcp_server_joins_the_cluster_ray_address_names(monkeypatch, raw_address, expected_address):
+    calls = _ray_init_calls(monkeypatch, initialized=False, address=raw_address)
 
     server._start_ray()
 
-    assert calls == [{"dashboard_host": "127.0.0.1", "ignore_reinit_error": True, "_node_ip_address": "127.0.0.1"}]
-
-
-def test_the_mcp_server_joins_the_cluster_ray_address_names(monkeypatch):
-    calls = _ray_init_calls(monkeypatch, initialized=False, address="ray://head:10001")
-
-    server._start_ray()
-
-    assert calls == [{"address": "ray://head:10001", "ignore_reinit_error": True}]
+    assert calls == [{"address": expected_address, "ignore_reinit_error": True}]
 
 
 @pytest.mark.parametrize("address", [None, "ray://head:10001"], ids=["embedded", "cluster"])
