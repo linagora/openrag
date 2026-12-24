@@ -145,6 +145,19 @@ jobs:
       - name: Run layer guard
         run: python scripts/check_layer_imports.py
 
+  # Every change, docs included: a design document readers cannot open must not
+  # be cited (scripts/check_private_doc_refs.py).
+  private-doc-refs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check citations of private design documents
+        run: python scripts/check_private_doc_refs.py
+
   # On develop the docs name the coming release UNRELEASED, and the release's
   # bump commit resolves it (CONTRIBUTING.md -> Choosing the number). The site
   # deploys from main on every push (astro.yml), so a pull request into main is
