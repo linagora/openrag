@@ -449,6 +449,65 @@ indexing:
       extraVolumes: []
       extraVolumeMounts: []
       extraInitContainers: []
+    # The gpu-marker lane: the PDFs Marker parses, because PDFLOADER is
+    # MarkerLoader or a preset asks for it, and with that PDFLOADER every email.
+    # With no replica, the chart refuses that PDFLOADER, and a preset's PDFs wait.
+    # The worker loads Marker's models before its first job.
+    gpuMarker:
+      # 0 deploys no worker. With one, the lane's pod and the cpu lane's make two
+      # workers: the shared volumes must be ReadWriteMany, as for cpu.replicas.
+      replicas: 0
+      # One pod runs MARKER_MAX_PROCESSES jobs at once (env.config, 4 in this
+      # chart): there is no concurrency here. The pool must be larger.
+      postgresPoolMaxSize: 6
+      # A starting point, not a measurement. The memory covers one process per
+      # job and shmSize.
+      resources:
+        requests:
+          cpu: "4"
+          memory: "16Gi"
+          nvidia.com/gpu: 1
+        limits:
+          cpu: "8"
+          memory: "16Gi"
+          nvidia.com/gpu: 1
+      # /dev/shm, in memory: the parser's child processes share data through it,
+      # and Kubernetes' default is 64Mi. "" keeps that default.
+      shmSize: "4Gi"
+      nodeSelector: {}
+      # e.g. - { key: nvidia.com/gpu, operator: Exists, effect: NoSchedule }
+      tolerations: []
+      affinity: {}
+      # As for cpu. Set nvidia when the cluster's default runtime isn't the GPU one.
+      runtimeClassName:
+      extraEnv: []
+      extraVolumes: []
+      extraVolumeMounts: []
+      extraInitContainers: []
+    # The gpu-docling lane: the same for Docling (PDFLOADER DoclingLoader), with
+    # the same settings. One pod runs DOCLING_MAX_TASKS_PER_WORKER jobs at once (2
+    # by default), and each of its processes loads its own models.
+    gpuDocling:
+      replicas: 0
+      postgresPoolMaxSize: 6
+      resources:
+        requests:
+          cpu: "4"
+          memory: "16Gi"
+          nvidia.com/gpu: 1
+        limits:
+          cpu: "8"
+          memory: "16Gi"
+          nvidia.com/gpu: 1
+      shmSize: "4Gi"
+      nodeSelector: {}
+      tolerations: []
+      affinity: {}
+      runtimeClassName:
+      extraEnv: []
+      extraVolumes: []
+      extraVolumeMounts: []
+      extraInitContainers: []
 
 # === Shared security defaults ===
 # Pod Security Standards "restricted" baseline, merged into each workload's

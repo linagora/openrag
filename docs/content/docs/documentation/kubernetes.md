@@ -316,10 +316,9 @@ env:
     INDEXING_SECRETS_KEY: "" # openssl rand -base64 32 | tr '+/' '-_'
 ```
 
-The `cpu` lane is the only one the chart deploys for now. It takes every file but
-the PDFs a preset sends to the local Marker or Docling, which wait until a GPU
-worker serves their lane. Audio goes to the speech-to-text endpoint: the chart
-sets `AUDIOLOADER=OpenAIAudioLoader`.
+Each lane has its own Deployment. The `cpu` lane takes every file but the PDFs parsed
+by the local Marker or Docling, which need a [GPU lane](#gpu-lanes). Audio goes to the
+speech-to-text endpoint: the chart sets `AUDIOLOADER=OpenAIAudioLoader`.
 
 - **Volumes.** The API and the workers share the `venv` and `model-weights`
   volumes, and `data` unless [uploads are in a bucket](#uploaded-files-in-a-bucket).
@@ -330,8 +329,9 @@ sets `AUDIOLOADER=OpenAIAudioLoader`.
   other may not use, and the other never starts.
 - **Model endpoints.** Each budget (`LLM_SEMAPHORE`, `LLM_INDEXING_CONCURRENCY`,
   `VLM_SEMAPHORE`, `EMBEDDER_GLOBAL_CONCURRENCY`) is divided among the pods: the
-  chart sets `CONCURRENCY_LIMITER_PODS` to the replicas plus one, the extra pod
-  of a rollout. A single worker therefore uses half of a budget. Shares are rounded
+  chart sets `CONCURRENCY_LIMITER_PODS` to the replicas plus one per Deployment, the
+  extra pod of a rollout. A single worker therefore uses half of a budget, and with a
+  CPU and a GPU lane of one pod each, every worker uses a quarter. Shares are rounded
   down, but a pod always gets at least 1: with a budget smaller than that number of
   pods, the endpoint can see more calls than the budget. The API and the
   workers divide the same values separately, so a budget both use
@@ -343,7 +343,8 @@ sets `AUDIOLOADER=OpenAIAudioLoader`.
   can briefly add to that total. The chart can't read a Secret it doesn't render
   (`env.existingSecret` or an external provider): if yours sets
   `POSTGRES_POOL_MAX_SIZE`, put the same value in `env.config`, so that the API's
-  pool is counted right.
+  pool is counted right. Do the same for `PDFLOADER`, `MARKER_MAX_PROCESSES` and
+  `DOCLING_MAX_TASKS_PER_WORKER`, which the GPU lanes' checks read.
 - **Stopping.** A stopped worker gives its running jobs
   `indexing.workers.shutdownGraceSeconds` to finish and puts the rest back in the
   queue. That cleanup is bounded too: a pod is gone at most about five minutes
@@ -355,9 +356,56 @@ sets `AUDIOLOADER=OpenAIAudioLoader`.
 
 `openrag.extraEnv`, `openrag.extraVolumes` and `openrag.extraVolumeMounts` apply to
 the API only: repeat what the workers need, such as a CA bundle, under
-`indexing.workers.cpu`. The workers do run under `openrag.runtimeClassName`, unless
-`indexing.workers.cpu.runtimeClassName` sets another class, or `""` for the cluster's
-default.
+`indexing.workers.cpu` and each GPU lane you run. The workers do run under
+`openrag.runtimeClassName`, unless their lane's `runtimeClassName` sets another class,
+or `""` for the cluster's default.
+
+### GPU lanes
+
+Marker and Docling each have a lane and a worker Deployment of their own, off by
+default. Turn on the lane of each parser you use:
+
+```yaml
+indexing:
+  workers:
+    gpuMarker:            # gpuDocling for Docling
+      replicas: 1
+      nodeSelector: { gpu-role: serving }
+      tolerations:
+        - { key: nvidia.com/gpu, operator: Exists, effect: NoSchedule }
+
+env:
+  config:
+    PDFLOADER: "MarkerLoader"   # DoclingLoader for Docling
+    MARKER_MAX_PROCESSES: "4"   # DOCLING_MAX_TASKS_PER_WORKER for Docling
+```
+
+- **What goes there.** With `PDFLOADER: MarkerLoader`, the PDFs and every email, whose
+  attached PDFs Marker parses. With any `PDFLOADER`, the PDFs of a preset whose parsing
+  strategy is `marker`. Docling's lane works the same way.
+- **A lane without a worker.** Its files wait, with no error. The chart refuses a
+  `PDFLOADER` whose lane has no replica, but it can't see the presets: start the lane's
+  worker before a preset uses its parser. Before you set a lane back to 0, which removes
+  its Deployment, change those presets and let its queue empty.
+- **Jobs at once.** One pod runs as many jobs as its parser has slots:
+  `MARKER_MAX_PROCESSES` (4 in the chart) or `DOCLING_MAX_TASKS_PER_WORKER` (2 by
+  default). `MARKER_POOL_SIZE`, `MARKER_NUM_GPUS` and Docling's equivalents belong to
+  Ray and do nothing here. `postgresPoolMaxSize` must be larger than the slots.
+- **GPUs.** Each pod asks for one whole GPU (`nvidia.com/gpu: 1`). To put both lanes on
+  one card, or a lane beside a model server, share the card as in
+  [GPU sharing](#gpu-sharing), with the lane's own `resources`, `runtimeClassName` and
+  `extraEnv`. The pods then share the card's memory too, and nothing keeps one within
+  its part. On a card of its own, raise a lane's slots before its replicas: each pod
+  loads its own copy of the models.
+- **Memory.** `shmSize` is the pod's `/dev/shm`, through which the parser's processes
+  share data. It counts against the pod's memory limit, as does one process per slot.
+  The defaults are starting points: check them with your documents.
+- **Volumes.** A GPU lane adds a pod to the `cpu` lane's, so the shared volumes have to
+  be `ReadWriteMany`, even on a single node.
+- **Starting and stopping.** A worker loads its models, which it downloads to
+  `model-weights` the first time, before it takes a job. If they don't load, it exits
+  and Kubernetes restarts it. A rollout stops the old pod first, so it needs no spare
+  GPU, but the lane takes no job until the new pod has loaded its models.
 
 ## Uploaded files in a bucket
 
@@ -658,6 +706,9 @@ What restarts the pods after a credential in the env Secret changes (`AUTH_TOKEN
   ```bash
   kubectl rollout restart -n <release namespace> deploy/<fullname>-indexing-worker-cpu
   ```
+
+  Do the same for `-indexing-worker-gpu-marker` and `-indexing-worker-gpu-docling` if you
+  run those lanes.
 
 **`INDEXING_SECRETS_KEY`** needs more than one step. It encrypts the callback tokens of the
 queued uploads: if you simply replace it, the callbacks of the jobs already queued are sent

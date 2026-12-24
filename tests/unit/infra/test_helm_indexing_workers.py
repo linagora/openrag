@@ -14,6 +14,7 @@ import shutil
 import subprocess
 from pathlib import Path
 from textwrap import indent
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -41,6 +42,11 @@ BASE = {
 QUEUE = {"indexing": {"backend": "queue"}, "env": {"secrets": {"INDEXING_SECRETS_KEY": FERNET_KEY}}}
 S3 = {"uploadStore": {"type": "s3", "s3": {"bucket": "uploads"}}}
 WORKER = "openrag-indexing-worker-cpu"
+#: Each GPU lane: its key under indexing.workers, --lane, PDFLOADER and the setting of its engine's slots.
+GPU_LANES = [
+    pytest.param("gpuMarker", "gpu-marker", "MarkerLoader", "MARKER_MAX_PROCESSES", id="marker"),
+    pytest.param("gpuDocling", "gpu-docling", "DoclingLoader", "DOCLING_MAX_TASKS_PER_WORKER", id="docling"),
+]
 
 
 def _merge(base: dict, extra: dict) -> dict:
@@ -52,6 +58,10 @@ def _merge(base: dict, extra: dict) -> dict:
 
 def _cpu(**settings) -> dict:
     return {"indexing": {"workers": {"cpu": settings}}}
+
+
+def _gpu(key: str, **settings) -> dict:
+    return {"indexing": {"workers": {key: {"replicas": 1, **settings}}}}
 
 
 def _worker_monitor(**settings) -> dict:
@@ -324,6 +334,127 @@ def test_vault_restarts_the_workers_with_the_api(tmp_path):
     assert WORKER not in targets(vault)
 
 
+# --- the GPU lanes -----------------------------------------------------------------
+
+
+def test_no_gpu_lane_is_deployed_unless_asked_for(tmp_path):
+    workers = [name for kind, name in _render(tmp_path, QUEUE) if kind == "Deployment" and "indexing-worker" in name]
+    assert workers == [WORKER]
+    # A GPU lane belongs to the queue: with Ray the parsers are Ray's.
+    assert not [name for _, name in _render(tmp_path, _gpu("gpuMarker")) if "indexing-worker" in name]
+
+
+@pytest.mark.parametrize(("key", "lane", "loader", "slots"), GPU_LANES)
+def test_a_gpu_lane_runs_a_worker_of_its_own(tmp_path, key, lane, loader, slots):
+    from di.indexing_worker import parse_args
+
+    name = f"openrag-indexing-worker-{lane}"
+    placement = {
+        "nodeSelector": {"gpu-role": "serving"},
+        "tolerations": [{"key": "nvidia.com/gpu", "operator": "Exists"}],
+        "runtimeClassName": "nvidia",
+    }
+    monitor = _worker_monitor(enabled=True)
+    peers = {"networkPolicy": {"metricsFrom": [{"podSelector": {}}]}}
+    documents = _render(tmp_path, QUEUE, _gpu(key, **placement), _config(PDFLOADER=loader), monitor, peers)
+    pod = _pod(documents, name)
+    [container] = pod["containers"]
+
+    # No --concurrency: the lane runs as many jobs as its engine has slots.
+    assert parse_args(container["args"][6:]).lane == [lane]
+    assert "--concurrency" not in container["args"]
+    for kind in ("requests", "limits"):
+        assert container["resources"][kind]["nvidia.com/gpu"] == 1
+    assert {field: pod[field] for field in placement} == placement
+    # A rollout never waits for a second GPU.
+    assert documents["Deployment", name]["spec"]["strategy"]["rollingUpdate"]["maxSurge"] == 0
+
+    assert "dshm" in _volumes(pod)
+    assert {"name": "dshm", "mountPath": "/dev/shm"} in container["volumeMounts"]
+    assert {"name": "dshm", "emptyDir": {"medium": "Memory", "sizeLimit": "4Gi"}} in pod["volumes"]
+
+    # Everything a lane gets, it gets for its own pods.
+    labels = documents["Deployment", name]["spec"]["template"]["metadata"]["labels"]
+    for kind in ("PodDisruptionBudget", "PodMonitor"):
+        assert documents[kind, name]["spec"]["selector"]["matchLabels"] == labels
+    assert documents["NetworkPolicy", f"{name}-metrics"]["spec"]["podSelector"]["matchLabels"] == labels
+    assert labels != documents["Deployment", WORKER]["spec"]["template"]["metadata"]["labels"]
+
+
+def test_a_gpu_lane_can_keep_kubernetes_own_shm(tmp_path):
+    pod = _pod(_render(tmp_path, QUEUE, _gpu("gpuMarker", shmSize="")), "openrag-indexing-worker-gpu-marker")
+    assert "dshm" not in _volumes(pod)
+
+
+@pytest.mark.parametrize(("key", "lane", "loader", "slots"), GPU_LANES)
+def test_the_chart_and_the_app_agree_on_a_gpu_lane(tmp_path, key, lane, loader, slots):
+    """The loader that sends files to the lane, and the setting its engine's slots come from."""
+    from core.config.loader import _ENV_OVERRIDES
+    from services.workers.parsers.routing import lane_for
+
+    settings = SimpleNamespace(loader=SimpleNamespace(file_loaders=SimpleNamespace(pdf=loader)))
+    assert lane_for("report.pdf", None, None, settings) == lane
+    assert lane_for("mail.eml", None, None, settings) == lane
+    assert slots in {name for name, *_ in _ENV_OVERRIDES}
+
+
+@pytest.mark.parametrize(("key", "lane", "loader", "slots"), GPU_LANES)
+def test_a_pdf_loader_whose_lane_has_no_worker_is_refused(tmp_path, key, lane, loader, slots):
+    error = _refused(tmp_path, QUEUE, _config(PDFLOADER=loader))
+    assert f"to the {lane} lane, but indexing.workers.{key}.replicas is 0" in error
+    assert "PDFLOADER is" in _refused(tmp_path, QUEUE, {"env": {"secrets": {"PDFLOADER": loader}}})
+    # The other lane's worker doesn't serve it.
+    other = "gpuDocling" if key == "gpuMarker" else "gpuMarker"
+    assert f"to the {lane} lane" in _refused(tmp_path, QUEUE, _config(PDFLOADER=loader), _gpu(other))
+    _render(tmp_path, QUEUE, _config(PDFLOADER=loader), _gpu(key))
+    # With Ray, the parser needs no lane.
+    _render(tmp_path, _config(PDFLOADER=loader))
+
+
+@pytest.mark.parametrize(("key", "lane", "loader", "slots"), GPU_LANES)
+def test_a_gpu_lanes_pool_must_exceed_its_engines_slots(tmp_path, key, lane, loader, slots):
+    refused = f"indexing.workers.{key}.postgresPoolMaxSize is 6 for 6 jobs at once"
+    assert refused in _refused(tmp_path, QUEUE, _gpu(key), _config(**{slots: "6"}))
+    # The lane's own value is what its pods read.
+    own = [{"name": slots, "value": "6"}]
+    assert refused in _refused(tmp_path, QUEUE, _gpu(key, extraEnv=own))
+    _render(tmp_path, QUEUE, _gpu(key, extraEnv=[{"name": slots, "value": "5"}]), _config(**{slots: "6"}))
+    assert f"{slots} is 0; set at least 1" in _refused(tmp_path, QUEUE, _gpu(key), _config(**{slots: "0"}))
+
+    source = [{"name": slots, "valueFrom": {"configMapKeyRef": {"name": "sizes", "key": "slots"}}}]
+    assert f"extraEnv sets {slots} from a valueFrom" in _refused(tmp_path, QUEUE, _gpu(key, extraEnv=source))
+
+
+def test_every_lane_counts_in_what_the_pods_share_out(tmp_path):
+    both = (_gpu("gpuMarker"), _gpu("gpuDocling"))
+    # The three lanes fit PostgreSQL's default of 100 connections: 40 + 18 + 14 + 14 + 10.
+    documents = _render(tmp_path, QUEUE, *both)
+    for lane in ("cpu", "gpu-marker", "gpu-docling"):
+        env = _env(_pod(documents, f"openrag-indexing-worker-{lane}"))
+        assert env["CONCURRENCY_LIMITER_PODS"] == "6"
+    assert _env(_pod(documents, "openrag-openrag"))["CONCURRENCY_LIMITER_PODS"] == "2"
+
+    error = _refused(tmp_path, QUEUE, *both, {"indexing": {"postgres": {"maxConnections": 95}}})
+    assert "can open 96 Postgres connections" in error
+    assert "14 for the gpu-marker lane, 14 for the gpu-docling lane" in error
+
+
+def test_a_gpu_lane_beside_the_cpu_lane_needs_shared_volumes(tmp_path):
+    error = _refused(tmp_path, QUEUE, _gpu("gpuMarker"), {"persistence": {"accessMode": "ReadWriteOnce"}})
+    assert "indexing.workers runs 2 worker pods" in error
+
+
+def test_the_notes_say_which_gpu_lanes_have_a_worker(tmp_path):
+    notes = _notes(tmp_path, QUEUE)
+    assert "gpu-marker lane: no worker" in notes
+    assert "gpu-docling lane: no worker" in notes
+
+    notes = _notes(tmp_path, QUEUE, _gpu("gpuMarker"), _config(MARKER_MAX_PROCESSES="3"))
+    assert "gpu-marker lane: 1 pod(s) of 3 jobs, Deployment openrag-indexing-worker-gpu-marker" in notes
+    assert "gpu-marker lane: no worker" not in notes
+    assert "gpu-docling lane: no worker" in notes
+
+
 # --- the shared volumes ------------------------------------------------------------
 
 
@@ -526,7 +657,17 @@ def test_the_postgres_connections_must_fit_the_server(tmp_path):
         ({"env": {"secrets": {"INDEXING_BACKEND": ""}}}, "env.secrets.INDEXING_BACKEND is blank"),
         ({"env": {"secrets": {"FILE_FENCES": " "}}}, "env.secrets.FILE_FENCES is blank"),
         (_config(AUDIOLOADER=""), "env.config.AUDIOLOADER is blank"),
+        (
+            {"openrag": {"extraEnv": [{"name": "PDFLOADER", "value": "MarkerLoader"}]}},
+            "openrag.extraEnv sets PDFLOADER",
+        ),
+        (
+            _gpu("gpuMarker", extraEnv=[{"name": "PDFLOADER", "value": "MarkerLoader"}]),
+            "indexing.workers.gpuMarker.extraEnv sets PDFLOADER",
+        ),
         (_cpu(replicas=0), "indexing.workers.cpu.replicas is 0"),
+        (_gpu("gpuMarker", replicas=-1), "indexing.workers.gpuMarker.replicas is -1"),
+        (_gpu("gpuMarker", concurrency=2), "indexing.workers.gpuMarker.concurrency is set"),
         (_cpu(concurrency=0), "indexing.workers.cpu.concurrency is 0"),
         (_cpu(concurrency=8), "indexing.workers.cpu.postgresPoolMaxSize is 8 for 8 jobs"),
         ({"indexing": {"workers": {"shutdownGraceSeconds": -1}}}, "shutdownGraceSeconds is -1"),

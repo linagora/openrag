@@ -21,9 +21,10 @@ metadata:
     {{- include "openrag-stack.componentLabels" (dict "component" $component "context" $) | nindent 4 }}
 spec:
   replicas: {{ $worker.replicas }}
-  # One pod at a time, the old one first. A pod counts as replaced only once
-  # the old one's running jobs have finished or been given back, so at most one
-  # stopping pod still calls the models: CONCURRENCY_LIMITER_PODS counts it.
+  # One pod at a time, the old one first, so a rollout needs no spare GPU. A pod
+  # counts as replaced only once the old one's running jobs have finished or been
+  # given back, so at most one stopping pod still calls the models:
+  # CONCURRENCY_LIMITER_PODS counts it.
   strategy:
     type: RollingUpdate
     rollingUpdate:
@@ -56,9 +57,9 @@ spec:
       {{- with kindIs "invalid" $worker.runtimeClassName | ternary $.Values.openrag.runtimeClassName $worker.runtimeClassName }}
       runtimeClassName: {{ . }}
       {{- end }}
-      # The worker's longest stop after its shutdown grace, about 260 s, is
-      # summed at the Compose service's stop_grace_period; the rest is margin.
-      # Killed sooner, it would leave its jobs to the sweeper.
+      # The worker's longest stop after its shutdown grace, about 270 s on a GPU
+      # lane, is summed at the Compose services' stop_grace_period; the rest is
+      # margin. Killed sooner, it would leave its jobs to the sweeper.
       terminationGracePeriodSeconds: {{ add $grace 305 }}
       {{- with $worker.nodeSelector }}
       nodeSelector: {{- toYaml . | nindent 8 }}
@@ -90,8 +91,10 @@ spec:
             - di.indexing_worker
             - --lane
             - {{ $lane.lane }}
+            {{- if not $lane.slots }}
             - --concurrency
             - {{ $worker.concurrency | quote }}
+            {{- end }}
             - --shutdown-grace
             - {{ $grace | quote }}
             - --metrics-port
@@ -129,6 +132,10 @@ spec:
             {{- end }}
             - name: venv
               mountPath: /app/.venv
+            {{- if $worker.shmSize }}
+            - name: dshm
+              mountPath: /dev/shm
+            {{- end }}
             {{- with $worker.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -144,6 +151,12 @@ spec:
         - name: venv
           persistentVolumeClaim:
             claimName: {{ include "openrag-stack.fullname" $ }}-venv
+        {{- with $worker.shmSize }}
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ . }}
+        {{- end }}
         {{- with $worker.extraVolumes }}
         {{- toYaml . | nindent 8 }}
         {{- end }}

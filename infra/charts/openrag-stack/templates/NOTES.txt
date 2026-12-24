@@ -77,9 +77,14 @@ Indexing
 --------
 The Postgres queue, without Ray (indexing.backend queue):
 {{- range $lane := include "openrag-stack.workerLanes" . | fromJsonArray }}
-  {{ $lane.lane }} lane: {{ (index $.Values.indexing.workers $lane.key).replicas }} pod(s) of {{ (index $.Values.indexing.workers $lane.key).concurrency }} jobs, Deployment {{ include "openrag-stack.fullname" $ }}-indexing-worker-{{ $lane.lane }}
+  {{ $lane.lane }} lane: {{ (index $.Values.indexing.workers $lane.key).replicas }} pod(s) of {{ include "openrag-stack.workerJobs" (dict "root" $ "lane" $lane) }} jobs, Deployment {{ include "openrag-stack.fullname" $ }}-indexing-worker-{{ $lane.lane }}
 {{- end }}
-No worker serves the GPU lanes yet: PDFs sent to the local Marker or Docling wait.
+{{- range $lane := include "openrag-stack.queueLanes" . | fromJsonArray }}
+{{- if and $lane.slots (lt (int (dig $lane.key "replicas" 0 $.Values.indexing.workers)) 1) }}
+  {{ $lane.lane }} lane: no worker. A PDF whose preset picks its parser waits, with no error,
+  until indexing.workers.{{ $lane.key }}.replicas is at least 1.
+{{- end }}
+{{- end }}
 {{- /* Each Deployment divides its own values, its extraEnv included. The API takes
    VLM permits as well: extractText captions images. */}}
 {{- $apiEnv := .Values.openrag.extraEnv }}

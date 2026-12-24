@@ -553,11 +553,46 @@ Ray: "true" or "false".
 {{- end }}
 
 {{/*
-The queue's lanes this chart deploys a worker for, as JSON: the key under
-indexing.workers and the worker's --lane.
+The queue's lanes this chart can deploy a worker for, as JSON: the key under
+indexing.workers and the worker's --lane. A GPU lane also names the PDFLOADER
+that sends its files there, and the setting that sizes its engine: the worker
+runs as many jobs at once as the engine has slots, whatever --concurrency says.
+*/}}
+{{- define "openrag-stack.queueLanes" -}}
+{{- list
+  (dict "key" "cpu" "lane" "cpu")
+  (dict "key" "gpuMarker" "lane" "gpu-marker" "loader" "MarkerLoader" "slots" "MARKER_MAX_PROCESSES")
+  (dict "key" "gpuDocling" "lane" "gpu-docling" "loader" "DoclingLoader" "slots" "DOCLING_MAX_TASKS_PER_WORKER")
+  | toJson -}}
+{{- end }}
+
+{{/*
+The lanes of queueLanes this release runs a worker on, as JSON: cpu, and each
+GPU lane with replicas.
 */}}
 {{- define "openrag-stack.workerLanes" -}}
-{{- list (dict "key" "cpu" "lane" "cpu") | toJson -}}
+{{- $lanes := list -}}
+{{- range $lane := include "openrag-stack.queueLanes" . | fromJsonArray -}}
+{{- if or (not $lane.slots) (gt (int (dig $lane.key "replicas" 0 $.Values.indexing.workers)) 0) -}}
+{{- $lanes = append $lanes $lane -}}
+{{- end -}}
+{{- end -}}
+{{- $lanes | toJson -}}
+{{- end }}
+
+{{/*
+How many jobs one worker pod of a lane runs at once: the cpu lane's concurrency,
+or a GPU lane's engine slots, as its pods read them (2 is the app's default).
+
+Usage: {{ include "openrag-stack.workerJobs" (dict "root" . "lane" $lane) }}
+*/}}
+{{- define "openrag-stack.workerJobs" -}}
+{{- $worker := index .root.Values.indexing.workers .lane.key -}}
+{{- if .lane.slots -}}
+{{- include "openrag-stack.apiSetting" (dict "root" .root "key" .lane.slots "default" "2" "extraEnv" $worker.extraEnv) -}}
+{{- else -}}
+{{- $worker.concurrency -}}
+{{- end -}}
 {{- end }}
 
 {{/*
@@ -751,9 +786,11 @@ With indexing.backend queue:
 - the settings the chart computes per pod, or renders for all of them, set in
   an extraEnv list or, for CONCURRENCY_LIMITER_PODS, in the shared env.
 - the API's POSTGRES_POOL_MAX_SIZE from a valueFrom, which can't be counted.
-- a CPU lane without a pod, a worker concurrency below 1, and a Postgres pool
-  too small for it: each vector write holds a connection, and claims and
-  reports need another.
+- a CPU lane without a pod, or PDFLOADER naming the parser of a GPU lane
+  without one: the files would wait forever, with no error.
+- a worker concurrency below 1 (a GPU lane's is its engine's slots), and a
+  Postgres pool too small for it: each vector write holds a connection, and
+  claims and reports need another.
 - several workers on a volume one node can mount at a time, and any worker on
   one that a single pod can.
 - more Postgres connections at full scale than the server accepts.
@@ -802,7 +839,7 @@ With indexing.backend queue:
 {{- end -}}
 {{- end -}}
 {{- range $entry := .Values.openrag.extraEnv | default list -}}
-{{- if has (toString $entry.name) (list "INDEXING_BACKEND" "INDEXING_SECRETS_KEY" "FILE_FENCES" "AUDIOLOADER" "CONCURRENCY_LIMITER_PODS" "UV_NO_SYNC") -}}
+{{- if has (toString $entry.name) (list "INDEXING_BACKEND" "INDEXING_SECRETS_KEY" "FILE_FENCES" "AUDIOLOADER" "PDFLOADER" "CONCURRENCY_LIMITER_PODS" "UV_NO_SYNC") -}}
 {{- fail (printf "openrag.extraEnv sets %s, which the API and the queue workers must agree on, or the chart computes. Remove it; what they share goes in env.config or the env Secret." $entry.name) -}}
 {{- end -}}
 {{- if and (eq (toString $entry.name) "POSTGRES_POOL_MAX_SIZE") (or $entry.valueFrom (not (hasKey $entry "value"))) -}}
@@ -812,9 +849,19 @@ With indexing.backend queue:
 {{- $connections := mul (include "openrag-stack.queueApiPods" . | int) (include "openrag-stack.apiSetting" (dict "root" . "key" "POSTGRES_POOL_MAX_SIZE" "default" "20" "extraEnv" .Values.openrag.extraEnv) | int) -}}
 {{- $detail := printf "%d for the API" $connections -}}
 {{- $workers := 0 -}}
-{{- $reserved := list "INDEXING_BACKEND" "INDEXING_SECRETS_KEY" "FILE_FENCES" "AUDIOLOADER" "CONCURRENCY_LIMITER_PODS" "UV_NO_SYNC" "POSTGRES_POOL_MIN_SIZE" "POSTGRES_POOL_MAX_SIZE" "RAY_ADDRESS" "ENABLE_RAY_SERVE" "UPLOAD_STORE" "S3_BUCKET" "S3_ENDPOINT_URL" "S3_REGION" "S3_ADDRESSING_STYLE" "S3_PRESIGN_DOWNLOADS" "S3_PRESIGN_ENDPOINT_URL" "AWS_ACCESS_KEY_ID" "AWS_SECRET_ACCESS_KEY" -}}
+{{- $reserved := list "INDEXING_BACKEND" "INDEXING_SECRETS_KEY" "FILE_FENCES" "AUDIOLOADER" "PDFLOADER" "CONCURRENCY_LIMITER_PODS" "UV_NO_SYNC" "POSTGRES_POOL_MIN_SIZE" "POSTGRES_POOL_MAX_SIZE" "RAY_ADDRESS" "ENABLE_RAY_SERVE" "UPLOAD_STORE" "S3_BUCKET" "S3_ENDPOINT_URL" "S3_REGION" "S3_ADDRESSING_STYLE" "S3_PRESIGN_DOWNLOADS" "S3_PRESIGN_ENDPOINT_URL" "AWS_ACCESS_KEY_ID" "AWS_SECRET_ACCESS_KEY" -}}
 {{- if lt (int .Values.indexing.workers.shutdownGraceSeconds) 0 -}}
 {{- fail (printf "indexing.workers.shutdownGraceSeconds is %v; set 0 or more." .Values.indexing.workers.shutdownGraceSeconds) -}}
+{{- end -}}
+{{- $pdfLoader := include "openrag-stack.apiSetting" (dict "root" . "key" "PDFLOADER" "default" "PyMuPDFLoader") -}}
+{{- range $lane := include "openrag-stack.queueLanes" . | fromJsonArray -}}
+{{- $replicas := dig $lane.key "replicas" 0 $.Values.indexing.workers -}}
+{{- if and $lane.slots (lt (int $replicas) 0) -}}
+{{- fail (printf "indexing.workers.%s.replicas is %v; set 0 for no worker on the lane, or more." $lane.key $replicas) -}}
+{{- end -}}
+{{- if and $lane.slots (eq $pdfLoader $lane.loader) (lt (int $replicas) 1) -}}
+{{- fail (printf "PDFLOADER is %s, which sends the PDFs and the emails to the %s lane, but indexing.workers.%s.replicas is %v: with no worker on the lane, they would wait forever. Set at least 1, or another PDFLOADER." $pdfLoader $lane.lane $lane.key $replicas) -}}
+{{- end -}}
 {{- end -}}
 {{- range $lane := include "openrag-stack.workerLanes" . | fromJsonArray -}}
 {{- $path := printf "indexing.workers.%s" $lane.key -}}
@@ -822,11 +869,23 @@ With indexing.backend queue:
 {{- if lt (int $worker.replicas) 1 -}}
 {{- fail (printf "%s.replicas is %v: with no worker on the lane, its files would wait forever. Set at least 1." $path $worker.replicas) -}}
 {{- end -}}
-{{- if lt (int $worker.concurrency) 1 -}}
-{{- fail (printf "%s.concurrency is %v; set at least 1." $path $worker.concurrency) -}}
+{{- if $lane.slots -}}
+{{- if hasKey $worker "concurrency" -}}
+{{- fail (printf "%s.concurrency is set, but the lane runs as many jobs as its engine has slots. Remove it, and set %s in env.config or %s.extraEnv." $path $lane.slots $path) -}}
 {{- end -}}
-{{- if le (int $worker.postgresPoolMaxSize) (int $worker.concurrency) -}}
-{{- fail (printf "%s.postgresPoolMaxSize is %v for %v jobs at once: each job's vector write holds a connection, and claims and reports need another. Set more than %s.concurrency." $path $worker.postgresPoolMaxSize $worker.concurrency $path) -}}
+{{- range $entry := $worker.extraEnv | default list -}}
+{{- if and (eq (toString $entry.name) $lane.slots) (or $entry.valueFrom (not (hasKey $entry "value"))) -}}
+{{- fail (printf "%s.extraEnv sets %s from a valueFrom, which the chart can't read, so it can't check that the pod's Postgres pool fits its jobs. Give it a literal value." $path $lane.slots) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $jobs := include "openrag-stack.workerJobs" (dict "root" $ "lane" $lane) -}}
+{{- $jobsSetting := $lane.slots | default (printf "%s.concurrency" $path) -}}
+{{- if lt (int $jobs) 1 -}}
+{{- fail (printf "%s is %s; set at least 1." $jobsSetting $jobs) -}}
+{{- end -}}
+{{- if le (int $worker.postgresPoolMaxSize) (int $jobs) -}}
+{{- fail (printf "%s.postgresPoolMaxSize is %v for %s jobs at once: each job's vector write holds a connection, and claims and reports need another. Set more than %s." $path $worker.postgresPoolMaxSize $jobs $jobsSetting) -}}
 {{- end -}}
 {{- range $entry := $worker.extraEnv | default list -}}
 {{- if has (toString $entry.name) $reserved -}}
