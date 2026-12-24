@@ -20,9 +20,9 @@ if TYPE_CHECKING:
 class VectorWrite:
     """One write request a :data:`VectorWriteGuard` admitted."""
 
-    #: The backend answered, so the request can't land any more: it applied it
-    #: or refused it outright. Left ``False`` for a timeout or a lost
-    #: connection, after which the backend may still apply it.
+    #: The backend acknowledged the write, so nothing of it is still to land.
+    #: Left ``False`` for any failure: the backend may still apply the request,
+    #: or an earlier try its client made of it.
     settled: bool = False
 
 

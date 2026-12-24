@@ -363,17 +363,15 @@ async def _finish_write(request: asyncio.Future[Any]) -> Any:
 
 
 def _is_settled(request: asyncio.Future[Any]) -> bool:
-    """Whether Milvus answered the write, so it can't land later.
+    """Whether Milvus acknowledged the write, so nothing of it is still to land.
 
-    It did when the write succeeded, or was refused for a rate limit or a
-    quota, which Milvus checks before it writes. Any other error may be a
-    deadline, a lost connection, or Milvus's own timeout on a write it has
-    already logged: the row can still appear.
+    Only a success says so. An error may be a deadline, a lost connection, or
+    Milvus's own timeout on a write it has already logged. Even a refusal for a
+    rate limit, which Milvus checks before it writes, only speaks for the last
+    try: pymilvus retries a lost connection inside the call, and an earlier try
+    may have reached Milvus.
     """
-    if not request.done() or request.cancelled():
-        return False
-    error = request.exception()
-    return error is None or (isinstance(error, MilvusException) and _is_quota_refusal(error))
+    return request.done() and not request.cancelled() and request.exception() is None
 
 
 class _PreparationCancelled(Exception):

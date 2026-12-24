@@ -2049,29 +2049,27 @@ class TestWriteBatches:
         store._async_client.insert.assert_awaited_once()
 
     @pytest.mark.parametrize(
-        ("error", "settled"),
+        "error",
         [
-            # Refused before Milvus writes anything.
-            (MilvusException(code=8, message="rate limit exceeded[rate=0]"), True),
-            (MilvusException(code=9, message="quota exceeded[reason=memory quota exceeded]"), True),
+            # The last try was refused; pymilvus may have sent earlier ones.
+            MilvusException(code=8, message="rate limit exceeded[rate=0]"),
+            MilvusException(code=9, message="quota exceeded[reason=memory quota exceeded]"),
             # No answer, or one that doesn't say whether the rows were logged.
-            (MilvusException(message="[insert_rows] Retry timeout: 120s"), False),
-            (MilvusException(code=1, message="context deadline exceeded"), False),
-            (_RpcError(grpc.StatusCode.DEADLINE_EXCEEDED), False),
-            (_RpcError(grpc.StatusCode.UNAVAILABLE), False),
-            (RuntimeError("connection reset"), False),
+            MilvusException(message="[insert_rows] Retry timeout: 120s"),
+            MilvusException(code=1, message="context deadline exceeded"),
+            _RpcError(grpc.StatusCode.DEADLINE_EXCEEDED),
+            _RpcError(grpc.StatusCode.UNAVAILABLE),
+            RuntimeError("connection reset"),
         ],
     )
-    async def test_a_failed_request_may_still_land_unless_milvus_refused_it(
-        self, store: MilvusVectorStore, error: Exception, settled: bool
-    ) -> None:
+    async def test_a_failed_request_may_still_land(self, store: MilvusVectorStore, error: Exception) -> None:
         store._async_client.insert = AsyncMock(side_effect=error)
         guard = _Guard()
 
         with pytest.raises(VDBError):
             await store.upsert([_make_chunk()], vector_field=FIELD, write_guard=guard)
 
-        assert guard.events[-1] == ("settled" if settled else "unanswered")
+        assert guard.events[-1] == "unanswered"
 
     async def test_a_cancelled_write_is_settled_once_its_request_finished(self, store: MilvusVectorStore) -> None:
         started, release = asyncio.Event(), asyncio.Event()
