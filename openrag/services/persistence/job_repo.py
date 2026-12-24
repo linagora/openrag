@@ -2526,11 +2526,13 @@ class PgJobRepository(JobRepository):
             await self._requeue(
                 connection,
                 job_id=row["id"],
-                # A crash records nothing of its own: the last failure, and
-                # the start of an outage the job was waiting out, stay.
+                # A crash records nothing of its own: the last failure's text,
+                # and the start of an outage the job was waiting out, stay. Not
+                # its code: with this delay it would read as one more failure of
+                # that service (``queue_lane_health``).
                 error=row["error"],
                 error_reason=row["error_reason"],
-                error_code=row["error_code"],
+                error_code=None,
                 charge=True,
                 first_failed_at=row["first_failed_at"],
                 run_alone=True,
@@ -3107,7 +3109,8 @@ class PgJobRepository(JobRepository):
         # last one, when it was requeued (``updated_at``), not to now: once the
         # service is back, a job that only waits for a free worker says nothing
         # about it. A worker that shuts down gives its jobs back with their last
-        # error but no delay: ``available_at`` tells them from a new failure.
+        # error but no delay: ``available_at`` tells them from a new failure. A
+        # crash in a solo run does bring a delay, so its requeue clears the code.
         rows = await self._fetch_without_jit(
             """
             WITH leases AS (

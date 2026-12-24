@@ -193,6 +193,38 @@ async def test_a_worker_that_shuts_down_is_not_one_more_dependency_failure(postg
     assert (await postgres_store.job_repo.queue_lane_health())["cpu"] == QueueLaneHealth()
 
 
+async def test_a_crash_in_a_solo_run_is_not_one_more_dependency_failure(postgres_store, submission):  # noqa: F811
+    """The sweeper requeues it with a delay, as a failure does, long after the outage."""
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    assert await _fail(postgres_store, running, VDBUnavailableError("down")) == "requeued"
+    await _shift_failures(postgres_store, job.id, first=7200, last=7200)
+    first_failed_at = await postgres_store.pool.fetchval("SELECT first_failed_at FROM jobs WHERE id = $1", job.id)
+    [running] = await _claim(postgres_store)
+    await postgres_store.pool.execute("UPDATE jobs SET run_alone = true WHERE id = $1", job.id)
+    await _expire(postgres_store, running.id)
+
+    assert (await _sweep(postgres_store)).reclaimed == 1
+
+    assert (await postgres_store.job_repo.queue_lane_health())["cpu"] == QueueLaneHealth()
+    row = await postgres_store.pool.fetchrow("SELECT error, first_failed_at FROM jobs WHERE id = $1", job.id)
+    assert row["error"] is not None and row["first_failed_at"] == first_failed_at
+
+
+async def test_a_lanes_age_is_its_longest_outage(postgres_store, submission):  # noqa: F811
+    ages = {}
+    for index, age in ((1, 100), (2, 1000), (3, 500)):
+        ages[(await _enqueue(postgres_store, submission, index)).id] = age
+    for running in await _claim(postgres_store, limit=3):
+        assert await _fail(postgres_store, running, VDBUnavailableError("down")) == "requeued"
+        await _shift_failures(postgres_store, running.id, first=ages[running.id], last=0)
+
+    health = (await postgres_store.job_repo.queue_lane_health())["cpu"]
+
+    assert health.waiting_on_dependency == 3
+    assert 990 <= health.oldest_dependency_wait_seconds <= 1000
+
+
 async def test_the_scrapes_queries_are_not_compiled(postgres_store, monkeypatch):
     """Compiling them can cost 400 ms at each scrape, when ``partitions`` was never analyzed."""
     settings = []
