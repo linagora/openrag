@@ -23,9 +23,12 @@ the Ingress target: the startup probe restarts the pod over and over, and the
 Ingress serves no API. Earlier charts rendered that combination, and
 `values-linagora.yaml` used it.
 
-From OpenRAG UNRELEASED, the chart refuses `ray.enabled: true` without a
-`RAY_ADDRESS` naming this release's head, with or without Ray Serve: none, or
-another cluster (`auto` included), which leaves the `RayCluster` doing no work.
+From OpenRAG UNRELEASED, the chart refuses `ray.enabled: true` unless
+`RAY_ADDRESS` is this release's head Service as a Ray Client address,
+`ray://<fullname>-raycluster-head-svc:10001` (optionally with
+`.<namespace>.svc…`), with or without Ray Serve. No address, another cluster
+(`auto`, or an IP, included), `RAY://`, no `ray://`, another port or no port are
+refused: the `RayCluster` would do no work, or the API would fail to connect.
 For an external cluster, set `ray.enabled: false`. `values-linagora.yaml` sets it, and
 turns Ray Serve off: the API runs under uvicorn in the OpenRAG pods and sends
 indexing to the `RayCluster`. With your own values, add it before the upgrade.
@@ -82,8 +85,9 @@ is this release's chart version.
    GPU included by default. Then check that this release's chart renders your
    values, before the API stops. It now refuses:
 
-   - `ray.enabled: true` with a `RAY_ADDRESS` that is missing or names another
-     cluster than this release's head (`auto` included): for an external
+   - `ray.enabled: true` with a `RAY_ADDRESS` other than
+     `ray://<fullname>-raycluster-head-svc:10001`: missing, another cluster
+     (`auto` included), or a form Ray Client can't use. For an external
      cluster, set `ray.enabled: false`;
    - a `null` in `env.config`, or in `env.secrets` when the chart renders that
      Secret, for a key the chart's `values.yaml` doesn't define;
@@ -130,7 +134,8 @@ is this release's chart version.
    with `--set openrag.replicas=0` last, so OpenRAG stays down while the Ray pods
    are replaced. Then delete every Ray pod, head included (`kubectl delete` waits
    until they are gone), and wait for KubeRay to create the head and every
-   worker of the new release and for them to be Ready, up to 10 minutes each. If
+   worker of the new release (up to 10 minutes), then for them to be Ready (up
+   to 10 more). If
    it prints that a Ray pod is missing or not Ready, find out which with
    `kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster"`, and go on
    only once every one is Ready:
@@ -1252,7 +1257,9 @@ kubectl wait -n "$NS" pod -l app.kubernetes.io/name=openrag,app.kubernetes.io/in
   --for=delete --timeout=10m
 kubectl delete pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster"
 # Wait up to 10 minutes for KubeRay to create the head and every worker, then up to
-# 10 more for them to be Ready, and only then scale OpenRAG back up.
+# 10 more for them to be Ready, and only then scale OpenRAG back up and wait for its
+# rollout, before resuming indexing. If it prints that a Ray pod is missing, OpenRAG
+# stays at zero: find the pod, then run the scale and rollout commands by hand.
 WORKERS=$(kubectl get raycluster -n "$NS" "$FULLNAME-raycluster" -o jsonpath='{.status.desiredWorkerReplicas}')
 for _ in $(seq 120); do HAVE=$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | wc -l); [ "$HAVE" -ge $((1 + ${WORKERS:-0})) ] && break; sleep 5; done
 if [ "$HAVE" -ge $((1 + ${WORKERS:-0})) ] && kubectl wait -n "$NS" pod -l ray.io/cluster="$FULLNAME-raycluster" --for=condition=Ready --timeout=10m; then kubectl scale -n "$NS" deploy/"$FULLNAME-openrag" --replicas="$REPLICAS" && kubectl rollout status -n "$NS" deploy/"$FULLNAME-openrag"; else echo "A Ray pod is missing or not Ready: find it with kubectl get pod before going on."; fi

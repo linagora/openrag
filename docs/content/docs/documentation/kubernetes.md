@@ -608,7 +608,7 @@ With `ray.enabled: true`, also delete the Ray pods after any rotation, whichever
 you use. KubeRay never replaces a running Ray pod when the cluster's spec changes, so the
 head (and, under Ray Serve, the API on it) and the workers keep the old values until they
 are recreated. Then, once the head and every worker are Ready, restart the API (the
-commands below do it only then, and otherwise say that a Ray pod is missing): an OpenRAG pod
+commands below do it only then, and otherwise say that a Ray pod is missing or not Ready): an OpenRAG pod
 connected to the old head does not reconnect, and stays live but not ready. This restart
 comes after the new head is up, whatever restarted the API before it:
 

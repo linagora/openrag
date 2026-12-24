@@ -33,8 +33,10 @@
    Ingress: the same failure as no RAY_ADDRESS at all. An external cluster goes
    with ray.enabled=false. The API joins as a Ray Client, so the address must
    be ray:// (lowercase: Ray reads the scheme as a module name) on the client
-   port, 10001 or left out. */ -}}
-{{- $ownHeadClientAddress := printf "^ray://(?i:%s(\\.%s(\\.svc(\\.[A-Za-z0-9-]+)*)?)?\\.?)(:10001)?$" (regexQuoteMeta $ownHead) (regexQuoteMeta .Release.Namespace) -}}
+   port, 10001, written out: gRPC would otherwise dial 443. A trailing dot (an
+   absolute name, which skips the pod's search domains) only after a cluster
+   domain. */ -}}
+{{- $ownHeadClientAddress := printf "^ray://(?i:%s(\\.%s(\\.svc(\\.[A-Za-z0-9-]+)+\\.?|\\.svc)?)?):10001$" (regexQuoteMeta $ownHead) (regexQuoteMeta .Release.Namespace) -}}
 {{- if and .Values.ray.enabled (include "openrag-stack.rayAddress" .) (not (regexMatch $ownHeadClientAddress (include "openrag-stack.rayAddress" .))) -}}
 {{- fail (printf "ray.enabled=true with a RAY_ADDRESS that isn't ray://%s:10001: the API would join another cluster, or fail to join this one (Ray Client needs ray://, lowercase, on port 10001), so this release's RayCluster would do no work, its Ray PodMonitor would scrape none of the indexing metrics, and under Ray Serve the probes and the Ingress would target a head that serves nothing. Set RAY_ADDRESS: ray://%s:10001 where you set it (env.config, or env.secrets, whose value wins), or set ray.enabled=false to use the other cluster." $ownHead $ownHead) -}}
 {{- end -}}
