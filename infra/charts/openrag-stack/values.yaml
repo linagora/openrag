@@ -1099,7 +1099,7 @@ openrag:
       nvidia.com/gpu: 1
   # More than 1 needs a Ray cluster shared by the pods: ray.enabled: true with
   # RAY_ADDRESS, or an external cluster through RAY_ADDRESS (or
-  # ray.externalCluster). With the embedded Ray each pod has its
+  # ray.externalCluster) with ray.enabled: false. With the embedded Ray each pod has its
   # own task state, and the chart refuses to render (see upgrading.md).
   replicas: 1
   # Pod placement. The reranker has nodeSelector and runtimeClassName only, not
@@ -1417,8 +1417,10 @@ env:
     TRANSCRIBER_BASE_URL: 'http://{{ .Release.Name }}-whisper-engine-service/v1'
 
     # Ray
-    # Required with ray.enabled=true, Ray Serve or not: without it the API
-    # starts its own Ray inside its pod, and the chart refuses to render.
+    # Required with ray.enabled=true, Ray Serve or not, and naming this
+    # release's head as below: without it the API starts its own Ray inside its
+    # pod, and with another cluster the RayCluster does no work. The chart
+    # refuses both.
     # RAY_ADDRESS: 'ray://{{ include "openrag-stack.fullname" . }}-raycluster-head-svc:10001'
     RAY_POOL_SIZE: "1"
     RAY_MAX_TASKS_PER_WORKER: "50"

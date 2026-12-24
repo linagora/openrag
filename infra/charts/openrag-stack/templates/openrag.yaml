@@ -31,9 +31,12 @@
    RayCluster doing no work and its PodMonitor scraping none of the indexing
    metrics, and under Ray Serve its head serving nothing to the probes and the
    Ingress: the same failure as no RAY_ADDRESS at all. An external cluster goes
-   with ray.enabled=false. */ -}}
-{{- if and .Values.ray.enabled (include "openrag-stack.rayAddress" .) (not (regexMatch $ownHeadAddress (include "openrag-stack.rayAddress" .))) -}}
-{{- fail (printf "ray.enabled=true with a RAY_ADDRESS that doesn't name %s: the API would join that other cluster, so this release's RayCluster would do no work, its Ray PodMonitor would scrape none of the indexing metrics, and under Ray Serve the probes and the Ingress would target a head that serves nothing. Set RAY_ADDRESS: ray://%s:10001 where you set it (env.config, or env.secrets, whose value wins), or set ray.enabled=false to use the other cluster." $ownHead $ownHead) -}}
+   with ray.enabled=false. The API joins as a Ray Client, so the address must
+   be ray:// (lowercase: Ray reads the scheme as a module name) on the client
+   port, 10001 or left out. */ -}}
+{{- $ownHeadClientAddress := printf "^ray://(?i:%s(\\.%s(\\.svc(\\.[A-Za-z0-9-]+)*)?)?\\.?)(:10001)?$" (regexQuoteMeta $ownHead) (regexQuoteMeta .Release.Namespace) -}}
+{{- if and .Values.ray.enabled (include "openrag-stack.rayAddress" .) (not (regexMatch $ownHeadClientAddress (include "openrag-stack.rayAddress" .))) -}}
+{{- fail (printf "ray.enabled=true with a RAY_ADDRESS that isn't ray://%s:10001: the API would join another cluster, or fail to join this one (Ray Client needs ray://, lowercase, on port 10001), so this release's RayCluster would do no work, its Ray PodMonitor would scrape none of the indexing metrics, and under Ray Serve the probes and the Ingress would target a head that serves nothing. Set RAY_ADDRESS: ray://%s:10001 where you set it (env.config, or env.secrets, whose value wins), or set ray.enabled=false to use the other cluster." $ownHead $ownHead) -}}
 {{- end -}}
 {{- /* The head's ray-serve port, its probes and its Ingress backend are port 80,
    and the app binds Serve to RAY_SERVE_PORT, 8080 when unset. */ -}}
@@ -52,7 +55,7 @@
    resources. */ -}}
 {{- $embeddedRay := eq (include "openrag-stack.embeddedRay" .) "true" -}}
 {{- if and $embeddedRay (gt (int .Values.openrag.replicas) 1) -}}
-{{- fail (printf "openrag.replicas=%v with the embedded Ray (ray.enabled=false, no RAY_ADDRESS, ray.externalCluster=false): each openrag pod would run its own Ray and task state, so each pod's job reconciler marks the jobs still queued on the other pods FAILED, and cancel and the quota's pending count only see the pod that receives the request. Keep openrag.replicas: 1, or share one Ray cluster: ray.enabled=true together with env.config.RAY_ADDRESS, or an external cluster through env.config.RAY_ADDRESS (ray.externalCluster=true when RAY_ADDRESS comes from a Secret the chart cannot read)." .Values.openrag.replicas) -}}
+{{- fail (printf "openrag.replicas=%v with the embedded Ray (ray.enabled=false, no RAY_ADDRESS, ray.externalCluster=false): each openrag pod would run its own Ray and task state, so each pod's job reconciler marks the jobs still queued on the other pods FAILED, and cancel and the quota's pending count only see the pod that receives the request. Keep openrag.replicas: 1, or share one Ray cluster: ray.enabled=true together with a RAY_ADDRESS naming its head, or an external cluster through RAY_ADDRESS with ray.enabled=false (ray.externalCluster=true when RAY_ADDRESS comes from a Secret the chart cannot read)." .Values.openrag.replicas) -}}
 {{- end -}}
 {{- /* Every Marker, Docling and Whisper worker reserves its *_NUM_GPUS of the
    Ray node it runs on. With the embedded Ray that node is this pod, so a worker
@@ -280,7 +283,7 @@ spec:
           {{- fail "openrag.extraEnv sets POSTGRES_AUTO_CREATE_DB, which the chart sets from postgresProvisioning.autoCreateDatabase. Set postgresProvisioning.autoCreateDatabase instead." }}
           {{- end }}
           {{- if has (toString .name) (list "RAY_ADDRESS" "ENABLE_RAY_SERVE" "RAY_SERVE_PORT" "POSTGRES_RUN_MIGRATIONS") }}
-          {{- fail (printf "openrag.extraEnv sets %s, which the chart reads from env.config (or the Secret it renders from env.secrets) to render the Ray mode, probes and migrations. Set it in env.config instead." .name) }}
+          {{- fail (printf "openrag.extraEnv sets %s, which the chart reads from env.config (or the Secret it renders from env.secrets) to render the Ray mode, probes and migrations. Set it in env.config (or env.secrets) instead." .name) }}
           {{- end }}
           {{- end }}
           {{- $uploadStoreCredentials := include "openrag-stack.uploadStoreCredentialsEnv" . | trim }}

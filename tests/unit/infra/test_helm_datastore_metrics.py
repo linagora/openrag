@@ -683,11 +683,31 @@ def test_a_ray_serve_value_the_container_and_the_app_read_apart_is_refused(tmp_p
         ("ray://other-head:10001", "config", True),
         ("ray://other-head:10001", "secrets", True),
         ("auto", "config", True),
+        # The API joins as a Ray Client: ray://, lowercase, on the client port.
+        ("RAY://openrag-raycluster-head-svc:10001", "config", True),
+        ("openrag-raycluster-head-svc:10001", "config", True),
+        ("ray://openrag-raycluster-head-svc:6379", "config", True),
+        ("ray://openrag-raycluster-head-svc:10001/", "config", True),
+        ("ray://openrag-raycluster-head-svc", "config", False),
+        ("ray://OPENRAG-RAYCLUSTER-HEAD-SVC.rag.svc.corp.example.:10001", "config", False),
         ("ray://openrag-raycluster-head-svc.other:10001", "config", True),
         ("ray://openrag-raycluster-head-svc.rag.svc.cluster.local:10001", "config", False),
         ('ray://{{ include "openrag-stack.fullname" . }}-raycluster-head-svc:10001', "config", False),
     ],
-    ids=["other-cluster", "other-cluster-secret", "auto", "other-namespace", "own-head-fqdn", "own-head-template"],
+    ids=[
+        "other-cluster",
+        "other-cluster-secret",
+        "auto",
+        "uppercase-scheme",
+        "no-scheme",
+        "gcs-port",
+        "trailing-slash",
+        "no-port",
+        "custom-domain",
+        "other-namespace",
+        "own-head-fqdn",
+        "own-head-template",
+    ],
 )
 def test_the_ray_cluster_must_be_the_one_the_api_joins(
     tmp_path: Path, address: str, where: str, refused: bool, serve: bool
@@ -701,7 +721,7 @@ def test_the_ray_cluster_must_be_the_one_the_api_joins(
     result = _render(_chart(tmp_path), *values)
     assert (result.returncode != 0) is refused, result.stderr
     if refused:
-        assert "ray.enabled=true with a RAY_ADDRESS that doesn't name openrag-raycluster-head-svc" in result.stderr
+        assert "ray.enabled=true with a RAY_ADDRESS that isn't ray://openrag-raycluster-head-svc:10001" in result.stderr
 
 
 @requires_helm

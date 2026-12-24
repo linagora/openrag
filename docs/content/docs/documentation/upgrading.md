@@ -24,7 +24,9 @@ Ingress serves no API. Earlier charts rendered that combination, and
 `values-linagora.yaml` used it.
 
 From OpenRAG UNRELEASED, the chart refuses `ray.enabled: true` without a
-`RAY_ADDRESS`, with or without Ray Serve. `values-linagora.yaml` sets it, and
+`RAY_ADDRESS` naming this release's head, with or without Ray Serve: none, or
+another cluster (`auto` included), which leaves the `RayCluster` doing no work.
+For an external cluster, set `ray.enabled: false`. `values-linagora.yaml` sets it, and
 turns Ray Serve off: the API runs under uvicorn in the OpenRAG pods and sends
 indexing to the `RayCluster`. With your own values, add it before the upgrade.
 The render error prints the exact address:
@@ -128,16 +130,16 @@ is this release's chart version.
    with `--set openrag.replicas=0` last, so OpenRAG stays down while the Ray pods
    are replaced. Then delete every Ray pod, head included (`kubectl delete` waits
    until they are gone), and wait for KubeRay to create the head and every
-   worker of the new release and for them to be Ready. The loop prints `created`
-   within 10 minutes; if it doesn't, find out with `kubectl get pod -n "$NS" -l
-   ray.io/cluster="$FULLNAME-raycluster"` which pod is missing, and go on only
-   once every one is there:
+   worker of the new release and for them to be Ready, up to 10 minutes each. If
+   it prints that a Ray pod is missing or not Ready, find out which with
+   `kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster"`, and go on
+   only once every one is Ready:
 
    ```bash
    kubectl delete pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster"
    WORKERS=$(kubectl get raycluster -n "$NS" "$FULLNAME-raycluster" -o jsonpath='{.status.desiredWorkerReplicas}')
-   for _ in $(seq 120); do [ "$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | wc -l)" -ge $((1 + ${WORKERS:-0})) ] && echo created && break; sleep 5; done
-   kubectl wait -n "$NS" pod -l ray.io/cluster="$FULLNAME-raycluster" --for=condition=Ready --timeout=10m
+   for _ in $(seq 120); do HAVE=$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | wc -l); [ "$HAVE" -ge $((1 + ${WORKERS:-0})) ] && break; sleep 5; done
+   [ "$HAVE" -ge $((1 + ${WORKERS:-0})) ] && kubectl wait -n "$NS" pod -l ray.io/cluster="$FULLNAME-raycluster" --for=condition=Ready --timeout=10m || echo "A Ray pod is missing or not Ready: find it with kubectl get pod before going on."
    ```
 
 4. Run `helm upgrade` again with the same values and flags, without
@@ -651,8 +653,8 @@ The commands use the variables of
      ```bash
      kubectl delete pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster"
      WORKERS=$(kubectl get raycluster -n "$NS" "$FULLNAME-raycluster" -o jsonpath='{.status.desiredWorkerReplicas}')
-     for _ in $(seq 120); do [ "$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | wc -l)" -ge $((1 + ${WORKERS:-0})) ] && echo created && break; sleep 5; done
-     kubectl wait -n "$NS" pod -l ray.io/cluster="$FULLNAME-raycluster" --for=condition=Ready --timeout=10m
+     for _ in $(seq 120); do HAVE=$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | wc -l); [ "$HAVE" -ge $((1 + ${WORKERS:-0})) ] && break; sleep 5; done
+     [ "$HAVE" -ge $((1 + ${WORKERS:-0})) ] && kubectl wait -n "$NS" pod -l ray.io/cluster="$FULLNAME-raycluster" --for=condition=Ready --timeout=10m || echo "A Ray pod is missing or not Ready: find it with kubectl get pod before going on."
      ```
 
    - **`ENABLE_RAY_SERVE=true` on a Ray cluster you run yourself:** the API runs on
@@ -1249,13 +1251,11 @@ kubectl scale -n "$NS" deploy/"$FULLNAME-openrag" --replicas=0
 kubectl wait -n "$NS" pod -l app.kubernetes.io/name=openrag,app.kubernetes.io/instance="$FULLNAME" \
   --for=delete --timeout=10m
 kubectl delete pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster"
-# Wait for KubeRay to create the head and every worker: go on only once it prints `created`
-# (within 10 minutes). Then wait for them to be Ready (fails after 10m).
+# Wait up to 10 minutes for KubeRay to create the head and every worker, then up to
+# 10 more for them to be Ready, and only then scale OpenRAG back up.
 WORKERS=$(kubectl get raycluster -n "$NS" "$FULLNAME-raycluster" -o jsonpath='{.status.desiredWorkerReplicas}')
-for _ in $(seq 120); do [ "$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | wc -l)" -ge $((1 + ${WORKERS:-0})) ] && echo created && break; sleep 5; done
-kubectl wait -n "$NS" pod -l ray.io/cluster="$FULLNAME-raycluster" --for=condition=Ready --timeout=10m
-kubectl scale -n "$NS" deploy/"$FULLNAME-openrag" --replicas="$REPLICAS"
-kubectl rollout status -n "$NS" deploy/"$FULLNAME-openrag"   # before resuming indexing
+for _ in $(seq 120); do HAVE=$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | wc -l); [ "$HAVE" -ge $((1 + ${WORKERS:-0})) ] && break; sleep 5; done
+if [ "$HAVE" -ge $((1 + ${WORKERS:-0})) ] && kubectl wait -n "$NS" pod -l ray.io/cluster="$FULLNAME-raycluster" --for=condition=Ready --timeout=10m; then kubectl scale -n "$NS" deploy/"$FULLNAME-openrag" --replicas="$REPLICAS" && kubectl rollout status -n "$NS" deploy/"$FULLNAME-openrag"; else echo "A Ray pod is missing or not Ready: find it with kubectl get pod before going on."; fi
 ```
 
 The same applies after any upgrade that changes an `env.config` value read by
@@ -1270,7 +1270,7 @@ the error names the setting.
 
 | The chart refuses | Why | What to change |
 |---|---|---|
-| `openrag.replicas` above 1 | Each pod has its own task state: each pod's job reconciler marks the jobs still queued on the other pods failed, cancelling a task only sees one pod, and, from 2.3.6, each pod's quota sweep gives back the upload slots the other pods hold once they are older than five minutes, so a user can go over their file quota. | Keep `openrag.replicas: 1`, or share one Ray cluster: `ray.enabled: true` together with `env.config.RAY_ADDRESS` (see [Notes](/openrag/documentation/kubernetes/#notes)), or an external cluster through `env.config.RAY_ADDRESS`, with `ray.externalCluster: true` when `RAY_ADDRESS` comes from a Secret the chart cannot read. |
+| `openrag.replicas` above 1 | Each pod has its own task state: each pod's job reconciler marks the jobs still queued on the other pods failed, cancelling a task only sees one pod, and, from 2.3.6, each pod's quota sweep gives back the upload slots the other pods hold once they are older than five minutes, so a user can go over their file quota. | Keep `openrag.replicas: 1`, or share one Ray cluster: `ray.enabled: true` together with `env.config.RAY_ADDRESS` (see [Notes](/openrag/documentation/kubernetes/#notes)), or an external cluster through `env.config.RAY_ADDRESS` with `ray.enabled: false`, and `ray.externalCluster: true` when `RAY_ADDRESS` comes from a Secret the chart cannot read. |
 | Marker, Docling and Whisper workers that don't fit the OpenRAG pod's GPUs | Each worker reserves its `*_NUM_GPUS` of the pod's GPUs (`MARKER_POOL_SIZE` × `MARKER_NUM_GPUS`, `DOCLING_POOL_SIZE` × `DOCLING_NUM_GPUS`, `WHISPER_N_WORKERS` × `WHISPER_NUM_GPUS`). Ray keeps a fraction of a GPU on a single card, and takes a reservation of 1 or more as whole cards, so three workers at 0.6 do not fit on two GPUs. The workers that don't fit never start, and files sent to them fail after the parser's timeout. A preset can select Marker or Docling even when `PDFLOADER` names another parser, and Whisper transcribes audio by default, so the check applies to every deployment with a GPU in the pod, whatever order the workers start in. | Lower the pool sizes or the `*_NUM_GPUS` values, or give the pod more GPUs. A reservation above 1 must be a whole number. |
 
 The chart can check the GPU settings only where it can read them: in `env.config`,

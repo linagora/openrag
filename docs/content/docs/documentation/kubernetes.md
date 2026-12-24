@@ -276,7 +276,8 @@ What to watch:
 
 Several `openrag` replicas need one Ray cluster shared by all of them: with
 `ray.enabled: true` together with `env.config.RAY_ADDRESS` (see
-[Notes](#notes)), or with an external cluster through `env.config.RAY_ADDRESS`.
+[Notes](#notes)), or with an external cluster through `env.config.RAY_ADDRESS` and
+`ray.enabled: false`.
 Set `ray.externalCluster: true` when `RAY_ADDRESS` comes from a Secret the chart
 cannot read. The pods then use the
 same task state. By default the chart's `RayCluster` runs a fixed number of
@@ -606,18 +607,16 @@ still works, restart the API once more.
 With `ray.enabled: true`, also delete the Ray pods after any rotation, whichever provider
 you use. KubeRay never replaces a running Ray pod when the cluster's spec changes, so the
 head (and, under Ray Serve, the API on it) and the workers keep the old values until they
-are recreated. Then, once the new Ray pods are Ready (the loop prints `created` once the
-head and every worker exist; if it doesn't within 10 minutes, find the missing pod with
-`kubectl get pod` before going on), restart the API: an OpenRAG pod
+are recreated. Then, once the head and every worker are Ready, restart the API (the
+commands below do it only then, and otherwise say that a Ray pod is missing): an OpenRAG pod
 connected to the old head does not reconnect, and stays live but not ready. This restart
 comes after the new head is up, whatever restarted the API before it:
 
 ```bash
 kubectl delete pod -n <release namespace> -l ray.io/cluster=<fullname>-raycluster
 WORKERS=$(kubectl get raycluster -n <release namespace> <fullname>-raycluster -o jsonpath='{.status.desiredWorkerReplicas}')
-for _ in $(seq 120); do [ "$(kubectl get pod -n <release namespace> -l ray.io/cluster=<fullname>-raycluster -o name | wc -l)" -ge $((1 + ${WORKERS:-0})) ] && echo created && break; sleep 5; done
-kubectl wait -n <release namespace> pod -l ray.io/cluster=<fullname>-raycluster --for=condition=Ready --timeout=10m
-kubectl rollout restart -n <release namespace> deploy/<fullname>-openrag
+for _ in $(seq 120); do HAVE=$(kubectl get pod -n <release namespace> -l ray.io/cluster=<fullname>-raycluster -o name | wc -l); [ "$HAVE" -ge $((1 + ${WORKERS:-0})) ] && break; sleep 5; done
+if [ "$HAVE" -ge $((1 + ${WORKERS:-0})) ] && kubectl wait -n <release namespace> pod -l ray.io/cluster=<fullname>-raycluster --for=condition=Ready --timeout=10m; then kubectl rollout restart -n <release namespace> deploy/<fullname>-openrag; else echo "A Ray pod is missing or not Ready: find it with kubectl get pod before going on."; fi
 ```
 
 `<fullname>` is `openrag` with the default `fullnameOverride`.
