@@ -538,7 +538,8 @@ def test_each_threshold_accepts_only_the_form_its_expression_can_use(override: s
     ],
 )
 def test_a_threshold_in_its_accepted_form_is_rendered(override: str, alert: str, rendered: str) -> None:
-    assert rendered in _render(override)[alert]["expr"]
+    # The whole number: "> 300" is also in "> 3000".
+    assert re.search(re.escape(rendered) + r"(?![\d.])", _render(override)[alert]["expr"])
 
 
 @pytest.mark.parametrize("duration", ["30s", "1h30m", "0m5s"])
