@@ -75,8 +75,10 @@ async def _assert_waiting(dispatcher: WorkerDispatcher, delete: asyncio.Task) ->
 async def test_the_chunks_are_deleted_only_once_the_running_attempt_ended(postgres_store, queued, dispatcher):
     [running] = await _claim(postgres_store)
 
-    async with _deleting(dispatcher) as delete:
+    async with AsyncExitStack() as cleanup:
+        # The write starts first: a delete already under way could refuse it.
         async with _guard(postgres_store, running):
+            delete = await cleanup.enter_async_context(_deleting(dispatcher))
             await _until_cancelled(postgres_store, running)
             await _assert_waiting(dispatcher, delete)
         # The batch landed; the attempt starts no other write, nor its commit.
