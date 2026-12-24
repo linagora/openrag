@@ -385,7 +385,7 @@ tests:
           - exp_labels:
               severity: warning
             exp_annotations:
-              description: "For 18m 0s, an indexing job has found a service it needs unavailable at each try (vector store, embedder, database). Jobs are retried, then fail once INDEXING_DEPENDENCY_RETRY_BUDGET is spent."
+              description: "For 18m 0s, an indexing job has found a service it needs unavailable at each try (vector store, embedder, database), not always the same one: its last error names the current one. Jobs are retried, then fail once INDEXING_DEPENDENCY_RETRY_BUDGET is spent."
               runbook_url: "https://github.com/linagora/openrag/blob/main/docs/deployment/runbooks/OpenRagJobsWaitingOnDependency.md"
               summary: "Indexing jobs are waiting for a service that is unavailable"
       # The gauge reads 0 while the job is retried: still firing, no false "resolved".
@@ -395,7 +395,7 @@ tests:
           - exp_labels:
               severity: warning
             exp_annotations:
-              description: "For 18m 0s, an indexing job has found a service it needs unavailable at each try (vector store, embedder, database). Jobs are retried, then fail once INDEXING_DEPENDENCY_RETRY_BUDGET is spent."
+              description: "For 18m 0s, an indexing job has found a service it needs unavailable at each try (vector store, embedder, database), not always the same one: its last error names the current one. Jobs are retried, then fail once INDEXING_DEPENDENCY_RETRY_BUDGET is spent."
               runbook_url: "https://github.com/linagora/openrag/blob/main/docs/deployment/runbooks/OpenRagJobsWaitingOnDependency.md"
               summary: "Indexing jobs are waiting for a service that is unavailable"
       # Back at 0 since 22m: resolved once the last high value is 15 minutes old.
@@ -405,7 +405,7 @@ tests:
           - exp_labels:
               severity: warning
             exp_annotations:
-              description: "For 20m 0s, an indexing job has found a service it needs unavailable at each try (vector store, embedder, database). Jobs are retried, then fail once INDEXING_DEPENDENCY_RETRY_BUDGET is spent."
+              description: "For 20m 0s, an indexing job has found a service it needs unavailable at each try (vector store, embedder, database), not always the same one: its last error names the current one. Jobs are retried, then fail once INDEXING_DEPENDENCY_RETRY_BUDGET is spent."
               runbook_url: "https://github.com/linagora/openrag/blob/main/docs/deployment/runbooks/OpenRagJobsWaitingOnDependency.md"
               summary: "Indexing jobs are waiting for a service that is unavailable"
       - eval_time: 37m
