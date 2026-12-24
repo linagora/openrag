@@ -63,5 +63,9 @@ def record_queue_jobs_superseded(count: int) -> None:
 
 
 def record_queue_lease_lost(lane: str) -> None:
-    """Count one run its worker stopped because the job's lease was no longer its own."""
+    """Count one run its worker stopped because the job's lease was lost, or because nothing renewed it any more.
+
+    The second is a precaution: when its heartbeat dies, a worker stops every
+    run at once, while their last leases may still stand.
+    """
     JOB_LEASE_LOST_TOTAL.labels(lane=lane).inc()

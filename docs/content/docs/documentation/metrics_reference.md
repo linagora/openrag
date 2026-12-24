@@ -122,7 +122,7 @@ Supporting metrics:
 | `openrag_jobs_reclaimed_total` | counter | `lane` | queue worker and `/metrics` | Jobs put back in the queue because their worker died or lost its connection |
 | `openrag_jobs_poison_total` | counter | `lane` | queue worker and `/metrics` | Jobs failed for good with `poison`: their attempts are used up |
 | `openrag_jobs_superseded_total` | counter | — | `/metrics` | Queued jobs cancelled by a newer replace of the same file |
-| `openrag_job_lease_lost_total` | counter | `lane` | queue worker | Runs a worker stopped because the job was no longer its own |
+| `openrag_job_lease_lost_total` | counter | `lane` | queue worker | Runs a worker stopped because the job was no longer its own, or because its heartbeat failed and nothing renewed the lease any more |
 | `openrag_jobs_expired_leases` | gauge | `lane` | `/metrics` | Is the sweeper running. Expired leases not taken back yet: near `0` |
 | `openrag_job_heartbeat_lag_seconds` | gauge | `lane` | `/metrics` | Are workers alive. Longest time since a running job's last heartbeat: up to 30 s in a healthy lane, the job is lost at 90 s |
 | `openrag_jobs_waiting_dependency` | gauge | `lane` | `/metrics` | Jobs waiting to be tried again because a service they need was down |

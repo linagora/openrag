@@ -495,7 +495,7 @@ JOBS_SUPERSEDED_TOTAL = MetricSpec(
 
 JOB_LEASE_LOST_TOTAL = MetricSpec(
     name="openrag_job_lease_lost_total",
-    description="Runs a worker stopped because it no longer held the job's lease, by lane",
+    description="Runs a worker stopped because the job's lease was lost, or no longer renewed, by lane",
     kind="counter",
     labels=("lane",),
 )

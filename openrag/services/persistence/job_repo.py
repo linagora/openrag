@@ -3033,7 +3033,8 @@ class PgJobRepository(JobRepository):
 
     async def queue_lane_stats(self) -> dict[str, QueueLaneStats]:
         # The depth is one pass over the QUEUED queue jobs. The age needs only
-        # the oldest job a claim would take, so it doesn't evaluate the claim's
+        # the oldest claimable job, across every priority (a claim takes the
+        # highest priority first), so it doesn't evaluate the claim's
         # conditions (a fence probe, the payload) on every queued job, which
         # takes seconds on a deep queue (#1703): it walks each lane in
         # ``available_at`` order and stops at the first claimable one. The

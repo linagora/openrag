@@ -161,12 +161,13 @@ async def _render_metrics(request: Request) -> Response:
             except Exception:
                 # A scrape must remain available while readiness dependencies fail.
                 pass
-        # At once, not one after the other: each is bounded by
-        # ``_QUEUE_INFO_TIMEOUT_SECONDS`` and never raises, so the scrape waits
-        # for the slower one only and keeps the budget it had before the queue
-        # gauges, for the rest of the exposition and for the next scrape
-        # waiting on the lock. ``return_exceptions``: a cancelled scrape keeps the
-        # lock until all three have stopped, not only the first.
+        # At once, not one after the other: each gives up after
+        # ``_QUEUE_INFO_TIMEOUT_SECONDS`` (a cancelled query then still ends its
+        # transaction, which a silent Postgres can delay) and never raises, so
+        # the scrape waits for the slowest one only and keeps the budget it had
+        # before the queue gauges, for the rest of the exposition and for the next
+        # scrape waiting on the lock. ``return_exceptions``: a cancelled scrape
+        # keeps the lock until all three have stopped, not only the first.
         await asyncio.gather(
             _refresh_ingest_tasks(request),
             _refresh_queue_lane_stats(request),
