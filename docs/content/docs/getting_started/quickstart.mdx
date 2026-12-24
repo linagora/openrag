@@ -43,7 +43,10 @@ All supported file format parsers are pre-configured. For PDF processing, **[PyM
 `PyMuPDFLoader` cannot process non-searchable (image-based / scanned) PDFs and does not run OCR or extract embedded images.
 :::
 :::note
-For OCR-scanned documents, complex layouts, tables, or embedded images, switch to **[`MarkerLoader`](https://github.com/datalab-to/marker)** (heavier; runs on GPU and CPU) by setting the **`PDFLOADER`** variable: `PDFLOADER=MarkerLoader`. Other options: `DoclingLoader`.
+For OCR-scanned documents, complex layouts, tables, or embedded images, switch to **[`MarkerLoader`](https://github.com/datalab-to/marker)** (heavier; runs on GPU and CPU) by setting the **`PDFLOADER`** variable: `PDFLOADER=MarkerLoader`. Other options: `DoclingLoader`. Both need a GPU worker, which the stack doesn't start, or `INDEXING_BACKEND=ray`: see [the upgrade notes](/openrag/documentation/upgrading/#openrag-unreleased-indexing-without-ray).
+:::
+:::note
+Audio and video files need a speech-to-text endpoint: see [Audio Loader](/openrag/documentation/env_vars/#audio-loader).
 :::
 
 #### 4. Run OpenRAG
@@ -132,7 +135,7 @@ Once the stack is up, OpenRAG exposes the following services by default:
 | Chainlit UI       | 8080/chainlit  | User interface for interacting with the RAG system             |
 | Admin UI          | 8081/app/      | Main user interface for indexing and viewing indexed documents |
 
-The Ray dashboard is not published by default. See
+With `INDEXING_BACKEND=ray`, the Ray dashboard is not published by default. See
 [Ray dashboard](/openrag/installation/docker/#ray-dashboard) to open it.
 
 :::note[Ray Serve mode]

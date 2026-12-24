@@ -76,6 +76,8 @@ Set `LOKI_URL` (and the optional `LOKI_USERNAME`, `LOKI_PASSWORD`,
 
 ## Ray dashboard
 
+For `INDEXING_BACKEND=ray` only: since UNRELEASED, the default backend starts no Ray.
+
 The Ray dashboard is not published by default: it has no authentication, and
 its job-submission API runs arbitrary code. To open it on the host's loopback
 while you need it, add its overlay, after any other overlay:

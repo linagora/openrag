@@ -30,7 +30,9 @@ calls the LLM and reranker to answer it. The indexing workers embed, caption ima
 the LLM to contextualize chunks. Under `ENABLE_RAY_SERVE=true` the API is itself a Ray actor,
 and its calls move to the Ray target too.
 
-How each deployment collects them:
+How each deployment collects them with `INDEXING_BACKEND=ray`. Without Ray, the default, there is no
+Ray target: the queue workers serve the same series on their own `/metrics`, scraped by the Compose job
+`openrag-indexing-worker` or the chart's `indexing.workers.metrics.podMonitor`.
 
 | Deployment | API `/metrics` | Ray's metrics agent |
 | --- | --- | --- |

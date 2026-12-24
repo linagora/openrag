@@ -19,9 +19,9 @@ All files are converted to **Markdown format** for consistent processing across 
 Audio and video files are transcribed via local Whisper or OpenAI-compatible transcription endpoints, with flexible deployment options:
 
 * **Supported formats**: `wav`, `mp3`, `flac`, `ogg`, `aac`, `flv`, `wma`, `mp4`
-* **Local deployment** (default) - Whisper runs locally via Ray for immediate transcription
-* **External deployment** - Deploy Whisper as an OpenAI-compatible service using vLLM for enhanced scalability
+* **Speech-to-text endpoint** (default) - Deploy Whisper as an OpenAI-compatible service using vLLM; the bundled one needs a GPU
 * **OpenAI drop-in** - Use any OpenAI transcription API as an alternative
+* **Local Whisper** - Whisper runs inside OpenRAG, on Ray, with `INDEXING_BACKEND=ray` only
 
 For configuration details, refer to the [Audio Loader documentation](/openrag/documentation/env_vars/#audio-loader).
 

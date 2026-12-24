@@ -56,7 +56,8 @@ GET /ready
 
 Readiness returns 503 when PostgreSQL, Milvus, or the indexing backend is
 unavailable: `checks.ray` with `INDEXING_BACKEND=ray`, or since 2.3.8
-`checks.queue`, whether the `jobs` table can be read, with `queue`. It also
+`checks.queue`, whether the `jobs` table can be read, with `queue`, the default since
+UNRELEASED. It also
 reports the health of default and partition-referenced inference endpoints, plus
 broken preset references. Those model findings are informational because one
 tenant's configuration must not remove a healthy shared API replica from
@@ -352,7 +353,7 @@ the default before UNRELEASED, both are accepted: the update is lost, and the se
 the metadata as it was before the first one's write, so it puts back a value the first one changed
 unless it sends that key itself.
 
-Since UNRELEASED, with `INDEXING_BACKEND=queue`, the second replace is accepted and nothing is put
+Since UNRELEASED, with `INDEXING_BACKEND=queue`, the default, the second replace is accepted and nothing is put
 back: the kept metadata is read once the replace holds the file, after the one before it has ended.
 
 **Parameters:** Same as POST endpoint
@@ -444,7 +445,7 @@ Another one arriving meanwhile is answered:
 | Copy, of this file | `409 DOCUMENT_INDEXING_IN_PROGRESS` | `409 DOCUMENT_DELETE_IN_PROGRESS` | `409 DOCUMENT_METADATA_UPDATE_IN_PROGRESS` |
 | Copy, into this `file_id` | `409 DOCUMENT_INDEXING_IN_PROGRESS` | `409 DOCUMENT_DELETE_IN_PROGRESS` | `409 DOCUMENT_METADATA_UPDATE_IN_PROGRESS` |
 
-Since UNRELEASED, with `INDEXING_BACKEND=queue`, a replace arriving while the file is indexed is
+Since UNRELEASED, with `INDEXING_BACKEND=queue`, the default, a replace arriving while the file is indexed is
 accepted instead, and the last one sent is the version kept. The exception is a replace identical to
 one not finished yet (same bytes, metadata, workspaces, callback URL and token, and indexing
 options): it answers `409 DOCUMENT_INDEXING_IN_PROGRESS` with that task's id. With
@@ -1436,7 +1437,7 @@ curl -X POST http://localhost:8080/v1/tools/execute \
 }
 ```
 
-Since UNRELEASED, with `INDEXING_BACKEND=queue` and `PDFLOADER` set to
+Since UNRELEASED, with `INDEXING_BACKEND=queue`, the default, and `PDFLOADER` set to
 `MarkerLoader` or `DoclingLoader`, `extractText` refuses a PDF, and an email
 with a PDF attached, with `409` and the code `PDF_LOADER_NEEDS_RAY`: those
 loaders then run in the indexing workers only. Other files, and indexing the

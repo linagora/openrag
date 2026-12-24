@@ -10,7 +10,7 @@ To upgrade a running release to 2.3.0, follow [Upgrading OpenRAG — 2.2.x to 2.
 ## Prerequisites
 
 - A **Kubernetes cluster** with **GPU nodes** available (NVIDIA runtime) and nvidia-gpu-operator installed.
-- A **StorageClass** that supports **ReadWriteMany** (`RWX`) access mode, for the volumes pods on several nodes mount: with `ray.enabled` or several `openrag` replicas, the venv and model weights, and the uploaded files' volume, which with a bucket only several `openrag` replicas need, until `uploadStore.s3.mountDataVolume: false` ([Uploaded files in a bucket](#uploaded-files-in-a-bucket)). A single `openrag` pod with the embedded Ray (the default) can take `ReadWriteOnce`: see [Volumes](#volumes).
+- A **StorageClass** that supports **ReadWriteMany** (`RWX`) access mode, for the volumes pods on several nodes mount: with `ray.enabled` or several `openrag` replicas, the venv and model weights, and the uploaded files' volume, which with a bucket only several `openrag` replicas need, until `uploadStore.s3.mountDataVolume: false` ([Uploaded files in a bucket](#uploaded-files-in-a-bucket)). A single `openrag` pod, with the embedded Ray or with one queue worker (the default), can take `ReadWriteOnce`: see [Volumes](#volumes).
 - If using ingress, the ingress-nginx controller needs to be installed on the cluster.
 
 ---
@@ -125,8 +125,8 @@ in `openrag/services/workers/indexer_pool.py`), and some of those also replace
 the shared `TaskStateManager` actor. 2.2.x runs `v7` and 2.3.x runs `v13`: the
 generations in between only ever existed on `develop`, so an upgrade from 2.2.x
 to 2.3.x moves `v7` to `v13` and replaces the `TaskStateManager`. This matters
-only when OpenRAG pods share a Ray cluster: with `ray.enabled: true`, or with an
-external cluster set through `RAY_ADDRESS`. With `ray.enabled: false` (the
+only with `indexing.backend: ray`, when OpenRAG pods share a Ray cluster: with
+`ray.enabled: true`, or with an external cluster set through `RAY_ADDRESS`. With `ray.enabled: false` (the
 default) each pod runs its own Ray and restarts with it.
 
 The chart's Deployment sets no `strategy`, so Kubernetes rolls it with its default
@@ -226,6 +226,9 @@ inside the OpenRAG pod, so the pod restart of the upgrade recreates the actors.
 
 ## Sizing indexing
 
+This section is about `indexing.backend: ray`. Without Ray, the default, add worker
+pods or raise their `concurrency`: see [Indexing without Ray](#indexing-without-ray).
+
 With `ray.enabled: false`, no `RAY_ADDRESS` and `ray.externalCluster: false` (the
 default), the `openrag` pod starts its own Ray: chat, the indexer workers, the document parsers and the task
 tracker share that pod's CPU, memory and GPU. Indexing then scales **vertically
@@ -289,18 +292,15 @@ See [Deploy a Ray cluster](/openrag/documentation/deploy_ray_cluster/).
 
 ## Indexing without Ray
 
-:::caution
-Not usable yet: the API refuses to start with `INDEXING_BACKEND=queue`. The chart
-can already render it.
-:::
-
-With `indexing.backend: queue`, uploads become jobs in PostgreSQL, and worker
-pods of their own index them. The chart renders no RayCluster and no `RAY_*`
-variable, and refuses the settings that belong to Ray. `ray` stays the default.
+By default (`indexing.backend: queue`, since UNRELEASED), uploads become jobs in
+PostgreSQL, and worker pods of their own index them. The chart renders no RayCluster
+and no `RAY_*` variable, and refuses the settings that belong to Ray. It needs
+`INDEXING_SECRETS_KEY`. `indexing.backend: ray` keeps indexing on Ray. To change the
+backend of a release that runs, see
+[the upgrade notes](/openrag/documentation/upgrading/#openrag-unreleased-indexing-without-ray).
 
 ```yaml
 indexing:
-  backend: queue
   workers:
     cpu:
       replicas: 2
@@ -464,7 +464,7 @@ deleted and created again, with its content copied first.
 
 For the default direct-API deployment, startup and liveness probes use
 `/health_check`, while the readiness probe uses `/ready`. With
-`INDEXING_BACKEND=queue`, `/ready` checks that the `jobs` table can be read
+`INDEXING_BACKEND=queue`, the default, `/ready` checks that the `jobs` table can be read
 (`checks.queue`) instead of Ray (`checks.ray`), and `GET /actors/` answers an
 empty list with `"backend": "queue"`. When
 `ENABLE_RAY_SERVE=true`, the chart automatically uses exec probes against the
@@ -1060,7 +1060,9 @@ milvus:
 ```
 
 Ray gets a `PodMonitor` rather than a `ServiceMonitor` because every Ray node
-exports its own metrics, on port 8090. With `ray.enabled=false` (the default) the
+exports its own metrics, on port 8090. Both need `indexing.backend: ray`: without Ray
+the chart refuses this `PodMonitor`, and the
+[worker one](#indexing-without-ray) takes its place. With `ray.enabled=false` (the default) the
 only Ray node is embedded in the `openrag` pod: the chart pins its metrics port to
 8090 with `RAY_METRICS_EXPORT_PORT`, declares it as `ray-metrics`, and the
 `PodMonitor` selects that pod instead of the RayCluster's. With `ray.enabled=false`

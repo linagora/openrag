@@ -4,7 +4,7 @@ title: Ray Cluster
 
 # ⚡ Distributed Deployment in a Ray Cluster
 
-This guide explains how to deploy **OpenRAG** across multiple machines using **Ray** for distributed indexing and processing.
+This guide explains how to deploy **OpenRAG** across multiple machines using **Ray** for distributed indexing and processing. Since UNRELEASED, indexing runs without Ray by default, so it needs `INDEXING_BACKEND=ray`.
 
 ---
 
@@ -20,6 +20,7 @@ credentials match across services.
 ```bash 
 // .env
 # Ray
+INDEXING_BACKEND=ray
 # Resources for all files
 RAY_POOL_SIZE=1
 RAY_MAX_TASKS_PER_WORKER=5
