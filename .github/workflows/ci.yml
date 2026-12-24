@@ -7,13 +7,18 @@
 # skipped job reports success to the required checks, while a workflow that
 # never starts leaves them pending and blocks the merge. For the same reason
 # every dependent job runs unless `changes` explicitly reported "false", so a
-# failed `changes` job runs everything instead of skipping it.
+# failed `changes` job runs everything instead of skipping it. Only pull
+# requests are filtered: pushes and merge queue runs do every job.
 name: CI
 
 on:
   push:
     branches: [main, develop]
   pull_request:
+  # A pull request in the merge queue, tested on top of develop and those ahead
+  # of it. Without this the required checks never report there and the queue
+  # drops it. It runs every job, as a push does.
+  merge_group:
 
 permissions:
   contents: read
@@ -36,7 +41,8 @@ jobs:
       ui: ${{ steps.areas.outputs.ui }}
       site: ${{ steps.areas.outputs.site }}
     steps:
-      # Pushes to main and develop run everything. On a pull request:
+      # Pushes to main and develop, and merge queue runs, run everything.
+      # On a pull request:
       #   backend  anything outside ui/, docs/ and the top-level *.md files
       #   unit     anything outside ui/ and the top-level *.md files, since
       #            unit tests read pages and env files under docs/
@@ -142,7 +148,9 @@ jobs:
   # On develop the docs name the coming release UNRELEASED, and the release's
   # bump commit resolves it (CONTRIBUTING.md -> Choosing the number). The site
   # deploys from main on every push (astro.yml), so a pull request into main is
-  # the last point where a placeholder can be fixed before readers see it.
+  # the last point where a placeholder can be fixed before readers see it. A link
+  # to such a heading (#openrag-unreleased-...) breaks when the heading is
+  # renamed, and is lowercase, so it is searched for too.
   unreleased-docs:
     name: Unreleased docs
     if: ${{ github.event_name == 'pull_request' && github.base_ref == 'main' }}
@@ -162,7 +170,7 @@ jobs:
           fi
 
           set +e
-          hits=$(git grep -nw UNRELEASED -- docs/content)
+          hits=$(git grep -nw -e UNRELEASED -e openrag-unreleased -- docs/content)
           status=$?
           set -e
 
@@ -177,7 +185,7 @@ jobs:
           fi
 
           printf '%s\n' "$hits" | while IFS=: read -r page line _; do
-            echo "::error file=$page,line=$line::still says UNRELEASED. Resolve it to the release's version in the bump commit (CONTRIBUTING.md -> Bumping the version)."
+            echo "::error file=$page,line=$line::still says UNRELEASED, or links to an #openrag-unreleased-... anchor. Resolve it to the release's version in the bump commit (CONTRIBUTING.md -> Bumping the version)."
           done
           exit 1
 

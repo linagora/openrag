@@ -83,9 +83,14 @@ class FakePartitionRepo:
 
 
 class FakeDocumentRepo:
-    def __init__(self, files: list[dict]) -> None:
+    def __init__(self, files: list[dict], indexed: dict | None = None) -> None:
         self.files = files
         self.recorded: dict[str, dict] = {}
+        #: ``indexed_at`` of the catalog row by ``(partition, file_id)``.
+        self.indexed = indexed or {}
+
+    async def get_indexed_documents(self, keys) -> dict:
+        return {key: self.indexed[key] for key in keys if key in self.indexed}
 
     async def list_file_embedders(self, partition: str) -> list[dict]:
         return [dict(f) for f in self.files]
@@ -104,7 +109,11 @@ class FakeVectorStore:
         self.on_searchable = lambda field: None
 
     async def query_chunks_by_filter(self, collection, filters, output_fields=None):
-        return [dict(row) for row in self.chunks.get(filters["file_id"], [])]
+        # Only the fields asked for, as Milvus answers: a field a caller needs and doesn't ask for is missing.
+        return [
+            {key: value for key, value in row.items() if output_fields is None or key in output_fields}
+            for row in self.chunks.get(filters["file_id"], [])
+        ]
 
     async def ensure_vector_field(self, field: str, dimension: int) -> bool:
         self.ensured[field] = dimension
@@ -864,3 +873,47 @@ async def test_shutdown_stops_jobs_without_ending_their_swaps(monkeypatch):
     await _shutdown(service)
 
     assert parts["repo"].swap["status"] == "running"
+
+
+async def test_an_older_versions_chunks_are_not_re_embedded(monkeypatch):
+    committed, older = datetime(2026, 12, 2, tzinfo=UTC), datetime(2026, 12, 1, tzinfo=UTC)
+
+    def chunk(chunk_id: int, text: str, stamp: datetime | None) -> dict:
+        marked = {"_openrag_indexing_task_id": "t", "indexed_at": stamp.isoformat()} if stamp else {}
+        return {"_id": chunk_id, "text": text, **marked}
+
+    chunks = {
+        # A replacement whose cleanup hasn't run: two chunks of the older version beside the committed one.
+        "a": [chunk(1, "older one", older), chunk(2, "older two", older), chunk(3, "current", committed)],
+        # Chunks written before the marker existed are kept, as in search.
+        "b": [chunk(4, "legacy", None)],
+    }
+    service, parts = _make(chunks=chunks, monkeypatch=monkeypatch)
+    parts["documents"].indexed = {("p1", "a"): committed, ("p1", "b"): committed}
+
+    await service.start("p1", "bge-m3")
+    await _finish(service)
+
+    # The endpoint embedded only the committed version and the legacy chunk, and only those were written.
+    assert parts["embedder"].calls == [["current"], ["legacy"]]
+    assert parts["store"].written[TARGET_FIELD].keys() == {"3", "4"}
+    # The file is still recorded as moved: the older chunks stay hidden whatever their vectors.
+    assert parts["documents"].recorded.keys() == {"a", "b"}
+
+
+async def test_a_file_with_only_another_versions_chunks_is_not_recorded_as_moved(monkeypatch):
+    """Recorded, it would have no vector in the new field and a later swap would skip it for good."""
+    committed, older = datetime(2026, 12, 2, tzinfo=UTC), datetime(2026, 12, 1, tzinfo=UTC)
+    stale = {"_id": 1, "text": "older", "_openrag_indexing_task_id": "t", "indexed_at": older.isoformat()}
+    # File b has no chunks at all: there is nothing to embed, so it is recorded.
+    service, parts = _make(chunks={"a": [stale], "b": []}, monkeypatch=monkeypatch)
+    parts["documents"].indexed = {("p1", "a"): committed, ("p1", "b"): committed}
+
+    await service.start("p1", "bge-m3")
+    await _finish(service)
+
+    assert parts["documents"].recorded.keys() == {"b"}
+    assert parts["embedder"].calls == []
+    # The rest of the partition still moves, and the progress shows a file was left out.
+    swap = parts["repo"].swap
+    assert (swap["status"], swap["files_done"], swap["files_total"]) == ("completed", 1, 2)

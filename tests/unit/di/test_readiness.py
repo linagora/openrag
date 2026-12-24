@@ -145,3 +145,29 @@ async def test_timed_out_ray_probe_reuses_the_in_flight_actor_lookup(monkeypatch
         assert await asyncio.wait_for(asyncio.to_thread(lambda: "available"), timeout=0.1) == "available"
     finally:
         release_lookup.set()
+
+
+@pytest.mark.parametrize("queue_check", [None, RuntimeError("jobs table unreadable")])
+async def test_queue_backend_checks_the_jobs_table_instead_of_ray(monkeypatch, queue_check):
+    """With INDEXING_BACKEND=queue there is no task-state actor: the queue's own table is the dependency (#1600)."""
+    settings = Settings(rdb={"password": "test"})
+    settings = settings.model_copy(update={"loader": settings.loader.model_copy(update={"indexing_backend": "queue"})})
+    ray_check = AsyncMock()
+    monkeypatch.setattr("di.readiness._check_ray", ray_check)
+    readable = AsyncMock(side_effect=queue_check)
+    container = SimpleNamespace(
+        _require_settings=lambda: settings,
+        catalog_store=SimpleNamespace(check_health=AsyncMock()),
+        vector_store=SimpleNamespace(check_health=AsyncMock()),
+        job_repo=SimpleNamespace(check_queue_readable=readable),
+        model_endpoint_repo=SimpleNamespace(
+            discover_readiness_targets=AsyncMock(return_value=ModelEndpointDiscovery())
+        ),
+    )
+
+    checks = await create_readiness_service(container).check()
+
+    assert "ray" not in checks
+    assert checks["queue"] == ("ok" if queue_check is None else "unavailable")
+    readable.assert_awaited_once()
+    ray_check.assert_not_awaited()

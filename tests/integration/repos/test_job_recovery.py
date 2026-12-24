@@ -768,7 +768,8 @@ async def test_r25_ten_dependency_failures_then_success(postgres_store, submissi
         row = await _row(postgres_store, job.id)
         delay = (row["available_at"] - row["now"]).total_seconds()
         expected = min(max(30.0, waited), 600.0)
-        assert 0.8 * expected - 1 <= delay <= 1.2 * expected
+        # The outage also ages between two rows read here: a second of slack on both sides.
+        assert 0.8 * expected - 1 <= delay <= 1.2 * expected + 1
         # Let the outage age by this delay, as the wait would.
         waited = (row["now"] - row["first_failed_at"]).total_seconds() + delay
         await postgres_store.pool.execute(
@@ -1736,6 +1737,83 @@ async def test_r8_reclaim_preserves_degraded_stages_from_the_catalog_commit(post
         == "settled"
     )
     assert await postgres_store.pool.fetchval("SELECT degraded_stages FROM jobs WHERE id=$1", job.id) == ["captioning"]
+
+
+async def test_queue_lane_stats_count_every_queued_job_and_age_only_the_claimable_ones(postgres_store, submission):
+    """The depth counts every queued job; the age only one a worker could claim now (the gauges).
+
+    Not one in its retry delay, a cancelled one, or a replace behind another job's fence (review on #1680):
+    KEDA would scale the lane out for a job none of the new workers can take.
+    """
+    repo = postgres_store.job_repo
+    assert await repo.queue_lane_stats() == {}
+
+    # A replace queued while its file's first upload is still indexing: the claim skips it.
+    first = await _enqueue(postgres_store, submission, 5)
+    [holder] = await _claim(postgres_store)
+    assert holder.id == first.id
+    behind = submission.model_copy(update={"id": "behind-a-fence", "file_id": first.file_id, "object_key": "uploads/b"})
+    await repo.enqueue(behind, default_quota=50, replace=True)
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET available_at = clock_timestamp() - interval '1000 seconds' WHERE id = $1", behind.id
+    )
+    assert await _claim(postgres_store) == []
+
+    waiting, delayed, cancelled, running = [await _enqueue(postgres_store, submission, i) for i in range(1, 5)]
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET available_at = clock_timestamp() - interval '100 seconds' WHERE id = $1", waiting.id
+    )
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET available_at = clock_timestamp() + interval '1 hour' WHERE id = $1", delayed.id
+    )
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET available_at = clock_timestamp() - interval '500 seconds', cancel_requested = true "
+        "WHERE id = $1",
+        cancelled.id,
+    )
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET status = 'SERIALIZING', lease_owner = 'w' WHERE id = $1", running.id
+    )
+
+    stats = await repo.queue_lane_stats()
+
+    assert set(stats) == {"cpu"}
+    assert stats["cpu"].queued == 4
+    assert 99 <= stats["cpu"].oldest_waiting_seconds < 130
+
+
+async def test_queue_lane_stats_count_a_job_of_a_deleted_partition_but_do_not_age_it(postgres_store, submission):
+    """CodeRabbit on #1680: the claim skips a job whose partition was deleted or recreated, until the sweeper
+    cancels it; the age must not report it as a job waiting for a worker. The depth still counts it."""
+    repo = postgres_store.job_repo
+    orphan, waiting = [await _enqueue(postgres_store, submission, i) for i in (1, 2)]
+    # Its partition deleted and created again under the same name: the job keeps the old partition's id.
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET partition_id = -1, available_at = clock_timestamp() - interval '2000 seconds' WHERE id = $1",
+        orphan.id,
+    )
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET available_at = clock_timestamp() - interval '100 seconds' WHERE id = $1", waiting.id
+    )
+
+    stats = await repo.queue_lane_stats()
+
+    assert stats["cpu"].queued == 2
+    assert 99 <= stats["cpu"].oldest_waiting_seconds < 130
+    # The claim agrees: it takes the waiting job and leaves the orphan.
+    assert [job.id for job in await _claim(postgres_store, limit=2)] == [waiting.id]
+
+
+async def test_queue_lane_stats_have_no_age_when_nothing_is_claimable(postgres_store, submission):
+    repo = postgres_store.job_repo
+    delayed = await _enqueue(postgres_store, submission)
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET available_at = clock_timestamp() + interval '1 hour' WHERE id = $1", delayed.id
+    )
+
+    stats = await repo.queue_lane_stats()
+
+    assert (stats["cpu"].queued, stats["cpu"].oldest_waiting_seconds) == (1, None)
 
 
 async def _attached_workspace(store, job: IndexationJob, attempt: IndexationJob) -> None:

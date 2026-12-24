@@ -715,3 +715,55 @@ class TestDropAndDelete:
         assert deleted >= 0
         remaining = await hybrid_store.query_ids_by_filter(hybrid_store._collection_name, {"partition": "p1"})
         assert remaining == []
+
+
+@pytest.mark.asyncio
+async def test_marked_generation_survives_search_and_query(dense_only_store):
+    from core.models.chunk import chunk_generation
+
+    store = dense_only_store
+    await store.initialize(_EMBEDDING_DIM, _FIELD)
+    stamp = datetime(2026, 1, 1, tzinfo=UTC)
+    chunk = _chunk("current", "p1", 0.1, document_id="file-1", _openrag_indexing_task_id="job")
+    await store.upsert([chunk], indexed_at=stamp, vector_field=_FIELD)
+    [hit] = await store.search(_embedding(0.1), top_k=1, vector_field=_FIELD)
+    [row] = await store.query_chunks_by_filter(
+        store._collection_name, {"partition": "p1", "file_id": "file-1"}, output_fields=["*"]
+    )
+    assert chunk_generation(hit) == chunk_generation(row) == stamp
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_related_chunks_are_read_past_an_older_version_that_fills_every_window(dense_only_store, postgres_store):
+    """The filter that leaves a version out, on a real Milvus: a chunk without ``indexed_at`` must stay."""
+    from core.models.catalog import DocumentRecord
+    from services.storage.catalog_searcher import CatalogSearcher
+    from services.storage.vector_store_searcher import VectorStoreSearcher
+
+    vectors = dense_only_store
+    await vectors.initialize(_EMBEDDING_DIM, _FIELD)
+    catalog = postgres_store.document_repo
+    partition, file_id = "leftovers", 'report "final".pdf'
+    await postgres_store.partition_repo.create_partition(partition)
+    await catalog.create_document(DocumentRecord(file_id=file_id, partition=partition, relationship_id="thread"))
+    current = datetime.now(UTC).replace(microsecond=123456)
+    await catalog.pool.execute("UPDATE files SET indexed_at = $1 WHERE partition_name = $2", current, partition)
+
+    def version(name: str, count: int) -> list[Chunk]:
+        return [
+            _chunk(f"{name} {i}", partition, 0.1, document_id=file_id, _openrag_indexing_task_id=name)
+            for i in range(count)
+        ]
+
+    await vectors.upsert(version("old", 100), indexed_at=current - timedelta(days=1), vector_field=_FIELD)
+    await vectors.upsert(version("new", 5), indexed_at=current, vector_field=_FIELD)
+    await vectors.insert_entities(
+        [{"file_id": file_id, "partition": partition, "text": "legacy", _FIELD: _embedding(0.4)}]
+    )
+    searcher = CatalogSearcher(
+        VectorStoreSearcher(vectors, AsyncMock(), catalog, "default", vector_field=_FIELD), catalog
+    )
+
+    chunks = await searcher.get_related_chunks(partition=partition, relationship_id="thread", limit=10)
+
+    assert sorted(chunk.text for chunk in chunks) == ["legacy", *(f"new {i}" for i in range(5))]

@@ -3,6 +3,25 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager, nullcontext
+from contextvars import ContextVar
+from typing import Any
+
+#: Permits for each request an embedder sends, in the current context: set
+#: by indexing around its embed calls (``embed_stage``), so its batches take
+#: the shared embedding budget, and left unset by everything else (chat and
+#: search query embeddings), whose requests take none. An embedder that splits
+#: its input sends each batch under :func:`embedding_request_permit`.
+embedding_permits: ContextVar[Callable[[], AbstractAsyncContextManager[Any]] | None] = ContextVar(
+    "embedding_permits", default=None
+)
+
+
+def embedding_request_permit() -> AbstractAsyncContextManager[Any]:
+    """A permit for one embedding request, from :data:`embedding_permits`; none when it is unset."""
+    permits = embedding_permits.get()
+    return permits() if permits is not None else nullcontext()
 
 
 class Embedder(ABC):

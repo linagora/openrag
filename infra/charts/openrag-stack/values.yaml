@@ -442,7 +442,7 @@ ray:
     registry: "ghcr.io"
     repository: "linagora/openrag-ray"
     # Pin to a release tag (ideally a digest) for reproducible deploys.
-    tag: "v2.3.7"
+    tag: "v2.3.8"
   resources:
     head:
       requests:
@@ -952,7 +952,7 @@ adminUi:
     repository: "linagoraai/openrag-admin-ui"
     # Pin to a release tag (ideally a digest) for reproducible deploys. Must be a
     # build from infra/docker/ui.Dockerfile (nginx-unprivileged, listens :8080).
-    tag: "v2.3.7"
+    tag: "v2.3.8"
     pullPolicy: IfNotPresent
   replicaCount: 1
   service:
@@ -1009,7 +1009,7 @@ openrag:
     registry: ""
     repository: "linagoraai/openrag"
     # Pin to a release tag (ideally a digest) for reproducible deploys.
-    tag: "v2.3.7"
+    tag: "v2.3.8"
     pullPolicy: IfNotPresent
   service:
     type: ClusterIP
@@ -1418,10 +1418,11 @@ env:
     # only resolves within values.yaml and goes stale once overridden via
     # --set/-f) so the secret always matches the actual DB credential.
     POSTGRES_PASSWORD: "{{ .Values.postgresql.auth.password }}"
-    # For lockout revalidation, use `or-` plus 32 lowercase hex digits.
-    # Run this in a shell and set AUTH_TOKEN to its output:
+    # During a failed-auth lockout, only tokens of a generated shape are still
+    # checked (past its budget, only those used lately), such as `or-` plus 32
+    # lowercase hex digits. Run this in a shell and set AUTH_TOKEN to its output:
     #   printf 'or-%s\n' "$(openssl rand -hex 16)"
-    # Other valid token formats remain subject to 429 during a failed-auth lockout.
+    # Other token formats get 429 until the lockout ends.
     AUTH_TOKEN: "" # API KEY for OpenRAG
     METRICS_TOKEN: "" # Bearer for Prometheus on GET /metrics; empty = 403 unless METRICS_ALLOW_UNAUTHENTICATED
     HF_TOKEN: "" # HuggingFace token

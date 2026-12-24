@@ -334,6 +334,7 @@ class IndexerWorker:
             }
             if attempt is not None:
                 row["attempt"] = attempt
+                row["vector_write_guard"] = lambda: self._task_state.vector_write_guard(task)
             # DB-resolved enrichment prompts (contextualizer/topic-tagger/caption)
             # for this partition; each stage prefers its row value over the
             # process-wide disk default. Absent keys leave the disk fallback.
@@ -358,6 +359,9 @@ class IndexerWorker:
                 replaced_original = (
                     await cleaner.original_of(file_id, partition) if replace and cleaner is not None else None
                 )
+                # Committed with the file: an attempt that takes over a
+                # committed job has no tags of its own to write (#1635).
+                queue_topic_tags = _topic_tags_to_write(row, indexation_config) if attempt is not None else None
                 if on_catalog_write is not None:
                     on_catalog_write(True)
                 try:
@@ -378,6 +382,7 @@ class IndexerWorker:
                         fence_holder_id=fence_holder_id,
                         queue_attempt=attempt,
                         queue_owner=lease_owner,
+                        queue_topic_tags=queue_topic_tags,
                     )
                     wrote_catalog = await (
                         write if on_catalog_write is None else _catalog_write_outliving_a_stop(write, on_catalog_write)
@@ -422,14 +427,13 @@ class IndexerWorker:
                     # Before the fence is released: once it is, another
                     # replace of this file can start.
                     await cleaner.delete_unreferenced([replaced_original])
-            if self._topic_tag_repo is not None:
+            if attempt is None and self._topic_tag_repo is not None:
                 await _replace_topic_tags_if_needed(
                     topic_tag_repo=self._topic_tag_repo,
                     row=row,
                     metadata=metadata,
                     partition=partition,
                     indexation_config=indexation_config,
-                    queue_token=(task_id, attempt, lease_owner) if attempt is not None else None,
                 )
             if before_success is not None:
                 await before_success()
@@ -644,6 +648,7 @@ async def _write_catalog_record(
     fence_holder_id: str | None = None,
     queue_attempt: int | None = None,
     queue_owner: str | None = None,
+    queue_topic_tags: list[str] | None = None,
 ) -> bool:
     """Record an indexed file in the catalog, which is what makes it visible.
 
@@ -660,7 +665,8 @@ async def _write_catalog_record(
     records the job as the file's ``indexed_by_job``. A queue insert also
     records the workspaces its attachment is for (``workspace_ids``), by the
     rows they name now, so a later attempt finishes that attachment rather
-    than replaying it (#1645).
+    than replaying it (#1645). ``queue_topic_tags`` are the file's topic tags,
+    written in the same transaction (#1635); ``None`` leaves its tags alone.
     """
     file_id = metadata.get("file_id", "")
     file_metadata = {key: value for key, value in metadata.items() if key != "page"}
@@ -673,6 +679,8 @@ async def _write_catalog_record(
     if queue_attempt is not None or queue_owner is not None:
         config_kwargs["queue_attempt"] = queue_attempt
         config_kwargs["queue_owner"] = queue_owner
+        if queue_topic_tags is not None:
+            config_kwargs["queue_topic_tags"] = queue_topic_tags
     if replace:
         return await doc_repo.update_file_in_partition(
             file_id=file_id,
@@ -759,6 +767,22 @@ async def _delete_replaced_chunks_after_catalog(
         )
 
 
+def _topic_tags_to_write(row: dict[str, Any], indexation_config: dict[str, Any] | None) -> list[str] | None:
+    """The tags this run gives the file; ``None`` to leave the file's tags as they are."""
+    has_topic_tags = "topic_tags" in row
+    # Mirrors IndexationPipelineConfig.enable_topic_tagging: an absent key means
+    # disabled, so a re-index under a preset that never enabled tagging still
+    # clears tags left behind by an earlier run.
+    topic_tagging_disabled = indexation_config is not None and not indexation_config.get("enable_topic_tagging", False)
+    if not has_topic_tags and not topic_tagging_disabled:
+        return None
+
+    raw_tags = row.get("topic_tags", [])
+    if not isinstance(raw_tags, list):
+        raise TypeError("topic_tags must be a list of strings")
+    return [tag for tag in raw_tags if isinstance(tag, str) and tag.strip()]
+
+
 async def _replace_topic_tags_if_needed(
     *,
     topic_tag_repo: Any,
@@ -766,41 +790,16 @@ async def _replace_topic_tags_if_needed(
     metadata: dict[str, Any],
     partition: str,
     indexation_config: dict[str, Any] | None,
-    queue_token: tuple[str, int, str] | None = None,
 ) -> None:
-    """Replace the document's topic tags with this run's.
+    """Replace the document's topic tags with a Ray run's, after its catalog commit.
 
-    *queue_token* is a queue attempt's ``(job_id, attempt, owner)``: its tags
-    are written only while it still holds its job, in the statement that
-    writes them. A stale attempt, whose lease expired after its catalog
-    commit, would otherwise overwrite the tags its successor wrote. It then
-    writes nothing, and its completion is refused as stale.
+    A queue attempt's are written in the commit itself (``queue_topic_tags``).
     """
     file_id = metadata.get("file_id", "")
     if not file_id:
         return
-
-    has_topic_tags = "topic_tags" in row
-    # Mirrors IndexationPipelineConfig.enable_topic_tagging: an absent key means
-    # disabled, so a re-index under a preset that never enabled tagging still
-    # clears tags left behind by an earlier run.
-    topic_tagging_disabled = indexation_config is not None and not indexation_config.get("enable_topic_tagging", False)
-    if not has_topic_tags and not topic_tagging_disabled:
-        return
-
-    raw_tags = row.get("topic_tags", [])
-    if not isinstance(raw_tags, list):
-        raise TypeError("topic_tags must be a list of strings")
-
-    tags = [tag for tag in raw_tags if isinstance(tag, str) and tag.strip()]
-    if queue_token is not None:
-        job_id, attempt, owner = queue_token
-        if not await topic_tag_repo.replace_for_queue_attempt(
-            file_id, partition, tags, job_id=job_id, attempt=attempt, owner=owner
-        ):
-            logger.bind(task_id=job_id, file_id=file_id, partition=partition).info(
-                "The attempt no longer holds its job; leaving the topic tags to its successor"
-            )
+    tags = _topic_tags_to_write(row, indexation_config)
+    if tags is None:
         return
     await topic_tag_repo.delete_by_document(file_id, partition=partition)
     if not tags:
