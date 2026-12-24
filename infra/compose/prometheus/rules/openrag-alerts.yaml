@@ -210,6 +210,54 @@ groups:
             about. Answers are quietly missing content, with no error to show for it.
           runbook_url: "https://github.com/linagora/openrag/blob/main/docs/deployment/runbooks/OpenRagCatalogDriftDetected.md"
 
+      - alert: OpenRagJobsWaitingOnDependency
+        # A queue job whose vector store, embedder or other service is down is
+        # not failed: it goes back to the queue and is tried again for a day, so
+        # no failure ratio moves and the depth may not either. The age runs
+        # from the job's first such failure to its last, so a job that only
+        # waits for a free worker once the service is back adds nothing to it.
+        # It belongs to the job: tries that found different services down add up.
+        #
+        # The gauge keeps its value between two tries and loses the job while one
+        # runs. The highest value of the last 15 minutes keeps the alert up
+        # through a try shorter than that. A longer one can still resolve it
+        # during the outage: a service that answers but refuses writes lets each
+        # try parse a long file again. The cost: it resolves up to 15 minutes late.
+        #
+        # max, not by lane: one outage usually stops every lane, and it is one
+        # incident. Every API replica reads the same number from the jobs table.
+        # With INDEXING_BACKEND=ray nothing is queued in a lane: it reads 0, unless
+        # jobs were left there by a switch back from `queue`.
+        expr: max(max_over_time(openrag_jobs_oldest_waiting_dependency_seconds[15m])) > 900
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Indexing jobs are waiting for a service that is unavailable"
+          description: >-
+            For {{ $value | humanizeDuration }}, an indexing job has found a service it needs unavailable at
+            each try (vector store, embedder, database), not always the same one: its last error names the
+            current one. Jobs are retried, then fail once
+            INDEXING_DEPENDENCY_RETRY_BUDGET is spent.
+          runbook_url: "https://github.com/linagora/openrag/blob/main/docs/deployment/runbooks/OpenRagJobsWaitingOnDependency.md"
+
+      - alert: OpenRagCommittedJobsUnfinished
+        # The catalog commit is a queue job's point of no return: whatever fails
+        # after it is retried with no limit and never fails the job, so a step
+        # that never succeeds is visible here and nowhere else. A
+        # healthy job ends within seconds of its commit. The age counts from
+        # when the job began writing the file (files.indexed_at), a bit earlier.
+        expr: max(openrag_jobs_oldest_committed_unfinished_seconds) > 900
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "An indexed file's job cannot finish"
+          description: >-
+            A job began writing its file {{ $value | humanizeDuration }} ago, committed it, and has not
+            completed. It is retried with no limit, so it will not fail by itself.
+          runbook_url: "https://github.com/linagora/openrag/blob/main/docs/deployment/runbooks/OpenRagCommittedJobsUnfinished.md"
+
   # ── Inference ────────────────────────────────────────────────────────────
   - name: openrag-inference
     rules:
