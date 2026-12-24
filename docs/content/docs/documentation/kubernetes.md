@@ -287,6 +287,69 @@ default, so set `ray.automountServiceAccountToken: true` too. Upgrades follow
 [Upgrades that change the indexer generation](#upgrades-that-change-the-indexer-generation).
 See [Deploy a Ray cluster](/openrag/documentation/deploy_ray_cluster/).
 
+## Indexing without Ray
+
+:::caution
+Not usable yet: the API refuses to start with `INDEXING_BACKEND=queue`. The chart
+can already render it.
+:::
+
+With `indexing.backend: queue`, uploads become jobs in PostgreSQL, and worker
+pods of their own index them. The chart renders no RayCluster and no `RAY_*`
+variable, and refuses the settings that belong to Ray. `ray` stays the default.
+
+```yaml
+indexing:
+  backend: queue
+  workers:
+    cpu:
+      replicas: 2
+      concurrency: 4
+
+openrag:
+  resources:          # the API parses nothing: it needs no GPU
+    requests: { cpu: "1", memory: "4Gi", nvidia.com/gpu: null }
+    limits: { cpu: "2", memory: "4Gi", nvidia.com/gpu: null }
+
+env:
+  secrets:
+    INDEXING_SECRETS_KEY: "" # openssl rand -base64 32 | tr '+/' '-_'
+```
+
+The `cpu` lane is the only one the chart deploys for now. It takes every file but
+the PDFs a preset sends to the local Marker or Docling, which wait until a GPU
+worker serves their lane. Audio goes to the speech-to-text endpoint: the chart
+sets `AUDIOLOADER=OpenAIAudioLoader`.
+
+- **Volumes.** The API and the workers share the `venv` and `model-weights`
+  volumes, and `data` unless [uploads are in a bucket](#uploaded-files-in-a-bucket).
+  The chart refuses more than one worker pod unless these are `ReadWriteMany`.
+  With `ReadWriteOnce` and one worker, it keeps the API and the worker on the same
+  node: give them `nodeSelector` values that one node can satisfy.
+- **Model endpoints.** Each budget (`LLM_SEMAPHORE`, `LLM_INDEXING_CONCURRENCY`,
+  `VLM_SEMAPHORE`, `EMBEDDER_GLOBAL_CONCURRENCY`) is divided among the pods: the
+  chart sets `CONCURRENCY_LIMITER_PODS` to the replicas plus one, the extra pod
+  of a rollout. A single worker therefore uses half of a budget. The API and the
+  workers divide the same values separately, so a budget both use
+  (`VLM_SEMAPHORE`) reaches its endpoint twice.
+- **PostgreSQL connections.** The chart adds up every pool at full scale and
+  refuses to render when the total exceeds `indexing.postgres.maxConnections`
+  (100, PostgreSQL's default). If your server accepts another number, set it
+  there. During a rollout, stopped workers that are still finishing their jobs
+  can briefly add to that total.
+- **Stopping.** A stopped worker gives its running jobs
+  `indexing.workers.shutdownGraceSeconds` to finish and puts the rest back in the
+  queue. That cleanup is bounded too: a pod is gone at most about five minutes
+  after the grace, so five and a half minutes with the default of 25 seconds.
+- **Metrics.** The ingestion metrics are on each worker's own `/metrics`, port 9464,
+  behind `METRICS_TOKEN`. Set `indexing.workers.metrics.podMonitor.enabled` (and
+  `bearerTokenFromSecret`) to have the Prometheus Operator scrape them;
+  `monitoring.bundled` does it for you. Without it the ingestion alerts cannot fire.
+
+`openrag.extraEnv`, `openrag.extraVolumes` and `openrag.extraVolumeMounts` apply to
+the API only: repeat what the workers need, such as a CA bundle, under
+`indexing.workers.cpu`.
+
 ## Uploaded files in a bucket
 
 By default uploaded files are kept on the `data` volume (`DATA_DIR`, `/app/data`),
@@ -704,7 +767,8 @@ On a cluster with no monitoring of its own, `monitoring.bundled: true` installs
 kube-prometheus-stack in the release: Prometheus Operator, Prometheus,
 Alertmanager, Grafana, node-exporter and kube-state-metrics. It also turns on the
 dashboard ConfigMaps, OpenRAG's alert rules, the API `ServiceMonitor` and, unless the API
-attaches to an external Ray cluster, the Ray `PodMonitor`:
+attaches to an external Ray cluster, the Ray `PodMonitor` (with `indexing.backend: queue`,
+the queue workers' instead):
 
 ```yaml
 monitoring:
@@ -1012,6 +1076,19 @@ rules match them. Ray's own `ray_*` metrics keep their names. Milvus already exp
 mixcoord, datanode, querynode, streamingnode); only its `ServiceMonitor` is new.
 None of the three endpoints authenticates, so none is routed through the Ingress.
 
+With `indexing.backend: queue` there is no Ray to scrape. Replace the `ray` block with
+the workers' `PodMonitor`, which `networkPolicy.metricsFrom` covers as well:
+
+```yaml
+indexing:
+  workers:
+    metrics:
+      podMonitor:
+        enabled: true
+        labels: { release: <Prometheus release name> }
+        bearerTokenFromSecret: true                  # sends env.secrets.METRICS_TOKEN
+```
+
 The Postgres exporter signs in as the `postgres` superuser, with the password in
 the sub-chart's Secret. Unless `postgresql.auth.postgresPassword` or
 `postgresql.auth.existingSecret` sets that password, the sub-chart generates it
@@ -1045,11 +1122,11 @@ Three things can go wrong without failing the install:
   whole Ray cluster, so leave it for a maintenance window:
   `kubectl delete pod -n <release namespace> -l ray.io/cluster=<RayCluster name>,ray.io/node-type=head`.
 
-Once enabled, this should return 1 for every Ray node, the Postgres pod and the
-five Milvus pods:
+Once enabled, this should return 1 for every Ray node or queue worker, the Postgres
+pod and the five Milvus pods:
 
 ```promql
-up{namespace="<release namespace>", job=~".*(raycluster|openrag-ray|postgresql|milvus).*"}
+up{namespace="<release namespace>", job=~".*(raycluster|openrag-ray|indexing-worker|postgresql|milvus).*"}
 ```
 
 ### What to watch
