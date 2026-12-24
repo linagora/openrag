@@ -705,14 +705,21 @@ async def test_the_sweep_sees_a_write_admitted_during_its_round_under_a_repeatab
 
 async def test_a_worker_started_before_the_migration_waits_for_it(queue, postgres_store):
     """The API migrates the database: a job must not fail because its worker was up first."""
+    from loguru import logger
+
     repo, _, guard = await _claimed_guard(queue, postgres_store)
+    warnings: list[str] = []
+    sink = logger.add(warnings.append, level="WARNING")
     await postgres_store.pool.execute("ALTER TABLE queue_vector_writes RENAME TO not_migrated_yet")
     try:
         with pytest.raises(PostgresUnavailableError):
             async with repo.vector_write_guard(**guard):
                 pytest.fail("The write must not be sent without its record.")
+        # Nothing was recorded, so there is no record it could fail to update.
+        assert not warnings
     finally:
         await postgres_store.pool.execute("ALTER TABLE not_migrated_yet RENAME TO queue_vector_writes")
+        logger.remove(sink)
 
 
 async def test_an_admission_too_old_to_send_its_write_is_checked_again(queue, postgres_store, monkeypatch):

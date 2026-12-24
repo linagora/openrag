@@ -1362,7 +1362,8 @@ class PgJobRepository(JobRepository):
         write's record expires: a metadata update and a copy would read or
         rewrite the chunks it adds. Uploads, replaces and deletes don't wait
         for it, as they never do for an ended job's fence; the sweeper's
-        leftover repair releases it.
+        leftover repair releases it. The fence isn't shortened with the record,
+        so until that repair it can outlast a write that ended early.
         """
         fence = False
         if file_id is not None and not await self._keep_fence_for_writes(connection, job_id, partition, file_id):
@@ -2177,6 +2178,8 @@ class PgJobRepository(JobRepository):
                         write_id,
                         float(remaining),
                     )
+        except asyncpg.UndefinedTableError:
+            return  # not migrated yet: the admission recorded nothing, and says so itself
         except Exception as exc:  # noqa: BLE001 - see the docstring
             logger.bind(
                 task_id=job_id, partition=partition, file_id=file_id, error=str(exc) or type(exc).__name__
