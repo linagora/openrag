@@ -172,9 +172,9 @@ env = [
     # decide whether the boot-time secret policy trips during a unit run. The
     # policy has its own tests, which pass their environment explicitly.
     "ALLOW_INSECURE_SECRETS=true",
-    # Likewise the indexing backend, which every startup checks: the tests of
-    # ``queue`` set it themselves.
-    "INDEXING_BACKEND=ray",
+    # Likewise the indexing backend, which every startup checks: a developer's
+    # .env may say ray. The tests of ``ray`` set it themselves.
+    "INDEXING_BACKEND=queue",
 ]
 markers = [
     "integration: Integration tests requiring running OpenRAG server",

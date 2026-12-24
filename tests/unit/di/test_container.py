@@ -1309,12 +1309,14 @@ class TestOriginalsCleanerWiring:
     """
 
     @staticmethod
-    def _settings(data_dir, file_fences: str = "postgres") -> Settings:
+    def _settings(data_dir, file_fences: str = "postgres", indexing_backend: str = "queue") -> Settings:
         settings = _settings()
         return settings.model_copy(
             update={
                 "paths": settings.paths.model_copy(update={"data_dir": data_dir}),
-                "loader": settings.loader.model_copy(update={"file_fences": file_fences}),
+                "loader": settings.loader.model_copy(
+                    update={"file_fences": file_fences, "indexing_backend": indexing_backend}
+                ),
             }
         )
 
@@ -1348,12 +1350,12 @@ class TestOriginalsCleanerWiring:
         assert c.partition_service._originals_cleaner is c.originals_cleaner
 
     def test_the_dispatcher_gets_it(self, tmp_path, monkeypatch):
-        c = ServiceContainer(self._settings(tmp_path / "data"))
+        c = ServiceContainer(self._settings(tmp_path / "data", indexing_backend="ray"))
         assert self._dispatcher_kwargs(c, monkeypatch)["originals_cleaner"] is c.originals_cleaner
 
     def test_the_dispatcher_gets_the_partition_repo(self, tmp_path, monkeypatch):
         # A refused copy asks it whether its partition is still there (#1625).
-        c = ServiceContainer(self._settings(tmp_path / "data"))
+        c = ServiceContainer(self._settings(tmp_path / "data", indexing_backend="ray"))
         assert self._dispatcher_kwargs(c, monkeypatch)["partition_repo"] is c.partition_repo
 
     def test_the_cleaner_needs_settings(self):
@@ -1361,7 +1363,7 @@ class TestOriginalsCleanerWiring:
             _ = ServiceContainer().originals_cleaner
 
     def test_ray_fences_keep_every_original(self, tmp_path, monkeypatch):
-        c = ServiceContainer(self._settings(tmp_path / "data", file_fences="ray"))
+        c = ServiceContainer(self._settings(tmp_path / "data", file_fences="ray", indexing_backend="ray"))
         assert c.originals_cleaner is None
         assert c.workspace_service._originals_cleaner is None
         assert c.partition_service._originals_cleaner is None

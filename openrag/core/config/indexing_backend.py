@@ -46,19 +46,20 @@ def check_indexing_backend(settings: Settings, environ: Mapping[str, str] = os.e
     if settings.ray.serve.enable:
         raise ConfigError(
             "Ray Serve is on (ENABLE_RAY_SERVE, or ray.serve.enable in the config file) with "
-            "INDEXING_BACKEND=queue: it belongs to the Ray backend. Turn it off to run the queue backend.",
+            "INDEXING_BACKEND=queue, the default: it belongs to the Ray backend. "
+            "Turn it off, or set INDEXING_BACKEND=ray.",
             code="INDEXING_BACKEND_CONFLICT",
         )
     if environ.get("RAY_ADDRESS", "").strip():
         raise ConfigError(
-            "RAY_ADDRESS is set with INDEXING_BACKEND=queue, which joins no Ray cluster. "
+            "RAY_ADDRESS is set with INDEXING_BACKEND=queue, the default, which joins no Ray cluster. "
             "Unset RAY_ADDRESS, or set INDEXING_BACKEND=ray.",
             code="INDEXING_BACKEND_CONFLICT",
         )
     if settings.loader.file_fences != "postgres":
         raise ConfigError(
             f"FILE_FENCES={settings.loader.file_fences} (or loader.file_fences in the config file) with "
-            "INDEXING_BACKEND=queue: a queue job holds its file's fence in Postgres. "
+            "INDEXING_BACKEND=queue, the default: a queue job holds its file's fence in Postgres. "
             "Set FILE_FENCES=postgres, or set INDEXING_BACKEND=ray.",
             code="INDEXING_BACKEND_CONFLICT",
         )
@@ -71,7 +72,7 @@ def check_indexing_backend(settings: Settings, environ: Mapping[str, str] = os.e
     if local_whisper := local_whisper_formats(settings):
         raise ConfigError(
             f"LocalWhisperLoader is the loader of {', '.join(local_whisper)} (AUDIOLOADER, or "
-            "loader.file_loaders in the config file) with INDEXING_BACKEND=queue: it transcribes on Ray. "
+            "loader.file_loaders in the config file) with INDEXING_BACKEND=queue, the default: it transcribes on Ray. "
             "Set AUDIOLOADER=OpenAIAudioLoader with a speech-to-text endpoint, or set INDEXING_BACKEND=ray.",
             code="INDEXING_BACKEND_CONFLICT",
         )
