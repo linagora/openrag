@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncpg
 import pytest
 from core.models.catalog import DocumentStatus
 from core.observability import queue_metrics
@@ -72,7 +73,11 @@ async def test_the_age_is_the_oldest_across_priorities_and_lanes(postgres_store,
     assert 69 <= stats["remote"].oldest_waiting_seconds < 100
 
 
-async def test_the_age_does_not_read_the_queue_behind_the_oldest_claimable_job(postgres_store, submission):  # noqa: F811
+async def test_the_age_does_not_read_the_queue_behind_the_oldest_claimable_job(
+    postgres_store,
+    submission,  # noqa: F811
+    monkeypatch,
+):
     """#1703: the fence and payload conditions, on every queued job, took seconds on a deep queue."""
     first = await _enqueue(postgres_store, submission, "first")
     await postgres_store.pool.execute(
@@ -88,17 +93,14 @@ async def test_the_age_does_not_read_the_queue_behind_the_oldest_claimable_job(p
     await postgres_store.pool.execute("ANALYZE jobs")
     queries: list[tuple[str, tuple]] = []
 
-    class _Pool:
-        async def fetch(self, query, *args):
-            queries.append((query, args))
-            return []
+    async def recorded(query, *args):
+        queries.append((query, args))
+        return []
 
     repo = postgres_store.job_repo
-    real, repo._pool_getter = repo._pool_getter, lambda: _Pool()
-    try:
+    with monkeypatch.context() as patched:
+        patched.setattr(repo, "_fetch_without_jit", recorded)
         await repo.queue_lane_stats()
-    finally:
-        repo._pool_getter = real
     [(query, args)] = queries
     assert args[0] == _TERMINAL_STATUSES
     plan = "\n".join(
@@ -138,19 +140,74 @@ async def test_an_expired_lease_counts_until_it_is_swept(postgres_store, submiss
     assert health.heartbeat_lag_seconds < 30
 
 
-async def test_a_job_waiting_on_a_dependency_is_aged_from_its_first_failure(postgres_store, submission):  # noqa: F811
+async def _shift_failures(store, job_id: str, *, first: int, last: int) -> None:
+    """The job as if its first and last dependency failures were that many seconds ago, its delay kept."""
+    await store.pool.execute(
+        """
+        UPDATE jobs SET first_failed_at = clock_timestamp() - make_interval(secs => $2),
+                        available_at = available_at - make_interval(secs => $3),
+                        updated_at = updated_at - make_interval(secs => $3)
+         WHERE id = $1
+        """,
+        job_id,
+        float(first),
+        float(last),
+    )
+
+
+async def test_a_job_waiting_on_a_dependency_is_aged_from_its_first_failure_to_its_last(postgres_store, submission):  # noqa: F811
     job = await _enqueue(postgres_store, submission)
     [running] = await _claim(postgres_store)
     assert await _fail(postgres_store, running, VDBUnavailableError("down")) == "requeued"
-    await postgres_store.pool.execute(
-        "UPDATE jobs SET first_failed_at = clock_timestamp() - interval '1000 seconds' WHERE id = $1", job.id
-    )
+    await _shift_failures(postgres_store, job.id, first=1000, last=0)
 
     health = (await postgres_store.job_repo.queue_lane_health())["cpu"]
 
     assert health.waiting_on_dependency == 1
-    assert 999 <= health.oldest_dependency_wait_seconds < 1030
+    assert 990 <= health.oldest_dependency_wait_seconds <= 1000
     assert health.committed_unfinished == 0
+
+
+async def test_a_job_that_only_waits_for_a_worker_since_a_short_outage_adds_no_age(postgres_store, submission):  # noqa: F811
+    """The service may be back for long: the job failed once, 18 minutes ago, and is due since."""
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    assert await _fail(postgres_store, running, VDBUnavailableError("down")) == "requeued"
+    await _shift_failures(postgres_store, job.id, first=1080, last=1080)
+
+    health = (await postgres_store.job_repo.queue_lane_health())["cpu"]
+
+    assert health.waiting_on_dependency == 1
+    assert health.oldest_dependency_wait_seconds < 5
+
+
+async def test_a_worker_that_shuts_down_is_not_one_more_dependency_failure(postgres_store, submission):  # noqa: F811
+    """It gives the job back with its last error, long after the outage that caused it."""
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    assert await _fail(postgres_store, running, VDBUnavailableError("down")) == "requeued"
+    await _shift_failures(postgres_store, job.id, first=1080, last=1080)
+    [running] = await _claim(postgres_store)
+    await postgres_store.job_repo.give_back_job(job_id=job.id, attempt=running.attempt, owner=running.lease_owner)
+
+    assert (await postgres_store.job_repo.queue_lane_health())["cpu"] == QueueLaneHealth()
+
+
+async def test_the_scrapes_queries_are_not_compiled(postgres_store, monkeypatch):
+    """Compiling them can cost 400 ms at each scrape, when ``partitions`` was never analyzed."""
+    settings = []
+    fetch = asyncpg.Connection.fetch
+
+    async def with_its_jit_setting(connection, query, *args, **kwargs):
+        settings.append(await connection.fetchval("SHOW jit"))
+        return await fetch(connection, query, *args, **kwargs)
+
+    monkeypatch.setattr(asyncpg.Connection, "fetch", with_its_jit_setting)
+    await postgres_store.job_repo.queue_lane_stats()
+    await postgres_store.job_repo.queue_lane_health()
+
+    assert settings == ["off", "off"]
+    assert await postgres_store.pool.fetchval("SHOW jit") == "on"
 
 
 async def test_a_retry_for_another_reason_after_an_outage_is_not_waiting_on_it(postgres_store, submission):  # noqa: F811

@@ -3022,6 +3022,13 @@ class PgJobRepository(JobRepository):
         )
         return {row["status"]: int(row["count"]) for row in rows}
 
+    async def _fetch_without_jit(self, query: str, *args: Any) -> list[asyncpg.Record]:
+        """For the scrape's queries. Without statistics on a small table they join, their
+        estimated cost makes Postgres compile them each time, about 400 ms for nothing."""
+        async with self.pool.acquire() as connection, connection.transaction(readonly=True):
+            await connection.execute("SET LOCAL jit = off")
+            return await connection.fetch(query, *args)
+
     async def queue_lane_stats(self) -> dict[str, QueueLaneStats]:
         # The depth is one pass over the QUEUED queue jobs. The age needs only
         # the oldest job a claim would take, so it doesn't evaluate the claim's
@@ -3038,7 +3045,7 @@ class PgJobRepository(JobRepository):
         # cancelled one, one whose partition was deleted (the sweeper cancels
         # it), and a replace whose fence another holder keeps. The depth still
         # counts every queued job.
-        rows = await self.pool.fetch(
+        rows = await self._fetch_without_jit(
             """
             WITH RECURSIVE depths AS (
                 SELECT lane, COUNT(*)::int AS queued
@@ -3095,7 +3102,13 @@ class PgJobRepository(JobRepository):
         # that already ran (``attempt > 0``) can be committed or have failed,
         # so the catalog is asked about those alone. ``indexed_at`` is set when
         # the job begins writing the file: a little before the commit.
-        rows = await self.pool.fetch(
+        #
+        # An outage's age runs from the job's first dependency failure to its
+        # last one, when it was requeued (``updated_at``), not to now: once the
+        # service is back, a job that only waits for a free worker says nothing
+        # about it. A worker that shuts down gives its jobs back with their last
+        # error but no delay: ``available_at`` tells them from a new failure.
+        rows = await self._fetch_without_jit(
             """
             WITH leases AS (
                 SELECT lane,
@@ -3106,7 +3119,7 @@ class PgJobRepository(JobRepository):
                  GROUP BY lane
             ),
             attempted AS (
-                SELECT j.lane, j.status, j.first_failed_at, j.error_code,
+                SELECT j.lane, j.status, j.first_failed_at, j.error_code, j.available_at, j.updated_at,
                        (SELECT f.indexed_at FROM files f
                          WHERE f.partition_name = j.partition AND f.file_id = j.file_id
                            AND f.indexed_by_job = j.id) AS indexed_at
@@ -3116,13 +3129,13 @@ class PgJobRepository(JobRepository):
             unfinished AS (
                 SELECT lane,
                        (COUNT(*) FILTER (WHERE waiting))::int AS waiting,
-                       EXTRACT(EPOCH FROM statement_timestamp() - MIN(first_failed_at) FILTER (WHERE waiting))::float8
+                       EXTRACT(EPOCH FROM MAX(updated_at - first_failed_at) FILTER (WHERE waiting))::float8
                            AS oldest_waiting,
                        COUNT(indexed_at)::int AS committed,
                        EXTRACT(EPOCH FROM statement_timestamp() - MIN(indexed_at))::float8 AS oldest_committed
                   FROM (
                        SELECT *, status = 'QUEUED' AND first_failed_at IS NOT NULL AND error_code = $1
-                                 AND indexed_at IS NULL AS waiting
+                                 AND available_at > updated_at AND indexed_at IS NULL AS waiting
                          FROM attempted
                   ) a
                  GROUP BY lane

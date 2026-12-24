@@ -438,7 +438,7 @@ JOBS_WAITING_DEPENDENCY = MetricSpec(
 )
 JOBS_OLDEST_WAITING_DEPENDENCY_SECONDS = MetricSpec(
     name="openrag_jobs_oldest_waiting_dependency_seconds",
-    description="Longest time a queued job has been waiting for an unavailable service, by lane",
+    description="Longest time between the first and the last try of a queued job that found a service unavailable, by lane",
     kind="gauge",
     labels=("lane",),
 )

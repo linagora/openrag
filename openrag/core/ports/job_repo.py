@@ -115,8 +115,8 @@ class QueueLaneHealth:
     ``expired_leases``: running jobs whose lease ended and that no sweeper
     round has taken back yet. ``heartbeat_lag_seconds``: the longest time since
     a running job's last heartbeat. ``waiting_on_dependency``: queued jobs whose
-    last run found a service they need down, the oldest counted from its first
-    such failure. ``committed_unfinished``: jobs whose file is in the catalog
+    last run found a service they need down, the age being the longest time
+    between a job's first such failure and its last. ``committed_unfinished``: jobs whose file is in the catalog
     but that haven't ended, the oldest counted from ``files.indexed_at``, set
     when the job began writing the file: such a job is retried with no limit,
     never failed, so nothing else would tell. Every age is ``0`` when nothing
