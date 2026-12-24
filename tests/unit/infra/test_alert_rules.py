@@ -655,6 +655,7 @@ _CHART_SETS = (
     "minioCredentials.accessKey=unit-test-minio",
     "minioCredentials.secretKey=unit-test-minio-secret-0123",
     "monitoring.prometheusRule.enabled=true",
+    "indexing.backend=ray",
     "ray.enabled=true",
     "env.config.RAY_ADDRESS=ray://openrag-raycluster-head-svc:10001",
     "ray.metrics.podMonitor.enabled=true",

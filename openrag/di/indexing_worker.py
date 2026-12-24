@@ -22,7 +22,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, NoReturn, get_args
 
 from core.config import load_config
-from core.config.indexing_backend import local_whisper_formats
+from core.config.indexing_backend import local_whisper_formats, uses_ray
 from core.models.catalog import QueueLane
 from core.observability.metrics_server import MetricsServer, start_metrics_server
 from core.ports.job_repo import JobRepository
@@ -78,6 +78,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=DEFAULT_METRICS_PORT,
         help=f"The port /metrics is served on, behind METRICS_TOKEN (default {DEFAULT_METRICS_PORT}); 0 serves none.",
     )
+    parser.add_argument(
+        "--exit-on-ray",
+        action="store_true",
+        help="Exit at once, without an error, with INDEXING_BACKEND=ray, for a deployment that starts the worker "
+        "whatever the backend. Without it a worker runs on either, as one finishing the jobs a switch back left must.",
+    )
     args = parser.parse_args(argv)
     if not 0 <= args.metrics_port <= 65535:
         parser.error("--metrics-port must be a port number, or 0 to serve none")
@@ -93,7 +99,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def worker_settings(settings: Settings) -> Settings:
     """The API's settings, but the schema left to the API.
 
-    Started together (``--profile queue up``), both would run ``alembic upgrade
+    Started together, both would run ``alembic upgrade
     head`` at once on an upgrade. Until the API has migrated, a worker's claims
     and sweeps fail, are logged and are tried again.
 
@@ -179,7 +185,11 @@ def serve_metrics(port: int, settings: Settings) -> MetricsServer | None:
 
 async def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
-    settings = worker_settings(load_config())
+    settings = load_config()
+    if args.exit_on_ray and uses_ray(settings):
+        logger.info("INDEXING_BACKEND=ray: Ray's workers index the files, so this queue worker exits")
+        return
+    settings = worker_settings(settings)
     check_settings(settings)
     # Before the container: every service it builds that takes inference
     # permits (the parser dispatcher, the chat summarizer) then finds the limiter.

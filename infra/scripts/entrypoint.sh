@@ -42,13 +42,36 @@ fi
 # to be recreated once after upgrading (delete the volume / let it resync).
 umask 002
 
+# The image carries no packages: `uv run` installs them in the venv. The API and
+# the queue worker share that volume and start together, and two `uv run` that
+# create the environment at once can leave one of them stopped on an error. So
+# the first one fills it under a lock, on the model weights volume because uv
+# refuses to create an environment in a directory that already holds a file.
+# Without the lock (a volume that has none), `uv run` installs them as before.
+# UV_NO_SYNC: something else already did, as the chart's init container does.
+sync_venv() {
+  if [ -n "${UV_NO_SYNC:-}" ]; then
+    return
+  fi
+  local lock="${VENV_SYNC_LOCK:-/app/model_weights/.venv-sync.lock}"
+  (
+    flock 9 || exit 1
+    uv sync --no-dev --inexact
+  ) 9>>"$lock" || echo "⚠️  Could not install the packages under a lock; uv run installs them." >&2
+}
+
 # One-off commands (`docker compose run --rm openrag uv run ... migrate.py`)
 # run here, after the privilege drop and umask above. Overriding the entrypoint
 # instead (`--entrypoint ""`) would run them as root and leave root-owned,
 # owner-only files in the openrag_venv volume, breaking the next venv sync.
 if [ "$#" -gt 0 ]; then
+  if [ "$1" = "uv" ] && [ "$2" = "run" ] && [[ " $* " != *" --no-sync "* ]]; then
+    sync_venv
+  fi
   exec "$@"
 fi
+
+sync_venv
 
 if [[ "${ENABLE_RAY_SERVE}" == "true" ]]; then
   echo "🔁 Starting with Ray Serve..."

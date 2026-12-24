@@ -27,7 +27,7 @@ services:
   openrag-cpu:
     environment:
       <<: *json_logs
-  # The queue worker (profile `queue`): its logs are shipped as the API's are.
+  # The queue worker: its logs are shipped as the API's are.
   indexing-worker-cpu:
     environment:
       <<: *json_logs

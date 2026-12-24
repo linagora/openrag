@@ -21,6 +21,10 @@ services:
       # straight from METRICS_TOKEN so the API and its scraper can't disagree.
       - source: openrag_metrics_token
         target: /etc/prometheus/openrag_token
+      # Ray's metrics agent, a target with INDEXING_BACKEND=ray only: Prometheus
+      # reads ray-metrics-agent.ray.yml, so under any other name it is ignored.
+      - source: openrag_ray_metrics_agent
+        target: /etc/prometheus/targets/ray-metrics-agent.${INDEXING_BACKEND:-queue}.yml
     command:
       - "--config.file=/etc/prometheus/prometheus.yml"
       - "--storage.tsdb.retention.time=30d"
@@ -112,8 +116,8 @@ services:
               capabilities: [gpu]
     restart: unless-stopped
 
-  # The API runs Ray embedded, and Ray picks a random port for its metrics
-  # agent unless told otherwise. Pin it so the "openrag-ray" scrape job can
+  # With INDEXING_BACKEND=ray, the API runs Ray embedded, and Ray picks a random
+  # port for its metrics agent unless told otherwise. Pin it so the "openrag-ray" scrape job can
   # name it: indexing, and the inference calls the indexing workers make, are
   # recorded in Ray actors and only ever reach Prometheus through that agent.
   # Unauthenticated, so it is reachable on the compose network only and
@@ -133,6 +137,9 @@ configs:
   # a 403 forever. Generate one with `openssl rand -hex 16`.
   openrag_metrics_token:
     content: "${METRICS_TOKEN:?Set METRICS_TOKEN in .env — the monitoring overlay sends it as the bearer on GET /metrics}"
+  openrag_ray_metrics_agent:
+    content: |
+      - targets: ["openrag:8091"]
 
 volumes:
   prometheus_data:

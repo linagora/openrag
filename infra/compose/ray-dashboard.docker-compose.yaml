@@ -1,4 +1,5 @@
-# Opt-in: publish the Ray dashboard on the host's loopback. Layer it last, after
+# Opt-in, with INDEXING_BACKEND=ray only (the default backend starts no Ray):
+# publish the Ray dashboard on the host's loopback. Layer it last, after
 # any other overlay (proxy.docker-compose.yaml replaces the port list):
 #
 #   docker compose -f docker-compose.yaml -f ray-dashboard.docker-compose.yaml up -d                # GPU

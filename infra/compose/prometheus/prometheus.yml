@@ -44,12 +44,16 @@ scrape_configs:
   # workers make) are exported here, not on /metrics. No credential: the agent
   # has none, which is why the port stays off the host.
   #
+  # The target comes from a file the overlay names after INDEXING_BACKEND, so
+  # it exists with `ray` only: on `queue` nothing listens on that port, and a
+  # target always down would keep OpenRagTargetDown firing.
+  #
   # The name must contain "openrag": OpenRagTargetDown selects the targets it
   # watches with job=~".*openrag.*", and a Ray scrape nobody watches going
   # down leaves the ingestion panels reading idle.
   - job_name: "openrag-ray"
-    static_configs:
-      - targets: ["openrag:8091"]
+    file_sd_configs:
+      - files: ["/etc/prometheus/targets/ray-metrics-agent.ray.yml"]
     metric_relabel_configs:
       # Ray prefixes what it exports with ray_. Stripping it from OpenRAG's
       # series stores them under the names the API exports and the alert rules
@@ -64,8 +68,8 @@ scrape_configs:
   # The queue workers' own /metrics (`-m di.indexing_worker`, --metrics-port,
   # 9464 by default): without Ray, the ingestion metrics are recorded there.
   # Same bearer as the API's. Found by DNS, because Compose resolves a service
-  # name to every replica it runs and to none without the `queue` profile: a
-  # stack with no worker has no target here to report down.
+  # name to every replica it runs and to none when it runs none, as with
+  # INDEXING_BACKEND=ray: that stack has no target here to report down.
   - job_name: "openrag-indexing-worker"
     metrics_path: "/metrics"
     authorization:

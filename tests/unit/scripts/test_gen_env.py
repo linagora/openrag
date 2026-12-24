@@ -650,6 +650,18 @@ def test_generated_oidc_encryption_key_is_valid_fernet_key() -> None:
     )
 
 
+def test_the_example_gives_a_new_install_an_indexing_key_the_queue_accepts() -> None:
+    """The queue is the default backend, and the API refuses to start on it without the key (#1590)."""
+    from core.config.indexing_backend import indexing_secrets_keys
+
+    example = gen_env.DEFAULT_TEMPLATE.read_text(encoding="utf-8")
+    generated, names = gen_env.fill(example)
+
+    assert "INDEXING_SECRETS_KEY" in names
+    [line] = [line for line in generated.splitlines() if line.startswith("INDEXING_SECRETS_KEY=")]
+    assert indexing_secrets_keys({"INDEXING_SECRETS_KEY": line.partition("=")[2]})
+
+
 def test_rerun_summary_counts_generated_credentials_added_from_template(
     tmp_path: Path, capsys: pytest.CaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:

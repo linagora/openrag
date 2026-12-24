@@ -180,6 +180,28 @@ def test_it_refuses_the_local_whisper_loader(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("backend", "exits"), [("ray", True), ("queue", False)])
+async def test_exit_on_ray_leaves_a_ray_deployment_without_an_error(monkeypatch, backend, exits) -> None:
+    """Compose starts the worker whatever the backend: on ``ray`` it exits before any check, without a key too."""
+    from core.config.indexation import LoaderConfig
+    from core.config.root import Settings
+
+    monkeypatch.delenv("INDEXING_SECRETS_KEY", raising=False)
+    container = MagicMock()
+    settings = Settings(loader=LoaderConfig(indexing_backend=backend))
+    monkeypatch.setattr(indexing_worker, "load_config", lambda: settings)
+    monkeypatch.setattr(indexing_worker, "ServiceContainer", container)
+
+    if exits:
+        await indexing_worker.main(["--lane", "cpu", "--exit-on-ray"])
+    else:
+        with pytest.raises(ConfigError, match="INDEXING_SECRETS_KEY"):
+            await indexing_worker.main(["--lane", "cpu", "--exit-on-ray"])
+
+    container.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_main_checks_the_settings_before_it_builds_anything(monkeypatch) -> None:
     from core.config.root import Settings
 

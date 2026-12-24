@@ -1,7 +1,7 @@
 // OpenRAG -> Loki pipeline for the compose logging overlay.
 //
 // Scope: the API container (compose services "openrag" / "openrag-cpu") and the
-// queue worker ("indexing-worker-cpu", profile `queue`). Ray
+// queue worker ("indexing-worker-cpu"). With INDEXING_BACKEND=ray, Ray
 // worker logs are relayed onto the same stream by Ray with a
 // "(Actor pid=N) " prefix, which the pipeline strips before parsing the JSON.
 // To ship other services too, widen the "keep" regex below.
