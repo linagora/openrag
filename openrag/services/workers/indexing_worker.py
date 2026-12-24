@@ -38,6 +38,12 @@ from dataclasses import dataclass
 from typing import Any
 
 from core.models.catalog import DocumentStatus, IndexationJob
+from core.observability.ray_metrics import (
+    initialize_ingest_counters,
+    initialize_stage_writer_counters,
+    observe_queue_wait_from,
+    record_document_terminal,
+)
 from core.ports.job_repo import JobRepository
 from core.ports.task_state import TaskRef
 from core.utils.error_summary import failure_reason_from_exception
@@ -347,6 +353,8 @@ class QueueWorker:
         self._shutdown = asyncio.Event()
         self._wake = asyncio.Event()
         await asyncio.to_thread(self._heartbeat.start)
+        initialize_ingest_counters()
+        initialize_stage_writer_counters()
         log = logger.bind(owner=self.owner, lanes=self._lanes)
         log.info("Queue worker started", concurrency=self._concurrency)
         try:
@@ -401,6 +409,10 @@ class QueueWorker:
             self._hold(asyncio.ensure_future(self._give_back_unstarted(claimed)))
             return []
         for job in claimed:
+            if job.attempt == 1 and job.claimed_at is not None:
+                # From the enqueue to the first claim, both stamped by the
+                # database. A retry's wait is its backoff, not the queue's.
+                observe_queue_wait_from(job.created_at.isoformat(), now=job.claimed_at)
             self._start(job)
         return claimed
 
@@ -714,8 +726,9 @@ class QueueWorker:
             if indexed_by_job == job.id:
                 # An earlier attempt committed and died before settling. It
                 # redoes the workspace attachment and settles with the degraded
-                # stages its commit recorded on the job. A replace's leftovers
-                # (the old chunks, original and topic tags) stay, for later cleanup.
+                # stages its commit recorded on the job. The topic tags were
+                # written with that commit. A replace's leftovers (the old
+                # chunks and original) stay, for later cleanup.
                 # A catalog lookup can outlast the lease. Verify ownership before
                 # writing workspace membership. A late cancel cannot undo a commit.
                 renewed = await self._jobs.heartbeat_jobs(
@@ -869,6 +882,7 @@ class QueueWorker:
             # settle. Told by the give-back's own transaction, so a read that
             # fails afterwards can't lose it.
             run.ended = DocumentStatus.CANCELLED
+            record_document_terminal(DocumentStatus.CANCELLED.value)
 
     async def _after_run(self, run: _Run, path: str, log: Any) -> None:
         """Once this attempt's own report ended the job: its callback, then its upload.

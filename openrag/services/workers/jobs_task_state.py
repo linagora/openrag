@@ -8,6 +8,7 @@ from contextlib import AbstractAsyncContextManager
 from typing import TypeVar
 
 from core.models.catalog import DocumentStatus, IndexationJob
+from core.observability.ray_metrics import record_document_terminal
 from core.ports.job_repo import JobRepository
 from core.ports.task_state import TaskCompletion, TaskRef, TaskStatePort
 from core.utils.failure_kind import Failure
@@ -75,7 +76,12 @@ class JobsTaskState(TaskStatePort):
             self._on_report(task)
 
     def _ended(self, task: TaskRef, status: DocumentStatus | None) -> None:
-        if status is not None and self._on_end is not None:
+        if status is None:
+            return
+        # Once per job: only the report that ended it says how, and a stale
+        # attempt's says nothing. What the sweeper ends, it counts.
+        record_document_terminal(status.value)
+        if self._on_end is not None:
             self._on_end(task, status)
 
     async def _report(
