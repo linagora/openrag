@@ -465,6 +465,8 @@ async def test_startup_shuts_down_container_when_initialize_fails(monkeypatch):
         async def shutdown(self):
             calls.append("shutdown")
 
+    ray_loader = server.config.loader.model_copy(update={"indexing_backend": "ray"})
+    monkeypatch.setattr(server, "config", server.config.model_copy(update={"loader": ray_loader}))
     monkeypatch.setattr(server.ray, "is_initialized", lambda: True)
     monkeypatch.setattr(
         server,
