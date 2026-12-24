@@ -41,6 +41,9 @@ marker existed are never counted there.
 Retrieval still answers, so nothing looks broken from outside — it is quietly returning
 fewer results than it should, and the dropped ones may have been the best matches.
 
+The older-version counter also covers direct reads, not only searches: a file's chunk list, one chunk
+by id, a partition export, the MCP chunk tools and an embedder swap.
+
 ## Read the threshold correctly
 
 Only **non-zero** is meaningful. The counter's own definition notes that repeated

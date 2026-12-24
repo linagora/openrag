@@ -55,11 +55,12 @@ UP_ON_A_JOB_VARIABLE = re.compile(r'\bup\s*\{[^}]*\bjob\s*=~\s*"\$(?:job|ray_job
 # only by the API's /metrics, never by Ray's exporter.
 API_JOB_METRIC = "openrag_model_endpoint_discovery_up"
 
-# The series the ray_job variable reads: the task state manager's documents
-# counter. It is recorded only inside Ray actors, so it never names the API's
-# job, and the (ray_)? prefix finds it whether or not the scrape strips ray_.
+# The series the ray_job variable reads: the documents counter as Ray's exporter
+# sends it. The API and the queue workers export that counter too (#1601), but
+# only Ray labels a series with WorkerId, so the selector never names their
+# jobs; the (ray_)? prefix finds it whether or not the scrape strips ray_.
 RAY_JOB_METRIC = "openrag_ingest_documents_total"
-RAY_JOB_SELECTOR = '{__name__=~"(ray_)?' + RAY_JOB_METRIC + '"}'
+RAY_JOB_SELECTOR = '{__name__=~"(ray_)?' + RAY_JOB_METRIC + '", WorkerId!=""}'
 
 # Each hidden job variable and the query it must read.
 JOB_VARIABLES = {
@@ -232,25 +233,20 @@ def test_job_variable_reads_a_series_only_its_target_exports(variable_name: str)
         assert query == JOB_VARIABLES[variable_name], f"{name}: {variable_name} variable reads {query!r}"
 
 
-def test_the_ray_job_series_is_recorded_only_in_ray_actors():
-    """$ray_job reads a counter that only Ray's metrics agent exports.
+def test_the_ray_job_series_is_one_only_rays_exporter_sends():
+    """$ray_job must name Ray's scrape job and no other.
 
-    If the API process recorded it too, $ray_job would also name the API's job,
-    and the Ray scrape tile would report the API's `up` for Ray's. The name is
-    declared once, and its spec is instantiated in one module, through
-    ray.util.metrics.
+    Without Ray the API and the queue workers record the documents counter
+    through prometheus_client (#1601), so the name alone would also name their
+    jobs, and the Ray scrape tile would report their `up` for Ray's. Ray's
+    exporter labels every series with WorkerId; no OpenRAG metric declares that
+    label, so a series carrying it can only have come through Ray.
     """
-    sources = {
-        path.relative_to(REPO / "openrag").as_posix(): path.read_text(encoding="utf-8")
-        for path in (REPO / "openrag").rglob("*.py")
-    }
-    declaring = {path for path, text in sources.items() if f'"{RAY_JOB_METRIC}"' in text}
-    assert declaring == {"core/observability/metric_specs.py"}, f"{RAY_JOB_METRIC} is declared in {sorted(declaring)}"
-    using = {path for path, text in sources.items() if "INGEST_DOCUMENTS_TOTAL" in text}
-    assert using == {"core/observability/metric_specs.py", "core/observability/ray_metrics.py"}, (
-        f"INGEST_DOCUMENTS_TOTAL is used outside the Ray backend: {sorted(using)}"
-    )
-    assert "from ray.util.metrics import" in sources["core/observability/ray_metrics.py"]
+    from core.observability.metric_specs import ALL_SPECS
+
+    assert 'WorkerId!=""' in RAY_JOB_SELECTOR
+    declaring = sorted(spec.name for spec in ALL_SPECS if "WorkerId" in spec.labels)
+    assert not declaring, f"{declaring} declare WorkerId, so $ray_job could name a job other than Ray's"
 
 
 def test_the_job_variables_select_their_target_without_widening_up():
