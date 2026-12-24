@@ -25,7 +25,9 @@ from services.orchestrators.job_service import JobService
 from services.persistence.job_repo import VECTOR_WRITE_SETTLE_SECONDS
 from services.workers.queue_dispatcher import QueueDispatcher
 
+from .test_file_fences import _wait_until_blocked_by
 from .test_file_quota_reservations import _create_user, _file_count, _reservations
+from .test_job_claim_guards import _repeatable_read_repository
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")]
 PARTITION = "dispatch"
@@ -592,6 +594,84 @@ async def test_a_delete_sees_a_write_admitted_just_before_it(queue, postgres_sto
 
     assert await _recorded_writes(postgres_store) == 1
     assert await repo.has_running_file_job(PARTITION, "file")
+
+
+@pytest.mark.parametrize("repeatable_read", [False, True], ids=["server-default", "repeatable-read-default"])
+async def test_an_admission_waits_for_a_partition_delete_instead_of_deadlocking_with_it(
+    queue, postgres_store, test_rdb_config, monkeypatch, repeatable_read
+):
+    """The delete holds the job and still needs the fence: an admission holding the fence would never let it."""
+    from services.persistence import partition_repo
+
+    repo, _, guard = await _claimed_guard(queue, postgres_store)
+    cancel_jobs = partition_repo.cancel_queue_jobs_on
+    holder, resume = asyncio.get_running_loop().create_future(), asyncio.Event()
+
+    async def pause_once_the_jobs_are_locked(conn, **kwargs):
+        await cancel_jobs(conn, **kwargs)
+        holder.set_result(conn)
+        await resume.wait()
+
+    monkeypatch.setattr(partition_repo, "cancel_queue_jobs_on", pause_once_the_jobs_are_locked)
+    async with AsyncExitStack() as stack:
+        if repeatable_read:
+            repo = await stack.enter_async_context(_repeatable_read_repository(test_rdb_config))
+        deletion = asyncio.create_task(postgres_store.partition_repo.delete_partition(PARTITION))
+        admission = None
+        try:
+            conn = await asyncio.wait_for(holder, 5)
+            admission = asyncio.create_task(_leave_a_write_without_an_answer(repo, guard))
+            await _wait_until_blocked_by(postgres_store, conn)
+            resume.set()
+            await asyncio.wait_for(deletion, 10)
+            with pytest.raises(FileFenceLostError):
+                await asyncio.wait_for(admission, 10)
+        finally:
+            resume.set()
+            await asyncio.gather(*(task for task in (deletion, admission) if task), return_exceptions=True)
+
+    assert await _recorded_writes(postgres_store) == 0
+
+
+async def test_the_sweep_sees_a_write_admitted_during_its_round_under_a_repeatable_read_default(
+    queue, postgres_store, test_rdb_config, monkeypatch
+):
+    repo, job, guard = await _claimed_guard(queue, postgres_store)
+    await _lease_ran_out(postgres_store, job.id)
+    started, resume = asyncio.Event(), asyncio.Event()
+    fetchval = asyncpg.Connection.fetchval
+
+    async def pause_after_the_first_statement(self, query, *args, **kwargs):
+        result = await fetchval(self, query, *args, **kwargs)
+        if "pg_try_advisory_xact_lock" in query and not started.is_set():
+            started.set()
+            await resume.wait()
+        return result
+
+    monkeypatch.setattr(asyncpg.Connection, "fetchval", pause_after_the_first_statement)
+    async with _repeatable_read_repository(test_rdb_config) as rr_repo:
+        sweep = asyncio.create_task(rr_repo.sweep_queue())
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            await _leave_a_write_without_an_answer(repo, guard)
+        finally:
+            resume.set()
+        result = await asyncio.wait_for(sweep, 10)
+
+    assert result.lock_acquired
+    assert (await repo.get_job(job.id)).status.value == "SERIALIZING"
+
+
+async def test_a_worker_started_before_the_migration_waits_for_it(queue, postgres_store):
+    """The API migrates the database: a job must not fail because its worker was up first."""
+    repo, _, guard = await _claimed_guard(queue, postgres_store)
+    await postgres_store.pool.execute("ALTER TABLE queue_vector_writes RENAME TO not_migrated_yet")
+    try:
+        with pytest.raises(PostgresUnavailableError):
+            async with repo.vector_write_guard(**guard):
+                pytest.fail("The write must not be sent without its record.")
+    finally:
+        await postgres_store.pool.execute("ALTER TABLE not_migrated_yet RENAME TO queue_vector_writes")
 
 
 async def test_an_admission_too_old_to_send_its_write_is_checked_again(queue, postgres_store, monkeypatch):

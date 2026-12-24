@@ -2030,8 +2030,14 @@ class PgJobRepository(JobRepository):
         """Check that the attempt is the live one and record its write, in one transaction."""
         for _ in range(_VECTOR_WRITE_ADMISSION_TRIES):
             try:
-                async with self.pool.acquire() as connection, connection.transaction():
-                    # The fence, then the job, as every queue write locks them.
+                # Pinned: under a REPEATABLE READ default, waiting for a
+                # partition delete would fail instead of finding the fence gone.
+                async with self.pool.acquire() as connection, connection.transaction(isolation="read_committed"):
+                    # The partition, the fence, then the job, in the order of
+                    # ``_lock_queue_file``. A partition delete locks the jobs
+                    # before its cascade reaches the fence: without the
+                    # partition first, the two could deadlock.
+                    await connection.execute("SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE", partition)
                     # ``FOR SHARE``: a delete, a reclaim and a cancel write these
                     # rows, so each either comes first and refuses this write, or
                     # waits for this commit and finds its record.
@@ -2079,7 +2085,9 @@ class PgJobRepository(JobRepository):
                         float(timeout + VECTOR_WRITE_SETTLE_SECONDS),
                     )
             except Exception as exc:
-                if not isinstance(translate_postgres_error(exc) or exc, PostgresError):
+                # A missing table: this worker started before the API migrated
+                # the database, so its job waits for the migration.
+                if not isinstance(translate_postgres_error(exc) or exc, (PostgresError, asyncpg.UndefinedTableError)):
                     raise
                 # No answer about the attempt, so no write. Any other Postgres
                 # timeout charges the job a failure, and its last one ends it
@@ -2240,7 +2248,9 @@ class PgJobRepository(JobRepository):
             raise ValueError("Queue sweep batch_size must be positive.")
         reclaimed = sent_solo = cancelled = committed = 0
         poisoned: list[str] = []
-        async with self.pool.acquire() as connection, connection.transaction():
+        # Pinned: under a REPEATABLE READ default, a vector write recorded after
+        # the round's first statement would be invisible, and its job reclaimed.
+        async with self.pool.acquire() as connection, connection.transaction(isolation="read_committed"):
             if not await connection.fetchval("SELECT pg_try_advisory_xact_lock($1)", _SWEEPER_LOCK_KEY):
                 return QueueSweepResult(lock_acquired=False)
 

@@ -131,8 +131,9 @@ class FakeVectorStore:
         protected_metadata=None,
         write_guard=None,
     ) -> int:
-        # Around the request, as the real store does.
-        async with nullcontext(VectorWrite()) if write_guard is None else write_guard(120.0) as write:
+        # Around the request, as the real store does. Not the default deadline:
+        # the guard must record the one the store gives it.
+        async with nullcontext(VectorWrite()) if write_guard is None else write_guard(47.0) as write:
             self.calls.append((chunks, collection, indexed_at))
             write.settled = True
         return len(chunks)
@@ -3023,7 +3024,7 @@ async def test_a_queue_attempt_tags_its_chunks_and_commits_and_settles_under_its
     assert (commit["queue_attempt"], commit["queue_owner"]) == (2, QUEUE_OWNER)
     [write] = jobs.vector_writes
     assert (write["job_id"], write["attempt"], write["owner"]) == ("job-1", 2, QUEUE_OWNER)
-    assert (write["partition"], write["file_id"], write["timeout"]) == ("p", "f1", 120.0)
+    assert (write["partition"], write["file_id"], write["timeout"]) == ("p", "f1", 47.0)
     assert commit["quota_reservation_id"] == "job-1"
     assert [name for name, _ in jobs.calls] == ["heartbeat_jobs", "settle_job"]
     assert jobs.calls[1][1] == {
