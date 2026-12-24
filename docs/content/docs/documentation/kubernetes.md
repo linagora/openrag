@@ -324,6 +324,8 @@ sets `AUDIOLOADER=OpenAIAudioLoader`.
 - **Volumes.** The API and the workers share the `venv` and `model-weights`
   volumes, and `data` unless [uploads are in a bucket](#uploaded-files-in-a-bucket).
   The chart refuses more than one worker pod unless these are `ReadWriteMany`.
+  With `ReadWriteOnce` and one worker, it keeps the API and the worker on the same
+  node: give them `nodeSelector` values that one node can satisfy.
 - **Model endpoints.** Each budget (`LLM_SEMAPHORE`, `LLM_INDEXING_CONCURRENCY`,
   `VLM_SEMAPHORE`, `EMBEDDER_GLOBAL_CONCURRENCY`) is divided among the pods: the
   chart sets `CONCURRENCY_LIMITER_PODS` to the replicas plus one, the extra pod
@@ -337,7 +339,8 @@ sets `AUDIOLOADER=OpenAIAudioLoader`.
   can briefly add to that total.
 - **Stopping.** A stopped worker gives its running jobs
   `indexing.workers.shutdownGraceSeconds` to finish and puts the rest back in the
-  queue, so a pod can take up to about five and a half minutes to go.
+  queue. That cleanup is bounded too: a pod is gone at most about five minutes
+  after the grace, so five and a half minutes with the default of 25 seconds.
 - **Metrics.** The ingestion metrics are on each worker's own `/metrics`, port 9464,
   behind `METRICS_TOKEN`. Set `indexing.workers.metrics.podMonitor.enabled` (and
   `bearerTokenFromSecret`) to have the Prometheus Operator scrape them;
@@ -1119,11 +1122,11 @@ Three things can go wrong without failing the install:
   whole Ray cluster, so leave it for a maintenance window:
   `kubectl delete pod -n <release namespace> -l ray.io/cluster=<RayCluster name>,ray.io/node-type=head`.
 
-Once enabled, this should return 1 for every Ray node, the Postgres pod and the
-five Milvus pods:
+Once enabled, this should return 1 for every Ray node or queue worker, the Postgres
+pod and the five Milvus pods:
 
 ```promql
-up{namespace="<release namespace>", job=~".*(raycluster|openrag-ray|postgresql|milvus).*"}
+up{namespace="<release namespace>", job=~".*(raycluster|openrag-ray|indexing-worker|postgresql|milvus).*"}
 ```
 
 ### What to watch

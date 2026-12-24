@@ -359,6 +359,46 @@ def test_several_workers_need_volumes_every_node_can_mount(tmp_path):
     assert "venv (ReadWriteOnce)" in _refused(tmp_path, QUEUE, one_node, two, S3)
 
 
+def test_pods_that_share_a_one_node_volume_run_on_one_node(tmp_path):
+    one_node = {"persistence": {"accessMode": "ReadWriteOnce"}}
+    preferred = [{"weight": 1, "podAffinityTerm": {"topologyKey": "zone"}}]
+    own = {
+        "nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [{}]}},
+        "podAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": preferred},
+    }
+    documents = _render(tmp_path, QUEUE, one_node, _cpu(affinity=own))
+    terms = []
+    for name in ("openrag-openrag", WORKER):
+        affinity = _pod(documents, name)["affinity"]
+        [term] = affinity["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+        assert term["topologyKey"] == "kubernetes.io/hostname"
+        terms.append(term)
+        # Each pod matches its own term, or the first one could never be scheduled.
+        labels = documents["Deployment", name]["spec"]["template"]["metadata"]["labels"]
+        [expression] = term["labelSelector"]["matchExpressions"]
+        assert expression["operator"] == "In"
+        assert labels[expression["key"]] in expression["values"]
+        assert term["labelSelector"]["matchLabels"].items() <= labels.items()
+    assert terms[0] == terms[1]
+    worker = _pod(documents, WORKER)["affinity"]
+    assert worker["nodeAffinity"] == own["nodeAffinity"]
+    assert worker["podAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"] == preferred
+
+    # Nothing to keep together: every shared volume is ReadWriteMany.
+    data_only = {"persistence": {"volumes": {"data": {"accessMode": "ReadWriteOnce"}}}}
+    for values in ((), (data_only, S3)):
+        documents = _render(tmp_path, QUEUE, *values)
+        assert "affinity" not in _pod(documents, "openrag-openrag")
+        assert "affinity" not in _pod(documents, WORKER)
+    # With Ray, no worker pod shares them.
+    assert "affinity" not in _pod(_render(tmp_path, one_node), "openrag-openrag")
+
+    required = {"podAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [{"topologyKey": "zone"}]}}
+    error = _refused(tmp_path, QUEUE, one_node, {"openrag": {"affinity": required}})
+    assert "openrag.affinity sets a required podAffinity" in error
+    _render(tmp_path, QUEUE, {"openrag": {"affinity": required}})
+
+
 def test_a_volume_for_one_pod_is_refused_even_for_one_worker(tmp_path):
     error = _refused(tmp_path, QUEUE, {"persistence": {"accessMode": "ReadWriteOncePod"}})
     assert "venv (ReadWriteOncePod)" in error
@@ -391,6 +431,23 @@ def test_the_notes_warn_when_there_are_more_pods_than_permits(tmp_path):
     assert "VLM_SEMAPHORE is" not in notes
     assert "Indexing\n--------" not in _notes(tmp_path)
 
+    # The API captions images too (extractText), and divides its own count.
+    notes = _notes(tmp_path, QUEUE, {"openrag": {"replicas": 2}}, _config(VLM_SEMAPHORE="2"))
+    assert "VLM_SEMAPHORE is 2 for 3 API pods" in notes
+    assert "VLM_SEMAPHORE is 2 for 2 worker pods" not in notes
+
+
+def test_the_notes_read_what_each_deployment_overrides(tmp_path):
+    def extra(name: str) -> list[dict]:
+        return [{"name": name, "value": "1"}]
+
+    worker = _notes(tmp_path, QUEUE, _cpu(extraEnv=extra("LLM_INDEXING_CONCURRENCY")))
+    assert "LLM_INDEXING_CONCURRENCY is 1 for 2 worker pods" in worker
+
+    api = _notes(tmp_path, QUEUE, {"openrag": {"extraEnv": extra("LLM_SEMAPHORE")}})
+    assert "LLM_SEMAPHORE is 1 for 2 API pods" in api
+    assert "worker pods during" not in api
+
 
 def test_the_postgres_connections_must_fit_the_server(tmp_path):
     # (1 + 1) API pods x 20, (replicas + 1) workers x (8 + 1 for the heartbeat), 10 reserved.
@@ -403,6 +460,9 @@ def test_the_postgres_connections_must_fit_the_server(tmp_path):
     # What the API reads last is what counts.
     extra = {"openrag": {"extraEnv": [{"name": "POSTGRES_POOL_MAX_SIZE", "value": "50"}]}}
     assert "100 for the API" in _refused(tmp_path, QUEUE, extra)
+    source = {"configMapKeyRef": {"name": "pools", "key": "size"}}
+    unread = {"openrag": {"extraEnv": [{"name": "POSTGRES_POOL_MAX_SIZE", "valueFrom": source}]}}
+    assert "POSTGRES_POOL_MAX_SIZE from a valueFrom" in _refused(tmp_path, QUEUE, unread)
 
 
 # --- refused settings --------------------------------------------------------------
@@ -423,7 +483,23 @@ def test_the_postgres_connections_must_fit_the_server(tmp_path):
         (_config(CONCURRENCY_LIMITER_PODS="4"), "env.config sets CONCURRENCY_LIMITER_PODS"),
         ({"env": {"secrets": {"INDEXING_SECRETS_KEY": " "}}}, "env.secrets.INDEXING_SECRETS_KEY must be set"),
         ({"openrag": {"extraEnv": [{"name": "FILE_FENCES", "value": "ray"}]}}, "openrag.extraEnv sets FILE_FENCES"),
+        (
+            {"openrag": {"extraEnv": [{"name": "INDEXING_SECRETS_KEY", "value": "k"}]}},
+            "openrag.extraEnv sets INDEXING_SECRETS_KEY",
+        ),
         (_cpu(extraEnv=[{"name": "UPLOAD_STORE", "value": "s3"}]), "indexing.workers.cpu.extraEnv sets UPLOAD_STORE"),
+        (
+            _cpu(extraEnv=[{"name": "AUDIOLOADER", "value": "LocalWhisperLoader"}]),
+            "indexing.workers.cpu.extraEnv sets AUDIOLOADER",
+        ),
+        (
+            _cpu(extraEnv=[{"name": "INDEXING_SECRETS_KEY", "value": "k"}]),
+            "indexing.workers.cpu.extraEnv sets INDEXING_SECRETS_KEY",
+        ),
+        # The app skips a blank value for its own default, which is Ray's.
+        ({"env": {"secrets": {"INDEXING_BACKEND": ""}}}, "env.secrets.INDEXING_BACKEND is blank"),
+        ({"env": {"secrets": {"FILE_FENCES": " "}}}, "env.secrets.FILE_FENCES is blank"),
+        (_config(AUDIOLOADER=""), "env.config.AUDIOLOADER is blank"),
         (_cpu(replicas=0), "indexing.workers.cpu.replicas is 0"),
         (_cpu(concurrency=0), "indexing.workers.cpu.concurrency is 0"),
         (_cpu(concurrency=8), "indexing.workers.cpu.postgresPoolMaxSize is 8 for 8 jobs"),

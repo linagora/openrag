@@ -59,8 +59,8 @@ spec:
       {{- with $worker.tolerations }}
       tolerations: {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with $worker.affinity }}
-      affinity: {{- toYaml . | nindent 8 }}
+      {{- with include "openrag-stack.queueAffinity" (dict "root" $ "path" (printf "indexing.workers.%s" $lane.key) "affinity" $worker.affinity) }}
+      affinity: {{- . | nindent 8 }}
       {{- end }}
       initContainers:
         {{- with $worker.extraInitContainers }}

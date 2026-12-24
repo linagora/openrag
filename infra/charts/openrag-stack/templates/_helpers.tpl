@@ -632,6 +632,41 @@ Usage: {{ include "openrag-stack.queueOneNodeVolumes" (dict "root" . "pod" "work
 {{- end }}
 
 {{/*
+The affinity of an openrag or worker pod. When they share a volume one node can
+mount at a time, they must run on the same node, or one of them would wait for
+the volume forever. Every pod of the group carries the same term and matches it
+itself: the first one scheduled may go anywhere, and the others, a replacement
+during a rollout included, follow it. Empty when there is nothing to render.
+
+Kubernetes looks for one pod that matches all the required podAffinity terms, so
+a term of the operator's own beside this one could never be met: refused.
+
+Usage: {{ include "openrag-stack.queueAffinity" (dict "root" . "path" "openrag" "affinity" .Values.openrag.affinity) }}
+*/}}
+{{- define "openrag-stack.queueAffinity" -}}
+{{- $affinity := deepCopy (.affinity | default dict) -}}
+{{- if eq (include "openrag-stack.queueBackend" .root) "true" -}}
+{{- $oneNode := include "openrag-stack.queueOneNodeVolumes" (dict "root" .root "pod" "worker") -}}
+{{- if $oneNode -}}
+{{- $podAffinity := $affinity.podAffinity | default dict -}}
+{{- if $podAffinity.requiredDuringSchedulingIgnoredDuringExecution -}}
+{{- fail (printf "%s.affinity sets a required podAffinity, but the API and the queue workers share volumes one node can mount at a time (%s), so the chart sets its own to keep them on one node. Use a nodeAffinity or a preferred podAffinity, or set persistence.accessMode to ReadWriteMany." .path $oneNode) -}}
+{{- end -}}
+{{- $names := list "openrag" -}}
+{{- range $lane := include "openrag-stack.workerLanes" .root | fromJsonArray -}}
+{{- $names = append $names (printf "indexing-worker-%s" $lane.lane) -}}
+{{- end -}}
+{{- $selector := dict
+  "matchLabels" (dict "app.kubernetes.io/instance" (include "openrag-stack.fullname" .root))
+  "matchExpressions" (list (dict "key" "app.kubernetes.io/name" "operator" "In" "values" $names)) -}}
+{{- $_ := set $podAffinity "requiredDuringSchedulingIgnoredDuringExecution" (list (dict "topologyKey" "kubernetes.io/hostname" "labelSelector" $selector)) -}}
+{{- $_ := set $affinity "podAffinity" $podAffinity -}}
+{{- end -}}
+{{- end -}}
+{{- if $affinity -}}{{- toYaml $affinity -}}{{- end -}}
+{{- end }}
+
+{{/*
 Fills the shared venv volume before a container of the queue backend starts.
 The image carries no dependencies: `uv run` installs them on the volume, and
 the API and the workers start together. Without a lock, they would write the
@@ -694,8 +729,11 @@ With indexing.backend queue:
   API and the workers refuse at startup.
 - no INDEXING_SECRETS_KEY, without which a worker does not start. Checked only
   when the chart renders the Secret.
+- INDEXING_BACKEND, FILE_FENCES or AUDIOLOADER set to a blank value, which the
+  app skips for its own default, Ray's.
 - the settings the chart computes per pod, or renders for all of them, set in
   an extraEnv list or, for CONCURRENCY_LIMITER_PODS, in the shared env.
+- the API's POSTGRES_POOL_MAX_SIZE from a valueFrom, which can't be counted.
 - a CPU lane without a pod, a worker concurrency below 1, and a Postgres pool
   too small for it: each vector write holds a connection, and claims and
   reports need another.
@@ -724,6 +762,13 @@ With indexing.backend queue:
 {{- fail (printf "%s is set with indexing.backend queue, which runs without Ray. Unset it, or set indexing.backend to ray." $setting) -}}
 {{- end -}}
 {{- end -}}
+{{- range $source, $values := dict "env.config" $config "env.secrets" $secrets -}}
+{{- range $key := list "INDEXING_BACKEND" "FILE_FENCES" "AUDIOLOADER" -}}
+{{- if and (hasKey $values $key) (not (trim (tpl (toString (get $values $key)) $))) -}}
+{{- fail (printf "%s.%s is blank with indexing.backend queue: the app skips a blank value for its own default, which is Ray's. Remove it; the chart sets the queue's." $source $key) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- $fences := include "openrag-stack.apiSetting" (dict "root" . "key" "FILE_FENCES" "default" "postgres") -}}
 {{- if ne $fences "postgres" -}}
 {{- fail (printf "FILE_FENCES is %q with indexing.backend queue: a queue job holds its file's fence in Postgres. Remove it from env.config or env.secrets; the chart sets postgres." $fences) -}}
@@ -740,14 +785,17 @@ With indexing.backend queue:
 {{- end -}}
 {{- end -}}
 {{- range $entry := .Values.openrag.extraEnv | default list -}}
-{{- if has (toString $entry.name) (list "INDEXING_BACKEND" "FILE_FENCES" "AUDIOLOADER" "CONCURRENCY_LIMITER_PODS") -}}
-{{- fail (printf "openrag.extraEnv sets %s, which the API and the queue workers must agree on, or the chart computes. Remove it." $entry.name) -}}
+{{- if has (toString $entry.name) (list "INDEXING_BACKEND" "INDEXING_SECRETS_KEY" "FILE_FENCES" "AUDIOLOADER" "CONCURRENCY_LIMITER_PODS") -}}
+{{- fail (printf "openrag.extraEnv sets %s, which the API and the queue workers must agree on, or the chart computes. Remove it; what they share goes in env.config or the env Secret." $entry.name) -}}
+{{- end -}}
+{{- if and (eq (toString $entry.name) "POSTGRES_POOL_MAX_SIZE") (not (hasKey $entry "value")) -}}
+{{- fail "openrag.extraEnv sets POSTGRES_POOL_MAX_SIZE from a valueFrom, which the chart can't read, so it can't check that the pods' connections fit indexing.postgres.maxConnections. Give it a literal value." -}}
 {{- end -}}
 {{- end -}}
 {{- $connections := mul (include "openrag-stack.queueApiPods" . | int) (include "openrag-stack.apiSetting" (dict "root" . "key" "POSTGRES_POOL_MAX_SIZE" "default" "20" "extraEnv" .Values.openrag.extraEnv) | int) -}}
 {{- $detail := printf "%d for the API" $connections -}}
 {{- $workers := 0 -}}
-{{- $reserved := list "INDEXING_BACKEND" "FILE_FENCES" "CONCURRENCY_LIMITER_PODS" "POSTGRES_POOL_MIN_SIZE" "POSTGRES_POOL_MAX_SIZE" "RAY_ADDRESS" "ENABLE_RAY_SERVE" "UPLOAD_STORE" "S3_BUCKET" "S3_ENDPOINT_URL" "S3_REGION" "S3_ADDRESSING_STYLE" "S3_PRESIGN_DOWNLOADS" "S3_PRESIGN_ENDPOINT_URL" "AWS_ACCESS_KEY_ID" "AWS_SECRET_ACCESS_KEY" -}}
+{{- $reserved := list "INDEXING_BACKEND" "INDEXING_SECRETS_KEY" "FILE_FENCES" "AUDIOLOADER" "CONCURRENCY_LIMITER_PODS" "POSTGRES_POOL_MIN_SIZE" "POSTGRES_POOL_MAX_SIZE" "RAY_ADDRESS" "ENABLE_RAY_SERVE" "UPLOAD_STORE" "S3_BUCKET" "S3_ENDPOINT_URL" "S3_REGION" "S3_ADDRESSING_STYLE" "S3_PRESIGN_DOWNLOADS" "S3_PRESIGN_ENDPOINT_URL" "AWS_ACCESS_KEY_ID" "AWS_SECRET_ACCESS_KEY" -}}
 {{- if lt (int .Values.indexing.workers.shutdownGraceSeconds) 0 -}}
 {{- fail (printf "indexing.workers.shutdownGraceSeconds is %v; set 0 or more." .Values.indexing.workers.shutdownGraceSeconds) -}}
 {{- end -}}
@@ -765,7 +813,7 @@ With indexing.backend queue:
 {{- end -}}
 {{- range $entry := $worker.extraEnv | default list -}}
 {{- if has (toString $entry.name) $reserved -}}
-{{- fail (printf "%s.extraEnv sets %s, which the chart sets, or which the API and the workers must share. Remove it." $path $entry.name) -}}
+{{- fail (printf "%s.extraEnv sets %s, which the chart sets, or which the API and the workers must share. Remove it; what they share goes in env.config or the env Secret." $path $entry.name) -}}
 {{- end -}}
 {{- end -}}
 {{- $workers = add $workers (int $worker.replicas) -}}

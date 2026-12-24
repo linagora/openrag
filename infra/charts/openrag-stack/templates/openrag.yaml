@@ -177,8 +177,8 @@ spec:
       {{- with .Values.openrag.tolerations }}
       tolerations: {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.openrag.affinity }}
-      affinity: {{- toYaml . | nindent 8 }}
+      {{- with include "openrag-stack.queueAffinity" (dict "root" . "path" "openrag" "affinity" .Values.openrag.affinity) }}
+      affinity: {{- . | nindent 8 }}
       {{- end }}
       {{- if or .Values.openrag.extraInitContainers .Values.ray.enabled $queue }}
       initContainers:
