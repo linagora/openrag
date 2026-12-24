@@ -771,10 +771,11 @@ keeps its value. With the new default:
   partition was deleted, so a restored partition found them again. Now search works after
   the restore, but `/static` answers `404` and nothing is left to index again from: back up
   `DATA_DIR`, or the bucket, too.
-- **More requests answer `409`.** A replace, a metadata update or a copy of a file
-  that is being indexed is refused; it was accepted, and could mix two versions of
-  the file or lose the update. A client has to retry once the other operation has
-  ended.
+- **More requests answer `409`.** A metadata update or a copy of a file that is being
+  indexed is refused; it was accepted, and could lose the update. With
+  `INDEXING_BACKEND=ray`, a replace of such a file is refused too, since it could mix two
+  versions of the file; with `queue`, it is accepted and the last one wins. A client has to
+  retry once the other operation has ended.
 - **A delete can wait**, for up to 60 s, while the same file is being deleted or
   updated, then answers `409`. With `INDEXING_BACKEND=queue` it answers `409` at once.
 - **A restart can hold a file for up to 2 minutes.** When Ray stops in the middle of an
@@ -804,9 +805,12 @@ delete, update or copy files, wait until no indexing task is active
 upgrade every replica, then start them again. Another user sees only their own tasks, and
 without `limit` the list can miss tasks when PostgreSQL can't be read, where with it the
 request answers `503`. Search and chat can go on. Do the same to change `FILE_FENCES` later,
-in either direction. Until the Ray pods or nodes are replaced, their indexer workers keep the
-value they started with: the upload of a file whose indexing fails stays, and so does the
-original of a file that is replaced.
+in either direction.
+
+Ray pods or nodes that weren't replaced keep the value they started with. After this upgrade,
+that only leaves files behind: the upload of a file whose indexing fails, and the original of a
+file that is replaced. From `postgres` back to `ray`, replace them before the clients start
+again: their indexer workers would delete originals under an API that takes no fences.
 
 **Rolling back to 2.3.8** changes the value too, since its default is `ray`, and the workers
 of this release would go on deleting files under an API that takes no fences. Set
@@ -850,8 +854,9 @@ To move a Docker Compose deployment to `queue`, from `infra/compose/`:
    only their own tasks), returns no task. Keep `limit`: without it, the list can miss
    tasks when PostgreSQL can't be read, where with it the request answers `503`. A task
    still on Ray when Ray stops is lost: on `queue` it ends `FAILED` a few minutes later,
-   without a callback.
-2. In `.env`, set the three variables, and remove `FILE_FENCES` if it is `ray`. Generate the key once, and give the same one to
+   without a callback. Then wait another minute: a task counts as finished just before its
+   callback is sent.
+2. In `.env`, set the four variables. Generate the key once, and give the same one to
    every process:
 
    ```sh
@@ -860,6 +865,7 @@ To move a Docker Compose deployment to `queue`, from `infra/compose/`:
 
    ```sh
    INDEXING_BACKEND=queue
+   FILE_FENCES=postgres
    INDEXING_SECRETS_KEY=<the key>
    AUDIOLOADER=OpenAIAudioLoader
    ```
