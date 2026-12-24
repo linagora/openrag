@@ -363,9 +363,10 @@ async def _finish_write(request: asyncio.Future[Any]) -> Any:
 
 
 def _is_settled(request: asyncio.Future[Any]) -> bool:
-    """Whether Milvus acknowledged the write, so nothing of it is still to land.
+    """Whether Milvus acknowledged the write, which is then taken as over.
 
-    Only a success says so. An error may be a deadline, a lost connection, or
+    Only a success counts, and it answers the last try alone: an earlier one
+    that lost its connection could still land after it (D40). An error may be a deadline, a lost connection, or
     Milvus's own timeout on a write it has already logged. Even a refusal for a
     rate limit, which Milvus checks before it writes, only speaks for the last
     try: pymilvus retries a lost connection inside the call, and an earlier try
