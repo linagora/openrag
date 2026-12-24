@@ -58,6 +58,10 @@ class PreparedAnswer:
     payload: dict
     #: The source links presented to the model, numbered as in the prompt.
     sources: list
+    #: Prompt-visible evidence, indexed by its 1-based citation number.
+    evidence: list[dict] = field(default_factory=list)
+    #: Whether the request opted into citation-support verification.
+    verify_citation_support: bool = False
     #: Every retrieved source, when the request asked for ``include_all_retrieved_sources``.
     all_sources: list | None = None
     include_all_retrieved: bool = False

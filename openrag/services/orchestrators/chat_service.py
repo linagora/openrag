@@ -42,6 +42,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, NamedTuple
 
 from core.chat.budget import fit_prompt
+from core.chat.evidence import build_prompt_evidence
 from core.chat.routing import Route
 from core.chat.scope import Scope
 from core.chat.workflow import ChatRequest, ChatWorkflow, PreparedAnswer, PrepareSources
@@ -494,7 +495,8 @@ class ChatService:
         resolved_request: ResolvedChatRequest | None = None,
     ) -> dict:
         """Non-streaming text completion → finalized OpenAI dict (*max_prompt_tokens*, *resolved_request*: see ``chat``)."""
-        include_all_retrieved = ChatOptions.from_metadata(payload.get("metadata")).include_all_retrieved_sources
+        options = ChatOptions.from_metadata(payload.get("metadata"))
+        include_all_retrieved = options.include_all_retrieved_sources
         resolved = resolved_request if resolved_request is not None else self.resolve_chat_request(partitions)
         llm = resolved.llm
         if partitions is None:
@@ -506,6 +508,12 @@ class ChatService:
         prepared = PreparedAnswer(
             payload=payload,
             sources=await prepare_sources(docs, []),
+            evidence=(
+                build_prompt_evidence(docs)
+                if options.verify_citation_support
+                else []
+            ),
+            verify_citation_support=options.verify_citation_support,
             all_sources=await prepare_sources(retrieved_docs, []) if include_all_retrieved else None,
             include_all_retrieved=include_all_retrieved,
             citation_protocol_active=partitions is not None,

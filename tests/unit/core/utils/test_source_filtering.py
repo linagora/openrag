@@ -496,9 +496,12 @@ def _make_chunk(content: str, chunk_id: str = "chatcmpl-1") -> str:
     return "data: " + json.dumps({"id": chunk_id, "choices": [{"delta": {"content": content}, "finish_reason": None}]})
 
 
-def _make_finish(chunk_id: str = "chatcmpl-1") -> str:
-    """Build an SSE line with finish_reason='stop'."""
-    return "data: " + json.dumps({"id": chunk_id, "choices": [{"delta": {}, "finish_reason": "stop"}]})
+def _make_finish(chunk_id: str = "chatcmpl-1", finish_reason: str = "stop") -> str:
+    """Build an SSE line with a configurable finish reason."""
+    return "data: " + json.dumps({
+        "id": chunk_id,
+        "choices": [{"delta": {}, "finish_reason": finish_reason}],
+    })
 
 
 def _make_content_finish(content: str, chunk_id: str = "chatcmpl-1") -> str:
@@ -979,6 +982,111 @@ class TestStreamClosedWithoutDone:
         ]
         result = await _collect(stream_with_source_filtering(_fake_stream(lines), self.SOURCES, "test-model"))
         assert "truncated" not in _parse_finish_extra(result)
+
+    @pytest.mark.asyncio
+    async def test_async_terminal_fields_run_after_done(self):
+        calls = []
+
+        async def terminal_fields(answer, citations):
+            calls.append((answer, citations))
+            return {"citation_support": [{"sentence": "Here is the answer.", "status": "supported"}]}
+
+        lines = [
+            _make_chunk("Here is the answer."),
+            _make_chunk("\n[Sources: 1, 3]"),
+            _make_finish(),
+            DONE_LINE,
+        ]
+        result = await _collect(stream_with_source_filtering(_fake_stream(lines), self.SOURCES, "test-model", async_terminal_extra_fields=terminal_fields,))
+        assert calls == [("Here is the answer.", {1, 3})]
+        extra = _parse_finish_extra(result)
+        assert extra["citation_support"] == [{"sentence": "Here is the answer.", "status": "supported"}]
+
+    @pytest.mark.asyncio
+    async def test_async_terminal_fields_skipped_after_upstream_error_event(self):
+        calls = []
+
+        async def terminal_fields(answer, citations):
+            calls.append((answer, citations))
+            return {"citation_support": []}
+
+        error_event = {
+            "error": {
+                "message": "engine died",
+                "type": "BadRequestError",
+                "code": 400,
+            }
+        }
+
+        lines = [
+            _make_chunk("Partial answer."),
+            _make_chunk("\n[Sources: 1]"),
+            "data: " + json.dumps(error_event),
+            DONE_LINE,
+        ]
+
+        result = await _collect(
+            stream_with_source_filtering(
+                _fake_stream(lines),
+                self.SOURCES,
+                "test-model",
+                async_terminal_extra_fields=terminal_fields,
+            )
+        )
+
+        # Verification must not run after an upstream error.
+        assert calls == []
+
+        extra = _parse_finish_extra(result)
+        assert "citation_support" not in extra
+
+        # The stream must still terminate normally.
+        assert result[-1].strip() == "data: [DONE]"
+
+    @pytest.mark.asyncio
+    async def test_async_terminal_fields_skipped_without_done(self):
+        calls = []
+
+        async def terminal_fields(answer, citations):
+            calls.append((answer, citations))
+            return {"citation_support": []}
+
+        lines = [
+            _make_chunk("Partial answer."),
+            _make_finish(),
+            # No DONE_LINE: the stream is truncated.
+        ]
+        result = await _collect(stream_with_source_filtering(_fake_stream(lines), self.SOURCES, "test-model", async_terminal_extra_fields=terminal_fields,))
+        assert calls == []
+        extra = _parse_finish_extra(result)
+        assert extra["truncated"] is True
+        assert "citation_support" not in extra
+
+    @pytest.mark.asyncio
+    async def test_async_terminal_fields_skipped_when_finish_reason_is_length(self):
+        calls = []
+
+        async def terminal_fields(answer, citations):
+            calls.append((answer, citations))
+            return {"citation_support": []}
+
+        lines = [
+            _make_chunk("Partial answer."),
+            _make_finish(finish_reason="length"),
+            DONE_LINE,
+        ]
+
+        result = await _collect(
+            stream_with_source_filtering(
+                _fake_stream(lines),
+                self.SOURCES,
+                "test-model",
+                async_terminal_extra_fields=terminal_fields,
+            )
+        )
+
+        assert calls == []
+        assert "citation_support" not in _parse_finish_extra(result)
 
     @pytest.mark.asyncio
     async def test_preamble_only_close_still_flags_truncated(self):

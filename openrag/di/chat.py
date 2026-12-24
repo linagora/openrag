@@ -12,6 +12,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from services.capabilities.citation_support import CitationSupportVerifier
 from services.capabilities.contextualize import QueryContextualizer
 from services.capabilities.retrieve import SourceRetriever
 from services.capabilities.scope import ScopeResolver
@@ -83,7 +84,12 @@ def create_chat_service(
         retriever=retriever,
         prompt_settings=prompt_settings,
         classic=ClassicWorkflow(build_classic_graph(steps)),
-        answer_service=AnswerService(detect_language=detect_language),
+        answer_service=AnswerService(
+            detect_language=detect_language,
+            citation_support_verifier=CitationSupportVerifier(
+                semaphore=get_llm_semaphore,
+            ),
+        ),
     )
 
 
