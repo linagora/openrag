@@ -43,6 +43,7 @@ def _chart(tmp_path: Path) -> Path:
 
 def _render(tmp_path: Path, values: dict | None = None) -> subprocess.CompletedProcess[str]:
     args = [HELM, "template", "test", str(_chart(tmp_path)), "--show-only", "templates/configmap-env.yaml"]
+    args += ["--set", "env.secrets.INDEXING_SECRETS_KEY=unit-test-fernet-key"]
     if values is not None:
         values_file = tmp_path / "override.yaml"
         values_file.write_text(yaml.safe_dump(values), encoding="utf-8")

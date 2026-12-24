@@ -85,6 +85,8 @@ def test_rendered_statefulset_runs_the_pinned_image(tmp_path: Path) -> None:
             "minioCredentials.accessKey=unit-test-minio",
             "--set",
             "minioCredentials.secretKey=unit-test-minio-secret-0123",
+            "--set",
+            "env.secrets.INDEXING_SECRETS_KEY=unit-test-fernet-key",
         ],
         check=False,
         capture_output=True,

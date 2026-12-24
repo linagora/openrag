@@ -381,16 +381,16 @@ uploadStore:
     mountDataVolume: true
 
 # === What runs the indexing ===
-# ray: the Ray actors, in the openrag pod or a RayCluster (the ray section).
 # queue: jobs in Postgres, run by the worker Deployments below, without Ray.
 # The chart then renders no RayCluster and no RAY_* variable, and refuses the
-# settings that belong to Ray. The app doesn't accept queue yet: its API stops
-# at startup with INDEXING_BACKEND_UNAVAILABLE (#1602).
-# With queue, env.secrets.INDEXING_SECRETS_KEY is required, and the openrag pod
-# parses nothing, so it needs no GPU: see kubernetes.md, "Indexing without Ray".
-# Changing the backend restarts everything: see env_vars.md, INDEXING_BACKEND.
+# settings that belong to Ray. env.secrets.INDEXING_SECRETS_KEY is required, and
+# the openrag pod parses nothing, so it needs no GPU: see kubernetes.md,
+# "Indexing without Ray".
+# ray: the Ray actors, in the openrag pod or a RayCluster (the ray section).
+# Changing the backend of a running release stops every pod first, once no task
+# is active: see upgrading.md, "indexing without Ray".
 indexing:
-  backend: ray
+  backend: queue
   # Checked at render: every pool at full scale, one rollout pod per Deployment
   # included, must fit the server. The chart can't read an external server's
   # limit, nor a change to the bundled one's.
@@ -1493,7 +1493,7 @@ env:
     AUTH_TOKEN: "" # API KEY for OpenRAG
     METRICS_TOKEN: "" # Bearer for Prometheus on GET /metrics; empty = 403 unless METRICS_ALLOW_UNAUTHENTICATED
     HF_TOKEN: "" # HuggingFace token
-    # Required with indexing.backend queue: comma-separated Fernet keys, the current
+    # Required, unless indexing.backend is ray: comma-separated Fernet keys, the current
     # one first. Generate one with: openssl rand -base64 32 | tr '+/' '-_'
     # INDEXING_SECRETS_KEY: ""
     RERANKER_API_KEY: "EMPTY"  # Set when using an external reranker that requires authentication

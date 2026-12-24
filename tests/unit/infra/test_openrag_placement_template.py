@@ -13,6 +13,8 @@ import yaml
 ROOT = Path(__file__).resolve().parents[3]
 CHART_DIR = ROOT / "infra" / "charts" / "openrag-stack"
 HELM = os.environ.get("HELM_BIN") or shutil.which("helm")
+#: The embedded Ray; the queue's placement is in test_helm_indexing_workers.py.
+RAY = ("--set", "indexing.backend=ray")
 requires_helm = pytest.mark.skipif(HELM is None, reason="Helm is not installed")
 
 
@@ -30,7 +32,7 @@ def _isolated_chart(tmp_path: Path) -> Path:
 
 def _pod_spec(tmp_path: Path, values: dict | None = None, *args: str) -> dict:
     assert HELM is not None
-    command = [HELM, "template", "test", str(_isolated_chart(tmp_path)), "--show-only", "templates/openrag.yaml"]
+    command = [HELM, "template", "test", str(_isolated_chart(tmp_path)), "--show-only", "templates/openrag.yaml", *RAY]
     if values is not None:
         values_file = tmp_path / "values.yaml"
         values_file.write_text(yaml.safe_dump(values), encoding="utf-8")
@@ -149,7 +151,7 @@ def test_extra_env_cannot_move_the_embedded_ray_metrics_port(tmp_path: Path) -> 
         encoding="utf-8",
     )
     result = subprocess.run(
-        [HELM, "template", "test", str(_isolated_chart(tmp_path)), "--show-only", "templates/openrag.yaml"]
+        [HELM, "template", "test", str(_isolated_chart(tmp_path)), "--show-only", "templates/openrag.yaml", *RAY]
         + ["-f", str(values_file)],
         check=False,
         capture_output=True,
@@ -167,7 +169,7 @@ def test_extra_env_refuses_what_the_chart_reads_from_env_config(tmp_path: Path, 
     values_file = tmp_path / "values.yaml"
     values_file.write_text(yaml.safe_dump({"openrag": {"extraEnv": [{"name": name, "value": "x"}]}}), encoding="utf-8")
     result = subprocess.run(
-        [HELM, "template", "test", str(_isolated_chart(tmp_path)), "--show-only", "templates/openrag.yaml"]
+        [HELM, "template", "test", str(_isolated_chart(tmp_path)), "--show-only", "templates/openrag.yaml", *RAY]
         + ["-f", str(values_file)],
         check=False,
         capture_output=True,
@@ -194,7 +196,7 @@ def test_extra_env_refuses_auto_create_db(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     result = subprocess.run(
-        [HELM, "template", "test", str(_isolated_chart(tmp_path)), "--show-only", "templates/openrag.yaml"]
+        [HELM, "template", "test", str(_isolated_chart(tmp_path)), "--show-only", "templates/openrag.yaml", *RAY]
         + ["-f", str(values_file)],
         check=False,
         capture_output=True,

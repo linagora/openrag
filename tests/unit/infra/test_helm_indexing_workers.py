@@ -38,7 +38,9 @@ BASE = {
     "minioCredentials": {"accessKey": "generated", "secretKey": "another-long-generated-one"},
     "env": {"secrets": {"AUTH_TOKEN": "a-generated-token"}},
 }
-QUEUE = {"indexing": {"backend": "queue"}, "env": {"secrets": {"INDEXING_SECRETS_KEY": FERNET_KEY}}}
+#: The queue is the default: its key is all an install has to give.
+QUEUE = {"env": {"secrets": {"INDEXING_SECRETS_KEY": FERNET_KEY}}}
+RAY = {"indexing": {"backend": "ray"}}
 S3 = {"uploadStore": {"type": "s3", "s3": {"bucket": "uploads"}}}
 WORKER = "openrag-indexing-worker-cpu"
 
@@ -118,13 +120,34 @@ def _volumes(pod: dict) -> set[str]:
 # --- what each backend renders -----------------------------------------------------
 
 
-def test_ray_is_the_default_and_renders_no_worker(tmp_path):
-    documents = _render(tmp_path)
+def test_the_queue_is_the_default_and_needs_its_key(tmp_path):
+    assert ("Deployment", WORKER) in _render(tmp_path, QUEUE)
+    # `helm upgrade --reuse-values` from a chart without the setting.
+    assert ("Deployment", WORKER) in _render(tmp_path, QUEUE, {"indexing": {"backend": None}})
+
+    # What stops an upgrade that didn't choose: its message names both ways on.
+    error = _refused(tmp_path)
+    assert "env.secrets.INDEXING_SECRETS_KEY must be set" in error
+    assert "set indexing.backend to ray" in error
+
+
+def test_the_production_overlay_stays_on_ray():
+    """It runs a RayCluster and Ray Serve, which the queue refuses."""
+    overlay = yaml.safe_load((CHART_DIR / "values-linagora.yaml").read_text(encoding="utf-8"))
+
+    assert overlay["ray"]["enabled"] is True
+    assert overlay["indexing"]["backend"] == "ray"
+
+
+def test_ray_renders_no_worker_and_tells_the_app(tmp_path):
+    documents = _render(tmp_path, RAY)
 
     assert ("Deployment", WORKER) not in documents
     assert not any(kind == "PodDisruptionBudget" for kind, _ in documents)
     data = documents["ConfigMap", "openrag-env"]["data"]
-    assert "INDEXING_BACKEND" not in data
+    # The app's own default is the queue, which nothing here would serve.
+    assert data["INDEXING_BACKEND"] == "ray"
+    assert _render(tmp_path, RAY, _config(INDEXING_BACKEND=""))["ConfigMap", "openrag-env"]["data"] == data
     assert "FILE_FENCES" not in data
     assert "RAY_DASHBOARD_PORT" in data
     assert "initContainers" not in _pod(documents, "openrag-openrag")
@@ -168,8 +191,6 @@ def test_the_queue_settings_are_what_the_app_accepts(tmp_path, monkeypatch):
     }
     for name, value in rendered.items():
         monkeypatch.setenv(name, value)
-    # raising=False: the flag goes away once the app accepts the queue (#1602).
-    monkeypatch.setattr(indexing_backend, "QUEUE_DISPATCHER_AVAILABLE", True, raising=False)
 
     settings = load_config()
     indexing_backend.check_indexing_backend(settings)
@@ -223,7 +244,7 @@ def test_the_notes_warn_about_a_pod_monitor_without_labels(tmp_path):
 
 
 def test_a_worker_monitor_without_the_queue_is_refused(tmp_path):
-    assert "requires indexing.backend queue" in _refused(tmp_path, _worker_monitor(enabled=True))
+    assert "requires indexing.backend queue" in _refused(tmp_path, RAY, _worker_monitor(enabled=True))
 
 
 @pytest.mark.parametrize("grace", [0, 25, 120, 600])
@@ -310,7 +331,7 @@ def test_vault_restarts_the_workers_with_the_api(tmp_path):
         return [target["name"] for target in spec["rolloutRestartTargets"]]
 
     assert WORKER in targets(QUEUE, vault)
-    assert WORKER not in targets(vault)
+    assert WORKER not in targets(RAY, vault)
 
 
 # --- the shared volumes ------------------------------------------------------------
@@ -394,7 +415,7 @@ def test_pods_that_share_a_one_node_volume_run_on_one_node(tmp_path):
         assert "affinity" not in _pod(documents, "openrag-openrag")
         assert "affinity" not in _pod(documents, WORKER)
     # With Ray, no worker pod shares them.
-    assert "affinity" not in _pod(_render(tmp_path, one_node), "openrag-openrag")
+    assert "affinity" not in _pod(_render(tmp_path, RAY, one_node), "openrag-openrag")
 
     required = {"podAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [{"topologyKey": "zone"}]}}
     error = _refused(tmp_path, QUEUE, one_node, {"openrag": {"affinity": required}})
@@ -432,7 +453,7 @@ def test_the_notes_warn_when_there_are_more_pods_than_permits(tmp_path):
     notes = _notes(tmp_path, QUEUE, _cpu(replicas=3), _config(LLM_INDEXING_CONCURRENCY="3"))
     assert "LLM_INDEXING_CONCURRENCY is 3 for 4 worker pods" in notes
     assert "VLM_SEMAPHORE is" not in notes
-    assert "Indexing\n--------" not in _notes(tmp_path)
+    assert "Indexing\n--------" not in _notes(tmp_path, RAY)
 
     # The API captions images too (extractText), and divides its own count.
     notes = _notes(tmp_path, QUEUE, {"openrag": {"replicas": 2}}, _config(VLM_SEMAPHORE="2"))
@@ -502,10 +523,6 @@ def test_the_postgres_connections_must_fit_the_server(tmp_path):
             _cpu(extraEnv=[{"name": "INDEXING_SECRETS_KEY", "value": "k"}]),
             "indexing.workers.cpu.extraEnv sets INDEXING_SECRETS_KEY",
         ),
-        # The app skips a blank value for its own default, which is Ray's.
-        ({"env": {"secrets": {"INDEXING_BACKEND": ""}}}, "env.secrets.INDEXING_BACKEND is blank"),
-        ({"env": {"secrets": {"FILE_FENCES": " "}}}, "env.secrets.FILE_FENCES is blank"),
-        (_config(AUDIOLOADER=""), "env.config.AUDIOLOADER is blank"),
         (_cpu(replicas=0), "indexing.workers.cpu.replicas is 0"),
         (_cpu(concurrency=0), "indexing.workers.cpu.concurrency is 0"),
         (_cpu(concurrency=8), "indexing.workers.cpu.postgresPoolMaxSize is 8 for 8 jobs"),
@@ -524,12 +541,24 @@ def test_ray_serve_is_refused_with_the_queue(tmp_path):
 
 def test_a_backend_set_only_in_the_env_is_refused(tmp_path):
     """The API would run on the queue with no worker deployed."""
-    assert "set indexing.backend" in _refused(tmp_path, _config(INDEXING_BACKEND="queue"))
+    assert "set indexing.backend" in _refused(tmp_path, RAY, _config(INDEXING_BACKEND="queue"))
     assert 'indexing.backend is "kafka"' in _refused(tmp_path, {"indexing": {"backend": "kafka"}})
 
 
+@pytest.mark.parametrize(
+    ("values", "source"),
+    [
+        ({"env": {"secrets": {"INDEXING_BACKEND": " "}}}, "env.secrets"),
+        ({"openrag": {"extraEnv": [{"name": "INDEXING_BACKEND", "value": ""}]}}, "openrag.extraEnv"),
+    ],
+)
+def test_a_blank_backend_over_the_charts_is_refused_with_ray(tmp_path, values, source):
+    """The app skips it for its own default, the queue, with no worker deployed."""
+    assert f"{source}.INDEXING_BACKEND is blank" in _refused(tmp_path, RAY, values)
+
+
 def test_an_existing_secret_is_trusted_to_hold_the_key(tmp_path):
-    documents = _render(tmp_path, {"indexing": {"backend": "queue"}, "env": {"existingSecret": "platform-env"}})
+    documents = _render(tmp_path, {"env": {"existingSecret": "platform-env"}})
     [_, secret] = _pod(documents, WORKER)["containers"][0]["envFrom"]
     assert secret == {"secretRef": {"name": "platform-env"}}
     # It could also hold Ray's settings, which the chart can't see: env wins over envFrom.
@@ -545,4 +574,4 @@ def test_only_the_init_container_syncs_the_shared_venv(tmp_path):
         pod = _pod(documents, name)
         assert _env(pod)["UV_NO_SYNC"] == "1"
         assert "UV_NO_SYNC" not in str(pod["initContainers"])
-    assert "UV_NO_SYNC" not in _env(_pod(_render(tmp_path), "openrag-openrag"))
+    assert "UV_NO_SYNC" not in _env(_pod(_render(tmp_path, RAY), "openrag-openrag"))

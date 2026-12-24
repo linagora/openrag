@@ -44,6 +44,10 @@ ray:
       limits:
         nvidia.com/gpu: 1
 
+# The queue, the default, runs without Ray.
+indexing:
+  backend: ray
+
 env:
   config:
     ENABLE_RAY_SERVE: "true"

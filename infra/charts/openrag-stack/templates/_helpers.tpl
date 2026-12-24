@@ -545,7 +545,7 @@ Whether indexing runs on the Postgres queue (indexing.backend queue) instead of
 Ray: "true" or "false".
 */}}
 {{- define "openrag-stack.queueBackend" -}}
-{{- $backend := toString (dig "backend" "ray" (.Values.indexing | default dict)) -}}
+{{- $backend := toString (dig "backend" "queue" (.Values.indexing | default dict)) -}}
 {{- if not (has $backend (list "ray" "queue")) -}}
 {{- fail (printf "indexing.backend is %q; set it to ray or queue." $backend) -}}
 {{- end -}}
@@ -738,6 +738,10 @@ Refuse indexing settings the pods would not run with.
   env.secrets (when the chart renders that Secret) or openrag.extraEnv. The
   chart picks what it deploys from indexing.backend, so the two must agree.
 
+With indexing.backend ray:
+- INDEXING_BACKEND blank in env.secrets or openrag.extraEnv, which the pods read
+  over the chart's value: the app skips a blank for its own default, queue.
+
 With indexing.backend queue:
 - anything of Ray's: a RayCluster, Ray Serve, a RAY_ADDRESS, an external
   cluster, the Ray dashboard's Ingress, the Ray PodMonitor. The API refuses the
@@ -746,8 +750,6 @@ With indexing.backend queue:
   API and the workers refuse at startup.
 - no INDEXING_SECRETS_KEY, without which a worker does not start. Checked only
   when the chart renders the Secret.
-- INDEXING_BACKEND, FILE_FENCES or AUDIOLOADER set to a blank value, which the
-  app skips for its own default, Ray's.
 - the settings the chart computes per pod, or renders for all of them, set in
   an extraEnv list or, for CONCURRENCY_LIMITER_PODS, in the shared env.
 - the API's POSTGRES_POOL_MAX_SIZE from a valueFrom, which can't be counted.
@@ -764,10 +766,21 @@ With indexing.backend queue:
 {{- if ne $set $backend -}}
 {{- fail (printf "INDEXING_BACKEND is %q in env.config, env.secrets or openrag.extraEnv, but indexing.backend is %q, which decides what the chart deploys. Remove INDEXING_BACKEND and set indexing.backend." $set $backend) -}}
 {{- end -}}
-{{- if eq $backend "queue" -}}
 {{- $config := .Values.env.config | default dict -}}
 {{- $chartSecret := and (not .Values.env.existingSecret) (eq (.Values.env.secretsProvider.type | default "values") "values") -}}
 {{- $secrets := ternary (.Values.env.secrets | default dict) (dict) $chartSecret -}}
+{{- if eq $backend "ray" -}}
+{{- $sources := dict "env.secrets" $secrets -}}
+{{- range $entry := .Values.openrag.extraEnv | default list -}}
+{{- if and (eq (toString $entry.name) "INDEXING_BACKEND") (hasKey $entry "value") -}}{{- $_ := set $sources "openrag.extraEnv" (dict "INDEXING_BACKEND" $entry.value) -}}{{- end -}}
+{{- end -}}
+{{- range $source, $values := $sources -}}
+{{- if and (hasKey $values "INDEXING_BACKEND") (not (trim (tpl (toString (get $values "INDEXING_BACKEND")) $))) -}}
+{{- fail (printf "%s.INDEXING_BACKEND is blank with indexing.backend ray: it hides the chart's value, and the app skips a blank one for its own default, queue. Remove it." $source) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if eq $backend "queue" -}}
 {{- range $setting, $on := dict
   "ray.enabled" .Values.ray.enabled
   "ray.externalCluster" .Values.ray.externalCluster
@@ -779,13 +792,6 @@ With indexing.backend queue:
 {{- fail (printf "%s is set with indexing.backend queue, which runs without Ray. Unset it, or set indexing.backend to ray." $setting) -}}
 {{- end -}}
 {{- end -}}
-{{- range $source, $values := dict "env.config" $config "env.secrets" $secrets -}}
-{{- range $key := list "INDEXING_BACKEND" "FILE_FENCES" "AUDIOLOADER" -}}
-{{- if and (hasKey $values $key) (not (trim (tpl (toString (get $values $key)) $))) -}}
-{{- fail (printf "%s.%s is blank with indexing.backend queue: the app skips a blank value for its own default, which is Ray's. Remove it; the chart sets the queue's." $source $key) -}}
-{{- end -}}
-{{- end -}}
-{{- end -}}
 {{- $fences := include "openrag-stack.apiSetting" (dict "root" . "key" "FILE_FENCES" "default" "postgres") -}}
 {{- if ne $fences "postgres" -}}
 {{- fail (printf "FILE_FENCES is %q with indexing.backend queue: a queue job holds its file's fence in Postgres. Remove it from env.config or env.secrets; the chart sets postgres." $fences) -}}
@@ -794,7 +800,7 @@ With indexing.backend queue:
 {{- fail "AUDIOLOADER is LocalWhisperLoader with indexing.backend queue: it transcribes on Ray. Remove it from env.config or env.secrets; the chart sets OpenAIAudioLoader, which uses the speech-to-text endpoint." -}}
 {{- end -}}
 {{- if and $chartSecret (not (trim (tpl (toString (dig "INDEXING_SECRETS_KEY" "" $secrets)) .))) -}}
-{{- fail "env.secrets.INDEXING_SECRETS_KEY must be set with indexing.backend queue: it encrypts the callback tokens stored with the jobs, and a worker does not start without it. Generate one with: openssl rand -base64 32 | tr '+/' '-_'" -}}
+{{- fail "env.secrets.INDEXING_SECRETS_KEY must be set with indexing.backend queue: it encrypts the callback tokens stored with the jobs, and neither the API nor a worker starts without it. Generate one with: openssl rand -base64 32 | tr '+/' '-_'. To keep indexing on Ray, set indexing.backend to ray." -}}
 {{- end -}}
 {{- range $source, $keys := dict "env.config" (keys $config) "env.secrets" (keys $secrets) -}}
 {{- if has "CONCURRENCY_LIMITER_PODS" $keys -}}

@@ -22,6 +22,8 @@ _REQUIRED = (
     "env.secrets.AUTH_TOKEN=or-render-check-0123456789",
     "--set",
     "env.secrets.POSTGRES_PASSWORD=render-check-pg-0123",
+    "--set",
+    "env.secrets.INDEXING_SECRETS_KEY=unit-test-fernet-key",
     # Skips the MinIO Secret and its checks: these tests count the Secrets the
     # Job's copies sit beside.
     "--set",

@@ -45,9 +45,11 @@ REQUIRED_SECRETS = [
     "minioCredentials.accessKey=unit-test-minio",
     "--set",
     "minioCredentials.secretKey=unit-test-minio-secret-0123",
+    "--set",
+    "env.secrets.INDEXING_SECRETS_KEY=unit-test-fernet-key",
 ]
 METRICS_TOKEN = ["--set", "env.secrets.METRICS_TOKEN=unit-test-metrics-token"]
-RAY_SERVE = ["--set", "ray.enabled=true", "--set-string", "env.config.ENABLE_RAY_SERVE=true"]
+RAY_SERVE = ["--set", "indexing.backend=ray", "--set", "ray.enabled=true", "--set-string", "env.config.ENABLE_RAY_SERVE=true"]
 
 
 def _values() -> dict:
