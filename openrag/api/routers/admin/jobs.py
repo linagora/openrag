@@ -44,8 +44,8 @@ default `LocalWhisperLoader`, even on the Ray backend) until `remaining` reaches
 it with SIGTERM, wait for it to exit, then call this route again: a job the worker had not finished is given back
 and counted again (after its 90 s lease, if the worker was killed). The worker ends the
 job `COMPLETED`. For a new file it first tries to add it to the workspaces the upload
-named; check them, since the job completes even if that fails. It does not write the
-topic tags or remove what a replaced version left (its chunks and original). Deleting
+named; check them, since the job completes even if that fails. It does not
+remove what a replaced version left (its chunks and original). Deleting
 the file also ends the job, as `CANCELLED`, and removes the file.
 
 The uploads of the failed jobs are deleted by an API that runs with
