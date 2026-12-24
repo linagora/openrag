@@ -594,12 +594,15 @@ def test_only_the_init_container_syncs_the_shared_venv(tmp_path):
 
 
 @contextlib.contextmanager
-def _cluster(tmp_path: Path, *, config: dict | None, replicas: dict[str, int]):
+def _cluster(tmp_path: Path, *, config: dict | None, pods: list[dict]):
     """The few answers of a Kubernetes API that ``lookup`` needs, and the kubeconfig that reaches it."""
 
     def resources(version: str, name: str, kind: str) -> dict:
         resource = {"name": name, "kind": kind, "namespaced": True, "verbs": ["get"]}
         return {"kind": "APIResourceList", "apiVersion": "v1", "groupVersion": version, "resources": [resource]}
+
+    core = resources("v1", "configmaps", "ConfigMap")
+    core["resources"] += resources("v1", "pods", "Pod")["resources"]
 
     def group(name: str) -> dict:
         version = {"groupVersion": f"{name}/v1", "version": "v1"}
@@ -611,10 +614,10 @@ def _cluster(tmp_path: Path, *, config: dict | None, replicas: dict[str, int]):
         "/apis": {
             "kind": "APIGroupList",
             "apiVersion": "v1",
-            "groups": [group("apps"), group("networking.k8s.io")],
+            "groups": [group("networking.k8s.io")],
         },
-        "/api/v1": resources("v1", "configmaps", "ConfigMap"),
-        "/apis/apps/v1": resources("apps/v1", "deployments", "Deployment"),
+        "/api/v1": core,
+        "/api/v1/namespaces/default/pods": {"apiVersion": "v1", "kind": "PodList", "metadata": {}, "items": pods},
         # Read by the notes.
         "/apis/networking.k8s.io/v1": resources("networking.k8s.io/v1", "networkpolicies", "NetworkPolicy"),
     }
@@ -624,14 +627,6 @@ def _cluster(tmp_path: Path, *, config: dict | None, replicas: dict[str, int]):
             "kind": "ConfigMap",
             "metadata": {"name": "openrag-env"},
             "data": config,
-        }
-    for name, count in replicas.items():
-        answers[f"/apis/apps/v1/namespaces/default/deployments/{name}"] = {
-            "apiVersion": "apps/v1",
-            "kind": "Deployment",
-            "metadata": {"name": name},
-            # Kubernetes leaves the count out at 0.
-            "status": {"replicas": count} if count else {},
         }
 
     class _Api(BaseHTTPRequestHandler):
@@ -671,22 +666,55 @@ def _cluster(tmp_path: Path, *, config: dict | None, replicas: dict[str, int]):
         server.server_close()
 
 
+def _live_pod(component: str, *, release: str = "openrag", phase: str = "Running", stopping: bool = False) -> dict:
+    metadata = {
+        "name": f"{release}-{component}-0",
+        "namespace": "default",
+        "labels": {"app.kubernetes.io/name": component, "app.kubernetes.io/instance": release},
+    }
+    if stopping:
+        metadata["deletionTimestamp"] = "2026-01-01T00:00:00Z"
+    return {"apiVersion": "v1", "kind": "Pod", "metadata": metadata, "status": {"phase": phase}}
+
+
+_UNLABELLED = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "debug"}, "status": {"phase": "Running"}}
+
+
 @pytest.mark.parametrize(
-    ("live", "target", "replicas", "still_running"),
+    ("live", "target", "pods", "still_running"),
     [
         # A chart that had ray only set no INDEXING_BACKEND.
-        ({}, QUEUE, {"openrag-openrag": 1}, "openrag-openrag"),
-        ({"INDEXING_BACKEND": "ray"}, QUEUE, {"openrag-openrag": 1}, "openrag-openrag"),
-        ({"INDEXING_BACKEND": "queue"}, RAY, {"openrag-openrag": 0, WORKER: 2}, WORKER),
-        ({"INDEXING_BACKEND": "ray"}, QUEUE, {"openrag-openrag": 0}, None),
-        ({"INDEXING_BACKEND": "queue"}, QUEUE, {"openrag-openrag": 1, WORKER: 1}, None),
-        (None, QUEUE, {}, None),
+        ({}, QUEUE, [_live_pod("openrag")], "openrag-openrag-0"),
+        ({"INDEXING_BACKEND": "ray"}, QUEUE, [_live_pod("openrag")], "openrag-openrag-0"),
+        ({"INDEXING_BACKEND": "queue"}, RAY, [_live_pod("indexing-worker-cpu")], f"{WORKER}-0"),
+        # Scaled to 0, but still finishing: its Deployment no longer counts it.
+        (
+            {"INDEXING_BACKEND": "queue"},
+            RAY,
+            [_live_pod("indexing-worker-cpu", stopping=True)],
+            f"{WORKER}-0",
+        ),
+        ({"INDEXING_BACKEND": "ray"}, QUEUE, [], None),
+        (
+            {"INDEXING_BACKEND": "ray"},
+            QUEUE,
+            [
+                _UNLABELLED,
+                _live_pod("postgresql"),
+                _live_pod("openrag", release="other"),
+                _live_pod("openrag", phase="Failed"),
+                _live_pod("openrag", phase="Succeeded"),
+            ],
+            None,
+        ),
+        ({"INDEXING_BACKEND": "queue"}, QUEUE, [_live_pod("openrag"), _live_pod("indexing-worker-cpu")], None),
+        (None, QUEUE, [], None),
     ],
-    ids=["old-chart", "to-queue", "to-ray", "stopped", "unchanged", "first-install"],
+    ids=["old-chart", "to-queue", "to-ray", "stopping", "stopped", "other-pods", "unchanged", "first-install"],
 )
-def test_the_backend_of_running_pods_is_not_changed_under_them(tmp_path, live, target, replicas, still_running):
+def test_the_backend_of_running_pods_is_not_changed_under_them(tmp_path, live, target, pods, still_running):
     """A rolling update would run both backends side by side: the queue's sweeper fails the Ray API's tasks."""
-    with _cluster(tmp_path, config=live, replicas=replicas) as args:
+    with _cluster(tmp_path, config=live, pods=pods) as args:
         result = _helm(tmp_path, target, args=args)
 
     if still_running is None:

@@ -556,7 +556,9 @@ Ray: "true" or "false".
 Refuses to change the backend of a release whose pods still run: the API, or the
 worker, on queue would start beside an API on ray and fail its running tasks.
 The live ConfigMap says what the pods run; one without INDEXING_BACKEND comes
-from a chart that had ray only. helm template, --dry-run=client and Argo CD look
+from a chart that had ray only. The pods are listed, not read from the
+Deployments' status, which drops a pod as soon as it is told to stop: a worker
+can go on for minutes after that. Only a change of backend lists them. helm template, --dry-run=client and Argo CD look
 nothing up, so there the steps in upgrading.md are all there is.
 */}}
 {{- define "openrag-stack.validateBackendSwitch" -}}
@@ -566,17 +568,19 @@ nothing up, so there the steps in upgrading.md are all there is.
 {{- $from := dig "data" "INDEXING_BACKEND" "ray" $live -}}
 {{- $to := ternary "queue" "ray" (eq (include "openrag-stack.queueBackend" .) "true") -}}
 {{- if ne $from $to -}}
-{{- $names := list (printf "%s-openrag" $fullname) -}}
+{{- $components := list "openrag" -}}
 {{- range $lane := include "openrag-stack.workerLanes" . | fromJsonArray -}}
-{{- $names = append $names (printf "%s-indexing-worker-%s" $fullname $lane.lane) -}}
+{{- $components = append $components (printf "indexing-worker-%s" $lane.lane) -}}
 {{- end -}}
 {{- $running := list -}}
-{{- range $name := $names -}}
-{{- $deployment := lookup "apps/v1" "Deployment" $.Release.Namespace $name -}}
-{{- if and $deployment (gt (int (dig "status" "replicas" 0 $deployment)) 0) -}}{{- $running = append $running $name -}}{{- end -}}
+{{- range $pod := (lookup "v1" "Pod" .Release.Namespace "").items | default list -}}
+{{- $labels := $pod.metadata.labels | default dict -}}
+{{- if and (eq (get $labels "app.kubernetes.io/instance") $fullname) (has (get $labels "app.kubernetes.io/name") $components) (not (has (dig "status" "phase" "" $pod) (list "Succeeded" "Failed"))) -}}
+{{- $running = append $running $pod.metadata.name -}}
+{{- end -}}
 {{- end -}}
 {{- if $running -}}
-{{- fail (printf "This upgrade moves the release from indexing.backend %s to %s while its pods run (%s). The two must not run side by side: wait until no indexing task is active, scale these Deployments to 0, wait for their pods to be gone, then run the upgrade again. To stay on %s, set indexing.backend: %s. See \"indexing without Ray\" in docs/documentation/upgrading.md." $from $to (join ", " $running) $from $from) -}}
+{{- fail (printf "This upgrade moves the release from indexing.backend %s to %s while its pods run (%s). The two must not run side by side: wait until no indexing task is active, scale these Deployments to 0, wait for their pods to be gone, then run the upgrade again. To stay on %s, set indexing.backend: %s. See \"indexing without Ray\" in docs/content/docs/documentation/upgrading.md." $from $to (join ", " $running) $from $from) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
