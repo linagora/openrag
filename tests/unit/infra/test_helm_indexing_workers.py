@@ -226,7 +226,7 @@ def test_a_worker_monitor_without_the_queue_is_refused(tmp_path):
     assert "requires indexing.backend queue" in _refused(tmp_path, _worker_monitor(enabled=True))
 
 
-@pytest.mark.parametrize("grace", [0, 25, 120])
+@pytest.mark.parametrize("grace", [0, 25, 120, 600])
 def test_kubernetes_waits_as_long_as_compose_for_a_worker_to_stop(tmp_path, grace):
     """Compose's budget is checked against the worker's own constants (test_compose_indexing_worker)."""
     compose = yaml.safe_load((ROOT / "infra/compose/docker-compose.yaml").read_text(encoding="utf-8"))
@@ -236,7 +236,10 @@ def test_kubernetes_waits_as_long_as_compose_for_a_worker_to_stop(tmp_path, grac
 
     documents = _render(tmp_path, QUEUE, {"indexing": {"workers": {"shutdownGraceSeconds": grace}}})
     assert _pod(documents, WORKER)["terminationGracePeriodSeconds"] >= grace + after_grace
-    assert documents["Deployment", WORKER]["spec"]["minReadySeconds"] > grace
+    spec = documents["Deployment", WORKER]["spec"]
+    assert spec["minReadySeconds"] > grace
+    # Kubernetes refuses a deadline (600 by default) that isn't above minReadySeconds.
+    assert spec["progressDeadlineSeconds"] >= spec["minReadySeconds"] + 600
 
 
 def test_the_worker_runs_as_the_api_does_and_without_a_gpu(tmp_path):
@@ -463,6 +466,9 @@ def test_the_postgres_connections_must_fit_the_server(tmp_path):
     source = {"configMapKeyRef": {"name": "pools", "key": "size"}}
     unread = {"openrag": {"extraEnv": [{"name": "POSTGRES_POOL_MAX_SIZE", "valueFrom": source}]}}
     assert "POSTGRES_POOL_MAX_SIZE from a valueFrom" in _refused(tmp_path, QUEUE, unread)
+    # Kubernetes reads the valueFrom beside an empty value.
+    unread["openrag"]["extraEnv"][0]["value"] = ""
+    assert "POSTGRES_POOL_MAX_SIZE from a valueFrom" in _refused(tmp_path, QUEUE, unread)
 
 
 # --- refused settings --------------------------------------------------------------
@@ -526,3 +532,17 @@ def test_an_existing_secret_is_trusted_to_hold_the_key(tmp_path):
     documents = _render(tmp_path, {"indexing": {"backend": "queue"}, "env": {"existingSecret": "platform-env"}})
     [_, secret] = _pod(documents, WORKER)["containers"][0]["envFrom"]
     assert secret == {"secretRef": {"name": "platform-env"}}
+    # It could also hold Ray's settings, which the chart can't see: env wins over envFrom.
+    for name in ("openrag-openrag", WORKER):
+        env = _env(_pod(documents, name))
+        assert (env["INDEXING_BACKEND"], env["FILE_FENCES"]) == ("queue", "postgres")
+
+
+def test_only_the_init_container_syncs_the_shared_venv(tmp_path):
+    """The API's entrypoint runs `uv run`, which would sync again, outside the lock."""
+    documents = _render(tmp_path, QUEUE)
+    for name in ("openrag-openrag", WORKER):
+        pod = _pod(documents, name)
+        assert _env(pod)["UV_NO_SYNC"] == "1"
+        assert "UV_NO_SYNC" not in str(pod["initContainers"])
+    assert "UV_NO_SYNC" not in _env(_pod(_render(tmp_path), "openrag-openrag"))

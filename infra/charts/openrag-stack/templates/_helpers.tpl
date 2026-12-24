@@ -715,6 +715,23 @@ Usage: {{ include "openrag-stack.syncVenvInitContainer" (dict "root" . "workload
 {{- end }}
 
 {{/*
+The env entries every pod of the queue gets. They repeat the ConfigMap's backend
+and fences because a container's own env wins over its envFrom: an env Secret
+the chart can't read (env.existingSecret, an external provider) could otherwise
+send the pods back to Ray. UV_NO_SYNC because the sync-venv init container has
+synced the shared venv: a container restarted on the old image during a rollout
+would sync it back, outside the lock, under the pods already on the new one.
+*/}}
+{{- define "openrag-stack.queueEnv" -}}
+- name: INDEXING_BACKEND
+  value: "queue"
+- name: FILE_FENCES
+  value: "postgres"
+- name: UV_NO_SYNC
+  value: "1"
+{{- end }}
+
+{{/*
 Refuse indexing settings the pods would not run with.
 
 - INDEXING_BACKEND set to something else than indexing.backend, in env.config,
@@ -785,17 +802,17 @@ With indexing.backend queue:
 {{- end -}}
 {{- end -}}
 {{- range $entry := .Values.openrag.extraEnv | default list -}}
-{{- if has (toString $entry.name) (list "INDEXING_BACKEND" "INDEXING_SECRETS_KEY" "FILE_FENCES" "AUDIOLOADER" "CONCURRENCY_LIMITER_PODS") -}}
+{{- if has (toString $entry.name) (list "INDEXING_BACKEND" "INDEXING_SECRETS_KEY" "FILE_FENCES" "AUDIOLOADER" "CONCURRENCY_LIMITER_PODS" "UV_NO_SYNC") -}}
 {{- fail (printf "openrag.extraEnv sets %s, which the API and the queue workers must agree on, or the chart computes. Remove it; what they share goes in env.config or the env Secret." $entry.name) -}}
 {{- end -}}
-{{- if and (eq (toString $entry.name) "POSTGRES_POOL_MAX_SIZE") (not (hasKey $entry "value")) -}}
+{{- if and (eq (toString $entry.name) "POSTGRES_POOL_MAX_SIZE") (or $entry.valueFrom (not (hasKey $entry "value"))) -}}
 {{- fail "openrag.extraEnv sets POSTGRES_POOL_MAX_SIZE from a valueFrom, which the chart can't read, so it can't check that the pods' connections fit indexing.postgres.maxConnections. Give it a literal value." -}}
 {{- end -}}
 {{- end -}}
 {{- $connections := mul (include "openrag-stack.queueApiPods" . | int) (include "openrag-stack.apiSetting" (dict "root" . "key" "POSTGRES_POOL_MAX_SIZE" "default" "20" "extraEnv" .Values.openrag.extraEnv) | int) -}}
 {{- $detail := printf "%d for the API" $connections -}}
 {{- $workers := 0 -}}
-{{- $reserved := list "INDEXING_BACKEND" "INDEXING_SECRETS_KEY" "FILE_FENCES" "AUDIOLOADER" "CONCURRENCY_LIMITER_PODS" "POSTGRES_POOL_MIN_SIZE" "POSTGRES_POOL_MAX_SIZE" "RAY_ADDRESS" "ENABLE_RAY_SERVE" "UPLOAD_STORE" "S3_BUCKET" "S3_ENDPOINT_URL" "S3_REGION" "S3_ADDRESSING_STYLE" "S3_PRESIGN_DOWNLOADS" "S3_PRESIGN_ENDPOINT_URL" "AWS_ACCESS_KEY_ID" "AWS_SECRET_ACCESS_KEY" -}}
+{{- $reserved := list "INDEXING_BACKEND" "INDEXING_SECRETS_KEY" "FILE_FENCES" "AUDIOLOADER" "CONCURRENCY_LIMITER_PODS" "UV_NO_SYNC" "POSTGRES_POOL_MIN_SIZE" "POSTGRES_POOL_MAX_SIZE" "RAY_ADDRESS" "ENABLE_RAY_SERVE" "UPLOAD_STORE" "S3_BUCKET" "S3_ENDPOINT_URL" "S3_REGION" "S3_ADDRESSING_STYLE" "S3_PRESIGN_DOWNLOADS" "S3_PRESIGN_ENDPOINT_URL" "AWS_ACCESS_KEY_ID" "AWS_SECRET_ACCESS_KEY" -}}
 {{- if lt (int .Values.indexing.workers.shutdownGraceSeconds) 0 -}}
 {{- fail (printf "indexing.workers.shutdownGraceSeconds is %v; set 0 or more." .Values.indexing.workers.shutdownGraceSeconds) -}}
 {{- end -}}

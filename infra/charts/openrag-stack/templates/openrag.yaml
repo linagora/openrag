@@ -267,6 +267,7 @@ spec:
           {{- if or $embeddedRay $queue .Values.openrag.extraEnv $uploadStoreCredentials }}
           env:
             {{- if $queue }}
+            {{- include "openrag-stack.queueEnv" . | nindent 12 }}
             - name: CONCURRENCY_LIMITER_PODS
               value: {{ include "openrag-stack.queueApiPods" . | quote }}
             {{- end }}
