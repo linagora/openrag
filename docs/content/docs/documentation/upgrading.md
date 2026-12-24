@@ -821,7 +821,9 @@ What differs on `queue`:
 
 The switch is a full restart, not a rolling one: a process on `queue` next to an API still
 on `ray` fails that API's tasks that take over 5 minutes, even while they run, and nothing
-at startup warns of it.
+at startup warns of it. A standalone MCP server (`openrag/api/mcp/server.py`), if you run
+one, counts too: stop it before the switch, and start it again with the settings of the API,
+`INDEXING_SECRETS_KEY` included. The same goes for the way back.
 
 ### Docker Compose
 
