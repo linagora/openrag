@@ -113,20 +113,14 @@ spec:
             - name: POSTGRES_POOL_MAX_SIZE
               value: {{ $worker.postgresPoolMaxSize | quote }}
             {{- if $lane.slots }}
-            {{- $ownSlots := false }}
-            {{- range $worker.extraEnv }}
-            {{- if eq (toString .name) $lane.slots }}{{- $ownSlots = true }}{{- end }}
-            {{- end }}
-            {{- if not $ownSlots }}
             - name: {{ $lane.slots }}
               value: {{ include "openrag-stack.workerJobs" (dict "root" $ "lane" $lane) | quote }}
-            {{- end }}
             {{- end }}
             {{- with include "openrag-stack.uploadStoreCredentialsEnv" $ | trim }}
             {{- . | nindent 12 }}
             {{- end }}
-            {{- with $worker.extraEnv }}
-            {{- toYaml . | nindent 12 }}
+            {{- with include "openrag-stack.envWithout" (dict "env" $worker.extraEnv "name" ($lane.slots | default "")) }}
+            {{- . | nindent 12 }}
             {{- end }}
           envFrom:
             - configMapRef:

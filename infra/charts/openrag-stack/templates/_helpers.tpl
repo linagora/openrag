@@ -587,8 +587,8 @@ GPU lane with replicas.
 {{/*
 How many jobs one worker pod of a lane runs at once: the cpu lane's concurrency,
 or a GPU lane's engine slots (2 is the app's default). The chart checks the
-slots and sets them on the container, so a Secret it can't read can't raise them
-past what was checked.
+slots and sets them on the container, so neither a Secret it can't read nor a
+blank value can change what was checked.
 
 Usage: {{ include "openrag-stack.workerJobs" (dict "root" . "lane" $lane) }}
 */}}
@@ -633,6 +633,21 @@ Usage: {{ include "openrag-stack.apiSetting" (dict "root" . "key" "POSTGRES_POOL
 {{- if and (eq (toString $entry.name) $key) (hasKey $entry "value") -}}{{- $raw = $entry.value -}}{{- end -}}
 {{- end -}}
 {{- tpl (printf "%v" $raw) .root | trim | default .default -}}
+{{- end }}
+
+{{/*
+An extraEnv list without its entries of one name, as YAML; empty when none is
+left. For a setting the chart reads, checks, then sets itself.
+
+Usage: {{ include "openrag-stack.envWithout" (dict "env" .Values.openrag.extraEnv "name" "POSTGRES_POOL_MAX_SIZE") }}
+*/}}
+{{- define "openrag-stack.envWithout" -}}
+{{- $name := .name -}}
+{{- $kept := list -}}
+{{- range $entry := .env | default list -}}
+{{- if ne (toString $entry.name) $name -}}{{- $kept = append $kept $entry -}}{{- end -}}
+{{- end -}}
+{{- if $kept -}}{{- toYaml $kept -}}{{- end -}}
 {{- end }}
 
 {{/*
@@ -757,8 +772,8 @@ Usage: {{ include "openrag-stack.syncVenvInitContainer" (dict "root" . "workload
 
 {{/*
 The Postgres connections one API pod may open with the queue. The chart counts
-this value and sets it on the container, so a Secret it can't read can't raise
-the pool past what was counted.
+this value and sets it on the container, so neither a Secret it can't read nor a
+blank value can change what was counted.
 */}}
 {{- define "openrag-stack.queueApiPool" -}}
 {{- include "openrag-stack.apiSetting" (dict "root" . "key" "POSTGRES_POOL_MAX_SIZE" "default" "20" "extraEnv" .Values.openrag.extraEnv) -}}
@@ -786,15 +801,18 @@ of NVIDIA's device plugin (nvidia.com/gpu.shared, a MIG profile).
 {{/*
 Refuse a value that is not a whole number: `int` would read "25s" or 2.5 set
 with --set as 0, and the pods would get that. YAML numbers reach the templates
-as floats.
+as floats. With "min", refuse a smaller one too.
 
-Usage: {{ include "openrag-stack.requireInteger" (dict "name" "a.b" "value" .Values.a.b) }}
+Usage: {{ include "openrag-stack.requireInteger" (dict "name" "a.b" "value" .Values.a.b "min" 1) }}
 */}}
 {{- define "openrag-stack.requireInteger" -}}
 {{- $whole := regexMatch "^-?(0|[1-9][0-9]*)$" (toString .value) -}}
 {{- if kindIs "float64" .value -}}{{- $whole = eq (floor .value) .value -}}{{- end -}}
 {{- if not $whole -}}
 {{- fail (printf "%s is %q; set a whole number." .name (toString .value)) -}}
+{{- end -}}
+{{- if and (hasKey . "min") (lt (int .value) (int .min)) -}}
+{{- fail (printf "%s is %v; set %v or more." .name .value .min) -}}
 {{- end -}}
 {{- end }}
 
@@ -835,7 +853,8 @@ With indexing.backend queue:
 - the settings the chart computes per pod, or renders for all of them, set in
   an extraEnv list or, for CONCURRENCY_LIMITER_PODS, in the shared env.
 - the API's POSTGRES_POOL_MAX_SIZE from a valueFrom, which can't be counted.
-- a count or a duration that is not a whole number, which would render as 0.
+- a count or a duration that is not a whole number, which would render as 0, or
+  one too low: a negative pool or reserve would loosen the connection check.
 - a CPU lane without a pod, or PDFLOADER naming the parser of a GPU lane
   without one: the files would wait forever, with no error.
 - a worker concurrency below 1 (a GPU lane's is its engine's slots), and a
@@ -901,21 +920,21 @@ With indexing.backend queue:
 {{- end -}}
 {{- end -}}
 {{- $apiPool := include "openrag-stack.queueApiPool" . -}}
-{{- range $name, $value := dict
-  "POSTGRES_POOL_MAX_SIZE" $apiPool
-  "openrag.replicas" .Values.openrag.replicas
-  "indexing.workers.shutdownGraceSeconds" .Values.indexing.workers.shutdownGraceSeconds
-  "indexing.postgres.maxConnections" .Values.indexing.postgres.maxConnections
-  "indexing.postgres.reservedConnections" .Values.indexing.postgres.reservedConnections -}}
-{{- include "openrag-stack.requireInteger" (dict "name" $name "value" $value) -}}
+{{- range $check := list
+  (dict "name" "POSTGRES_POOL_MAX_SIZE" "value" $apiPool "min" 1)
+  (dict "name" "openrag.replicas" "value" .Values.openrag.replicas "min" 0)
+  (dict "name" "indexing.workers.shutdownGraceSeconds" "value" .Values.indexing.workers.shutdownGraceSeconds "min" 0)
+  (dict "name" "indexing.postgres.maxConnections" "value" .Values.indexing.postgres.maxConnections "min" 1)
+  (dict "name" "indexing.postgres.reservedConnections" "value" .Values.indexing.postgres.reservedConnections "min" 0) -}}
+{{- include "openrag-stack.requireInteger" $check -}}
 {{- end -}}
-{{- $connections := mul (include "openrag-stack.queueApiPods" . | int) (int $apiPool) -}}
+{{- /* Twice the replicas, not queueApiPods: a stopping pod keeps its pool until
+   it exits, and Kubernetes doesn't count it in maxSurge. A rollout can so run
+   every old pod beside every new one. */ -}}
+{{- $connections := mul 2 (int .Values.openrag.replicas) (int $apiPool) -}}
 {{- $detail := printf "%d for the API" $connections -}}
 {{- $workers := 0 -}}
 {{- $reserved := list "INDEXING_BACKEND" "INDEXING_SECRETS_KEY" "FILE_FENCES" "AUDIOLOADER" "PDFLOADER" "CONCURRENCY_LIMITER_PODS" "UV_NO_SYNC" "POSTGRES_POOL_MIN_SIZE" "POSTGRES_POOL_MAX_SIZE" "RAY_ADDRESS" "ENABLE_RAY_SERVE" "UPLOAD_STORE" "S3_BUCKET" "S3_ENDPOINT_URL" "S3_REGION" "S3_ADDRESSING_STYLE" "S3_PRESIGN_DOWNLOADS" "S3_PRESIGN_ENDPOINT_URL" "AWS_ACCESS_KEY_ID" "AWS_SECRET_ACCESS_KEY" -}}
-{{- if lt (int .Values.indexing.workers.shutdownGraceSeconds) 0 -}}
-{{- fail (printf "indexing.workers.shutdownGraceSeconds is %v; set 0 or more." .Values.indexing.workers.shutdownGraceSeconds) -}}
-{{- end -}}
 {{- $pdfLoader := include "openrag-stack.apiSetting" (dict "root" . "key" "PDFLOADER" "default" "PyMuPDFLoader") -}}
 {{- range $lane := include "openrag-stack.queueLanes" . | fromJsonArray -}}
 {{- $replicas := dig $lane.key "replicas" 0 $.Values.indexing.workers -}}

@@ -392,9 +392,10 @@ uploadStore:
 # Changing the backend restarts everything: see env_vars.md, INDEXING_BACKEND.
 indexing:
   backend: ray
-  # Checked at render: every pool at full scale, one rollout pod per Deployment
-  # included, must fit the server. The chart can't read an external server's
-  # limit, nor a change to the bundled one's.
+  # Checked at render: every pool at full scale, a rollout included, must fit the
+  # server. A rollout can run every old API pod beside every new one, and one more
+  # pod per worker lane. The chart can't read an external server's limit, nor a
+  # change to the bundled one's.
   postgres:
     # The server's max_connections; 100 is PostgreSQL's default.
     maxConnections: 100
@@ -406,8 +407,8 @@ indexing:
     shutdownGraceSeconds: 25
     metrics:
       # Prometheus Operator discovery of each worker's GET /metrics (port 9464);
-      # needs the monitoring.coreos.com CRDs. Without Ray the ingestion series
-      # exist there only, so without it their alerts cannot fire.
+      # needs the monitoring.coreos.com CRDs. Without it the ingestion alerts miss
+      # what the workers finish: docs/deployment/runbooks/README.md.
       # monitoring.bundled turns it on, with the bearer.
       podMonitor:
         enabled: false

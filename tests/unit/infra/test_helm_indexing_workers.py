@@ -65,6 +65,10 @@ def _gpu(key: str, **settings) -> dict:
     return {"indexing": {"workers": {key: {"replicas": 1, **settings}}}}
 
 
+def _postgres(**settings) -> dict:
+    return {"indexing": {"postgres": settings}}
+
+
 def _worker_monitor(**settings) -> dict:
     return {"indexing": {"workers": {"metrics": {"podMonitor": settings}}}}
 
@@ -424,6 +428,13 @@ def test_a_gpu_lane_gets_the_slots_the_chart_checked(tmp_path, key, lane, loader
     assert pinned(unread, _gpu(key), _config(**{slots: "3"})) == ["3"]
     assert pinned(QUEUE, _gpu(key), {"env": {"secrets": {slots: "5"}}}) == ["5"]
     assert pinned(QUEUE, _gpu(key, extraEnv=[{"name": slots, "value": "1"}])) == ["1"]
+    # The app stops on a blank number, and Kubernetes doesn't render templates.
+    assert pinned(QUEUE, _gpu(key, extraEnv=[{"name": slots, "value": " "}])) == ["2"]
+    assert pinned(QUEUE, _gpu(key, extraEnv=[{"name": slots, "value": "{{ 3 }}"}])) == ["3"]
+    documents = _render(
+        tmp_path, QUEUE, _gpu(key, extraEnv=[{"name": slots, "value": "1"}, {"name": "A", "value": "b"}])
+    )
+    assert _env(_pod(documents, f"openrag-indexing-worker-{lane}"))["A"] == "b"
     assert slots not in _env(_pod(_render(tmp_path, QUEUE), WORKER))
 
 
@@ -640,7 +651,9 @@ def test_the_notes_warn_when_there_are_more_pods_than_permits(tmp_path):
     assert "Indexing\n--------" not in _notes(tmp_path)
 
     # The API captions images too (extractText), and divides its own count.
-    notes = _notes(tmp_path, QUEUE, {"openrag": {"replicas": 2}}, _config(VLM_SEMAPHORE="2"))
+    notes = _notes(
+        tmp_path, QUEUE, {"openrag": {"replicas": 2}}, _config(VLM_SEMAPHORE="2", POSTGRES_POOL_MAX_SIZE="18")
+    )
     assert "VLM_SEMAPHORE is 2 for 3 API pods" in notes
     assert "VLM_SEMAPHORE is 2 for 2 worker pods" not in notes
 
@@ -677,6 +690,15 @@ def test_the_postgres_connections_must_fit_the_server(tmp_path):
     assert "POSTGRES_POOL_MAX_SIZE from a valueFrom" in _refused(tmp_path, QUEUE, unread)
 
 
+def test_a_rollout_of_the_api_can_hold_every_old_pool_beside_every_new_one(tmp_path):
+    """Kubernetes doesn't count a stopping pod in maxSurge, and it keeps its pool until it exits."""
+    two = {"openrag": {"replicas": 2}}
+    assert "80 for the API, 18 for the cpu lane" in _refused(tmp_path, QUEUE, two)
+    # 4 x 18 + 18 + 10 reserved is the 100 the server accepts.
+    _render(tmp_path, QUEUE, two, _config(POSTGRES_POOL_MAX_SIZE="18"))
+    assert "76 for the API" in _refused(tmp_path, QUEUE, two, _config(POSTGRES_POOL_MAX_SIZE="19"))
+
+
 def test_the_api_gets_the_pool_the_chart_counted(tmp_path):
     def pools(*values: dict) -> list[str]:
         [container] = _pod(_render(tmp_path, *values), "openrag-openrag")["containers"]
@@ -689,6 +711,12 @@ def test_the_api_gets_the_pool_the_chart_counted(tmp_path):
     assert pools(QUEUE, {"env": {"secrets": {"POSTGRES_POOL_MAX_SIZE": "14"}}}) == ["14"]
     own = {"openrag": {"extraEnv": [{"name": "POSTGRES_POOL_MAX_SIZE", "value": "15"}]}}
     assert pools(QUEUE, own) == ["15"]
+    # The app stops on a blank number: the pod gets the default that was counted.
+    blank = [{"name": "POSTGRES_POOL_MAX_SIZE", "value": " "}, {"name": "LOG_LEVEL", "value": "DEBUG"}]
+    assert pools(QUEUE, {"openrag": {"extraEnv": blank}}) == ["20"]
+    documents = _render(tmp_path, QUEUE, {"openrag": {"extraEnv": blank}})
+    assert _env(_pod(documents, "openrag-openrag"))["LOG_LEVEL"] == "DEBUG"
+    assert pools(RAY, own) == ["15"]
     assert pools(RAY) == []
 
 
@@ -749,6 +777,15 @@ def test_the_api_gets_the_pool_the_chart_counted(tmp_path):
         ({"indexing": {"workers": {"shutdownGraceSeconds": 2.5}}}, 'shutdownGraceSeconds is "2.5"; set a whole'),
         (_config(POSTGRES_POOL_MAX_SIZE="many"), 'POSTGRES_POOL_MAX_SIZE is "many"; set a whole number'),
         (_cpu(concurrency="four"), 'indexing.workers.cpu.concurrency is "four"; set a whole number'),
+        (_cpu(replicas="two"), 'indexing.workers.cpu.replicas is "two"; set a whole number'),
+        (_cpu(postgresPoolMaxSize="8x"), 'indexing.workers.cpu.postgresPoolMaxSize is "8x"; set a whole number'),
+        ({"openrag": {"replicas": "two"}}, 'openrag.replicas is "two"; set a whole number'),
+        (_postgres(maxConnections="1k"), 'maxConnections is "1k"; set a whole number'),
+        (_postgres(reservedConnections="ten"), 'reservedConnections is "ten"; set a whole number'),
+        # Each would loosen the connection check.
+        (_postgres(reservedConnections=-50), "reservedConnections is -50; set 0 or more"),
+        (_config(POSTGRES_POOL_MAX_SIZE="-20"), "POSTGRES_POOL_MAX_SIZE is -20; set 1 or more"),
+        ({"openrag": {"replicas": -1}}, "openrag.replicas is -1; set 0 or more"),
     ],
 )
 def test_the_queue_refuses(tmp_path, values, named):
@@ -756,9 +793,21 @@ def test_the_queue_refuses(tmp_path, values, named):
 
 
 @pytest.mark.parametrize("source", ["config", "secrets"])
-def test_ray_serve_is_refused_with_the_queue(tmp_path, source):
-    error = _refused(tmp_path, QUEUE, {"env": {source: {"ENABLE_RAY_SERVE": "true"}}})
+@pytest.mark.parametrize("value", ["true", "True", "1", "yes", "ON"])
+def test_ray_serve_is_refused_with_the_queue(tmp_path, source, value):
+    error = _refused(tmp_path, QUEUE, {"env": {source: {"ENABLE_RAY_SERVE": value}}})
     assert "ENABLE_RAY_SERVE is set with indexing.backend queue" in error
+
+
+def test_the_target_down_runbook_finds_every_lanes_pods(tmp_path):
+    runbook = (ROOT / "docs/deployment/runbooks/OpenRagTargetDown.md").read_text(encoding="utf-8")
+    assert "app.kubernetes.io/name=indexing-worker-<lane>,app.kubernetes.io/instance=openrag" in runbook
+    documents = _render(tmp_path, QUEUE, _gpu("gpuMarker"), _gpu("gpuDocling"))
+    for lane in ("cpu", "gpu-marker", "gpu-docling"):
+        labels = documents["Deployment", f"openrag-indexing-worker-{lane}"]["spec"]["template"]["metadata"]["labels"]
+        assert labels["app.kubernetes.io/name"] == f"indexing-worker-{lane}"
+        assert labels["app.kubernetes.io/instance"] == "openrag"
+        assert lane in runbook
 
 
 def test_rays_settings_stay_out_of_the_queues_secret(tmp_path):

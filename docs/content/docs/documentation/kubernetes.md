@@ -295,8 +295,10 @@ can already render it.
 :::
 
 With `indexing.backend: queue`, uploads become jobs in PostgreSQL, and worker
-pods of their own index them. The chart renders no RayCluster and no `RAY_*`
-variable, and refuses the settings that belong to Ray. `ray` stays the default.
+pods of their own index them. The chart renders no RayCluster and sets no `RAY_*`
+variable, and refuses the settings that belong to Ray. In an `extraEnv` list, it
+refuses only `RAY_ADDRESS` and `ENABLE_RAY_SERVE`: the pods get any other `RAY_*`
+variable you put there. `ray` stays the default.
 
 ```yaml
 indexing:
@@ -343,9 +345,13 @@ other `nvidia.com/` resource, out of `openrag.resources`, even if you set it the
 - **PostgreSQL connections.** The chart adds up every pool at full scale and
   refuses to render when the total exceeds `indexing.postgres.maxConnections`
   (100, PostgreSQL's default). If your server accepts another number, set it
-  there. During a rollout, stopped workers that are still finishing their jobs
-  can briefly add to that total. The API gets the pool the chart counted:
-  `POSTGRES_POOL_MAX_SIZE` in `env.config`, or 20.
+  there. The API counts for twice its replicas, because in a rollout the old pods
+  can still hold their connections while the new ones start: with the other
+  defaults, two replicas need a pool of 18 or less. During a rollout, stopped
+  workers that are still finishing their jobs can briefly add to the total.
+  The API gets the pool the chart counted: `POSTGRES_POOL_MAX_SIZE` from
+  `openrag.extraEnv`, else from `env.secrets` when the chart renders that Secret,
+  else from `env.config`, or 20.
 - **Settings in a Secret the chart doesn't render** (`env.existingSecret` or an
   external provider). The chart can't read them. It ignores a `POSTGRES_POOL_MAX_SIZE`,
   `MARKER_MAX_PROCESSES` or `DOCLING_MAX_TASKS_PER_WORKER` there, and sets the value it
@@ -358,7 +364,8 @@ other `nvidia.com/` resource, out of `openrag.resources`, even if you set it the
 - **Metrics.** The ingestion metrics are on each worker's own `/metrics`, port 9464,
   behind `METRICS_TOKEN`. Set `indexing.workers.metrics.podMonitor.enabled` (and
   `bearerTokenFromSecret`) to have the Prometheus Operator scrape them;
-  `monitoring.bundled` does it for you. Without it the ingestion alerts cannot fire.
+  `monitoring.bundled` does it for you. Without it `OpenRagIngestStalled` can't fire,
+  and `OpenRagIngestFailureRate` misses what the workers finish.
 
 `openrag.extraEnv`, `openrag.extraVolumes` and `openrag.extraVolumeMounts` apply to
 the API only: repeat what the workers need, such as a CA bundle, under

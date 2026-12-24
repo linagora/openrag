@@ -67,11 +67,14 @@ kubectl -n <ns> get pods -l ray.io/cluster=openrag-raycluster
 # The embedded Ray (job <ns>/openrag-openrag-ray) runs inside the API pods above; its
 # port is ray-metrics (8090). Does the API attach to another cluster instead?
 kubectl -n <ns> exec deploy/openrag-openrag -- printenv RAY_ADDRESS
+# A queue worker (job <ns>/openrag-indexing-worker-<lane>); <lane> is cpu, gpu-marker or
+# gpu-docling. It serves /metrics on port 9464.
+kubectl -n <ns> get pods -l app.kubernetes.io/name=indexing-worker-<lane>,app.kubernetes.io/instance=openrag
 kubectl -n <ns> logs <pod> --tail=100
 ```
 
 On Compose, `docker compose ps openrag` — the `openrag-ray` job scrapes the same container on
-port 8091.
+port 8091. For the `openrag-indexing-worker` job, `docker compose ps indexing-worker-cpu`.
 
 ## Likely causes, most common first
 

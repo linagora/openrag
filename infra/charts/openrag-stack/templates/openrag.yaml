@@ -130,8 +130,8 @@ spec:
       maxSurge: 0
       maxUnavailable: 1
   {{- else if $queue }}
-  # One pod more at a time, which CONCURRENCY_LIMITER_PODS and the Postgres
-  # connection check count.
+  # One pod more at a time, which CONCURRENCY_LIMITER_PODS counts. The Postgres
+  # connection check also counts the old pods that are still stopping.
   strategy:
     type: RollingUpdate
     rollingUpdate:
@@ -270,14 +270,8 @@ spec:
             {{- include "openrag-stack.queueEnv" . | nindent 12 }}
             - name: CONCURRENCY_LIMITER_PODS
               value: {{ include "openrag-stack.queueApiPods" . | quote }}
-            {{- $ownPool := false }}
-            {{- range .Values.openrag.extraEnv }}
-            {{- if eq (toString .name) "POSTGRES_POOL_MAX_SIZE" }}{{- $ownPool = true }}{{- end }}
-            {{- end }}
-            {{- if not $ownPool }}
             - name: POSTGRES_POOL_MAX_SIZE
               value: {{ include "openrag-stack.queueApiPool" . | quote }}
-            {{- end }}
             {{- end }}
             {{- if $embeddedRay }}
             - name: RAY_METRICS_EXPORT_PORT
@@ -286,8 +280,14 @@ spec:
             {{- with $uploadStoreCredentials }}
             {{- . | nindent 12 }}
             {{- end }}
+            {{- if $queue }}
+            {{- with include "openrag-stack.envWithout" (dict "env" .Values.openrag.extraEnv "name" "POSTGRES_POOL_MAX_SIZE") }}
+            {{- . | nindent 12 }}
+            {{- end }}
+            {{- else }}
             {{- with .Values.openrag.extraEnv }}
             {{- toYaml . | nindent 12 }}
+            {{- end }}
             {{- end }}
           {{- end }}
           envFrom:
