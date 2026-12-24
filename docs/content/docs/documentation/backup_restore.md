@@ -30,7 +30,16 @@ files too. After a restore, search works, but the original files can't be downlo
 ## Backup one partition
 
 :::caution
-It's better to stop `openrag-cpu` (or `openrag`) service before starting backup.
+Stop everything that writes before the backup, or it can pair a file's old catalog row with
+its new chunks:
+
+- On Compose, stop the API and the queue worker, which runs on its own since UNRELEASED:
+  `docker compose stop openrag indexing-worker-cpu`, or
+  `docker compose --profile cpu stop openrag-cpu indexing-worker-cpu`. The command returns once
+  they have stopped, which can take a few minutes if files are being indexed. Start them again
+  after the backup.
+- On Kubernetes, scale the API and the indexing worker Deployments to 0, and wait for their
+  pods to be gone.
 :::
 
 ```bash

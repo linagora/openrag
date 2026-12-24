@@ -762,10 +762,11 @@ keeps its value. With the new default:
   partition was deleted, so a restored partition found them again. Now search works after
   the restore, but `/static` answers `404` and nothing is left to index again from: back up
   `DATA_DIR`, or the bucket, too.
-- **More requests answer `409`.** A replace, a metadata update or a copy of a file
-  that is being indexed is refused; it was accepted, and could mix two versions of
-  the file or lose the update. A client has to retry once the other operation has
-  ended.
+- **More requests answer `409`.** A metadata update or a copy of a file that is being
+  indexed is refused; it was accepted, and could lose the update. With
+  `INDEXING_BACKEND=ray`, a replace of such a file is refused too, since it could mix two
+  versions of the file; with `queue`, it is accepted and the last one wins. A client has to
+  retry once the other operation has ended.
 - **A delete can answer `409`** while the same file is being deleted or updated: at
   once with `INDEXING_BACKEND=queue`, the default, or after waiting up to 60 s with `ray`.
 - **With `INDEXING_BACKEND=ray`, a restart can hold a file for up to 2 minutes.** When Ray
@@ -820,8 +821,8 @@ If you do nothing, the new release stops instead of switching, and names the two
   the API, the MCP server and the worker refuse to start on a database that still holds Ray's
   tasks. Set the variable, to `ray` or `queue`. The API purges finished tasks after 30 days, so a
   deployment that has indexed nothing for that long is not stopped.
-- **On Kubernetes**, `helm upgrade` refuses to change the backend while the pods run. It reads
-  that from the cluster: Argo CD and `helm template | kubectl apply` can't, and with the key
+- **On Kubernetes**, `helm upgrade` refuses to change the backend while the pods run, one that
+  is still stopping included. It lists the namespace's pods for that: Argo CD and `helm template | kubectl apply` can't, and with the key
   already in a Secret you manage, they switch. Set `indexing.backend` before upgrading with them.
 
 What differs on `queue`:
