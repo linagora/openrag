@@ -3093,7 +3093,8 @@ class PgJobRepository(JobRepository):
         # The leases come from the partial index of running queue jobs, few at
         # any time. The other two read the queued jobs once each; only a job
         # that already ran (``attempt > 0``) can be committed or have failed,
-        # so the catalog is asked about those alone.
+        # so the catalog is asked about those alone. ``indexed_at`` is set when
+        # the job begins writing the file: a little before the commit.
         rows = await self.pool.fetch(
             """
             WITH leases AS (
@@ -3108,7 +3109,7 @@ class PgJobRepository(JobRepository):
                 SELECT j.lane, j.status, j.first_failed_at, j.error_code,
                        (SELECT f.indexed_at FROM files f
                          WHERE f.partition_name = j.partition AND f.file_id = j.file_id
-                           AND f.indexed_by_job = j.id) AS committed_at
+                           AND f.indexed_by_job = j.id) AS indexed_at
                   FROM jobs j
                  WHERE j.status IN ('QUEUED', 'SERIALIZING') AND j.lane IS NOT NULL AND j.attempt > 0
             ),
@@ -3117,11 +3118,11 @@ class PgJobRepository(JobRepository):
                        (COUNT(*) FILTER (WHERE waiting))::int AS waiting,
                        EXTRACT(EPOCH FROM statement_timestamp() - MIN(first_failed_at) FILTER (WHERE waiting))::float8
                            AS oldest_waiting,
-                       COUNT(committed_at)::int AS committed,
-                       EXTRACT(EPOCH FROM statement_timestamp() - MIN(committed_at))::float8 AS oldest_committed
+                       COUNT(indexed_at)::int AS committed,
+                       EXTRACT(EPOCH FROM statement_timestamp() - MIN(indexed_at))::float8 AS oldest_committed
                   FROM (
                        SELECT *, status = 'QUEUED' AND first_failed_at IS NOT NULL AND error_code = $1
-                                 AND committed_at IS NULL AS waiting
+                                 AND indexed_at IS NULL AS waiting
                          FROM attempted
                   ) a
                  GROUP BY lane

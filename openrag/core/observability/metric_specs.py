@@ -453,7 +453,7 @@ JOBS_COMMITTED_UNFINISHED = MetricSpec(
 )
 JOBS_OLDEST_COMMITTED_UNFINISHED_SECONDS = MetricSpec(
     name="openrag_jobs_oldest_committed_unfinished_seconds",
-    description="Longest time since the catalog commit of a job that has not completed yet, by lane",
+    description="Longest time since a job that committed its file but has not completed began writing it, by lane",
     kind="gauge",
     labels=("lane",),
 )

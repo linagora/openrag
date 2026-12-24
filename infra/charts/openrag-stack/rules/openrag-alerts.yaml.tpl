@@ -324,8 +324,9 @@ groups:
       - alert: OpenRagCommittedJobsUnfinished
         # The catalog commit is a queue job's point of no return: whatever fails
         # after it is retried with no limit and never fails the job, so a step
-        # that never succeeds is visible here and nowhere else. Counted from
-        # the commit, which a healthy job follows with its end within seconds.
+        # that never succeeds is visible here and nowhere else. A
+        # healthy job ends within seconds of its commit. The age counts from
+        # when the job began writing the file (files.indexed_at), a bit earlier.
         expr: max(openrag_jobs_oldest_committed_unfinished_seconds) > {{ $t.committedUnfinishedSeconds }}
         for: {{ $for.OpenRagCommittedJobsUnfinished }}
         labels:
@@ -333,8 +334,8 @@ groups:
         annotations:
           summary: "An indexed file's job cannot finish"
           description: >-
-            A job committed its file {{ "{{ $value | humanizeDuration }}" }} ago and has not completed. It is
-            retried with no limit, so it will not fail by itself.
+            A job began writing its file {{ "{{ $value | humanizeDuration }}" }} ago, committed it, and has not
+            completed. It is retried with no limit, so it will not fail by itself.
           runbook_url: "{{ $runbookBase }}/OpenRagCommittedJobsUnfinished.md"
 
   # ── Inference ────────────────────────────────────────────────────────────

@@ -1,6 +1,6 @@
 # OpenRagCommittedJobsUnfinished
 
-**Severity:** warning · **Fires after:** a job is unfinished 15 min after its commit, held for 2 min
+**Severity:** warning · **Fires after:** a job whose file is indexed is still unfinished 15 min after it began writing the file, held for 2 min
 
 > **The numbers on this page are defaults; your deployment may differ.** Alert
 > thresholds and `for` durations are chart values — here `thresholds.committedUnfinishedSeconds`
@@ -28,13 +28,16 @@ What is missing is the rest: the client still sees the task running and got no c
 version's chunks may still be stored, a workspace may not list the file, and a new replace of the
 file waits for this job.
 
+The age counts from `files.indexed_at`, set when the job began writing the file's chunks, so for a
+large file it includes that writing. Only a job that has committed is counted.
+
 With `INDEXING_BACKEND=ray` the metric stays at `0` and this alert cannot fire.
 
 ## First checks
 
 ```sql
 SELECT j.id, j.lane, j.status, j.attempt, j.error_code, left(j.error_reason, 200) AS reason,
-       f.indexed_at AS committed_at, j.available_at AS next_try
+       f.indexed_at, j.available_at AS next_try
   FROM jobs j
   JOIN files f ON f.partition_name = j.partition AND f.file_id = j.file_id AND f.indexed_by_job = j.id
  WHERE j.lane IS NOT NULL AND j.status IN ('QUEUED', 'SERIALIZING')
@@ -52,8 +55,8 @@ The worker's logs for that `task_id` have the full error of each attempt.
 
 ## Actions
 
-Fix what the reason names; the job finishes on its next try, at most 10 minutes later. Cancelling it
-does nothing, since a committed job can't be cancelled. If no try can succeed, delete the file and send
+Fix what the reason names; the job finishes on its next try. That try is due at most 12 minutes after
+the last one failed, then needs a free worker. Cancelling the job does nothing, since a committed job can't be cancelled. If no try can succeed, delete the file and send
 it again: the delete ends the job.
 
 ## Verify recovery

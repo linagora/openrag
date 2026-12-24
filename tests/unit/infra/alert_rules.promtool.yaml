@@ -419,7 +419,7 @@ tests:
           - exp_labels:
               severity: warning
             exp_annotations:
-              description: "A job committed its file 18m 0s ago and has not completed. It is retried with no limit, so it will not fail by itself."
+              description: "A job began writing its file 18m 0s ago, committed it, and has not completed. It is retried with no limit, so it will not fail by itself."
               runbook_url: "https://github.com/linagora/openrag/blob/main/docs/deployment/runbooks/OpenRagCommittedJobsUnfinished.md"
               summary: "An indexed file's job cannot finish"
       # Back at 0: resolved.
