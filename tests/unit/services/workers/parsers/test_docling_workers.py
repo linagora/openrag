@@ -94,6 +94,29 @@ def test_the_worker_converts_under_the_configured_bound(monkeypatch):
     assert worker.document_timeout == 50
 
 
+async def test_the_worker_loads_its_models_under_the_lock_before_its_first_conversion(monkeypatch, tmp_path):
+    """Left to Docling, the first conversion loads them without the lock: actors on
+    two nodes sharing the model volume would download EasyOCR's at once (#1611)."""
+    order: list[str] = []
+    monkeypatch.setattr(docling_workers, "load_models", lambda converter: order.append("models"))
+    monkeypatch.setattr(
+        docling_workers,
+        "convert_within_bound",
+        lambda converter, path, pages, bound, name: order.append("convert") or "converted",
+    )
+    pdf = tmp_path / "a.pdf"
+    pdf.write_bytes(b"%PDF")
+    worker_class = docling_workers.DoclingWorker.__ray_metadata__.modified_class
+    worker = worker_class.__new__(worker_class)
+    worker.document_timeout = None
+    worker.converter = SimpleNamespace()
+
+    assert await worker.convert(str(pdf)) == "converted"
+    assert await worker.convert(str(pdf)) == "converted"
+
+    assert order == ["models", "convert", "convert"]
+
+
 def _converter_keeping(pages, page_count=10, takes=0.0):
     """A converter whose result holds the (0-based) ``pages`` of a ``page_count``-page file."""
 

@@ -136,6 +136,7 @@ These settings apply when `DoclingLoader` is selected (`PDFLOADER=DoclingLoader`
 | `DOCLING_POOL_SIZE` | `int` | 1 | Number of Docling worker actors in the Ray pool |
 | `DOCLING_MAX_TASKS_PER_WORKER` | `int` | 2 | Maximum number of PDFs processed concurrently per Docling worker |
 | `DOCLING_NUM_GPUS` | `float` | 0.01 | Fraction of a GPU reserved per Docling worker in Ray's resource accounting |
+| `EASYOCR_MODULE_PATH` | `str` | `/app/model_weights/easyocr` in the images | Where EasyOCR, which Docling's OCR runs, keeps its models (in `model/`). The images put it in the model volume, so the models are downloaded once per volume, on the first PDF Docling converts, not by every new container. Without internet access, the models must be there before that PDF. Outside the images, EasyOCR's own `~/.EasyOCR`. Since UNRELEASED. |
 | `DOCLING_DOCUMENT_TIMEOUT_RATIO` | `float` | 0.9 | Share of the shorter of `docling_timeout` and `parse_timeout` after which Docling stops a conversion itself. The rest is headroom, so that it normally stops, and frees its GPU, before those two timeouts give up on the file. Docling checks the limit only between batches of pages: a conversion can run one batch past it, and a page stuck in a model call is not interrupted. The file then fails with a timeout error rather than being indexed from the pages done so far. Must be above 0 and below 1. |
 
 ##### OpenAI-Compatible OCR Loader Configuration
@@ -395,7 +396,7 @@ For an opt-in named-volume profile, copy the values from `infra/compose/.env.nam
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `DATA_VOLUME` | `../../data` | OpenRAG uploaded files and app data mounted at `/app/data`. |
-| `MODEL_WEIGHTS_VOLUME` | `~/.cache/huggingface` | Model cache mounted at `/app/model_weights`. |
+| `MODEL_WEIGHTS_VOLUME` | `~/.cache/huggingface` | Model cache mounted at `/app/model_weights`: the Hugging Face models, and EasyOCR's in `easyocr/` (`EASYOCR_MODULE_PATH`). |
 | `VLLM_CACHE` | `/root/.cache/huggingface` | Hugging Face cache used by vLLM, reranker, and transcriber services. |
 | `DB_VOLUME` | `../../db` | PostgreSQL data mounted at `/var/lib/postgresql/data`. |
 | `MILVUS_VOLUME_DIRECTORY` | `./volumes` | Parent directory for Milvus, etcd, and MinIO host-path storage. |

@@ -264,7 +264,9 @@ async def test_a_docling_worker_converts_its_own_copy_of_the_upload(store):
     worker_class = docling_workers.DoclingWorker.__ray_metadata__.modified_class
     worker = worker_class.__new__(worker_class)
     worker.document_timeout = None
-    worker.converter = SimpleNamespace(convert=lambda path, page_range: Path(path).read_bytes())
+    worker.converter = SimpleNamespace(
+        initialize_pipeline=lambda input_format: None, convert=lambda path, page_range: Path(path).read_bytes()
+    )
 
     assert await worker.convert(PooledFile("/node-a/copy.pdf", key)) == b"%PDF docling"
 

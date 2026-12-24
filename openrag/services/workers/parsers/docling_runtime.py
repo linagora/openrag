@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import fcntl
 import gc
+import os
 import tempfile
 import time
 from dataclasses import dataclass
@@ -47,11 +48,59 @@ _converter: DocumentConverter | None = None
 #: The child's ``docling_document_timeout``, which its converter stops at.
 _document_timeout: float | None = None
 
-#: Held by a child while it builds the PDF pipeline. Children of one host share
-#: the models' directories, and EasyOCR's models are not in the Hugging Face
-#: cache: two children downloading them at once write the same file, and one
-#: reads it half-written (``BadZipFile``).
-_MODELS_LOCK = Path(tempfile.gettempdir()) / "openrag-docling-models.lock"
+#: Where EasyOCR keeps its models, read by ``easyocr`` when it is imported. The
+#: images point it into the mounted model volume (#1611), so the models are
+#: downloaded once per volume, not once per container.
+_EASYOCR_MODULE_PATH = "EASYOCR_MODULE_PATH"
+_MODELS_LOCK_NAME = "openrag-docling-models.lock"
+
+
+def _temporary_models_lock() -> Path:
+    return Path(tempfile.gettempdir()) / _MODELS_LOCK_NAME
+
+
+def _models_lock() -> Path:
+    """The lock held while a converter builds its PDF pipeline, which loads the models.
+
+    Two processes downloading EasyOCR's models at once write the same
+    ``temp.zip``, and one reads it half-written (``BadZipFile``). EasyOCR has no
+    lock of its own, unlike the Hugging Face cache. The lock sits beside its
+    models, so every container mounting the same volume takes turns, not only
+    the processes of one container. Without ``EASYOCR_MODULE_PATH`` the models
+    are in this user's home, and the temporary directory serves; so it does
+    when the directory can't be created.
+    """
+    module_path = os.environ.get(_EASYOCR_MODULE_PATH)
+    if not module_path:
+        return _temporary_models_lock()
+    directory = Path(module_path)
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return _temporary_models_lock()
+    return directory / f".{_MODELS_LOCK_NAME}"
+
+
+def _open_models_lock() -> int:
+    """A descriptor of :func:`_models_lock` to ``flock``.
+
+    Read-only when this user can't write it: another user created it, or the
+    volume holding the models is mounted read-only. ``flock`` needs no write
+    access, so the models still load. When it can't be opened at all, the
+    temporary lock serves, and only this container's processes take turns.
+    """
+    path = _models_lock()
+    for flags in (os.O_RDWR | os.O_CREAT, os.O_RDONLY):
+        try:
+            return os.open(path, flags, 0o666)
+        except OSError:
+            continue
+    logger.warning(
+        "Docling can't open the models lock {path}: containers sharing the model volume may download "
+        "EasyOCR's models at once",
+        path=str(path),
+    )
+    return os.open(_temporary_models_lock(), os.O_RDWR | os.O_CREAT, 0o666)
 
 
 @dataclass(frozen=True)
@@ -154,7 +203,7 @@ def init_child(document_timeout: float | None, memory_limit_mb: int = 0, parent_
         tie_to_parent(parent_pid)
     _document_timeout = document_timeout
     _converter = build_converter(document_timeout)
-    _load_models(_converter)
+    load_models(_converter)
     logger.debug("Docling child initialized with its converter")
     apply_parse_memory_limit(
         memory_limit_mb,
@@ -164,14 +213,22 @@ def init_child(document_timeout: float | None, memory_limit_mb: int = 0, parent_
     )
 
 
-def _load_models(converter: DocumentConverter) -> None:
-    """Build *converter*'s PDF pipeline, which loads its models, downloading them on first use, one child at a time."""
-    with _MODELS_LOCK.open("a") as lock:
+def load_models(converter: DocumentConverter) -> None:
+    """Build *converter*'s PDF pipeline, which loads its models, downloading them on first use, one process at a time.
+
+    The local engine's children call it in their initializer, the Ray
+    ``DoclingWorker`` before its first conversion. Two threads of one process
+    take turns too: each opens the lock anew, and ``flock`` locks per open.
+    """
+    lock = _open_models_lock()
+    try:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             converter.initialize_pipeline(InputFormat.PDF)
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
+    finally:
+        os.close(lock)
 
 
 def convert_in_child(file_path: str, page_range: list[int] | None) -> DoclingPages:
@@ -205,4 +262,5 @@ __all__ = [
     "convert_in_child",
     "convert_within_bound",
     "init_child",
+    "load_models",
 ]

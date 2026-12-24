@@ -27,6 +27,9 @@ ENV XDG_CACHE_HOME=${XDG_CACHE_HOME:-/app/model_weights}
 ENV HF_HOME=${HF_HOME:-/app/model_weights}
 ENV HF_HOME=/app/model_weights
 ENV HF_HUB_CACHE=${HF_HUB_CACHE:-/app/model_weights/hub}
+# EasyOCR (Docling's OCR) keeps its models outside the Hugging Face cache:
+# put them in the model volume too, or every new container downloads them (#1611).
+ENV EASYOCR_MODULE_PATH=${EASYOCR_MODULE_PATH:-/app/model_weights/easyocr}
 
 
 # Set workdir for uv

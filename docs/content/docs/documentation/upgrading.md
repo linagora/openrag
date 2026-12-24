@@ -13,6 +13,21 @@ The commands are written for bash. In zsh, run `setopt interactive_comments sh_w
 first. Without it, zsh does not treat `#` as the start of a comment and does not
 split `$DC` into `docker compose`, so the commands below fail.
 
+## OpenRAG UNRELEASED: Docling's OCR models in the model volume
+
+When Docling parses PDFs (`PDFLOADER=DoclingLoader`), its OCR runs EasyOCR, whose
+models were kept in each container's home directory: every new container downloaded
+them again, and one without internet access couldn't run Docling's OCR at all. The
+images now keep them in the model volume, in `/app/model_weights/easyocr`
+(`EASYOCR_MODULE_PATH`), next to the other models, so they are downloaded once per
+volume.
+
+With internet access there is nothing to do: the first PDF Docling converts after the
+upgrade downloads them once more, into the volume. Without it, put the detection and
+recognition models (`craft_mlt_25k.pth` and `latin_g2.pth`) in `easyocr/model/` of
+the volume before the upgrade, `MODEL_WEIGHTS_VOLUME` on Docker Compose. To keep them
+elsewhere, set `EASYOCR_MODULE_PATH`.
+
 ## OpenRAG 2.3.8: a replace keeps the file's metadata
 
 Replacing a file (`PUT /indexer/partition/{partition}/file/{file_id}`) now keeps the

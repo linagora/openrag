@@ -55,7 +55,7 @@ from docling_core.types.doc.document import (
 from pydantic import PrivateAttr
 
 from ..ray_utils import call_ray_actor_with_timeout, find_cause, retry_with_backoff
-from .docling_runtime import DoclingDocumentTimeout, build_converter, convert_within_bound
+from .docling_runtime import DoclingDocumentTimeout, build_converter, convert_within_bound, load_models
 from .pdf_conversion import DoclingConversion, DoclingResult
 from .pooled_input import local_path, pool_actor_name
 
@@ -314,9 +314,26 @@ def _page_markdown(
 
 @ray.remote
 class DoclingWorker:
+    #: Set once :meth:`_ensure_models` has loaded this actor's models.
+    _models_loaded = False
+
     def __init__(self):
         self.document_timeout = load_config().loader.docling_document_timeout
         self.converter = build_converter(self.document_timeout)
+
+    async def _ensure_models(self) -> None:
+        """Load the models before the first conversion, under the lock every process sharing them takes.
+
+        Left to Docling, the first conversion loads them without it: actors on
+        two nodes sharing the model volume would download EasyOCR's at once,
+        into the same file. Not in ``__init__``, so the actor starts as fast as
+        before. Two first conversions of this actor both load: the lock makes the
+        second wait, and Docling then reuses the pipeline the first one built.
+        """
+        if self._models_loaded:
+            return
+        await asyncio.to_thread(load_models, self.converter)
+        self._models_loaded = True
 
     async def convert(self, file: PooledFile | str, page_range: tuple[int, int] | None = None) -> ConversionResult:
         """Convert the PDF, only pages ``page_range`` (1-based, inclusive) when given.
@@ -324,6 +341,7 @@ class DoclingWorker:
         Read from the store on this actor's node, from the upload's key when
         ``file`` carries one.
         """
+        await self._ensure_models()
         async with local_path(file) as file_path:
             with torch.no_grad():
                 return await asyncio.to_thread(
