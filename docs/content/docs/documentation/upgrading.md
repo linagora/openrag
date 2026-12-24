@@ -813,9 +813,16 @@ table of PostgreSQL, queue workers index them, and neither the API nor the MCP s
 starts Ray. `ray` still works: to keep it, set `INDEXING_BACKEND=ray` before the upgrade
 (on Kubernetes, `indexing.backend: ray`) and skip the rest of this section.
 
-If you do nothing, the new release does not switch by surprise: without an
-`INDEXING_SECRETS_KEY`, the API refuses to start and Helm refuses to render, and
-both name the two ways on.
+If you do nothing, the new release stops instead of switching, and names the two ways on:
+
+- **Without an `INDEXING_SECRETS_KEY`**, the API refuses to start and Helm refuses to render.
+- **With one** (`gen_env.py` adds it to an existing `.env`), and `INDEXING_BACKEND` not set,
+  the API, the MCP server and the worker refuse to start on a database that still holds Ray's
+  tasks. Set the variable, to `ray` or `queue`. The API purges finished tasks after 30 days, so a
+  deployment that has indexed nothing for that long is not stopped.
+- **On Kubernetes**, `helm upgrade` refuses to change the backend while the pods run. It reads
+  that from the cluster: Argo CD and `helm template | kubectl apply` can't, and with the key
+  already in a Secret you manage, they switch. Set `indexing.backend` before upgrading with them.
 
 What differs on `queue`:
 
@@ -863,7 +870,7 @@ From `infra/compose/`:
    with any other variable your file lacks, and changes none of your values. Every process
    needs the same key.
 3. In the same file, remove `ENABLE_RAY_SERVE`, `RAY_ADDRESS`, `FILE_FENCES=ray` and
-   `AUDIOLOADER=LocalWhisperLoader` if they are there, and `INDEXING_BACKEND` if it is `ray`.
+   `AUDIOLOADER=LocalWhisperLoader` if they are there, and set `INDEXING_BACKEND=queue`.
 4. Start the stack. The worker, `indexing-worker-cpu`, now starts with the API; there is no
    `queue` profile to add.
 
@@ -884,8 +891,11 @@ the pods refuse to start. With `ray.enabled`, `RAY_ADDRESS` or Ray Serve, set
 `indexing.backend: ray` or remove them; the chart refuses the mix.
 
 To switch, wait until no task is active as above, scale the `openrag` Deployment to 0 and
-wait for its pods to be gone, then run `helm upgrade`. A rolling upgrade would run both
-backends side by side. See
+wait for its pods to be gone, then run `helm upgrade`. The chart doesn't stop them for you: a
+rolling upgrade would run both backends side by side, so `helm upgrade` refuses while they run.
+Scaling to 0 doesn't stop an API served by Ray Serve, which lives on the Ray cluster: shut its
+application down too, with `serve shutdown` as in
+[the 2.3.8 notes](#openrag-238-oidc-sessions-outside-utc). See
 [Indexing without Ray](/openrag/documentation/kubernetes/#indexing-without-ray).
 
 ### Going back to `ray`
@@ -893,7 +903,8 @@ backends side by side. See
 Stop sending files, and wait until no task is active with the workers still
 running: nothing on `ray` runs the jobs left in the queue. Then set `INDEXING_BACKEND=ray`
 and `AUDIOLOADER` as before, and run the same `docker compose up -d`: the worker sees `ray` and
-exits. On Kubernetes, scale the API and the workers to 0, then set `indexing.backend: ray`.
+exits. On Kubernetes, scale the API and the workers to 0 and wait for their pods to be gone,
+then set `indexing.backend: ray`.
 Leave `FILE_FENCES` on `postgres`, and keep `INDEXING_SECRETS_KEY`.
 
 If jobs were left in the queue, the API logs an error with their
@@ -903,6 +914,15 @@ next to the API on `ray`:
 
 ```sh
 docker compose run -d indexing-worker-cpu \
+  uv run --no-dev -m di.indexing_worker --lane cpu
+```
+
+On Kubernetes, a chart on `ray` deploys no worker. Run one inside the `openrag` pod, whose CPU
+and memory it then shares, and stop it with Ctrl-C:
+
+```sh
+kubectl exec -it -n <namespace> deploy/<release fullname>-openrag -- \
+  env FILE_FENCES=postgres AUDIOLOADER=OpenAIAudioLoader \
   uv run --no-dev -m di.indexing_worker --lane cpu
 ```
 

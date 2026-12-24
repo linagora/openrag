@@ -29,6 +29,7 @@ To upgrade a running release to 2.3.0, follow [Upgrading OpenRAG — 2.2.x to 2.
    - Edit the `env.config` and `env.secrets` sections in your `values.yaml`.
    - Secrets (API keys, tokens, Hugging Face credentials, etc.) will be mounted into the cluster as Kubernetes secrets.
    - For managed PostgreSQL, point the `POSTGRES_*` values at the external database and disable database auto-creation.
+   - Set `env.secrets.INDEXING_SECRETS_KEY`, which encrypts the callback tokens of queued uploads: `openssl rand -base64 32 | tr '+/' '-_'` generates one. Since UNRELEASED the install fails without it, unless `indexing.backend` is `ray`. With `env.existingSecret` or an external secrets provider, put it in that Secret: the chart can't check it there, and the pods refuse to start without it.
    - Set `minioCredentials.accessKey` and `minioCredentials.secretKey` for the bundled object store. They are required: the install fails without them, with a published value such as `minioadmin`, with an access key shorter than 3 characters, or with a secret key shorter than 12. The chart stores them in the Secret `openrag-minio-credentials`, which MinIO and Milvus read. To manage that Secret yourself, for example with External Secrets or Vault, create it with the keys `accesskey` and `secretkey` and set `minioCredentials.create: false`. `env.existingSecret` and the secrets providers don't cover it. With an external S3 store (`milvus.externalS3`), leave them unset: the chart writes the external store's keys to that Secret instead. Existing releases: read [Object storage upgrade](/openrag/documentation/minio_silo_upgrade/) first.
 
 3. **Install or upgrade the release from GHCR**:
@@ -221,7 +222,7 @@ logs a warning that the running Ray actors predate the fence.
 Recreate them once, at a time when no indexing is running. With `ray.enabled:
 true`, delete every Ray pod, head included, as in step 4 of the
 [upgrade guide](/openrag/documentation/upgrading/#4-upgrade-the-release). Restart
-an external Ray cluster yourself. With `ray.enabled: false` (the default) Ray runs
+an external Ray cluster yourself. With `ray.enabled: false` Ray runs
 inside the OpenRAG pod, so the pod restart of the upgrade recreates the actors.
 
 ## Sizing indexing
@@ -229,8 +230,7 @@ inside the OpenRAG pod, so the pod restart of the upgrade recreates the actors.
 This section is about `indexing.backend: ray`. Without Ray, the default, add worker
 pods or raise their `concurrency`: see [Indexing without Ray](#indexing-without-ray).
 
-With `ray.enabled: false`, no `RAY_ADDRESS` and `ray.externalCluster: false` (the
-default), the `openrag` pod starts its own Ray: chat, the indexer workers, the document parsers and the task
+With `ray.enabled: false`, no `RAY_ADDRESS` and `ray.externalCluster: false`, the `openrag` pod starts its own Ray: chat, the indexer workers, the document parsers and the task
 tracker share that pod's CPU, memory and GPU. Indexing then scales **vertically
 only**, by giving that pod more resources.
 
@@ -307,7 +307,7 @@ indexing:
       concurrency: 4
 
 openrag:
-  resources:          # the API parses nothing: it needs no GPU
+  resources:          # the API indexes nothing: it needs no GPU
     requests: { cpu: "1", memory: "4Gi", nvidia.com/gpu: null }
     limits: { cpu: "2", memory: "4Gi", nvidia.com/gpu: null }
 
@@ -372,7 +372,7 @@ uploadStore:
 ```
 
 The chart renders `UPLOAD_STORE` and these `S3_*` settings into the env ConfigMap,
-which the `openrag` pods and every Ray pod read, so the API and the workers always
+which the `openrag` pods, the queue workers and every Ray pod read, so the API and the workers always
 use the same store. It refuses `UPLOAD_STORE`, `S3_BUCKET`, `S3_ENDPOINT_URL`,
 `S3_REGION`, `S3_ADDRESSING_STYLE`, `S3_PRESIGN_DOWNLOADS` and
 `S3_PRESIGN_ENDPOINT_URL` in `env.config`, `env.secrets` and `openrag.extraEnv`.
@@ -414,8 +414,8 @@ credentials but keep using the volume: that is the state the
 runs in, from an `openrag` pod, before the switch.
 
 Files being parsed are copied out of the bucket into each process's temporary
-directory (`S3_TEMP_DIR`, the system's by default), in the `openrag` pods and the
-Ray pods alike: count the largest accepted upload times the files parsed at once
+directory (`S3_TEMP_DIR`, the system's by default), in the `openrag` pods, the
+queue workers and the Ray pods alike: count the largest accepted upload times the files parsed at once
 in each pod's ephemeral storage. The API also spools request bodies, to the
 system's temporary directory (`TMPDIR`) whatever `S3_TEMP_DIR` says: size both when
 they are on different volumes.
@@ -424,8 +424,8 @@ they are on different volumes.
 
 | Volume | `uploadStore.type: fs` | `uploadStore.type: s3` |
 |---|---|---|
-| `data` (`/app/data`) | `openrag` pods and every Ray pod | `openrag` pods only, while `uploadStore.s3.mountDataVolume` is `true` (the default) |
-| `model-weights`, `venv` | `openrag` pods and every Ray pod | the same |
+| `data` (`/app/data`) | `openrag` pods, and the queue workers or every Ray pod | `openrag` pods only, while `uploadStore.s3.mountDataVolume` is `true` (the default) |
+| `model-weights`, `venv` | `openrag` pods, and the queue workers or every Ray pod | the same |
 
 With `s3`, nothing in a pod reads `DATA_DIR` but the store, which only uses the
 path to map the files older rows record to their keys, without reading the disk.
@@ -451,8 +451,9 @@ persistence:
 Only one node at a time can mount such a volume, so an upgrade stops the `openrag`
 pod before it starts the new one, and the API is down in between. With
 `ray.enabled: true`, keep `ReadWriteMany` to avoid that, or set
-`mountDataVolume: false` once the migration is done. With the embedded Ray (the
-default), an upgrade stops the pod first whatever the volume.
+`mountDataVolume: false` once the migration is done. With the embedded Ray
+(`indexing.backend: ray` and no cluster), an upgrade stops the pod first whatever
+the volume.
 Keep `ReadWriteMany` too while you may go back to `type: fs` with Ray pods on other
 nodes: they mount the volume again.
 

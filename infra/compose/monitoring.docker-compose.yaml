@@ -23,6 +23,9 @@ services:
         target: /etc/prometheus/openrag_token
       # Ray's metrics agent, a target with INDEXING_BACKEND=ray only: Prometheus
       # reads ray-metrics-agent.ray.yml, so under any other name it is ignored.
+      # Compose reads the variable from the shell, .env or --env-file only: a
+      # backend set in conf/config.yaml or in another env file isn't seen here,
+      # and Ray's agent is then not scraped.
       - source: openrag_ray_metrics_agent
         target: /etc/prometheus/targets/ray-metrics-agent.${INDEXING_BACKEND:-queue}.yml
     command:

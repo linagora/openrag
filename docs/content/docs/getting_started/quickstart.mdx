@@ -135,7 +135,7 @@ Once the stack is up, OpenRAG exposes the following services by default:
 | Chainlit UI       | 8080/chainlit  | User interface for interacting with the RAG system             |
 | Admin UI          | 8081/app/      | Main user interface for indexing and viewing indexed documents |
 
-With `INDEXING_BACKEND=ray`, the Ray dashboard is not published by default. See
+The default stack runs no Ray. With `INDEXING_BACKEND=ray` it does, and its dashboard is not published: see
 [Ray dashboard](/openrag/installation/docker/#ray-dashboard) to open it.
 
 :::note[Ray Serve mode]
