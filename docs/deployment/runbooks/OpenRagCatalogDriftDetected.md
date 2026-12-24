@@ -103,8 +103,12 @@ and genuinely does not list those files.
 
 Delete the orphaned chunks with `scripts/reconcile_catalog.py --repair`, writers paused (see
 `catalog_reconciliation.md`), so the vector store matches the catalog. The API can't do it: it answers
-`404` to the delete of a file the catalog doesn't know. If the cause was a restore, expect drift
-proportional to the gap between the two backups, and reconcile rather than chasing individual files.
+`404` to the delete of a file the catalog doesn't know. `--repair` skips chunks indexed within the last
+hour: right after a restore, add `--grace-seconds 0`, still with writers paused. It never deletes orphans
+with no readable indexing time, reported as `unknown_chunk_age`: step 4 below does.
+
+If the cause was a restore, expect drift proportional to the gap between the two backups, and reconcile
+rather than chasing individual files.
 
 ### Different versions
 
@@ -153,9 +157,9 @@ about to delete, which removes the file's current content.
      a re-index that produced no chunks. A `PUT` of the current content settles both, unless it fails because
      the file has no indexable content: it then deletes nothing. Delete the file's marked chunks by hand:
      query Milvus by `file_id` for a non-empty `_openrag_indexing_task_id`, since the finding lists only
-     file ids. If the file has unmarked chunks too, search still serves them, and with nothing left to index,
-     deleting the file may be better.
-     Unmarked chunks of such a file are still served, and need nothing if their content is current.
+     file ids, and leave out the `unknown_chunk_age` ones, which search serves.
+     Search also serves the unmarked chunks of such a file. They need nothing if their content is current;
+     if the file has nothing left to index, deleting it may be better.
 
    Send the file's current content, from the system it came from: with `SAVE_UPLOADED_FILES=false` the server
    no longer has it. A `PUT` doesn't check which version it replaces, so older bytes, or a user's replace in
@@ -166,36 +170,63 @@ about to delete, which removes the file's current content.
 
    A `PUT` answered `409 DOCUMENT_CONTENT_EXISTS` replaced nothing: see "When a replace is refused as a
    duplicate" below.
-6. That delete is best-effort: wait for those jobs to finish, then scan again with `--grace-seconds 0` to
-   check that the chunks are gone.
+6. The cleanup of each `PUT` in step 5 is best-effort: wait for their jobs to finish, then scan again with
+   `--grace-seconds 0` to check that the chunks are gone. If some remain for a file whose `PUT` completed,
+   delete them by hand: every chunk of that file whose time differs from its new catalog time, or that has no
+   readable time, is obsolete, marked or not.
 7. Resume the operations you paused.
 
 ### When a replace is refused as a duplicate
 
-Content deduplication, on by default, answers `409 DOCUMENT_CONTENT_EXISTS` when the partition already
-has the bytes you send, and names the file in `extra.existing_file_id`.
+Content deduplication, on by default, answers `409 DOCUMENT_CONTENT_EXISTS` when the partition already has
+the bytes you send, or when another operation has reserved them. `extra.existing_file_id` names the file, which
+can be the one you are replacing. Writers are paused and every job has finished (step 2), so a reservation
+still there is a leftover: look for one first.
 
-- **It names the file you are replacing:** not a duplicate. An earlier task still holds its claim on that
-  content. Check the file's jobs, wait for them, then send the `PUT` again.
-- **It names another file:** first check that you are sending the right bytes. Compare their SHA-256 with
-  `SELECT content_sha256 FROM files WHERE partition_name = '…' AND file_id = '…'` for the file you are
-  replacing. A different digest means they are not what was last indexed for it, so find out which content
-  is current. An empty one proves nothing: the file was indexed without deduplication.
+1. **Look for a leftover reservation,** with the SHA-256 of the bytes you send (`sha256sum`):
 
-If the bytes are right, the replace needs deduplication off:
+   ```sql
+   SELECT file_id, claim_token, expires_at FROM file_content_claims
+   WHERE partition_name = '…' AND content_sha256 = '…';
+   ```
 
-1. Wait for the unfinished jobs of **every** partition, not only the paused one: the setting is the whole
-   API's. When Ray runs inside the API container, as on Compose by default, each restart also kills the
-   indexing under way everywhere, and a worker killed before its commit leaves the very chunks you are
-   cleaning up.
-2. Set `CONTENT_DEDUPLICATION_ENABLED=false` on every API replica. On Compose, recreate the container with
-   `docker compose up -d`: `docker compose restart` doesn't read the env file again.
+   If there is a row, wait a minute and send the `PUT` again: the API drops most reservations whose task has
+   ended. It keeps the others, such as a copy's, until `expires_at`, up to 24 hours. Wait until then, or
+   delete that row while writers are still paused, and send the `PUT` again.
+2. **No row: another file has these bytes.** Check that they are the right ones for the file you are replacing:
+
+   ```sql
+   SELECT content_sha256 FROM files WHERE partition_name = '…' AND file_id = '…';
+   ```
+
+   A different digest means they are not what was last indexed for it: find out which content is current. An
+   empty one proves nothing. The file may have been indexed with deduplication off or before digests were
+   stored, restored from a backup, or copied from a file without one.
+3. **The bytes are right:** the `PUT` needs deduplication off, as below.
+
+Then continue with step 6 above.
+
+#### Turning deduplication off for a replace
+
+The setting is the whole API's, so this reaches every partition. While it is off, no upload or copy is
+checked, in any of them. The file you replace, and every file indexed from an upload or copy accepted
+meanwhile, has no digest: it takes no part in deduplication, and turning the setting back on doesn't change
+that. A later `PUT` of the same bytes to the replaced file gets the same `409`.
+
+1. Wait for the unfinished jobs of **every** partition. When Ray runs inside the API, the default with
+   `INDEXING_BACKEND=ray` on Compose and Kubernetes, each restart also kills the indexing under way
+   everywhere, and a worker killed before its commit leaves the very chunks you are cleaning up.
+2. Set `CONTENT_DEDUPLICATION_ENABLED=false` and restart every API replica:
+   - **Compose:** set it in `.env`, then run the exact command the stack was started with, every `-f` and
+     `--profile` included, with the API service at the end: `… up -d openrag`, or `… up -d openrag-cpu` with the
+     `cpu` profile. `docker compose restart` doesn't read `.env` again. Leaving out an overlay drops its
+     settings: without `s3.docker-compose.yaml`, uploads go to the local disk.
+   - **Kubernetes:** `helm upgrade` with the release's own values and
+     `--set-string env.config.CONTENT_DEDUPLICATION_ENABLED=false`, which rolls the API pods. With Ray Serve the
+     API runs in the Ray pods, which `helm upgrade` doesn't restart: restart the head and the workers by hand.
+     That kills the indexing in them too.
 3. Send the `PUT`, and wait until its job has finished.
 4. Wait for the other partitions' jobs again, then put the setting back the same way.
-
-While it is off, no upload or copy is checked, in any partition. The file you replaced, and every file indexed
-from an upload or copy accepted meanwhile, has no digest: it takes no part in deduplication, and turning the
-setting back on doesn't change that. A later `PUT` of the same bytes to the replaced file gets the same `409`.
 
 ## Expect it to keep firing while you work
 
