@@ -804,9 +804,12 @@ delete, update or copy files, wait until no indexing task is active
 upgrade every replica, then start them again. Another user sees only their own tasks, and
 without `limit` the list can miss tasks when PostgreSQL can't be read, where with it the
 request answers `503`. Search and chat can go on. Do the same to change `FILE_FENCES` later,
-in either direction. Until the Ray pods or nodes are replaced, their indexer workers keep the
-value they started with: the upload of a file whose indexing fails stays, and so does the
-original of a file that is replaced.
+in either direction.
+
+Ray pods or nodes that weren't replaced keep the value they started with. After this upgrade,
+that only leaves files behind: the upload of a file whose indexing fails, and the original of a
+file that is replaced. From `postgres` back to `ray`, replace them before the clients start
+again: their indexer workers would delete originals under an API that takes no fences.
 
 **Rolling back to 2.3.8** changes the value too, since its default is `ray`, and the workers
 of this release would go on deleting files under an API that takes no fences. Set
@@ -879,12 +882,14 @@ From `infra/compose/`:
    only their own tasks), returns no task. Keep `limit`: without it, the list can miss
    tasks when PostgreSQL can't be read, where with it the request answers `503`. A task
    still on Ray when Ray stops is lost: on `queue` it ends `FAILED` a few minutes later,
-   without a callback.
+   without a callback. Then wait another minute: a task counts as finished just before its
+   callback is sent.
 2. Add the key to `.env`. From the repository root, `python3 scripts/gen_env.py` generates it,
    with any other variable your file lacks, and changes none of your values. Every process
    needs the same key.
 3. In the same file, remove `ENABLE_RAY_SERVE`, `RAY_ADDRESS`, `FILE_FENCES=ray` and
-   `AUDIOLOADER=LocalWhisperLoader` if they are there, and set `INDEXING_BACKEND=queue`.
+   `AUDIOLOADER=LocalWhisperLoader` if they are there, and set `INDEXING_BACKEND=queue`. If a
+   `config.yaml` of your own has `file_fences: ray`, set `FILE_FENCES=postgres` too.
 4. Start the stack. The worker, `indexing-worker-cpu`, now starts with the API; there is no
    `queue` profile to add.
 
