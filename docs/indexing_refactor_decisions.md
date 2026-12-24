@@ -398,6 +398,40 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 - **Rejected:** accepting `ray` only until the dispatcher lands (the startup paths of `queue` couldn't be tested before then); ignoring `RAY_ADDRESS` with `queue` (it would hide a deployment half-migrated); a check per caller (two spellings of one condition drift apart); setting `FILE_FENCES=postgres` automatically with `queue` (it would silently override an explicit `FILE_FENCES=ray`, and every process would have to apply the same override for them to agree on where fences are).
 - **Impact:** with the default nothing changes. The two defaults go together: `INDEXING_BACKEND` can only default to `queue` once `FILE_FENCES` defaults to `postgres` (#1581), or a default install refuses to start. With `queue` the container builds the queue dispatcher and a job service that reads `jobs` only (#1682). The queue worker (#1614) runs without Ray whatever the value. It reads the switch for one thing only: its sweeper fails the Ray tasks a switch left behind only with `queue`. It refuses the wrong fences, a missing key and local Whisper itself, in its own words, since changing `INDEXING_BACKEND` wouldn't let it start. The Helm chart, whose checks assume Ray (`ray.enabled` needs `RAY_ADDRESS` or Ray Serve, and more than one replica needs a Ray cluster), has yet to take the backend as an input.
 
+## D33. A parser reads its queue job through a binding around the parse
+
+**#1594**, `core/indexing/parsers/parse_job.py`. Status: taken.
+
+- **Decision:** a `ParseJob` (job id, attempt, the stored `RemoteRef`, `save_remote_ref`, `cancel_requested`) is bound around the parse with `bind_parse_job` and read with `current_parse_job`, as parser progress is (`core/indexing/parsers/progress.py`). The remote-parsing engine refuses to run without one.
+- **Why:** `DocumentParser.parse` takes the document only; a remote parse needs the job to resume a remote job after a crash and to see a cancel while it waits, which the worker today checks only between stages.
+- **Rejected:** a `parse(document, job)` signature (every parser changes for one); job fields on `Document` (it is document data, handed to parser pools).
+- **Impact:** the queue worker binds one around the parse stage. Remote parsing is not available on the Ray path or outside indexing.
+
+## D34. Remote parsing's errors and codes
+
+**#1594**, `core/utils/exceptions.py`, `core/utils/failure_kind.py`. Status: taken.
+
+- **Decision:** `RemoteParseTimeoutError` (`remote_timeout`, retryable, charged), `RemoteInvalidResultError` (`remote_invalid_result`), `RemoteParseFailedError` (the provider's `retryable`: `dependency_unavailable`, else `unexpected`, its code kept in `error_reason`), `RemoteProviderBusyError` (a `429`, waited out), `RemoteParseCancelledError` (`cancelled`). Classified before the status rule, since their statuses are 5xx.
+- **Why:** `RemoteTimeoutError` already names Ray's re-raised timeout (`services/workers/ray_utils.py`), and a remote wait is no `TimeoutError` of this process. A timeout is charged: a file that never finishes in time would otherwise retry for the whole dependency budget.
+- **Rejected:** a public code for a provider's own non-retryable failure, until a client needs to tell it apart.
+- **Impact:** the two new codes are documented with the callback codes when remote parsing is.
+
+## D35. Which remote job a later attempt sees
+
+**#1594**, `services/inference/parsers/remote/engine.py`. Status: taken.
+
+- **Decision:** a remote job that failed or timed out is cleared from the row, so the next attempt submits anew; one whose parse was cancelled as a task (lease lost, shutdown) is kept and resumed; one that succeeded is kept, so an attempt retried for a later stage fetches its result again. After `gone`, the file is submitted again once per attempt, under `<job id>:<attempt>:<n>`. The wait's deadline counts from the first submission, across attempts. A ref of another provider is cleared.
+- **Why:** a failed remote job read back would fail every attempt; an idempotent provider answering the first key could hand back the job it lost.
+- **Impact:** a crash between `submit` and storing its id costs one more submission, never two parses indexed.
+
+## D36. Remote parsing's bounds before the shared limiter
+
+**#1594**, `services/inference/parsers/remote/engine.py`. Status: taken.
+
+- **Decision:** at most `max_in_flight` remote jobs per process (a semaphore held from the submission to the fetched result). `submit` and `fetch_result` take `max_bytes`, so an adapter stops reading past it rather than after. Images are downloaded only from the hosts listed in settings, none by default, and not at all when nothing will caption them.
+- **Why:** the shared limiter is not merged; a result read whole before its size is checked is the memory the cap is for.
+- **Impact:** moving to the shared limiter needs a budget name for remote parsing there.
+
 ## D37. The orphan sweep judges a chunk by `indexed_at` and by what may still write its file
 
 **#1431**, `services/storage/orphan_sweep.py`, `DocumentRepository.get_sweep_states`, `JobRepository.list_deleted_partitions`, `scripts/reconcile_catalog.py --sweep`. Status: taken.
