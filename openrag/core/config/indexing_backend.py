@@ -3,8 +3,10 @@
 ``INDEXING_BACKEND`` (``loader.indexing_backend``) is read once, into the
 settings. Every process that would start or join Ray asks :func:`uses_ray`, so
 no caller spells the condition itself, and runs :func:`check_indexing_backend`
-first, so a deployment that mixes the two backends stops at startup with the
-setting to fix instead of failing at the first request.
+first, so a process whose settings mix the two backends stops at startup with
+the setting to fix instead of failing at the first request. It sees its own
+process only: nothing stops one on ``queue`` from running next to an API on
+``ray``, whose unfinished tasks its sweeper would fail.
 """
 
 from __future__ import annotations
@@ -18,15 +20,6 @@ from core.utils.exceptions import ConfigError
 
 if TYPE_CHECKING:
     from .root import Settings
-
-#: Whether the API can run with ``queue``. False until the API runs without
-#: Ray. Indexing, task state, readiness, the admin actor routes, the inference
-#: permits and ``extractText`` already follow the backend (#1682, #1600, #1588),
-#: and local Whisper is refused below. The no-Ray acceptance test (#1602)
-#: passing is what removes this flag and its refusal.
-#: Lifted earlier, a request that reaches a Ray actor would start a default Ray,
-#: without the startup's loopback and dashboard settings.
-QUEUE_DISPATCHER_AVAILABLE = False
 
 
 def uses_ray(settings: Settings) -> bool:
@@ -50,12 +43,6 @@ def check_indexing_backend(settings: Settings, environ: Mapping[str, str] = os.e
     """
     if uses_ray(settings):
         return
-    if not QUEUE_DISPATCHER_AVAILABLE:
-        raise ConfigError(
-            "INDEXING_BACKEND=queue (or loader.indexing_backend in the config file) is not available yet: "
-            "the API still reaches Ray outside its startup (#1602). Use INDEXING_BACKEND=ray.",
-            code="INDEXING_BACKEND_UNAVAILABLE",
-        )
     if settings.ray.serve.enable:
         raise ConfigError(
             "Ray Serve is on (ENABLE_RAY_SERVE, or ray.serve.enable in the config file) with "
@@ -114,7 +101,6 @@ def indexing_secrets_keys(environ: Mapping[str, str] = os.environ) -> list[str]:
 
 
 __all__ = [
-    "QUEUE_DISPATCHER_AVAILABLE",
     "check_indexing_backend",
     "indexing_secrets_keys",
     "local_whisper_formats",

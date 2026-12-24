@@ -352,7 +352,8 @@ class JobRepository(ABC):
         With ``INDEXING_BACKEND=queue`` no Ray tracker runs, so a Ray row
         (``lane IS NULL``) still unfinished and untouched since ``before`` has
         no one left to settle it (IDX_03, "Switching a deployment between
-        backends"). Each ends ``FAILED`` and gives back its fence and quota slot.
+        backends"). Each ends ``FAILED`` and gives back its fence, quota slot and
+        content claim (``task:<id>``).
         One whose worker still renews its file's fence is running, however old
         its row, and is left alone until that lease lapses.
         A task that died between its catalog commit and its report ends ``FAILED``
