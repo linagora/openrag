@@ -325,7 +325,9 @@ sets `AUDIOLOADER=OpenAIAudioLoader`.
   volumes, and `data` unless [uploads are in a bucket](#uploaded-files-in-a-bucket).
   The chart refuses more than one worker pod unless these are `ReadWriteMany`.
   With `ReadWriteOnce` and one worker, it keeps the API and the worker on the same
-  node: give them `nodeSelector` values that one node can satisfy.
+  node: give `openrag` and `indexing.workers.cpu` the same `nodeSelector`,
+  `tolerations` and node affinity. Otherwise the first pod can start on a node the
+  other may not use, and the other never starts.
 - **Model endpoints.** Each budget (`LLM_SEMAPHORE`, `LLM_INDEXING_CONCURRENCY`,
   `VLM_SEMAPHORE`, `EMBEDDER_GLOBAL_CONCURRENCY`) is divided among the pods: the
   chart sets `CONCURRENCY_LIMITER_PODS` to the replicas plus one, the extra pod
@@ -336,7 +338,10 @@ sets `AUDIOLOADER=OpenAIAudioLoader`.
   refuses to render when the total exceeds `indexing.postgres.maxConnections`
   (100, PostgreSQL's default). If your server accepts another number, set it
   there. During a rollout, stopped workers that are still finishing their jobs
-  can briefly add to that total.
+  can briefly add to that total. The chart can't read a Secret it doesn't render
+  (`env.existingSecret` or an external provider): if yours sets
+  `POSTGRES_POOL_MAX_SIZE`, put the same value in `env.config`, so that the API's
+  pool is counted right.
 - **Stopping.** A stopped worker gives its running jobs
   `indexing.workers.shutdownGraceSeconds` to finish and puts the rest back in the
   queue. That cleanup is bounded too: a pod is gone at most about five minutes
@@ -597,8 +602,9 @@ What restarts the pods after a credential in the env Secret changes (`AUTH_TOKEN
 `POSTGRES_PASSWORD`, `METRICS_TOKEN`, an API key) depends on where that Secret comes from:
 
 - **`env.secrets`** (the default `values` provider): from OpenRAG 2.3.6, a `helm upgrade`
-  that changes any of them, or `postgresql.auth.password`, rolls the API Deployment. Its pod
-  template carries a checksum of the Secret's values. With the chart of an earlier release,
+  that changes any of them, or `postgresql.auth.password`, rolls the API Deployment, and the
+  queue workers' with `indexing.backend: queue`. Their pod templates carry a checksum of the
+  Secret's values. With the chart of an earlier release,
   nothing rolls: restart the API as for `env.existingSecret` below.
 
   With the bundled PostgreSQL (`postgresql.enabled: true`), changing
@@ -632,7 +638,7 @@ What restarts the pods after a credential in the env Secret changes (`AUTH_TOKEN
   Either way, connections the old pods open between the database change and the end of the
   rollout are refused.
 - **`env.secretsProvider.type: vaultStaticSecret`**: the Vault Secrets Operator rolls the
-  API Deployment itself once it has written the new value.
+  API Deployment, and the queue workers', itself once it has written the new value.
 - **`env.secretsProvider.type: externalSecret`** or **`env.existingSecret`**: the chart
   never sees the values, so nothing rolls. Once the Secret holds the new value (the External
   Secrets Operator refreshes it on its `refreshInterval`), restart the API, or run a
@@ -640,6 +646,13 @@ What restarts the pods after a credential in the env Secret changes (`AUTH_TOKEN
 
   ```bash
   kubectl rollout restart -n <release namespace> deploy/<fullname>-openrag
+  ```
+
+  With `indexing.backend: queue`, restart the workers too. They read the same Secret, and
+  would go on with the old PostgreSQL password or `METRICS_TOKEN`:
+
+  ```bash
+  kubectl rollout restart -n <release namespace> deploy/<fullname>-indexing-worker-cpu
   ```
 
 Until it restarts, a pod keeps the value it started with: Prometheus scrapes fail with 403
