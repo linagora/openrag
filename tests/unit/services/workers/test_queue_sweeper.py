@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 
 import pytest
 from core.ports.job_repo import QueueCallback, QueueSweepResult
@@ -16,6 +17,7 @@ class _Repository:
     def __init__(self, results: list[QueueSweepResult | Exception]) -> None:
         self.results = results
         self.cleared: list[str] = []
+        self.abandoned_calls: list[tuple] = []
         self.rounds = 0
 
     async def sweep_queue(self, *, batch_size: int = 100, retention_days: int = 30) -> QueueSweepResult:
@@ -24,6 +26,10 @@ class _Repository:
         if isinstance(result, Exception):
             raise result
         return result
+
+    async def fail_abandoned_ray_jobs(self, *, error: str, before, limit: int = 100) -> int:
+        self.abandoned_calls.append((error, before, limit))
+        return 2
 
     async def get_queue_callback(self, job_id: str) -> QueueCallback | None:
         if job_id in self.cleared:
@@ -125,6 +131,86 @@ async def test_only_the_process_that_won_the_round_removes_chunks():
     await sweeper.run_once()
     await sweeper.drain()
     assert repository.removal_reads == 1
+
+
+async def test_a_queue_backend_sweeper_fails_the_ray_tasks_a_switch_left_behind():
+    repository = _Repository([])
+    sweeper = QueueSweeper(repository, abandoned_ray_grace_seconds=300)
+
+    await sweeper.run_once()
+
+    ((error, before, _limit),) = repository.abandoned_calls
+    assert "switched from Ray to the queue" in error
+    assert 295 < (datetime.now(UTC) - before).total_seconds() < 310
+
+
+class _FailingAbandonedStep(_Repository):
+    async def fail_abandoned_ray_jobs(self, *, error: str, before, limit: int = 100) -> int:
+        raise ConnectionError("postgres went away")
+
+
+async def test_a_failing_ray_cleanup_does_not_cost_the_rounds_poisoned_jobs_their_callback():
+    """The round has committed: those jobs are FAILED and no later round returns them."""
+    sent: list[str] = []
+
+    async def sender(url, partition, file_id, status, **kwargs):
+        sent.append(file_id)
+
+    repository = _FailingAbandonedStep([QueueSweepResult(lock_acquired=True, poisoned=("a", "b"))])
+    sweeper = QueueSweeper(repository, callback_sender=sender, abandoned_ray_grace_seconds=300)
+
+    result = await sweeper.run_once()  # the cleanup's error is logged, not raised
+    await sweeper.drain()
+
+    assert result.poisoned == ("a", "b")
+    assert sorted(sent) == ["file-a", "file-b"]
+    assert sorted(repository.cleared) == ["a", "b"]
+
+
+async def test_the_ray_cleanup_runs_after_the_rounds_callbacks_are_scheduled():
+    scheduled_when_cleanup_ran: list[int] = []
+
+    class _Ordered(_Repository):
+        async def fail_abandoned_ray_jobs(self, *, error: str, before, limit: int = 100) -> int:
+            scheduled_when_cleanup_ran.append(len(sweeper._sends))
+            return 0
+
+    async def sender(url, partition, file_id, status, **kwargs):
+        return None
+
+    sweeper = QueueSweeper(
+        _Ordered([QueueSweepResult(lock_acquired=True, poisoned=("a", "b"))]),
+        callback_sender=sender,
+        abandoned_ray_grace_seconds=300,
+    )
+
+    await sweeper.run_once()
+    await sweeper.drain()
+
+    assert scheduled_when_cleanup_ran == [2]
+
+
+async def test_the_ray_tasks_it_fails_are_counted_as_failed_documents(monkeypatch):
+    import services.workers.queue_sweeper as module
+
+    class _TwoAbandoned(_Repository):
+        async def fail_abandoned_ray_jobs(self, *, error: str, before, limit: int = 100) -> int:
+            return 2
+
+    seen: list[str] = []
+    monkeypatch.setattr(module, "record_document_terminal", seen.append)
+
+    await QueueSweeper(_TwoAbandoned([]), abandoned_ray_grace_seconds=300).run_once()
+
+    assert seen == ["FAILED", "FAILED"]
+
+
+async def test_a_ray_backend_sweeper_leaves_the_ray_tasks_to_the_ray_tracker():
+    repository = _Repository([])
+
+    await QueueSweeper(repository).run_once()
+
+    assert repository.abandoned_calls == []
 
 
 async def test_with_no_collection_yet_a_pending_removal_completes_without_a_delete():

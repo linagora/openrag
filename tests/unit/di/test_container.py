@@ -282,7 +282,12 @@ class TestCatalogStoreWiring:
 
     @staticmethod
     def _seeding_container(
-        calls: list, seed_users: list, seed_error: Exception | None = None, *, file_fences: str = "ray"
+        calls: list,
+        seed_users: list,
+        seed_error: Exception | None = None,
+        *,
+        file_fences: str = "ray",
+        indexing_backend: str = "ray",
     ) -> ServiceContainer:
         """A container whose startup steps only record their order."""
 
@@ -309,7 +314,9 @@ class TestCatalogStoreWiring:
         settings = settings.model_copy(
             update={
                 "auth": AuthConfig(seed_users=seed_users),
-                "loader": settings.loader.model_copy(update={"file_fences": file_fences}),
+                "loader": settings.loader.model_copy(
+                    update={"file_fences": file_fences, "indexing_backend": indexing_backend}
+                ),
             }
         )
         c = ServiceContainer(settings)
@@ -384,6 +391,30 @@ class TestCatalogStoreWiring:
                 await asyncio.gather(task, return_exceptions=True)
 
     @pytest.mark.asyncio
+    async def test_shutdown_waits_for_the_unserved_jobs_callbacks_before_the_pool_closes(self):
+        """They run after ``POST /queue/fail-unserved`` answered, and read and clear their token in Postgres."""
+        from di.container import ServiceContainer
+
+        order: list[str] = []
+
+        class _JobService:
+            async def drain(self):
+                await asyncio.sleep(0)
+                order.append("callbacks")
+
+        class _Store:
+            async def shutdown(self):
+                order.append("pool")
+
+        c = ServiceContainer()
+        c._job_service = _JobService()
+        c._catalog_store = _Store()
+
+        await c.shutdown()
+
+        assert order == ["callbacks", "pool"]
+
+    @pytest.mark.asyncio
     async def test_shutdown_cancels_the_superseded_upload_sweep(self):
         """The sweep loops for good: shutdown cancels it before closing the pool under it."""
         calls: list = []
@@ -402,6 +433,75 @@ class TestCatalogStoreWiring:
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("process", ["api", "worker"])
+    @pytest.mark.parametrize(("backend", "grace"), [("ray", None), ("queue", 300.0)])
+    async def test_the_sweeper_fails_abandoned_ray_tasks_only_with_the_queue_backend(
+        self, monkeypatch, backend, grace, process
+    ):
+        """With ``ray``, the default, those tasks are running: failing them would cut every long parse short."""
+        started: list[dict] = []
+
+        class _Sweeper:
+            def __init__(self, job_repo, **kwargs):
+                started.append(kwargs)
+
+            async def run_forever(self):
+                return None
+
+        monkeypatch.setattr("services.workers.queue_sweeper.QueueSweeper", _Sweeper)
+        c = self._seeding_container([], [], indexing_backend=backend)
+
+        await (c.initialize(seed_users=True) if process == "api" else c.initialize_indexing_worker())
+        assert c._queue_sweeper_task is not None
+        await c._queue_sweeper_task
+
+        assert [kwargs["abandoned_ray_grace_seconds"] for kwargs in started] == [grace]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("backend", "waiting", "logged"), [("ray", 3, True), ("ray", 0, False), ("queue", 3, False)]
+    )
+    async def test_startup_reports_the_queue_jobs_a_ray_backend_will_not_run(self, backend, waiting, logged):
+        async def count_unserved_queue_jobs():
+            return waiting
+
+        c = self._seeding_container([], [], indexing_backend=backend)
+        c._catalog_store.job_repo.count_unserved_queue_jobs = count_unserved_queue_jobs
+        records: list = []
+        sink = logger.add(lambda m: records.append(m.record), level="ERROR")
+        try:
+            await c._report_unserved_queue_jobs()
+        finally:
+            logger.remove(sink)
+
+        assert [record["extra"].get("queued_jobs") for record in records] == ([waiting] if logged else [])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("process", "reports"), [("api", 1), ("mcp", 0), ("worker", 0)])
+    async def test_only_the_api_startup_reports_the_unserved_jobs(self, monkeypatch, process, reports):
+        calls: list = []
+        c = self._seeding_container([], [])
+        monkeypatch.setattr(c, "_start_queue_sweeper", lambda: None)
+        monkeypatch.setattr(c, "_report_unserved_queue_jobs", lambda: _async_call(calls, "report"))
+
+        if process == "worker":
+            await c.initialize_indexing_worker()
+        else:
+            await c.initialize(seed_users=process == "api")
+
+        assert calls == ["report"] * reports
+
+    @pytest.mark.asyncio
+    async def test_a_failed_count_of_the_unserved_jobs_does_not_fail_startup(self):
+        async def count_unserved_queue_jobs():
+            raise RuntimeError("no database")
+
+        c = self._seeding_container([], [])
+        c._catalog_store.job_repo.count_unserved_queue_jobs = count_unserved_queue_jobs
+
+        await c._report_unserved_queue_jobs()
 
     @pytest.mark.asyncio
     async def test_seed_users_run_after_the_partitions_when_asked(self):

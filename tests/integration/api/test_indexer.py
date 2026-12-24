@@ -818,14 +818,27 @@ class TestUserQuotaEnforcement:
 class TestTaskCancellation:
     """Test task cancellation state transitions and queue info counters."""
 
-    def test_cancel_task_sets_cancelled_state(self, api_client, created_partition, pdf_file_path):
+    @pytest.fixture
+    def file_to_cancel(self, request, pdf_file_path, tmp_path):
+        """The PDF, or on ``queue`` a text that takes seconds to index.
+
+        A worker can commit the small PDF before the cancel arrives, which then answers 409.
+        """
+        if os.environ.get("INDEXING_BACKEND") != "queue":
+            return pdf_file_path, "application/pdf"
+        path = tmp_path / "to-cancel.txt"
+        path.write_text("\n\n".join(f"Paragraph {i} of {request.node.name}, to be cancelled." for i in range(20000)))
+        return path, "text/plain"
+
+    def test_cancel_task_sets_cancelled_state(self, api_client, created_partition, file_to_cancel):
         """Cancelling a task immediately after upload must set its state to CANCELLED."""
         file_id = "cancel-state-test-001"
 
-        with open(pdf_file_path, "rb") as f:
+        path, mimetype = file_to_cancel
+        with open(path, "rb") as f:
             response = api_client.post(
                 f"/indexer/partition/{created_partition}/file/{file_id}",
-                files={"file": (pdf_file_path.name, f, "application/pdf")},
+                files={"file": (path.name, f, mimetype)},
                 data={"metadata": "{}"},
             )
 
@@ -837,12 +850,16 @@ class TestTaskCancellation:
         assert cancel_response.status_code == 200
         assert "Cancellation signal sent" in cancel_response.json()["message"]
 
-        # State must be CANCELLED right after the cancel endpoint returns
+        if os.environ.get("INDEXING_BACKEND") == "queue":
+            # A job a worker already claimed is cancelled once that worker has stopped it.
+            wait_for_cancellation(api_client, task_id)
+
+        # On Ray, the state must be CANCELLED right after the cancel endpoint returns
         status_response = api_client.get(f"/indexer/task/{task_id}")
         assert status_response.status_code == 200
         assert status_response.json()["task_state"] == "CANCELLED"
 
-    def test_cancel_increments_total_cancelled(self, api_client, created_partition, pdf_file_path):
+    def test_cancel_increments_total_cancelled(self, api_client, created_partition, file_to_cancel):
         """Cancelling a task must increment total_cancelled in /queue/info."""
         info_before = api_client.get("/queue/info")
         assert info_before.status_code == 200
@@ -850,10 +867,11 @@ class TestTaskCancellation:
 
         file_id = "cancel-count-test-001"
 
-        with open(pdf_file_path, "rb") as f:
+        path, mimetype = file_to_cancel
+        with open(path, "rb") as f:
             response = api_client.post(
                 f"/indexer/partition/{created_partition}/file/{file_id}",
-                files={"file": (pdf_file_path.name, f, "application/pdf")},
+                files={"file": (path.name, f, mimetype)},
                 data={"metadata": "{}"},
             )
 
@@ -878,13 +896,13 @@ class TestTaskCancellation:
 
 
 @pytest.mark.skipif(
-    os.environ.get("FILE_FENCES", "ray") != "postgres",
-    reason="Postgres file fences only (#1430)",
+    os.environ.get("FILE_FENCES", "ray") != "postgres" or os.environ.get("INDEXING_BACKEND") == "queue",
+    reason="Postgres file fences on the Ray path only (#1430)",
 )
 class TestPostgresFileFences:
     """Run by the api-tests-postgres-fences job, where it fails if FILE_FENCES never reached the API.
 
-    On the Ray path a replace of a file being indexed is accepted.
+    On ``queue`` a replace of a file being indexed is accepted (``TestQueueReplace``).
     """
 
     def test_a_replace_while_the_file_is_indexing_is_refused(self, api_client, created_partition, tmp_path):
@@ -928,3 +946,32 @@ class TestPostgresFileFences:
         assert refused.json()["detail"].startswith("[DOCUMENT_INDEXING_IN_PROGRESS]")
         assert refused.json()["extra"]["existing_task_id"] == task_id
         wait_for_task(api_client, task_id)
+
+
+@pytest.mark.skipif(os.environ.get("INDEXING_BACKEND") != "queue", reason="the queue backend only (#1602)")
+class TestQueueReplace:
+    """Run by the api-tests-queue-backend job."""
+
+    def test_the_last_of_two_replaces_is_the_version_kept(self, api_client, created_partition):
+        """The queue refuses neither: a replace still waiting is cancelled, and one that runs is followed."""
+        url = f"/indexer/partition/{created_partition}/file/queued-replace-001"
+
+        def send(method: str, name: str) -> str:
+            response = api_client.request(
+                method,
+                url,
+                files={"file": (f"{name}.txt", f"The {name} version of the file.".encode(), "text/plain")},
+                data={"metadata": "{}"},
+            )
+            assert response.status_code in [201, 202], response.text
+            return get_task_id(response.json())
+
+        wait_for_task(api_client, send("POST", "original"))
+        second, third = send("PUT", "second"), send("PUT", "third")
+        wait_for_task(api_client, third)
+
+        state = api_client.get(f"/indexer/task/{second}").json()["task_state"]
+        assert state in {"CANCELLED", "COMPLETED"}
+        kept = api_client.get(f"/partition/{created_partition}/file/queued-replace-001")
+        assert kept.status_code == 200, kept.text
+        assert kept.json()["metadata"]["filename"] == "third.txt"

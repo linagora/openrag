@@ -38,6 +38,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from core.models.catalog import DocumentStatus, IndexationJob
+from core.observability.queue_metrics import record_queue_lease_lost
 from core.observability.ray_metrics import (
     initialize_ingest_counters,
     initialize_stage_writer_counters,
@@ -46,6 +47,7 @@ from core.observability.ray_metrics import (
 )
 from core.ports.job_repo import JobRepository
 from core.ports.task_state import TaskRef
+from core.utils.consts import metadata_kept_on_replace
 from core.utils.error_summary import failure_reason_from_exception
 from core.utils.failure_kind import classify_failure
 from core.utils.logging import get_logger
@@ -641,6 +643,8 @@ class QueueWorker:
         if run.stopped_by is None and run.task is not None and not run.task.done():
             run.stopped_by = reason
             run.task.cancel()
+            if reason != "shutdown":
+                record_queue_lease_lost(run.job.lane)
 
     # --- One job --------------------------------------------------------------------
 
@@ -726,8 +730,9 @@ class QueueWorker:
             if indexed_by_job == job.id:
                 # An earlier attempt committed and died before settling. It
                 # redoes the workspace attachment and settles with the degraded
-                # stages its commit recorded on the job. A replace's leftovers
-                # (the old chunks, original and topic tags) stay, for later cleanup.
+                # stages its commit recorded on the job. The topic tags were
+                # written with that commit. A replace's leftovers (the old
+                # chunks and original) stay, for later cleanup.
                 # A catalog lookup can outlast the lease. Verify ownership before
                 # writing workspace membership. A late cancel cannot undo a commit.
                 renewed = await self._jobs.heartbeat_jobs(
@@ -742,6 +747,16 @@ class QueueWorker:
                 return
             if not await self._task_state.start(task):
                 return
+            if replace:
+                # What the caller gave the previous version, under this
+                # request's own keys, as on the Ray path (#1425). Read by each
+                # attempt, not at the enqueue: this job holds the file's fence
+                # now, so a replace that ran before it has ended, and no
+                # metadata update can start before it ends. A delete can: it
+                # takes the fence, and this job's commit is then refused. The
+                # callback reads the job's row, so it echoes the request alone.
+                stored = await self._documents.get_file_metadata(job.file_id, job.partition)
+                metadata = {**metadata_kept_on_replace(stored), **metadata}
             # The registry first: an endpoint registered since this worker
             # started is loaded here (reload on a miss), before the check
             # embeds through it. Nothing is parsed before the check.

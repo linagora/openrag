@@ -23,8 +23,10 @@ same metrics, under the same names and labels, through `prometheus_client`. A
 worker serves them on its own port, behind the same `METRICS_TOKEN` as the API.
 The queries on this page cover them unchanged. A queue job is counted where it
 ends: by the worker that runs it, by the sweeper for the jobs it fails or
-cancels, and by the API for a queued job a user cancels. A queued job cancelled
-by a file or partition delete is not counted yet.
+cancels (the Ray tasks a switch to `queue` left unfinished included), and by the
+API for a queued job a user cancels or `POST /queue/fail-unserved` fails. A queued job cancelled
+by a file or partition delete, or superseded by a replacement upload, is not
+counted yet.
 
 Indexing runs in Ray actors, which are separate processes and often separate
 nodes; a `prometheus_client` counter incremented there is written to a registry
@@ -96,6 +98,8 @@ The Target column names the endpoint, by the backend that runs indexing:
 - `Ray, or queue worker and /metrics` — the same, but under `queue` the API's `/metrics` also counts
   the jobs that end in an API process: a queued job a user cancels, and those its sweeper fails or
   cancels. Sum over both targets, or these are missing.
+- `queue worker and /metrics`, `queue worker` — the queue's own counters, recorded where the event
+  happens. Sum over both targets when both are named.
 - `/metrics` — the API's only.
 - `both` — every process that makes the calls: the API, and the Ray actors or the queue workers.
 
@@ -114,6 +118,17 @@ Supporting metrics:
 
 | Metric | Type | Labels | Target | Answers |
 |---|---|---|---|---|
+| `openrag_jobs_claimed_total` | counter | `lane` | queue worker | Are workers taking jobs. Every attempt counts, so a job retried twice counts three times |
+| `openrag_jobs_reclaimed_total` | counter | `lane` | queue worker and `/metrics` | Jobs put back in the queue because their worker died or lost its connection |
+| `openrag_jobs_poison_total` | counter | `lane` | queue worker and `/metrics` | Jobs failed for good with `poison`: their attempts are used up |
+| `openrag_jobs_superseded_total` | counter | — | `/metrics` | Queued jobs cancelled by a newer replace of the same file |
+| `openrag_job_lease_lost_total` | counter | `lane` | queue worker | Runs a worker stopped because the job was no longer its own, or because its heartbeat failed and nothing renewed the lease any more |
+| `openrag_jobs_expired_leases` | gauge | `lane` | `/metrics` | Is the sweeper running. Expired leases not taken back yet: near `0` |
+| `openrag_job_heartbeat_lag_seconds` | gauge | `lane` | `/metrics` | Are workers alive. Longest time since a running job's last heartbeat: up to 30 s in a healthy lane, the job is lost at 90 s |
+| `openrag_jobs_waiting_dependency` | gauge | `lane` | `/metrics` | Jobs waiting to be tried again because a service they need was down |
+| `openrag_jobs_oldest_waiting_dependency_seconds` | gauge | `lane` | `/metrics` | The longest time between one's first such failure and its last. A job that only waits for a free worker, the service being back, adds nothing to it |
+| `openrag_jobs_committed_unfinished` | gauge | `lane` | `/metrics` | Jobs whose file is in the catalog but that haven't completed |
+| `openrag_jobs_oldest_committed_unfinished_seconds` | gauge | `lane` | `/metrics` | How long ago the oldest of them began writing its file's chunks (`files.indexed_at`) |
 | `openrag_ingest_queue_wait_seconds` | histogram | — | Ray or queue worker | Admission-to-processing latency |
 | `openrag_ingest_last_parse_completion_timestamp_seconds` | gauge | `pool` | Ray or queue worker | Progress watchdog — is a parser pool wedged. Last completed parse, or the pool's first use in the process |
 | `openrag_ingest_clock_skew_events_total` | counter | — | Ray or queue worker | Queue-wait measurements that came out negative |
@@ -156,6 +171,7 @@ Label values:
 - `result` — `success`, `retry`, `failure`
 - `stage` — `parse`, `caption`, `chunk`, `contextualize`, `topic_tag`, `embed`, `store`
 - `state` — `QUEUED`, `SERIALIZING`
+- `lane` — `cpu`, `gpu-marker`, `gpu-docling`, `remote`
 - `operation` — `embed`, `chat`, `completion` (text completions), `rerank`, `vlm`
 - `outcome` — `success`, `error`, `timeout`, `circuit_open`, `cancelled` (the caller gave
   up: a closed stream, its own deadline, or siblings cancelled after one failed; not a
@@ -248,23 +264,29 @@ corrupt the error rate of an endpoint the operator runs.
 ## `openrag_jobs_queued` and `openrag_jobs_oldest_queued_seconds`
 
 The indexing queue's lanes (`cpu`, `gpu-marker`, `gpu-docling`, `remote`), one series each, sampled
-during the scrape from the `jobs` table in one query. They are served by the API, which is always up,
+during the scrape from the `jobs` table in one query, whose cost doesn't grow with the size of the
+queued jobs. They are served by the API, which is always up,
 because a worker pool scaled to zero has nothing to export them.
 
 - **`openrag_jobs_queued`** counts every `QUEUED` job of the lane, including one waiting out a retry
   delay. It reacts to a burst.
-- **`openrag_jobs_oldest_queued_seconds`** is how long the longest-waiting job that a worker could claim
-  now has been claimable. It reacts to a lane that has stopped draining, however small. A job in its
+- **`openrag_jobs_oldest_queued_seconds`** is the age, counted from its `available_at`, of the oldest
+  job a worker could claim now. It reacts to a lane that has stopped draining, however small. A job in its
   retry delay, such as one waiting for a service that is down, or with a cancel requested, is not
   waiting for a worker and does not count, so an outage does not read as a stuck lane. Neither does a
   replace queued while another job still holds its file, such as the first upload of a long PDF: no
-  worker can take it until that job ends, so scaling out would not help. A lane with
-  nothing claimable reports `0`.
+  worker can take it until that job ends, so scaling out would not help. Nor does a job whose
+  partition was deleted, which the sweeper cancels. A lane with nothing claimable reports `0`.
+- The age's clock is `available_at`, not the moment the job became claimable. A replace keeps its
+  enqueue time there, so once the job it waited behind ends, it reports its whole wait, the fenced
+  part included, until a worker claims it: expect a step up at that moment, not a slow climb. A job
+  of a partition a delete is holding is still counted, for the few seconds the delete takes.
 - Both are the same number on every API replica: aggregate with `max`, never `sum`.
 - Every lane is published, with `0` when empty, whatever the backend. Under `INDEXING_BACKEND=ray` no
-  job is queued in a lane, so they stay at `0`.
+  job is queued in a lane, so they stay at `0`, unless a switch back from `queue` left jobs there.
 - If the `jobs` table cannot be read within two seconds, or the API booted degraded, both gauges are
-  withdrawn and the rest of `/metrics` is served. Absence means "could not be read", never "the queue
+  withdrawn. They are sampled at the same time as `openrag_ingest_tasks`, so the queue read adds no
+  wait of its own to a scrape and the rest of `/metrics` is served. Absence means "could not be read", never "the queue
   is empty". A KEDA Prometheus trigger holds its replicas on absence only if it sets
   `ignoreNullValues: "false"`, so the lane workers' scalers (#1589) set it: with the default `true`,
   an empty result counts as `0` and the lane can scale in. With `"false"` an empty
@@ -274,6 +296,28 @@ because a worker pool scaled to zero has nothing to export them.
 ```promql
 max by (lane) (openrag_jobs_oldest_queued_seconds)
 ```
+
+## The queue's other metrics
+
+Since UNRELEASED. They describe `INDEXING_BACKEND=queue`; with `ray` they stay at `0`, unless jobs
+were left in the queue by a switch back from `queue`.
+
+- **The six other gauges** are sampled from the `jobs` table as the two above are: the same number on
+  every API replica, so aggregate with `max`, every lane published, and withdrawn when the table can't
+  be read within two seconds. They have a query of their own, so a slow one never withdraws the two
+  gauges KEDA scales on.
+- **The five counters** are counted by the process that made the change, once its transaction has
+  committed: aggregate with `sum(rate(...))` over the API and the queue workers. Claims and lost
+  leases come from the workers' own `/metrics` (port `9464`) only. Reclaimed jobs come from
+  whichever process ran the sweeper's round, and poisoned ones from that process or the worker that
+  ran the job, so without the workers' target part of them is missing. A deployment that doesn't scrape the workers can still tell a dead one from the gauges.
+- `openrag_jobs_reclaimed_total` doesn't count a worker that shuts down: it gives its jobs back itself.
+  A job reclaimed after its worker died runs once more alone, so one bad file can't take others down
+  with it again.
+- A job waiting for a service that is down, or committed and unfinished, never shows up as a failure.
+  `OpenRagJobsWaitingOnDependency` and `OpenRagCommittedJobsUnfinished` alert on them once that age has
+  been over 15 minutes for 2 minutes. The first one looks at the highest age of the last 15 minutes,
+  so it stays up while a job is retried, and resolves up to 15 minutes late.
 
 ## `openrag_ingest_tasks` may be absent
 

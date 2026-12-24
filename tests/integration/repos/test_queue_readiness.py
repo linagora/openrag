@@ -8,6 +8,8 @@ import asyncpg
 import pytest
 from services.persistence.job_repo import PgJobRepository
 
+from .query_plans import explain_with_only_indexes
+
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")]
 
 
@@ -40,13 +42,12 @@ async def test_the_check_reads_one_entry_of_the_queues_index(postgres_store):
     await PgJobRepository(lambda: _Pool()).check_queue_readable()
 
     [query] = ran
-    async with postgres_store.pool.acquire() as conn, conn.transaction():
-        # The test table is nearly empty, where a scan of it is always cheapest.
-        await conn.execute("SET LOCAL enable_seqscan = off")
-        plan = "\n".join(row[0] for row in await conn.fetch(f"EXPLAIN {query}"))
+    # Either index that holds only the queued jobs serves it.
+    plan = await explain_with_only_indexes(
+        postgres_store.pool, "jobs", {"ix_jobs_queue_claim", "ix_jobs_queue_partition_claim"}, query
+    )
     assert plan.startswith("Limit"), plan
-    # Either index that holds only the queued jobs serves it; the planner picks by cost.
-    assert re.search(r"Scan using ix_jobs_queue_(partition_)?claim on jobs", plan), plan
+    assert re.search(r"Index (Only )?Scan using ix_jobs_queue_(partition_)?claim on jobs", plan), plan
 
 
 async def test_unfinished_partition_jobs_are_the_queues_queued_and_running_ones(postgres_store):

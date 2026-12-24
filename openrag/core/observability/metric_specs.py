@@ -399,12 +399,104 @@ JOBS_QUEUED = MetricSpec(
 
 #: What KEDA scales a lane's workers on, and what the backlog alert reads. Age
 #: reacts to a lane that has stopped draining, depth to a burst. Zero when no job
-#: of the lane is waiting for a worker (a job in its retry delay, a cancelled one
-#: and a replace behind another job's fence are not).
+#: of the lane is waiting for a worker (a job in its retry delay, a cancelled one,
+#: one of a deleted partition and a replace behind another job's fence are not).
+#: Counted from ``available_at``: a replace released from a fence counts that wait.
 JOBS_OLDEST_QUEUED_SECONDS = MetricSpec(
     name="openrag_jobs_oldest_queued_seconds",
-    description="Seconds the longest-waiting claimable job of a lane has waited for a worker",
+    description="Seconds since available_at of the oldest job of a lane a worker could claim now",
     kind="gauge",
+    labels=("lane",),
+)
+
+#: Sampled with the two above, from the same table. An expired lease is taken
+#: back by the next sweeper round, within seconds, so this stays near zero; it
+#: grows when no process sweeps.
+JOBS_EXPIRED_LEASES = MetricSpec(
+    name="openrag_jobs_expired_leases",
+    description="Running jobs whose lease expired and that no sweeper round has taken back yet, by lane",
+    kind="gauge",
+    labels=("lane",),
+)
+
+#: A worker renews its leases every 30 s and one lasts 90 s: a lag above 30 s is
+#: a missed heartbeat, and one near 90 s a worker about to lose its jobs. Zero when the lane runs nothing.
+JOB_HEARTBEAT_LAG_SECONDS = MetricSpec(
+    name="openrag_job_heartbeat_lag_seconds",
+    description="Longest time since the last heartbeat of a running job, by lane",
+    kind="gauge",
+    labels=("lane",),
+)
+
+#: A job waiting for a service that is down is retried for a day before it
+#: fails, so the outage has to be told by these, not by failures.
+JOBS_WAITING_DEPENDENCY = MetricSpec(
+    name="openrag_jobs_waiting_dependency",
+    description="Queued jobs whose last run found a service they need unavailable, by lane",
+    kind="gauge",
+    labels=("lane",),
+)
+JOBS_OLDEST_WAITING_DEPENDENCY_SECONDS = MetricSpec(
+    name="openrag_jobs_oldest_waiting_dependency_seconds",
+    description="Longest time between the first and the last try of a queued job that found a service unavailable, by lane",
+    kind="gauge",
+    labels=("lane",),
+)
+
+#: A committed job is retried with no limit and never failed, so a step after
+#: the commit that never succeeds shows up here and nowhere else.
+JOBS_COMMITTED_UNFINISHED = MetricSpec(
+    name="openrag_jobs_committed_unfinished",
+    description="Jobs whose file is in the catalog but that have not completed yet, by lane",
+    kind="gauge",
+    labels=("lane",),
+)
+JOBS_OLDEST_COMMITTED_UNFINISHED_SECONDS = MetricSpec(
+    name="openrag_jobs_oldest_committed_unfinished_seconds",
+    description="Longest time since a job that committed its file but has not completed began writing it, by lane",
+    kind="gauge",
+    labels=("lane",),
+)
+
+# Counted by the process whose transaction made the change, once it commits: a
+# claim by the queue worker, a replace's supersession by the API, an expired
+# lease by whichever process won the sweeper's round, API or worker. The queue
+# has no Ray process, so these have one backend.
+
+JOBS_CLAIMED_TOTAL = MetricSpec(
+    name="openrag_jobs_claimed_total",
+    description="Jobs taken from the queue by a worker, every attempt counted, by lane",
+    kind="counter",
+    labels=("lane",),
+)
+
+#: A worker that died, or lost its connection for a full lease. Zero in a
+#: healthy deployment: a worker that shuts down gives its jobs back itself.
+JOBS_RECLAIMED_TOTAL = MetricSpec(
+    name="openrag_jobs_reclaimed_total",
+    description="Jobs put back in the queue by the sweeper because their lease expired, by lane",
+    kind="counter",
+    labels=("lane",),
+)
+
+JOBS_POISON_TOTAL = MetricSpec(
+    name="openrag_jobs_poison_total",
+    description="Jobs failed for good after using up their attempts, by lane",
+    kind="counter",
+    labels=("lane",),
+)
+
+JOBS_SUPERSEDED_TOTAL = MetricSpec(
+    name="openrag_jobs_superseded_total",
+    description="Queued jobs cancelled because a newer replace of the same file was queued",
+    kind="counter",
+    labels=(),
+)
+
+JOB_LEASE_LOST_TOTAL = MetricSpec(
+    name="openrag_job_lease_lost_total",
+    description="Runs a worker stopped because the job's lease was lost, or no longer renewed, by lane",
+    kind="counter",
     labels=("lane",),
 )
 
@@ -537,6 +629,17 @@ ALL_SPECS: tuple[MetricSpec, ...] = (
     INGEST_TASKS,
     JOBS_QUEUED,
     JOBS_OLDEST_QUEUED_SECONDS,
+    JOBS_EXPIRED_LEASES,
+    JOB_HEARTBEAT_LAG_SECONDS,
+    JOBS_WAITING_DEPENDENCY,
+    JOBS_OLDEST_WAITING_DEPENDENCY_SECONDS,
+    JOBS_COMMITTED_UNFINISHED,
+    JOBS_OLDEST_COMMITTED_UNFINISHED_SECONDS,
+    JOBS_CLAIMED_TOTAL,
+    JOBS_RECLAIMED_TOTAL,
+    JOBS_POISON_TOTAL,
+    JOBS_SUPERSEDED_TOTAL,
+    JOB_LEASE_LOST_TOTAL,
     INFERENCE_REQUESTS_TOTAL,
     INFERENCE_DURATION_SECONDS,
     LLM_TOKENS_TOTAL,
@@ -589,8 +692,19 @@ __all__ = [
     "INGEST_STATUS_VALUES",
     "INGEST_TASKS",
     "INGEST_TASK_STATE_VALUES",
+    "JOBS_CLAIMED_TOTAL",
+    "JOBS_COMMITTED_UNFINISHED",
+    "JOBS_EXPIRED_LEASES",
+    "JOBS_OLDEST_COMMITTED_UNFINISHED_SECONDS",
     "JOBS_OLDEST_QUEUED_SECONDS",
+    "JOBS_OLDEST_WAITING_DEPENDENCY_SECONDS",
+    "JOBS_POISON_TOTAL",
     "JOBS_QUEUED",
+    "JOBS_RECLAIMED_TOTAL",
+    "JOBS_SUPERSEDED_TOTAL",
+    "JOBS_WAITING_DEPENDENCY",
+    "JOB_HEARTBEAT_LAG_SECONDS",
+    "JOB_LEASE_LOST_TOTAL",
     "LLM_TOKENS_TOTAL",
     "PARSER_POOL_VALUES",
     "STAGE_VALUES",

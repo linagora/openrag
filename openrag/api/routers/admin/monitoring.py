@@ -27,9 +27,11 @@ from core.config.infrastructure import ServerConfig
 from core.observability.metrics_access import metrics_access_refusal
 from core.observability.monitoring import (
     clear_ingest_task_counts,
+    clear_queue_lane_health,
     clear_queue_lane_stats,
     get_metrics,
     set_ingest_task_counts,
+    set_queue_lane_health,
     set_queue_lane_stats,
 )
 from core.utils.logging import get_logger
@@ -84,6 +86,22 @@ async def _refresh_queue_lane_stats(request: Request) -> None:
     except Exception as exc:  # noqa: BLE001 - the scrape must survive any of this
         clear_queue_lane_stats()
         logger.debug(f"queue lane gauges not sampled for this scrape: {exc}")
+
+
+async def _refresh_queue_lane_health(request: Request) -> None:
+    """Sample the queue's leases, outage waits and unfinished commits per lane.
+
+    Its own query and its own failure: KEDA scales on the two gauges above,
+    which must not go absent because this read was slow.
+    """
+    try:
+        service = get_job_service(request)
+        set_queue_lane_health(
+            await asyncio.wait_for(service.get_queue_lane_health(), timeout=_QUEUE_INFO_TIMEOUT_SECONDS)
+        )
+    except Exception as exc:  # noqa: BLE001 - the scrape must survive any of this
+        clear_queue_lane_health()
+        logger.debug(f"queue health gauges not sampled for this scrape: {exc}")
 
 
 #: Serialises refresh-then-collect. ``openrag_ingest_tasks`` is a process-global
@@ -143,8 +161,19 @@ async def _render_metrics(request: Request) -> Response:
             except Exception:
                 # A scrape must remain available while readiness dependencies fail.
                 pass
-        await _refresh_ingest_tasks(request)
-        await _refresh_queue_lane_stats(request)
+        # At once, not one after the other: each gives up after
+        # ``_QUEUE_INFO_TIMEOUT_SECONDS`` (a cancelled query then still ends its
+        # transaction, which a silent Postgres can delay) and never raises, so
+        # the scrape waits for the slowest one only and keeps the budget it had
+        # before the queue gauges, for the rest of the exposition and for the next
+        # scrape waiting on the lock. ``return_exceptions``: a cancelled scrape
+        # keeps the lock until all three have stopped, not only the first.
+        await asyncio.gather(
+            _refresh_ingest_tasks(request),
+            _refresh_queue_lane_stats(request),
+            _refresh_queue_lane_health(request),
+            return_exceptions=True,
+        )
         content = await asyncio.to_thread(get_metrics)
     return Response(content=content, media_type="text/plain; version=0.0.4; charset=utf-8")
 

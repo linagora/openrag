@@ -136,10 +136,14 @@ def test_the_worker_leaves_the_migrations_to_the_api() -> None:
     assert create_catalog_store(worker)._run_migrations is False
 
 
-def _settings(file_fences: str = "postgres", audio: str = "OpenAIAudioLoader") -> SimpleNamespace:
+def _settings(
+    file_fences: str = "postgres", audio: str = "OpenAIAudioLoader", indexing_backend: str = "ray"
+) -> SimpleNamespace:
     loaders = {"pdf": "MarkerLoader", "mp3": audio, "wav": audio}
     file_loaders = SimpleNamespace(model_dump=lambda: dict(loaders))
-    return SimpleNamespace(loader=SimpleNamespace(file_fences=file_fences, file_loaders=file_loaders))
+    return SimpleNamespace(
+        loader=SimpleNamespace(file_fences=file_fences, file_loaders=file_loaders, indexing_backend=indexing_backend)
+    )
 
 
 def test_it_refuses_to_start_without_postgres_fences(monkeypatch) -> None:
@@ -156,10 +160,12 @@ def test_it_refuses_to_start_without_the_callback_key(monkeypatch) -> None:
         indexing_worker.check_settings(_settings())
 
 
-def test_it_starts_with_both(monkeypatch) -> None:
+@pytest.mark.parametrize("backend", ["ray", "queue"])
+def test_it_starts_on_either_backend(monkeypatch, backend) -> None:
+    """On ``ray`` too: a worker finishes the jobs a rollback left committed but unsettled."""
     monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
 
-    indexing_worker.check_settings(_settings())
+    indexing_worker.check_settings(_settings(indexing_backend=backend))
 
 
 def test_it_refuses_the_local_whisper_loader(monkeypatch) -> None:
