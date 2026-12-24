@@ -39,7 +39,7 @@ from core.config import load_config
 from core.config.indexing_backend import check_indexing_backend, uses_ray
 from core.utils.logging import get_logger
 from di.container import ServiceContainer
-from di.workers import ensure_worker_bootstrap
+from di.workers import ensure_worker_bootstrap, use_process_concurrency_limiter
 from mcp.server.fastmcp import FastMCP
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
@@ -100,6 +100,7 @@ async def _startup() -> None:
         ensure_worker_bootstrap(config)
     else:
         logger.info("MCP server: the indexing backend is queue, Ray is not started")
+        use_process_concurrency_limiter(config)
     container = ServiceContainer(config)
     try:
         await container.initialize()

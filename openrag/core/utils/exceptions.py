@@ -300,6 +300,23 @@ class ConflictError(OpenRAGError):
         super().__init__(message, code=code, status_code=409, **kwargs)
 
 
+class PdfLoaderNeedsRayError(ConflictError):
+    """A PDF whose loader converts on Ray, read by a process that has none.
+
+    ``extractText`` parses in the API process. With ``INDEXING_BACKEND=queue``
+    that process runs no Ray, so a PDF read by Marker or Docling is refused
+    (#1602). Indexing the same file works: a queue worker converts it.
+    """
+
+    def __init__(self, loader: str, **kwargs):
+        super().__init__(
+            f"This server can't extract the text of a PDF on request: its PDF loader ({loader}) runs in the "
+            "indexing workers only. Index the file instead, or ask an administrator to set another PDFLOADER.",
+            code="PDF_LOADER_NEEDS_RAY",
+            **kwargs,
+        )
+
+
 class FileFenceLostError(ConflictError):
     """A catalog write whose operation no longer holds the file's fence (#1430).
 

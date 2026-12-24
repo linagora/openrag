@@ -161,7 +161,7 @@ def is_known_default(value: str) -> bool:
     return value.strip().casefold() in KNOWN_DEFAULT_SECRETS
 
 
-def _is_valid_fernet_key(value: str) -> bool:
+def is_valid_fernet_key(value: str) -> bool:
     """Accept the same encoded key forms as cryptography.Fernet."""
     try:
         return len(base64.urlsafe_b64decode(value)) == 32
@@ -198,7 +198,7 @@ def secret_value_problem(
             condition_var, condition_value = spec.required_when
             actual = (env or {}).get(condition_var, "token").strip().casefold()
             validate_format = actual == condition_value.casefold()
-        if validate_format and not _is_valid_fernet_key(value):
+        if validate_format and not is_valid_fernet_key(value):
             return f"{spec.env_var} must be a valid Fernet key. Supply a generated value."
     return None
 
@@ -211,5 +211,6 @@ __all__ = [
     "SECRET_SPECS",
     "SecretSpec",
     "is_known_default",
+    "is_valid_fernet_key",
     "secret_value_problem",
 ]

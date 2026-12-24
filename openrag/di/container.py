@@ -32,6 +32,7 @@ from core.embeddings import embedder_registry
 from core.llm import llm_registry
 from core.observability.inference_metrics import DEFAULT_PROVIDER, set_provider_name
 from core.rerankers import reranker_registry
+from core.utils.exceptions import ConfigError
 from core.utils.logging import get_logger
 from core.vlm import vlm_registry
 from di.embedders import register_embedders
@@ -83,6 +84,9 @@ if TYPE_CHECKING:
 
 
 logger = get_logger()
+
+#: How long a Ray task untouched may stay unfinished before the queue sweeper fails it.
+_ABANDONED_RAY_GRACE_SECONDS = 300.0
 
 _NO_SETTINGS_MESSAGE = (
     "ServiceContainer was constructed without a Settings instance — "
@@ -164,6 +168,29 @@ class ServiceContainer:
         if self._settings is None:
             raise RuntimeError(_NO_SETTINGS_MESSAGE)
         return self._settings
+
+    def _uses_ray(self) -> bool:
+        """Whether indexing runs on Ray (``INDEXING_BACKEND=ray``) rather than the Postgres queue.
+
+        With ``queue`` nothing built here for indexing looks up a Ray actor:
+        the dispatcher enqueues in ``jobs``, and the task reads, the pending
+        counts and the "indexing in progress" checks read that table.
+        """
+        from core.config.indexing_backend import uses_ray
+
+        return uses_ray(self._require_settings())
+
+    def _ray_task_state_factory(self) -> Callable[[], Any] | None:
+        """The Ray task-state actor's lookup, or ``None`` with the queue backend."""
+        if not self._uses_ray():
+            return None
+        from services.workers.bootstrap import get_task_state_manager
+
+        return get_task_state_manager
+
+    def _queue_job_counter(self) -> Callable[[str], Awaitable[int]] | None:
+        """A partition's unfinished queue jobs, with the queue backend: what Ray's active tasks count otherwise."""
+        return None if self._uses_ray() else self.job_repo.count_unfinished_partition_jobs
 
     def _missing_named_factory(self, _kind: str):
         def factory(_name: str = "default"):
@@ -277,7 +304,32 @@ class ServiceContainer:
                 )
             if seed_users and self._queue_sweeper_task is None:
                 self._start_queue_sweeper()
+            if seed_users:
+                await self._report_unserved_queue_jobs()
         self._initialized = True
+
+    async def _report_unserved_queue_jobs(self) -> None:
+        """Log queued jobs a Ray backend will never run (a rollback from the queue).
+
+        IDX_03, "Switching a deployment between backends": the API logs an error
+        with their count, and ``POST /queue/fail-unserved`` fails them. Never
+        blocks or fails startup.
+        """
+        try:
+            from core.config.indexing_backend import uses_ray
+
+            if self._settings is None or not uses_ray(self._settings):
+                return
+            queued = await self.job_repo.count_unserved_queue_jobs()
+        except Exception:
+            logger.exception("Could not count the queued jobs a Ray backend will not run")
+            return
+        if queued:
+            logger.error(
+                "INDEXING_BACKEND=ray, but queue jobs are still waiting and nothing will run them. "
+                "Fail them with POST /queue/fail-unserved, or set INDEXING_BACKEND=queue.",
+                queued_jobs=queued,
+            )
 
     async def initialize_indexing_worker(self) -> None:
         """Open what a queue worker process needs, and start the queue's sweeper in it.
@@ -306,11 +358,20 @@ class ServiceContainer:
         probes per round. Never blocks or fails startup.
         """
         try:
-            from services.workers.queue_sweeper import QueueSweeper
-
             # The vector store removes the chunks of jobs that ended with no
             # later run; without one the records wait for a process that has.
-            self._queue_sweeper = QueueSweeper(self.job_repo, vector_store=self._vector_store)
+            from core.config.indexing_backend import uses_ray
+            from services.workers.queue_sweeper import QueueSweeper
+
+            self._queue_sweeper = QueueSweeper(
+                self.job_repo,
+                vector_store=self._vector_store,
+                # With the queue no Ray tracker runs, so the sweeper settles the
+                # Ray tasks a switch left behind (IDX_03, "Switching ...").
+                abandoned_ray_grace_seconds=(
+                    None if self._settings is None or uses_ray(self._settings) else _ABANDONED_RAY_GRACE_SECONDS
+                ),
+            )
             self._queue_sweeper_task = asyncio.create_task(self._queue_sweeper.run_forever(), name="queue-sweeper")
         except Exception:
             logger.exception("Queue sweeper not started; expired queue leases wait for another process")
@@ -356,10 +417,12 @@ class ServiceContainer:
             sweeper_task.cancel()
             await asyncio.gather(sweeper_task, return_exceptions=True)
         sweeper, self._queue_sweeper = self._queue_sweeper, None
-        if sweeper is not None:
+        # The sweeper's callbacks, and those of POST /queue/fail-unserved.
+        drains = [source.drain() for source in (sweeper, self._job_service) if source is not None]
+        if drains:
             # Before the pool closes: a callback in flight clears its token.
             try:
-                await asyncio.wait_for(sweeper.drain(), timeout=10)
+                await asyncio.wait_for(asyncio.gather(*drains), timeout=10)
             except Exception:  # the hourly token sweep clears what is left
                 logger.warning("Queue callbacks still in flight at shutdown were dropped")
         try:
@@ -557,7 +620,6 @@ class ServiceContainer:
         """PartitionService — lazily built, cached for the container's lifetime."""
         if self._partition_service is None:
             from services.orchestrators.partition_service import PartitionService
-            from services.workers.bootstrap import get_task_state_manager
 
             settings = self._require_settings()
             self._partition_service = PartitionService(
@@ -568,7 +630,8 @@ class ServiceContainer:
                 user_repo=self.user_repo,
                 collection=settings.vectordb.collection_name,
                 config=settings,
-                task_state_manager_factory=get_task_state_manager,
+                task_state_manager_factory=self._ray_task_state_factory(),
+                count_unfinished_jobs=self._queue_job_counter(),
                 prompt_repo=self.prompt_repo,
                 topic_tag_repo=self.topic_tag_repo,
                 originals_cleaner=self.originals_cleaner,
@@ -580,7 +643,6 @@ class ServiceContainer:
         """EmbedderSwapService — lazily built, cached for the container's lifetime."""
         if self._embedder_swap_service is None:
             from services.orchestrators.embedder_swap_service import EmbedderSwapService
-            from services.workers.bootstrap import get_task_state_manager
 
             settings = self._require_settings()
             self._embedder_swap_service = EmbedderSwapService(
@@ -593,7 +655,8 @@ class ServiceContainer:
                 collection=settings.vectordb.collection_name,
                 model_endpoint_repo=self.model_endpoint_repo,
                 refresh_endpoints=lambda: self.model_endpoint_service.load_all(),
-                task_state_manager_factory=get_task_state_manager,
+                task_state_manager_factory=self._ray_task_state_factory(),
+                count_unfinished_jobs=self._queue_job_counter(),
             )
         return self._embedder_swap_service
 
@@ -810,30 +873,18 @@ class ServiceContainer:
     def indexing_service(self) -> IndexingService:
         """IndexingService — lazily built, cached for the container's lifetime.
 
-        Phase 9B routes new indexing jobs through the thin ``IndexerPool``
-        actor while delete/update/copy remain on the legacy actor path.
+        With ``INDEXING_BACKEND=ray`` it dispatches through the Ray
+        ``IndexerPool`` and its actors; with ``queue``, through
+        ``QueueDispatcher``, which enqueues in ``jobs`` for a queue worker.
         """
         if self._indexing_service is None:
             from services.orchestrators.indexing_service import IndexingService
-            from services.workers.dispatcher import from_ray_namespace
 
             settings = self._require_settings()
             self._indexing_service = IndexingService(
                 document_repo=self.document_repo,
                 workspace_repo=self.workspace_repo,
-                dispatcher=from_ray_namespace(
-                    vector_store=self.vector_store,
-                    document_repo=self.document_repo,
-                    workspace_repo=self.workspace_repo,
-                    collection=settings.vectordb.collection_name,
-                    job_repo=self.job_repo,
-                    file_fence_repo=(
-                        self.catalog_store.file_fence_repo if settings.loader.file_fences == "postgres" else None
-                    ),
-                    originals_cleaner=self.originals_cleaner,
-                    upload_store=self.upload_store,
-                    partition_repo=self.partition_repo,
-                ),
+                dispatcher=self._indexing_dispatcher(settings),
                 config=settings,
                 partition_service=self.partition_service,
                 preset_service=self.preset_service,
@@ -842,16 +893,51 @@ class ServiceContainer:
             )
         return self._indexing_service
 
+    def _indexing_dispatcher(self, settings: Settings) -> Any:
+        """The dispatcher for ``INDEXING_BACKEND``: the Ray actors' or the Postgres queue's."""
+        file_fence_repo = self.catalog_store.file_fence_repo if settings.loader.file_fences == "postgres" else None
+        common = {
+            "vector_store": self.vector_store,
+            "document_repo": self.document_repo,
+            "workspace_repo": self.workspace_repo,
+            "collection": settings.vectordb.collection_name,
+            "file_fence_repo": file_fence_repo,
+            "originals_cleaner": self.originals_cleaner,
+            "upload_store": self.upload_store,
+            "partition_repo": self.partition_repo,
+        }
+        if self._uses_ray():
+            from services.workers.dispatcher import from_ray_namespace
+
+            return from_ray_namespace(job_repo=self.job_repo, **common)
+        if file_fence_repo is None:
+            # check_indexing_backend refuses this at startup; a container
+            # built without that check must not dispatch unfenced either.
+            raise ConfigError(
+                f"FILE_FENCES={settings.loader.file_fences} with INDEXING_BACKEND=queue: a queue job holds "
+                "its file's fence in Postgres. Set FILE_FENCES=postgres, or set INDEXING_BACKEND=ray.",
+                code="INDEXING_BACKEND_CONFLICT",
+            )
+        from services.workers.queue_dispatcher import QueueDispatcher
+
+        return QueueDispatcher(job_repo=self.job_repo, settings=settings, **common)
+
     @property
     def job_service(self) -> JobService:
         """JobService — lazily built, cached for the container's lifetime.
 
-        Wraps the ``TaskStateManager`` Ray actor directly (8H excepts
-        JobService); resolved lazily so the actor only needs to exist at
-        first request.
+        With ``INDEXING_BACKEND=ray`` it wraps the ``TaskStateManager`` Ray
+        actor directly (8H excepts JobService), resolved lazily so the actor
+        only needs to exist at first request. With ``queue`` it reads ``jobs``
+        and ``job_stage_state`` only.
         """
         if self._job_service is None:
             from services.orchestrators.job_service import JobService
+
+            if not self._uses_ray():
+                self._job_service = JobService(task_state_manager=None, job_repo=self.job_repo)
+                return self._job_service
+
             from services.workers.bootstrap import get_stage_progress_manager, get_task_state_manager
 
             self._job_service = JobService(
@@ -867,7 +953,7 @@ class ServiceContainer:
 
         The serializer is the in-process ``ParserFileSerializer`` — it runs the
         parser dispatcher directly (GPU backends still dispatch to their pool
-        actors) and implements the ``FileSerializer`` port, so the orchestrator
+        actors, or are refused without Ray) and implements the ``FileSerializer`` port, so the orchestrator
         stays decoupled from the parser/Ray infrastructure.
         """
         if self._conversion_service is None:
