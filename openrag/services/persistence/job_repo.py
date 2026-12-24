@@ -26,6 +26,7 @@ from core.models.catalog import (
     FILE_FENCE_TTL_SECONDS,
     INDEXING_CONTENT_CLAIM_TOKEN_PREFIX,
     QUEUE_CONTENT_CLAIM_TOKEN_PREFIX,
+    QUEUE_LANES,
     TERMINAL_TASK_STATES,
     DocumentStatus,
     FileFenceKind,
@@ -43,12 +44,19 @@ from core.models.stage_progress import (
 )
 from core.models.user import FileSlotGrant
 from core.observability.metric_specs import STAGE_VALUES
+from core.observability.queue_metrics import (
+    record_queue_job_claimed,
+    record_queue_job_poisoned,
+    record_queue_job_reclaimed,
+    record_queue_jobs_superseded,
+)
 from core.ports.job_repo import (
     JobListSnapshot,
     JobRepository,
     QueueCallback,
     QueueCancelOutcome,
     QueueFailOutcome,
+    QueueLaneHealth,
     QueueLaneStats,
     QueueSettleOutcome,
     QueueSweepResult,
@@ -148,6 +156,7 @@ _BUSY_UPLOAD_KEY_DEFER_SECONDS = 30.0
 # One sweeper round per cluster (IDX_03B_SPEC section 7): a transaction-level
 # advisory lock, so a process that dies mid-round lets go of it at once.
 _SWEEPER_LOCK_KEY = 0x0B5E_E9E7  # "openrag queue sweeper"
+
 _STAGE_EVENT_COLUMNS = (
     "event_id, task_id, attempt, sequence, invocation_id, stage_id, stage_rank, "
     "status, occurred_at, duration_ms, failure_effect"
@@ -197,6 +206,20 @@ class _PgJobListSnapshot:
             limit=limit,
             _connection=self._connection,
         )
+
+
+@asynccontextmanager
+async def _after_commit() -> AsyncIterator[list[Callable[[], None]]]:
+    """The queue events of a transaction, counted once it has committed.
+
+    Entered just outside the transaction, so it exits after the commit: a
+    refusal or a rollback inside raises through it, and what was undone is
+    never counted.
+    """
+    events: list[Callable[[], None]] = []
+    yield events
+    for record in events:
+        record()
 
 
 def _retry_backoff(failures: int) -> float:
@@ -390,6 +413,7 @@ class PgJobRepository(JobRepository):
 
         async with (
             nullcontext(_connection) if _connection is not None else self.pool.acquire() as conn,
+            _after_commit() as events,
             conn.transaction(isolation="read_committed"),
         ):
             # Serialize retries for this job ID, including unlimited users for
@@ -613,6 +637,7 @@ class PgJobRepository(JobRepository):
                 # rolls back both the insert and the supersession.
                 await self._check_queue_limits(conn, job.partition, job.user_id, user_limit, incoming=0)
                 superseded_ids = [old_job["id"] for old_job in superseded]
+                events.append(lambda: record_queue_jobs_superseded(len(superseded_ids)))
                 if superseded_ids:
                     await release_queue_content_claims_on(conn, superseded_ids)
                     await conn.execute(
@@ -790,7 +815,11 @@ class PgJobRepository(JobRepository):
             return []
         # Each statement needs a fresh snapshot: the holder re-check, the fence
         # existence check after the creation lock, the refill's running counts.
-        async with self.pool.acquire() as connection, connection.transaction(isolation="read_committed"):
+        async with (
+            self.pool.acquire() as connection,
+            _after_commit() as events,
+            connection.transaction(isolation="read_committed"),
+        ):
             await connection.execute("SET LOCAL jit = off")
             own = await connection.fetchrow(
                 """
@@ -1199,6 +1228,7 @@ class PgJobRepository(JobRepository):
                 lease_seconds,
             )
             renewed_by_id = {row["id"]: self._row_to_job(row) for row in rows}
+            events.extend(lambda lane=job.lane: record_queue_job_claimed(lane) for job in claimed)
             return [renewed_by_id[job.id] for job in claimed]
 
     async def heartbeat_jobs(
@@ -1603,14 +1633,14 @@ class PgJobRepository(JobRepository):
         error_reason: str,
         failure: Failure,
     ) -> QueueFailOutcome:
-        async with self.pool.acquire() as connection, connection.transaction():
+        async with self.pool.acquire() as connection, _after_commit() as events, connection.transaction():
             located = await self._lock_queue_file(connection, job_id)
             if located is None:
                 return "stale"
             await lock_job_users_on(connection, job_id)
             row = await connection.fetchrow(
                 """
-                SELECT failures, max_attempts, first_failed_at, run_alone, cancel_requested, cancel_reason,
+                SELECT lane, failures, max_attempts, first_failed_at, run_alone, cancel_requested, cancel_reason,
                        clock_timestamp() AS now
                   FROM jobs
                  WHERE id = $1 AND attempt = $2 AND lease_owner = $3 AND status = 'SERIALIZING'
@@ -1691,6 +1721,7 @@ class PgJobRepository(JobRepository):
             if kind == "retryable":
                 if failures + 1 >= row["max_attempts"]:
                     await end(DocumentStatus.FAILED, POISON, charge=True)
+                    events.append(lambda: record_queue_job_poisoned(row["lane"]))
                     return "poisoned"
                 await self._requeue(
                     connection,
@@ -2168,7 +2199,7 @@ class PgJobRepository(JobRepository):
             raise ValueError("Queue sweep batch_size must be positive.")
         reclaimed = sent_solo = cancelled = committed = 0
         poisoned: list[str] = []
-        async with self.pool.acquire() as connection, connection.transaction():
+        async with self.pool.acquire() as connection, _after_commit() as events, connection.transaction():
             if not await connection.fetchval("SELECT pg_try_advisory_xact_lock($1)", _SWEEPER_LOCK_KEY):
                 return QueueSweepResult(lock_acquired=False)
 
@@ -2179,7 +2210,7 @@ class PgJobRepository(JobRepository):
             after_expiry, after_id = self._expired_cursor or (None, None)
             expired = await connection.fetch(
                 """
-                SELECT id, partition, file_id, lease_expires_at
+                SELECT id, lane, partition, file_id, lease_expires_at
                   FROM jobs
                  WHERE status = 'SERIALIZING' AND lane IS NOT NULL AND lease_expires_at < clock_timestamp()
                    AND ($2::timestamptz IS NULL OR (lease_expires_at, id) > ($2::timestamptz, $3::text))
@@ -2197,12 +2228,15 @@ class PgJobRepository(JobRepository):
                 outcome = await self._sweep_repair(
                     connection, lambda candidate=candidate: self._reclaim_expired(connection, candidate)
                 )
+                if outcome in ("reclaimed", "solo", "committed"):
+                    events.append(lambda lane=candidate["lane"]: record_queue_job_reclaimed(lane))
                 if outcome == "reclaimed":
                     reclaimed += 1
                 elif outcome == "solo":
                     sent_solo += 1
                 elif outcome == "poisoned":
                     poisoned.append(candidate["id"])
+                    events.append(lambda lane=candidate["lane"]: record_queue_job_poisoned(lane))
                 elif outcome == "cancelled":
                     cancelled += 1
                 elif outcome == "committed":
@@ -2542,11 +2576,13 @@ class PgJobRepository(JobRepository):
             await self._requeue(
                 connection,
                 job_id=row["id"],
-                # A crash records nothing of its own: the last failure, and
-                # the start of an outage the job was waiting out, stay.
+                # A crash records nothing of its own: the last failure's text,
+                # and the start of an outage the job was waiting out, stay. Not
+                # its code: with this delay it would read as one more failure of
+                # that service (``queue_lane_health``).
                 error=row["error"],
                 error_reason=row["error_reason"],
-                error_code=row["error_code"],
+                error_code=None,
                 charge=True,
                 first_failed_at=row["first_failed_at"],
                 run_alone=True,
@@ -3038,40 +3074,141 @@ class PgJobRepository(JobRepository):
         )
         return {row["status"]: int(row["count"]) for row in rows}
 
+    async def _fetch_without_jit(self, query: str, *args: Any) -> list[asyncpg.Record]:
+        """For the scrape's queries. Without statistics on a small table they join, their
+        estimated cost makes Postgres compile them each time, about 400 ms for nothing."""
+        async with self.pool.acquire() as connection, connection.transaction(readonly=True):
+            await connection.execute("SET LOCAL jit = off")
+            return await connection.fetch(query, *args)
+
     async def queue_lane_stats(self) -> dict[str, QueueLaneStats]:
-        # One pass over the partial index of QUEUED queue jobs. ``clock_timestamp``,
-        # not ``now()``: the age is read at the moment of the scrape. The age
-        # skips what a claim would skip: a job in its retry delay, a cancelled
-        # one, one whose partition was deleted (the sweeper cancels it), and a
-        # replace whose fence another holder keeps. ``COUNT(*)`` still counts
-        # every queued job.
-        rows = await self.pool.fetch(
+        # The depth is one pass over the QUEUED queue jobs. The age needs only
+        # the oldest claimable job, across every priority (a claim takes the
+        # highest priority first), so it doesn't evaluate the claim's
+        # conditions (a fence probe, the payload) on every queued job, which
+        # takes seconds on a deep queue (#1703): it walks each lane in
+        # ``available_at`` order and stops at the first claimable one. The
+        # claim's index has the priority before ``available_at``, so ``heads``
+        # hops from one priority of the lane to the next and each is walked on
+        # its own. ``statement_timestamp()``, the moment of the scrape: unlike
+        # ``clock_timestamp()`` it bounds the index scan, so the jobs still in
+        # their retry delay aren't read either.
+        #
+        # The age skips what a claim would skip: a job in its retry delay, a
+        # cancelled one, one whose partition was deleted (the sweeper cancels
+        # it), and a replace whose fence another holder keeps. The depth still
+        # counts every queued job.
+        rows = await self._fetch_without_jit(
             """
-            SELECT j.lane,
-                   COUNT(*)::int AS queued,
-                   EXTRACT(EPOCH FROM clock_timestamp() - MIN(j.available_at)
-                           FILTER (
-                               WHERE j.available_at <= clock_timestamp() AND NOT j.cancel_requested
-                                 AND """
+            WITH RECURSIVE depths AS (
+                SELECT lane, COUNT(*)::int AS queued
+                  FROM jobs
+                 WHERE status = 'QUEUED' AND lane IS NOT NULL
+                 GROUP BY lane
+            ),
+            heads(lane, priority) AS (
+                SELECT l.lane,
+                       (SELECT MAX(j.priority) FROM jobs j WHERE j.status = 'QUEUED' AND j.lane = l.lane)
+                  FROM unnest($2::text[]) AS l(lane)
+                UNION ALL
+                SELECT h.lane,
+                       (SELECT MAX(j.priority) FROM jobs j
+                         WHERE j.status = 'QUEUED' AND j.lane = h.lane AND j.priority < h.priority)
+                  FROM heads h
+                 WHERE h.priority IS NOT NULL
+            ),
+            oldest AS (
+                SELECT h.lane, MIN(first.available_at) AS available_at
+                  FROM heads h
+                 CROSS JOIN LATERAL (
+                       SELECT j.available_at
+                         FROM jobs j
+                        WHERE j.status = 'QUEUED' AND j.lane = h.lane AND j.priority = h.priority
+                          AND j.available_at <= statement_timestamp() AND NOT j.cancel_requested
+                          AND """
             + _partition_of_the_job_exists("j")
             + """
-                                 AND NOT ("""
+                          AND NOT ("""
             + _replace_behind_a_fence("j", "$1")
             + """)
-                           )
-                   )::float8 AS oldest_waiting_seconds
-              FROM jobs j
-             WHERE j.status = 'QUEUED' AND j.lane IS NOT NULL
-             GROUP BY j.lane
+                        ORDER BY j.available_at
+                        LIMIT 1
+                  ) first
+                 GROUP BY h.lane
+            )
+            SELECT d.lane, d.queued,
+                   EXTRACT(EPOCH FROM statement_timestamp() - o.available_at)::float8 AS oldest_waiting_seconds
+              FROM depths d
+              LEFT JOIN oldest o ON o.lane = d.lane
             """,
             _TERMINAL_STATUSES,
+            list(QUEUE_LANES),
         )
         return {
-            row["lane"]: QueueLaneStats(
-                queued=row["queued"],
-                oldest_waiting_seconds=None
-                if row["oldest_waiting_seconds"] is None
-                else max(0.0, row["oldest_waiting_seconds"]),
+            row["lane"]: QueueLaneStats(queued=row["queued"], oldest_waiting_seconds=row["oldest_waiting_seconds"])
+            for row in rows
+        }
+
+    async def queue_lane_health(self) -> dict[str, QueueLaneHealth]:
+        # The leases come from the partial index of running queue jobs, few at
+        # any time. The other two read the queued jobs once each; only a job
+        # that already ran (``attempt > 0``) can be committed or have failed,
+        # so the catalog is asked about those alone. ``indexed_at`` is set when
+        # the job begins writing the file: a little before the commit.
+        #
+        # An outage's age runs from the job's first dependency failure to its
+        # last one, when it was requeued (``updated_at``), not to now: once the
+        # service is back, a job that only waits for a free worker says nothing
+        # about it. A worker that shuts down gives its jobs back with their last
+        # error but no delay: ``available_at`` tells them from a new failure. A
+        # crash in a solo run does bring a delay, so its requeue clears the code.
+        rows = await self._fetch_without_jit(
+            """
+            WITH leases AS (
+                SELECT lane,
+                       (COUNT(*) FILTER (WHERE lease_expires_at < statement_timestamp()))::int AS expired,
+                       EXTRACT(EPOCH FROM statement_timestamp() - MIN(heartbeat_at))::float8 AS heartbeat_lag
+                  FROM jobs
+                 WHERE status = 'SERIALIZING' AND lane IS NOT NULL
+                 GROUP BY lane
+            ),
+            attempted AS (
+                SELECT j.lane, j.status, j.first_failed_at, j.error_code, j.available_at, j.updated_at,
+                       (SELECT f.indexed_at FROM files f
+                         WHERE f.partition_name = j.partition AND f.file_id = j.file_id
+                           AND f.indexed_by_job = j.id) AS indexed_at
+                  FROM jobs j
+                 WHERE j.status IN ('QUEUED', 'SERIALIZING') AND j.lane IS NOT NULL AND j.attempt > 0
+            ),
+            unfinished AS (
+                SELECT lane,
+                       (COUNT(*) FILTER (WHERE waiting))::int AS waiting,
+                       EXTRACT(EPOCH FROM MAX(updated_at - first_failed_at) FILTER (WHERE waiting))::float8
+                           AS oldest_waiting,
+                       COUNT(indexed_at)::int AS committed,
+                       EXTRACT(EPOCH FROM statement_timestamp() - MIN(indexed_at))::float8 AS oldest_committed
+                  FROM (
+                       SELECT *, status = 'QUEUED' AND first_failed_at IS NOT NULL AND error_code = $1
+                                 AND available_at > updated_at AND indexed_at IS NULL AS waiting
+                         FROM attempted
+                  ) a
+                 GROUP BY lane
+            )
+            SELECT COALESCE(l.lane, u.lane) AS lane, l.expired, l.heartbeat_lag,
+                   u.waiting, u.oldest_waiting, u.committed, u.oldest_committed
+              FROM leases l
+              FULL JOIN unfinished u ON u.lane = l.lane
+            """,
+            DEPENDENCY_UNAVAILABLE,
+        )
+        return {
+            row["lane"]: QueueLaneHealth(
+                expired_leases=row["expired"] or 0,
+                heartbeat_lag_seconds=max(0.0, row["heartbeat_lag"] or 0.0),
+                waiting_on_dependency=row["waiting"] or 0,
+                oldest_dependency_wait_seconds=max(0.0, row["oldest_waiting"] or 0.0),
+                committed_unfinished=row["committed"] or 0,
+                oldest_committed_unfinished_seconds=max(0.0, row["oldest_committed"] or 0.0),
             )
             for row in rows
         }

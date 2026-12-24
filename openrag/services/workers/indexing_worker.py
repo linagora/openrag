@@ -45,6 +45,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from core.models.catalog import DocumentStatus, IndexationJob
+from core.observability.queue_metrics import record_queue_lease_lost
 from core.observability.ray_metrics import (
     initialize_ingest_counters,
     initialize_stage_writer_counters,
@@ -847,6 +848,8 @@ class QueueWorker:
         if run.stopped_by is None and run.task is not None and not run.task.done():
             run.stopped_by = reason
             run.task.cancel()
+            if reason != "shutdown":
+                record_queue_lease_lost(run.job.lane)
 
     # --- One job --------------------------------------------------------------------
 
