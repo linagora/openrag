@@ -155,6 +155,10 @@ about to delete, which removes the file's current content.
    `original_filename` in its metadata: `filename` and `original_filename` are both set from the upload's
    name, so another one renames the file. A replace that succeeds deletes every chunk the file had before,
    marked or not.
+   A `PUT` answered `409 DOCUMENT_CONTENT_EXISTS` replaced nothing: content deduplication, on by default,
+   found the same bytes in another file of the partition, named in `extra.existing_file_id`. To replace such
+   a file, restart the API with `CONTENT_DEDUPLICATION_ENABLED=false`, and put the setting back only once
+   its replace has finished.
 6. That delete is best-effort: wait for those jobs to finish, then scan again with `--grace-seconds 0` to
    check that the chunks are gone.
 7. Resume the operations you paused.
