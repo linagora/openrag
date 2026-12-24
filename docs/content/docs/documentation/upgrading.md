@@ -29,10 +29,11 @@ From OpenRAG UNRELEASED, the chart refuses `ray.enabled: true` unless
 `.<namespace>`, `.<namespace>.svc` or the full cluster domain), with or without
 Ray Serve. No address, another cluster (`auto` included), an IP (even the
 head's), `RAY://`, no `ray://`, another port or no port are refused: the `RayCluster` would do no work, or the API would fail to connect.
-For an external cluster, set `ray.enabled: false`. `values-linagora.yaml` sets it, and
-turns Ray Serve off: the API runs under uvicorn in the OpenRAG pods and sends
-indexing to the `RayCluster`. With your own values, add it before the upgrade.
-The render error prints the exact address:
+`values-linagora.yaml` now sets `RAY_ADDRESS` to this release's head Service and
+turns Ray Serve off: the API runs under uvicorn in
+the OpenRAG pods and sends indexing to the `RayCluster`. With your own values, set
+`RAY_ADDRESS` before the upgrade; for an external cluster, set `ray.enabled: false`
+instead. The render error prints the exact address:
 
 ```yaml
 env:
@@ -48,6 +49,17 @@ checks: before the upgrade, remove `RAY_ADDRESS`, `ENABLE_RAY_SERVE` and
 older external `RAY_ADDRESS` or an `ENABLE_RAY_SERVE=true` left there would
 override them: the API would join that cluster, or start Ray Serve under the
 uvicorn probes.
+
+With `values-linagora.yaml`, indexing then moves from the OpenRAG pod, where the
+earlier overlay's embedded Ray ran it, to the Ray pods. They read `env.config` and
+the env Secret, but not `openrag.extraEnv`, `openrag.extraVolumes` or
+`openrag.extraVolumeMounts`, and the chart has no such values for them. Before the
+upgrade, move an environment variable indexing needs to `env.config` or the env
+Secret; a file, a CA certificate for example, has to be in the Ray image.
+
+If the OpenRAG pod's `init-venv` still waits once the Ray pods run, delete
+`/app/.venv/.ready` in the Ray head and restart the Ray head pod: the volume held
+an environment built for another Python, which the Ray head replaced.
 
 The reverse is refused too: `ray.enabled: false` with a `RAY_ADDRESS` naming this
 release's own head Service (`values-linagora.yaml` with `ray.enabled: false` on

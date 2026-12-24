@@ -480,7 +480,6 @@ ray:
     className: ""
     host: ""
     annotations: {}
-      # nginx.ingress.kubernetes.io/rewrite-target: /
       # nginx.ingress.kubernetes.io/proxy-body-size: "500m"
     tls: []
     path: /
@@ -1052,7 +1051,6 @@ openrag:
       className: ""
       host: ""
       annotations: {}
-        # nginx.ingress.kubernetes.io/rewrite-target: /
       tls: []
       path: /
       pathType: Prefix
