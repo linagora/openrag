@@ -5,17 +5,27 @@ description: The Tier-1 OpenRAG metrics, which endpoint exports each one, and ho
 
 # Metrics reference
 
-OpenRAG exports its metrics from **two endpoints**, not one. Which endpoint a
+OpenRAG exports its metrics from **more than one endpoint**. Which endpoint a
 metric appears on is decided by the process that produces it, and a deployment
 that scrapes only one of them will see a partial picture with no error to
 indicate it.
 
-## The two scrape targets
+## The scrape targets
 
 | Target | Produced by | How to scrape |
 |---|---|---|
 | The API's `/metrics` | The API process | `ServiceMonitor` on the API Service; the `openrag` job on Compose |
 | Ray's metrics agent, on every Ray node | Every Ray actor — indexing workers, and the API itself under `ENABLE_RAY_SERVE=true` | `PodMonitor` on the Ray pods; the `openrag-ray` job on Compose |
+| A queue worker's `/metrics`, on port `9464` | The queue workers (`INDEXING_BACKEND=queue`) | The `openrag-indexing-worker` job on Compose, which finds every worker by DNS |
+
+Without Ray, indexing runs in queue workers, plain processes that record the
+same metrics, under the same names and labels, through `prometheus_client`. A
+worker serves them on its own port, behind the same `METRICS_TOKEN` as the API.
+The queries on this page cover them unchanged. A queue job is counted where it
+ends: by the worker that runs it, by the sweeper for the jobs it fails or
+cancels, and by the API for a queued job a user cancels. A queued job cancelled
+by a file or partition delete, or superseded by a replacement upload, is not
+counted yet.
 
 Indexing runs in Ray actors, which are separate processes and often separate
 nodes; a `prometheus_client` counter incremented there is written to a registry
@@ -80,10 +90,20 @@ series in steady state.
 
 ## Tier 1
 
+The Target column names the endpoint, by the backend that runs indexing:
+
+- `Ray or queue worker` — Ray's metrics agent under `INDEXING_BACKEND=ray`, the queue workers'
+  own `/metrics` (port `9464`) under `queue`.
+- `Ray, or queue worker and /metrics` — the same, but under `queue` the API's `/metrics` also counts
+  the jobs that end in an API process: a queued job a user cancels, and those its sweeper fails or
+  cancels. Sum over both targets, or these are missing.
+- `/metrics` — the API's only.
+- `both` — every process that makes the calls: the API, and the Ray actors or the queue workers.
+
 | Metric | Type | Labels | Target | Answers |
 |---|---|---|---|---|
-| `openrag_ingest_documents_total` | counter | `status` | Ray | Indexing throughput and failure rate |
-| `openrag_ingest_stage_duration_seconds` | histogram | `stage` | Ray | Where indexing time goes |
+| `openrag_ingest_documents_total` | counter | `status` | Ray, or queue worker and `/metrics` | Indexing throughput and failure rate |
+| `openrag_ingest_stage_duration_seconds` | histogram | `stage` | Ray or queue worker | Where indexing time goes |
 | `openrag_ingest_tasks` | gauge | `state` | `/metrics` | Queue depth / backlog |
 | `openrag_jobs_queued` | gauge | `lane` | `/metrics` | Jobs waiting in the indexing queue, per lane |
 | `openrag_jobs_oldest_queued_seconds` | gauge | `lane` | `/metrics` | Is a lane draining: what KEDA scales its workers on |
@@ -95,15 +115,15 @@ Supporting metrics:
 
 | Metric | Type | Labels | Target | Answers |
 |---|---|---|---|---|
-| `openrag_ingest_queue_wait_seconds` | histogram | — | Ray | Admission-to-processing latency |
-| `openrag_ingest_last_parse_completion_timestamp_seconds` | gauge | `pool` | Ray | Progress watchdog — is a parser pool wedged. Last completed parse, or the pool's first use in the process |
-| `openrag_ingest_clock_skew_events_total` | counter | — | Ray | Queue-wait measurements that came out negative |
-| `openrag_ingest_stage_event_queue_size` | gauge | — | Ray | Stage transitions waiting for durable write |
-| `openrag_ingest_stage_event_dropped_total` | counter | `reason` | Ray | Stage history events or live summaries lost to bounded limits |
-| `openrag_ingest_stage_event_write_total` | counter | `result` | Ray | Stage history write successes, retries, and failures |
-| `openrag_ingest_stage_event_write_seconds` | histogram | — | Ray | Latency of each bounded database write attempt |
-| `openrag_ingest_stage_history_pending` | gauge | — | Ray | Task histories waiting for a durable acknowledgement |
-| `openrag_ingest_stage_history_incomplete` | gauge | — | Ray | Surviving histories known to have lost or conflicting stage observations |
+| `openrag_ingest_queue_wait_seconds` | histogram | — | Ray or queue worker | Admission-to-processing latency |
+| `openrag_ingest_last_parse_completion_timestamp_seconds` | gauge | `pool` | Ray or queue worker | Progress watchdog — is a parser pool wedged. Last completed parse, or the pool's first use in the process |
+| `openrag_ingest_clock_skew_events_total` | counter | — | Ray or queue worker | Queue-wait measurements that came out negative |
+| `openrag_ingest_stage_event_queue_size` | gauge | — | Ray or queue worker | Stage transitions waiting for durable write |
+| `openrag_ingest_stage_event_dropped_total` | counter | `reason` | Ray or queue worker | Stage history events or live summaries lost to bounded limits |
+| `openrag_ingest_stage_event_write_total` | counter | `result` | Ray or queue worker | Stage history write successes, retries, and failures |
+| `openrag_ingest_stage_event_write_seconds` | histogram | — | Ray or queue worker | Latency of each bounded database write attempt |
+| `openrag_ingest_stage_history_pending` | gauge | — | Ray or queue worker | Task histories waiting for a durable acknowledgement |
+| `openrag_ingest_stage_history_incomplete` | gauge | — | Ray or queue worker | Surviving histories known to have lost or conflicting stage observations |
 | `openrag_circuit_breaker_state` | gauge | `name` | both | 0 closed, 1 open, 2 half-open, -1 unknown |
 | `openrag_file_fence_conflicts_total` | counter | `file_operation`, `holder_kind` | both | Operations refused because another operation held the file |
 | `openrag_file_fence_commits_refused_total` | counter | — | both | Catalog writes refused because their operation lost the file's fence, most often an indexing task whose file was deleted meanwhile |
@@ -234,18 +254,23 @@ because a worker pool scaled to zero has nothing to export them.
 
 - **`openrag_jobs_queued`** counts every `QUEUED` job of the lane, including one waiting out a retry
   delay. It reacts to a burst.
-- **`openrag_jobs_oldest_queued_seconds`** is how long the longest-waiting job that a worker could claim
-  now has been claimable. It reacts to a lane that has stopped draining, however small. A job in its
+- **`openrag_jobs_oldest_queued_seconds`** is the age, counted from its `available_at`, of the oldest
+  job a worker could claim now. It reacts to a lane that has stopped draining, however small. A job in its
   retry delay, such as one waiting for a service that is down, or with a cancel requested, is not
   waiting for a worker and does not count, so an outage does not read as a stuck lane. Neither does a
   replace queued while another job still holds its file, such as the first upload of a long PDF: no
-  worker can take it until that job ends, so scaling out would not help. A lane with
-  nothing claimable reports `0`.
+  worker can take it until that job ends, so scaling out would not help. Nor does a job whose
+  partition was deleted, which the sweeper cancels. A lane with nothing claimable reports `0`.
+- The age's clock is `available_at`, not the moment the job became claimable. A replace keeps its
+  enqueue time there, so once the job it waited behind ends, it reports its whole wait, the fenced
+  part included, until a worker claims it: expect a step up at that moment, not a slow climb. A job
+  of a partition a delete is holding is still counted, for the few seconds the delete takes.
 - Both are the same number on every API replica: aggregate with `max`, never `sum`.
 - Every lane is published, with `0` when empty, whatever the backend. Under `INDEXING_BACKEND=ray` no
   job is queued in a lane, so they stay at `0`.
 - If the `jobs` table cannot be read within two seconds, or the API booted degraded, both gauges are
-  withdrawn and the rest of `/metrics` is served. Absence means "could not be read", never "the queue
+  withdrawn. They are sampled at the same time as `openrag_ingest_tasks`, so the queue read adds no
+  wait of its own to a scrape and the rest of `/metrics` is served. Absence means "could not be read", never "the queue
   is empty". A KEDA Prometheus trigger holds its replicas on absence only if it sets
   `ignoreNullValues: "false"`, so the lane workers' scalers (#1589) set it: with the default `true`,
   an empty result counts as `0` and the lane can scale in. With `"false"` an empty
