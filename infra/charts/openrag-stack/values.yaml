@@ -161,6 +161,14 @@ monitoring:
       ingestFailureRatio: ""   # 0.25 — share of terminal documents that failed
       ingestVolumeFloor: ""    # 5 — terminal documents in 15m before judging the ratio
       backlogDepth: ""         # 50 — queue depth below which growth is not worth alerting on
+      # 900 — whole seconds, as above: how long a queue job's tries may keep
+      # finding a service down, not always the same one, from the first to the
+      # last, before someone is told (INDEXING_BACKEND=queue).
+      dependencyWaitSeconds: ""
+      # 900 — whole seconds: how long after it began writing its file
+      # (files.indexed_at, a bit before its catalog commit) a committed queue
+      # job may still be unfinished (INDEXING_BACKEND=queue).
+      committedUnfinishedSeconds: ""
       inferenceErrorRatio: ""  # 0.5 — share of a provider's calls erroring or timing out
       inferenceVolumeFloor: "" # 5 — calls to a provider in 10m before judging its ratio
     # How long a condition must hold before the alert fires, keyed by alert
@@ -169,6 +177,8 @@ monitoring:
     # read the rule's comment before changing it.
     #   OpenRagIngestStalled: 2m      OpenRagIngestFailureRate: 5m
     #   OpenRagBacklogGrowing: 25m    OpenRagCatalogDriftDetected: 5m
+    #   OpenRagJobsWaitingOnDependency: 2m
+    #   OpenRagCommittedJobsUnfinished: 2m
     #   OpenRagInferenceProviderDown: 5m
     #   OpenRagCircuitBreakerOpen: 5m OpenRagTargetDown: 5m
     for: {}
@@ -442,7 +452,7 @@ ray:
     registry: "ghcr.io"
     repository: "linagora/openrag-ray"
     # Pin to a release tag (ideally a digest) for reproducible deploys.
-    tag: "v2.3.7"
+    tag: "v2.3.8"
   resources:
     head:
       requests:
@@ -952,7 +962,7 @@ adminUi:
     repository: "linagoraai/openrag-admin-ui"
     # Pin to a release tag (ideally a digest) for reproducible deploys. Must be a
     # build from infra/docker/ui.Dockerfile (nginx-unprivileged, listens :8080).
-    tag: "v2.3.7"
+    tag: "v2.3.8"
     pullPolicy: IfNotPresent
   replicaCount: 1
   service:
@@ -1009,7 +1019,7 @@ openrag:
     registry: ""
     repository: "linagoraai/openrag"
     # Pin to a release tag (ideally a digest) for reproducible deploys.
-    tag: "v2.3.7"
+    tag: "v2.3.8"
     pullPolicy: IfNotPresent
   service:
     type: ClusterIP

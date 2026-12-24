@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 import types
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from core.utils.exceptions import OpenRAGError
+from cryptography.fernet import Fernet
 from services.orchestrators.job_service import JobService
 
 
@@ -1525,15 +1528,21 @@ class FakeJobRepo:
             if (statuses is None or job.status.value in statuses) and (job_ids is None or job.id in job_ids)
         }
 
-    async def count_jobs(self):
+    async def count_jobs(self, *, exclude_ids=()):
         self.calls.append("count_jobs")
         if self._broken:
             raise RuntimeError("jobs table is missing")
         if self._counts is not None:
-            return dict(self._counts)
+            # A count of the whole table: take the excluded rows out of it.
+            counts = dict(self._counts)
+            for job in self._jobs.values():
+                if job.id in exclude_ids and counts.get(job.status.value):
+                    counts[job.status.value] -= 1
+            return counts
         counts = {}
         for job in self._jobs.values():
-            counts[job.status.value] = counts.get(job.status.value, 0) + 1
+            if job.id not in exclude_ids:
+                counts[job.status.value] = counts.get(job.status.value, 0) + 1
         return counts
 
     async def get_stage_progress_summaries(self, task_ids):
@@ -1925,6 +1934,26 @@ async def test_active_task_counts_include_durable_rows_a_restarted_actor_forgot(
 
 
 @pytest.mark.asyncio
+async def test_active_task_counts_without_the_actor_count_the_jobs_rows():
+    """#1601: without Ray the ingest-task gauge reads the ``jobs`` table alone, by status."""
+    from core.models.catalog import DocumentStatus
+
+    repo = FakeJobRepo(
+        [
+            _job(id="q1", status=DocumentStatus.QUEUED, completed_at=None),
+            _job(id="s1", status=DocumentStatus.SERIALIZING, completed_at=None),
+            _job(id="s2", status=DocumentStatus.SERIALIZING, completed_at=None),
+            _job(id="done"),
+        ]
+    )
+
+    counts = await JobService(None, job_repo=repo).get_active_task_counts()
+
+    assert counts == {"QUEUED": 1, "SERIALIZING": 2}
+    assert repo.calls == ["count_jobs"]
+
+
+@pytest.mark.asyncio
 async def test_active_task_counts_reconcile_like_get_queue_info():
     """Actor-only tasks add to the durable counts; a live terminal state wins over a stale durable one."""
     from core.models.catalog import DocumentStatus
@@ -1958,6 +1987,23 @@ async def test_queue_lane_stats_fill_every_lane_and_zero_the_empty_ones():
     assert set(stats) == set(QUEUE_LANES)
     assert stats["cpu"] == QueueLaneStats(queued=4, oldest_waiting_seconds=12.0)
     assert stats["gpu-marker"] == QueueLaneStats(queued=0, oldest_waiting_seconds=None)
+
+
+@pytest.mark.asyncio
+async def test_queue_lane_health_fills_every_lane():
+    from core.models.catalog import QUEUE_LANES
+    from core.ports.job_repo import QueueLaneHealth
+
+    class _Repo(FakeJobRepo):
+        async def queue_lane_health(self):
+            return {"cpu": QueueLaneHealth(expired_leases=2)}
+
+    health = await JobService(FakeTSM(), job_repo=_Repo([])).get_queue_lane_health()
+
+    assert health == {lane: QueueLaneHealth(expired_leases=2 if lane == "cpu" else 0) for lane in QUEUE_LANES}
+    assert await JobService(FakeTSM(), job_repo=None).get_queue_lane_health() == dict.fromkeys(
+        QUEUE_LANES, QueueLaneHealth()
+    )
 
 
 @pytest.mark.asyncio
@@ -2011,6 +2057,40 @@ async def test_queue_info_active_counts_never_go_negative():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("settles_after", ["count_jobs", "get_jobs"])
+async def test_queue_info_counts_a_task_settled_between_the_two_reads_once(settles_after):
+    """The row turns CANCELLED after whichever read comes first: still one cancelled task."""
+    from core.models.catalog import DocumentStatus
+
+    class _SettlesBetweenReads(FakeJobRepo):
+        def _settle_after(self, read):
+            if read == settles_after:
+                self._jobs["x"] = _job(id="x", status=DocumentStatus.CANCELLED)
+
+        async def count_jobs(self, **kwargs):
+            counts = await super().count_jobs(**kwargs)
+            self._settle_after("count_jobs")
+            return counts
+
+        async def get_jobs(self, job_ids):
+            jobs = await super().get_jobs(job_ids)
+            self._settle_after("get_jobs")
+            return jobs
+
+    repo = _SettlesBetweenReads(
+        [
+            _job(id="x", status=DocumentStatus.SERIALIZING, completed_at=None),
+            _job(id="earlier", status=DocumentStatus.CANCELLED),
+        ]
+    )
+
+    tasks = (await JobService(FakeTSM(states={"x": "CANCELLED"}), job_repo=repo).get_queue_info())["tasks"]
+
+    assert tasks["total_cancelled"] == 2
+    assert tasks["active"] == 0
+
+
+@pytest.mark.asyncio
 async def test_active_task_counts_read_only_in_flight_rows():
     """The scrape runs this every interval: no whole-table count, no full rows."""
     from core.models.catalog import DocumentStatus
@@ -2047,7 +2127,8 @@ async def test_active_task_counts_fall_back_to_actor_when_durable_counts_fail():
 
 
 @pytest.mark.asyncio
-async def test_get_queue_info_falls_back_when_durable_actor_lookup_fails():
+async def test_get_queue_info_keeps_durable_counts_when_live_rows_cannot_be_read():
+    """The live tasks take the actor's state; the other tasks are still counted."""
     from core.models.catalog import DocumentStatus
 
     tsm = FakeTSM(states={"live": "SERIALIZING", "done": "COMPLETED"})
@@ -2063,7 +2144,7 @@ async def test_get_queue_info_falls_back_when_durable_actor_lookup_fails():
         "active": 1,
         "active_statuses": {"QUEUED": 0, "SERIALIZING": 1},
         "total_cancelled": 0,
-        "total_completed": 1,
+        "total_completed": 5,
         "total_failed": 0,
     }
 
@@ -2222,3 +2303,181 @@ async def test_get_task_details_uses_available_actor_details_when_database_is_un
     service = JobService(FakeTSM(info=info), job_repo=FakeJobRepo(broken=True))
 
     assert await service.get_task_details("t-live") == {"user_id": 7}
+
+
+class _UnservedRepo:
+    """Pages of ``UnservedFailResult``, recording the cursor each call was given."""
+
+    def __init__(self, pages, remaining=0):
+        self.pages = list(pages)
+        self.afters: list[str | None] = []
+        self.remaining = remaining
+
+    async def fail_unserved_queue_jobs(self, *, error, limit, after=None):
+        assert "Upload the file again" in error
+        self.afters.append(after)
+        return self.pages.pop(0)
+
+    async def count_unserved_queue_jobs(self):
+        return self.remaining
+
+
+def _page(failed=(), examined=0, last_id=None, lock=True):
+    from core.ports.job_repo import UnservedFailResult
+
+    return UnservedFailResult(lock_acquired=lock, failed=tuple(failed), examined=examined, last_id=last_id)
+
+
+@pytest.fixture
+def sent_callbacks(monkeypatch):
+    monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
+    sent: list[str] = []
+
+    async def fake_send(repo, job_id, sender):
+        sent.append(job_id)
+
+    monkeypatch.setattr("services.workers.queue_sweeper.send_queue_callback", fake_send)
+    return sent
+
+
+@pytest.mark.asyncio
+async def test_failing_the_unserved_queue_jobs_sends_each_callback_and_counts_them(monkeypatch, sent_callbacks):
+    counted: list[str] = []
+    monkeypatch.setattr("services.orchestrators.job_service.record_document_terminal", counted.append)
+    repo = _UnservedRepo([_page(["a", "b"], 2, "b"), _page(["c"], 1, "c")])
+    service = JobService(None, job_repo=repo)
+
+    outcome = await service.fail_unserved_queue_jobs(batch_size=2)
+    await service.drain()
+
+    assert (outcome.failed, outcome.remaining) == (3, 0)
+    assert sent_callbacks == ["a", "b", "c"]
+    assert counted == ["FAILED"] * 3
+
+
+@pytest.mark.asyncio
+async def test_a_slow_callback_target_does_not_delay_the_answer(monkeypatch, sent_callbacks):
+    """Andy on #1681: hundreds of slow targets would outlast a proxy's timeout, and hide ``failed`` and ``remaining``."""
+    release, running, peak = asyncio.Event(), 0, 0
+
+    async def slow_send(repo, job_id, sender):
+        nonlocal running, peak
+        running += 1
+        peak = max(peak, running)
+        await release.wait()
+        running -= 1
+        sent_callbacks.append(job_id)
+
+    monkeypatch.setattr("services.workers.queue_sweeper.send_queue_callback", slow_send)
+    jobs = [f"job-{index}" for index in range(30)]
+    service = JobService(None, job_repo=_UnservedRepo([_page(jobs, 30, jobs[-1])]))
+
+    outcome = await asyncio.wait_for(service.fail_unserved_queue_jobs(), timeout=5)
+
+    assert (outcome.failed, sent_callbacks) == (30, [])
+    await asyncio.sleep(0)
+    release.set()
+    await service.drain()
+    assert sorted(sent_callbacks) == sorted(jobs)
+    assert peak == 10  # bounded: each send takes a connection of the API's pool
+
+
+@pytest.mark.asyncio
+async def test_a_request_cut_short_while_its_page_commits_still_sends_the_callbacks(sent_callbacks):
+    """Andy on #1681: the jobs are FAILED once the page commits, and no later call or sweep selects them again."""
+    committing, answer = asyncio.Event(), asyncio.Event()
+
+    class _Repo(_UnservedRepo):
+        async def fail_unserved_queue_jobs(self, **kwargs):
+            result = await super().fail_unserved_queue_jobs(**kwargs)
+            committing.set()
+            await answer.wait()
+            return result
+
+    repo = _Repo([_page(["a", "b"], 2, "b"), _page(["c"], 1, "c")])
+    service = JobService(None, job_repo=repo)
+    request = asyncio.create_task(service.fail_unserved_queue_jobs(batch_size=2))
+    await committing.wait()
+
+    request.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await request
+    answer.set()
+    await service.drain()
+
+    assert sent_callbacks == ["a", "b"]
+    assert repo.afters == [None]  # the request stopped: no further page is failed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", [None, "not-a-fernet-key"])
+async def test_no_job_is_failed_without_the_key_its_callback_needs(monkeypatch, sent_callbacks, key):
+    if key is None:
+        monkeypatch.delenv("INDEXING_SECRETS_KEY")
+    else:
+        monkeypatch.setenv("INDEXING_SECRETS_KEY", key)
+    repo = _UnservedRepo([_page(["a"], 1, "a")])
+
+    with pytest.raises(OpenRAGError) as refused:
+        await JobService(None, job_repo=repo).fail_unserved_queue_jobs()
+
+    assert (refused.value.code, refused.value.status_code) == ("INDEXING_SECRETS_KEY_REQUIRED", 409)
+    assert (repo.afters, sent_callbacks) == ([], [])
+
+
+@pytest.mark.asyncio
+async def test_it_pages_past_skipped_jobs_instead_of_stopping_at_a_short_answer(sent_callbacks):
+    """A full page that failed fewer jobs than it examined (some busy or committed) is not the end."""
+    repo = _UnservedRepo([_page(["a"], 3, "c"), _page(["d", "e"], 2, "e")], remaining=1)
+    service = JobService(None, job_repo=repo)
+
+    outcome = await service.fail_unserved_queue_jobs(batch_size=3)
+    await service.drain()
+
+    assert repo.afters == [None, "c"]  # the second page examined 2 < 3: the end
+    assert (outcome.failed, outcome.remaining, outcome.complete) == (3, 1, True)
+    assert sent_callbacks == ["a", "d", "e"]
+
+
+@pytest.mark.asyncio
+async def test_a_busy_sweeper_lock_is_waited_for_not_answered_as_zero(monkeypatch, sent_callbacks):
+    sleeps: list[float] = []
+
+    async def no_sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr("services.orchestrators.job_service.asyncio.sleep", no_sleep)
+    repo = _UnservedRepo([_page(lock=False), _page(lock=False), _page(["a"], 1, "a")])
+
+    outcome = await JobService(None, job_repo=repo).fail_unserved_queue_jobs(batch_size=100)
+
+    assert (outcome.failed, len(sleeps)) == (1, 2)
+    assert repo.afters == [None, None, None]
+
+
+@pytest.mark.asyncio
+async def test_each_page_gets_its_own_wait_for_the_sweeper_lock(monkeypatch, sent_callbacks):
+    async def no_sleep(seconds):
+        return None
+
+    monkeypatch.setattr("services.orchestrators.job_service.asyncio.sleep", no_sleep)
+    monkeypatch.setattr("services.orchestrators.job_service._UNSERVED_LOCK_RETRIES", 2)
+    busy = [_page(lock=False)] * 2
+    repo = _UnservedRepo([*busy, _page(["a"], 1, "a"), *busy, _page([], 0, None)])
+
+    outcome = await JobService(None, job_repo=repo).fail_unserved_queue_jobs(batch_size=1)
+
+    assert (outcome.failed, len(repo.afters)) == (1, 6)
+
+
+@pytest.mark.asyncio
+async def test_a_lock_that_never_frees_reports_what_remains_instead_of_zero_failed(monkeypatch, sent_callbacks):
+    async def no_sleep(seconds):
+        return None
+
+    monkeypatch.setattr("services.orchestrators.job_service.asyncio.sleep", no_sleep)
+    repo = _UnservedRepo([_page(lock=False)] * 200, remaining=7)
+
+    outcome = await JobService(None, job_repo=repo).fail_unserved_queue_jobs()
+
+    assert (outcome.failed, outcome.remaining, outcome.complete) == (0, 7, False)

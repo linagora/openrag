@@ -1,9 +1,8 @@
 """The API's startup with each indexing backend (#1599).
 
-The first part of the no-Ray acceptance test (#1602): with ``INDEXING_BACKEND=queue`` the
-lifespan neither starts nor joins Ray, nor creates the worker actors, so it runs
-here with both made to fail. The container is a fake: what it builds without
-Ray is the container wiring's own test (#1599).
+With ``INDEXING_BACKEND=queue`` the lifespan neither starts nor joins Ray, nor creates the
+worker actors, so it runs here with both made to fail. The container is a fake: the
+acceptance test (``tests/integration/repos/test_without_ray.py``, #1602) starts the real one.
 """
 
 from __future__ import annotations
@@ -15,8 +14,9 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from core.config import indexing_backend
 from core.utils.exceptions import ConfigError
+from cryptography.fernet import Fernet
+from services.inference import runtime
 
 
 @pytest.fixture(scope="module")
@@ -68,10 +68,17 @@ def startup(main, monkeypatch):
     monkeypatch.setattr(main.ray, "is_initialized", lambda: False)
     monkeypatch.setattr(main.ray, "init", ray_init)
     monkeypatch.setattr(main, "ensure_worker_bootstrap", bootstrap)
-    monkeypatch.setattr(main, "ServiceContainer", lambda settings: container)
+
+    def build_container(settings):
+        # Whether the services the container builds find a concurrency limiter.
+        calls.append("container built with a limiter" if runtime.concurrency_limiter() else "container built")
+        return container
+
+    monkeypatch.setattr(main, "ServiceContainer", build_container)
     monkeypatch.setattr(main, "prime_max_model_tokens", AsyncMock())
     monkeypatch.setattr(main, "set_container", lambda live: None)
     monkeypatch.delenv("RAY_ADDRESS", raising=False)
+    monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
     return calls
 
 
@@ -105,12 +112,22 @@ async def _run_lifespan(main) -> None:
 
 
 async def test_the_queue_backend_starts_the_api_without_ray(main, monkeypatch, startup):
-    monkeypatch.setattr(indexing_backend, "QUEUE_DISPATCHER_AVAILABLE", True)
     _backend(main, monkeypatch, "queue")
 
     await _run_lifespan(main)
 
-    assert startup == ["container"]
+    # Chat's map-reduce takes its permits from the process's limiter, not the Ray llmSemaphore.
+    assert startup == ["container built with a limiter", "container"]
+
+
+async def test_a_refused_configuration_stops_the_startup_before_anything_starts(main, monkeypatch, startup):
+    _backend(main, monkeypatch, "queue")
+    monkeypatch.delenv("INDEXING_SECRETS_KEY")
+
+    with pytest.raises(ConfigError, match="INDEXING_SECRETS_KEY"):
+        await _run_lifespan(main)
+
+    assert startup == []
 
 
 async def test_the_ray_backend_starts_ray_then_the_workers_then_the_container(main, monkeypatch, startup):
@@ -119,16 +136,7 @@ async def test_the_ray_backend_starts_ray_then_the_workers_then_the_container(ma
 
     await _run_lifespan(main)
 
-    assert startup == ["ray.init", "worker bootstrap", "container"]
-
-
-async def test_a_backend_refused_stops_the_startup_before_anything_starts(main, monkeypatch, startup):
-    _backend(main, monkeypatch, "queue")
-
-    with pytest.raises(ConfigError, match="INDEXING_BACKEND=queue"):
-        await _run_lifespan(main)
-
-    assert startup == []
+    assert startup == ["ray.init", "worker bootstrap", "container built", "container"]
 
 
 def test_the_ray_serve_launcher_checks_the_backend_before_ray_serve_starts(main):

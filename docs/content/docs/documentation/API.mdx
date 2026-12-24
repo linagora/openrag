@@ -54,13 +54,28 @@ Use readiness when deciding whether the API should receive traffic:
 GET /ready
 ```
 
-Readiness returns 503 when PostgreSQL, Milvus, or Ray is unavailable. It also
+Readiness returns 503 when PostgreSQL, Milvus, or the indexing backend is
+unavailable: `checks.ray` with `INDEXING_BACKEND=ray`, or since 2.3.8
+`checks.queue`, whether the `jobs` table can be read, with `queue`. It also
 reports the health of default and partition-referenced inference endpoints, plus
 broken preset references. Those model findings are informational because one
 tenant's configuration must not remove a healthy shared API replica from
 service. `checks.embedder` shows whether the default embedder, which uploads and
 retrieval both need, is usable; with `READINESS_REQUIRE_EMBEDDER=true` readiness
 also returns 503 while it is `unavailable` or `unresolvable`.
+
+### 🎭 Ray actors
+
+Admin only. List OpenRAG's Ray actors, or restart one by name:
+```http
+GET /actors/
+POST /actors/{actor_name}/restart
+```
+
+The list answers `actors`, `complete` (`false` when Ray could not return every
+record) and, since 2.3.8, `backend`: `ray` or `queue`, the
+`INDEXING_BACKEND` in use. The queue backend runs no Ray actors: `actors` is
+then empty, and a restart answers `409` with `QUEUE_BACKEND_HAS_NO_ACTORS`.
 
 ### ℹ️ openRAG version
 
@@ -339,6 +354,9 @@ metadata as it was before the first one's write, and puts back a value the first
 unless it sends that key itself. With `FILE_FENCES=postgres` the second replace is refused
 with `409 DOCUMENT_INDEXING_IN_PROGRESS` instead.
 
+Since UNRELEASED, with `INDEXING_BACKEND=queue`, the second replace is accepted and nothing is put
+back: the kept metadata is read once the replace holds the file, after the one before it has ended.
+
 **Parameters:** Same as POST endpoint
 **Request Body:** Same as POST endpoint
 **Responses:**
@@ -350,7 +368,8 @@ with `409 DOCUMENT_INDEXING_IN_PROGRESS` instead.
     another file, or by a task still indexing this one (`extra.existing_file_id`).
     A replace is not refused for a task already indexing the file, so it never
     returns `DOCUMENT_INDEXING_IN_PROGRESS`, except with `FILE_FENCES=postgres`:
-    see [Concurrent operations on one file](#concurrent-operations-on-one-file).
+    on the Ray backend for any replace, on the queue for one identical to a replace
+    not finished yet. See [Concurrent operations on one file](#concurrent-operations-on-one-file).
   - `DOCUMENT_CONTENT_CLAIM_LOST`: the content reservation taken for this upload
     expired before indexing started. Nothing was queued; retry the request.
   - `DOCUMENT_DELETE_IN_PROGRESS`: this `file_id` is being deleted. The content
@@ -426,6 +445,15 @@ Another one arriving meanwhile is answered:
 | Metadata update (`PATCH`) | `409 DOCUMENT_INDEXING_IN_PROGRESS` | `409 DOCUMENT_DELETE_IN_PROGRESS` | `409 DOCUMENT_METADATA_UPDATE_IN_PROGRESS` |
 | Copy, of this file | `409 DOCUMENT_INDEXING_IN_PROGRESS` | `409 DOCUMENT_DELETE_IN_PROGRESS` | `409 DOCUMENT_METADATA_UPDATE_IN_PROGRESS` |
 | Copy, into this `file_id` | `409 DOCUMENT_INDEXING_IN_PROGRESS` | `409 DOCUMENT_DELETE_IN_PROGRESS` | `409 DOCUMENT_METADATA_UPDATE_IN_PROGRESS` |
+
+Since UNRELEASED, with `INDEXING_BACKEND=queue`, a replace arriving while the file is indexed is
+accepted instead, and the last one sent is the version kept. The exception is a replace identical to
+one not finished yet (same bytes, metadata, workspaces, callback URL and token, and indexing
+options): it answers `409 DOCUMENT_INDEXING_IN_PROGRESS` with that task's id. With
+`CONTENT_DEDUPLICATION_ENABLED=false` it is accepted too. An accepted replace cancels the file's
+indexing tasks that no worker has started, and waits for the one that is running. A task cancelled
+this way sends no callback, and the metadata sent with it is not applied. An upload (`POST`) is
+still refused.
 
 The code is the `[CODE]` prefix of `detail`. `DOCUMENT_INDEXING_IN_PROGRESS` carries
 `extra.existing_task_id` when an indexing task holds the file; a copy into it has no task to point
@@ -764,7 +792,9 @@ The response is the swap:
 
 - `status`: `running`, `completed`, `failed` (see `error`) or `cancelled`.
 - `files_done` of `files_total`: files re-embedded so far, of those the swap re-embeds. Skipped files are not
-  counted, so a drift repair on 19 files with 8 drifted counts to 8.
+  counted, so a drift repair on 19 files with 8 drifted counts to 8. A completed swap can end below
+  `files_total`: a file whose chunks all belong to another version than the catalog's is left as it was, with a
+  warning in the logs, and needs indexing again.
 - `chunks_over_window`: chunks of those files longer than the target embedder's context window. They are cut
   before they are embedded, as at indexing, and their tail is not retrievable. An estimate, counted from each
   chunk's token count at indexing.
@@ -1407,6 +1437,12 @@ curl -X POST http://localhost:8080/v1/tools/execute \
   "message": "File content"
 }
 ```
+
+Since UNRELEASED, with `INDEXING_BACKEND=queue` and `PDFLOADER` set to
+`MarkerLoader` or `DoclingLoader`, `extractText` refuses a PDF, and an email
+with a PDF attached, with `409` and the code `PDF_LOADER_NEEDS_RAY`: those
+loaders then run in the indexing workers only. Other files, and indexing the
+PDF, are not affected.
 
 ## 💡 Usage Examples
 
