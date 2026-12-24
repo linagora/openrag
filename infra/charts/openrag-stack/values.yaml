@@ -387,8 +387,8 @@ uploadStore:
 # settings that belong to Ray. The app doesn't accept queue yet: its API stops
 # at startup with INDEXING_BACKEND_UNAVAILABLE (#1602).
 # With queue, env.secrets.INDEXING_SECRETS_KEY is required, and the openrag pod
-# parses nothing, so the chart leaves nvidia.com/gpu out of its resources: see
-# kubernetes.md, "Indexing without Ray".
+# parses nothing, so the chart leaves GPUs (nvidia.com/*) out of its resources:
+# see kubernetes.md, "Indexing without Ray".
 # Changing the backend restarts everything: see env_vars.md, INDEXING_BACKEND.
 indexing:
   backend: ray
@@ -456,10 +456,13 @@ indexing:
     # The worker loads Marker's models before its first job.
     gpuMarker:
       # 0 deploys no worker. With one, the lane's pod and the cpu lane's make two
-      # workers: the shared volumes must be ReadWriteMany, as for cpu.replicas.
+      # workers: the chart then wants the shared volumes ReadWriteMany, even on
+      # one node, as for cpu.replicas.
       replicas: 0
       # One pod runs MARKER_MAX_PROCESSES jobs at once (env.config, 4 in this
-      # chart): there is no concurrency here. The pool must be larger.
+      # chart): there is no concurrency here. The chart refuses a pool that isn't
+      # larger, because each job's vector write holds a connection (#1667). #1724
+      # stops that, and the rule goes with it.
       postgresPoolMaxSize: 6
       # A starting point, not a measurement. The memory covers one process per
       # job and shmSize.
@@ -473,7 +476,7 @@ indexing:
           memory: "16Gi"
           nvidia.com/gpu: 1
       # /dev/shm, in memory: the parser's child processes share data through it,
-      # and Kubernetes' default is 64Mi. "" keeps that default.
+      # and the container runtime's default is 64 MiB. "" keeps that default.
       shmSize: "4Gi"
       nodeSelector: {}
       # e.g. - { key: nvidia.com/gpu, operator: Exists, effect: NoSchedule }

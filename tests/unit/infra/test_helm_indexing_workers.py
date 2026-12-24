@@ -40,6 +40,7 @@ BASE = {
     "env": {"secrets": {"AUTH_TOKEN": "a-generated-token"}},
 }
 QUEUE = {"indexing": {"backend": "queue"}, "env": {"secrets": {"INDEXING_SECRETS_KEY": FERNET_KEY}}}
+RAY = {"indexing": {"backend": "ray"}}
 S3 = {"uploadStore": {"type": "s3", "s3": {"bucket": "uploads"}}}
 WORKER = "openrag-indexing-worker-cpu"
 #: Each GPU lane: its key under indexing.workers, --lane, PDFLOADER and the setting of its engine's slots.
@@ -244,12 +245,14 @@ def test_kubernetes_waits_as_long_as_compose_for_a_worker_to_stop(tmp_path, grac
     compose_grace = int(service["command"][service["command"].index("--shutdown-grace") + 1])
     after_grace = int(service["stop_grace_period"].removesuffix("s")) - compose_grace
 
-    documents = _render(tmp_path, QUEUE, {"indexing": {"workers": {"shutdownGraceSeconds": grace}}})
-    assert _pod(documents, WORKER)["terminationGracePeriodSeconds"] >= grace + after_grace
-    spec = documents["Deployment", WORKER]["spec"]
-    assert spec["minReadySeconds"] > grace
-    # Kubernetes refuses a deadline (600 by default) that isn't above minReadySeconds.
-    assert spec["progressDeadlineSeconds"] >= spec["minReadySeconds"] + 600
+    workers = {"indexing": {"workers": {"shutdownGraceSeconds": grace}}}
+    documents = _render(tmp_path, QUEUE, workers, _gpu("gpuMarker"), _gpu("gpuDocling"))
+    for name in (WORKER, "openrag-indexing-worker-gpu-marker", "openrag-indexing-worker-gpu-docling"):
+        assert _pod(documents, name)["terminationGracePeriodSeconds"] >= grace + after_grace
+        spec = documents["Deployment", name]["spec"]
+        assert spec["minReadySeconds"] > grace
+        # Kubernetes refuses a deadline (600 by default) that isn't above minReadySeconds.
+        assert spec["progressDeadlineSeconds"] >= spec["minReadySeconds"] + 600
 
 
 def test_the_worker_runs_as_the_api_does_and_without_a_gpu(tmp_path):
@@ -279,15 +282,16 @@ def test_the_worker_parses_under_the_apis_runtime_class_unless_told_otherwise(tm
 
 def test_the_api_asks_for_no_gpu_with_the_queue(tmp_path):
     """It parses nothing: with a GPU request, each rollout would wait for a free one."""
-    gpu = {"nvidia.com/gpu": 1}
+    gpu = {"nvidia.com/gpu": 1, "nvidia.com/gpu.shared": 1, "nvidia.com/mig-1g.10gb": 1}
     for values in ((), ({"openrag": {"resources": {"requests": gpu, "limits": gpu}}},)):
         pod = _pod(_render(tmp_path, QUEUE, *values), "openrag-openrag")
         for container in (*pod["initContainers"], *pod["containers"]):
-            assert "nvidia.com/gpu" not in str(container["resources"])
+            assert "nvidia.com/" not in str(container["resources"])
             assert container["resources"]["requests"] == {"cpu": "4", "memory": "16Gi"}
 
-    [api] = _pod(_render(tmp_path), "openrag-openrag")["containers"]
-    assert api["resources"]["limits"]["nvidia.com/gpu"] == 1
+    [api] = _pod(_render(tmp_path, RAY), "openrag-openrag")["containers"]
+    for kind in ("requests", "limits"):
+        assert api["resources"][kind]["nvidia.com/gpu"] == 1
 
 
 def test_the_disruption_budget_selects_the_worker_and_never_blocks_a_drain(tmp_path):
@@ -344,6 +348,9 @@ def test_vault_restarts_the_workers_with_the_api(tmp_path):
         return [target["name"] for target in spec["rolloutRestartTargets"]]
 
     assert WORKER in targets(QUEUE, vault)
+    assert "openrag-indexing-worker-gpu-marker" not in targets(QUEUE, vault)
+    every_lane = targets(QUEUE, vault, _gpu("gpuMarker"), _gpu("gpuDocling"))
+    assert {WORKER, "openrag-indexing-worker-gpu-marker", "openrag-indexing-worker-gpu-docling"} <= set(every_lane)
     assert WORKER not in targets(vault)
 
 
@@ -354,7 +361,7 @@ def test_no_gpu_lane_is_deployed_unless_asked_for(tmp_path):
     workers = [name for kind, name in _render(tmp_path, QUEUE) if kind == "Deployment" and "indexing-worker" in name]
     assert workers == [WORKER]
     # A GPU lane belongs to the queue: with Ray the parsers are Ray's.
-    assert not [name for _, name in _render(tmp_path, _gpu("gpuMarker")) if "indexing-worker" in name]
+    assert not [name for _, name in _render(tmp_path, RAY, _gpu("gpuMarker")) if "indexing-worker" in name]
 
 
 @pytest.mark.parametrize(("key", "lane", "loader", "slots"), GPU_LANES)
@@ -366,6 +373,7 @@ def test_a_gpu_lane_runs_a_worker_of_its_own(tmp_path, key, lane, loader, slots)
         "nodeSelector": {"gpu-role": "serving"},
         "tolerations": [{"key": "nvidia.com/gpu", "operator": "Exists"}],
         "runtimeClassName": "nvidia",
+        "affinity": {"podAntiAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [{"weight": 1}]}},
     }
     monitor = _worker_monitor(enabled=True)
     peers = {"networkPolicy": {"metricsFrom": [{"podSelector": {}}]}}
@@ -394,9 +402,29 @@ def test_a_gpu_lane_runs_a_worker_of_its_own(tmp_path, key, lane, loader, slots)
     assert labels != documents["Deployment", WORKER]["spec"]["template"]["metadata"]["labels"]
 
 
-def test_a_gpu_lane_can_keep_kubernetes_own_shm(tmp_path):
-    pod = _pod(_render(tmp_path, QUEUE, _gpu("gpuMarker", shmSize="")), "openrag-indexing-worker-gpu-marker")
-    assert "dshm" not in _volumes(pod)
+def test_a_gpu_lanes_shm_is_what_was_asked_for(tmp_path):
+    def pod(size: str) -> dict:
+        return _pod(_render(tmp_path, QUEUE, _gpu("gpuMarker", shmSize=size)), "openrag-indexing-worker-gpu-marker")
+
+    assert {"name": "dshm", "emptyDir": {"medium": "Memory", "sizeLimit": "9Gi"}} in pod("9Gi")["volumes"]
+    # Blank keeps the container runtime's own.
+    assert "dshm" not in _volumes(pod(""))
+
+
+@pytest.mark.parametrize(("key", "lane", "loader", "slots"), GPU_LANES)
+def test_a_gpu_lane_gets_the_slots_the_chart_checked(tmp_path, key, lane, loader, slots):
+    def pinned(*values: dict) -> list[str]:
+        [container] = _pod(_render(tmp_path, *values), f"openrag-indexing-worker-{lane}")["containers"]
+        return [entry["value"] for entry in container["env"] if entry["name"] == slots]
+
+    # The Secret could hold another value: a container's env wins over it.
+    unread = {"indexing": {"backend": "queue"}, "env": {"existingSecret": "platform-env"}}
+    default = {"gpuMarker": "4", "gpuDocling": "2"}[key]
+    assert pinned(unread, _gpu(key)) == [default]
+    assert pinned(unread, _gpu(key), _config(**{slots: "3"})) == ["3"]
+    assert pinned(QUEUE, _gpu(key), {"env": {"secrets": {slots: "5"}}}) == ["5"]
+    assert pinned(QUEUE, _gpu(key, extraEnv=[{"name": slots, "value": "1"}])) == ["1"]
+    assert slots not in _env(_pod(_render(tmp_path, QUEUE), WORKER))
 
 
 @pytest.mark.parametrize(("key", "lane", "loader", "slots"), GPU_LANES)
@@ -421,7 +449,7 @@ def test_a_pdf_loader_whose_lane_has_no_worker_is_refused(tmp_path, key, lane, l
     assert f"to the {lane} lane" in _refused(tmp_path, QUEUE, _config(PDFLOADER=loader), _gpu(other))
     _render(tmp_path, QUEUE, _config(PDFLOADER=loader), _gpu(key))
     # With Ray, the parser needs no lane.
-    _render(tmp_path, _config(PDFLOADER=loader))
+    _render(tmp_path, RAY, _config(PDFLOADER=loader))
 
 
 @pytest.mark.parametrize(("key", "lane", "loader", "slots"), GPU_LANES)
@@ -440,7 +468,7 @@ def test_a_gpu_lanes_pool_must_exceed_its_engines_slots(tmp_path, key, lane, loa
 
 def test_every_lane_counts_in_what_the_pods_share_out(tmp_path):
     both = (_gpu("gpuMarker"), _gpu("gpuDocling"))
-    # The three lanes fit PostgreSQL's default of 100 connections: 40 + 18 + 14 + 14 + 10.
+    # The three lanes fit PostgreSQL's default of 100 connections: 40 + 18 + 14 + 14, and 10 reserved.
     documents = _render(tmp_path, QUEUE, *both)
     for lane in ("cpu", "gpu-marker", "gpu-docling"):
         env = _env(_pod(documents, f"openrag-indexing-worker-{lane}"))
@@ -448,8 +476,8 @@ def test_every_lane_counts_in_what_the_pods_share_out(tmp_path):
     assert _env(_pod(documents, "openrag-openrag"))["CONCURRENCY_LIMITER_PODS"] == "2"
 
     error = _refused(tmp_path, QUEUE, *both, {"indexing": {"postgres": {"maxConnections": 95}}})
-    assert "can open 96 Postgres connections" in error
-    assert "14 for the gpu-marker lane, 14 for the gpu-docling lane" in error
+    assert "can open 86 Postgres connections" in error
+    assert "14 for the gpu-marker lane, 14 for the gpu-docling lane), and 10 are kept for others: 96 in all" in error
 
 
 def test_a_gpu_lane_beside_the_cpu_lane_needs_shared_volumes(tmp_path):
@@ -466,6 +494,21 @@ def test_the_notes_say_which_gpu_lanes_have_a_worker(tmp_path):
     assert "gpu-marker lane: 1 pod(s) of 3 jobs, Deployment openrag-indexing-worker-gpu-marker" in notes
     assert "gpu-marker lane: no worker" not in notes
     assert "gpu-docling lane: no worker" in notes
+
+
+def test_the_notes_say_what_reaches_a_gpu_lane(tmp_path):
+    """A lane PDFLOADER doesn't pick holds a GPU for its presets' PDFs only."""
+    presets_only = "PDFLOADER is PyMuPDFLoader, so only the PDFs whose preset picks this lane's parser"
+    assert presets_only in _notes(tmp_path, QUEUE, _gpu("gpuMarker"))
+    assert "so only the PDFs" not in _notes(tmp_path, QUEUE, _gpu("gpuMarker"), _config(PDFLOADER="MarkerLoader"))
+
+    # A PDFLOADER in a Secret the chart can't read gets past its check.
+    unread = {"indexing": {"backend": "queue"}, "env": {"existingSecret": "platform-env"}}
+    notes = _notes(tmp_path, unread, _gpu("gpuMarker"))
+    assert "PDFLOADER to DoclingLoader" in notes
+    assert "PDFLOADER to MarkerLoader" not in notes
+    assert "so only the PDFs" not in notes
+    assert "can't read, sets" not in _notes(tmp_path, QUEUE)
 
 
 # --- the shared volumes ------------------------------------------------------------
@@ -618,7 +661,8 @@ def test_the_postgres_connections_must_fit_the_server(tmp_path):
     # (1 + 1) API pods x 20, (replicas + 1) workers x (8 + 1 for the heartbeat), 10 reserved.
     _render(tmp_path, QUEUE, _cpu(replicas=4))
     error = _refused(tmp_path, QUEUE, _cpu(replicas=5))
-    assert "can open 104 Postgres connections (40 for the API, 54 for the cpu lane, 10 kept for others)" in error
+    assert "can open 94 Postgres connections (40 for the API, 54 for the cpu lane)" in error
+    assert "10 are kept for others: 104 in all, but indexing.postgres.maxConnections is 100" in error
 
     _render(tmp_path, QUEUE, _cpu(replicas=5), {"indexing": {"postgres": {"maxConnections": 104}}})
     _render(tmp_path, QUEUE, _cpu(replicas=5), _config(POSTGRES_POOL_MAX_SIZE="18"))
@@ -645,7 +689,7 @@ def test_the_api_gets_the_pool_the_chart_counted(tmp_path):
     assert pools(QUEUE, {"env": {"secrets": {"POSTGRES_POOL_MAX_SIZE": "14"}}}) == ["14"]
     own = {"openrag": {"extraEnv": [{"name": "POSTGRES_POOL_MAX_SIZE", "value": "15"}]}}
     assert pools(QUEUE, own) == ["15"]
-    assert pools() == []
+    assert pools(RAY) == []
 
 
 # --- refused settings --------------------------------------------------------------
@@ -726,7 +770,7 @@ def test_rays_settings_stay_out_of_the_queues_secret(tmp_path):
 
     assert "API_KEY" in keys(QUEUE)
     assert not {"RAY_POOL_SIZE", "ENABLE_RAY_SERVE"} & keys(QUEUE)
-    assert {"RAY_POOL_SIZE", "ENABLE_RAY_SERVE", "API_KEY"} <= keys()
+    assert {"RAY_POOL_SIZE", "ENABLE_RAY_SERVE", "API_KEY"} <= keys(RAY)
 
 
 def test_a_backend_set_only_in_the_env_is_refused(tmp_path):

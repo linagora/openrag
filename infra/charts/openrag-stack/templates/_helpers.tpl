@@ -586,7 +586,9 @@ GPU lane with replicas.
 
 {{/*
 How many jobs one worker pod of a lane runs at once: the cpu lane's concurrency,
-or a GPU lane's engine slots, as its pods read them (2 is the app's default).
+or a GPU lane's engine slots (2 is the app's default). The chart checks the
+slots and sets them on the container, so a Secret it can't read can't raise them
+past what was checked.
 
 Usage: {{ include "openrag-stack.workerJobs" (dict "root" . "lane" $lane) }}
 */}}
@@ -766,13 +768,16 @@ the pool past what was counted.
 The openrag container's resources. With the queue the API parses nothing, so
 the GPU that openrag.resources asks for by default is left out: the pod would
 wait for a free one at every rollout. A value can't tell the default from a
-request made on purpose, so it is left out either way.
+request made on purpose, so it is left out either way, as is every other name
+of NVIDIA's device plugin (nvidia.com/gpu.shared, a MIG profile).
 */}}
 {{- define "openrag-stack.apiResources" -}}
 {{- $resources := deepCopy (.Values.openrag.resources | default dict) -}}
 {{- if eq (include "openrag-stack.queueBackend" .) "true" -}}
 {{- range $kind := list "requests" "limits" -}}
-{{- if get $resources $kind -}}{{- $_ := unset (get $resources $kind) "nvidia.com/gpu" -}}{{- end -}}
+{{- range $name := keys (get $resources $kind | default dict) -}}
+{{- if hasPrefix "nvidia.com/" $name -}}{{- $_ := unset (get $resources $kind) $name -}}{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- toYaml $resources -}}
@@ -834,8 +839,10 @@ With indexing.backend queue:
 - a CPU lane without a pod, or PDFLOADER naming the parser of a GPU lane
   without one: the files would wait forever, with no error.
 - a worker concurrency below 1 (a GPU lane's is its engine's slots), and a
-  Postgres pool too small for it: each vector write holds a connection, and
-  claims and reports need another.
+  Postgres pool too small for it: each vector write holds a connection (#1667),
+  and claims and reports need another. This is the chart's rule: the worker
+  accepts a pool of 2, and makes the other writes wait. #1724 stops holding the
+  connection: drop the check with it.
 - several workers on a volume one node can mount at a time, and any worker on
   one that a single pod can.
 - different nodeSelectors for the API and the worker on such a volume: the first
@@ -944,7 +951,7 @@ With indexing.backend queue:
 {{- fail (printf "%s is %s; set at least 1." $jobsSetting $jobs) -}}
 {{- end -}}
 {{- if le (int $worker.postgresPoolMaxSize) (int $jobs) -}}
-{{- fail (printf "%s.postgresPoolMaxSize is %v for %s jobs at once: each job's vector write holds a connection, and claims and reports need another. Set more than %s." $path $worker.postgresPoolMaxSize $jobs $jobsSetting) -}}
+{{- fail (printf "%s.postgresPoolMaxSize is %v for %s jobs at once: the chart wants a connection for each job's vector write, which holds one until Milvus answers (#1667), and another for claims and reports. Set more than %s." $path $worker.postgresPoolMaxSize $jobs $jobsSetting) -}}
 {{- end -}}
 {{- range $entry := $worker.extraEnv | default list -}}
 {{- if has (toString $entry.name) $reserved -}}
@@ -974,7 +981,7 @@ With indexing.backend queue:
 {{- $reservedConnections := int .Values.indexing.postgres.reservedConnections -}}
 {{- $needed := add $connections $reservedConnections -}}
 {{- if gt $needed (int .Values.indexing.postgres.maxConnections) -}}
-{{- fail (printf "At full scale the pods can open %d Postgres connections (%s, %d kept for others), but indexing.postgres.maxConnections is %v. Run fewer replicas, lower POSTGRES_POOL_MAX_SIZE (API) or postgresPoolMaxSize (workers), or raise max_connections on the server, then this value." $needed $detail $reservedConnections .Values.indexing.postgres.maxConnections) -}}
+{{- fail (printf "At full scale the pods can open %d Postgres connections (%s), and %d are kept for others: %d in all, but indexing.postgres.maxConnections is %v. Run fewer replicas, lower POSTGRES_POOL_MAX_SIZE (API) or postgresPoolMaxSize (workers), or raise max_connections on the server, then this value." $connections $detail $reservedConnections $needed .Values.indexing.postgres.maxConnections) -}}
 {{- end -}}
 {{- end -}}
 {{- end }}

@@ -320,8 +320,8 @@ Each lane has its own Deployment. The `cpu` lane takes every file but the PDFs p
 by the local Marker or Docling, which need a [GPU lane](#gpu-lanes). Audio goes to the
 speech-to-text endpoint: the chart sets `AUDIOLOADER=OpenAIAudioLoader`.
 
-The API needs no GPU with the queue, so the chart leaves `nvidia.com/gpu` out of
-`openrag.resources`, even if you set it there.
+The API needs no GPU with the queue, so the chart leaves `nvidia.com/gpu`, and any
+other `nvidia.com/` resource, out of `openrag.resources`, even if you set it there.
 
 - **Volumes.** The API and the workers share the `venv` and `model-weights`
   volumes, and `data` unless [uploads are in a bucket](#uploaded-files-in-a-bucket).
@@ -345,11 +345,12 @@ The API needs no GPU with the queue, so the chart leaves `nvidia.com/gpu` out of
   (100, PostgreSQL's default). If your server accepts another number, set it
   there. During a rollout, stopped workers that are still finishing their jobs
   can briefly add to that total. The API gets the pool the chart counted:
-  `POSTGRES_POOL_MAX_SIZE` in `env.config`, or 20. The chart can't read a Secret it
-  doesn't render (`env.existingSecret` or an external provider), so a value there is
-  ignored: move it to `env.config`. Do the same for
-  `PDFLOADER`, `MARKER_MAX_PROCESSES` and `DOCLING_MAX_TASKS_PER_WORKER`, which the GPU
-  lanes' checks read: there, the Secret's value would win without being checked.
+  `POSTGRES_POOL_MAX_SIZE` in `env.config`, or 20.
+- **Settings in a Secret the chart doesn't render** (`env.existingSecret` or an
+  external provider). The chart can't read them. It ignores a `POSTGRES_POOL_MAX_SIZE`,
+  `MARKER_MAX_PROCESSES` or `DOCLING_MAX_TASKS_PER_WORKER` there, and sets the value it
+  checked: move yours to `env.config`. Move `PDFLOADER` too: from the Secret it applies,
+  but the chart can't check that its [GPU lane](#gpu-lanes) has a worker.
 - **Stopping.** A stopped worker gives its running jobs
   `indexing.workers.shutdownGraceSeconds` to finish and puts the rest back in the
   queue. That cleanup is bounded too: a pod is gone at most about five minutes
@@ -395,7 +396,10 @@ env:
 - **Jobs at once.** One pod runs as many jobs as its parser has slots:
   `MARKER_MAX_PROCESSES` (4 in the chart) or `DOCLING_MAX_TASKS_PER_WORKER` (2 by
   default). `MARKER_POOL_SIZE`, `MARKER_NUM_GPUS` and Docling's equivalents belong to
-  Ray and do nothing here. `postgresPoolMaxSize` must be larger than the slots.
+  Ray and do nothing here. The chart refuses a `postgresPoolMaxSize` that isn't larger
+  than the slots, because each job holds a connection while it writes its vectors
+  ([#1667](https://github.com/linagora/openrag/pull/1667)).
+  [#1724](https://github.com/linagora/openrag/pull/1724) removes that need.
 - **GPUs.** Each pod asks for one whole GPU (`nvidia.com/gpu: 1`). To put both lanes on
   one card, or a lane beside a model server, share the card as in
   [GPU sharing](#gpu-sharing), with the lane's own `resources`, `runtimeClassName` and
@@ -405,12 +409,15 @@ env:
 - **Memory.** `shmSize` is the pod's `/dev/shm`, through which the parser's processes
   share data. It counts against the pod's memory limit, as does one process per slot.
   The defaults are starting points: check them with your documents.
-- **Volumes.** A GPU lane adds a pod to the `cpu` lane's, so the shared volumes have to
-  be `ReadWriteMany`, even on a single node.
+- **Volumes.** A GPU lane adds a pod to the `cpu` lane's, so the chart wants the shared
+  volumes `ReadWriteMany`, even on a single node. This is the chart's rule, not
+  Kubernetes', which lets the pods of one node share a `ReadWriteOnce` volume.
 - **Starting and stopping.** A worker loads its models, which it downloads to
   `model-weights` the first time, before it takes a job. If they don't load, it exits
   and Kubernetes restarts it. A rollout stops the old pod first, so it needs no spare
-  GPU, but the lane takes no job until the new pod has loaded its models.
+  GPU, but a lane of one pod takes no job until the new one has loaded its models. With
+  several pods, the next one is replaced `shutdownGraceSeconds` plus 5 seconds after the
+  new one starts, whether or not its models are loaded.
 
 ## Uploaded files in a bucket
 
@@ -1037,7 +1044,7 @@ When `postgresProvisioning.migrationJob` is disabled (the default), the Job is n
 
 ## GPU sharing
 
-The API pod requests `nvidia.com/gpu: 1` by default (`openrag.resources`), for Marker; with `indexing.backend: queue` it requests none. On a single-GPU node it shares the card with the embedder and the reranker. Pin it to that node with `openrag.nodeSelector`, `openrag.tolerations` or `openrag.affinity` (the reranker has `reranker.nodeSelector` only, so it cannot tolerate a taint), and pick one of two ways to share the card:
+With `indexing.backend: ray`, the API pod parses the files, and `openrag.resources` requests `nvidia.com/gpu: 1` for Marker. With `queue` it requests none, and the [GPU lanes](#gpu-lanes) do instead: apply what follows to them, under `indexing.workers`. On a single-GPU node the API pod shares the card with the embedder and the reranker. Pin it to that node with `openrag.nodeSelector`, `openrag.tolerations` or `openrag.affinity` (the reranker has `reranker.nodeSelector` only, so it cannot tolerate a taint), and pick one of two ways to share the card:
 
 - **Time-slicing, with a request.** Configure the NVIDIA device plugin to advertise each GPU as several `nvidia.com/gpu` replicas, and keep the request in every pod. The scheduler then counts the shares.
 - **A runtime class, without a request.** Set `openrag.runtimeClassName` (for example `nvidia`), remove `nvidia.com/gpu` from `openrag.resources.requests` and `openrag.resources.limits`, and expose the card through the container's environment:
