@@ -261,14 +261,14 @@ Queue endpoints merge these rows with the live `TaskStateManager` state; while a
 
 ### `queue_vector_writes`
 
-UNRELEASED: one row per write a queue worker sent to Milvus that may still land. The worker inserts it just before the write, in the transaction that checks its run is still the job's live one, and deletes it when the write succeeded. After any other outcome (an error, a refusal, a timeout, a worker that died) the row stays until `expires_at`.
+UNRELEASED: one row per write a queue worker sent to Milvus that may still land. The worker inserts it just before the write, in the transaction that checks its run is still the job's live one, and deletes it when the write succeeded. After any other outcome (an error, a refusal, a timeout, a worker that died) the row stays until `expires_at`: the Milvus client retries inside one write, and any of its tries may still land.
 
 | Column          | Type | Description |
 |------------------|------|-------------|
 | `id`             | String (PK) | One write |
 | `job_id`         | String | The queue job whose run sent it (no FK constraint) |
 | `partition_name`, `file_id` | String | The file it writes |
-| `expires_at`     | DateTime (tz) | `VDB_TIMEOUT` plus 30 seconds after the row was inserted, which is 25 to 30 seconds after the write's own deadline |
+| `expires_at`     | DateTime (tz) | Inserted as twice `VDB_TIMEOUT` plus 30 seconds from now: a try sent as the write times out has a full `VDB_TIMEOUT` of its own. A write that failed brings it down to `VDB_TIMEOUT` plus 30 seconds after the failure |
 
 While a file has a live row, a delete of the file waits, its job is neither taken back from its worker nor run again, and the sweeper doesn't remove the job's chunks yet. After its job ended, a metadata update or a copy of the file is refused too; an upload or a replace is not. The sweeper deletes expired rows.
 
