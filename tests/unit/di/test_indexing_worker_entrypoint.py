@@ -141,30 +141,12 @@ def test_it_refuses_to_start_without_the_callback_key(monkeypatch) -> None:
         indexing_worker.check_settings(_settings())
 
 
-def test_it_refuses_the_queue_backend_while_the_queue_is_not_available(monkeypatch) -> None:
-    """Its sweeper would fail the live Ray tasks of an API still on Ray (their rows only move with their status)."""
-    from core.config import indexing_backend
-
-    monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
-    monkeypatch.setattr(indexing_backend, "QUEUE_DISPATCHER_AVAILABLE", False)
-
-    with pytest.raises(ConfigError, match="INDEXING_BACKEND=queue is not available"):
-        indexing_worker.check_settings(_settings(indexing_backend="queue"))
-
-
-def test_it_accepts_the_queue_backend_once_the_queue_is_available(monkeypatch) -> None:
-    from core.config import indexing_backend
-
-    monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
-    monkeypatch.setattr(indexing_backend, "QUEUE_DISPATCHER_AVAILABLE", True)
-
-    indexing_worker.check_settings(_settings(indexing_backend="queue"))
-
-
-def test_it_starts_with_both(monkeypatch) -> None:
+@pytest.mark.parametrize("backend", ["ray", "queue"])
+def test_it_starts_on_either_backend(monkeypatch, backend) -> None:
+    """On ``ray`` too: a worker finishes the jobs a rollback left committed but unsettled."""
     monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
 
-    indexing_worker.check_settings(_settings())
+    indexing_worker.check_settings(_settings(indexing_backend=backend))
 
 
 def test_it_refuses_the_local_whisper_loader(monkeypatch) -> None:

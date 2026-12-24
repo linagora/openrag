@@ -163,9 +163,11 @@ class _Runtime:
 class _Sender:
     def __init__(self) -> None:
         self.statuses: list[str] = []
+        self.metadata: list[dict[str, Any]] = []
 
     async def __call__(self, url, partition, file_id, status, **kwargs) -> None:
         self.statuses.append(status)
+        self.metadata.append(kwargs["metadata"])
 
 
 # --- Fixtures and helpers ------------------------------------------------------------
@@ -182,19 +184,21 @@ async def user_id(postgres_store) -> int:
     return await _create_user(postgres_store, file_quota=50)
 
 
-async def _enqueue(store, user_id: int, tmp_path, index: int = 1, **payload: Any) -> IndexationJob:
+async def _enqueue(
+    store, user_id: int, tmp_path, index: int = 1, *, file_id: str | None = None, replace: bool = False, **payload: Any
+) -> IndexationJob:
     source = tmp_path / f"doc-{index}.txt"
     source.write_bytes(b"content")
     job = IndexationJob(
         id=f"job-{index}",
         partition=PARTITION,
-        file_id=f"file-{index}",
+        file_id=file_id or f"file-{index}",
         user_id=user_id,
         lane="cpu",
         object_key=f"uploads/file-{index}",
         payload={"callback_url": CALLBACK_URL, "metadata": {"source": str(source)}, **payload},
     )
-    return await store.job_repo.enqueue(job, default_quota=50, callback_token="client-secret")
+    return await store.job_repo.enqueue(job, default_quota=50, callback_token="client-secret", replace=replace)
 
 
 def _heartbeat_opener(rdb) -> Callable:
@@ -294,6 +298,30 @@ async def test_a_job_is_indexed_committed_settled_then_called_back(postgres_stor
         "job-1",
         1,
     )
+
+
+async def test_a_replace_keeps_what_the_caller_gave_the_previous_version(
+    postgres_store, test_rdb_config, user_id, tmp_path
+):
+    """#1425 on the queue: a replace that names no ``created_at`` dropped it."""
+    source = {"source": str(tmp_path / "doc-1.txt")}
+    given = {"created_at": "2024-03-01T00:00:00+00:00", "title": "Annual report", "team": "finance"}
+    await _enqueue(postgres_store, user_id, tmp_path, metadata={**source, **given, "mimetype": "text/x-old"})
+    replacing = {"source": str(tmp_path / "doc-2.txt"), "team": "legal"}
+    runtime, sender = _Runtime(postgres_store, _Parser()), _Sender()
+
+    async with _running(_worker(postgres_store, test_rdb_config, runtime, sender)):
+        await _until(lambda: len(sender.statuses) == 1)
+        await _enqueue(postgres_store, user_id, tmp_path, 2, file_id="file-1", replace=True, metadata=replacing)
+        await _until(lambda: len(sender.statuses) == 2)
+
+    assert sender.statuses == ["success", "success"]
+    stored = await postgres_store.document_repo.get_file_metadata("file-1", PARTITION)
+    # The request's keys win, and what describes the old upload goes.
+    assert (stored["created_at"], stored["title"], stored["team"]) == (given["created_at"], given["title"], "legal")
+    assert "mimetype" not in stored
+    # The callback echoes the request, not what was kept.
+    assert "title" not in sender.metadata[-1] and sender.metadata[-1]["team"] == "legal"
 
 
 async def test_a_fatal_failure_ends_the_job_and_calls_back_once(postgres_store, test_rdb_config, user_id, tmp_path):
