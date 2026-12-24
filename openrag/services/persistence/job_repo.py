@@ -1865,12 +1865,15 @@ class PgJobRepository(JobRepository):
             # file's fault: no charge, and the last failure stays visible on
             # the row. A cancel still set here came after the commit (an
             # earlier one ended the job just above): a no-op, so it is cleared.
+            # A lane change's delay keeps the text, not the code, as a solo
+            # crash's does: with it, the job would read as one more failure of
+            # the service its last attempt found down (``queue_lane_health``).
             await self._requeue(
                 connection,
                 job_id=job_id,
                 error=row["error"],
                 error_reason=row["error_reason"],
-                error_code=row["error_code"],
+                error_code=row["error_code"] if delay_seconds <= 0 else None,
                 charge=False,
                 first_failed_at=row["first_failed_at"],
                 run_alone=row["run_alone"],
@@ -3161,7 +3164,8 @@ class PgJobRepository(JobRepository):
         # service is back, a job that only waits for a free worker says nothing
         # about it. A worker that shuts down gives its jobs back with their last
         # error but no delay: ``available_at`` tells them from a new failure. A
-        # crash in a solo run does bring a delay, so its requeue clears the code.
+        # crash in a solo run, or a job sent to another lane, does bring a
+        # delay, so its requeue clears the code.
         rows = await self._fetch_without_jit(
             """
             WITH leases AS (

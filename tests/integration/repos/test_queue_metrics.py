@@ -193,6 +193,31 @@ async def test_a_worker_that_shuts_down_is_not_one_more_dependency_failure(postg
     assert (await postgres_store.job_repo.queue_lane_health())["cpu"] == QueueLaneHealth()
 
 
+async def test_a_job_sent_to_another_lane_is_not_one_more_dependency_failure(postgres_store, submission):  # noqa: F811
+    """Its give-back waits a few seconds on the new lane, long after the outage."""
+    job = await _enqueue(postgres_store, submission)
+    [running] = await _claim(postgres_store)
+    assert await _fail(postgres_store, running, VDBUnavailableError("down")) == "requeued"
+    await _shift_failures(postgres_store, job.id, first=1080, last=1080)
+    first_failed_at = await postgres_store.pool.fetchval("SELECT first_failed_at FROM jobs WHERE id = $1", job.id)
+    [running] = await _claim(postgres_store)
+
+    assert (
+        await postgres_store.job_repo.give_back_job(
+            job_id=job.id, attempt=running.attempt, owner=running.lease_owner, lane="gpu-marker", delay_seconds=5
+        )
+        == DocumentStatus.QUEUED
+    )
+
+    health = await postgres_store.job_repo.queue_lane_health()
+    assert health.get("gpu-marker", QueueLaneHealth()).waiting_on_dependency == 0
+    row = await postgres_store.pool.fetchrow(
+        "SELECT lane, error, error_code, first_failed_at FROM jobs WHERE id = $1", job.id
+    )
+    assert (row["lane"], row["error_code"], row["first_failed_at"]) == ("gpu-marker", None, first_failed_at)
+    assert row["error"] is not None
+
+
 async def test_a_crash_in_a_solo_run_is_not_one_more_dependency_failure(postgres_store, submission):  # noqa: F811
     """The sweeper requeues it with a delay, as a failure does, long after the outage."""
     job = await _enqueue(postgres_store, submission)
