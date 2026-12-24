@@ -345,14 +345,12 @@ bytes is not kept: the file name, size and content hash come from the new file, 
 `language`, it is detected from the new text). The indexing callback echoes only the
 metadata the request sent.
 
-The kept metadata is read when the task is queued. A metadata update still running then, or
-made after that while the replace runs, is lost; with `FILE_FENCES=postgres` it is refused
-instead (see
-[Concurrent operations on one file](#concurrent-operations-on-one-file)). So is a value
-written by another replace of the same file still running: a second replace reads the
-metadata as it was before the first one's write, and puts back a value the first one changed
-unless it sends that key itself. With `FILE_FENCES=postgres` the second replace is refused
-with `409 DOCUMENT_INDEXING_IN_PROGRESS` instead.
+The kept metadata is read when the task is queued. A metadata update or a second replace sent while
+the replace runs is refused with a `409` (see
+[Concurrent operations on one file](#concurrent-operations-on-one-file)). With `FILE_FENCES=ray`,
+the default before UNRELEASED, both are accepted: the update is lost, and the second replace reads
+the metadata as it was before the first one's write, so it puts back a value the first one changed
+unless it sends that key itself.
 
 Since UNRELEASED, with `INDEXING_BACKEND=queue`, the second replace is accepted and nothing is put
 back: the kept metadata is read once the replace holds the file, after the one before it has ended.
@@ -434,8 +432,8 @@ Nothing is left behind when a copy is refused or fails: the chunks it wrote are 
 
 #### Concurrent operations on one file
 
-With [`FILE_FENCES=postgres`](/openrag/documentation/env_vars/) (not yet the default), one operation
-changes a file at a time: an upload, a replace, a delete, a metadata update, or a copy into it.
+With [`FILE_FENCES=postgres`](/openrag/documentation/env_vars/), the default since UNRELEASED, one
+operation changes a file at a time: an upload, a replace, a delete, a metadata update, or a copy into it.
 Another one arriving meanwhile is answered:
 
 | Arriving | While the file is indexed | While it is deleted | While its metadata is updated |

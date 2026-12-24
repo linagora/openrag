@@ -229,8 +229,8 @@ SELECT partition_name, file_id FROM files WHERE octet_length(file_id) > 191;
 ```
 
 A copy of a file gets its own original, so deleting either no longer takes the
-other's. It takes as much space as its source's, and with the default
-`FILE_FENCES=ray` neither is deleted with its file:
+other's. It takes as much space as its source's, and with `FILE_FENCES=ray`,
+the default of this release, neither is deleted with its file:
 `scripts/find_orphan_originals.py --delete` removes those no file uses. It is made
 from the source's original when the copy starts. A copy of a file uploaded with
 `SAVE_UPLOADED_FILES=false`, whose upload is deleted once indexed, gets none, and
@@ -744,6 +744,40 @@ This keeps the previous release from misreading this release's sessions, but its
 own problem comes back: when the API and PostgreSQL are in different time zones,
 logins can fail, or a session can stay valid after its expiry.
 
+## OpenRAG UNRELEASED: one operation at a time on a file
+
+`FILE_FENCES` now defaults to `postgres`; it was `ray`. A deployment that sets it
+keeps its value. With the new default:
+
+- **Uploaded files are deleted with their file.** The upload kept under
+  `SAVE_UPLOADED_FILES=true` goes when its file is deleted or replaced, when its
+  partition is deleted, and when its indexing fails. It can't be recovered. Until
+  now they all stayed. Those already left behind stay too:
+  `scripts/find_orphan_originals.py` lists them, and deletes them with `--delete`.
+- **More requests answer `409`.** A replace, a metadata update or a copy of a file
+  that is being indexed is refused; it was accepted, and could mix two versions of
+  the file or lose the update. A client has to retry once the other operation has
+  ended.
+- **A delete can wait**, for up to 60 s, while the same file is being deleted or
+  updated, then answers `409`.
+- **A delete, metadata update or copy can answer `503 FILE_FENCE_UNAVAILABLE`** when
+  PostgreSQL stops answering while it runs. Retry it once PostgreSQL is back.
+
+See [Concurrent operations on one file](/openrag/documentation/api/#concurrent-operations-on-one-file)
+for every case and its code. To keep the previous behavior for now, set
+`FILE_FENCES=ray` before the upgrade.
+
+Every API replica, and the MCP server, must use the same value. A replica on `ray`
+doesn't take the fences, so the others can't hold back what it does to a file. With Ray
+inside the OpenRAG pod or container, the default, the old release stops before the new
+one starts and there is nothing to do. On a shared Ray cluster, a rolling upgrade runs
+both values side by side, even with one replica: stop the clients that upload, replace,
+delete, update or copy files, wait until no indexing task is active
+(`GET /queue/tasks?task_status=active`), upgrade every replica, then start them again.
+Search and chat can go on. Do the same to change `FILE_FENCES` later, in either
+direction. Indexer workers that were already running on the cluster keep the value they
+started with: until they are replaced, the upload of a file whose indexing fails stays.
+
 ## OpenRAG UNRELEASED: indexing without Ray
 
 Nothing changes unless you ask for it: `INDEXING_BACKEND` stays `ray`. With
@@ -778,7 +812,7 @@ To move a Docker Compose deployment to `queue`, from `infra/compose/`:
 1. Stop sending files, and wait until no indexing task is active
    (`GET /queue/tasks?task_status=active`). A task still on Ray when Ray stops is lost: on
    `queue` it ends `FAILED` a few minutes later, without a callback.
-2. In `.env`, set the four variables. Generate the key once, and give the same one to
+2. In `.env`, set the three variables, and remove `FILE_FENCES` if it is `ray`. Generate the key once, and give the same one to
    every process:
 
    ```sh
@@ -787,7 +821,6 @@ To move a Docker Compose deployment to `queue`, from `infra/compose/`:
 
    ```sh
    INDEXING_BACKEND=queue
-   FILE_FENCES=postgres
    INDEXING_SECRETS_KEY=<the key>
    AUDIOLOADER=OpenAIAudioLoader
    ```
@@ -808,8 +841,8 @@ To go back, stop sending files, and wait until no task is active with the worker
 running: nothing on `ray` runs the jobs left in the queue. Then stop the worker
 (`docker compose --profile queue stop indexing-worker-cpu`), set `INDEXING_BACKEND=ray`
 and `AUDIOLOADER` as before, and run `docker compose up -d` (`docker compose --profile cpu up -d`
-on a CPU deployment). Keep `FILE_FENCES=postgres`
-and `INDEXING_SECRETS_KEY`. If jobs were left in the queue, the API logs an error with their
+on a CPU deployment). Leave `FILE_FENCES` on
+`postgres`, and keep `INDEXING_SECRETS_KEY`. If jobs were left in the queue, the API logs an error with their
 count at startup: an admin fails them with `POST /queue/fail-unserved`, which sends their
 callbacks. See `INDEXING_BACKEND` in `env_vars.md`.
 
