@@ -1,6 +1,6 @@
 # OpenRagJobsWaitingOnDependency
 
-**Severity:** warning · **Fires after:** a job has waited 15 min for a service, held for 2 min
+**Severity:** warning · **Fires after:** a job's tries have found a service down over more than 15 min, held for 2 min
 
 > **The numbers on this page are defaults; your deployment may differ.** Alert
 > thresholds and `for` durations are chart values — here `thresholds.dependencyWaitSeconds`
@@ -13,7 +13,7 @@
 > ```
 
 ```
-max(openrag_jobs_oldest_waiting_dependency_seconds) > 900
+max(max_over_time(openrag_jobs_oldest_waiting_dependency_seconds[15m])) > 900
 ```
 
 ## What it means
@@ -28,8 +28,14 @@ So during an outage nothing fails and `OpenRagIngestFailureRate` stays quiet: th
 tells you. **Nothing is lost while it fires**, and the jobs finish by themselves once the service is
 back, unless the outage outlasts the budget.
 
-The age counts from the job's first failure on the service. With `INDEXING_BACKEND=ray` the metric
-stays at `0` and this alert cannot fire.
+The age runs from a job's first failure on the service to its last one, so it grows only when a try
+fails again. With few jobs waiting, tries are up to 12 minutes apart, and the alert can fire up to
+30 minutes into the outage. It takes the highest value of the last 15 minutes, so a try in progress
+doesn't resolve it, and it resolves up to 15 minutes after the last waiting job is tried again with
+success. After a long outage with a deep queue, that can be a while after the service came back.
+
+With `INDEXING_BACKEND=ray` nothing is queued and the metric stays at `0`, unless jobs were left in
+the queue by a switch back from `queue`.
 
 ## First checks
 

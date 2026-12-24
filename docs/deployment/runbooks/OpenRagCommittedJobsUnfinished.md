@@ -18,20 +18,23 @@ max(openrag_jobs_oldest_committed_unfinished_seconds) > 900
 
 ## What it means
 
-With `INDEXING_BACKEND=queue`, a job writes its file to the catalog (the commit), then finishes a few
-steps: removing the chunks of the version it replaced, attaching the file to its workspaces, ending
-the job. Once committed, a job can only end `COMPLETED`: a failure in those steps is retried with no
+With `INDEXING_BACKEND=queue`, a job writes its file to the catalog (the commit), then has two
+steps left: attaching a new file to its workspaces, and ending the job. Once committed, a job can only end `COMPLETED`: a failure in those steps is retried with no
 limit, and never fails the job.
 
-This alert says one of those steps has kept failing. **The file is indexed and can be searched.**
-What is missing is the rest: the client still sees the task running and got no callback, a replaced
-version's chunks may still be stored, a workspace may not list the file, and a new replace of the
-file waits for this job.
+This alert says one of those steps has kept failing, or that no worker runs them. **The file is indexed and can be searched.**
+What is missing is the rest: the client still sees the task running and got no callback, a workspace
+may not list the file, and a new replace of the file waits for this job.
+
+Chunks of a replaced version that Milvus refused to delete don't keep a job here: that failure is
+logged and the job completes.
 
 The age counts from `files.indexed_at`, set when the job began writing the file's chunks, so for a
 large file it includes that writing. Only a job that has committed is counted.
 
-With `INDEXING_BACKEND=ray` the metric stays at `0` and this alert cannot fire.
+With `INDEXING_BACKEND=ray` the metric stays at `0`, unless a switch back from `queue` left a
+committed job in the queue. This alert then fires until that job ends: see `INDEXING_BACKEND` in
+`env_vars.md`.
 
 ## First checks
 
@@ -48,16 +51,17 @@ The worker's logs for that `task_id` have the full error of each attempt.
 
 ## Likely causes
 
-1. **Milvus refuses deletes**, so the replaced version's chunks can't be removed.
-2. **No worker takes the lane any more.** The job is due and nothing claims it:
+1. **No worker takes the lane any more.** The job is due and nothing claims it:
    `openrag_jobs_oldest_queued_seconds` grows for the same lane.
-3. **A bug in a step after the commit.** Every attempt fails with the same error.
+2. **The workspace attachment fails.** Every attempt fails with the same error, in `reason` above.
+3. **PostgreSQL refuses the write that ends the job.** The worker's logs show it.
 
 ## Actions
 
 Fix what the reason names; the job finishes on its next try. That try is due at most 12 minutes after
-the last one failed, then needs a free worker. Cancelling the job does nothing, since a committed job can't be cancelled. If no try can succeed, delete the file and send
-it again: the delete ends the job.
+the last one failed, then needs a free worker. Cancelling the job does nothing, since a
+committed job can't be cancelled. If no try can succeed, delete the file and send it again: the
+delete ends the job.
 
 ## Verify recovery
 

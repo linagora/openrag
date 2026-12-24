@@ -213,23 +213,28 @@ groups:
       - alert: OpenRagJobsWaitingOnDependency
         # A queue job whose vector store, embedder or other service is down is
         # not failed: it goes back to the queue and is tried again for a day, so
-        # no failure ratio moves and the depth may not either. The age counts
-        # from the job's first such failure, so the 15 minutes are in the
-        # threshold, not in `for`: a retry takes the job out of the gauge for
-        # the moment it runs, which would restart a 15-minute `for` each time.
+        # no failure ratio moves and the depth may not either. The age runs
+        # from the job's first such failure to its last, so a job that only
+        # waits for a free worker once the service is back adds nothing to it.
+        #
+        # A retry takes the job out of the gauge for the moment it runs. The
+        # highest value of the last 15 minutes, longer than the 12 between two
+        # tries, keeps the alert up through it. The cost: it resolves up to 15
+        # minutes late.
         #
         # max, not by lane: one outage usually stops every lane, and it is one
         # incident. Every API replica reads the same number from the jobs table.
-        # Reads 0 with INDEXING_BACKEND=ray, which queues nothing in a lane.
-        expr: max(openrag_jobs_oldest_waiting_dependency_seconds) > 900
+        # With INDEXING_BACKEND=ray nothing is queued in a lane: it reads 0, unless
+        # jobs were left there by a switch back from `queue`.
+        expr: max(max_over_time(openrag_jobs_oldest_waiting_dependency_seconds[15m])) > 900
         for: 2m
         labels:
           severity: warning
         annotations:
           summary: "Indexing jobs are waiting for a service that is unavailable"
           description: >-
-            An indexing job has been waiting for {{ $value | humanizeDuration }} for a service it needs
-            (vector store, embedder, database). Jobs are retried, then fail once
+            For {{ $value | humanizeDuration }}, an indexing job has found a service it needs unavailable at
+            each try (vector store, embedder, database). Jobs are retried, then fail once
             INDEXING_DEPENDENCY_RETRY_BUDGET is spent.
           runbook_url: "https://github.com/linagora/openrag/blob/main/docs/deployment/runbooks/OpenRagJobsWaitingOnDependency.md"
 

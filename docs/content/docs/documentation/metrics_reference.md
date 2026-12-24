@@ -125,7 +125,7 @@ Supporting metrics:
 | `openrag_jobs_expired_leases` | gauge | `lane` | `/metrics` | Is the sweeper running. Expired leases not taken back yet: near `0` |
 | `openrag_job_heartbeat_lag_seconds` | gauge | `lane` | `/metrics` | Are workers alive. Longest time since a running job's last heartbeat: up to 30 s in a healthy lane, the job is lost at 90 s |
 | `openrag_jobs_waiting_dependency` | gauge | `lane` | `/metrics` | Jobs waiting to be tried again because a service they need was down |
-| `openrag_jobs_oldest_waiting_dependency_seconds` | gauge | `lane` | `/metrics` | How long the oldest of them has been waiting, from its first such failure |
+| `openrag_jobs_oldest_waiting_dependency_seconds` | gauge | `lane` | `/metrics` | The longest time between one's first such failure and its last. A job that only waits for a free worker, the service being back, adds nothing to it |
 | `openrag_jobs_committed_unfinished` | gauge | `lane` | `/metrics` | Jobs whose file is in the catalog but that haven't completed |
 | `openrag_jobs_oldest_committed_unfinished_seconds` | gauge | `lane` | `/metrics` | How long ago the oldest of them began writing its file's chunks (`files.indexed_at`) |
 | `openrag_ingest_queue_wait_seconds` | histogram | — | Ray or queue worker | Admission-to-processing latency |
@@ -298,7 +298,8 @@ max by (lane) (openrag_jobs_oldest_queued_seconds)
 
 ## The queue's other metrics
 
-Since UNRELEASED. They describe `INDEXING_BACKEND=queue`; with `ray` they stay at `0`.
+Since UNRELEASED. They describe `INDEXING_BACKEND=queue`; with `ray` they stay at `0`, unless jobs
+were left in the queue by a switch back from `queue`.
 
 - **The six other gauges** are sampled from the `jobs` table as the two above are: the same number on
   every API replica, so aggregate with `max`, every lane published, and withdrawn when the table can't
@@ -314,7 +315,8 @@ Since UNRELEASED. They describe `INDEXING_BACKEND=queue`; with `ray` they stay a
   with it again.
 - A job waiting for a service that is down, or committed and unfinished, never shows up as a failure.
   `OpenRagJobsWaitingOnDependency` and `OpenRagCommittedJobsUnfinished` alert on them once that age has
-  been over 15 minutes for 2 minutes.
+  been over 15 minutes for 2 minutes. The first one looks at the highest age of the last 15 minutes,
+  so it stays up while a job is retried, and resolves up to 15 minutes late.
 
 ## `openrag_ingest_tasks` may be absent
 
