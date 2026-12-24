@@ -145,12 +145,12 @@ def test_valid_fernet_key_passes_secret_policy():
 def test_standard_base64_fernet_key_remains_compatible():
     import base64
 
-    from core.secret_policy import _is_valid_fernet_key
+    from core.secret_policy import is_valid_fernet_key
     from cryptography.fernet import Fernet
 
     key = base64.b64encode(bytes([255]) * 32)
     Fernet(key)
-    assert _is_valid_fernet_key(key.decode("ascii"))
+    assert is_valid_fernet_key(key.decode("ascii"))
 
 
 def test_valid_fernet_key_with_ascii_whitespace_remains_compatible():

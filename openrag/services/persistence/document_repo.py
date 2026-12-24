@@ -53,6 +53,7 @@ from services.persistence.file_count import decrement_file_counts
 from services.persistence.queue_cancel import cancel_queue_jobs_on, lock_file_for_delete_on, lock_job_users_on
 from services.persistence.queue_locks import lock_enqueue_on, try_lock_enqueue_on
 from services.persistence.schema import KEYLESS_RELATIVE_SOURCE
+from services.persistence.topic_tag_repo import replace_topic_tags_on
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -413,6 +414,24 @@ class PgDocumentRepository(DocumentRepository):
             list(file_ids),
         )
         return {(r["partition_name"], r["file_id"]): r["indexed_at"] for r in rows}
+
+    async def get_indexed_versions(
+        self, keys: Collection[tuple[str, str]]
+    ) -> dict[tuple[str, str], tuple[datetime, int | None]]:
+        if not keys:
+            return {}
+        partitions, file_ids = zip(*keys)
+        rows = await self.pool.fetch(
+            """
+            SELECT f.partition_name, f.file_id, f.indexed_at, f.chunk_count
+            FROM files f
+            JOIN unnest($1::text[], $2::text[]) AS requested(partition_name, file_id)
+              ON f.partition_name = requested.partition_name AND f.file_id = requested.file_id
+            """,
+            list(partitions),
+            list(file_ids),
+        )
+        return {(r["partition_name"], r["file_id"]): (r["indexed_at"], r["chunk_count"]) for r in rows}
 
     async def get_sweep_states(
         self,
@@ -1132,6 +1151,7 @@ class PgDocumentRepository(DocumentRepository):
         queue_attempt: int | None = None,
         queue_owner: str | None = None,
         queue_workspace_ids: Sequence[str] | None = None,
+        queue_topic_tags: Sequence[str] | None = None,
     ) -> bool:
         """TODO(phase-9): remove. Mirror of legacy ``add_file_to_partition``.
 
@@ -1147,6 +1167,11 @@ class PgDocumentRepository(DocumentRepository):
         ``queue_workspace_ids`` (a queue insert): the workspaces the job's
         attachment is for, recorded on the job in this transaction by the rows
         they name now (``jobs.workspace_attachment``, #1645).
+
+        ``queue_topic_tags`` (a queue commit): the file's topic tags, replaced
+        in this transaction, so a committed file always has them: a later
+        attempt of a committed job doesn't parse the file again, and has none
+        to write (#1635). ``None`` leaves the file's tags as they are.
 
         ``recheck_quota_if_slot_gone`` is for a caller that passes an id only
         when it really took a slot (a copy). If that slot is gone (the orphan
@@ -1319,6 +1344,8 @@ class PgDocumentRepository(DocumentRepository):
                 if queued:
                     await _record_degraded_stages(conn, fence_holder_id, file_metadata)
                     await _record_workspace_attachment(conn, fence_holder_id, partition, queue_workspace_ids)
+                    if queue_topic_tags is not None:
+                        await replace_topic_tags_on(conn, file_id, partition, queue_topic_tags)
                 return True
 
     async def get_indexed_by_job(self, file_id: str, partition: str) -> str | None:
@@ -1501,6 +1528,7 @@ class PgDocumentRepository(DocumentRepository):
         fence_holder_id: str | None = None,
         queue_attempt: int | None = None,
         queue_owner: str | None = None,
+        queue_topic_tags: Sequence[str] | None = None,
     ) -> bool:
         """TODO(phase-9): remove. PUT-style in-place update.
 
@@ -1515,6 +1543,7 @@ class PgDocumentRepository(DocumentRepository):
         ``add_file_to_partition``'s insert, and ``fence_holder_id`` checks the
         file's fence the same way, as ``queue_attempt`` and ``queue_owner``
         check a queue attempt's fencing token and record ``indexed_by_job``.
+        ``queue_topic_tags`` are written with the commit, as the insert's are.
         """
         queued = _queue_attempt_args(fence_holder_id, queue_attempt, queue_owner)
         sets: list[str] = []
@@ -1580,6 +1609,8 @@ class PgDocumentRepository(DocumentRepository):
                     result = await conn.execute(sql, *params)
                     if queued and result.endswith(" 1"):
                         await _record_degraded_stages(conn, fence_holder_id, file_metadata)
+                        if queue_topic_tags is not None:
+                            await replace_topic_tags_on(conn, file_id, partition, queue_topic_tags)
         return result.endswith(" 1")
 
     async def list_partition_files(

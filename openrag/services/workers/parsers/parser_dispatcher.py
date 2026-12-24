@@ -18,12 +18,14 @@ import importlib
 from collections.abc import Awaitable, Callable
 from typing import Any, Literal, get_args
 
+from core.config.indexing_backend import uses_ray
 from core.config.model_endpoints import ModelEndpointConfig
 from core.indexing.parsers.document_parser import DocumentParser
 from core.indexing.parsers.progress import report_parser_substage
 from core.models.document import Document, DocumentType, ProcessedDocument
 from core.observability.inference_metrics import DEFAULT_PROVIDER, set_provider_name
 from core.observability.ray_metrics import record_parse_completion, seed_parse_watchdog
+from core.utils.exceptions import PdfLoaderNeedsRayError
 from core.utils.logging import get_logger
 from services.workers.parsers.routing import _PDF_BACKENDS, _configured_pdf_backend
 from services.workers.parsers.routing import lane_for as lane_for
@@ -32,8 +34,11 @@ logger = get_logger()
 
 TranscriptionPromptResolver = Callable[[], Awaitable[str | None]]
 TranscriptionEndpointResolver = Callable[[], ModelEndpointConfig | None | Awaitable[ModelEndpointConfig | None]]
-PdfEngines = Literal["ray", "local"]
+PdfEngines = Literal["ray", "local", "none"]
 _PDF_ENGINES: frozenset[str] = frozenset(get_args(PdfEngines))
+
+# The PDF backends that need an engine (``PdfEngines``), with the loader that selects each.
+_ENGINE_BACKENDS: dict[str, str] = {"marker": "MarkerLoader", "docling": "DoclingLoader"}
 
 _AUDIO_BACKENDS: dict[str, str] = {
     "LocalWhisperLoader": "local_whisper",
@@ -121,7 +126,8 @@ class ParserDispatcher(DocumentParser):
         use in this process is seeded once beforehand, so a pool that never
         completes a parse still has a stamp to age from.
         """
-        seed_parse_watchdog(backend)
+        if not self._has_no_engine(backend):
+            seed_parse_watchdog(backend)
         labels = {
             "pymupdf": "Reading PDF with PyMuPDF",
             "pdf_client": "Parsing PDF with the configured service",
@@ -186,7 +192,12 @@ class ParserDispatcher(DocumentParser):
             self._by_name[name] = parser
         return parser
 
+    def _has_no_engine(self, name: str) -> bool:
+        return self._pdf_engines == "none" and name in _ENGINE_BACKENDS
+
     def _build(self, name: str) -> DocumentParser:
+        if self._has_no_engine(name):
+            return _NoEngineParser(_ENGINE_BACKENDS[name])
         logger.debug(f"Building parser backend: {name}")
         builder = _BUILDERS.get(name)
         if builder is not None:
@@ -258,7 +269,11 @@ class ParserDispatcher(DocumentParser):
 
         tcfg = self._config.loader.transcriber
         language_detector = None
-        if tcfg.use_whisper_lang_detector:
+        # The detector is a Ray actor. Without Ray, the language is the one set
+        # on the speech-to-text endpoint, or the endpoint detects it. A queue
+        # worker builds its parsers with local engines: it has no Ray, whatever
+        # INDEXING_BACKEND its environment says.
+        if tcfg.use_whisper_lang_detector and uses_ray(self._config) and self._pdf_engines == "ray":
             from services.workers.parsers.whisper_workers import detect_language_via_actor
 
             async def language_detector(path):  # noqa: E731 - small adapter to the (path) -> str|None contract
@@ -297,6 +312,23 @@ def configure_pymupdf_pool(config) -> None:
             max_tasks_per_child=loader.pymupdf_max_tasks_per_child,
         )
     )
+
+
+class _NoEngineParser(DocumentParser):
+    """Stands for Marker or Docling in a process with no engine to convert on.
+
+    Refuses when it is asked to parse, not when it is built: an email's
+    attachment parsers are built before anyone knows if it holds a PDF.
+    """
+
+    def __init__(self, loader: str) -> None:
+        self._loader = loader
+
+    def supported_types(self) -> list[str]:
+        return [DocumentType.PDF.value]
+
+    async def parse(self, document: Document) -> ProcessedDocument:
+        raise PdfLoaderNeedsRayError(self._loader)
 
 
 class _PdfStrategyParser(DocumentParser):
@@ -393,8 +425,9 @@ def build_parser_dispatcher(
     """Build the content-type dispatcher over the new parser stack.
 
     ``pdf_engines`` is where Marker and Docling convert: on the Ray pools
-    (``"ray"``), or in this process (``"local"``). The process decides, not a
-    setting: an indexer actor converts on the pools.
+    (``"ray"``), in this process (``"local"``), or nowhere (``"none"``: a PDF
+    they would read is refused). The process decides, not a setting: an indexer
+    actor converts on the pools, a queue worker in this process.
     """
     return ParserDispatcher(
         config,

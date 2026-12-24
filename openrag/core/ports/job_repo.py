@@ -70,6 +70,45 @@ QueueCancelOutcome = Literal["cancelled", "requested", "committed", "already_ter
 
 
 @dataclass(frozen=True)
+class UnservedFailResult:
+    """What one pass of failing the jobs a Ray backend will never run did.
+
+    ``examined`` and ``last_id`` let the caller page through the candidates
+    (``after=last_id``) without meeting the same skipped job again; a pass that
+    examined fewer than its limit reached the end. ``lock_acquired`` is false
+    when the sweeper's lock was busy: nothing was examined, so a zero is not an
+    answer.
+    """
+
+    lock_acquired: bool = False
+    failed: tuple[str, ...] = field(default_factory=tuple)
+    examined: int = 0
+    last_id: str | None = None
+
+
+@dataclass(frozen=True)
+class QueueLaneStats:
+    """What one lane's queue looks like right now, for the metrics.
+
+    ``queued`` counts every ``QUEUED`` job of the lane, including one waiting
+    out a retry delay. ``oldest_waiting_seconds`` is the age, since its
+    ``available_at``, of the oldest job a worker could claim now; ``None`` when
+    none can be: a job in its backoff, one with a cancel requested, one whose
+    partition was deleted, and a replace behind another job's fence are not
+    waiting for a worker, so a dependency outage does not read as a lane that
+    has stopped draining.
+
+    The clock is ``available_at``, not the moment the job became claimable: a
+    replace has its enqueue time there, so once the fence it waited behind is
+    released it counts its whole fenced wait, until a worker claims it. The
+    stored state has no release time to start from.
+    """
+
+    queued: int
+    oldest_waiting_seconds: float | None
+
+
+@dataclass(frozen=True)
 class QueueSweepResult:
     """What one sweeper round did (IDX_03B_SPEC T8 and section 5).
 
@@ -224,6 +263,12 @@ class JobRepository(ABC):
         job's row can fail after the commit.
         """
 
+    def vector_write_guard(
+        self, *, partition: str, file_id: str, job_id: str, attempt: int, owner: str
+    ) -> AbstractAsyncContextManager[None]:
+        """Hold an attempt's vector write reservation independently of its lease."""
+        raise NotImplementedError
+
     @abstractmethod
     async def cancel_job(self, job_id: str) -> QueueCancelOutcome:
         """Cancel one queue job, queued or held by a worker.
@@ -236,6 +281,10 @@ class JobRepository(ABC):
 
     async def has_running_file_job(self, partition: str, file_id: str) -> bool:
         """Whether a queue attempt can still have vector writes in flight."""
+        raise NotImplementedError
+
+    async def count_unfinished_partition_jobs(self, partition: str) -> int:
+        """How many queue jobs of *partition* are queued or running: Ray's active tasks, for the queue."""
         raise NotImplementedError
 
     @abstractmethod
@@ -294,6 +343,45 @@ class JobRepository(ABC):
         left on rows settled over an hour ago, and purges settled queue rows
         past retention. Skips, with ``lock_acquired=False``, when another
         process holds the lock.
+        """
+
+    @abstractmethod
+    async def fail_abandoned_ray_jobs(self, *, error: str, before: datetime, limit: int = 100) -> int:
+        """Fail the Ray tasks a switch to the queue left unfinished; returns how many.
+
+        With ``INDEXING_BACKEND=queue`` no Ray tracker runs, so a Ray row
+        (``lane IS NULL``) still unfinished and untouched since ``before`` has
+        no one left to settle it (IDX_03, "Switching a deployment between
+        backends"). Each ends ``FAILED`` and gives back its fence and quota slot.
+        One whose worker still renews its file's fence is running, however old
+        its row, and is left alone until that lease lapses.
+        A task that died between its catalog commit and its report ends ``FAILED``
+        too, with its file indexed: nothing records which Ray task wrote a file,
+        and ``fail_orphaned_jobs`` ends it the same way on the Ray backend.
+        """
+
+    @abstractmethod
+    async def count_unserved_queue_jobs(self) -> int:
+        """Queue jobs waiting in a lane, which a Ray backend never claims.
+
+        ``QUEUED`` ones, and running ones whose lease expired: their worker is
+        gone, and the sweeper is about to queue them again.
+        """
+
+    @abstractmethod
+    async def fail_unserved_queue_jobs(
+        self, *, error: str, limit: int = 100, after: str | None = None
+    ) -> UnservedFailResult:
+        """Fail the ``QUEUED`` queue jobs, for a deployment that went back to Ray.
+
+        Ends each ``FAILED`` with ``dependency_unavailable`` (a retryable code),
+        releases its fence, slot and content claim, and records its upload for
+        cleanup. Returns the ids failed, whose callbacks the caller sends.
+        Looks at ``limit`` candidates after id ``after``. A job whose locks are
+        busy, and one that already committed its file (I8: it never ends
+        ``FAILED``), is left queued. Such a job keeps its file's fence, so the
+        file refuses a replace, a metadata update and a copy into it until a
+        queue worker finishes the job or the file is deleted, which cancels it.
         """
 
     @abstractmethod
@@ -402,8 +490,19 @@ class JobRepository(ABC):
         """Open one repeatable-read snapshot for task-list metadata and page reads."""
 
     @abstractmethod
-    async def count_jobs(self) -> dict[str, int]:
-        """Return durable task counts grouped by status."""
+    async def count_jobs(self, *, exclude_ids: Sequence[str] = ()) -> dict[str, int]:
+        """Return durable task counts grouped by status, without the ``exclude_ids`` rows."""
+
+    @abstractmethod
+    async def check_queue_readable(self) -> None:
+        """Raise unless the queue's table can be read: readiness with the queue backend."""
+
+    @abstractmethod
+    async def queue_lane_stats(self) -> dict[str, QueueLaneStats]:
+        """The queue's depth and oldest wait for each lane that has a ``QUEUED`` job.
+
+        A lane with none is absent: the caller fills in the zeros.
+        """
 
     @abstractmethod
     async def get_job_states(

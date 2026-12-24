@@ -818,6 +818,8 @@ export const handlers = [
         { actor_id: "a3", name: "TaskStateManager", class_name: "TaskStateManager", state: "ALIVE", namespace: "openrag" },
         { actor_id: "a4", name: "MarkerPool", class_name: "MarkerPool", state: "DEAD", namespace: "openrag" },
       ],
+      complete: true,
+      backend: "ray",
     }),
   ),
 
