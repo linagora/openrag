@@ -1,7 +1,8 @@
 """The indexing backend switch (#1599): whether a process starts Ray.
 
-``INDEXING_BACKEND`` (``loader.indexing_backend``) is read once, into the
-settings. Every process that would start or join Ray asks :func:`uses_ray`, so
+``INDEXING_BACKEND`` (or ``loader.indexing_backend`` in the config file) is read
+once, into the settings. Only the variable counts as an operator's choice
+(:func:`queue_by_default`). Every process that would start or join Ray asks :func:`uses_ray`, so
 no caller spells the condition itself, and runs :func:`check_indexing_backend`
 first, so a process whose settings mix the two backends stops at startup with
 the setting to fix instead of failing at the first request. It sees its own
@@ -31,7 +32,8 @@ def queue_by_default(settings: Settings, environ: Mapping[str, str] = os.environ
     """Whether this process is on the queue without ``INDEXING_BACKEND`` saying so.
 
     The variable only: the shipped ``conf/config.yaml`` names the default, so
-    its value there doesn't show a choice.
+    its value there doesn't show a choice, and one an operator wrote in their
+    own file can't be told from it.
     """
     return not uses_ray(settings) and not environ.get("INDEXING_BACKEND", "").strip()
 

@@ -117,7 +117,8 @@ class IndexingBackendNotChosenError(ConfigError):
         super().__init__(
             "This deployment has indexed files with Ray, INDEXING_BACKEND is not set, and its default is now queue. "
             'Set INDEXING_BACKEND=ray to stay on Ray, or read "indexing without Ray" in upgrading.md, '
-            "then set INDEXING_BACKEND=queue.",
+            "then set INDEXING_BACKEND=queue and keep it set. Set the environment variable: "
+            "loader.indexing_backend in the config file doesn't count here.",
             code="INDEXING_BACKEND_NOT_CHOSEN",
             **kwargs,
         )

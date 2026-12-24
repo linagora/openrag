@@ -416,6 +416,10 @@ class ServiceContainer:
         logger.info(f"ServiceContainer.initialize: {label}")
         try:
             await operation()
+        except IndexingBackendNotChosenError:
+            # Not a failure: a refusal whose message says what to set. Whoever
+            # stops the process logs it, and a traceback here would bury it.
+            raise
         except Exception:
             logger.exception("ServiceContainer initialization step failed", step=label)
             raise

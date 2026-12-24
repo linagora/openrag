@@ -493,8 +493,14 @@ class TestCatalogStoreWiring:
             await (c.initialize_indexing_worker() if process == "worker" else c.initialize(seed_users=process == "api"))
 
         if refused:
-            with pytest.raises(ConfigError, match="INDEXING_BACKEND=ray to stay on Ray"):
-                await start()
+            errors: list = []
+            sink = logger.add(lambda m: errors.append(m.record), level="ERROR")
+            try:
+                with pytest.raises(ConfigError, match="INDEXING_BACKEND=ray to stay on Ray"):
+                    await start()
+            finally:
+                logger.remove(sink)
+            assert not errors, "whoever stops the process logs the refusal, once"
             # Nothing ran after the store opened: no sweeper fails the Ray tasks.
             assert calls == ["initialize"]
         else:
