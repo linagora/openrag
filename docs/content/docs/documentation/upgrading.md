@@ -755,33 +755,56 @@ keeps its value. With the new default:
   now they all stayed. Those already left behind stay too:
   `scripts/find_orphan_originals.py` lists them, and deletes them with `--delete`.
   Run it as well if the API stopped soon after a partition was deleted: the uploads of a
-  partition are deleted in the background, after the answer, and that is not resumed.
+  partition are deleted in the background, after the answer, and that is not resumed. It
+  skips files younger than 24 hours, so run it a day later, or with `--min-age-hours 1`
+  if no job waits and no copy runs that long.
+- **A restore no longer brings the files back.** A [backup](/openrag/documentation/backup_restore/)
+  holds the catalog and the chunks, not the uploaded files. Until now these stayed when a
+  partition was deleted, so a restored partition found them again. Now search works after
+  the restore, but `/static` answers `404` and nothing is left to index again from: back up
+  `DATA_DIR`, or the bucket, too.
 - **More requests answer `409`.** A replace, a metadata update or a copy of a file
   that is being indexed is refused; it was accepted, and could mix two versions of
   the file or lose the update. A client has to retry once the other operation has
   ended.
 - **A delete can wait**, for up to 60 s, while the same file is being deleted or
-  updated, then answers `409`.
+  updated, then answers `409`. With `INDEXING_BACKEND=queue` it answers `409` at once.
+- **A restart can hold a file for up to 2 minutes.** When Ray stops in the middle of an
+  indexing task, a metadata update of that file answers `409` until the task's fence
+  expires.
 - **A delete, metadata update or copy can answer `503 FILE_FENCE_UNAVAILABLE`** when
   PostgreSQL stops answering while it runs. Retry it once PostgreSQL is back.
 
 See [Concurrent operations on one file](/openrag/documentation/api/#concurrent-operations-on-one-file)
 for every case and its code. To keep the previous behavior for now, set
-`FILE_FENCES=ray` before the upgrade.
+`FILE_FENCES=ray` before the upgrade, everywhere the next paragraph says.
 
-Every API replica, and the MCP server, must use the same value. A replica on `ray`
-doesn't take the fences, so the others can't hold back what it does to a file. With Ray
-inside the OpenRAG pod or container, the default, the old release stops before the new
-one starts and there is nothing to do. On a shared Ray cluster, a rolling upgrade runs
+Every API replica, the MCP server and the Ray nodes must use the same value. A replica on
+`ray` doesn't take the fences, so the others can't hold back what it does to a file. An
+indexer worker reads the value on its own node: on `postgres` under an API on `ray`, it
+still deletes the original of a replaced file and the upload of a failed one, even if a
+copy is being made from it. The chart gives the Ray pods the same setting as the API, but a
+running pod keeps its old one until it is
+[recreated](#openrag-235-on-kubernetes-recreate-the-ray-pods). On an external cluster, set
+the variable on its nodes and restart them.
+
+With Ray inside the OpenRAG pod or container, the default, the old release stops before the
+new one starts and there is nothing to do. On a shared Ray cluster, a rolling upgrade runs
 both values side by side, even with one replica: stop the clients that upload, replace,
 delete, update or copy files, wait until no indexing task is active
 (`GET /queue/tasks?task_status=active&limit=1` with an admin's token returns no task),
 upgrade every replica, then start them again. Another user sees only their own tasks, and
 without `limit` the list can miss tasks when PostgreSQL can't be read, where with it the
-request answers `503`.
-Search and chat can go on. Do the same to change `FILE_FENCES` later, in either
-direction. Indexer workers that were already running on the cluster keep the value they
-started with: until they are replaced, the upload of a file whose indexing fails stays.
+request answers `503`. Search and chat can go on. Do the same to change `FILE_FENCES` later,
+in either direction. Until the Ray pods or nodes are replaced, their indexer workers keep the
+value they started with: the upload of a file whose indexing fails stays, and so does the
+original of a file that is replaced.
+
+**Rolling back to 2.3.8** changes the value too, since its default is `ray`, and the workers
+of this release would go on deleting files under an API that takes no fences. Set
+`FILE_FENCES=postgres` on 2.3.8 before the rollback: it accepts it and behaves the same,
+although its documentation calls it not yet meant for production. Otherwise pause the file
+operations as above, and replace the Ray pods or nodes.
 
 ## OpenRAG UNRELEASED: indexing without Ray
 
