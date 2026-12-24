@@ -339,7 +339,10 @@ class FileOperations(IndexingDispatcher):
             # A failed replacement can leave both generations in the vector store.
             source_stamp = parse_indexed_at(source_file_metadata.get("indexed_at"))
             if source_stamp is not None:
-                rows = [row for row in rows if chunk_generation(row) in (None, source_stamp)]
+                current = [row for row in rows if parse_indexed_at(row.get("indexed_at")) == source_stamp]
+                # An older file's unmarked chunks can all differ from a backfilled
+                # catalog time, so then only marked chunks can be told to be stale.
+                rows = current or [row for row in rows if chunk_generation(row) is None]
             if not rows:
                 raise DocumentNotFoundError(f"No indexed chunks found for file '{file_id}' in partition '{partition}'.")
 
