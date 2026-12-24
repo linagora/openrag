@@ -453,7 +453,14 @@ def test_each_deployment_divides_the_budgets_among_its_own_pods(tmp_path):
 
 @pytest.mark.parametrize(
     ("tag", "backend", "warned"),
-    [("v2.3.8", "queue", True), ("v2.3.9", "queue", False), ("sha-1234567", "queue", False), ("v2.3.8", "ray", False)],
+    [
+        ("v2.3.8", "queue", True),
+        ("v2.3.8@sha256:" + "a" * 64, "queue", True),
+        ("v2.3.9", "queue", False),
+        ("v2.3.9@sha256:" + "a" * 64, "queue", False),
+        ("sha-1234567", "queue", False),
+        ("v2.3.8", "ray", False),
+    ],
 )
 def test_the_notes_name_an_image_that_refuses_the_queue(tmp_path, tag, backend, warned):
     values = {"openrag": {"image": {"tag": tag}}, "indexing": {"backend": backend}}
@@ -694,6 +701,15 @@ _UNLABELLED = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "debug"},
             [_live_pod("indexing-worker-cpu", stopping=True)],
             f"{WORKER}-0",
         ),
+        # A lane the new values no longer deploy, or that this chart doesn't know.
+        (
+            {"INDEXING_BACKEND": "queue"},
+            RAY,
+            [_live_pod("indexing-worker-gpu-marker")],
+            "openrag-indexing-worker-gpu-marker-0",
+        ),
+        # The commonest upgrade: a release on Ray, from before the variable, that stays on it.
+        ({}, RAY, [_live_pod("openrag")], None),
         ({"INDEXING_BACKEND": "ray"}, QUEUE, [], None),
         (
             {"INDEXING_BACKEND": "ray"},
@@ -710,7 +726,18 @@ _UNLABELLED = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "debug"},
         ({"INDEXING_BACKEND": "queue"}, QUEUE, [_live_pod("openrag"), _live_pod("indexing-worker-cpu")], None),
         (None, QUEUE, [], None),
     ],
-    ids=["old-chart", "to-queue", "to-ray", "stopping", "stopped", "other-pods", "unchanged", "first-install"],
+    ids=[
+        "old-chart",
+        "to-queue",
+        "to-ray",
+        "stopping",
+        "dropped-lane",
+        "old-chart-stays-on-ray",
+        "stopped",
+        "other-pods",
+        "unchanged",
+        "first-install",
+    ],
 )
 def test_the_backend_of_running_pods_is_not_changed_under_them(tmp_path, live, target, pods, still_running):
     """A rolling update would run both backends side by side: the queue's sweeper fails the Ray API's tasks."""

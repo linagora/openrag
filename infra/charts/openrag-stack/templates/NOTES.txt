@@ -81,7 +81,7 @@ The Postgres queue, without Ray (indexing.backend queue):
 {{- end }}
 No worker serves the GPU lanes yet: PDFs sent to the local Marker or Docling wait.
 {{- $tag := toString .Values.openrag.image.tag }}
-{{- if and (regexMatch `^v?[0-9]+\.[0-9]+\.[0-9]+$` $tag) (semverCompare "<=2.3.8" $tag) }}
+{{- if and (regexMatch `^v?[0-9]+\.[0-9]+\.[0-9]+(@.+)?$` $tag) (semverCompare "<=2.3.8" (regexReplaceAll "@.+$" $tag "")) }}
 ⚠  openrag.image.tag is {{ $tag }}, which refuses the queue: its API stops at startup.
    Set the tag of a later image, or indexing.backend: ray.
 {{- end }}

@@ -558,7 +558,8 @@ worker, on queue would start beside an API on ray and fail its running tasks.
 The live ConfigMap says what the pods run; one without INDEXING_BACKEND comes
 from a chart that had ray only. The pods are listed, not read from the
 Deployments' status, which drops a pod as soon as it is told to stop: a worker
-can go on for minutes after that. Only a change of backend lists them. helm template, --dry-run=client and Argo CD look
+can go on for minutes after that. Any lane's worker counts, one the new values
+drop included. Only a change of backend lists them. helm template, --dry-run=client and Argo CD look
 nothing up, so there the steps in upgrading.md are all there is.
 */}}
 {{- define "openrag-stack.validateBackendSwitch" -}}
@@ -568,14 +569,10 @@ nothing up, so there the steps in upgrading.md are all there is.
 {{- $from := dig "data" "INDEXING_BACKEND" "ray" $live -}}
 {{- $to := ternary "queue" "ray" (eq (include "openrag-stack.queueBackend" .) "true") -}}
 {{- if ne $from $to -}}
-{{- $components := list "openrag" -}}
-{{- range $lane := include "openrag-stack.workerLanes" . | fromJsonArray -}}
-{{- $components = append $components (printf "indexing-worker-%s" $lane.lane) -}}
-{{- end -}}
 {{- $running := list -}}
 {{- range $pod := (lookup "v1" "Pod" .Release.Namespace "").items | default list -}}
 {{- $labels := $pod.metadata.labels | default dict -}}
-{{- if and (eq (get $labels "app.kubernetes.io/instance") $fullname) (has (get $labels "app.kubernetes.io/name") $components) (not (has (dig "status" "phase" "" $pod) (list "Succeeded" "Failed"))) -}}
+{{- if and (eq (get $labels "app.kubernetes.io/instance") $fullname) (regexMatch "^(openrag|indexing-worker-.+)$" (get $labels "app.kubernetes.io/name")) (not (has (dig "status" "phase" "" $pod) (list "Succeeded" "Failed"))) -}}
 {{- $running = append $running $pod.metadata.name -}}
 {{- end -}}
 {{- end -}}
