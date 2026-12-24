@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from core.models.preset import PartitionConfig
@@ -15,6 +17,7 @@ from core.utils.exceptions import (
     UserNotFoundError,
     ValidationError,
 )
+from prometheus_client import REGISTRY
 from services.orchestrators.partition_service import PartitionService
 
 
@@ -249,11 +252,22 @@ class FakeDocumentRepo:
         files: set[tuple[str, str]] | None = None,
         listing: dict | None = None,
         metadata: dict | None = None,
+        indexed: dict | None = None,
+        chunk_counts: dict | None = None,
     ):
         self._files = files or set()
         self._listing = listing if listing is not None else {}
         self._metadata = metadata
+        #: ``indexed_at`` of the catalog row by ``(partition, file_id)``, as ``get_indexed_documents`` returns it.
+        self._indexed = indexed or {}
+        self._chunk_counts = chunk_counts or {}
         self.list_calls: list[dict] = []
+
+    async def get_indexed_documents(self, keys) -> dict:
+        return {key: self._indexed[key] for key in keys if key in self._indexed}
+
+    async def get_indexed_versions(self, keys) -> dict:
+        return {key: (self._indexed[key], self._chunk_counts.get(key)) for key in keys if key in self._indexed}
 
     async def file_exists_in_partition(self, file_id: str, partition: str) -> bool:
         return (file_id, partition) in self._files
@@ -301,7 +315,17 @@ class FakeVectorStore:
     async def query_chunks_by_filter(self, collection, filters, output_fields=None):
         self.last_chunk_filters = dict(filters)
         self.last_output_fields = output_fields
-        return [row for row in self._rows if all(row.get(key) == value for key, value in filters.items())]
+
+        def matches(row: dict) -> bool:
+            return all(row.get(k) in v if isinstance(v, list) else row.get(k) == v for k, v in filters.items())
+
+        # Only the fields asked for, as Milvus answers: a field a caller needs and doesn't ask for is missing.
+        every_field = not output_fields or "*" in output_fields
+        return [
+            {key: value for key, value in row.items() if every_field or key in output_fields}
+            for row in self._rows
+            if matches(row)
+        ]
 
 
 class FakeTopicTagRepo:
@@ -1154,7 +1178,7 @@ async def test_get_file_chunks_strips_text_keeps_id_and_caps_limit():
     assert all("vector" not in r for r in out)
     assert all("_id" in r for r in out)
     assert all("_openrag_indexing_task_id" not in r for r in out)
-    assert vstore.last_output_fields == ["_id", "page"]
+    assert vstore.last_output_fields == ["_id", "page", "indexed_at", "_openrag_indexing_task_id"]
 
 
 @pytest.mark.asyncio
@@ -1589,3 +1613,187 @@ async def test_get_file_ancestors_success():
     svc = _svc(drepo=FakeDocumentRepo(files={("f", "p")}))
     out = await svc.get_file_ancestors("p", "f")
     assert out[-1]["file_id"] == "f"
+
+
+_OLD = datetime(2026, 12, 1, tzinfo=UTC)
+_COMMITTED = datetime(2026, 12, 2, tzinfo=UTC)
+
+
+def _version_rows(file_id: str, *, stale: int, current: int, legacy: int = 0) -> list[dict]:
+    """Rows of one file: ``stale`` of an older version, ``current`` of the committed one, ``legacy`` unmarked."""
+
+    def row(index: int, stamp: datetime | None) -> dict:
+        marked = {"_openrag_indexing_task_id": "task", "indexed_at": stamp.isoformat()} if stamp else {}
+        return {"_id": f"{file_id}-{index}", "text": "t", "page": index, "partition": "p", "file_id": file_id, **marked}
+
+    rows = [row(i, _OLD) for i in range(stale)]
+    rows += [row(stale + i, _COMMITTED) for i in range(current)]
+    rows += [row(stale + current + i, None) for i in range(legacy)]
+    return rows
+
+
+async def test_get_file_chunks_lists_only_the_committed_version_and_limits_what_is_shown():
+    vstore = FakeVectorStore(rows=_version_rows("f", stale=3, current=3, legacy=1))
+    svc = _svc(drepo=FakeDocumentRepo(files={("f", "p")}, indexed={("p", "f"): _COMMITTED}), vstore=vstore)
+
+    out = await svc.get_file_chunks("p", "f", limit=4)
+
+    # The three older chunks are gone and don't use up the limit; the unmarked (legacy) chunk stays.
+    assert [r["_id"] for r in out] == ["f-3", "f-4", "f-5", "f-6"]
+
+
+async def test_get_file_chunks_keeps_everything_when_no_chunk_is_marked():
+    rows = _version_rows("f", stale=0, current=0, legacy=3)
+    repo = FakeDocumentRepo(files={("f", "p")}, indexed={("p", "f"): _COMMITTED})
+    repo.get_indexed_documents = AsyncMock(side_effect=AssertionError("no marked chunk, no catalog read"))
+    svc = _svc(drepo=repo, vstore=FakeVectorStore(rows=rows))
+
+    assert len(await svc.get_file_chunks("p", "f")) == 3
+
+
+async def test_list_all_chunks_judges_each_file_against_its_own_catalog_version():
+    other = datetime(2026, 11, 1, tzinfo=UTC)
+    rows = _version_rows("a", stale=2, current=1)
+    # File b was committed at another time: chunks of the version a would call committed are stale for b.
+    rows += [{**r, "file_id": "b", "_id": f"b-{i}"} for i, r in enumerate(_version_rows("a", stale=1, current=1))]
+    repo = FakeDocumentRepo(files={("a", "p"), ("b", "p")}, indexed={("p", "a"): _COMMITTED, ("p", "b"): other})
+    svc = _svc(prepo=FakePartitionRepo({"p"}), drepo=repo, vstore=FakeVectorStore(rows=rows))
+
+    out = await svc.list_all_chunks("p", include_embedding=False)
+
+    assert sorted(c["metadata"]["_id"] for c in out) == ["a-2"]
+
+
+async def test_list_all_chunks_limit_counts_only_the_committed_version():
+    vstore = FakeVectorStore(rows=_version_rows("f", stale=4, current=3))
+    svc = _svc(
+        prepo=FakePartitionRepo({"p"}),
+        drepo=FakeDocumentRepo(files={("f", "p")}, indexed={("p", "f"): _COMMITTED}),
+        vstore=vstore,
+    )
+
+    out = await svc.list_all_chunks("p", include_embedding=False, file_id="f", limit=2)
+
+    assert [c["metadata"]["_id"] for c in out] == ["f-4", "f-5"]
+
+
+def _replaced_during_the_first_read(vstore: FakeVectorStore, rows_after: list[dict]) -> list[dict]:
+    """Make ``vstore`` hold ``rows_after`` once its first chunk read is answered; return the filters asked."""
+    asked: list[dict] = []
+    query = vstore.query_chunks_by_filter
+
+    async def read(collection, filters, output_fields=None):
+        asked.append(dict(filters))
+        rows = await query(collection, filters, output_fields)
+        vstore._rows = rows_after
+        return rows
+
+    vstore.query_chunks_by_filter = read
+    return asked
+
+
+async def test_list_all_chunks_reads_again_a_file_replaced_while_the_partition_was_read():
+    """Its old chunks are stale by the time the catalog answers: without the second read the export omits it."""
+    untouched = _version_rows("a", stale=0, current=2)
+    vstore = FakeVectorStore(rows=untouched + _version_rows("b", stale=2, current=0))
+    asked = _replaced_during_the_first_read(vstore, untouched + _version_rows("b", stale=0, current=3))
+    repo = FakeDocumentRepo(indexed={("p", "a"): _COMMITTED, ("p", "b"): _COMMITTED})
+    svc = _svc(prepo=FakePartitionRepo({"p"}), drepo=repo, vstore=vstore)
+
+    out = await svc.list_all_chunks("p", include_embedding=False)
+
+    assert [c["metadata"]["_id"] for c in out] == ["a-0", "a-1", "b-0", "b-1", "b-2"]
+    # File a had nothing dropped, so only b is read again.
+    assert asked == [{"partition": "p"}, {"partition": "p", "file_id": ["b"]}]
+
+
+async def test_list_all_chunks_returns_the_whole_file_when_the_first_read_caught_part_of_its_replacement():
+    """A large file is inserted in batches: the first one, already current, must not stand for the whole file."""
+    vstore = FakeVectorStore(rows=_version_rows("f", stale=2, current=1))
+    asked = _replaced_during_the_first_read(vstore, _version_rows("f", stale=2, current=3))
+    svc = _svc(prepo=FakePartitionRepo({"p"}), drepo=FakeDocumentRepo(indexed={("p", "f"): _COMMITTED}), vstore=vstore)
+
+    out = await svc.list_all_chunks("p", include_embedding=False)
+
+    # Each chunk once: the second read replaces the first one's row, it isn't added to it.
+    assert [c["metadata"]["_id"] for c in out] == ["f-2", "f-3", "f-4"]
+    assert len(asked) == 2
+
+
+async def test_list_all_chunks_reads_a_file_with_only_older_chunks_twice_and_no_more():
+    vstore = FakeVectorStore(rows=_version_rows("f", stale=2, current=0))
+    asked = _replaced_during_the_first_read(vstore, vstore._rows)
+    svc = _svc(prepo=FakePartitionRepo({"p"}), drepo=FakeDocumentRepo(indexed={("p", "f"): _COMMITTED}), vstore=vstore)
+    metric = "openrag_retrieval_stale_chunks_dropped_total"
+    before = REGISTRY.get_sample_value(metric)
+
+    assert await svc.list_all_chunks("p", include_embedding=False) == []
+
+    assert len(asked) == 2
+    assert REGISTRY.get_sample_value(metric) - before == 2, "the two chunks are counted once, not once per read"
+
+
+def _counted_repo(**counts: int | None) -> FakeDocumentRepo:
+    """A catalog of partition ``p`` listing each file at the committed version with its ``chunk_count``."""
+    keys = {("p", file_id): count for file_id, count in counts.items()}
+    return FakeDocumentRepo(indexed=dict.fromkeys(keys, _COMMITTED), chunk_counts=keys)
+
+
+async def test_list_all_chunks_returns_the_whole_file_when_the_first_read_caught_part_of_its_first_upload():
+    """No row is stale then: only the catalog's chunk count shows that the file is cut short."""
+    vstore = FakeVectorStore(rows=_version_rows("f", stale=0, current=1))
+    asked = _replaced_during_the_first_read(vstore, _version_rows("f", stale=0, current=3))
+    svc = _svc(prepo=FakePartitionRepo({"p"}), drepo=_counted_repo(f=3), vstore=vstore)
+
+    out = await svc.list_all_chunks("p", include_embedding=False)
+
+    assert [c["metadata"]["_id"] for c in out] == ["f-0", "f-1", "f-2"]
+    assert asked == [{"partition": "p"}, {"partition": "p", "file_id": ["f"]}]
+
+
+@pytest.mark.parametrize("count", [3, None])
+async def test_list_all_chunks_reads_once_a_complete_file_or_one_with_no_chunk_count(count):
+    vstore = FakeVectorStore(rows=_version_rows("f", stale=0, current=3))
+    asked = _replaced_during_the_first_read(vstore, vstore._rows)
+    svc = _svc(prepo=FakePartitionRepo({"p"}), drepo=_counted_repo(f=count), vstore=vstore)
+
+    assert len(await svc.list_all_chunks("p", include_embedding=False)) == 3
+
+    assert len(asked) == 1
+
+
+async def test_list_all_chunks_reads_stale_and_short_files_again_together():
+    complete = _version_rows("a", stale=0, current=2)
+    vstore = FakeVectorStore(
+        rows=complete + _version_rows("b", stale=2, current=0) + _version_rows("c", stale=0, current=1)
+    )
+    asked = _replaced_during_the_first_read(
+        vstore, complete + _version_rows("b", stale=0, current=2) + _version_rows("c", stale=0, current=2)
+    )
+    svc = _svc(prepo=FakePartitionRepo({"p"}), drepo=_counted_repo(a=2, b=2, c=2), vstore=vstore)
+
+    out = await svc.list_all_chunks("p", include_embedding=False)
+
+    assert [c["metadata"]["_id"] for c in out] == ["a-0", "a-1", "b-0", "b-1", "c-0", "c-1"]
+    assert asked == [{"partition": "p"}, {"partition": "p", "file_id": ["b", "c"]}]
+
+
+async def test_list_all_chunks_returns_a_file_still_short_after_one_more_read():
+    """Chunks lost from the store must not be read for again and again, nor hide the ones left."""
+    vstore = FakeVectorStore(rows=_version_rows("f", stale=0, current=2))
+    asked = _replaced_during_the_first_read(vstore, vstore._rows)
+    svc = _svc(prepo=FakePartitionRepo({"p"}), drepo=_counted_repo(f=3), vstore=vstore)
+
+    out = await svc.list_all_chunks("p", include_embedding=False)
+
+    assert [c["metadata"]["_id"] for c in out] == ["f-0", "f-1"]
+    assert len(asked) == 2
+
+
+async def test_drop_stale_chunk_rows_is_what_the_mcp_tools_use():
+    rows = _version_rows("f", stale=2, current=2)
+    svc = _svc(drepo=FakeDocumentRepo(indexed={("p", "f"): _COMMITTED}))
+
+    kept = await svc.drop_stale_chunk_rows(rows, partition="p", file_id="f")
+
+    assert [r["_id"] for r in kept] == ["f-2", "f-3"]

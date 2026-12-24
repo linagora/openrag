@@ -204,8 +204,6 @@ class FakeTopicTagRepo:
     def __init__(self) -> None:
         self.deleted: list[tuple[str, str]] = []
         self.inserted: list[list[dict[str, str]]] = []
-        self.queue_replaced: list[tuple[str, str, list[str], dict[str, Any]]] = []
-        self.attempt_holds_job = True
 
     async def delete_by_document(self, document_id: str, partition: str) -> int:
         self.deleted.append((document_id, partition))
@@ -214,10 +212,6 @@ class FakeTopicTagRepo:
     async def bulk_insert(self, tags: list[dict]) -> int:
         self.inserted.append(tags)
         return len(tags)
-
-    async def replace_for_queue_attempt(self, document_id: str, partition: str, tags: list[str], **token: Any) -> bool:
-        self.queue_replaced.append((document_id, partition, tags, token))
-        return self.attempt_holds_job
 
 
 # ---------------------------------------------------------------------------
@@ -3045,44 +3039,45 @@ class _TaggingPipeline:
 
 
 @pytest.mark.asyncio
-async def test_a_queue_attempt_replaces_its_topic_tags_under_its_token(tmp_path, callbacks) -> None:
-    """The tags go through the guarded replace, never the unguarded delete and insert."""
+@pytest.mark.parametrize("replace", [False, True], ids=["new-file", "replace"])
+async def test_a_queue_attempt_commits_its_topic_tags_with_the_file(tmp_path, callbacks, replace) -> None:
+    """#1635: in the catalog write, and never again after it."""
     tags = FakeTopicTagRepo()
+    docs = FakeDocumentRepo()
     worker = IndexerWorker(
         pipeline=_TaggingPipeline(),
         task_state=JobsTaskState(_QueueJobs(), lease_seconds=90),
-        document_repo=FakeDocumentRepo(),
+        document_repo=docs,
         topic_tag_repo=tags,
     )
 
-    await _run_queue_attempt(worker, tmp_path)
+    await _run_queue_attempt(worker, tmp_path, replace=replace)
 
-    assert tags.queue_replaced == [
-        ("f1", "p", ["finance", "risk"], {"job_id": "job-1", "attempt": 2, "owner": QUEUE_OWNER})
-    ]
+    [commit] = docs.update_calls if replace else docs.add_calls
+    assert commit["queue_topic_tags"] == ["finance", "risk"]
     assert (tags.deleted, tags.inserted) == ([], [])
     assert callbacks.statuses == ["success"]
 
 
 @pytest.mark.asyncio
-async def test_a_stale_attempt_leaves_the_topic_tags_to_its_successor(tmp_path, callbacks) -> None:
-    """Its lease expired after its commit: the guarded replace refuses, and the run ends stale, quietly."""
-    tags = FakeTopicTagRepo()
-    tags.attempt_holds_job = False
-    jobs = _QueueJobs(settled="stale")
+@pytest.mark.parametrize(
+    ("indexation_config", "committed"),
+    [({"enable_topic_tagging": False}, []), ({}, []), ({"enable_topic_tagging": True}, None), (None, None)],
+    ids=["disabled", "key-absent", "enabled-but-none-made", "no-config"],
+)
+async def test_an_untagged_queue_attempt_clears_or_leaves_the_files_tags(
+    tmp_path, callbacks, indexation_config, committed
+) -> None:
+    """Tagging off clears an earlier version's tags; a run that made none leaves them, as on Ray."""
+    docs = FakeDocumentRepo()
     worker = IndexerWorker(
-        pipeline=_TaggingPipeline(),
-        task_state=JobsTaskState(jobs, lease_seconds=90),
-        document_repo=FakeDocumentRepo(),
-        topic_tag_repo=tags,
+        pipeline=_indexing_pipeline(), task_state=JobsTaskState(_QueueJobs(), lease_seconds=90), document_repo=docs
     )
 
-    await _run_queue_attempt(worker, tmp_path)
+    await _run_queue_attempt(worker, tmp_path, indexation_config=indexation_config)
 
-    assert len(tags.queue_replaced) == 1
-    assert (tags.deleted, tags.inserted) == ([], [])
-    assert [name for name, _ in jobs.calls] == ["heartbeat_jobs", "settle_job"]
-    assert callbacks.statuses == []
+    [commit] = docs.add_calls
+    assert commit.get("queue_topic_tags") == committed
 
 
 @pytest.mark.asyncio
