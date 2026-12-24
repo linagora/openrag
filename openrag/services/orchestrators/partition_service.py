@@ -56,6 +56,7 @@ from core.utils.exceptions import (
 )
 from core.utils.logging import get_logger
 from core.vector_stores.vector_field import is_vector_field_key
+from services.storage.committed_chunks import STAMP_FIELDS, drop_stale_rows
 from services.workers.task_cancellation import cancel_active_indexing_tasks, count_active_indexing_tasks
 
 if TYPE_CHECKING:
@@ -1026,7 +1027,7 @@ class PartitionService:
         """Return the document-level topic tags stored for one file.
 
         Reads through the existing topic-tag repository (populated at indexing
-        by ``indexer_actor._replace_topic_tags_if_needed``). An empty list
+        by the worker, a queue attempt's with its catalog commit). An empty list
         means the file has no tags — tagging disabled, not yet run, or the
         tagger returned nothing. Repository errors propagate like any other
         catalog read failure; they are never masked as "no tags".
@@ -1052,11 +1053,20 @@ class PartitionService:
         rows = await self._vector_store.query_chunks_by_filter(
             self._collection,
             {"partition": partition, "file_id": file_id},
-            output_fields=["_id", "page"],
+            output_fields=["_id", "page", *STAMP_FIELDS],
         )
+        # Only the committed version: a replacement's older chunks can outlive it until cleanup runs.
+        rows = await drop_stale_rows(self._document_repo, rows, partition=partition, file_id=file_id)
         if len(rows) > limit:
             rows = rows[:limit]
         return [{k: row[k] for k in ("_id", "page") if k in row} for row in rows]
+
+    async def drop_stale_chunk_rows(self, rows: list[dict], *, partition: str, file_id: str) -> list[dict]:
+        """The rows of one file's chunks that belong to the version the catalog holds.
+
+        For the readers outside this service that list a file's chunks themselves (the MCP tools).
+        """
+        return await drop_stale_rows(self._document_repo, rows, partition=partition, file_id=file_id)
 
     async def list_all_chunks(
         self,
@@ -1071,6 +1081,10 @@ class PartitionService:
         to the vector store so the document detail view costs O(file) instead of
         O(partition). ``limit`` caps the number of chunks returned (a defensive
         bound for pathologically large files).
+
+        Only each file's committed version is returned. A file the store read
+        caught part-way through an upload or a replacement that has committed
+        since is read once more (see ``drop_stale_rows``).
         """
         _validate_limit(limit)
         await self._ensure_partition(partition)
@@ -1083,10 +1097,19 @@ class PartitionService:
         filters: dict[str, Any] = {"partition": partition}
         if file_id is not None:
             filters["file_id"] = file_id
-        rows = await self._vector_store.query_chunks_by_filter(
-            self._collection,
-            filters,
-            output_fields=["*"],
+
+        async def read(filters: dict[str, Any]) -> list[dict[str, Any]]:
+            return await self._vector_store.query_chunks_by_filter(self._collection, filters, output_fields=["*"])
+
+        # Only the committed version of each file, before the limit so it counts what is shown. A file
+        # uploaded or replaced while the partition was being read is read again, or it would be missing
+        # or cut short.
+        rows = await drop_stale_rows(
+            self._document_repo,
+            await read(filters),
+            partition=partition,
+            file_id=file_id,
+            reread=lambda file_ids: read({"partition": partition, "file_id": file_ids}),
         )
         if limit is not None and len(rows) > limit:
             rows = rows[:limit]
