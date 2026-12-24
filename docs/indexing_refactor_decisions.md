@@ -12,6 +12,8 @@ Choices made in the indexing refactor (#1428, #1429, #1430, #1431 and the issues
 
 **Approval before merge.** A PR that adds or changes a decision doesn't merge while that decision is `proposed`. The refactor's lead (andyne13) approves it in the PR, and the entry is then updated to `approved`. A decision that departs from its issue needs that approval before its code is reviewed, not after. The existing `taken` entries are read as `proposed` until approved.
 
+**An approval covers the text it approved.** A change to what an `approved` entry decides, why, what it rejected or its impact puts it back to `proposed`, in a later PR or in the same PR after the lead approved it. It stays `proposed` until the lead approves the revised text, and the entry then links that approval instead of the old one. Only fixing wording, a typo or a link that doesn't change any of these keeps the status.
+
 ---
 
 ## D1. The parse suffix is part of the key
