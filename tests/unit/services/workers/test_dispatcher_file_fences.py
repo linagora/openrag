@@ -15,6 +15,7 @@ from core.utils.exceptions import (
     FileFenceLostError,
     FileFenceUnavailableError,
     PartitionNotFoundError,
+    PostgresError,
     ServiceUnavailableError,
 )
 from services.workers.dispatcher import WorkerDispatcher
@@ -1279,8 +1280,28 @@ async def test_a_fence_lost_during_the_wait_deletes_nothing() -> None:
 
     dispatcher, calls = _deleter_with_queue(fences, running=_taken_over)
 
-    with pytest.raises(FileFenceUnavailableError):
+    with pytest.raises(FileFenceLostError):
         await dispatcher.delete_file(FILE_ID, PARTITION)
 
     calls.delete_by_filter.assert_not_awaited()
     assert fences.holder().holder_id == "other-delete"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing", ["cancel", "renew"])
+async def test_a_delete_postgres_does_not_answer_is_refused_and_can_be_retried(failing: str) -> None:
+    """A command timeout is a ``PostgresError``, a 500 on its own."""
+    fences = InMemoryFileFences()
+    dispatcher, calls = _deleter_with_queue(fences, running=[True, False])
+    timed_out = AsyncMock(side_effect=PostgresError("command timeout"))
+    if failing == "cancel":
+        calls.cancel_file_jobs = timed_out
+    else:
+        fences.renew = timed_out
+
+    with pytest.raises(FileFenceUnavailableError):
+        await dispatcher.delete_file(FILE_ID, PARTITION)
+
+    timed_out.assert_awaited()
+    calls.delete_by_filter.assert_not_awaited()
+    assert fences.holder().kind is FileFenceKind.DELETE

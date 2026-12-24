@@ -404,6 +404,19 @@ class FileFences:
             partition=partition, file_id=file_id, holder_id=holder_id, ttl_seconds=FILE_FENCE_TTL_SECONDS
         )
 
+    async def confirm(self, *, partition: str, file_id: str, holder_id: str) -> None:
+        """Renew the fence before work that needs it, or refuse to start that work.
+
+        Raises ``FileFenceLostError`` when another operation took the file
+        meanwhile, ``FileFenceUnavailableError`` when the database can't say.
+        """
+        try:
+            held = await self.renew(partition=partition, file_id=file_id, holder_id=holder_id)
+        except Exception as exc:  # noqa: BLE001 - whatever failed, the fence isn't confirmed
+            raise FileFenceUnavailableError(file_id, partition) from exc
+        if not held:
+            raise FileFenceLostError(file_id, partition)
+
     async def release(self, *, partition: str, file_id: str, holder_id: str) -> None:
         """Drop the fence if ``holder_id`` holds it; a failure is logged, the lease expires on its own."""
         if self._repo is None:

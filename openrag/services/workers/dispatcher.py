@@ -768,10 +768,10 @@ class WorkerDispatcher(FileOperations):
         """
         if self._job_repo is None:
             return
-        await self._job_repo.cancel_file_jobs(partition, file_id)
         waited = False
         try:
             async with asyncio.timeout(self._timeout):
+                await self._job_repo.cancel_file_jobs(partition, file_id)
                 while await self._job_repo.has_running_file_job(partition, file_id):
                     waited = True
                     await asyncio.sleep(_QUEUE_DRAIN_POLL_SECONDS)
@@ -782,8 +782,8 @@ class WorkerDispatcher(FileOperations):
                 file_id, partition, message="Indexing is still stopping. Please retry deletion."
             ) from exc
         # The wait can outlast the lease: confirm the file is still this delete's.
-        if waited and not await self._file_fences.renew(partition=partition, file_id=file_id, holder_id=fence_id):
-            raise FileFenceUnavailableError(file_id, partition)
+        if waited:
+            await self._file_fences.confirm(partition=partition, file_id=file_id, holder_id=fence_id)
 
     async def _record_job(
         self,
