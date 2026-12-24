@@ -98,6 +98,7 @@ spec:
           resources:
             {{- toYaml $worker.resources | nindent 12 }}
           env:
+            {{- include "openrag-stack.queueEnv" $ | nindent 12 }}
             - name: CONCURRENCY_LIMITER_PODS
               value: {{ include "openrag-stack.queueWorkerPods" $ | quote }}
             - name: POSTGRES_POOL_MIN_SIZE

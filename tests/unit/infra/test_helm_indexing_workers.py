@@ -466,6 +466,9 @@ def test_the_postgres_connections_must_fit_the_server(tmp_path):
     source = {"configMapKeyRef": {"name": "pools", "key": "size"}}
     unread = {"openrag": {"extraEnv": [{"name": "POSTGRES_POOL_MAX_SIZE", "valueFrom": source}]}}
     assert "POSTGRES_POOL_MAX_SIZE from a valueFrom" in _refused(tmp_path, QUEUE, unread)
+    # Kubernetes reads the valueFrom beside an empty value.
+    unread["openrag"]["extraEnv"][0]["value"] = ""
+    assert "POSTGRES_POOL_MAX_SIZE from a valueFrom" in _refused(tmp_path, QUEUE, unread)
 
 
 # --- refused settings --------------------------------------------------------------
@@ -529,3 +532,17 @@ def test_an_existing_secret_is_trusted_to_hold_the_key(tmp_path):
     documents = _render(tmp_path, {"indexing": {"backend": "queue"}, "env": {"existingSecret": "platform-env"}})
     [_, secret] = _pod(documents, WORKER)["containers"][0]["envFrom"]
     assert secret == {"secretRef": {"name": "platform-env"}}
+    # It could also hold Ray's settings, which the chart can't see: env wins over envFrom.
+    for name in ("openrag-openrag", WORKER):
+        env = _env(_pod(documents, name))
+        assert (env["INDEXING_BACKEND"], env["FILE_FENCES"]) == ("queue", "postgres")
+
+
+def test_only_the_init_container_syncs_the_shared_venv(tmp_path):
+    """The API's entrypoint runs `uv run`, which would sync again, outside the lock."""
+    documents = _render(tmp_path, QUEUE)
+    for name in ("openrag-openrag", WORKER):
+        pod = _pod(documents, name)
+        assert _env(pod)["UV_NO_SYNC"] == "1"
+        assert "UV_NO_SYNC" not in str(pod["initContainers"])
+    assert "UV_NO_SYNC" not in _env(_pod(_render(tmp_path), "openrag-openrag"))
