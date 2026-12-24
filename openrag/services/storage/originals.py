@@ -209,8 +209,8 @@ def originals_cleaner_for(
 ) -> OriginalsCleaner | None:
     """The cleaner a process deletes originals from ``store`` with, or ``None`` while that is off.
 
-    Deleting originals comes with the v2.4.0 defaults, so it is on only with
-    ``FILE_FENCES=postgres``. Until then every original stays, as before.
+    On only with ``FILE_FENCES=postgres``, the default (D11): with ``ray`` every
+    original stays, as before the fences.
     """
     if settings.loader.file_fences != "postgres":
         return None

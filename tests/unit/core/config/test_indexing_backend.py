@@ -39,6 +39,14 @@ def _settings(
     )
 
 
+def test_the_fences_are_in_postgres_by_default(monkeypatch):
+    """In the model and in the shipped config file (#1581): ``queue`` needs it, and ``ray`` works with it."""
+    monkeypatch.delenv("FILE_FENCES", raising=False)
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *args, **kwargs: False)
+    assert LoaderConfig().file_fences == "postgres"
+    assert load_config().loader.file_fences == "postgres"
+
+
 def test_ray_is_the_default(monkeypatch):
     # Neither the environment nor a developer's .env, which load_config merges, may set it.
     monkeypatch.delenv("INDEXING_BACKEND", raising=False)

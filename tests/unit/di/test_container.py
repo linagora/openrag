@@ -1305,7 +1305,7 @@ class TestPhase14ServiceWiring:
 class TestOriginalsCleanerWiring:
     """One cleaner, on the upload store, shared by the services that delete files.
 
-    Built only with ``FILE_FENCES=postgres``, the v2.4.0 default.
+    Built only with ``FILE_FENCES=postgres``, the default.
     """
 
     @staticmethod
@@ -1360,8 +1360,7 @@ class TestOriginalsCleanerWiring:
         with pytest.raises(RuntimeError, match="without a Settings instance"):
             _ = ServiceContainer().originals_cleaner
 
-    def test_ray_fences_the_default_keep_every_original(self, tmp_path, monkeypatch):
-        assert _settings().loader.file_fences == "ray"
+    def test_ray_fences_keep_every_original(self, tmp_path, monkeypatch):
         c = ServiceContainer(self._settings(tmp_path / "data", file_fences="ray"))
         assert c.originals_cleaner is None
         assert c.workspace_service._originals_cleaner is None

@@ -184,7 +184,7 @@ async def test_main_checks_the_settings_before_it_builds_anything(monkeypatch) -
     from core.config.root import Settings
 
     settings = Settings()
-    assert settings.loader.file_fences != "postgres"
+    settings = settings.model_copy(update={"loader": settings.loader.model_copy(update={"file_fences": "ray"})})
     container = MagicMock()
     monkeypatch.setattr(indexing_worker, "load_config", lambda: settings)
     monkeypatch.setattr(indexing_worker, "MilvusVectorStore", MagicMock())
