@@ -29,9 +29,9 @@ since the catalog doesn't carry their stamp yet; the old version's from that com
 cleanup deletes them, when an indexing task marked them), and an hour-long `increase()` would keep
 a critical alert up after every replace. A replace commits its catalog write first and deletes the replaced chunks after,
 best-effort; when that delete fails, both versions stay in Milvus and search hides the older one if
-an indexing task marked it. The hidden chunks can also be the newer ones: a replace whose catalog
-outcome is unknown keeps its chunks on purpose, and the cleanup of one that was refused is
-best-effort too.
+an indexing task marked it. The hidden chunks can also be the newer ones, left by a replace that did
+not commit: its chunks could not be removed (their cleanup is best-effort too, and a worker killed before
+the commit runs none), or were kept on purpose because the outcome of the commit was unknown.
 The dashboard's "Different version" series is an hourly `increase()`, so it holds drops from replaces that
 cleaned up fine too, and replaces less than an hour apart can keep it positive: a positive value is not
 proof of a failed cleanup. Confirm with reconciliation (see "Different versions" under Actions) before
@@ -145,7 +145,8 @@ about to delete, which removes the file's current content.
    - the files of the `unknown_chunk_age` chunks, marked or not: search doesn't hide those either (query
      them by id for `file_id`);
    - the `unverified_catalog_timestamp` files whose chunks carry the marker: search hides those chunks,
-     which may be all the file has. Don't take them for obsolete: only the catalog's time may be wrong.
+     which may be all the file has. They may be current, with a wrong catalog time, or obsolete, left by
+     a re-index that produced no chunks: a `PUT` of the current content settles both.
      Unmarked chunks of such a file are still served, and need nothing if their content is current.
 
    Send the file's current content: a `PUT` doesn't check which version it replaces, so older bytes, or a

@@ -2019,7 +2019,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Retrieval hits dropped over the trailing hour. File missing from the catalog is the series OpenRagCatalogDriftDetected reads. Different version is a chunk whose stamp differs from the catalog's: a replaced file's old chunks until their cleanup has run, or a replacement's new chunks until its catalog commit. Either can stay behind when a cleanup fails. It shows briefly after any replace, so it is not paged on, and the hourly window also holds drops from replaces that cleaned up fine: a positive value does not prove a failed cleanup, so confirm with reconciliation. A hit is dropped per query, so this is not a document count.",
+      "description": "Retrieval hits dropped over the trailing hour. File missing from the catalog is the series OpenRagCatalogDriftDetected reads. Different version is a chunk whose stamp differs from the catalog's: a replaced file's old chunks until their cleanup has run, or a replacement's new chunks until its catalog commit. Either can stay behind when a cleanup fails or never ran, and the new chunks also when the outcome of the commit was unknown. It shows briefly after any replace, so it is not paged on, and the hourly window also holds drops from replaces that cleaned up fine: a positive value does not prove a failed cleanup, so confirm with reconciliation. A hit is dropped per query, so this is not a document count.",
       "fieldConfig": {
         "defaults": {
           "color": {
