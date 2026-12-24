@@ -340,11 +340,30 @@ async def test_a_vector_write_is_recorded_until_milvus_answers(queue, postgres_s
             "SELECT EXTRACT(EPOCH FROM expires_at - clock_timestamp())::float FROM queue_vector_writes WHERE job_id = $1",
             job.id,
         )
-        # Past the write's own deadline: Milvus may be applying it as it passes.
-        assert WRITE_SECONDS + 20 < remaining <= WRITE_SECONDS + VECTOR_WRITE_SETTLE_SECONDS
+        # Past the last deadline: pymilvus may send a last try as the call ends,
+        # with the whole timeout again, and the worker may die just after.
+        assert 2 * WRITE_SECONDS + 20 < remaining <= 2 * WRITE_SECONDS + VECTOR_WRITE_SETTLE_SECONDS
         write.settled = True
 
     assert await _recorded_writes(postgres_store) == 0
+
+
+async def test_a_failed_write_is_waited_for_from_its_end_not_its_worst_case(queue, postgres_store):
+    """Every try was sent before the call ended, so the last deadline is known by then."""
+    repo, _, guard = await _claimed_guard(queue, postgres_store)
+    remaining = "SELECT EXTRACT(EPOCH FROM expires_at - clock_timestamp())::float FROM queue_vector_writes"
+
+    await _leave_a_write_without_an_answer(repo, guard)
+    left = await postgres_store.pool.fetchval(remaining)
+    assert WRITE_SECONDS + 20 < left <= WRITE_SECONDS + VECTOR_WRITE_SETTLE_SECONDS
+
+    # Never later than what the admission recorded.
+    await postgres_store.pool.execute("DELETE FROM queue_vector_writes")
+    async with repo.vector_write_guard(**guard):
+        await postgres_store.pool.execute(
+            "UPDATE queue_vector_writes SET expires_at = clock_timestamp() + interval '10 seconds'"
+        )
+    assert await postgres_store.pool.fetchval(remaining) <= 10
 
 
 async def test_a_delete_waits_for_a_write_its_dead_worker_sent(queue, postgres_store):
@@ -502,6 +521,28 @@ async def test_metadata_changes_and_copies_wait_for_an_ended_jobs_write_and_uplo
     await submit(queue, "two")
     [upload] = await repo.claim_jobs(lanes=["gpu-marker"], limit=1, owner="worker", lease_seconds=60)
     assert upload.id == "two"
+
+
+async def test_a_replacement_keeps_the_file_until_the_replaced_jobs_write_cant_land(queue, postgres_store):
+    """The replace takes the fence of a job back in the queue; the metadata update must still see its write."""
+    repo, job, guard = await _claimed_guard(queue, postgres_store)
+    await _leave_a_write_without_an_answer(repo, guard)
+    await repo.give_back_job(job_id=job.id, attempt=job.attempt, owner="worker")
+    await submit(queue, "two", replace=True)
+    assert (await repo.get_job(job.id)).status.value == "CANCELLED"
+    [replacement] = await repo.claim_jobs(lanes=["gpu-marker"], limit=1, owner="worker", lease_seconds=60)
+    await repo.settle_job(
+        job_id=replacement.id, attempt=replacement.attempt, owner="worker", status=DocumentStatus.CANCELLED
+    )
+    fences = FileFences(postgres_store.file_fence_repo)
+
+    await repo.sweep_queue()
+    with pytest.raises(ConflictError):
+        await fences.acquire_for_metadata(partition=PARTITION, file_id="file", holder_id="metadata")
+
+    await _writes_can_no_longer_land(postgres_store)
+    await repo.sweep_queue()
+    await fences.acquire_for_metadata(partition=PARTITION, file_id="file", holder_id="metadata")
 
 
 async def test_an_ended_jobs_fence_goes_with_its_last_write(queue, postgres_store):
@@ -707,9 +748,12 @@ async def test_an_admission_too_old_to_send_its_write_is_checked_again(queue, po
     with pytest.raises(FileFenceLostError):
         async with repo.vector_write_guard(**guard):
             pytest.fail("The write must not be sent on the first check.")
+    # Only the first case's own write: this one's first check left no record.
+    assert await _recorded_writes(postgres_store) == 1
 
 
 async def test_an_admission_always_too_old_does_not_charge_the_job(queue, postgres_store, monkeypatch):
+    """It leaves no record either: nothing was sent, so the retry and a delete have nothing to wait for."""
     from services.persistence import job_repo
 
     repo, _, guard = await _claimed_guard(queue, postgres_store)
@@ -718,6 +762,7 @@ async def test_an_admission_always_too_old_does_not_charge_the_job(queue, postgr
     with pytest.raises(PostgresUnavailableError):
         async with repo.vector_write_guard(**guard):
             pytest.fail("The write must not be sent.")
+    assert await _recorded_writes(postgres_store) == 0
 
 
 def _fail_when_running(monkeypatch, fragment, error=TimeoutError):
@@ -1301,12 +1346,8 @@ async def test_delete_keeps_the_fence_when_the_drain_read_fails(queue, postgres_
     fence = await postgres_store.file_fence_repo.get_live(partition=PARTITION, file_id="drain-read-fails")
     assert fence is not None and fence.kind == FileFenceKind.DELETE
     vectors.delete_by_filter.assert_not_awaited()
-    # Cleanup for the session fixture: expire the retained fence, give the job
-    # back, then let a healthy read finish the delete.
+    # The client's retry takes the fence over at once, its lease still running.
     monkeypatch.undo()
-    await postgres_store.pool.execute(
-        "UPDATE file_fences SET expires_at = now() - interval '1 second' WHERE file_id = 'drain-read-fails'"
-    )
     await repo.give_back_job(job_id=job.id, attempt=job.attempt, owner="worker")
     await dispatcher.delete_file("drain-read-fails", PARTITION)
 

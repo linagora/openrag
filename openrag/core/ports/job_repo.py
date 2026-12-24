@@ -273,7 +273,8 @@ class JobRepository(ABC):
         the live one, and ``PostgresUnavailableError`` when Postgres can't
         say: nothing is sent either way. The record outlives the session and
         the worker: it goes once the write is ``settled``, or on its own some
-        time after ``timeout``, the request's deadline. While it stands, the
+        time after the last deadline a try of the request can have, each try
+        being given ``timeout``. While it stands, the
         file's deletes wait (``has_running_file_job``), the job is neither
         reclaimed nor run again, and its chunks aren't removed yet.
         """

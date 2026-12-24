@@ -236,8 +236,8 @@ _UPLOAD_UNREFERENCED = """
 """
 
 
-#: How long after its deadline a vector write with no answer is still taken as
-#: able to land. The deadline alone doesn't prove it: it runs from when the
+#: How long after its last deadline a vector write with no answer is still taken
+#: as able to land. The deadline alone doesn't prove it: it runs from when the
 #: write is sent, a little after its admission, and Milvus may be applying the
 #: request as it passes.
 VECTOR_WRITE_SETTLE_SECONDS = 30.0
@@ -246,8 +246,20 @@ VECTOR_WRITE_SETTLE_SECONDS = 30.0
 #: checked and recorded again.
 _VECTOR_WRITE_ADMISSION_MAX_AGE_SECONDS = 5.0
 _VECTOR_WRITE_ADMISSION_TRIES = 3
-#: The wait for a settled write's record to go. Left behind, it expires.
+#: The wait for an ended write's record to go, or to be shortened. Left as it
+#: was, it expires.
 _VECTOR_WRITE_CLEAR_TIMEOUT_SECONDS = 5.0
+
+
+def _last_vector_write_deadline(timeout: float) -> float:
+    """How long after its admission the last try of a write can still reach its deadline.
+
+    pymilvus retries inside a call, for *timeout* seconds, and gives each try
+    *timeout* as its own deadline on the server: one sent as the call ends has
+    all of it left.
+    """
+    return 2 * timeout
+
 
 #: The fence holder of a delete that gave up waiting for the file's indexing
 #: to stop, before it touched storage: another delete takes it over at once.
@@ -1347,14 +1359,18 @@ class PgJobRepository(JobRepository):
 
     @staticmethod
     async def _keep_fence_for_writes(connection: asyncpg.Connection, job_id: str, partition: str, file_id: str) -> bool:
-        """Keep an ended job's fence until its last vector write can't land; ``False`` with none in flight."""
+        """Keep an ended job's fence until the file's last vector write can't land; ``False`` with none in flight.
+
+        The file's, not only the job's: a replace takes the fence from a job
+        whose own write may still land.
+        """
         return bool(
             await connection.fetchval(
                 """
                 UPDATE file_fences SET expires_at = GREATEST(file_fences.expires_at, writes.last_expiry)
                   FROM (
                       SELECT max(expires_at) AS last_expiry FROM queue_vector_writes
-                       WHERE job_id = $3 AND expires_at > clock_timestamp()
+                       WHERE partition_name = $1 AND file_id = $2 AND expires_at > clock_timestamp()
                   ) AS writes
                  WHERE writes.last_expiry IS NOT NULL
                    AND partition_name = $1 AND file_id = $2 AND holder_kind = 'index' AND holder_id = $3
@@ -2014,15 +2030,17 @@ class PgJobRepository(JobRepository):
                 owner=owner,
                 timeout=timeout,
             )
-        except asyncio.CancelledError:
-            # Nothing was sent, but its record may have committed.
-            await self._clear_vector_write(write_id, job_id=job_id, partition=partition, file_id=file_id)
+        except BaseException:
+            # Refused, cancelled or never answered: nothing was sent, but a
+            # record may have committed.
+            await self._end_vector_write(write_id, None, job_id=job_id, partition=partition, file_id=file_id)
             raise
         try:
             yield write
         finally:
-            if write.settled:
-                await self._clear_vector_write(write_id, job_id=job_id, partition=partition, file_id=file_id)
+            # Not acknowledged, but over: its last try was sent before now.
+            remaining = None if write.settled else timeout + VECTOR_WRITE_SETTLE_SECONDS
+            await self._end_vector_write(write_id, remaining, job_id=job_id, partition=partition, file_id=file_id)
 
     async def _admit_vector_write(
         self, write_id: str, *, partition: str, file_id: str, job_id: str, attempt: int, owner: str, timeout: float
@@ -2082,7 +2100,8 @@ class PgJobRepository(JobRepository):
                         job_id,
                         partition,
                         file_id,
-                        float(timeout + VECTOR_WRITE_SETTLE_SECONDS),
+                        # A worker that dies never says when its last try left.
+                        float(_last_vector_write_deadline(timeout) + VECTOR_WRITE_SETTLE_SECONDS),
                     )
             except Exception as exc:
                 # A missing table: this worker started before the API migrated
@@ -2102,8 +2121,12 @@ class PgJobRepository(JobRepository):
             # the record would expire too soon after the write's deadline.
         raise PostgresUnavailableError("A vector write's admission was too old to send it, each time")
 
-    async def _clear_vector_write(self, write_id: str, *, job_id: str, partition: str, file_id: str) -> None:
-        """Drop the record of a write that can't land any more; a failure only leaves it to expire.
+    async def _end_vector_write(
+        self, write_id: str, remaining: float | None, *, job_id: str, partition: str, file_id: str
+    ) -> None:
+        """Drop the record of a write that can't land any more, or keep it *remaining* seconds at most.
+
+        A failure only leaves it to expire on its own.
 
         Never raised: the write's outcome is the caller's. Failing here would
         have the worker remove vectors Milvus acknowledged, or hide why the
@@ -2111,11 +2134,22 @@ class PgJobRepository(JobRepository):
         """
         try:
             async with asyncio.timeout(_VECTOR_WRITE_CLEAR_TIMEOUT_SECONDS):
-                await self.pool.execute("DELETE FROM queue_vector_writes WHERE id = $1", write_id)
+                if remaining is None:
+                    await self.pool.execute("DELETE FROM queue_vector_writes WHERE id = $1", write_id)
+                else:
+                    await self.pool.execute(
+                        """
+                        UPDATE queue_vector_writes
+                           SET expires_at = LEAST(expires_at, clock_timestamp() + make_interval(secs => $2))
+                         WHERE id = $1
+                        """,
+                        write_id,
+                        float(remaining),
+                    )
         except Exception as exc:  # noqa: BLE001 - see the docstring
             logger.bind(
                 task_id=job_id, partition=partition, file_id=file_id, error=str(exc) or type(exc).__name__
-            ).warning("Could not drop the record of a finished vector write; it expires on its own")
+            ).warning("Could not update the record of an ended vector write; it expires on its own")
 
     async def has_running_file_job(self, partition: str, file_id: str) -> bool:
         """Probe after taking the delete fence, which prevents new writes."""
