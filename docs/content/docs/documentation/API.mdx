@@ -791,7 +791,9 @@ The response is the swap:
 
 - `status`: `running`, `completed`, `failed` (see `error`) or `cancelled`.
 - `files_done` of `files_total`: files re-embedded so far, of those the swap re-embeds. Skipped files are not
-  counted, so a drift repair on 19 files with 8 drifted counts to 8.
+  counted, so a drift repair on 19 files with 8 drifted counts to 8. A completed swap can end below
+  `files_total`: a file whose chunks all belong to another version than the catalog's is left as it was, with a
+  warning in the logs, and needs indexing again.
 - `chunks_over_window`: chunks of those files longer than the target embedder's context window. They are cut
   before they are embedded, as at indexing, and their tail is not retrievable. An estimate, counted from each
   chunk's token count at indexing.
