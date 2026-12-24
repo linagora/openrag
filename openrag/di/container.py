@@ -867,6 +867,7 @@ class ServiceContainer:
                 workspace_service=self.workspace_service,
                 prompt_service=self.prompt_service,
                 llm_factory=self.llm_factory,
+                chunk_reader=self.partition_service,
             )
         return self._chat_service
 

@@ -729,6 +729,16 @@ curl -X 'POST' 'http://localhost:8080/v1/chat/completions' \
 ```
 :::
 
+### Attachment Summary Configuration
+When a chat request names files in `metadata.attachments`, a small LLM call decides whether the user asks a question or asks for a summary. A summary reads every chunk of the attached files in order, summarizes groups of chunks, then merges the partial summaries. Past the size limit, or when a group fails, the answer says the coverage is partial.
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| `ATTACHMENT_SUMMARY_MAX_TOKENS` | `int` | 200000 | Maximum tokens read across all attached files, shared equally between the files (a file in two partitions counts twice). The rest is left unread and reported as partial |
+| `ATTACHMENT_SUMMARY_GROUP_TOKENS` | `int` | 6000 | Token budget of one group of consecutive chunks, summarized by one LLM call |
+| `ATTACHMENT_SUMMARY_ROUTER_TIMEOUT` | `float` | 10.0 | Seconds to wait for the question-or-summary decision. On timeout or failure, the request is treated as a question |
+| `ATTACHMENT_SUMMARY_TIMEOUT` | `float` | 120.0 | Seconds the summary of all attached files may take, shared by the files. The map stops at 70% of it to leave time for the merge. Summaries done by then are kept and the answer says the rest is not covered |
+
 ### FastAPI & Access Control
 :::info
 By default, our API (FastAPI) uses **`uvicorn`** for deployment. One can opt in to use `Ray Serve` for scalability (see the [ray serve configuration](/openrag/documentation/env_vars/#ray-serve-configuration))

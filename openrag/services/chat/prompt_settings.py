@@ -99,15 +99,17 @@ class PartitionPromptSettings:
         partition: list[str] | None,
         headroom: int | None,
         configs: Mapping[str, PartitionConfig],
+        *,
+        top_n: int | None = None,
     ) -> list[int]:
-        """Positions of up to ``top_n`` of *docs*, within the *headroom* the answering model's window leaves.
+        """Positions of up to ``top_n`` (the partition's, unless *top_n* is given) of *docs*, within the *headroom* the answering model's window leaves.
 
         See ``core.chat.budget.fit_sources``. The window comes from the LLM
         endpoint's context size (admin-set, else probed from vLLM, else
         ``MAX_LLM_CONTEXT_SIZE``), so a too-small value there shows up here as
         fewer sources than ``top_n``: logged, because nothing else surfaces it.
         """
-        top_n = self.top_n(partition, configs)
+        top_n = self.top_n(partition, configs) if top_n is None else top_n
         included = fit_sources(docs, top_n=top_n, headroom=headroom, length_function=get_num_tokens())
         if len(included) < min(len(docs), top_n):
             logger.bind(partition=partition, top_n=top_n, presented=len(included), headroom=headroom).info(
