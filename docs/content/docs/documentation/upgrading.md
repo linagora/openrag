@@ -81,7 +81,8 @@ is this release's chart version.
    values, before the API stops. Besides `ray.enabled: true` without a
    `RAY_ADDRESS` in `env.config`, it now refuses a `null` in `env.config` or
    `env.secrets`, a `RAY_ADDRESS` with surrounding whitespace, Ray Serve with a
-   `RAY_ADDRESS` naming another cluster than this release's head, and an
+   `RAY_ADDRESS` naming another cluster than this release's head or with a
+   `RAY_SERVE_PORT` other than `80` (the port the chart probes), and an
    `ENABLE_RAY_SERVE` other than `true` or `false` (`0`, `no` and a blank also
    read as off). The container starts Ray Serve only on exactly `true`, so a
    `True`, `1` or `yes` used to run uvicorn while the app read Ray Serve as on:

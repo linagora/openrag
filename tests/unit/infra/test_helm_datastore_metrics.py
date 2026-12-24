@@ -658,6 +658,22 @@ def test_ray_serve_must_run_on_the_head_the_probes_target(tmp_path: Path, addres
 
 
 @requires_helm
+@pytest.mark.parametrize(("port", "refused"), [("8000", True), ("", True), ("80", False)])
+def test_ray_serve_must_bind_the_port_the_chart_targets(tmp_path: Path, port: str, refused: bool) -> None:
+    """The head's ray-serve port, the Serve probes and the Ingress are port 80; the
+    app binds Serve to RAY_SERVE_PORT, 8080 when unset."""
+    serve = [*SHARED_RAY_CLUSTER, "--set-string", "env.config.ENABLE_RAY_SERVE=true"]
+    result = _render(_chart(tmp_path / "serve"), *serve, "--set-string", f"env.config.RAY_SERVE_PORT={port}")
+    assert (result.returncode != 0) is refused, result.stderr
+    if refused:
+        assert f'ENABLE_RAY_SERVE=true with RAY_SERVE_PORT "{port}"' in result.stderr
+    uvicorn = _render(
+        _chart(tmp_path / "uvicorn"), *SHARED_RAY_CLUSTER, "--set-string", f"env.config.RAY_SERVE_PORT={port}"
+    )
+    assert uvicorn.returncode == 0, uvicorn.stderr
+
+
+@requires_helm
 @pytest.mark.parametrize("address", ["ray://my-head:10001 ", " ray://my-head:10001", "ray://my-head:10001\n"])
 def test_an_address_with_surrounding_whitespace_is_refused(tmp_path: Path, address: str) -> None:
     """The guards read the address trimmed, the API passes it to Ray untouched."""

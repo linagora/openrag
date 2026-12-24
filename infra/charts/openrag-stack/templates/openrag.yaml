@@ -32,6 +32,12 @@
 {{- if and $rayServeEnabled (include "openrag-stack.rayAddress" .) (not (regexMatch $ownHeadAddress (include "openrag-stack.rayAddress" .))) -}}
 {{- fail (printf "ENABLE_RAY_SERVE=true with a RAY_ADDRESS that doesn't name %s: Serve would run on that other cluster, while the probes and the Ingress target this release's head. Point RAY_ADDRESS at ray://%s:10001, or set ENABLE_RAY_SERVE=false." $ownHead $ownHead) -}}
 {{- end -}}
+{{- /* The head's ray-serve port, its probes and its Ingress backend are port 80,
+   and the app binds Serve to RAY_SERVE_PORT, 8080 when unset. */ -}}
+{{- $rayServePort := include "openrag-stack.envValue" (dict "root" . "key" "RAY_SERVE_PORT") | trim -}}
+{{- if and $rayServeEnabled (ne $rayServePort "80") -}}
+{{- fail (printf "ENABLE_RAY_SERVE=true with RAY_SERVE_PORT %q (the app binds 8080 when unset): the chart serves Ray Serve on the head's port 80, its ray-serve port, the probes and the Ingress. Set env.config.RAY_SERVE_PORT to \"80\"." $rayServePort) -}}
+{{- end -}}
 {{- /* The guards read the address trimmed; the API passes it to Ray as it is. */ -}}
 {{- $rawRayAddress := include "openrag-stack.envValue" (dict "root" . "key" "RAY_ADDRESS") -}}
 {{- if ne $rawRayAddress (trim $rawRayAddress) -}}
