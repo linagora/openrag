@@ -326,7 +326,8 @@ speech-to-text endpoint: the chart sets `AUDIOLOADER=OpenAIAudioLoader`.
   With `ReadWriteOnce` and one worker, it keeps the API and the worker on the same
   node: give `openrag` and `indexing.workers.cpu` the same `nodeSelector`,
   `tolerations` and node affinity. Otherwise the first pod can start on a node the
-  other may not use, and the other never starts.
+  other may not use, and the other never starts. The chart refuses different
+  `nodeSelector` values, but doesn't compare the other two.
 - **Model endpoints.** Each budget (`LLM_SEMAPHORE`, `LLM_INDEXING_CONCURRENCY`,
   `VLM_SEMAPHORE`, `EMBEDDER_GLOBAL_CONCURRENCY`) is divided among the pods: the
   chart sets `CONCURRENCY_LIMITER_PODS` to the replicas plus one per Deployment, the
@@ -340,11 +341,12 @@ speech-to-text endpoint: the chart sets `AUDIOLOADER=OpenAIAudioLoader`.
   refuses to render when the total exceeds `indexing.postgres.maxConnections`
   (100, PostgreSQL's default). If your server accepts another number, set it
   there. During a rollout, stopped workers that are still finishing their jobs
-  can briefly add to that total. The chart can't read a Secret it doesn't render
-  (`env.existingSecret` or an external provider): if yours sets
-  `POSTGRES_POOL_MAX_SIZE`, put the same value in `env.config`, so that the API's
-  pool is counted right. Do the same for `PDFLOADER`, `MARKER_MAX_PROCESSES` and
-  `DOCLING_MAX_TASKS_PER_WORKER`, which the GPU lanes' checks read.
+  can briefly add to that total. The API gets the pool the chart counted:
+  `POSTGRES_POOL_MAX_SIZE` in `env.config`, or 20. The chart can't read a Secret it
+  doesn't render (`env.existingSecret` or an external provider), so a value there is
+  ignored: move it to `env.config`. Do the same for
+  `PDFLOADER`, `MARKER_MAX_PROCESSES` and `DOCLING_MAX_TASKS_PER_WORKER`, which the GPU
+  lanes' checks read: there, the Secret's value would win without being checked.
 - **Stopping.** A stopped worker gives its running jobs
   `indexing.workers.shutdownGraceSeconds` to finish and puts the rest back in the
   queue. That cleanup is bounded too: a pod is gone at most about five minutes

@@ -538,6 +538,13 @@ def test_pods_that_share_a_one_node_volume_run_on_one_node(tmp_path):
     # With Ray, no worker pod shares them.
     assert "affinity" not in _pod(_render(tmp_path, one_node), "openrag-openrag")
 
+    # The first pod could start on a node the other may not use.
+    pool = {"nodeSelector": {"pool": "cpu"}}
+    for values in ((_cpu(**pool),), ({"openrag": pool},)):
+        assert "indexing.workers.cpu.nodeSelector differ" in _refused(tmp_path, QUEUE, one_node, *values)
+        _render(tmp_path, QUEUE, *values)
+    _render(tmp_path, QUEUE, one_node, _cpu(**pool), {"openrag": pool})
+
     required = {"podAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [{"topologyKey": "zone"}]}}
     error = _refused(tmp_path, QUEUE, one_node, {"openrag": {"affinity": required}})
     assert "openrag.affinity sets a required podAffinity" in error
@@ -622,6 +629,21 @@ def test_the_postgres_connections_must_fit_the_server(tmp_path):
     assert "POSTGRES_POOL_MAX_SIZE from a valueFrom" in _refused(tmp_path, QUEUE, unread)
 
 
+def test_the_api_gets_the_pool_the_chart_counted(tmp_path):
+    def pools(*values: dict) -> list[str]:
+        [container] = _pod(_render(tmp_path, *values), "openrag-openrag")["containers"]
+        return [entry["value"] for entry in container.get("env", []) if entry["name"] == "POSTGRES_POOL_MAX_SIZE"]
+
+    # The Secret could hold another value: a container's env wins over it.
+    unread = {"indexing": {"backend": "queue"}, "env": {"existingSecret": "platform-env"}}
+    assert pools(unread) == ["20"]
+    assert pools(unread, _config(POSTGRES_POOL_MAX_SIZE="12")) == ["12"]
+    assert pools(QUEUE, {"env": {"secrets": {"POSTGRES_POOL_MAX_SIZE": "14"}}}) == ["14"]
+    own = {"openrag": {"extraEnv": [{"name": "POSTGRES_POOL_MAX_SIZE", "value": "15"}]}}
+    assert pools(QUEUE, own) == ["15"]
+    assert pools() == []
+
+
 # --- refused settings --------------------------------------------------------------
 
 
@@ -667,20 +689,40 @@ def test_the_postgres_connections_must_fit_the_server(tmp_path):
         ),
         (_cpu(replicas=0), "indexing.workers.cpu.replicas is 0"),
         (_gpu("gpuMarker", replicas=-1), "indexing.workers.gpuMarker.replicas is -1"),
+        # Read as 0, it would leave the lane without a worker.
+        (_gpu("gpuMarker", replicas="one"), 'indexing.workers.gpuMarker.replicas is "one"; set a whole number'),
+        ([_gpu("gpuMarker"), _config(MARKER_MAX_PROCESSES="2.5")], 'MARKER_MAX_PROCESSES is "2.5"; set a whole'),
         (_gpu("gpuMarker", concurrency=2), "indexing.workers.gpuMarker.concurrency is set"),
         (_cpu(concurrency=0), "indexing.workers.cpu.concurrency is 0"),
         (_cpu(concurrency=8), "indexing.workers.cpu.postgresPoolMaxSize is 8 for 8 jobs"),
         ({"indexing": {"workers": {"shutdownGraceSeconds": -1}}}, "shutdownGraceSeconds is -1"),
+        # Each would render as 0.
+        ({"indexing": {"workers": {"shutdownGraceSeconds": "25s"}}}, 'shutdownGraceSeconds is "25s"; set a whole'),
+        ({"indexing": {"workers": {"shutdownGraceSeconds": 2.5}}}, 'shutdownGraceSeconds is "2.5"; set a whole'),
+        (_config(POSTGRES_POOL_MAX_SIZE="many"), 'POSTGRES_POOL_MAX_SIZE is "many"; set a whole number'),
+        (_cpu(concurrency="four"), 'indexing.workers.cpu.concurrency is "four"; set a whole number'),
     ],
 )
 def test_the_queue_refuses(tmp_path, values, named):
-    assert named in _refused(tmp_path, QUEUE, values)
+    assert named in _refused(tmp_path, QUEUE, *(values if isinstance(values, list) else [values]))
 
 
-def test_ray_serve_is_refused_with_the_queue(tmp_path):
-    assert "indexing.backend queue" in _refused(
-        tmp_path, QUEUE, {"ray": {"enabled": True}}, _config(ENABLE_RAY_SERVE="true")
-    )
+@pytest.mark.parametrize("source", ["config", "secrets"])
+def test_ray_serve_is_refused_with_the_queue(tmp_path, source):
+    error = _refused(tmp_path, QUEUE, {"env": {source: {"ENABLE_RAY_SERVE": "true"}}})
+    assert "ENABLE_RAY_SERVE is set with indexing.backend queue" in error
+
+
+def test_rays_settings_stay_out_of_the_queues_secret(tmp_path):
+    secrets = {"env": {"secrets": {"RAY_POOL_SIZE": "2", "ENABLE_RAY_SERVE": "false", "API_KEY": "key"}}}
+
+    def keys(*values: dict) -> set[str]:
+        secret = _render(tmp_path, *values, secrets)["Secret", "openrag-env-secrets"]
+        return set(secret.get("stringData") or secret["data"])
+
+    assert "API_KEY" in keys(QUEUE)
+    assert not {"RAY_POOL_SIZE", "ENABLE_RAY_SERVE"} & keys(QUEUE)
+    assert {"RAY_POOL_SIZE", "ENABLE_RAY_SERVE", "API_KEY"} <= keys()
 
 
 def test_a_backend_set_only_in_the_env_is_refused(tmp_path):
