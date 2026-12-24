@@ -8,6 +8,7 @@ import {
 } from "react";
 import { getMyInfo, type MyInfo } from "./api/account";
 import { apiUrl, isTokenRejection, TOKEN_KEY } from "./api/client";
+import { CHAT_HISTORY_CLEARED_KEY, clearChatHistory } from "./chat-history";
 
 const CHAINLIT_LOGOUT_COOKIE_NAME = "openrag_chainlit_logout";
 const CHAINLIT_LOGOUT_SIGNAL_HEADER = "x-openrag-chainlit-logout-signal";
@@ -81,6 +82,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const applyExternalLogout = useCallback(async () => {
     if (!(await consumeChainlitLogoutSignal())) return false;
     localStorage.removeItem(TOKEN_KEY);
+    clearChatHistory();
     setUser(null);
     return true;
   }, []);
@@ -116,6 +118,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
   }, [applyExternalLogout]);
 
+  // Signed out in another tab: its session is gone, and the chats it cleared
+  // must not be saved back from here. Sign this tab out too. Signed in with
+  // another token there: resolve who this tab is, before it sends anything more.
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === CHAT_HISTORY_CLEARED_KEY || event.key === null) setUser(null);
+      else if (event.key === TOKEN_KEY) void load();
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [load]);
+
   const loginWithToken = useCallback(async (token: string) => {
     localStorage.setItem(TOKEN_KEY, token.trim());
     try {
@@ -135,6 +149,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // so the server revokes the session (and ends the IdP SSO session).
     const wasOidcSession = !localStorage.getItem(TOKEN_KEY);
     localStorage.removeItem(TOKEN_KEY);
+    // Saved chats hold document excerpts: they go with the session.
+    clearChatHistory();
     setUser(null);
     return wasOidcSession;
   }, []);
