@@ -19,6 +19,7 @@
    (openrag-stack.embeddedRay), each openrag pod starts its own Ray: its own
    indexer workers, task state and Marker workers, sized to that pod's
    resources. */ -}}
+{{- include "openrag-stack.validateBackendSwitch" . -}}
 {{- $embeddedRay := eq (include "openrag-stack.embeddedRay" .) "true" -}}
 {{- $queue := eq (include "openrag-stack.queueBackend" .) "true" -}}
 {{- if and $embeddedRay (gt (int .Values.openrag.replicas) 1) -}}

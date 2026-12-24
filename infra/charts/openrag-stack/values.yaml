@@ -383,12 +383,14 @@ uploadStore:
 # === What runs the indexing ===
 # queue: jobs in Postgres, run by the worker Deployments below, without Ray.
 # The chart then renders no RayCluster and no RAY_* variable, and refuses the
-# settings that belong to Ray. env.secrets.INDEXING_SECRETS_KEY is required, and
-# the openrag pod parses nothing, so it needs no GPU: see kubernetes.md,
-# "Indexing without Ray".
+# settings that belong to Ray. env.secrets.INDEXING_SECRETS_KEY is required. The
+# openrag pod indexes nothing, so it needs no GPU: see kubernetes.md, "Indexing
+# without Ray".
 # ray: the Ray actors, in the openrag pod or a RayCluster (the ray section).
-# Changing the backend of a running release stops every pod first, once no task
-# is active: see upgrading.md, "indexing without Ray".
+# To change the backend of a running release, first wait until no task is active,
+# then stop every openrag and worker pod yourself: see upgrading.md, "indexing
+# without Ray". helm upgrade refuses while they run, but Argo CD, which looks
+# nothing up in the cluster, rolls the new pods beside the old ones.
 indexing:
   backend: queue
   # Checked at render: every pool at full scale, one rollout pod per Deployment
@@ -1150,7 +1152,7 @@ openrag:
       cpu: "4"
       memory: "16Gi"
       nvidia.com/gpu: 1
-  # More than 1 needs a Ray cluster shared by the pods: ray.enabled: true with
+  # With indexing.backend ray, more than 1 needs a Ray cluster shared by the pods: ray.enabled: true with
   # RAY_ADDRESS or ENABLE_RAY_SERVE=true, or an external cluster through
   # RAY_ADDRESS (or ray.externalCluster). With the embedded Ray each pod has its
   # own task state, and the chart refuses to render (see upgrading.md).

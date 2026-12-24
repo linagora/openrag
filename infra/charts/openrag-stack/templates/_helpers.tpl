@@ -553,6 +553,36 @@ Ray: "true" or "false".
 {{- end }}
 
 {{/*
+Refuses to change the backend of a release whose pods still run: the API, or the
+worker, on queue would start beside an API on ray and fail its running tasks.
+The live ConfigMap says what the pods run; one without INDEXING_BACKEND comes
+from a chart that had ray only. helm template, --dry-run=client and Argo CD look
+nothing up, so there the steps in upgrading.md are all there is.
+*/}}
+{{- define "openrag-stack.validateBackendSwitch" -}}
+{{- $fullname := include "openrag-stack.fullname" . -}}
+{{- $live := lookup "v1" "ConfigMap" .Release.Namespace (printf "%s-env" $fullname) -}}
+{{- if $live -}}
+{{- $from := dig "data" "INDEXING_BACKEND" "ray" $live -}}
+{{- $to := ternary "queue" "ray" (eq (include "openrag-stack.queueBackend" .) "true") -}}
+{{- if ne $from $to -}}
+{{- $names := list (printf "%s-openrag" $fullname) -}}
+{{- range $lane := include "openrag-stack.workerLanes" . | fromJsonArray -}}
+{{- $names = append $names (printf "%s-indexing-worker-%s" $fullname $lane.lane) -}}
+{{- end -}}
+{{- $running := list -}}
+{{- range $name := $names -}}
+{{- $deployment := lookup "apps/v1" "Deployment" $.Release.Namespace $name -}}
+{{- if and $deployment (gt (int (dig "status" "replicas" 0 $deployment)) 0) -}}{{- $running = append $running $name -}}{{- end -}}
+{{- end -}}
+{{- if $running -}}
+{{- fail (printf "This upgrade moves the release from indexing.backend %s to %s while its pods run (%s). The two must not run side by side: wait until no indexing task is active, scale these Deployments to 0, wait for their pods to be gone, then run the upgrade again. To stay on %s, set indexing.backend: %s. See \"indexing without Ray\" in docs/documentation/upgrading.md." $from $to (join ", " $running) $from $from) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 The queue's lanes this chart deploys a worker for, as JSON: the key under
 indexing.workers and the worker's --lane.
 */}}

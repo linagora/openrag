@@ -9,9 +9,13 @@ time, on a cluster: the chart refuses it at render instead.
 from __future__ import annotations
 
 import base64
+import contextlib
+import json
 import os
 import shutil
 import subprocess
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from textwrap import indent
 
@@ -447,6 +451,15 @@ def test_each_deployment_divides_the_budgets_among_its_own_pods(tmp_path):
         assert strategy["maxSurge"] + strategy["maxUnavailable"] == 1, "the count allows for one pod more"
 
 
+@pytest.mark.parametrize(
+    ("tag", "backend", "warned"),
+    [("v2.3.8", "queue", True), ("v2.3.9", "queue", False), ("sha-1234567", "queue", False), ("v2.3.8", "ray", False)],
+)
+def test_the_notes_name_an_image_that_refuses_the_queue(tmp_path, tag, backend, warned):
+    values = {"openrag": {"image": {"tag": tag}}, "indexing": {"backend": backend}}
+    assert ("refuses the queue" in _notes(tmp_path, QUEUE, values)) is warned
+
+
 def test_the_notes_warn_when_there_are_more_pods_than_permits(tmp_path):
     assert "each still takes 1" not in _notes(tmp_path, QUEUE)
 
@@ -575,3 +588,109 @@ def test_only_the_init_container_syncs_the_shared_venv(tmp_path):
         assert _env(pod)["UV_NO_SYNC"] == "1"
         assert "UV_NO_SYNC" not in str(pod["initContainers"])
     assert "UV_NO_SYNC" not in _env(_pod(_render(tmp_path, RAY), "openrag-openrag"))
+
+
+# --- changing the backend of a release that runs -----------------------------------
+
+
+@contextlib.contextmanager
+def _cluster(tmp_path: Path, *, config: dict | None, replicas: dict[str, int]):
+    """The few answers of a Kubernetes API that ``lookup`` needs, and the kubeconfig that reaches it."""
+
+    def resources(version: str, name: str, kind: str) -> dict:
+        resource = {"name": name, "kind": kind, "namespaced": True, "verbs": ["get"]}
+        return {"kind": "APIResourceList", "apiVersion": "v1", "groupVersion": version, "resources": [resource]}
+
+    def group(name: str) -> dict:
+        version = {"groupVersion": f"{name}/v1", "version": "v1"}
+        return {"name": name, "versions": [version], "preferredVersion": version}
+
+    answers = {
+        "/version": {"major": "1", "minor": "31", "gitVersion": "v1.31.0"},
+        "/api": {"kind": "APIVersions", "versions": ["v1"]},
+        "/apis": {
+            "kind": "APIGroupList",
+            "apiVersion": "v1",
+            "groups": [group("apps"), group("networking.k8s.io")],
+        },
+        "/api/v1": resources("v1", "configmaps", "ConfigMap"),
+        "/apis/apps/v1": resources("apps/v1", "deployments", "Deployment"),
+        # Read by the notes.
+        "/apis/networking.k8s.io/v1": resources("networking.k8s.io/v1", "networkpolicies", "NetworkPolicy"),
+    }
+    if config is not None:
+        answers["/api/v1/namespaces/default/configmaps/openrag-env"] = {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "openrag-env"},
+            "data": config,
+        }
+    for name, count in replicas.items():
+        answers[f"/apis/apps/v1/namespaces/default/deployments/{name}"] = {
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": name},
+            # Kubernetes leaves the count out at 0.
+            "status": {"replicas": count} if count else {},
+        }
+
+    class _Api(BaseHTTPRequestHandler):
+        def do_GET(self):
+            answer = answers.get(self.path.partition("?")[0])
+            missing = {"kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "NotFound", "code": 404}
+            body = json.dumps(answer or missing).encode()
+            self.send_response(200 if answer else 404)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Api)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    kubeconfig = tmp_path / "kubeconfig"
+    kubeconfig.write_text(
+        yaml.safe_dump(
+            {
+                "apiVersion": "v1",
+                "kind": "Config",
+                "clusters": [{"name": "c", "cluster": {"server": f"http://127.0.0.1:{server.server_port}"}}],
+                "users": [{"name": "u", "user": {}}],
+                "contexts": [{"name": "c", "context": {"cluster": "c", "user": "u", "namespace": "default"}}],
+                "current-context": "c",
+            }
+        ),
+        encoding="utf-8",
+    )
+    try:
+        yield ("--is-upgrade", "--dry-run=server", "--kubeconfig", str(kubeconfig), "-s", "templates/openrag.yaml")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize(
+    ("live", "target", "replicas", "still_running"),
+    [
+        # A chart that had ray only set no INDEXING_BACKEND.
+        ({}, QUEUE, {"openrag-openrag": 1}, "openrag-openrag"),
+        ({"INDEXING_BACKEND": "ray"}, QUEUE, {"openrag-openrag": 1}, "openrag-openrag"),
+        ({"INDEXING_BACKEND": "queue"}, RAY, {"openrag-openrag": 0, WORKER: 2}, WORKER),
+        ({"INDEXING_BACKEND": "ray"}, QUEUE, {"openrag-openrag": 0}, None),
+        ({"INDEXING_BACKEND": "queue"}, QUEUE, {"openrag-openrag": 1, WORKER: 1}, None),
+        (None, QUEUE, {}, None),
+    ],
+    ids=["old-chart", "to-queue", "to-ray", "stopped", "unchanged", "first-install"],
+)
+def test_the_backend_of_running_pods_is_not_changed_under_them(tmp_path, live, target, replicas, still_running):
+    """A rolling update would run both backends side by side: the queue's sweeper fails the Ray API's tasks."""
+    with _cluster(tmp_path, config=live, replicas=replicas) as args:
+        result = _helm(tmp_path, target, args=args)
+
+    if still_running is None:
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode != 0, "the chart rendered"
+        assert f"while its pods run ({still_running})" in result.stderr
