@@ -282,7 +282,7 @@ because a worker pool scaled to zero has nothing to export them.
   of a partition a delete is holding is still counted, for the few seconds the delete takes.
 - Both are the same number on every API replica: aggregate with `max`, never `sum`.
 - Every lane is published, with `0` when empty, whatever the backend. Under `INDEXING_BACKEND=ray` no
-  job is queued in a lane, so they stay at `0`.
+  job is queued in a lane, so they stay at `0`, unless a switch back from `queue` left jobs there.
 - If the `jobs` table cannot be read within two seconds, or the API booted degraded, both gauges are
   withdrawn. They are sampled at the same time as `openrag_ingest_tasks`, so the queue read adds no
   wait of its own to a scrape and the rest of `/metrics` is served. Absence means "could not be read", never "the queue

@@ -217,10 +217,11 @@ groups:
         # from the job's first such failure to its last, so a job that only
         # waits for a free worker once the service is back adds nothing to it.
         #
-        # A retry takes the job out of the gauge for the moment it runs. The
-        # highest value of the last 15 minutes, longer than the 12 between two
-        # tries, keeps the alert up through it. The cost: it resolves up to 15
-        # minutes late.
+        # The gauge keeps its value between two tries and loses the job while one
+        # runs. The highest value of the last 15 minutes keeps the alert up
+        # through a try shorter than that. A longer one can still resolve it
+        # during the outage: a service that answers but refuses writes lets each
+        # try parse a long file again. The cost: it resolves up to 15 minutes late.
         #
         # max, not by lane: one outage usually stops every lane, and it is one
         # incident. Every API replica reads the same number from the jobs table.

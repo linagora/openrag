@@ -30,12 +30,16 @@ back, unless the outage outlasts the budget.
 
 The age runs from a job's first failure on the service to its last one, so it grows only when a try
 fails again. With few jobs waiting, tries are up to 12 minutes apart, and the alert can fire up to
-30 minutes into the outage. It takes the highest value of the last 15 minutes, so a try in progress
-doesn't resolve it, and it resolves up to 15 minutes after the last waiting job is tried again with
-success. After a long outage with a deep queue, that can be a while after the service came back.
+30 minutes into the outage. It takes the highest value of the last 15 minutes, so a try shorter than
+that doesn't resolve it. A longer one can, with the service still down: when Milvus answers but
+refuses writes, each try parses the file again. The alert resolves up to 15 minutes after the last
+waiting job is tried again with success. After a long outage with a deep queue, that can be a while
+after the service came back.
 
 With `INDEXING_BACKEND=ray` nothing is queued and the metric stays at `0`, unless jobs were left in
-the queue by a switch back from `queue`.
+the queue by a switch back from `queue`. No worker runs those, so the alert can stay up with the
+service back, until an admin fails them with `POST /queue/fail-unserved`: see `INDEXING_BACKEND` in
+`env_vars.md`.
 
 ## First checks
 

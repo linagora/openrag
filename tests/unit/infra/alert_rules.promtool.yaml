@@ -399,7 +399,7 @@ tests:
               runbook_url: "https://github.com/linagora/openrag/blob/main/docs/deployment/runbooks/OpenRagJobsWaitingOnDependency.md"
               summary: "Indexing jobs are waiting for a service that is unavailable"
       # Back at 0 since 22m: resolved once the last high value is 15 minutes old.
-      - eval_time: 30m
+      - eval_time: 35m
         alertname: OpenRagJobsWaitingOnDependency
         exp_alerts:
           - exp_labels:

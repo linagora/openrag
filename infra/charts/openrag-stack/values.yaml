@@ -161,8 +161,9 @@ monitoring:
       ingestFailureRatio: ""   # 0.25 — share of terminal documents that failed
       ingestVolumeFloor: ""    # 5 — terminal documents in 15m before judging the ratio
       backlogDepth: ""         # 50 — queue depth below which growth is not worth alerting on
-      # 900 — whole seconds, as above: how long a queue job may wait for a
-      # service that is down before someone is told (INDEXING_BACKEND=queue).
+      # 900 — whole seconds, as above: how long a queue job's tries may keep
+      # finding a service down, from the first to the last, before someone is
+      # told (INDEXING_BACKEND=queue).
       dependencyWaitSeconds: ""
       # 900 — whole seconds: how long after its catalog commit a queue job may
       # still be unfinished (INDEXING_BACKEND=queue).
