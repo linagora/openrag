@@ -594,7 +594,7 @@ class VLLMEmbedder(Embedder):
         max_model_len: int | None = None,
         dimension: int | None = None,
         timeout: float = 120.0,
-        query_timeout: float = 10.0,
+        query_timeout: float = 30.0,
         batch_size: int = 32,
         embed_concurrency: int = 4,
         api_key: str = "",

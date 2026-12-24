@@ -957,7 +957,7 @@ class TestPhase14NamedComponentFactories:
             "dimension": 384,
             "max_model_len": 2047,
             "embed_concurrency": 4,
-            "query_timeout": 10.0,
+            "query_timeout": 30.0,
         }
         assert reranker.kwargs["endpoint"] == "http://reranker:8000"
         assert reranker.kwargs["model_name"] == "rank-model"

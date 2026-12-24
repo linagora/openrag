@@ -221,7 +221,7 @@ class OllamaEmbedder(Embedder):
         *,
         dimension: int | None = None,
         timeout: float = 60.0,
-        query_timeout: float = 10.0,
+        query_timeout: float = 30.0,
         batch_size: int = 32,
         **_kwargs,
     ) -> None:
