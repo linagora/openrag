@@ -365,10 +365,10 @@ back: the kept metadata is read once the replace holds the file, after the one b
 - `409 Conflict`, with the code as the `[CODE]` prefix of `detail`:
   - `DOCUMENT_CONTENT_EXISTS`: content deduplication finds the same bytes held by
     another file, or by a task still indexing this one (`extra.existing_file_id`).
-    A replace is not refused for a task already indexing the file, so it never
-    returns `DOCUMENT_INDEXING_IN_PROGRESS`, except with `FILE_FENCES=postgres`:
-    on the Ray backend for any replace, on the queue for one identical to a replace
-    not finished yet. See [Concurrent operations on one file](#concurrent-operations-on-one-file).
+  - `DOCUMENT_INDEXING_IN_PROGRESS`: a task is already indexing this file. On the queue
+    backend, only a replace identical to one not finished yet gets it; with
+    `FILE_FENCES=ray`, no replace does. See
+    [Concurrent operations on one file](#concurrent-operations-on-one-file).
   - `DOCUMENT_CONTENT_CLAIM_LOST`: the content reservation taken for this upload
     expired before indexing started. Nothing was queued; retry the request.
   - `DOCUMENT_DELETE_IN_PROGRESS`: this `file_id` is being deleted. The content
@@ -440,7 +440,7 @@ Another one arriving meanwhile is answered:
 | Arriving | While the file is indexed | While it is deleted | While its metadata is updated |
 |---|---|---|---|
 | Upload (`POST`) or replace (`PUT`) | `409 DOCUMENT_INDEXING_IN_PROGRESS` | `409 DOCUMENT_DELETE_IN_PROGRESS` | `409 DOCUMENT_METADATA_UPDATE_IN_PROGRESS` |
-| Delete | Stops the indexing and deletes the file | Waits for it, then `409 DOCUMENT_DELETE_IN_PROGRESS` after 60 s | Waits for it, then `409 DOCUMENT_METADATA_UPDATE_IN_PROGRESS` after 60 s |
+| Delete | Stops the indexing and deletes the file | Waits for it, then `409 DOCUMENT_DELETE_IN_PROGRESS` after 60 s (at once with `INDEXING_BACKEND=queue`) | Waits for it, then `409 DOCUMENT_METADATA_UPDATE_IN_PROGRESS` after 60 s (at once with `INDEXING_BACKEND=queue`) |
 | Metadata update (`PATCH`) | `409 DOCUMENT_INDEXING_IN_PROGRESS` | `409 DOCUMENT_DELETE_IN_PROGRESS` | `409 DOCUMENT_METADATA_UPDATE_IN_PROGRESS` |
 | Copy, of this file | `409 DOCUMENT_INDEXING_IN_PROGRESS` | `409 DOCUMENT_DELETE_IN_PROGRESS` | `409 DOCUMENT_METADATA_UPDATE_IN_PROGRESS` |
 | Copy, into this `file_id` | `409 DOCUMENT_INDEXING_IN_PROGRESS` | `409 DOCUMENT_DELETE_IN_PROGRESS` | `409 DOCUMENT_METADATA_UPDATE_IN_PROGRESS` |
@@ -672,7 +672,7 @@ DELETE /partition/{partition}
 ```
 Permanently delete a partition and **all** its files and chunks. **Owner** only. Returns `204 No Content`. This cannot be undone.
 
-With `FILE_FENCES=postgres`, the default, the uploaded files are deleted too, in the background after the answer. If the API stops before that ends, some stay in the upload store: [`scripts/find_orphan_originals.py --delete`](/openrag/documentation/catalog_reconciliation/#uploaded-files-no-catalog-row-uses) removes them.
+With `FILE_FENCES=postgres`, the default, the uploaded files are deleted too, in the background after the answer. If the API stops before that ends, some stay in the upload store: [`scripts/find_orphan_originals.py --delete`](/openrag/documentation/catalog_reconciliation/#uploaded-files-no-catalog-row-uses) removes those older than 24 hours, or than `--min-age-hours`.
 
 The `default` partition, created at startup, cannot be deleted: the request returns `409 Conflict` (`DEFAULT_PARTITION_PROTECTED`). Delete its files instead. Deleting a user who owns it keeps the partition, removes their membership and makes the default admin (user 1) its owner.
 

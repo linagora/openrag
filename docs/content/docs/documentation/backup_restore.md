@@ -19,6 +19,14 @@ writable by its owner only:
 - With `--output -`, the backup goes to standard output, and the permissions are those of the file
   you redirect it to.
 
+:::caution
+A backup holds the catalog rows and the chunks, not the uploaded files. With
+`FILE_FENCES=postgres`, the default since UNRELEASED, deleting a partition deletes its uploaded
+files too. After a restore, search works, but the original files can't be downloaded
+(`/static` answers `404`) or indexed again. Back up `DATA_DIR`, or the bucket with
+`UPLOAD_STORE=s3`, as well.
+:::
+
 ## Backup one partition
 
 :::caution
