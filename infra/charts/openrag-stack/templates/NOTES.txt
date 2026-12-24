@@ -113,6 +113,9 @@ No worker serves the GPU lanes yet: PDFs sent to the local Marker or Docling wai
 {{- if .Values.ray.metrics.podMonitor.enabled }}
 {{- $_ := set $monitors "ray.metrics.podMonitor.labels" .Values.ray.metrics.podMonitor.labels }}
 {{- end }}
+{{- if and $queue .Values.indexing.workers.metrics.podMonitor.enabled }}
+{{- $_ := set $monitors "indexing.workers.metrics.podMonitor.labels" .Values.indexing.workers.metrics.podMonitor.labels }}
+{{- end }}
 {{- if and .Values.postgresql.enabled .Values.postgresql.metrics.serviceMonitor.enabled }}
 {{- $_ := set $monitors "postgresql.metrics.serviceMonitor.labels" .Values.postgresql.metrics.serviceMonitor.labels }}
 {{- end }}

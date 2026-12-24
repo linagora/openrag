@@ -30,11 +30,12 @@ networkPolicy:
   externalPorts:
     - 8080  # openrag API/UI & admin-ui
     # - 8265  # ray dashboard - Security issue, the ray dashboard is not protected by any auth, so it should not be exposed to the public internet.
-  # Peers allowed to scrape the datastore exporters: Ray (8090), Postgres (9187)
-  # and Milvus (9091). Pods in this namespace already can; a Prometheus in
-  # another one cannot until it is listed here, and its targets report
+  # Peers allowed to scrape the metrics ports: Ray (8090), the queue workers
+  # (9464), Postgres (9187) and Milvus (9091). Pods in this namespace already
+  # can; a Prometheus in another one cannot until it is listed here, and its
+  # targets report
   # `up == 0`. Each port opens only on the pods that export it, and only to
-  # these peers — never through externalPorts: none of the three
+  # these peers — never through externalPorts: only the workers' port
   # authenticates, and Milvus's 9091 also serves /debug/pprof. Standard
   # NetworkPolicyPeer entries, e.g.
   #   - namespaceSelector:
@@ -402,6 +403,20 @@ indexing:
     # How long running jobs get to finish when a pod stops; the rest go back to
     # the queue. terminationGracePeriodSeconds follows it.
     shutdownGraceSeconds: 25
+    metrics:
+      # Prometheus Operator discovery of each worker's GET /metrics (port 9464);
+      # needs the monitoring.coreos.com CRDs. Without Ray the ingestion series
+      # exist there only, so without it their alerts cannot fire.
+      # monitoring.bundled turns it on, with the bearer.
+      podMonitor:
+        enabled: false
+        # e.g. release: kube-prometheus-stack — see ray.metrics.podMonitor.labels.
+        labels: {}
+        interval: 30s
+        scrapeTimeout: 10s
+        # Send METRICS_TOKEN from the env Secret: like the API's, the route
+        # answers 403 without it unless METRICS_ALLOW_UNAUTHENTICATED is on.
+        bearerTokenFromSecret: false
     # The workers run the openrag image with its serviceAccountName and security
     # contexts. openrag.extraEnv and its volumes are the API's alone: repeat
     # here what the workers need too.

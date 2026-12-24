@@ -16,7 +16,7 @@ indicate it.
 |---|---|---|
 | The API's `/metrics` | The API process | `ServiceMonitor` on the API Service; the `openrag` job on Compose |
 | Ray's metrics agent, on every Ray node | Every Ray actor — indexing workers, and the API itself under `ENABLE_RAY_SERVE=true` | `PodMonitor` on the Ray pods; the `openrag-ray` job on Compose |
-| A queue worker's `/metrics`, on port `9464` | The queue workers (`INDEXING_BACKEND=queue`) | The `openrag-indexing-worker` job on Compose, which finds every worker by DNS |
+| A queue worker's `/metrics`, on port `9464` | The queue workers (`INDEXING_BACKEND=queue`) | `PodMonitor` on the worker pods (`indexing.workers.metrics.podMonitor`, off by default; `monitoring.bundled` turns it on); the `openrag-indexing-worker` job on Compose, which finds every worker by DNS |
 
 Without Ray, indexing runs in queue workers, plain processes that record the
 same metrics, under the same names and labels, through `prometheus_client`. A

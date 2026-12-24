@@ -1,8 +1,9 @@
 {{- /*
-The queue's workers (indexing.backend queue): a Deployment and a
-PodDisruptionBudget per lane. Same image, ServiceAccount and security contexts
-as the API, as the migration Job's. No probe yet: the worker serves no health
-route, and a worker that stops on an error exits, so Kubernetes restarts it.
+The queue's workers (indexing.backend queue): a Deployment, a
+PodDisruptionBudget and, when asked for, a PodMonitor per lane. Same image,
+ServiceAccount and security contexts as the API, as the migration Job's. No
+probe yet: the worker serves no health route, and a worker that stops on an
+error exits, so Kubernetes restarts it.
 */}}
 {{- if eq (include "openrag-stack.queueBackend" .) "true" }}
 {{- $workers := .Values.indexing.workers }}
@@ -86,6 +87,11 @@ spec:
             - {{ $worker.concurrency | quote }}
             - --shutdown-grace
             - {{ $grace | quote }}
+            - --metrics-port
+            - {{ include "openrag-stack.workerMetricsPort" $ | quote }}
+          ports:
+            - containerPort: {{ include "openrag-stack.workerMetricsPort" $ }}
+              name: metrics
           resources:
             {{- toYaml $worker.resources | nindent 12 }}
           env:
@@ -147,5 +153,39 @@ spec:
   selector:
     matchLabels:
       {{- include "openrag-stack.componentSelectorLabels" (dict "component" $component "context" $) | nindent 6 }}
+{{- if eq (include "openrag-stack.workerPodMonitor" $) "true" }}
+{{- $monitor := $workers.metrics.podMonitor }}
+---
+# Each worker counts its own jobs, and no Service fronts them. Requires the
+# monitoring.coreos.com CRDs.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: {{ include "openrag-stack.fullname" $ }}-{{ $component }}
+  labels:
+    {{- include "openrag-stack.componentLabels" (dict "component" $component "context" $) | nindent 4 }}
+    {{- with $monitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  namespaceSelector:
+    matchNames:
+      - {{ $.Release.Namespace }}
+  selector:
+    matchLabels:
+      {{- include "openrag-stack.componentSelectorLabels" (dict "component" $component "context" $) | nindent 6 }}
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics
+      interval: {{ $monitor.interval }}
+      scrapeTimeout: {{ $monitor.scrapeTimeout }}
+      {{- if or $monitor.bearerTokenFromSecret $.Values.monitoring.bundled }}
+      authorization:
+        type: Bearer
+        credentials:
+          name: {{ include "openrag-stack.secretName" $ }}
+          key: METRICS_TOKEN
+      {{- end }}
+{{- end }}
 {{- end }}
 {{- end }}

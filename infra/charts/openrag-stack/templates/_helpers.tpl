@@ -561,6 +561,20 @@ indexing.workers and the worker's --lane.
 {{- end }}
 
 {{/*
+The port a queue worker serves its /metrics on, behind METRICS_TOKEN like the
+API's. The container port, the PodMonitor and the NetworkPolicy follow it.
+*/}}
+{{- define "openrag-stack.workerMetricsPort" -}}9464{{- end }}
+
+{{/*
+Whether the queue workers get a PodMonitor. monitoring.bundled turns it on, as
+it does Ray's: without Ray, the ingestion series exist on the workers only.
+*/}}
+{{- define "openrag-stack.workerPodMonitor" -}}
+{{- if and (eq (include "openrag-stack.queueBackend" .) "true") (or .Values.indexing.workers.metrics.podMonitor.enabled .Values.monitoring.bundled) -}}true{{- else -}}false{{- end -}}
+{{- end }}
+
+{{/*
 A setting as the API reads it, or its default when unset or blank: a literal
 openrag.extraEnv entry, else the env Secret's when the chart renders it, else
 env.config's.

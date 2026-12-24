@@ -29,6 +29,8 @@ worker-side inference) — the Compose `openrag-ray` job (`ray` in a Prometheus 
 from 2.2.x or earlier), or one of the chart's two Ray PodMonitors:
 `<namespace>/<fullname>-raycluster` with `ray.enabled=true`, or
 `<namespace>/<fullname>-openrag-ray` for the Ray embedded in the openrag pod otherwise.
+Without Ray, the queue workers export those series: the Compose `openrag-indexing-worker`
+job, or the chart's `<namespace>/<fullname>-indexing-worker-<lane>` PodMonitor.
 The `job` label says which.
 
 The datastore exporters (`<release>-postgresql-metrics`, `<release>-milvus*`) are

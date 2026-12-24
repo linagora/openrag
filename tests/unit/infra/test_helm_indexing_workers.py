@@ -54,6 +54,10 @@ def _cpu(**settings) -> dict:
     return {"indexing": {"workers": {"cpu": settings}}}
 
 
+def _worker_monitor(**settings) -> dict:
+    return {"indexing": {"workers": {"metrics": {"podMonitor": settings}}}}
+
+
 def _config(**settings) -> dict:
     return {"env": {"config": settings}}
 
@@ -141,9 +145,11 @@ def test_the_queue_renders_nothing_of_rays(tmp_path):
         assert "ray" not in str(pod["containers"][0].get("ports", []))
 
 
-def test_bundled_monitoring_scrapes_no_ray_with_the_queue(tmp_path):
+def test_bundled_monitoring_scrapes_the_workers_and_no_ray(tmp_path):
     documents = _render(tmp_path, QUEUE, {"monitoring": {"bundled": True}, "env": {"secrets": {"METRICS_TOKEN": "t"}}})
-    assert not any(kind == "PodMonitor" for kind, _ in documents)
+    assert [name for kind, name in documents if kind == "PodMonitor"] == [WORKER]
+    [endpoint] = documents["PodMonitor", WORKER]["spec"]["podMetricsEndpoints"]
+    assert endpoint["authorization"]["credentials"] == {"name": "openrag-env-secrets", "key": "METRICS_TOKEN"}
 
 
 def test_the_queue_settings_are_what_the_app_accepts(tmp_path, monkeypatch):
@@ -162,7 +168,8 @@ def test_the_queue_settings_are_what_the_app_accepts(tmp_path, monkeypatch):
     }
     for name, value in rendered.items():
         monkeypatch.setenv(name, value)
-    monkeypatch.setattr(indexing_backend, "QUEUE_DISPATCHER_AVAILABLE", True)
+    # raising=False: the flag goes away once the app accepts the queue (#1602).
+    monkeypatch.setattr(indexing_backend, "QUEUE_DISPATCHER_AVAILABLE", True, raising=False)
 
     settings = load_config()
     indexing_backend.check_indexing_backend(settings)
@@ -182,6 +189,41 @@ def test_the_worker_command_is_one_the_worker_parses(tmp_path):
     assert args[:6] == ["uv", "run", "--no-dev", "--no-sync", "-m", "di.indexing_worker"]
     parsed = parse_args(args[6:])
     assert (parsed.lane, parsed.concurrency, parsed.shutdown_grace) == (["cpu"], 6, 25.0)
+
+
+def test_the_pod_monitor_scrapes_the_port_the_worker_serves(tmp_path):
+    from di.indexing_worker import parse_args
+
+    assert ("PodMonitor", WORKER) not in _render(tmp_path, QUEUE)
+
+    monitor = _worker_monitor(enabled=True, labels={"release": "prometheus"}, bearerTokenFromSecret=True)
+    peers = [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "monitoring"}}}]
+    documents = _render(tmp_path, QUEUE, monitor, {"networkPolicy": {"metricsFrom": peers}})
+    container = _pod(documents, WORKER)["containers"][0]
+    pod_labels = documents["Deployment", WORKER]["spec"]["template"]["metadata"]["labels"]
+    served = parse_args(container["args"][6:]).metrics_port
+
+    rendered = documents["PodMonitor", WORKER]
+    assert rendered["metadata"]["labels"]["release"] == "prometheus"
+    assert rendered["spec"]["selector"]["matchLabels"] == pod_labels
+    [endpoint] = rendered["spec"]["podMetricsEndpoints"]
+    assert container["ports"] == [{"name": endpoint["port"], "containerPort": served}]
+    assert endpoint["path"] == "/metrics"
+    assert endpoint["authorization"]["credentials"]["key"] == "METRICS_TOKEN"
+
+    policy = documents["NetworkPolicy", f"{WORKER}-metrics"]["spec"]
+    assert policy["podSelector"]["matchLabels"] == pod_labels
+    assert policy["ingress"] == [{"from": peers, "ports": [{"port": served, "protocol": "TCP"}]}]
+
+
+def test_the_notes_warn_about_a_pod_monitor_without_labels(tmp_path):
+    warning = "indexing.workers.metrics.podMonitor.labels is empty"
+    assert warning in _notes(tmp_path, QUEUE, _worker_monitor(enabled=True))
+    assert warning not in _notes(tmp_path, QUEUE, _worker_monitor(enabled=True, labels={"release": "prometheus"}))
+
+
+def test_a_worker_monitor_without_the_queue_is_refused(tmp_path):
+    assert "requires indexing.backend queue" in _refused(tmp_path, _worker_monitor(enabled=True))
 
 
 @pytest.mark.parametrize("grace", [0, 25, 120])

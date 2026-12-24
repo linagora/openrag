@@ -338,6 +338,10 @@ sets `AUDIOLOADER=OpenAIAudioLoader`.
 - **Stopping.** A stopped worker gives its running jobs
   `indexing.workers.shutdownGraceSeconds` to finish and puts the rest back in the
   queue, so a pod can take up to about five and a half minutes to go.
+- **Metrics.** The ingestion metrics are on each worker's own `/metrics`, port 9464,
+  behind `METRICS_TOKEN`. Set `indexing.workers.metrics.podMonitor.enabled` (and
+  `bearerTokenFromSecret`) to have the Prometheus Operator scrape them;
+  `monitoring.bundled` does it for you. Without it the ingestion alerts cannot fire.
 
 `openrag.extraEnv`, `openrag.extraVolumes` and `openrag.extraVolumeMounts` apply to
 the API only: repeat what the workers need, such as a CA bundle, under
@@ -760,7 +764,8 @@ On a cluster with no monitoring of its own, `monitoring.bundled: true` installs
 kube-prometheus-stack in the release: Prometheus Operator, Prometheus,
 Alertmanager, Grafana, node-exporter and kube-state-metrics. It also turns on the
 dashboard ConfigMaps, OpenRAG's alert rules, the API `ServiceMonitor` and, unless the API
-attaches to an external Ray cluster, the Ray `PodMonitor`:
+attaches to an external Ray cluster, the Ray `PodMonitor` (with `indexing.backend: queue`,
+the queue workers' instead):
 
 ```yaml
 monitoring:
@@ -1067,6 +1072,19 @@ stored under the same `openrag_*` names the API's `/metrics` uses, and the alert
 rules match them. Ray's own `ray_*` metrics keep their names. Milvus already exports from all five components (proxy,
 mixcoord, datanode, querynode, streamingnode); only its `ServiceMonitor` is new.
 None of the three endpoints authenticates, so none is routed through the Ingress.
+
+With `indexing.backend: queue` there is no Ray to scrape. Replace the `ray` block with
+the workers' `PodMonitor`, which `networkPolicy.metricsFrom` covers as well:
+
+```yaml
+indexing:
+  workers:
+    metrics:
+      podMonitor:
+        enabled: true
+        labels: { release: <Prometheus release name> }
+        bearerTokenFromSecret: true                  # sends env.secrets.METRICS_TOKEN
+```
 
 The Postgres exporter signs in as the `postgres` superuser, with the password in
 the sub-chart's Secret. Unless `postgresql.auth.postgresPassword` or
