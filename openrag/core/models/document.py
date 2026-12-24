@@ -10,18 +10,22 @@ import tempfile
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field
+from core.utils.object_keys import storable_suffix
+from pydantic import BaseModel, Field, PrivateAttr
 
 
 class DocumentType(str, Enum):
     PDF = "pdf"
     TEXT = "text"
     CSV = "csv"
+    XLS = "xls"
+    XLSX = "xlsx"
     HTML = "html"
     MARKDOWN = "markdown"
     IMAGE = "image"
@@ -29,6 +33,8 @@ class DocumentType(str, Enum):
     VIDEO = "video"
     DOCX = "docx"
     PPTX = "pptx"
+    ODT = "odt"
+    ODP = "odp"
     DOC = "doc"
     EML = "eml"
 
@@ -38,6 +44,11 @@ _EXTENSION_TYPES: dict[str, DocumentType] = {
     "pdf": DocumentType.PDF,
     "txt": DocumentType.TEXT,
     "csv": DocumentType.CSV,
+    "xls": DocumentType.XLS,
+    "xlsx": DocumentType.XLSX,
+    # Macro-enabled OOXML workbooks use the same safe, read-only tabular
+    # parser.  The parser never retains or executes VBA.
+    "xlsm": DocumentType.XLSX,
     "md": DocumentType.MARKDOWN,
     "html": DocumentType.HTML,
     "htm": DocumentType.HTML,
@@ -58,6 +69,8 @@ _EXTENSION_TYPES: dict[str, DocumentType] = {
     "flv": DocumentType.VIDEO,
     "docx": DocumentType.DOCX,
     "pptx": DocumentType.PPTX,
+    "odt": DocumentType.ODT,
+    "odp": DocumentType.ODP,
     "doc": DocumentType.DOC,
     "eml": DocumentType.EML,
 }
@@ -88,29 +101,40 @@ class ImageBlock(BaseModel):
       EML image attachments), ``metadata["markdown_ref"]`` is omitted;
       the caption stage produces a free-standing captioned ``TextBlock``
       instead.
+    - An image left uncaptioned (captioning off, or failed on it) has its
+      ref taken out of the text before chunking and extractText
+      (``drop_uncaptioned_image_refs``), its ``metadata["alt"]`` kept. A
+      remote image keeps its link.
 
     Bytes vs. URL:
     - Locally-extracted images set ``image_bytes`` (raw PNG / JPEG bytes)
       and leave ``source_url`` as ``None``.
     - Remote images parsed from a markdown ``![](http://…)`` ref leave
-      ``image_bytes`` empty and set ``source_url`` to the URL. A
-      downstream fetch stage may populate ``image_bytes`` later — but see
-      the lifetime note below: such a stage has to run *before* the caption
-      decision.
+      ``image_bytes`` empty and set ``source_url`` to the URL. Nothing
+      fetches it: the caption stage skips an image without bytes, so it
+      stays uncaptioned and its ref stays in the text.
     - The :attr:`image_url` property is the unified VLM-friendly form:
       a ``data:`` URI built from the bytes when present, otherwise the
       ``source_url`` as-is.
 
-    Lifetime of ``image_bytes`` during indexing:
-    - ``IndexingPipeline`` clears it (``_release_image_bytes``) as soon as the
+    Deferred encoding:
+    - A parser that holds a decoded PIL image may set ``pil_image`` and leave
+      ``image_bytes`` empty. PNG-encoding a large figure costs up to a quarter
+      of a second of CPU, and the caption stage is the only reader of the
+      bytes, so it encodes ``pil_image`` into ``image_bytes`` only when it
+      captions the document.
+
+    Lifetime of ``image_bytes`` and ``pil_image`` during indexing:
+    - ``IndexingPipeline`` clears both (``_release_image_bytes``) as soon as the
       caption decision resolves — whether captioning ran, was skipped or
       failed — because the payloads outlast the file itself and survived embed
-      and store. A stage added after that point reads ``b""``, not the image.
-      Everything else on this block survives: ``caption``, ``page_number``,
-      ``mime_type``, ``source_url`` and ``metadata``.
+      and store. A stage added after that point reads ``b""`` and ``None``, not
+      the image. Everything else on this block survives: ``caption``,
+      ``page_number``, ``mime_type``, ``source_url`` and ``metadata``.
     """
 
     image_bytes: bytes = Field(default=b"", exclude=True, repr=False)
+    pil_image: Any = Field(default=None, exclude=True, repr=False)
     source_url: str | None = None
     page_number: int | None = None
     caption: str | None = None
@@ -134,6 +158,31 @@ class ImageBlock(BaseModel):
         return self.source_url or ""
 
 
+@dataclass(frozen=True, slots=True)
+class PooledFile:
+    """A file handed to a parser pool (Marker, Docling, Whisper), which may run on another node.
+
+    ``key`` is the upload's key in the store when ``path`` holds the upload's
+    bytes: the pool reads the object on its own node
+    (``services.workers.parsers.pooled_input.local_path``), into a file that
+    ends with ``suffix`` when the parser needs another than the key's own (a
+    ``legacy/…_scan.PDF`` parsed as ``.pdf``). Without a key, ``path`` is read
+    where it is: a document derived from the upload (a converted ``.doc``, an
+    attachment) has no object. ``os.fspath`` gives the path, for callers that
+    only name the file.
+    """
+
+    path: str
+    key: str | None = None
+    suffix: str | None = None
+
+    def __fspath__(self) -> str:
+        return self.path
+
+    def __str__(self) -> str:
+        return self.key or self.path
+
+
 class Document(BaseModel):
     """A document before or during indexing."""
 
@@ -143,10 +192,21 @@ class Document(BaseModel):
     text: str | None = None
     raw_bytes: bytes | None = Field(None, exclude=True)
     source_path: str | None = Field(None, exclude=True)
+    # The upload's key in the store, when ``source_path`` is its local copy.
+    object_key: str | None = Field(None, exclude=True)
+    # The files ``as_temporary_file`` wrote the upload's bytes to, under the
+    # suffix a parser needs, while they exist: still the object, for a pool.
+    _upload_copies: set[str] = PrivateAttr(default_factory=set)
     partition: str = "default"
     tags: list[str] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    # A hint for parsers: whether anything will read this document's images.
+    # The pipeline sets it to False when they won't be captioned, so a parser
+    # that pays to extract images (Marker, #1533) can skip them; their refs then
+    # never reach the text, where an uncaptioned ref is dropped anyway. A parser
+    # may ignore it. True, today's behavior, unless a caller knows better.
+    extract_images: bool = Field(True, exclude=True)
 
     @staticmethod
     def type_extension(filename: str, mimetype: str | None = None) -> str:
@@ -210,6 +270,25 @@ class Document(BaseModel):
         }
         return LCDocument(page_content=self.text or "", metadata=metadata)
 
+    def pooled_file(self, path: str | os.PathLike[str]) -> PooledFile:
+        """``path``, as a parser pool on another node reads it.
+
+        Carries :attr:`object_key` when ``path`` holds the upload's bytes: it
+        is :attr:`source_path`, the upload's local copy, or the file
+        :meth:`as_temporary_file` wrote them to under the suffix the parser
+        needs, which goes along so the pool's own copy takes it too. Any other
+        file, one converted from the upload among them, is not the object.
+        """
+        path = os.fspath(path)
+        if self.object_key is None or self.source_path is None:
+            return PooledFile(path)
+        if path == self.source_path:
+            return PooledFile(path, self.object_key)
+        suffix = Path(path).suffix
+        if path in self._upload_copies and storable_suffix(suffix) == suffix:
+            return PooledFile(path, self.object_key, suffix)
+        return PooledFile(path)
+
     @asynccontextmanager
     async def as_temporary_file(self, *, suffix: str | None = None) -> AsyncIterator[Path]:
         """Yield a filesystem path for this document's content.
@@ -219,18 +298,11 @@ class Document(BaseModel):
         helper instead of rolling their own ``NamedTemporaryFile`` dance.
 
         When :attr:`source_path` is set, that path is yielded **as-is** and
-        nothing is written or deleted: the document already has a file, and a
-        ``NamedTemporaryFile`` written here would be visible only to the node
-        that wrote it — which is what stops ``MarkerPool``/``DoclingPool``/
-        ``WhisperPool`` handing a path to a worker actor on another node
-        (#911).
-
-        Whether the yielded path is reachable from another node is the
-        *caller's* property, not this method's: the upload routes save under
-        ``config.paths.data_dir`` (Helm ``persistence.accessMode:
-        ReadWriteMany``, Compose's ``${DATA_VOLUME}:/app/data`` bind mount) and
-        are placeable; ``index_url``'s download is in the node's own temp dir
-        and is not.
+        nothing is written or deleted: the document already has a file. A pool
+        on another node (``MarkerPool``/``DoclingPool``/``WhisperPool``) can't
+        read that path, nor a ``NamedTemporaryFile`` written here: hand it
+        :meth:`pooled_file`, which carries the upload's key when the path is
+        its local copy.
 
         Otherwise ``raw_bytes`` is materialized to a temporary file, which *is*
         removed on context exit even if the body raises. That is the path for
@@ -277,9 +349,13 @@ class Document(BaseModel):
             return tf.name
 
         path = await asyncio.to_thread(_write_temp)
+        if self.object_key is not None and self.source_path is not None:
+            # The upload's own bytes, under another suffix: ``pooled_file``.
+            self._upload_copies.add(path)
         try:
             yield Path(path)
         finally:
+            self._upload_copies.discard(path)
             await asyncio.to_thread(_safe_unlink, path)
 
 
@@ -303,6 +379,10 @@ _DEFAULT_TEMPFILE_SUFFIX: dict[DocumentType, str] = {
     DocumentType.PDF: ".pdf",
     DocumentType.DOCX: ".docx",
     DocumentType.PPTX: ".pptx",
+    DocumentType.XLS: ".xls",
+    DocumentType.XLSX: ".xlsx",
+    DocumentType.ODT: ".odt",
+    DocumentType.ODP: ".odp",
     DocumentType.DOC: ".doc",
     DocumentType.AUDIO: ".wav",
     DocumentType.VIDEO: ".mp4",
@@ -322,3 +402,7 @@ class ProcessedDocument(BaseModel):
     images: list[ImageBlock] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
     page_count: int = 0
+    #: Enrichment stages the parser already degraded, with the reason, such as
+    #: ``{"caption": "..."}`` for images it dropped uncaptioned. ``parse_stage``
+    #: records them on the row like the stage's own degradation.
+    degraded_stages: dict[str, str] = Field(default_factory=dict)

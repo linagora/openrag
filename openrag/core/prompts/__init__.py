@@ -6,6 +6,8 @@ from .chat_prompt_builder import (
     EMPTY_CONTEXT_MESSAGE,
     SOURCE_SEPARATOR,
     WebSourceLike,
+    describe_source,
+    documents_context,
     format_context,
     format_web_context,
     message_tokens,
@@ -28,12 +30,6 @@ from .map_reduce_builder import (
     USER_PROMPT_TEMPLATE,
     build_map_messages,
 )
-from .query_rewriter import (
-    MULTI_QUERY_SEPARATOR,
-    build_hyde_prompt,
-    build_multi_query_prompt,
-    split_multi_query_response,
-)
 from .template_loader import load_template, load_template_by_key
 from .vlm_prompt_builder import (
     build_caption_messages,
@@ -45,6 +41,8 @@ __all__ = [
     "load_template",
     "load_template_by_key",
     # chat
+    "describe_source",
+    "documents_context",
     "format_context",
     "format_web_context",
     "message_tokens",
@@ -62,11 +60,6 @@ __all__ = [
     "wrap_chunk_with_context",
     # calendar anchors
     "calendar_anchors",
-    # query rewriter
-    "MULTI_QUERY_SEPARATOR",
-    "build_hyde_prompt",
-    "build_multi_query_prompt",
-    "split_multi_query_response",
     # map-reduce
     "build_map_messages",
     "SYSTEM_PROMPT_MAP",

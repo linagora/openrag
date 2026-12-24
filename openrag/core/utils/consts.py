@@ -5,6 +5,16 @@ LEGACY_PARTITION_PREFIX = "ragondin-"
 # one partition and the in-memory partition cache is never empty.
 DEFAULT_PARTITION_NAME = "default"
 
+# Names no partition may take, because they already mean something when
+# partitions are selected (``openrag-all``, ``?partitions=all``). Matched
+# case-insensitively.
+RESERVED_PARTITION_NAMES = frozenset({"all"})
+
+
+def is_reserved_partition_name(name: str) -> bool:
+    return name.strip().lower() in RESERVED_PARTITION_NAMES
+
+
 # The admin account seeded at startup: undeletable, cannot lose admin rights,
 # and the owner the default partition is seeded with.
 DEFAULT_ADMIN_USER_ID = 1
@@ -28,10 +38,21 @@ def strip_internal_metadata(row: dict) -> dict:
     return {key: value for key, value in row.items() if not is_internal_metadata_key(key)}
 
 
+# Where the upload store keeps a file: the server's to act on, never shown to a
+# client, which gets the file through ``/static`` (a source's ``file_url``).
+STORE_METADATA_KEYS: frozenset[str] = frozenset({"object_key"})
+
+
+def without_store_keys(metadata: dict) -> dict:
+    """``metadata`` as a client sees it: without :data:`STORE_METADATA_KEYS`."""
+    return {key: value for key, value in metadata.items() if key not in STORE_METADATA_KEYS}
+
+
 # Catalog/store-managed fields a caller must never be able to spoof through the
-# free-form metadata dict on a write path. ``source`` is the load-bearing one:
-# it is the filesystem path served by ``GET /static/{extract_id}``, so letting a
-# caller set it turns a metadata write into a cross-tenant file read (#713).
+# free-form metadata dict on a write path. ``object_key`` and ``source`` are the
+# load-bearing ones: they name the upload ``GET /static/{extract_id}`` serves and
+# the cleaner deletes, so letting a caller set either turns a metadata write
+# into a cross-tenant file read (#713) or delete.
 #
 # ``content_sha256`` is the server-computed dedup hash: a caller-set value would
 # corrupt dedup (spoofed ``DOCUMENT_CONTENT_EXISTS``), so it is protected here and
@@ -39,8 +60,9 @@ def strip_internal_metadata(row: dict) -> dict:
 # ``indexed_at`` controls reconciliation's grace period and repair eligibility,
 # so only storage paths may assign it.
 #
-# ``partition`` is intentionally NOT here — the MCP update tool uses it as an
-# authorized move control and re-checks editor access on the destination.
+# ``partition`` is not here: a metadata update naming any partition but the
+# file's own is refused (``IndexingService.update_metadata``), and the copy
+# path sets it from the server side.
 #
 # Lives in core/ (not in one orchestrator) so every transport shares one guard:
 # the upload path, the MCP tools, and the REST PATCH path previously each
@@ -49,6 +71,7 @@ PROTECTED_METADATA_KEYS: frozenset[str] = frozenset(
     {
         "file_id",
         "source",
+        "object_key",
         "created_by",
         "file_size",
         "file_count",
@@ -87,8 +110,38 @@ def strip_protected_metadata(metadata: dict | None) -> tuple[dict, list[str]]:
 # ``_build_metadata`` — enforced by
 # ``test_build_metadata_only_adds_keys_in_upload_metadata_server_keys``.
 UPLOAD_METADATA_SERVER_KEYS: frozenset[str] = frozenset(
-    {"source", "filename", "original_filename", "file_size", "file_id", "content_sha256"}
+    {"source", "object_key", "filename", "original_filename", "file_size", "file_id", "content_sha256"}
 )
+
+
+# Stored keys a replace does not carry over to the new version. They describe
+# the previous bytes: the server's upload keys, ``mimetype`` (which picks the
+# parser), ``language`` (which skips the new text's detection, so a French
+# file replaced by an English one would get French contexts and topic tags)
+# and ``source_url`` (where the MCP ``index_url`` tool fetched them). Or they
+# come from a catalog column (``partition``). The new version sets them again,
+# or goes without.
+NOT_KEPT_ON_REPLACE_KEYS: frozenset[str] = UPLOAD_METADATA_SERVER_KEYS | {
+    "mimetype",
+    "language",
+    "source_url",
+    "partition",
+}
+
+
+def metadata_kept_on_replace(stored: dict | None) -> dict:
+    """What a replace keeps of the previous version's stored metadata.
+
+    The keys a caller gave the file (``created_at``, ``title``,
+    ``relationship_id``, any custom key), as stored: without internal and
+    protected keys, nor those in :data:`NOT_KEPT_ON_REPLACE_KEYS`.
+    """
+    kept = {
+        key: value
+        for key, value in strip_internal_metadata(stored or {}).items()
+        if key not in NOT_KEPT_ON_REPLACE_KEYS
+    }
+    return strip_protected_metadata(kept)[0]
 
 
 # Retrieval scores are *request-scoped*: they say how one query ranked a chunk,
@@ -115,3 +168,15 @@ RETRIEVAL_SCORE_KEYS: tuple[str, ...] = ("vector_score", "rerank_score", "combin
 # reranker calls. Same ceiling as a retrieval preset's ``top_k``, the candidate
 # count an admin can already give the chat pipeline.
 MAX_RERANK_CANDIDATES = 1000
+
+
+# XLSX display formats worth stating in chunk text. Dates are readable in the
+# cells and plain or scientific number formats only restate the raw value, so
+# those groups stay in metadata (number_format_groups) only.
+XLSX_TEXT_NUMBER_FORMAT_KINDS = frozenset({"percentage", "currency"})
+
+# XLSX blocks chunked as prose; every other XLSX block is a worksheet table
+# whose rows chunk_table splits under a repeated header. Loose cells, charts
+# and text boxes carry no table row metadata.
+WORKBOOK_TABULAR_FORMATS = frozenset({"xls", "xlsx"})
+XLSX_TEXT_CONTENT_KINDS = frozenset({"cells", "chart", "text_box"})

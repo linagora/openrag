@@ -26,7 +26,7 @@ import difflib
 import ipaddress
 import mimetypes
 import socket
-import tempfile
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urljoin, urlparse
@@ -37,15 +37,24 @@ from core.indexing.validators import (
     validate_content_matches_extension,
     validate_ooxml_package,
 )
+from core.models.catalog import QueueTaskDetails
 from core.models.document import Document
-from core.utils.consts import is_internal_metadata_key, strip_protected_metadata
-from core.utils.exceptions import ConflictError, ValidationError
+from core.utils import object_keys
+from core.utils.consts import (
+    STORE_METADATA_KEYS,
+    is_internal_metadata_key,
+    is_reserved_partition_name,
+    strip_protected_metadata,
+    without_store_keys,
+)
+from core.utils.exceptions import ConflictError, ValidationError, indexing_worker_may_be_running
 from core.utils.logging import get_logger
 from core.utils.partition_limits import max_partitions_for_user
 from core.utils.url_safety import is_blocked_address, is_safe_url
 from core.vector_stores.vector_field import is_vector_field_key
 
 if TYPE_CHECKING:
+    from core.ports.object_store import ObjectInfo, ObjectStore
     from core.vector_stores import VectorStore
     from services.orchestrators.conversion_service import ConversionService
     from services.orchestrators.indexing_service import IndexingService
@@ -88,9 +97,11 @@ class MCPService:
         conversion_service: ConversionService,
         vector_store: VectorStore,
         collection: str,
+        upload_store: ObjectStore,
+        save_uploaded_files: bool = True,
         default_top_k: int = 5,
         max_top_k: int = 50,
-        similarity_threshold: float = 0.8,
+        similarity_threshold: float = 0.2,
         download_timeout: float = 30.0,
         max_download_bytes: int = 100 * 1024 * 1024,
     ) -> None:
@@ -101,6 +112,10 @@ class MCPService:
         self._conversion = conversion_service
         self._vector_store = vector_store
         self._collection = collection
+        # Where ``index_url`` stores its download, like an upload, and whether
+        # it is kept once indexed (``SAVE_UPLOADED_FILES``).
+        self._upload_store = upload_store
+        self._save_uploaded_files = save_uploaded_files
         self.default_top_k = default_top_k
         self.max_top_k = max_top_k
         self.similarity_threshold = similarity_threshold
@@ -154,6 +169,11 @@ class MCPService:
         user_id: int | None,
     ) -> None:
         """Require editor (or owner) role on *partition*."""
+        # The store reads a reserved name as "every partition", so no one, the
+        # admin wildcard included, may change one (deleting file X in it would
+        # delete X in every partition).
+        if is_reserved_partition_name(partition):
+            raise PermissionError(f"Partition name '{partition}' is reserved")
         self._enforce_partition_access(partition, allowed_partitions)
         if allowed_partitions == ["all"]:
             return  # admin wildcard
@@ -269,7 +289,7 @@ class MCPService:
     ) -> dict[str, Any]:
         self._enforce_partition_access(partition, allowed_partitions)
         files = await self._partitions.list_files(partition, limit=limit)
-        return {"partition": partition, "count": len(files), "files": files}
+        return {"partition": partition, "count": len(files), "files": [without_store_keys(f) for f in files]}
 
     async def get_file_info(
         self,
@@ -290,6 +310,9 @@ class MCPService:
             {"partition": partition, "file_id": file_id},
             output_fields=["*"],
         )
+        # The committed version only: an older one's chunks can outlive a replacement until cleanup runs,
+        # and would be counted here and could supply the metadata.
+        rows = await self._partitions.drop_stale_chunk_rows(rows, partition=partition, file_id=file_id)
         metadata = _public_chunk_metadata(rows[0], exclude=("_id", "text")) if rows else {}
         return {
             "partition": partition,
@@ -322,6 +345,7 @@ class MCPService:
             {"partition": partition, "file_id": file_id},
             output_fields=["*"],
         )
+        rows = await self._partitions.drop_stale_chunk_rows(rows, partition=partition, file_id=file_id)
         # Milvus _id is INT64; guard against missing/non-int values so a
         # malformed row can't raise a TypeError mid-sort.
         rows.sort(key=lambda r: r["_id"] if isinstance(r.get("_id"), int) else 0)
@@ -387,7 +411,7 @@ class MCPService:
                 scored.append((best, f))
 
         scored.sort(key=lambda x: x[0], reverse=True)
-        results = [{"score": round(ratio, 4), **f} for ratio, f in scored[:limit]]
+        results = [{"score": round(ratio, 4), **without_store_keys(f)} for ratio, f in scored[:limit]]
         return {"query": query, "count": len(results), "files": results}
 
     # ------------------------------------------------------------------
@@ -401,13 +425,13 @@ class MCPService:
         user_id: int | None,
         is_admin: bool,
     ) -> dict[str, Any]:
-        details = await self._jobs.get_task_details(task_id)
+        details = await self._jobs.get_task_details(task_id, require_owner_identity=not is_admin)
         if details is None:
             raise KeyError(f"Task '{task_id}' not found")
         if not is_admin and user_id is not None and details.get("user_id") != user_id:
             raise PermissionError("You do not have permission to access this task")
 
-        state = await self._indexing.get_task_state(task_id)
+        state = details.state if isinstance(details, QueueTaskDetails) else await self._indexing.get_task_state(task_id)
         result: dict[str, Any] = {"task_id": task_id, "task_state": state, "details": details}
         if state == "FAILED":
             if is_admin:
@@ -445,15 +469,15 @@ class MCPService:
         if allowed_partitions is None:
             raise PermissionError("Authentication context is missing")
         chunk = await self._conversion.get_chunk(chunk_id)
-        if chunk is None:
+        # A chunk in a partition the caller cannot read is reported as missing.
+        if chunk is None or (
+            allowed_partitions != ["all"] and chunk["metadata"].get("partition") not in allowed_partitions
+        ):
             raise KeyError(f"Chunk '{chunk_id}' not found")
-        chunk_partition = chunk["metadata"].get("partition")
-        if allowed_partitions != ["all"] and chunk_partition not in allowed_partitions:
-            raise PermissionError(f"Access denied for partition: {chunk_partition}")
         return {
             "chunk_id": chunk_id,
             "page_content": chunk["page_content"],
-            "metadata": chunk["metadata"],
+            "metadata": without_store_keys(chunk["metadata"]),
         }
 
     # ------------------------------------------------------------------
@@ -490,12 +514,9 @@ class MCPService:
     ) -> dict[str, Any]:
         self._validate_file_id(file_id)
         await self._enforce_editor_access(partition, allowed_partitions, user_id)
-        # ``partition`` in the payload is an authorized move control (not a
-        # protected key) — require editor on the destination too.
-        if metadata and "partition" in metadata:
-            await self._enforce_editor_access(metadata["partition"], allowed_partitions, user_id)
         if not await self._partitions.file_exists(file_id, partition):
             raise FileNotFoundError(f"File '{file_id}' not found in partition '{partition}'")
+        # A ``partition`` other than the file's own is refused there.
         await self._indexing.update_metadata(
             file_id,
             _strip_protected_metadata(metadata),
@@ -560,6 +581,9 @@ class MCPService:
         # auto-create), so a blocked URL or bad id never leaves an empty
         # partition behind.
         self._validate_file_id(file_id)
+        # An id too long for a key is refused here too, before the partition
+        # is made; the key itself is built once the suffix is known.
+        object_keys.original_key(partition, file_id, object_keys.new_upload_id())
         # SSRF guard: reject non-http(s) and any host resolving to a
         # loopback/private/link-local/reserved range (cloud metadata, internal
         # services). Redirect hops are re-validated inside _safe_download.
@@ -584,20 +608,27 @@ class MCPService:
         if guessed_mime and "mimetype" not in metadata:
             metadata["mimetype"] = guessed_mime
 
-        # Downloaded under the suffix it is parsed as, like an upload, so the
-        # path-based parsers read this file rather than a second copy.
-        suffix = Document.type_suffix(filename, metadata.get("mimetype"))
-        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-            tmp_path = Path(tmp.name)
+        # Stored like an upload, under the key an upload of this file would
+        # get, so every node reads it through the store, and under the suffix
+        # it is parsed as, so the path-based parsers read the stored file
+        # rather than a second copy. Built before the download: an id too
+        # long for a key is refused before anything is fetched. Once a task is
+        # queued it is kept or deleted with the task, by the
+        # SAVE_UPLOADED_FILES rule an upload follows.
+        suffix = object_keys.storable_suffix(Document.type_suffix(filename, metadata.get("mimetype")))
+        upload_id = object_keys.new_upload_id()
+        original = object_keys.original_key(partition, file_id, upload_id, suffix)
+        key = original if self._save_uploaded_files else object_keys.upload_key(upload_id, suffix)
         download_complete = False
         try:
-            await self._safe_download(url, tmp_path)
+            stored = await self._safe_download(url, key)
             download_complete = True
         except Exception as exc:
             raise RuntimeError(f"Failed to download '{url}': {exc}") from exc
         finally:
             if not download_complete:
-                tmp_path.unlink(missing_ok=True)
+                # A stream that raised left nothing; a failed commit may have.
+                await self._upload_store.discard(key)
 
         # The extension from the URL path, or the mimetype standing in for an
         # unknown one, selects the parser — the same trust the upload routes
@@ -606,21 +637,23 @@ class MCPService:
         content_verified = False
         try:
             extension = Document.type_extension(filename, metadata.get("mimetype"))
-            with tmp_path.open("rb") as downloaded:
-                validate_content_matches_extension(extension, downloaded.read(CONTENT_SNIFF_BYTES))
-                await asyncio.to_thread(validate_ooxml_package, extension, downloaded)
+            async with self._upload_store.local_copy(key) as downloaded:
+                await asyncio.to_thread(_check_downloaded_content, extension, downloaded)
             content_verified = True
         finally:
             # `finally`, not `except Exception`, and for the same reason as the
             # download above: the package check awaits, so a cancelled request
             # raises CancelledError here — a BaseException — and the download
-            # would otherwise be left on disk.
+            # would otherwise be left in the store.
             if not content_verified:
-                tmp_path.unlink(missing_ok=True)
+                await self._upload_store.discard(key)
 
         try:
             task_id = await self._indexing.add_file(
-                file_path=str(tmp_path),
+                file_path=self._upload_store.source_for(key),
+                object_key=key,
+                file_size=stored.size,
+                content_sha256=stored.sha256,
                 file_id=file_id,
                 partition=partition,
                 metadata=metadata,
@@ -629,7 +662,7 @@ class MCPService:
                 user={"id": user_id, "is_admin": is_admin} if user_id is not None else None,
             )
         except ConflictError as exc:
-            tmp_path.unlink(missing_ok=True)
+            await self._upload_store.discard(key)
             busy_task_id = exc.extra.get("existing_task_id") if exc.code == "DOCUMENT_INDEXING_IN_PROGRESS" else None
             if not busy_task_id:
                 raise
@@ -641,8 +674,11 @@ class MCPService:
                 code=exc.code,
                 **exc.extra,
             ) from exc
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
+        except BaseException as exc:
+            # As for an upload: a worker that may still be running has not
+            # necessarily read the file yet, and it deletes its own input.
+            if not indexing_worker_may_be_running(exc):
+                await self._upload_store.discard(key)
             raise
         return {
             "partition": partition,
@@ -674,14 +710,15 @@ class MCPService:
             if is_blocked_address(addr):
                 raise ValueError(f"host {host!r} resolves to a disallowed address: {addr}")
 
-    async def _safe_download(self, url: str, dest: Path) -> None:
-        """Stream *url* to *dest* with SSRF, redirect, size and time guards.
+    async def _safe_download(self, url: str, key: str) -> ObjectInfo:
+        """Stream *url* into the upload store under *key* with SSRF, redirect, size and time guards.
 
         Redirects are followed manually (``follow_redirects=False``) so every
         hop is re-validated by :func:`is_safe_url` — a public host can otherwise
         redirect to a private address after the initial check. The body is
         streamed with a hard byte ceiling so a hostile endpoint cannot exhaust
-        disk, and the whole fetch is bounded by ``download_timeout``.
+        the store, and the whole fetch is bounded by ``download_timeout``. A
+        download that fails or passes the ceiling leaves nothing under *key*.
         """
         current_url = url
         async with httpx.AsyncClient(timeout=self.download_timeout, follow_redirects=False) as client:
@@ -698,23 +735,38 @@ class MCPService:
                         current_url = urljoin(current_url, location)
                         continue
                     response.raise_for_status()
-                    written = 0
-                    with dest.open("wb") as fh:
-                        async for chunk in response.aiter_bytes():
-                            written += len(chunk)
-                            if written > self.max_download_bytes:
-                                raise ValueError(f"download exceeds {self.max_download_bytes} bytes")
-                            fh.write(chunk)
-                    return
+                    return await self._upload_store.put_stream(key, self._bounded_body(response))
         raise ValueError("too many redirects")
+
+    async def _bounded_body(self, response: httpx.Response) -> AsyncIterator[bytes]:
+        """The response body, raising once it passes ``max_download_bytes``."""
+        written = 0
+        async for chunk in response.aiter_bytes():
+            written += len(chunk)
+            if written > self.max_download_bytes:
+                raise ValueError(f"download exceeds {self.max_download_bytes} bytes")
+            yield chunk
 
 
 __all__ = ["MCPService"]
+
+
+def _check_downloaded_content(extension: str, path: Path) -> None:
+    """Check the downloaded bytes match *extension* (blocking; run in a thread).
+
+    The sniff and the package check share one handle, as for an upload.
+    """
+    with path.open("rb") as downloaded:
+        validate_content_matches_extension(extension, downloaded.read(CONTENT_SNIFF_BYTES))
+        validate_ooxml_package(extension, downloaded)
 
 
 def _public_chunk_metadata(row: dict[str, Any], *, exclude: tuple[str, ...]) -> dict[str, Any]:
     return {
         key: value
         for key, value in row.items()
-        if key not in exclude and not is_vector_field_key(key) and not is_internal_metadata_key(key)
+        if key not in exclude
+        and key not in STORE_METADATA_KEYS
+        and not is_vector_field_key(key)
+        and not is_internal_metadata_key(key)
     }

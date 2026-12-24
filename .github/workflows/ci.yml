@@ -7,13 +7,18 @@
 # skipped job reports success to the required checks, while a workflow that
 # never starts leaves them pending and blocks the merge. For the same reason
 # every dependent job runs unless `changes` explicitly reported "false", so a
-# failed `changes` job runs everything instead of skipping it.
+# failed `changes` job runs everything instead of skipping it. Only pull
+# requests are filtered: pushes and merge queue runs do every job.
 name: CI
 
 on:
   push:
     branches: [main, develop]
   pull_request:
+  # A pull request in the merge queue, tested on top of develop and those ahead
+  # of it. Without this the required checks never report there and the queue
+  # drops it. It runs every job, as a push does.
+  merge_group:
 
 permissions:
   contents: read
@@ -34,18 +39,23 @@ jobs:
       backend: ${{ steps.areas.outputs.backend }}
       unit: ${{ steps.areas.outputs.unit }}
       ui: ${{ steps.areas.outputs.ui }}
+      site: ${{ steps.areas.outputs.site }}
     steps:
-      # Pushes to main and develop run everything. On a pull request:
+      # Pushes to main and develop, and merge queue runs, run everything.
+      # On a pull request:
       #   backend  anything outside ui/, docs/ and the top-level *.md files
       #   unit     anything outside ui/ and the top-level *.md files, since
       #            unit tests read pages and env files under docs/
       #   ui       anything under ui/, or this file
+      #   site     anything the documentation site is built from: docs/, the
+      #            Astro config, the root package files, astro.yml, the shared
+      #            build-docs action or this file
       - name: Find the areas this pull request changes
         id: areas
         uses: actions/github-script@v7
         with:
           script: |
-            const areas = { backend: true, unit: true, ui: true };
+            const areas = { backend: true, unit: true, ui: true, site: true };
             if (context.eventName === 'pull_request') {
               try {
                 const files = await github.paginate(github.rest.pulls.listFiles, {
@@ -65,6 +75,10 @@ jobs:
                   areas.backend = paths.some((path) => !isUi(path) && !isDocs(path));
                   areas.unit = paths.some((path) => !isUi(path) && !isTopLevelMarkdown(path));
                   areas.ui = paths.some((path) => isUi(path) || path === '.github/workflows/ci.yml');
+                  const siteFiles = ['astro.config.mjs', 'package.json', 'package-lock.json', 'tsconfig.json', '.github/workflows/astro.yml', '.github/workflows/ci.yml'];
+                  areas.site = paths.some(
+                    (path) => path.startsWith('docs/') || path.startsWith('.github/actions/build-docs/') || siteFiles.includes(path)
+                  );
                 }
               } catch (error) {
                 core.warning(`Could not list the changed files, running every job: ${error.message}`);
@@ -131,6 +145,50 @@ jobs:
       - name: Run layer guard
         run: python scripts/check_layer_imports.py
 
+  # On develop the docs name the coming release UNRELEASED, and the release's
+  # bump commit resolves it (CONTRIBUTING.md -> Choosing the number). The site
+  # deploys from main on every push (astro.yml), so a pull request into main is
+  # the last point where a placeholder can be fixed before readers see it. A link
+  # to such a heading (#openrag-unreleased-...) breaks when the heading is
+  # renamed, and is lowercase, so it is searched for too.
+  unreleased-docs:
+    name: Unreleased docs
+    if: ${{ github.event_name == 'pull_request' && github.base_ref == 'main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Refuse docs that still say UNRELEASED
+        run: |
+          # A tree we cannot search is not a clean tree: git grep reports a
+          # missing path as "no match", so a moved docs directory would pass.
+          if [ ! -d docs/content ]; then
+            echo "::error::docs/content is missing, so the UNRELEASED check cannot run. If the docs moved, update this job."
+            exit 1
+          fi
+
+          set +e
+          hits=$(git grep -nw -e UNRELEASED -e openrag-unreleased -- docs/content)
+          status=$?
+          set -e
+
+          # Only exit 1 means no match; anything else is git grep failing.
+          if [ "$status" -eq 1 ]; then
+            echo "OK: the docs name no unreleased version"
+            exit 0
+          fi
+          if [ "$status" -ne 0 ]; then
+            echo "::error::could not search docs/content (git grep exited $status)."
+            exit 1
+          fi
+
+          printf '%s\n' "$hits" | while IFS=: read -r page line _; do
+            echo "::error file=$page,line=$line::still says UNRELEASED, or links to an #openrag-unreleased-... anchor. Resolve it to the release's version in the bump commit (CONTRIBUTING.md -> Bumping the version)."
+          done
+          exit 1
+
   tests:
     # The required check is named "tests (3.12)", from the matrix this job
     # had. A matrix job skipped by `if:` reports without its matrix suffix,
@@ -142,10 +200,29 @@ jobs:
     # The suite takes about 5 minutes. A hung test otherwise holds the runner
     # for GitHub's 6-hour default before anyone hears about it.
     timeout-minutes: 20
+    env:
+      # The S3 server the object store suite runs against: the image every
+      # stack runs for Milvus (test_minio_template.py checks they agree).
+      S3_TEST_IMAGE: pgsty/silo:RELEASE.2026-09-16T00-00-00Z@sha256:635197cb9f36d01bee221d34d1c7d7960f6a95c48b0b6c01d99cd13bdae51a46
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      # A step, not a service container: a service can't be given SILO's
+      # `server /data` command.
+      - name: Start an S3 server
+        run: |
+          set -euo pipefail
+          docker run -d --name s3 -p 127.0.0.1:9000:9000 \
+            -e MINIO_ROOT_USER=openrag-test -e MINIO_ROOT_PASSWORD=openrag-test-secret \
+            "$S3_TEST_IMAGE" server /data
+          for _ in $(seq 1 60); do
+            curl -fsS http://127.0.0.1:9000/minio/health/live >/dev/null && exit 0
+            sleep 1
+          done
+          docker logs s3
+          exit 1
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -182,7 +259,8 @@ jobs:
         run: |
           set -euo pipefail
           archive="prometheus-${PROMETHEUS_VERSION}.linux-amd64.tar.gz"
-          curl -fsSLO "https://github.com/prometheus/prometheus/releases/download/v${PROMETHEUS_VERSION}/${archive}"
+          curl -fsSLO --retry 4 --retry-delay 5 --connect-timeout 15 --max-time 120 \
+            "https://github.com/prometheus/prometheus/releases/download/v${PROMETHEUS_VERSION}/${archive}"
           echo "${PROMETHEUS_SHA256}  ${archive}" | sha256sum --check --strict -
           tar -xzf "${archive}" --strip-components=1 \
             "prometheus-${PROMETHEUS_VERSION}.linux-amd64/promtool"
@@ -230,8 +308,25 @@ jobs:
           # suite would go green while the rules went unchecked — the same
           # failure mode as an alert rule that matches nothing.
           REQUIRE_PROMTOOL: "1"
+          # The S3 object store suite runs against the server started above;
+          # skipping it there would leave the S3 adapter untested.
+          REQUIRE_S3_TESTS: "1"
+          OPENRAG_TEST_S3_ENDPOINT: http://127.0.0.1:9000
+          OPENRAG_TEST_S3_ACCESS_KEY: openrag-test
+          OPENRAG_TEST_S3_SECRET_KEY: openrag-test-secret
         run: |
           uv run pytest tests/unit/
+
+      # The OIDC lifecycle test sits with the API tests but starts no server:
+      # it stubs the repositories and fakes the IdP. The API job's bare Python
+      # lacks its libraries, so it skips itself there. It gets its own process
+      # because it replaces modules in sys.modules at import, and a skip here
+      # fails the step, since uv installs everything it needs.
+      - name: Run the OIDC lifecycle test
+        run: |
+          set -o pipefail
+          uv run pytest tests/integration/api/test_oidc_lifecycle.py -v --tb=short -rs | tee "$RUNNER_TEMP/oidc-lifecycle.log"
+          ! grep -qE '[0-9]+ skipped' "$RUNNER_TEMP/oidc-lifecycle.log"
 
   api-tests:
     needs: changes
@@ -239,7 +334,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
-    steps:
+    steps: &api-tests-steps
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
@@ -334,6 +429,18 @@ jobs:
         run: |
           docker compose down -v
 
+  # The same suite with the per-file fences in Postgres (#1430). A separate job,
+  # not a matrix on api-tests: a matrix would rename that required check. Not
+  # required itself until FILE_FENCES=postgres becomes the default.
+  api-tests-postgres-fences:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.backend != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      FILE_FENCES: postgres
+    steps: *api-tests-steps
+
   # The PostgreSQL repository tests and the Ray metrics export test, in one job:
   # each is about a minute, most of it setup.
   postgres-ray-integration:
@@ -381,6 +488,13 @@ jobs:
           uv run pytest tests/integration/repos/test_workspace_repo.py
           tests/integration/repos/test_workspace_deletion.py
           tests/integration/repos/test_document_repo.py -v --tb=short
+      # The repo suite runs on PostgreSQL 15, which keeps the names in order
+      # without an ORDER BY; from 16 the anti-join can hash them.
+      - name: Verify the deleted partitions are listed in order on PostgreSQL 16
+        if: ${{ !cancelled() }}
+        env:
+          POSTGRES_TEST_ADMIN_DSN: postgresql://root:root_password@localhost:5432/postgres
+        run: uv run pytest tests/integration/repos/test_deleted_partitions.py -v --tb=short
       # Its own pytest process, so the test starts Ray itself instead of
       # inheriting a session another test began.
       - name: Verify worker metrics reach Ray's metrics endpoint
@@ -392,6 +506,21 @@ jobs:
     if: ${{ !cancelled() && needs.changes.outputs.backend != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    services:
+      # The repo suite's fixtures need Postgres, Milvus tests included. The same
+      # major version as the Compose stack.
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: root
+          POSTGRES_PASSWORD: root_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U root"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
 
     steps:
       - name: Checkout repository
@@ -446,7 +575,30 @@ jobs:
         env:
           OPENRAG_TEST_VDB_HOST: localhost
           OPENRAG_TEST_VDB_PORT: "19530"
-        run: uv run pytest tests/integration/repos/ -m integration -v --tb=short
+          POSTGRES_TEST_ADMIN_DSN: postgresql://root:root_password@localhost:5432/postgres
+        run: uv run pytest tests/integration/repos/ -v --tb=short -rs --junitxml=integration-results.xml
+
+      # Every skip in this suite means a service is missing, and pytest exits 0
+      # when all tests skip: this job passed for months having run nothing (#1068).
+      # The report also writes an expected failure as <skipped>. It is not a skip,
+      # and it ran unless pytest marked it [NOTRUN], as it does for xfail(run=False).
+      - name: Fail if a test was skipped or none ran
+        run: |
+          python3 -c "
+          import sys
+          import xml.etree.ElementTree as ET
+          root = ET.parse('integration-results.xml').getroot()
+          tests = root.findall('.//testcase')
+          def ran_body(test):
+              skipped = test.find('skipped')
+              if skipped is None:
+                  return True
+              return skipped.get('type') == 'pytest.xfail' and not skipped.get('message', '').startswith('[NOTRUN]')
+          ran = [t for t in tests if ran_body(t)]
+          skipped = [s for s in root.iter('skipped') if s.get('type') != 'pytest.xfail']
+          print(f'{len(tests)} tests, {len(ran)} ran, {len(skipped)} skipped')
+          sys.exit(not ran or len(skipped) > 0)
+          "
 
       - name: Show logs on failure
         if: failure()
@@ -497,3 +649,27 @@ jobs:
         # vite.config.ts sets passWithNoTests: true for local runs; in CI an empty
         # test discovery means something broke, so make it a failure.
         run: npm test -- --passWithNoTests=false
+
+  docs-build:
+    # The site deploys only from main (astro.yml), so a page that breaks the
+    # build would otherwise surface on release day. This runs the same build
+    # as astro.yml, through the shared .github/actions/build-docs, without
+    # deploying anything.
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.site != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    permissions:
+      contents: read
+      # configure-pages reads the site URL and base path the deploy uses.
+      pages: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build the documentation site
+        uses: ./.github/actions/build-docs

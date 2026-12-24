@@ -19,6 +19,10 @@ Hard expiry is enforced at read-time: a row is hidden once
 the legacy behaviour. A periodic call to :meth:`delete_expired` keeps
 the table bounded; an explicit retention window (7 days past expiry)
 mirrors the legacy ``cleanup_expired_oidc_sessions``.
+
+The table's timestamps are ``TIMESTAMP WITHOUT TIME ZONE`` and hold UTC, so the
+SQL here reads the clock as ``NOW() AT TIME ZONE 'UTC'``. A bare ``NOW()`` would
+be converted to the database's ``TimeZone`` and shift every expiry by its offset.
 """
 
 from __future__ import annotations
@@ -76,7 +80,7 @@ class PgOIDCSessionRepository(OIDCSessionRepository):
                 $1, $2, $3, $4,
                 $5, $6, $7,
                 $8, $9,
-                COALESCE($10, NOW()), $11, $12
+                COALESCE($10, NOW() AT TIME ZONE 'UTC'), $11, $12
             )
             RETURNING *
             """,
@@ -102,9 +106,29 @@ class PgOIDCSessionRepository(OIDCSessionRepository):
             SELECT * FROM oidc_sessions
             WHERE session_token_hash = $1
               AND revoked_at IS NULL
-              AND session_expires_at >= NOW()
+              AND session_expires_at >= NOW() AT TIME ZONE 'UTC'
             """,
             token_hash,
+        )
+        return self._row_to_session(row) if row else None
+
+    async def get_recently_revoked_by_token_hash(self, token_hash: str, within: timedelta) -> OIDCSession | None:
+        """Lookup a session revoked less than ``within`` ago.
+
+        Only for logout: Chat logout revokes its session, and the IdP logout
+        that follows still needs the session's ``id_token`` as a hint, even
+        if the session has expired since. Any revocation matches, not only
+        Chat logout's (back-channel logout, revoke-all, a failed refresh):
+        the row only ever supplies that hint.
+        """
+        row = await self.pool.fetchrow(
+            """
+            SELECT * FROM oidc_sessions
+            WHERE session_token_hash = $1
+              AND revoked_at >= (NOW() AT TIME ZONE 'UTC') - $2::interval
+            """,
+            token_hash,
+            within,
         )
         return self._row_to_session(row) if row else None
 
@@ -115,7 +139,7 @@ class PgOIDCSessionRepository(OIDCSessionRepository):
             SELECT * FROM oidc_sessions
             WHERE id = $1
               AND revoked_at IS NULL
-              AND session_expires_at >= NOW()
+              AND session_expires_at >= NOW() AT TIME ZONE 'UTC'
             """,
             session_id,
         )
@@ -171,7 +195,7 @@ class PgOIDCSessionRepository(OIDCSessionRepository):
         """Mark a single session revoked (RP-initiated logout)."""
         result = await self.pool.execute(
             """
-            UPDATE oidc_sessions SET revoked_at = NOW()
+            UPDATE oidc_sessions SET revoked_at = NOW() AT TIME ZONE 'UTC'
             WHERE id = $1 AND revoked_at IS NULL
             """,
             session_id,
@@ -187,7 +211,7 @@ class PgOIDCSessionRepository(OIDCSessionRepository):
         """
         result = await self.pool.execute(
             """
-            UPDATE oidc_sessions SET revoked_at = NOW()
+            UPDATE oidc_sessions SET revoked_at = NOW() AT TIME ZONE 'UTC'
             WHERE sid = $1 AND revoked_at IS NULL
             """,
             sid,
@@ -201,7 +225,7 @@ class PgOIDCSessionRepository(OIDCSessionRepository):
         """Revoke every non-revoked session belonging to a user."""
         result = await self.pool.execute(
             """
-            UPDATE oidc_sessions SET revoked_at = NOW()
+            UPDATE oidc_sessions SET revoked_at = NOW() AT TIME ZONE 'UTC'
             WHERE user_id = $1 AND revoked_at IS NULL
             """,
             user_id,
@@ -249,7 +273,7 @@ class PgOIDCSessionRepository(OIDCSessionRepository):
                 session_token_hash, user_id, sub, sid,
                 id_token_encrypted, access_token_encrypted, refresh_token_encrypted,
                 access_token_expires_at, session_expires_at, created_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW() AT TIME ZONE 'UTC')
             RETURNING *
             """,
             token_hash,
@@ -271,7 +295,7 @@ class PgOIDCSessionRepository(OIDCSessionRepository):
             SELECT * FROM oidc_sessions
             WHERE session_token_hash = $1
               AND revoked_at IS NULL
-              AND session_expires_at >= NOW()
+              AND session_expires_at >= NOW() AT TIME ZONE 'UTC'
             """,
             _hash_token(session_token_plain),
         )
@@ -284,7 +308,7 @@ class PgOIDCSessionRepository(OIDCSessionRepository):
             SELECT * FROM oidc_sessions
             WHERE id = $1
               AND revoked_at IS NULL
-              AND session_expires_at >= NOW()
+              AND session_expires_at >= NOW() AT TIME ZONE 'UTC'
             """,
             session_id,
         )
@@ -320,7 +344,7 @@ class PgOIDCSessionRepository(OIDCSessionRepository):
                         SET access_token_encrypted = $2,
                             refresh_token_encrypted = $3,
                             access_token_expires_at = $4,
-                            last_refresh_at = NOW()
+                            last_refresh_at = NOW() AT TIME ZONE 'UTC'
                         WHERE id = $1
                         """,
                         session_id,
@@ -334,7 +358,7 @@ class PgOIDCSessionRepository(OIDCSessionRepository):
                         UPDATE oidc_sessions
                         SET access_token_encrypted = $2,
                             access_token_expires_at = $3,
-                            last_refresh_at = NOW()
+                            last_refresh_at = NOW() AT TIME ZONE 'UTC'
                         WHERE id = $1
                         """,
                         session_id,

@@ -23,7 +23,6 @@ vi.mock("@/lib/api/presets", async () => {
     getPresetOptions: vi.fn().mockResolvedValue({
       chunking_strategies: [],
       parsing_strategies: [],
-      retrieval_types: [],
       reranker_providers: [],
     }),
   };
@@ -83,10 +82,11 @@ function makePreset(overrides: Partial<PresetResponse> = {}): PresetResponse {
   };
 }
 
-function renderPage() {
+function renderPage(cachedPresets?: PresetResponse[]) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
+  if (cachedPresets) queryClient.setQueryData(["presets"], cachedPresets, { updatedAt: 0 });
   return render(
     <QueryClientProvider client={queryClient}>
       <PresetsPage />
@@ -146,6 +146,43 @@ describe("PresetsPage usage badge", () => {
         expect.stringContaining("used by 2 partition(s); reassign them before deleting"),
       ),
     );
+  });
+});
+
+describe("PresetsPage read errors", () => {
+  beforeEach(() => listPresetsMock.mockReset());
+
+  it("shows a retryable load error instead of an empty preset list", async () => {
+    listPresetsMock
+      .mockRejectedValueOnce(new Error("service unavailable"))
+      .mockResolvedValueOnce([]);
+    const user = userEvent.setup();
+    renderPage();
+
+    expect(await screen.findByText("Presets could not be loaded")).not.toBeNull();
+    expect(screen.queryByText("No indexation presets configured.")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("No indexation presets configured.")).not.toBeNull();
+  });
+
+  it("keeps the last loaded presets visible when a refresh fails", async () => {
+    listPresetsMock.mockRejectedValueOnce(new Error("service unavailable"));
+    renderPage([makePreset({ name: "cached-legal" })]);
+
+    expect(await screen.findByText("Presets could not be refreshed")).not.toBeNull();
+    expect(screen.getByText("cached-legal")).not.toBeNull();
+  });
+
+  it("shows a retryable error when preset form options fail to load", async () => {
+    listPresetsMock.mockResolvedValue([]);
+    listModelEndpointsMock.mockRejectedValueOnce(new Error("service unavailable"));
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(screen.getByRole("button", { name: "Add Preset" }));
+    expect(await screen.findByText("Preset options could not be loaded")).not.toBeNull();
+    expect(screen.getByRole("button", { name: "Retry" })).not.toBeNull();
+    expect(screen.getByRole("button", { name: "Create" }).hasAttribute("disabled")).toBe(true);
   });
 });
 
@@ -273,7 +310,6 @@ describe("PresetsPage top_n change asks to check the LLM's context size", () => 
     vi.mocked(getPresetOptions).mockResolvedValue({
       chunking_strategies: [],
       parsing_strategies: [],
-      retrieval_types: ["single"],
       reranker_providers: [],
       default_top_n: 10,
     });

@@ -34,16 +34,21 @@ Hybrid BM25:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import math
+import numbers
 import re
 import secrets
+import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
+import grpc
 import numpy as np
 from core.config.infrastructure import VectorDBConfig
 from core.models.chunk import Chunk
@@ -54,10 +59,12 @@ from core.utils.exceptions import (
     VDBConnectionError,
     VDBCreateOrLoadCollectionError,
     VDBDeleteError,
+    VDBDeleteUnavailableError,
     VDBError,
     VDBInsertError,
     VDBSchemaMigrationRequiredError,
     VDBSearchError,
+    VDBUnavailableError,
 )
 from core.utils.logging import get_logger
 from core.vector_stores import VectorStore
@@ -73,6 +80,9 @@ from pymilvus import (
     RRFRanker,
 )
 from pymilvus.client.entity_helper import convert_to_json
+from pymilvus.client.utils import check_status
+from pymilvus.exceptions import ErrorCode
+from pymilvus.grpc_gen import common_pb2
 
 logger = get_logger()
 
@@ -174,6 +184,20 @@ RRF_K = 100
 #: *unreachable* server is already handled — ``MilvusClient`` connects eagerly in
 #: ``__init__`` and raises :class:`VDBConnectionError` before the probe runs.
 _SCHEMA_PROBE_TIMEOUT = 5.0
+
+
+def _stored_schema_version(desc: dict[str, Any]) -> int:
+    """The schema version in a ``describe_collection`` result.
+
+    Missing or unparseable values read as ``0`` so existing pre-versioning
+    collections always look out of date rather than silently passing.
+    """
+    raw = desc.get("properties", {}).get(SCHEMA_VERSION_PROPERTY_KEY)
+    try:
+        return int(raw) if raw is not None else 0
+    except (ValueError, TypeError):
+        return 0
+
 
 # Avoid serial five-second version probes when a Milvus server's management
 # endpoint is temporarily unavailable. Retry after this short cooldown.
@@ -287,6 +311,97 @@ def _changed_by_float64(value: Any) -> bool:
 def _json_bytes(value: Any) -> int:
     """Size of *value* using the serializer PyMilvus uses for dynamic fields."""
     return len(convert_to_json(value))
+
+
+def _is_dense_vector(value: Any) -> bool:
+    return isinstance(value, (list, tuple)) and (not value or isinstance(value[0], numbers.Real))
+
+
+def _estimated_row_bytes(entity: Mapping[str, Any]) -> int:
+    """A row's share of an insert or upsert request, erring high.
+
+    A dense vector travels as float32, four bytes a dimension. The rest is
+    counted as JSON, which is what the dynamic fields are sent as, and is larger
+    than the protobuf encoding of the static ones (key names, quotes). A value
+    under a vector field's name that is not a list of numbers is metadata:
+    rows indexed before 2.3.0 can carry such keys.
+    """
+    vector_bytes = 0
+    other: dict[str, Any] = {}
+    for key, value in entity.items():
+        if is_vector_field_key(key) and _is_dense_vector(value):
+            vector_bytes += 4 * len(value)
+        else:
+            other[key] = value
+    try:
+        return vector_bytes + len(convert_to_json(other))
+    except (MilvusException, TypeError, ValueError, RecursionError):
+        # The write reports the real problem; the estimate only has to be large enough.
+        return vector_bytes + len(str(other).encode("utf-8"))
+
+
+async def _finish_write(request: asyncio.Future[Any]) -> Any:
+    """Return the write's result; a cancelled caller waits for the request to finish first.
+
+    Milvus can apply a request whose caller gave up on it, after the caller has
+    deleted what it wrote. The deadline each write carries bounds the wait.
+    """
+    cancelled = False
+    while not request.done():
+        try:
+            await asyncio.shield(request)
+        except asyncio.CancelledError:
+            if request.cancelled():
+                raise  # the event loop is closing and cancelled the request itself
+            cancelled = True
+        except BaseException:
+            break  # the request failed: its error is read below
+    if cancelled:
+        raise asyncio.CancelledError
+    return request.result()
+
+
+class _PreparationCancelled(Exception):
+    """The caller gave up while its rows were being prepared; nothing was written."""
+
+
+def _stop_if_cancelled(cancelled: threading.Event | None) -> None:
+    if cancelled is not None and cancelled.is_set():
+        raise _PreparationCancelled
+
+
+# Preparing a large spreadsheet's rows takes minutes of a thread. Its own
+# threads keep several of them from filling the event loop's default executor,
+# which the chunk stage and the store's other reads use. Preparation is pure
+# Python and holds the GIL, so a third thread would add no throughput; the
+# second keeps a small write from waiting behind one large file.
+_PREPARATION_THREADS = 2
+_preparation_executor = ThreadPoolExecutor(max_workers=_PREPARATION_THREADS, thread_name_prefix="milvus-prepare")
+
+
+async def _prepare_off_loop[T](prepare: Callable[[threading.Event], T]) -> T:
+    """Run *prepare* on the preparation threads, and tell it to stop when the caller is cancelled.
+
+    Fitting a row to Milvus's limits and estimating its share of a request
+    cost about 0.1 s for a spreadsheet row with large metadata. On the event
+    loop, one 10k-row batch held it for minutes, and every worker lease on the
+    actor lapsed meanwhile (#1489). A thread cannot be interrupted, so
+    *prepare* checks the event between rows; a caller cancelled while its
+    preparation still waits for a thread drops it unrun. Preparation ends
+    before the first write, so a row Milvus would refuse fails the call before
+    any batch lands.
+
+    *prepare* runs in a copy of the caller's context, as under
+    :func:`asyncio.to_thread`, so the truncation warnings it logs keep the
+    caller's bound values (the request id, for one).
+    """
+    cancelled = threading.Event()
+    context = contextvars.copy_context()
+    try:
+        return await asyncio.get_running_loop().run_in_executor(_preparation_executor, context.run, prepare, cancelled)
+    except asyncio.CancelledError:
+        cancelled.set()
+        raise
 
 
 def _json_string_bytes(value: str, *, ensure_ascii: bool = False) -> int:
@@ -591,6 +706,94 @@ def _fit_milvus_row_limits(
         ).warning("Chunk metadata over the Milvus limit; strings truncated.")
 
 
+_PYMILVUS_DEADLINE = re.compile(r"\[\w+\] Retry (?:timeout: |run out of )")
+
+#: Milvus's own code for an invalid input (pymilvus ``client/utils.py`` reads
+#: it so). The deadline message keeps the last try's code and drops its
+#: ``is_input_error`` flag, so the code is all that tells a refusal apart.
+_INPUT_REFUSAL_CODES = frozenset({1100})
+
+#: Milvus refusing a request for its rate limit or its write quota, in the
+#: current codes and the pre-2.4 ``compatible_code`` ones.
+_QUOTA_REFUSAL_CODES = frozenset({ErrorCode.RATE_LIMIT, ErrorCode.FORCE_DENY})
+_QUOTA_REFUSAL_COMPATIBLE_CODES = frozenset({common_pb2.RateLimit, common_pb2.ForceDeny})
+
+
+# gRPC codes pymilvus re-raises as they are (its IGNORE_RETRY_CODES) or that
+# mean the server is down or out of capacity: the call is fine, Milvus isn't.
+_TRANSIENT_RPC_CODES = frozenset(
+    {grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED, grpc.StatusCode.RESOURCE_EXHAUSTED}
+)
+
+
+def _is_transient_rpc(exc: grpc.RpcError) -> bool:
+    """A raw gRPC error from a Milvus call that a later try can get through.
+
+    pymilvus re-raises some gRPC errors without wrapping them, a call's own
+    deadline (``DEADLINE_EXCEEDED``) among them; the adapter translates them
+    as it translates a ``MilvusException``, by their code.
+    """
+    code = getattr(exc, "code", None)
+    if not callable(code) or code() not in _TRANSIENT_RPC_CODES:
+        return False
+    # gRPC also answers RESOURCE_EXHAUSTED for a message over its size limit,
+    # which waiting can't fix: its fixed text says so (grpc core's
+    # message_size_filter), as no code does.
+    details = getattr(exc, "details", None)
+    text = details() if callable(details) else None
+    return not (
+        code() == grpc.StatusCode.RESOURCE_EXHAUSTED and isinstance(text, str) and _MESSAGE_SIZE_DETAILS in text.lower()
+    )
+
+
+#: gRPC's own text for a message over its size limit (``RESOURCE_EXHAUSTED``),
+#: in every form it takes: the C core's "CLIENT: Received message larger than
+#: max (5 vs. 4)" and "SERVER: Sent ...", grpc-go's (Milvus's server) "grpc:
+#: received message larger than max (5 vs. 4)" and "grpc: trying to send
+#: message larger than max ...". Matched lower-cased, anywhere in the details.
+_MESSAGE_SIZE_DETAILS = "message larger than max"
+
+
+def _read_unavailable(exc: BaseException) -> bool:
+    """A filter read Milvus couldn't answer for now: the transient errors a write is retried on."""
+    if isinstance(exc, MilvusException):
+        return _is_transient(exc)
+    if isinstance(exc, grpc.RpcError):
+        return _is_transient_rpc(exc)
+    return False
+
+
+def _is_transient(exc: MilvusException) -> bool:
+    """Milvus refused the write for its rate limit or its quota, or the write's deadline ran out (#1536).
+
+    A rate-limited write carries ``ErrorCode.RATE_LIMIT`` (``compatible_code``
+    is the pre-2.4 field), as pymilvus itself tests it. A write Milvus denies
+    outright carries ``ErrorCode.FORCE_DENY``: its memory or disk protection
+    stopped writes ("quota exceeded[reason=memory quota exceeded ...]"), or an
+    administrator turned them off. Neither is the file's fault, and pymilvus
+    doesn't retry it, so it is raised at once and the job waits for Milvus. pymilvus retries such a
+    write in place until the call's timeout, and once its deadline runs out it
+    raises a *new* ``MilvusException`` with the default code and its own
+    message, ``"[<func>] Retry timeout: <t>s"`` or ``"[<func>] Retry run out of
+    <n> retry times"``, possibly followed by ``", message=<last error>"``
+    (pymilvus 3.0.1, ``retry_on_rpc_failure``); its ``error_handler``
+    re-raises it ``from`` itself, so no cause tells the deadline apart. The
+    match is anchored on that shape, the ``[<func>] `` prefix included, never
+    on the words elsewhere: a refusal of the input is answered at once, and
+    its message may quote the user's own text.
+
+    pymilvus checks its deadline before whether the last error is worth a
+    retry, and keeps that error's code: a write throttled until the deadline
+    whose last try was refused for its input carries the deadline message
+    and the refusal's code. The refusal decides.
+    """
+    if exc.code in _QUOTA_REFUSAL_CODES or getattr(exc, "compatible_code", None) in _QUOTA_REFUSAL_COMPATIBLE_CODES:
+        return True
+    if exc.code in _INPUT_REFUSAL_CODES:
+        return False
+    return _PYMILVUS_DEADLINE.match(getattr(exc, "message", "") or "") is not None
+
+
 class MilvusVectorStore(VectorStore):
     """Milvus 3.0 implementation of :class:`VectorStore`.
 
@@ -601,8 +804,15 @@ class MilvusVectorStore(VectorStore):
     argument so the schema does not need to import the embedder.
     """
 
-    def __init__(self, config: VectorDBConfig) -> None:
+    def __init__(self, config: VectorDBConfig, *, retry_on_rate_limit: bool = True) -> None:
+        """``retry_on_rate_limit=False`` fails a write Milvus refuses for its
+        rate limit at once, rather than retrying it in pymilvus until
+        ``vectordb.timeout``: the queue worker's store does, so the job goes back
+        to the queue as a dependency failure and frees its worker (fail fast).
+        The Ray path keeps pymilvus's retry.
+        """
         self._config = config
+        self._write_retry_kwargs: dict[str, Any] = {} if retry_on_rate_limit else {"retry_on_rate_limit": False}
         self._collection_name = config.collection_name
         self._hybrid = config.hybrid_search
         self._uri = f"http://{config.host}:{config.port}"
@@ -629,6 +839,7 @@ class MilvusVectorStore(VectorStore):
         self._loaded = False
         self._load_lock = asyncio.Lock()
         self._search_schema_checked = False
+        self._health_schema_confirmed = False
         self._server_version_checked = False
         self._server_version: str | None = None
         self._server_version_probe_failed_at: float | None = None
@@ -988,8 +1199,6 @@ class MilvusVectorStore(VectorStore):
     def _read_schema_version(self, *, timeout: float | None = None) -> int:
         """The schema version stamped on the live collection.
 
-        Missing or unparseable values read as ``0`` so existing pre-versioning
-        collections always look out of date rather than silently passing.
         ``timeout`` overrides the client default for callers that must not
         block, such as the construction-time probe.
         """
@@ -1001,11 +1210,7 @@ class MilvusVectorStore(VectorStore):
                 collection_name=self._collection_name,
                 operation="describe_collection",
             ) from e
-        raw = desc.get("properties", {}).get(SCHEMA_VERSION_PROPERTY_KEY)
-        try:
-            return int(raw) if raw is not None else 0
-        except (ValueError, TypeError):
-            return 0
+        return _stored_schema_version(desc)
 
     def _schema_mismatch_warning(self, stored_version: int, expected_version: int) -> str:
         """Operator-facing description of a schema-version mismatch."""
@@ -1234,7 +1439,9 @@ class MilvusVectorStore(VectorStore):
         :meth:`initialize` value, then to :data:`_UNKNOWN_VECTOR_DIM`.
         """
         try:
-            width = sum(_dense_fields(self._client.describe_collection(self._collection_name)).values())
+            width = sum(
+                _dense_fields(self._client.describe_collection(self._collection_name, timeout=self._timeout)).values()
+            )
         except Exception:
             width = 0
         return width or self._embedding_dimension or _UNKNOWN_VECTOR_DIM
@@ -1256,6 +1463,20 @@ class MilvusVectorStore(VectorStore):
         budget = 32 * 1024 * 1024  # ~half of Milvus's ~64MB cap
         per_row = dim * 4 + 6_144  # float32 vector + text/metadata headroom
         return max(1, min(16_000, budget // per_row))
+
+    def _bounded_query_iterator(self, **kwargs: Any) -> Any:
+        """``query_iterator`` with the configured VDB timeout on what pymilvus lets it reach.
+
+        The timeout bounds each page's query, which pymilvus passes it to. It
+        does not reach the ``describe_collection`` the iterator's constructor
+        sends (pymilvus 3.0.2 to 3.0.4 call it without a deadline), so a
+        bounded one is sent first: a Milvus that has stopped answering fails
+        here within the timeout instead of holding the thread in the
+        constructor. Only one that stops in the moment between the two calls
+        is still not bounded. Synchronous, like the iterator.
+        """
+        self._client.describe_collection(collection_name=kwargs["collection_name"], timeout=self._timeout)
+        return self._client.query_iterator(**kwargs, timeout=self._timeout)
 
     def _iter_query(
         self,
@@ -1279,7 +1500,7 @@ class MilvusVectorStore(VectorStore):
             if limit <= 0:
                 return []
             batch_size = min(batch_size, limit)
-        iterator = self._client.query_iterator(
+        iterator = self._bounded_query_iterator(
             collection_name=self._collection_name,
             filter=expr,
             batch_size=batch_size,
@@ -1397,6 +1618,112 @@ class MilvusVectorStore(VectorStore):
         )
         return entity
 
+    def _write_batches(
+        self, entities: list[dict[str, Any]], cancelled: threading.Event | None = None
+    ) -> list[list[dict[str, Any]]]:
+        """Split *entities* into requests Milvus accepts.
+
+        Milvus refuses a request larger than its ``proxy.grpc.serverMaxRecvSize``
+        (128 MiB by default), and a file's rows are not bounded: one worksheet
+        can make tens of thousands of chunks, about 10 KB each with a
+        1024-dimension vector. Well below that limit, a 56 MiB request put
+        Milvus 3.0.5's WAL rate limiter (``streaming.walRateLimit.recoveryStorage``)
+        into recovery, and the next write waited about a minute. A batch ends
+        before its estimated size passes ``insert_batch_max_bytes`` (16 MiB) or
+        its row count ``insert_batch_max_rows``. A row over the byte budget on
+        its own is sent alone.
+
+        Synchronous and proportional to the rows' size; call it through
+        :meth:`_prepare_batches`, which stops it with *cancelled*.
+        """
+        max_bytes = self._config.insert_batch_max_bytes
+        max_rows = self._config.insert_batch_max_rows
+        batches: list[list[dict[str, Any]]] = []
+        batch: list[dict[str, Any]] = []
+        batch_bytes = 0
+        for entity in entities:
+            _stop_if_cancelled(cancelled)
+            row_bytes = _estimated_row_bytes(entity)
+            if batch and (batch_bytes + row_bytes > max_bytes or len(batch) >= max_rows):
+                batches.append(batch)
+                batch, batch_bytes = [], 0
+            batch.append(entity)
+            batch_bytes += row_bytes
+        if batch:
+            batches.append(batch)
+        return batches
+
+    async def _prepare_batches(
+        self, rows: Callable[[threading.Event], list[dict[str, Any]]]
+    ) -> list[list[dict[str, Any]]]:
+        """Build the rows with *rows* and split them into requests, off the event loop.
+
+        *rows* receives the cancellation event and checks it between rows with
+        :func:`_stop_if_cancelled`. PyMilvus still builds each request on the
+        loop, about 2 s for a full 16 MiB batch, and yields at the RPC.
+        """
+        return await _prepare_off_loop(lambda cancelled: self._write_batches(rows(cancelled), cancelled))
+
+    async def _write_in_batches(
+        self,
+        write: Callable[..., Awaitable[Any]],
+        batches: list[list[dict[str, Any]]],
+        *,
+        operation: str,
+        count_key: str,
+        **kwargs: Any,
+    ) -> int:
+        """Send *batches* (from :meth:`_prepare_batches`) through *write*, in order; return the rows written.
+
+        A failed batch raises, and the batches before it stay written. Indexing
+        and copies mark their rows with the task and delete them by that mark
+        when the task fails, a metadata change writes the file's rows back as
+        they were, and a vector write is completed by sending it again. A cancel stops the write once the batch in flight has
+        finished, so no batch lands after that delete.
+
+        Each batch carries ``vectordb.timeout`` as its deadline: PyMilvus applies
+        the client's own timeout only when connecting, and a write without one
+        would keep a cancel waiting for as long as Milvus does not answer.
+        """
+        written = 0
+        for number, batch in enumerate(batches, 1):
+            where = f" (batch {number} of {len(batches)})" if len(batches) > 1 else ""
+            try:
+                result = await _finish_write(
+                    asyncio.ensure_future(
+                        write(
+                            collection_name=self._collection_name,
+                            data=batch,
+                            timeout=self._timeout,
+                            **self._write_retry_kwargs,
+                            **kwargs,
+                        )
+                    )
+                )
+            except MilvusException as e:
+                # Milvus refusing the write for its rate limit, or pymilvus running
+                # out of time retrying it, is a dependency outage, not a bad write
+                # (#1536): the classifier sees our class.
+                error_class = VDBUnavailableError if _is_transient(e) else VDBInsertError
+                raise error_class(
+                    f"Milvus {operation} failed{where}: {e!s}",
+                    collection_name=self._collection_name,
+                ) from e
+            except grpc.RpcError as e:
+                raise (VDBUnavailableError if _is_transient_rpc(e) else VDBInsertError)(
+                    f"Milvus {operation} failed{where}: {e!s}",
+                    collection_name=self._collection_name,
+                ) from e
+            except Exception as e:
+                raise UnexpectedVDBError(
+                    f"Unexpected error during Milvus {operation}{where}: {e!s}",
+                    collection_name=self._collection_name,
+                ) from e
+            # Milvus 3.0 returns {"insert_count": N, "ids": [...], "cost": ...};
+            # count the batch if the server omits the count.
+            written += int(result.get(count_key, len(batch))) if isinstance(result, dict) else len(batch)
+        return written
+
     # ------------------------------------------------------------------
     # VectorStore ABC — writes
     # ------------------------------------------------------------------
@@ -1420,6 +1747,9 @@ class MilvusVectorStore(VectorStore):
         ``indexed_at`` lets the caller pin a single indexation timestamp so the
         Milvus chunks and the Postgres ``files`` row agree; when omitted it
         defaults to the current time (legacy behaviour).
+
+        Large inputs are written in several requests (:meth:`_write_batches`),
+        once every row is prepared (:meth:`_prepare_batches`).
         """
         self._resolve_collection(collection)
         if not chunks:
@@ -1435,39 +1765,30 @@ class MilvusVectorStore(VectorStore):
         indexed_at = (indexed_at or datetime.now(UTC)).isoformat()
         order_metadata = self._gen_chunk_order_metadata(len(chunks))
         field = resolve_vector_field(vector_field)
-        entities = [
-            self._chunk_to_entity(
-                c,
-                indexed_at=indexed_at,
-                order=o,
-                vector_field=field,
-                json_max_length=self._config.json_max_length,
-                json_safety_margin_bytes=self._config.json_safety_margin_bytes,
-                protected_metadata=protected_metadata,
-            )
-            for c, o in zip(chunks, order_metadata, strict=True)
-        ]
 
-        try:
-            result = await self._async_client.insert(
-                collection_name=self._collection_name,
-                data=entities,
-            )
-        except MilvusException as e:
-            raise VDBInsertError(
-                f"Milvus insert failed: {e!s}",
-                collection_name=self._collection_name,
-            ) from e
-        except Exception as e:
-            raise UnexpectedVDBError(
-                f"Unexpected error during Milvus insert: {e!s}",
-                collection_name=self._collection_name,
-            ) from e
+        def rows(cancelled: threading.Event) -> list[dict[str, Any]]:
+            entities = []
+            for c, o in zip(chunks, order_metadata, strict=True):
+                _stop_if_cancelled(cancelled)
+                entities.append(
+                    self._chunk_to_entity(
+                        c,
+                        indexed_at=indexed_at,
+                        order=o,
+                        vector_field=field,
+                        json_max_length=self._config.json_max_length,
+                        json_safety_margin_bytes=self._config.json_safety_margin_bytes,
+                        protected_metadata=protected_metadata,
+                    )
+                )
+            return entities
 
+        batches = await self._prepare_batches(rows)
+        inserted = await self._write_in_batches(
+            self._async_client.insert, batches, operation="insert", count_key="insert_count"
+        )
         await self._flush_new_fields([field])
-        # Milvus 3.0 returns {"insert_count": N, "ids": [...], "cost": ...}.
-        # Fall back to len(entities) if the server omits insert_count.
-        return int(result.get("insert_count", len(entities))) if isinstance(result, dict) else len(entities)
+        return inserted
 
     def _parse_search_response(self, response: Any) -> list[dict[str, Any]]:
         """Normalise a Milvus 3.0 search/hybrid_search response to raw dicts.
@@ -2308,6 +2629,34 @@ class MilvusVectorStore(VectorStore):
 
         return self._parse_search_response(response)
 
+    async def _send_delete(self, expr: str) -> int:
+        """Delete the rows matching ``expr``, raising if Milvus refuses; returns Milvus's count.
+
+        pymilvus 3.0's async ``delete`` doesn't check the status of Milvus's
+        answer, unlike its async insert and upsert: a delete Milvus refuses
+        (writes denied for its memory quota, say) returns normally there, and
+        the rows stay while the caller goes on as if they were gone. So this
+        sends it on the async client's connection and checks the status
+        itself, raising the refusal as the sync client would
+        (``MilvusException``). Not the sync client in a thread: that call
+        can't be cancelled, so it would outlive its caller's timeout and a
+        worker's shutdown, and could land after a re-upload of the file. The
+        delete carries the store's deadline. pymilvus doesn't retry an async
+        delete, so a rate-limited one raises at once.
+        """
+        connection = await self._async_client._get_connection()
+        result = await connection.delete(self._collection_name, expr, timeout=self._timeout)
+        status = getattr(getattr(result, "_raw", None), "status", None)
+        if status is None:
+            # pymilvus changed what its handler returns: an answer this can't
+            # read must not pass for a delete that went through.
+            raise UnexpectedVDBError(
+                "Milvus delete: pymilvus returned no status to check",
+                collection_name=self._collection_name,
+            )
+        check_status(status)
+        return int(getattr(result, "delete_count", 0) or 0)
+
     async def delete(self, ids: list[str], collection: str = "default") -> int:
         """Delete chunks by Milvus ``_id``.
 
@@ -2327,12 +2676,14 @@ class MilvusVectorStore(VectorStore):
             return 0
 
         try:
-            result = await self._async_client.delete(
-                collection_name=self._collection_name,
-                ids=numeric_ids,
-            )
+            deleted = await self._send_delete(f"_id in {numeric_ids}")
         except MilvusException as e:
-            raise VDBDeleteError(
+            raise (VDBDeleteUnavailableError if _is_transient(e) else VDBDeleteError)(
+                f"Milvus delete failed: {e!s}",
+                collection_name=self._collection_name,
+            ) from e
+        except grpc.RpcError as e:
+            raise (VDBDeleteUnavailableError if _is_transient_rpc(e) else VDBDeleteError)(
                 f"Milvus delete failed: {e!s}",
                 collection_name=self._collection_name,
             ) from e
@@ -2342,21 +2693,28 @@ class MilvusVectorStore(VectorStore):
                 collection_name=self._collection_name,
             ) from e
 
-        return int(result.get("delete_count", 0)) if isinstance(result, dict) else 0
+        return deleted
 
     def _fit_raw_entities(
         self,
         entities: list[dict[str, Any]],
         *,
         protected_metadata: Mapping[str, Any] | None = None,
+        cancelled: threading.Event | None = None,
     ) -> list[dict[str, Any]]:
-        """Fit dynamic metadata in raw rows before metadata updates or copies are written."""
+        """Fit dynamic metadata in raw rows before metadata updates or copies are written.
+
+        Synchronous; call it through :meth:`_prepare_batches`, which stops it with *cancelled*.
+        """
         static_fields = {"_id", "text", "partition", "file_id", *INDEXED_TIME_FIELDS}
         if self._hybrid:
             static_fields.add("sparse")
-        static_fields.update(key for entity in entities for key in entity if is_vector_field_key(key))
+        for entity in entities:
+            _stop_if_cancelled(cancelled)
+            static_fields.update(key for key in entity if is_vector_field_key(key))
         fitted_entities = []
         for entity in entities:
+            _stop_if_cancelled(cancelled)
             fitted = dict(entity)
             _fit_milvus_row_limits(
                 fitted,
@@ -2384,28 +2742,16 @@ class MilvusVectorStore(VectorStore):
         self._resolve_collection(collection)
         if not entities:
             return 0
-        fitted_entities = self._fit_raw_entities(entities, protected_metadata=protected_metadata)
-
-        try:
-            result = await self._async_client.upsert(
-                collection_name=self._collection_name,
-                data=fitted_entities,
+        batches = await self._prepare_batches(
+            lambda cancelled: self._fit_raw_entities(
+                entities, protected_metadata=protected_metadata, cancelled=cancelled
             )
-        except MilvusException as e:
-            raise VDBInsertError(
-                f"Milvus raw entity upsert failed: {e!s}",
-                collection_name=self._collection_name,
-            ) from e
-        except Exception as e:
-            raise UnexpectedVDBError(
-                f"Unexpected error during Milvus raw entity upsert: {e!s}",
-                collection_name=self._collection_name,
-            ) from e
-
-        await self._flush_new_fields(fitted_entities[0])
-        return (
-            int(result.get("upsert_count", len(fitted_entities))) if isinstance(result, dict) else len(fitted_entities)
         )
+        upserted = await self._write_in_batches(
+            self._async_client.upsert, batches, operation="raw entity upsert", count_key="upsert_count"
+        )
+        await self._flush_new_fields(batches[0][0])
+        return upserted
 
     async def write_vectors(self, field: str, vectors: dict[str, list[float] | None]) -> int:
         """Partial upsert of ``{_id, field}`` per chunk.
@@ -2459,13 +2805,13 @@ class MilvusVectorStore(VectorStore):
                     rounded.setdefault(str(row.get("file_id")), set()).update(keys)
             if rounded and await self._server_preserves_dynamic_int64():
                 rounded.clear()
-            result = await self._async_client.upsert(
-                collection_name=self._collection_name,
-                data=list(entities.values()),
-                partial_update=True,
-            )
         except MilvusException as e:
-            raise VDBInsertError(
+            raise (VDBUnavailableError if _is_transient(e) else VDBInsertError)(
+                f"Milvus partial upsert into `{field}` failed: {e!s}",
+                collection_name=self._collection_name,
+            ) from e
+        except grpc.RpcError as e:
+            raise (VDBUnavailableError if _is_transient_rpc(e) else VDBInsertError)(
                 f"Milvus partial upsert into `{field}` failed: {e!s}",
                 collection_name=self._collection_name,
             ) from e
@@ -2474,6 +2820,19 @@ class MilvusVectorStore(VectorStore):
                 f"Unexpected error during Milvus partial upsert into `{field}`: {e!s}",
                 collection_name=self._collection_name,
             ) from e
+        # Rewriting a batch that went through is harmless: a retry after a
+        # refused batch sends the same vectors again.
+        # Only the sizing moves off the loop: the rows are small, and the
+        # metadata scan above belongs to the embedder swap, not to indexing.
+        vector_rows = list(entities.values())
+        batches = await self._prepare_batches(lambda _cancelled: vector_rows)
+        written = await self._write_in_batches(
+            self._async_client.upsert,
+            batches,
+            operation=f"partial upsert into `{field}`",
+            count_key="upsert_count",
+            partial_update=True,
+        )
 
         if rounded:
             logger.bind(
@@ -2485,7 +2844,7 @@ class MilvusVectorStore(VectorStore):
                 "chunk metadata may be rounded by partial upsert. Postgres keeps each file's exact upload metadata."
             )
         await self._flush_new_fields([field])
-        return int(result.get("upsert_count", len(entities))) if isinstance(result, dict) else len(entities)
+        return written
 
     async def _server_preserves_dynamic_int64(self) -> bool:
         """Probe Milvus's version; briefly cache failures to avoid serial retries."""
@@ -2534,28 +2893,16 @@ class MilvusVectorStore(VectorStore):
         self._resolve_collection(collection)
         if not entities:
             return 0
-        fitted_entities = self._fit_raw_entities(entities, protected_metadata=protected_metadata)
-
-        try:
-            result = await self._async_client.insert(
-                collection_name=self._collection_name,
-                data=fitted_entities,
+        batches = await self._prepare_batches(
+            lambda cancelled: self._fit_raw_entities(
+                entities, protected_metadata=protected_metadata, cancelled=cancelled
             )
-        except MilvusException as e:
-            raise VDBInsertError(
-                f"Milvus raw entity insert failed: {e!s}",
-                collection_name=self._collection_name,
-            ) from e
-        except Exception as e:
-            raise UnexpectedVDBError(
-                f"Unexpected error during Milvus raw entity insert: {e!s}",
-                collection_name=self._collection_name,
-            ) from e
-
-        await self._flush_new_fields(fitted_entities[0])
-        return (
-            int(result.get("insert_count", len(fitted_entities))) if isinstance(result, dict) else len(fitted_entities)
         )
+        inserted = await self._write_in_batches(
+            self._async_client.insert, batches, operation="raw entity insert", count_key="insert_count"
+        )
+        await self._flush_new_fields(batches[0][0])
+        return inserted
 
     async def make_searchable(self, field: str) -> None:
         """Flush, then wait until ``field`` answers a search.
@@ -2567,10 +2914,24 @@ class MilvusVectorStore(VectorStore):
         that, later writes into the field are searchable at once.
         """
         try:
-            await asyncio.to_thread(self._client.flush, self._collection_name)
+            await asyncio.to_thread(self._client.flush, self._collection_name, timeout=self._timeout)
         except MilvusException as e:
-            raise VDBInsertError(f"Milvus flush failed: {e!s}", collection_name=self._collection_name) from e
-        dimension = await self.vector_dimension(field)
+            raise (VDBUnavailableError if _is_transient(e) else VDBInsertError)(
+                f"Milvus flush failed: {e!s}", collection_name=self._collection_name
+            ) from e
+        except grpc.RpcError as e:
+            raise (VDBUnavailableError if _is_transient_rpc(e) else VDBInsertError)(
+                f"Milvus flush failed: {e!s}", collection_name=self._collection_name
+            ) from e
+        try:
+            dimension = await self.vector_dimension(field)
+        except (MilvusException, grpc.RpcError) as e:
+            # Classified as the flush is: the caller keeps the field to flush
+            # again on its next write.
+            transient = _is_transient(e) if isinstance(e, MilvusException) else _is_transient_rpc(e)
+            raise (VDBUnavailableError if transient else VDBInsertError)(
+                f"Milvus schema read after a flush failed: {e!s}", collection_name=self._collection_name
+            ) from e
         if not dimension:
             return
         probe = [1.0] + [0.0] * (dimension - 1)
@@ -2579,10 +2940,14 @@ class MilvusVectorStore(VectorStore):
         while True:
             try:
                 await self._async_client.search(
-                    collection_name=self._collection_name, data=[probe], anns_field=field, limit=1
+                    collection_name=self._collection_name,
+                    data=[probe],
+                    anns_field=field,
+                    limit=1,
+                    timeout=self._timeout,
                 )
                 return
-            except MilvusException as e:
+            except (MilvusException, grpc.RpcError) as e:
                 if time.monotonic() >= deadline:
                     raise VDBSearchError(
                         f"`{field}` still refuses searches {_SEARCHABLE_TIMEOUT:.0f}s after a flush: {e!s}",
@@ -2785,12 +3150,14 @@ class MilvusVectorStore(VectorStore):
                 "drop_collection() explicitly."
             )
         try:
-            result = await self._async_client.delete(
-                collection_name=self._collection_name,
-                filter=expr,
-            )
+            deleted = await self._send_delete(expr)
         except MilvusException as e:
-            raise VDBDeleteError(
+            raise (VDBDeleteUnavailableError if _is_transient(e) else VDBDeleteError)(
+                f"Milvus delete-by-filter failed (expr=`{expr}`): {e!s}",
+                collection_name=self._collection_name,
+            ) from e
+        except grpc.RpcError as e:
+            raise (VDBDeleteUnavailableError if _is_transient_rpc(e) else VDBDeleteError)(
                 f"Milvus delete-by-filter failed (expr=`{expr}`): {e!s}",
                 collection_name=self._collection_name,
             ) from e
@@ -2800,12 +3167,30 @@ class MilvusVectorStore(VectorStore):
                 collection_name=self._collection_name,
             ) from e
 
-        return int(result.get("delete_count", 0)) if isinstance(result, dict) else 0
+        return deleted
 
     async def check_health(self) -> None:
         # A missing collection is normal before the first upload. A failed RPC
         # is not. Use the async data-plane client so cancellation stops the RPC.
-        await self._async_client.has_collection(self._collection_name, timeout=2.0)
+        if not await self._async_client.has_collection(self._collection_name, timeout=2.0):
+            return
+        if self._health_schema_confirmed:
+            return
+        # Searches and uploads refuse a collection at another schema version, so
+        # neither is this replica ready (#1064). Only a match is remembered: the
+        # migration runs while the pod is up, and readiness recovers once it ends.
+        desc = await self._async_client.describe_collection(self._collection_name, timeout=2.0)
+        stored_version = _stored_schema_version(desc)
+        expected_version = self._config.schema_version
+        if stored_version != expected_version:
+            raise VDBSchemaMigrationRequiredError(
+                f"Collection `{self._collection_name}` is at schema version {stored_version}, "
+                f"but this build expects {expected_version}.",
+                collection_name=self._collection_name,
+                stored_version=stored_version,
+                expected_version=expected_version,
+            )
+        self._health_schema_confirmed = True
 
     async def vector_dimension(self, vector_field: str | None = None) -> int | None:
         """Dimension of ``vector_field`` on the live schema, or ``None`` if it is not there.
@@ -2848,8 +3233,24 @@ class MilvusVectorStore(VectorStore):
         """
         self._resolve_collection(collection)
         expr = self._build_filter_expr(filters)
-        rows = await asyncio.to_thread(self._iter_query, expr, ["_id"])
+        try:
+            rows = await asyncio.to_thread(self._iter_query, expr, ["_id"])
+        except (MilvusException, grpc.RpcError) as e:
+            self._raise_if_read_unavailable(e)
+            raise
         return [self._milvus_id_to_str(r["_id"]) for r in rows if "_id" in r]
+
+    def _raise_if_read_unavailable(self, exc: BaseException) -> None:
+        """A filter read on the indexing path (a replace's old chunks, a copy's) that Milvus can't answer now.
+
+        ``VDBConnectionError`` (503) is a dependency failure to the queue, as a
+        refused write is: waited out, not charged. Any other error is left as
+        it is.
+        """
+        if _read_unavailable(exc):
+            raise VDBConnectionError(
+                f"Milvus filter query failed: {exc!s}", collection_name=self._collection_name
+            ) from exc
 
     async def iter_chunk_metadata(
         self, collection: str, *, partition: str, file_ids: list[str] | None = None, batch_size: int = 500
@@ -2864,13 +3265,12 @@ class MilvusVectorStore(VectorStore):
             filters["file_id"] = file_ids
         creation = asyncio.create_task(
             asyncio.to_thread(
-                self._client.query_iterator,
+                self._bounded_query_iterator,
                 collection_name=self._collection_name,
                 filter=self._build_filter_expr(filters),
                 output_fields=["_id", "partition", "file_id", "indexed_at"],
                 batch_size=batch_size,
                 consistency_level="Strong",
-                timeout=self._timeout,
             )
         )
         pending = None
@@ -2927,9 +3327,15 @@ class MilvusVectorStore(VectorStore):
         if limit is not None and limit <= 0:
             return []
         expr = self._build_filter_expr(filters)
-        if not output_fields:
-            if self._scalar_output_fields is None:
-                description = await asyncio.to_thread(self._client.describe_collection, self._collection_name)
-                self._scalar_output_fields = _scalar_output_fields(description)
-            output_fields = list(self._scalar_output_fields)
-        return await asyncio.to_thread(self._iter_query, expr, output_fields, limit=limit)
+        try:
+            if not output_fields:
+                if self._scalar_output_fields is None:
+                    description = await asyncio.to_thread(
+                        self._client.describe_collection, self._collection_name, timeout=self._timeout
+                    )
+                    self._scalar_output_fields = _scalar_output_fields(description)
+                output_fields = list(self._scalar_output_fields)
+            return await asyncio.to_thread(self._iter_query, expr, output_fields, limit=limit)
+        except (MilvusException, grpc.RpcError) as e:
+            self._raise_if_read_unavailable(e)
+            raise

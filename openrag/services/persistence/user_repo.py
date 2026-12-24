@@ -33,15 +33,20 @@ from __future__ import annotations
 import hashlib
 import os
 import secrets
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime
 from typing import Any
 
 import asyncpg
 from core.config.auth import ADMIN_TOKEN_ENV_VAR, SeedUserConfig
 from core.config.secrets_guard import ALLOW_INSECURE_SECRETS_ENV_VAR, MIN_SECRET_LENGTH, is_known_default
-from core.models.user import ApiKey, PartitionRole, User, UserPartition
+from core.models.catalog import TERMINAL_TASK_STATES
+from core.models.user import ApiKey, FileSlotGrant, PartitionRole, User, UserPartition
 from core.ports.user_repo import UserRepository
+from core.utils.exceptions import ConflictError
 from core.utils.logging import get_logger
+from services.persistence.errors import translates_postgres_errors
 
 logger = get_logger()
 
@@ -55,6 +60,32 @@ def _hash_token(token: str) -> str:
     without instantiating the repo.
     """
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _as_user_conflict(exc: asyncpg.UniqueViolationError) -> ConflictError:
+    """A 409 naming the field another user already holds, never its value.
+
+    asyncpg's message quotes the duplicate (``DETAIL: Key (email)=(…)``), and the
+    API error handler and the OIDC callers log the message they get. The caller
+    raises this ``from None`` so the database error is not chained into a
+    logged traceback either.
+    """
+    constraint = exc.constraint_name or ""
+    for column, label in (("external_user_id", "external user ID"), ("email", "email address")):
+        if column in constraint:
+            return ConflictError(f"Another user already has this {label}.", code="USER_CONFLICT")
+    return ConflictError("This user conflicts with an existing one.", code="USER_CONFLICT")
+
+
+class SlotReleaseBusyError(Exception):
+    """A slot release that may not wait found one of its locks held (``skip_locked``).
+
+    The sweeper's repairs release slots this way: an earlier repair in the same
+    transaction may already hold a user's row, so waiting on a partition, a
+    fence or another user could deadlock with a transaction that holds that
+    lock and waits for the user. The repair is rolled back and retried at the
+    next round.
+    """
 
 
 #: Serialises :meth:`PgUserRepository.ensure_seed_users` across API replicas
@@ -129,6 +160,13 @@ def _resolve_seed_tokens(
     return tokens, refused
 
 
+async def _raise_if_present(conn: asyncpg.Connection, table: str, where: str, *args: Any) -> None:
+    """After a ``SKIP LOCKED`` read found nothing: the row exists, so someone holds it."""
+    if await conn.fetchval(f"SELECT EXISTS (SELECT 1 FROM {table} WHERE {where})", *args):
+        raise SlotReleaseBusyError(f"{table} row held by another transaction")
+
+
+@translates_postgres_errors
 class PgUserRepository(UserRepository):
     """asyncpg-backed implementation of :class:`UserRepository`."""
 
@@ -154,21 +192,25 @@ class PgUserRepository(UserRepository):
         external id, instead of raising a UniqueViolation on the second
         insert.
         """
-        row = await self.pool.fetchrow(
-            """
-            INSERT INTO users (display_name, external_user_id, email,
-                               is_admin, file_quota, file_count, created_at)
-            VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7, NOW()))
-            RETURNING *
-            """,
-            user.display_name,
-            (user.external_user_id.strip() or None) if user.external_user_id else None,
-            (user.email.strip().lower() if user.email else None),
-            user.is_admin,
-            user.file_quota,
-            user.file_count,
-            user.created_at,
-        )
+        try:
+            row = await self.pool.fetchrow(
+                """
+                INSERT INTO users (display_name, external_user_id, email,
+                                   is_admin, file_quota, file_count, created_at, unfinished_jobs_limit)
+                VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7, NOW()), $8)
+                RETURNING *
+                """,
+                user.display_name,
+                (user.external_user_id.strip() or None) if user.external_user_id else None,
+                (user.email.strip().lower() if user.email else None),
+                user.is_admin,
+                user.file_quota,
+                user.file_count,
+                user.created_at,
+                user.unfinished_jobs_limit,
+            )
+        except asyncpg.UniqueViolationError as exc:
+            raise _as_user_conflict(exc) from None
         return self._row_to_user(row)
 
     async def get_user(self, user_id: int) -> User | None:
@@ -243,6 +285,7 @@ class PgUserRepository(UserRepository):
             "email",
             "is_admin",
             "file_quota",
+            "unfinished_jobs_limit",
             "file_count",
             "token",
         }
@@ -258,10 +301,13 @@ class PgUserRepository(UserRepository):
         if not sets:
             return await self.get_user(user_id)
         params.append(user_id)
-        row = await self.pool.fetchrow(
-            f"UPDATE users SET {', '.join(sets)} WHERE id = ${len(params)} RETURNING *",
-            *params,
-        )
+        try:
+            row = await self.pool.fetchrow(
+                f"UPDATE users SET {', '.join(sets)} WHERE id = ${len(params)} RETURNING *",
+                *params,
+            )
+        except asyncpg.UniqueViolationError as exc:
+            raise _as_user_conflict(exc) from None
         if row is None:
             return None
         memberships = await self._fetch_memberships(user_id)
@@ -273,6 +319,382 @@ class PgUserRepository(UserRepository):
 
     async def count_users(self) -> int:
         return await self.pool.fetchval("SELECT COUNT(*)::int FROM users")
+
+    # ── File-quota reservations (#664) ───────────────────────────────
+
+    async def try_reserve_file_slot(
+        self,
+        user_id: int,
+        reservation_id: str,
+        *,
+        default_quota: int,
+        _connection: asyncpg.Connection | None = None,
+    ) -> FileSlotGrant:
+        """See the port. ``_connection`` runs the reservation on the caller's
+        connection: inside the caller's transaction (as a savepoint), so the
+        slot commits or rolls back with the caller's own writes, e.g. a job
+        row inserted by an enqueue (#1431)."""
+        if _connection is not None:
+            async with _connection.transaction():
+                return await self._reserve_file_slot_on(_connection, user_id, reservation_id, default_quota)
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                return await self._reserve_file_slot_on(conn, user_id, reservation_id, default_quota)
+
+    @staticmethod
+    async def _reserve_file_slot_on(
+        conn: asyncpg.Connection,
+        user_id: int,
+        reservation_id: str,
+        default_quota: int,
+    ) -> FileSlotGrant:
+        # The check and the increment are one statement, so the row
+        # lock serialises concurrent admissions: each one re-reads the
+        # count the previous one left. ``COALESCE`` resolves a NULL
+        # per-user quota to the default before the sign test, so a
+        # negative default never lifts an explicit per-user limit.
+        taken = await conn.fetchval(
+            """
+            UPDATE users
+               SET file_count = file_count + 1
+             WHERE id = $1
+               AND NOT is_admin
+               AND COALESCE(file_quota, $2::int) >= 0
+               AND file_count < COALESCE(file_quota, $2::int)
+            RETURNING 1
+            """,
+            user_id,
+            default_quota,
+        )
+        if taken:
+            await conn.execute(
+                "INSERT INTO file_quota_reservations (id, user_id) VALUES ($1, $2)",
+                reservation_id,
+                user_id,
+            )
+            return FileSlotGrant.RESERVED
+        unlimited = await conn.fetchval(
+            "SELECT is_admin OR COALESCE(file_quota, $2::int) < 0 FROM users WHERE id = $1",
+            user_id,
+            default_quota,
+        )
+        return FileSlotGrant.UNLIMITED if unlimited else FileSlotGrant.DENIED
+
+    async def lock_replacement_quota_users(
+        self,
+        conn: asyncpg.Connection,
+        partition: str,
+        file_id: str,
+        replacement_user_id: int,
+        default_quota: int,
+        *,
+        file_exists: bool,
+    ) -> None:
+        """Lock every account charged for this file before the replacement row is inserted.
+
+        One pass, in id order, so two replacements never lock the same users
+        in opposite orders. A holder of a charge on the file is locked
+        ``FOR UPDATE``, and so is the replacing user when the replace can
+        reserve a slot (the file isn't cataloged and the user has a quota).
+
+        The job ``INSERT`` that follows takes ``KEY SHARE`` on the replacing
+        user through its foreign key. When the pass locks another user, the
+        replacing user is locked in it too, ``KEY SHARE`` if it takes no slot:
+        taken later, outside the id order, that lock can close a cycle with a
+        replacement locking the same two users the other way round. When the
+        pass locks no other user, a replacing user that takes no slot is not
+        locked at all, so one account's replaces of different files don't
+        wait on each other.
+        """
+        rows = await conn.fetch(
+            """
+            WITH holders AS (
+                SELECT DISTINCT reservation.user_id
+                  FROM file_quota_reservations reservation
+                  JOIN jobs charged_job ON charged_job.id = reservation.id
+                 WHERE charged_job.partition = $1 AND charged_job.file_id = $2
+                   AND charged_job.lane IS NOT NULL
+            )
+            SELECT users.id,
+                   users.id IN (SELECT user_id FROM holders) AS holds_charge,
+                   users.id = $3 AND NOT $5::boolean AND NOT users.is_admin
+                       AND COALESCE(users.file_quota, $4::int) >= 0 AS takes_slot
+              FROM users
+             WHERE users.id = $3 OR users.id IN (SELECT user_id FROM holders)
+             ORDER BY users.id
+            """,
+            partition,
+            file_id,
+            replacement_user_id,
+            default_quota,
+            file_exists,
+        )
+        locks_another_user = any(row["holds_charge"] and row["id"] != replacement_user_id for row in rows)
+        for row in rows:
+            if row["holds_charge"] or row["takes_slot"]:
+                await conn.execute("SELECT 1 FROM users WHERE id = $1 FOR UPDATE", row["id"])
+            elif locks_another_user:
+                await conn.execute("SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE", row["id"])
+
+    async def transfer_replacement_file_slot(
+        self,
+        conn: asyncpg.Connection,
+        superseded_ids: list[str],
+        replacement_id: str,
+        replacement_user_id: int,
+        default_quota: int,
+        *,
+        file_exists: bool,
+        shared_existing_slot: bool = False,
+    ) -> FileSlotGrant:
+        """Keep a pending-file charge across supersession in the caller's transaction."""
+        user_ids = [
+            row["user_id"]
+            for row in await conn.fetch(
+                "SELECT DISTINCT user_id FROM file_quota_reservations WHERE id = ANY($1::text[])",
+                superseded_ids,
+            )
+        ]
+        # A cataloged file already counts toward quota. Drop any reservation
+        # left by an older replacement that was queued before the file existed.
+        if file_exists:
+            await self._release_locked(conn, user_ids, "id = ANY($1::text[])", superseded_ids)
+            return FileSlotGrant.UNLIMITED
+        if not user_ids:
+            if shared_existing_slot:
+                return FileSlotGrant.UNLIMITED
+            return await self._reserve_file_slot_on(conn, replacement_user_id, replacement_id, default_quota)
+
+        inherited = await conn.fetchval(
+            """
+            UPDATE file_quota_reservations SET id = $2, created_at = clock_timestamp()
+             WHERE id = (
+                 SELECT id FROM file_quota_reservations
+                  WHERE id = ANY($1::text[]) AND user_id = $3
+                  ORDER BY created_at, id LIMIT 1
+             )
+            RETURNING 1
+            """,
+            superseded_ids,
+            replacement_id,
+            replacement_user_id,
+        )
+        await self._release_locked(conn, user_ids, "id = ANY($1::text[])", superseded_ids)
+        if inherited:
+            return FileSlotGrant.RESERVED
+        if not shared_existing_slot:
+            return await self._reserve_file_slot_on(conn, replacement_user_id, replacement_id, default_quota)
+        return FileSlotGrant.UNLIMITED
+
+    async def release_file_slot(self, reservation_id: str) -> bool:
+        async with self.pool.acquire() as conn, conn.transaction():
+            return await self.release_file_slot_on(conn, reservation_id)
+
+    async def release_file_slot_on(
+        self, conn: asyncpg.Connection, reservation_id: str, *, skip_locked: bool = False, file_locked: bool = False
+    ) -> bool:
+        """``release_file_slot`` inside the caller's transaction.
+
+        The queue's settle releases a terminal job's slot in the transaction
+        that settles it (IDX_03B_SPEC I5). It takes the same locks in the same
+        order (partition, fence, user), so a caller that already holds the
+        first two takes nothing new before the user's row.
+
+        With ``skip_locked`` it waits on none of them: a partition, fence, user
+        or successor job another transaction holds raises
+        :class:`SlotReleaseBusyError` instead, and nothing it changed is meant
+        to be kept (the caller rolls back to a savepoint).
+
+        ``file_locked``: the caller took the job's file locks already
+        (``PgJobRepository._lock_queue_file``), and the job's users after them.
+        Taken again here, after the users, a partition that had no row then,
+        and was recreated since and is being deleted, would be waited on while
+        that delete waits on the user (``lock_delete_users_on``): a deadlock.
+        """
+        lock_partition = "FOR KEY SHARE SKIP LOCKED" if skip_locked else "FOR KEY SHARE"
+        lock_row = "FOR UPDATE SKIP LOCKED" if skip_locked else "FOR UPDATE"
+        # The user's row: FOR NO KEY UPDATE still conflicts with every writer
+        # of it and with an account delete, not with a foreign-key check (a
+        # catalog commit's file row naming the user), which a skip-locked
+        # repair would otherwise read as busy for as long as it lasts.
+        lock_user = "FOR NO KEY UPDATE SKIP LOCKED" if skip_locked else "FOR NO KEY UPDATE"
+        reservation_user_id = await conn.fetchval(
+            "SELECT user_id FROM file_quota_reservations WHERE id = $1", reservation_id
+        )
+        if reservation_user_id is None:
+            return False
+        source = await conn.fetchrow(
+            "SELECT partition, file_id FROM jobs WHERE id = $1 AND lane IS NOT NULL AND status = ANY($2::text[])",
+            reservation_id,
+            sorted(state.value for state in TERMINAL_TASK_STATES),
+        )
+        if source and source["file_id"] and not file_locked:
+            # Admission locks the file fence before the quota user. Keep
+            # the same order here so settling a job cannot deadlock with
+            # a replacement or a plain upload for the same file.
+            partition_locked = await conn.fetchval(
+                f"SELECT 1 FROM partitions WHERE partition = $1 {lock_partition}", source["partition"]
+            )
+            if partition_locked is None and skip_locked:
+                await _raise_if_present(conn, "partitions", "partition = $1", source["partition"])
+            if partition_locked is not None:
+                fence = await conn.fetchrow(
+                    f"SELECT holder_id FROM file_fences WHERE partition_name = $1 AND file_id = $2 {lock_row}",
+                    source["partition"],
+                    source["file_id"],
+                )
+                if fence is None and skip_locked:
+                    await _raise_if_present(
+                        conn,
+                        "file_fences",
+                        "partition_name = $1 AND file_id = $2",
+                        source["partition"],
+                        source["file_id"],
+                    )
+        # Lock the quota user after the fence. The reservation is checked
+        # again because another cleanup may have moved or released it while
+        # we acquired the ordered locks.
+        user_locked = await conn.fetchval(f"SELECT id FROM users WHERE id = $1 {lock_user}", reservation_user_id)
+        if user_locked is None and skip_locked:
+            await _raise_if_present(conn, "users", "id = $1", reservation_user_id)
+        current_user_id = await conn.fetchval(
+            "SELECT user_id FROM file_quota_reservations WHERE id = $1", reservation_id
+        )
+        if current_user_id is None:
+            return False
+        if current_user_id != reservation_user_id:
+            return False
+        if source and source["file_id"]:
+            try:
+                # NOWAIT, not SKIP LOCKED: skipping a held successor would hand
+                # the slot to an older one, or release it, instead of waiting.
+                successor = await conn.fetchval(
+                    f"""
+                    SELECT j.id FROM jobs j
+                    JOIN file_quota_reservations r ON r.id = $1 AND r.user_id = j.user_id
+                    WHERE j.partition = $2 AND j.file_id = $3 AND j.lane IS NOT NULL
+                      AND j.status IN ('QUEUED', 'SERIALIZING') AND j.payload->>'replace' = 'true'
+                      AND NOT EXISTS (SELECT 1 FROM file_quota_reservations own WHERE own.id = j.id)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM files f WHERE f.partition_name = j.partition AND f.file_id = j.file_id
+                      )
+                      -- A job the claim would take: not one of a partition
+                      -- deleted since (an orphan), which no worker will run.
+                      AND EXISTS (
+                          SELECT 1 FROM partitions p
+                           WHERE p.partition = j.partition
+                             AND p.id = j.partition_id
+                      )
+                    ORDER BY j.created_at DESC, j.id DESC LIMIT 1 FOR UPDATE OF j{" NOWAIT" if skip_locked else ""}
+                    """,
+                    reservation_id,
+                    source["partition"],
+                    source["file_id"],
+                )
+            except asyncpg.LockNotAvailableError as exc:
+                raise SlotReleaseBusyError("a successor job is held by another transaction") from exc
+            if successor is not None:
+                moved = await conn.fetchval(
+                    "UPDATE file_quota_reservations SET id = $2, created_at = clock_timestamp() WHERE id = $1 RETURNING 1",
+                    reservation_id,
+                    successor,
+                )
+                if moved:
+                    return False
+        return bool(await self._release_locked(conn, [current_user_id], "id = $1", reservation_id))
+
+    async def file_slot_cutoff(self, grace_seconds: float) -> datetime:
+        # ``clock_timestamp()``, the clock that stamps ``created_at``.
+        return await self.pool.fetchval(
+            "SELECT clock_timestamp() - make_interval(secs => $1)",
+            float(grace_seconds),
+        )
+
+    async def release_stale_file_slots(
+        self,
+        *,
+        live_ids: list[str],
+        settled_ids: list[str],
+        created_before: datetime | None,
+    ) -> int:
+        # A NULL cutoff matches no ``created_at``: only settled ids go.
+        eligible = "id <> ALL($1::text[]) AND (id = ANY($2::text[]) OR created_at < $3::timestamptz)"
+        args = (list(live_ids), list(settled_ids), created_before)
+        queue_ids = await self.pool.fetch(
+            f"""
+            SELECT reservation.id
+              FROM file_quota_reservations reservation
+             WHERE ({eligible})
+               AND EXISTS (
+                   SELECT 1 FROM jobs WHERE jobs.id = reservation.id
+                     AND lane IS NOT NULL AND status = ANY($4::text[])
+               )
+             ORDER BY reservation.id
+            """,
+            *args,
+            sorted(state.value for state in TERMINAL_TASK_STATES),
+        )
+        released = 0
+        # The single-job path locks the fence first and can hand off the charge.
+        for row in queue_ids:
+            released += await self.release_file_slot(row["id"])
+
+        eligible += """
+            AND NOT EXISTS (
+                SELECT 1 FROM jobs WHERE jobs.id = file_quota_reservations.id AND lane IS NOT NULL
+            )
+        """
+        async with self.pool.acquire() as conn, conn.transaction():
+            rows = await conn.fetch(f"SELECT DISTINCT user_id FROM file_quota_reservations WHERE {eligible}", *args)
+            released += await self._release_locked(conn, [row["user_id"] for row in rows], eligible, *args)
+        return released
+
+    @staticmethod
+    async def _release_locked(conn: asyncpg.Connection, user_ids: list[int], where: str, *args: Any) -> int:
+        """Delete the reservations matching ``where`` among ``user_ids`` and give their slots back.
+
+        The users rows are locked first, in id order. Deleting a user locks its
+        row and then its reservations (``ON DELETE CASCADE``), and admission and
+        the catalog insert also take the user's row before the reservation, so
+        taking the reservation first here could deadlock with any of them.
+        Eligibility is re-checked by the DELETE once the locks are held, and
+        only the rows it removes are decremented, so two cleanups racing on one
+        slot still release it once. ``where`` binds ``args`` as ``$1``...``$n``.
+        """
+        if not user_ids:
+            return 0
+        locked = await conn.fetch(
+            # NO KEY: as release_file_slot_on, a foreign-key check on the user isn't a writer.
+            "SELECT id FROM users WHERE id = ANY($1::int[]) ORDER BY id FOR NO KEY UPDATE",
+            sorted(set(user_ids)),
+        )
+        if not locked:
+            return 0
+        rows = await conn.fetch(
+            f"DELETE FROM file_quota_reservations WHERE {where} AND user_id = ANY(${len(args) + 1}::int[]) RETURNING user_id",
+            *args,
+            [row["id"] for row in locked],
+        )
+        counts = Counter(row["user_id"] for row in rows)
+        for user_id in sorted(counts):
+            await conn.execute(
+                "UPDATE users SET file_count = GREATEST(file_count - $1, 0) WHERE id = $2",
+                counts[user_id],
+                user_id,
+            )
+        return len(rows)
+
+    async def count_indexed_files(self, user_id: int) -> int | None:
+        return await self.pool.fetchval(
+            """
+            SELECT u.file_count - (
+                SELECT COUNT(*)::int FROM file_quota_reservations r WHERE r.user_id = u.id
+            )
+            FROM users u
+            WHERE u.id = $1
+            """,
+            user_id,
+        )
 
     # ── API keys (stub — table not yet shipped) ──────────────────────
 
@@ -305,6 +727,7 @@ class PgUserRepository(UserRepository):
         email: str | None,
         is_admin: bool,
         file_quota: int | None,
+        unfinished_jobs_limit: int | None = None,
     ) -> dict:
         """TODO(phase-9): remove. Mirror of legacy ``create_user``.
 
@@ -313,20 +736,24 @@ class PgUserRepository(UserRepository):
         """
         plaintext = f"or-{secrets.token_hex(16)}"
         token_hash = _hash_token(plaintext)
-        row = await self.pool.fetchrow(
-            """
-            INSERT INTO users (display_name, external_user_id, email,
-                               token, is_admin, file_quota, file_count, created_at)
-            VALUES ($1, $2, $3, $4, $5, $6, 0, NOW())
-            RETURNING *
-            """,
-            display_name,
-            (external_user_id.strip() or None) if external_user_id else None,
-            (email.strip().lower() if email else None),
-            token_hash,
-            is_admin,
-            file_quota,
-        )
+        try:
+            row = await self.pool.fetchrow(
+                """
+                INSERT INTO users (display_name, external_user_id, email,
+                                   token, is_admin, file_quota, file_count, created_at, unfinished_jobs_limit)
+                VALUES ($1, $2, $3, $4, $5, $6, 0, NOW(), $7)
+                RETURNING *
+                """,
+                display_name,
+                (external_user_id.strip() or None) if external_user_id else None,
+                (email.strip().lower() if email else None),
+                token_hash,
+                is_admin,
+                file_quota,
+                unfinished_jobs_limit,
+            )
+        except asyncpg.UniqueViolationError as exc:
+            raise _as_user_conflict(exc) from None
         return {
             "id": row["id"],
             "display_name": row["display_name"],
@@ -335,6 +762,7 @@ class PgUserRepository(UserRepository):
             "token": plaintext,
             "is_admin": row["is_admin"],
             "file_quota": row["file_quota"],
+            "unfinished_jobs_limit": row["unfinished_jobs_limit"],
             "file_count": row["file_count"],
         }
 
@@ -360,6 +788,7 @@ class PgUserRepository(UserRepository):
             "token": plaintext,
             "is_admin": row["is_admin"],
             "file_quota": row["file_quota"],
+            "unfinished_jobs_limit": row["unfinished_jobs_limit"],
             "file_count": row["file_count"],
         }
 
@@ -390,6 +819,7 @@ class PgUserRepository(UserRepository):
             "email": row["email"],
             "is_admin": row["is_admin"],
             "file_quota": row["file_quota"],
+            "unfinished_jobs_limit": row["unfinished_jobs_limit"],
             "file_count": row["file_count"],
             "memberships": [
                 {
@@ -420,6 +850,7 @@ class PgUserRepository(UserRepository):
                 "email": r["email"],
                 "is_admin": r["is_admin"],
                 "file_quota": r["file_quota"],
+                "unfinished_jobs_limit": r["unfinished_jobs_limit"],
                 "file_count": r["file_count"],
                 "created_at": r["created_at"].isoformat() if r["created_at"] else None,
             }
@@ -457,10 +888,13 @@ class PgUserRepository(UserRepository):
             params.append(value)
             sets.append(f"{key} = ${len(params)}")
         params.append(user_id)
-        result = await self.pool.execute(
-            f"UPDATE users SET {', '.join(sets)} WHERE id = ${len(params)}",
-            *params,
-        )
+        try:
+            result = await self.pool.execute(
+                f"UPDATE users SET {', '.join(sets)} WHERE id = ${len(params)}",
+                *params,
+            )
+        except asyncpg.UniqueViolationError as exc:
+            raise _as_user_conflict(exc) from None
         if not result.endswith(" 1"):
             raise ValueError(f"User {user_id} not found")
 
@@ -837,6 +1271,7 @@ class PgUserRepository(UserRepository):
             is_admin=row["is_admin"],
             is_active=True,
             file_quota=row["file_quota"],
+            unfinished_jobs_limit=row["unfinished_jobs_limit"],
             file_count=row["file_count"],
             created_at=created,
             updated_at=created,
@@ -854,4 +1289,4 @@ class PgUserRepository(UserRepository):
         )
 
 
-__all__ = ["PgUserRepository", "_hash_token"]
+__all__ = ["PgUserRepository", "SlotReleaseBusyError", "_hash_token"]

@@ -28,10 +28,21 @@ const queryData = vi.hoisted(() => ({
   partitions: [makePartition()],
   isError: false,
   isLoading: false,
+  isLoadingError: false,
+  isRefetchError: false,
+  tasksIsLoadingError: false,
+  tasksIsError: false,
+  tasksIsRefetchError: false,
+  tasksIsLoading: false,
+  refetch: vi.fn(),
 }));
 const permissions = vi.hoisted(() => ({
   canCreatePartition: true,
   canManagePartitions: false,
+  canViewSystem: false,
+}));
+const actorList = vi.hoisted(() => ({
+  backend: undefined as "ray" | "queue" | undefined,
 }));
 const authUser = vi.hoisted(() => ({
   is_admin: false,
@@ -42,14 +53,32 @@ vi.mock("@tanstack/react-query", () => ({
     const key = queryKey[0];
     if (key === "partitions") {
       return {
-        data: { partitions: queryData.partitions },
+        data: queryData.isLoadingError ? undefined : { partitions: queryData.partitions },
         isError: queryData.isError,
         isLoading: queryData.isLoading,
+        isLoadingError: queryData.isLoadingError,
+        isRefetchError: queryData.isRefetchError,
+        isFetching: false,
+        refetch: queryData.refetch,
       };
     }
     if (key === "tasks") {
       return {
-        data: { tasks: [] },
+        data: queryData.tasksIsLoadingError ? undefined : { tasks: [] },
+        isLoading: queryData.tasksIsLoading,
+        isError: queryData.tasksIsError,
+        isLoadingError: queryData.tasksIsLoadingError,
+        isRefetchError: queryData.tasksIsRefetchError,
+        isFetching: false,
+        refetch: queryData.refetch,
+      };
+    }
+    if (key === "actors") {
+      return {
+        data: {
+          actors: [{ actor_id: "a1", name: "TaskStateManager", class_name: "TaskStateManager", state: "ALIVE", namespace: "openrag" }],
+          backend: actorList.backend,
+        },
         isLoading: false,
       };
     }
@@ -76,7 +105,7 @@ vi.mock("@/lib/auth", () => ({
 vi.mock("@/lib/permissions", () => ({
   usePermissions: () => ({
     canManageUsers: false,
-    canViewSystem: false,
+    canViewSystem: permissions.canViewSystem,
     canManagePartitions: permissions.canManagePartitions,
     canCreatePartition: permissions.canCreatePartition,
     canWrite: (role: string | null | undefined) => role === "editor" || role === "owner",
@@ -88,9 +117,18 @@ describe("OverviewPage quick actions", () => {
     sessionStorage.clear();
     permissions.canCreatePartition = true;
     permissions.canManagePartitions = false;
+    permissions.canViewSystem = false;
+    actorList.backend = undefined;
     authUser.is_admin = false;
     queryData.isError = false;
     queryData.isLoading = false;
+    queryData.isLoadingError = false;
+    queryData.isRefetchError = false;
+    queryData.tasksIsLoadingError = false;
+    queryData.tasksIsError = false;
+    queryData.tasksIsRefetchError = false;
+    queryData.tasksIsLoading = false;
+    queryData.refetch.mockClear();
     queryData.partitions = [makePartition()];
   });
 
@@ -219,6 +257,7 @@ describe("OverviewPage quick actions", () => {
 
   it("does not show a derived upload action while partitions fail to load", () => {
     queryData.isError = true;
+    queryData.isLoadingError = true;
 
     render(
       <MemoryRouter>
@@ -229,6 +268,49 @@ describe("OverviewPage quick actions", () => {
     expect(screen.queryByRole("button", { name: /upload documents/i })).toBeNull();
     expect(screen.queryByRole("link", { name: /upload documents/i })).toBeNull();
     expect(screen.queryByText("Create Partition to Upload")).toBeNull();
+  });
+
+  it("keeps derived actions based on cached partitions after a refresh failure", () => {
+    queryData.isError = true;
+    queryData.isRefetchError = true;
+
+    render(
+      <MemoryRouter>
+        <OverviewPage />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByRole("button", { name: /upload documents/i })).not.toBeNull();
+    expect(screen.getAllByText(/previously loaded value/)).not.toHaveLength(0);
+  });
+
+  it("does not show a zero-job summary when the task request fails", () => {
+    queryData.tasksIsLoadingError = true;
+    queryData.tasksIsError = true;
+
+    render(
+      <MemoryRouter>
+        <OverviewPage />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByText("Active Jobs unavailable")).not.toBeNull();
+    expect(screen.getByText("Recent jobs could not be loaded")).not.toBeNull();
+    expect(screen.queryByText("No jobs found.")).toBeNull();
+    expect(screen.getAllByRole("button", { name: "Retry" })).not.toHaveLength(0);
+  });
+
+  it("keeps the recent-job summary visible and labels it stale after refresh fails", () => {
+    queryData.tasksIsRefetchError = true;
+
+    render(
+      <MemoryRouter>
+        <OverviewPage />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByText(/Showing previously loaded jobs/)).not.toBeNull();
+    expect(screen.queryByText("Recent jobs could not be loaded")).toBeNull();
   });
 
   it("hides upload guidance when nothing is writable and partition creation is unavailable", () => {
@@ -243,5 +325,38 @@ describe("OverviewPage quick actions", () => {
     expect(screen.queryByRole("button", { name: /upload documents/i })).toBeNull();
     expect(screen.queryByRole("link", { name: /upload documents/i })).toBeNull();
     expect(screen.queryByText("Create Partition to Upload")).toBeNull();
+  });
+});
+
+describe("OverviewPage system status", () => {
+  beforeEach(() => {
+    permissions.canViewSystem = true;
+    actorList.backend = undefined;
+  });
+
+  it.each([["ray" as const], [undefined]])("shows the Ray actors with backend %s", (backend) => {
+    actorList.backend = backend;
+
+    render(
+      <MemoryRouter>
+        <OverviewPage />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByText("Ray actors")).not.toBeNull();
+    expect(screen.getByText("1/1 alive")).not.toBeNull();
+  });
+
+  it("hides the Ray actors with the queue backend, which runs none", () => {
+    actorList.backend = "queue";
+
+    render(
+      <MemoryRouter>
+        <OverviewPage />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByText("System status")).not.toBeNull();
+    expect(screen.queryByText("Ray actors")).toBeNull();
   });
 });

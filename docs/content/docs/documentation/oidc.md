@@ -89,7 +89,13 @@ Browser              OpenRag           IdP (Keycloak)
 - `/auth/login` — Start Authorization Code + PKCE flow
 - `/auth/callback` — Handle IdP redirect, create session
 - `/auth/backchannel-logout` — IdP-driven revocation (OIDC spec)
-- `/auth/logout` — RP-initiated logout (local + IdP)
+- `/auth/logout` — RP-initiated logout (local + IdP). The admin UI's logout goes here, and so does
+  Chat's: logging out of Chat clears the session cookie and tries to revoke the session at once,
+  then the page reload that follows is sent to `/auth/logout`, which tries again if that failed and
+  ends the IdP session. A revocation that fails both times is logged, and the session stays valid
+  until it expires, though the browser no longer holds its cookie. Chat logout does this only for a
+  request from Chat's own page (`Sec-Fetch-Site: same-origin`, or no Fetch Metadata); from any other
+  origin it clears the browser's cookies and nothing else.
 - `/auth/me` — Debug endpoint (returns current user + session expiry)
 
 **Database:**
@@ -398,6 +404,27 @@ Each group in the configured claim is matched as:
 A group that names a partition which does not exist yet is **skipped with a warning** — it never
 blocks the login. Create the partition first (any indexing call auto-creates it), then the next
 login will attach the membership.
+
+A sync step that would *take access away* — lowering a role, removing a membership (with
+`OIDC_GROUP_SYNC_PRUNE=true`), or the read needed to know whether to — must succeed: if it fails, the
+login is refused with a 503 (`OIDC group sync failed`, cause in the server log) rather than opening a
+session with rights the token has withdrawn. The user can retry once the database is reachable. A
+token with no usable groups claim withdraws nothing (see above), so its login goes on.
+
+Memberships are synced at login only. A role lowered in the IdP takes effect at the user's next
+successful login, and so does a group removed in the IdP when `OIDC_GROUP_SYNC_PRUNE=true`; without
+it, a removed group leaves the membership in place. Until that login, the user's open sessions and
+API token keep the previous access. To take access away at once, remove the membership through the
+API, or regenerate the user's token (`POST /users/{user_id}/regenerate_token`), which also ends their
+OIDC sessions.
+
+Sync follows the IdP even when that takes a partition's **last owner** away (a role lowered, or the
+membership pruned), unlike the membership API, which refuses that with a 409. The partition keeps its
+documents, editors and viewers, but nobody can manage its members, change its presets or delete it
+until it has an owner again; a warning naming the partition is logged (`partition has no owner left`). To restore
+one, give a user the partition's owner group in the IdP: their next login makes them owner. An
+admin, member or not, can also add an owner through the API meanwhile. When ownership
+moves from one user to another in the IdP, the partition is ownerless only until the new owner logs in.
 
 > **`is_admin` is never derived from groups.** Admin remains an explicit operator action
 > (`POST /users/` or `PATCH /users/{id}`), the same hard boundary as [Claim Mapping](#claim-mapping-optional).
@@ -819,7 +846,20 @@ curl -X PATCH http://localhost:8080/users/42 \
   -d '{"external_user_id": "<new-sub-value>"}'
 ```
 
-Server logs record the attempted `sub` at `WARNING` level so admins can copy it over without having to decode the token themselves.
+Server logs record a stable SHA-256 hash of the OIDC `sub` (`sub_hash`) instead of the raw subject value.
+
+To identify the account associated with a log entry:
+
+1. Retrieve the user's exact `sub` from your identity provider (for example, Keycloak: **Users** → open the user → copy the **ID** field).
+2. Calculate its SHA-256 hash locally:
+   ```bash
+   printf '%s' "$OIDC_SUB" | sha256sum
+   ```
+   Set `OIDC_SUB` to the subject value retrieved from your identity provider. Do not share the raw subject or access token in logs or external services.
+3. Compare the resulting hash with the `sub_hash` in the OpenRAG log entry.
+4. Once you have identified the account, update its `external_user_id` using the admin-only `PATCH /users/{user_id}` endpoint shown above.
+
+**Seed-managed accounts:** Accounts provisioned through `auth.seed_users` are for bearer-token use. If an OIDC `sub` matches one of these accounts, login is rejected with `403`; changing the seed entry does not make that account eligible for OIDC login. Do not use seed configuration to link an OIDC identity to a seed-managed account.
 
 ### 5. "session not found" or "session expired"
 
@@ -868,6 +908,10 @@ Server logs record the attempted `sub` at `WARNING` level so admins can copy it 
 - **SameSite=Lax**: CSRF protection; allows top-level navigation but not cross-site subresource requests
 - **Path=/**: Cookies sent for all paths
 - **No Domain**: Host-only (not shared with subdomains)
+- **Logout from another site**: `/auth/logout` accepts a top-level navigation from any site (the IdP
+  redirects there), but answers `403` to a request that isn't one, such as an `<img>` or a `fetch`,
+  when it comes from another site, a sibling subdomain (`same-site`) included. Call it by navigating
+  to it, as the admin UI does.
 
 ### Token Encryption at Rest
 

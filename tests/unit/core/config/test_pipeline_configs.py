@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
+from core.chunking.factory import create_chunker
 from core.config.indexation_pipeline import IndexationPipelineConfig
 from core.config.presets import PresetsConfig
 from core.config.retrieval import InfinityRerankerConfig, OpenAIRerankerConfig, TEIRerankerConfig
 from core.config.retrieval_pipeline import RetrievalPipelineConfig
+from core.models.document import ProcessedDocument, TextBlock
 from pydantic import ValidationError
 
 
@@ -57,10 +61,12 @@ def test_indexation_pipeline_accepts_preset_scoped_stt_and_asr_prompt():
     assert cfg.asr_transcription_prompt_name == "meeting-diarization"
 
 
-def test_retrieval_pipeline_rejects_unknown_type():
-    """Retrieval presets reject unsupported retrieval modes."""
-    with pytest.raises(ValidationError):
-        RetrievalPipelineConfig(type="unknown")
+def test_retrieval_pipeline_ignores_the_removed_retriever_fields():
+    """A client may still send the fields of the removed multiQuery / hyde retrievers: they are ignored."""
+    removed = {"type": "hyde", "llm": "rewriter", "hyde_prompt_name": "h", "multi_query_prompt_name": "m"}
+    config = RetrievalPipelineConfig(**removed)
+
+    assert set(removed).isdisjoint(config.model_dump())
 
 
 @pytest.mark.parametrize("provider", [InfinityRerankerConfig, OpenAIRerankerConfig, TEIRerankerConfig])
@@ -120,3 +126,16 @@ def test_default_chunker_is_structured_section():
     # A default that is not registered would fail every partition at chunker
     # build time (create_chunker) rather than at config load.
     assert ChunkerConfig().name in chunking_registry
+
+
+def test_a_stored_preset_still_setting_prepend_heading_path_loads_and_keeps_its_header():
+    """Presets live in the database, so one saved with this removed option must not break indexing."""
+    config = IndexationPipelineConfig.model_validate(
+        {"chunking": {"name": "structured_section", "chunk_size": 60, "prepend_heading_path": False}}
+    )
+    chunker = create_chunker(SimpleNamespace(chunker=config.chunking))
+    document = ProcessedDocument(
+        document_id="d", text_blocks=[TextBlock(text="Some body text here.")], metadata={"filename": "report.pdf"}
+    )
+
+    assert chunker.chunk(document, partition="p")[0].text.startswith("[Source: report.pdf")

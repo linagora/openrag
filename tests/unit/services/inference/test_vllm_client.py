@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gc
 import json
 from unittest.mock import AsyncMock
 
@@ -36,6 +37,29 @@ def _clean_breakers():
     for breaker in _breakers.values():
         breaker.close()
     _breakers.clear()
+
+
+async def _unretrieved_task_errors(coro) -> list[str]:
+    """Await *coro*, then return the "Task exception was never retrieved"
+    contexts asyncio reports once the leftover tasks are garbage collected."""
+    loop = asyncio.get_running_loop()
+    previous = loop.get_exception_handler()
+    recorded: list[str] = []
+
+    def handler(_loop, ctx):
+        if "never retrieved" in ctx["message"]:
+            recorded.append(f"{ctx['message']}: {ctx.get('future')!r}")
+
+    loop.set_exception_handler(handler)
+    try:
+        await coro
+        for _ in range(3):
+            await asyncio.sleep(0)
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(previous)
+    return recorded
 
 
 def _make_transport(handler):
@@ -146,6 +170,42 @@ class TestVLLMClient:
         client._client = AsyncMock()
         client._client.post = fail
         with pytest.raises(InferenceConnectionError):
+            await client.chat([{"role": "user", "content": "hi"}])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("error", [httpx.RemoteProtocolError("server closed"), httpx.ReadError("reset")])
+    async def test_a_connection_dropped_mid_response_is_a_connection_error(self, error):
+        """The adapter audit (#1574): no raw httpx error leaves the client."""
+
+        async def fail(*a, **kw):
+            raise error
+
+        client = VLLMClient(endpoint="http://vllm:8000/v1", model_name="m")
+        client._client = AsyncMock()
+        client._client.post = fail
+        with pytest.raises(InferenceConnectionError):
+            await client.chat([{"role": "user", "content": "hi"}])
+        with pytest.raises(InferenceConnectionError):
+            await client.generate("hi")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error",
+        [
+            httpx.UnsupportedProtocol("Request URL has an unsupported protocol 'ftp://'."),
+            httpx.LocalProtocolError("bad header"),
+        ],
+    )
+    async def test_a_request_that_cannot_be_sent_is_not_an_outage(self, error):
+        """A wrong URL scheme or a malformed request needs a fix, not a wait (review of #1574)."""
+
+        async def fail(*a, **kw):
+            raise error
+
+        client = VLLMClient(endpoint="http://vllm:8000/v1", model_name="m")
+        client._client = AsyncMock()
+        client._client.post = fail
+        with pytest.raises(type(error)):
             await client.chat([{"role": "user", "content": "hi"}])
 
     @pytest.mark.asyncio
@@ -445,6 +505,113 @@ async def test_a_refused_stream_says_whether_the_key_was_the_callers(
             pass
 
     assert info.value.status_code == 401
+    assert info.value.caller_shaped is caller_shaped
+
+
+class _BrokenStream(httpx.AsyncByteStream):
+    """A 200 whose body breaks off after its first line."""
+
+    def __init__(self, exc: Exception) -> None:
+        self.exc = exc
+
+    async def __aiter__(self):
+        yield b'data: {"choices":[{"delta":{"content":"Hel"}}]}\n'
+        raise self.exc
+
+
+_CALLER_ENDPOINT = {"base_url": "https://caller-llm.example/v1", "api_key": "caller-key"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        (httpx.ConnectError("refused"), InferenceConnectionError),
+        (httpx.ReadTimeout("timed out"), InferenceTimeoutError),
+    ],
+    ids=lambda v: type(v).__name__ if isinstance(v, Exception) else None,
+)
+@pytest.mark.parametrize(
+    ("override", "caller_shaped"),
+    [({}, False), (_CALLER_ENDPOINT, True)],
+    ids=["openrag-endpoint", "caller-endpoint"],
+)
+async def test_a_failed_stream_says_whether_the_endpoint_was_the_callers(
+    monkeypatch: pytest.MonkeyPatch, failure: Exception, expected: type, override: dict, caller_shaped: bool
+) -> None:
+    """A connection refused or a timeout on the caller's own endpoint is
+    theirs: the API's log levels read ``caller_shaped``."""
+    monkeypatch.setenv("LLM_OVERRIDE_ALLOW_CUSTOM_ENDPOINT", "true")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if isinstance(failure, httpx.ConnectError):
+            raise failure
+        return httpx.Response(200, stream=_BrokenStream(failure))
+
+    client = VLLMClient(endpoint="http://vllm:8000/v1", model_name="test-model", api_key="k")
+    client._client = httpx.AsyncClient(transport=_make_transport(handler))
+
+    with pytest.raises(expected) as info:
+        async for _ in client.stream_chat([{"role": "user", "content": "hi"}], metadata={"llm_override": override}):
+            pass
+
+    assert info.value.caller_shaped is caller_shaped
+
+
+@pytest.mark.asyncio
+async def test_a_dropped_stream_raises_the_transport_error_as_it_is() -> None:
+    """Not wrapped: the client of a streamed chat still gets the generic error
+    event for it. The stream filter learns whose endpoint it was from
+    ``targets_caller_endpoint`` instead."""
+    client = VLLMClient(endpoint="http://vllm:8000/v1", model_name="test-model", api_key="k")
+    drop = httpx.RemoteProtocolError("peer closed connection")
+    client._client = httpx.AsyncClient(
+        transport=_make_transport(lambda req: httpx.Response(200, stream=_BrokenStream(drop)))
+    )
+
+    with pytest.raises(httpx.RemoteProtocolError):
+        async for _ in client.stream_chat([{"role": "user", "content": "hi"}]):
+            pass
+
+
+@pytest.mark.parametrize(
+    ("allow", "override", "expected"),
+    [
+        (True, _CALLER_ENDPOINT, True),
+        # Not honoured without the opt-in: the call goes to OpenRag's endpoint.
+        (False, _CALLER_ENDPOINT, False),
+        # A model-only override still sends OpenRag's key to OpenRag's endpoint.
+        (True, {"model": "another-model"}, False),
+        (True, {}, False),
+    ],
+)
+def test_targets_caller_endpoint_follows_the_override_it_honours(
+    monkeypatch: pytest.MonkeyPatch, allow: bool, override: dict, expected: bool
+) -> None:
+    monkeypatch.setenv("LLM_OVERRIDE_ALLOW_CUSTOM_ENDPOINT", "true" if allow else "false")
+    client = VLLMClient(endpoint="http://vllm:8000/v1", model_name="test-model", api_key="k")
+
+    assert client.targets_caller_endpoint({"llm_override": override}) is expected
+    assert client.targets_caller_endpoint(None) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("override", "caller_shaped"),
+    [({}, False), (_CALLER_ENDPOINT, True)],
+    ids=["openrag-endpoint", "caller-endpoint"],
+)
+async def test_invalid_json_says_whether_the_endpoint_was_the_callers(
+    monkeypatch: pytest.MonkeyPatch, override: dict, caller_shaped: bool
+) -> None:
+    monkeypatch.setenv("LLM_OVERRIDE_ALLOW_CUSTOM_ENDPOINT", "true")
+    client = VLLMClient(endpoint="http://vllm:8000/v1", model_name="test-model", api_key="k")
+    client._client = httpx.AsyncClient(transport=_make_transport(lambda req: httpx.Response(200, text="not json")))
+
+    with pytest.raises(InferenceError) as info:
+        await client.chat([{"role": "user", "content": "hi"}], metadata={"llm_override": override})
+
+    assert info.value.status_code == 502
     assert info.value.caller_shaped is caller_shaped
 
 
@@ -916,6 +1083,32 @@ class TestVLLMEmbedder:
         assert sorted(cancelled) == ["slow1", "slow2"]  # both slow batches were cancelled
 
     @pytest.mark.asyncio
+    async def test_embed_leaves_no_unretrieved_task_exception_when_several_batches_fail(self):
+        """#1299: tqdm.gather re-raises the first failed batch and abandons the
+        other wrapper tasks, so a second failed batch logs "Task exception was
+        never retrieved". Both fail before embed() gets to cancel anything."""
+        embedder = VLLMEmbedder(endpoint="http://x", model_name="m", batch_size=1, embed_concurrency=5)
+
+        async def fake_embed_batch(texts: list[str], *, offset: int = 0) -> list[list[float]]:
+            raise EmbeddingAPIError("boom", model_name="m", base_url="http://x", error="boom")
+
+        embedder._embed_batch = fake_embed_batch  # type: ignore[method-assign]
+        # Record only the type: an ExceptionInfo's traceback would keep the
+        # abandoned tasks alive past the gc.collect() in the helper.
+        raised: list[type[BaseException]] = []
+
+        async def run():
+            try:
+                await embedder.embed(["a", "b", "c"])
+            except EmbeddingAPIError as exc:
+                raised.append(type(exc))
+
+        recorded = await _unretrieved_task_errors(run())
+
+        assert raised == [EmbeddingAPIError]
+        assert recorded == []
+
+    @pytest.mark.asyncio
     async def test_embed_empty_returns_empty(self):
         def handler(req: httpx.Request) -> httpx.Response:  # pragma: no cover - must not be called
             raise AssertionError("no request should be sent for empty input")
@@ -1167,6 +1360,18 @@ class TestVLLMVision:
 
         result = await self._make_vision(handler).caption_image(b"\x89PNG\r\n\x1a\n", prompt="What is this?")
         assert result == "A red car"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("error", [httpx.RemoteProtocolError("server closed"), httpx.ReadError("reset")])
+    async def test_a_caption_whose_connection_drops_mid_response_is_a_connection_error(self, error):
+        """The adapter audit (#1574): an image caption on the indexing path, as the LLM calls."""
+
+        def handler(_req: httpx.Request) -> httpx.Response:
+            raise error
+
+        with pytest.raises(InferenceConnectionError) as raised:
+            await self._make_vision(handler).caption_image(b"\x89PNG\r\n\x1a\n")
+        assert isinstance(raised.value.__cause__, type(error))
 
     @staticmethod
     def _png(width: int, height: int) -> bytes:

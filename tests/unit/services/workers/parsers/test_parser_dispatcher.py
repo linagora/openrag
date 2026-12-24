@@ -5,10 +5,13 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+from core.config.indexation_pipeline import IndexationPipelineConfig
 from core.models.document import Document, DocumentType, ProcessedDocument, TextBlock
+from core.utils.exceptions import PdfLoaderNeedsRayError
 from services.workers.parsers.parser_dispatcher import (
     ParserDispatcher,
     build_caption_vlm,
+    lane_for,
 )
 
 
@@ -20,6 +23,8 @@ def _config(
     vlm_base_url="",
     vlm_enable_thinking=None,
     openai_loader_enable_thinking=None,
+    whisper_lang_detector=False,
+    indexing_backend="ray",
 ) -> SimpleNamespace:
     file_loaders = SimpleNamespace(
         pdf=pdf,
@@ -42,7 +47,7 @@ def _config(
         model_name="asr-model",
         timeout=60,
         direct_upload_suffixes={".mp3", ".wav"},
-        use_whisper_lang_detector=False,
+        use_whisper_lang_detector=whisper_lang_detector,
         max_concurrent_chunks=1,
     )
     loader = SimpleNamespace(
@@ -50,6 +55,10 @@ def _config(
         image_captioning=image_captioning,
         openai=openai,
         transcriber=transcriber,
+        indexing_backend=indexing_backend,
+        xlsx_batch_size=512,
+        xlsx_limits={"max_batch_bytes": 1024},
+        xlsx_charts="without_hidden_data",
     )
     vlm = SimpleNamespace(
         base_url=vlm_base_url,
@@ -82,6 +91,8 @@ class _FakeParser:
         ("a.docx", DocumentType.DOCX, "docx"),
         ("a.doc", DocumentType.DOC, "doc"),
         ("a.pptx", DocumentType.PPTX, "pptx"),
+        ("a.xlsx", DocumentType.XLSX, "xlsx"),
+        ("a.xlsm", DocumentType.XLSX, "xlsx"),
         ("a.eml", DocumentType.EML, "eml"),
         ("a.png", DocumentType.IMAGE, "image"),
         ("a.svg", DocumentType.IMAGE, "image"),
@@ -107,6 +118,22 @@ def test_resolve_pdf_backend_variants() -> None:
 def test_resolve_audio_backend_openai() -> None:
     disp = ParserDispatcher(_config(audio="OpenAIAudioLoader"))
     assert disp._resolve_audio_backend("mp3") == "audio_client"
+
+
+def test_xlsx_builder_passes_streaming_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
+    import services.workers.parsers.parser_dispatcher as dispatcher
+
+    monkeypatch.setattr(dispatcher, "_create", lambda module, name, **kwargs: (module, name, kwargs))
+
+    module, name, kwargs = ParserDispatcher(_config())._build("xlsx")
+
+    assert module == "core.indexing.parsers.tabular.xlsx_parser"
+    assert name == "xlsx"
+    assert kwargs == {
+        "batch_size": 512,
+        "limits": {"max_batch_bytes": 1024},
+        "charts": "without_hidden_data",
+    }
 
 
 def test_audio_client_receives_live_transcription_prompt_resolver(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -142,6 +169,27 @@ def test_audio_client_receives_live_stt_endpoint_resolver(monkeypatch: pytest.Mo
     )._build_audio_client()
 
     assert client._transcription_endpoint_resolver is resolver
+
+
+@pytest.mark.parametrize(
+    ("backend", "engines", "detects"),
+    [("ray", "ray", True), ("queue", "ray", False), ("ray", "local", False)],
+    ids=["ray api", "queue api", "queue worker with a ray environment"],
+)
+def test_the_whisper_language_detector_runs_only_on_ray(
+    monkeypatch: pytest.MonkeyPatch, backend: str, engines: str, detects: bool
+) -> None:
+    """It is a Ray actor: without Ray the speech-to-text endpoint's language, or its own detection, applies."""
+    import services.workers.parsers.parser_dispatcher as dispatcher
+
+    monkeypatch.setattr(dispatcher, "_create", lambda _module, _name, **kwargs: kwargs["client"])
+
+    client = ParserDispatcher(
+        _config(audio="OpenAIAudioLoader", whisper_lang_detector=True, indexing_backend=backend),
+        pdf_engines=engines,
+    )._build_audio_client()
+
+    assert (client._language_detector is not None) is detects
 
 
 def test_unsupported_pdf_config_raises() -> None:
@@ -423,3 +471,56 @@ def test_configure_pymupdf_pool_pushes_the_loader_settings():
         )
     finally:
         pymupdf_mod.configure_pool(pymupdf_mod.PyMuPDFPoolSettings())
+
+
+@pytest.mark.parametrize(
+    ("filename", "mimetype", "pdf_loader", "strategy", "expected", "audio_loader"),
+    [
+        ("report.pdf", None, "MarkerLoader", None, "gpu-marker", "LocalWhisperLoader"),
+        ("report.pdf", None, "DoclingLoader", None, "gpu-docling", "LocalWhisperLoader"),
+        ("report.pdf", None, "PyMuPDFLoader", "docling", "gpu-docling", "LocalWhisperLoader"),
+        ("report.pdf", None, "MarkerLoader", "pymupdf", "cpu", "LocalWhisperLoader"),
+        ("report.pdf", None, "DotsOCRLoader", None, "cpu", "LocalWhisperLoader"),
+        ("report", "application/pdf", "OpenAILoader", "marker", "gpu-marker", "LocalWhisperLoader"),
+        ("mail.eml", None, "DoclingLoader", "pymupdf", "gpu-docling", "LocalWhisperLoader"),
+        ("mail.eml", None, "PyMuPDFLoader", "marker", "cpu", "LocalWhisperLoader"),
+        ("recording.mp3", None, "MarkerLoader", None, "cpu", "OtherAudioLoader"),
+        ("recording.mp3", None, "MarkerLoader", None, "cpu", "LocalWhisperLoader"),
+        ("recording.mp3", None, "MarkerLoader", None, "cpu", "OpenAIAudioLoader"),
+    ],
+)
+def test_lane_for_matches_parser_routing(filename, mimetype, pdf_loader, strategy, expected, audio_loader):
+    preset = IndexationPipelineConfig(parsing_strategy=strategy)
+    from core.models.catalog import QUEUE_LANES
+
+    lane = lane_for(filename, mimetype, preset, _config(pdf=pdf_loader, audio=audio_loader))
+    assert lane == expected
+    assert lane in QUEUE_LANES
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("loader", ["MarkerLoader", "DoclingLoader"])
+async def test_a_process_with_no_engine_refuses_the_pdfs_that_need_one(monkeypatch, loader) -> None:
+    """Nothing converts, and the refused loader doesn't start the parse watchdog's series:
+    it would never move again."""
+    import core.observability.ray_metrics as rm
+
+    stamped: list[str] = []
+    monkeypatch.setattr(rm, "_WATCHDOG_SEEDED", set())
+    monkeypatch.setattr(rm, "record_parse_completion", lambda pool, **_: stamped.append(pool) or True)
+    disp = ParserDispatcher(_config(pdf=loader), pdf_engines="none")
+
+    with pytest.raises(PdfLoaderNeedsRayError, match=loader) as refused:
+        await disp.parse(Document(filename="a.pdf", content_type=DocumentType.PDF, raw_bytes=b"%PDF-1.4"))
+
+    assert (refused.value.status_code, refused.value.code) == (409, "PDF_LOADER_NEEDS_RAY")
+    assert stamped == []
+
+
+@pytest.mark.asyncio
+async def test_a_process_with_no_engine_still_parses_the_rest() -> None:
+    disp = ParserDispatcher(_config(pdf="MarkerLoader"), pdf_engines="none")
+
+    processed = await disp.parse(_text_document())
+
+    assert [block.text for block in processed.text_blocks] == ["x"]

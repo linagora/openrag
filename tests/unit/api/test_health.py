@@ -43,7 +43,10 @@ async def test_readiness_rejects_incomplete_startup(async_client_factory, contai
     }
 
 
-@pytest.mark.parametrize("dependency_status,expected_status", [("ok", 200), ("unavailable", 503), ("timeout", 503)])
+@pytest.mark.parametrize(
+    "dependency_status,expected_status",
+    [("ok", 200), ("unavailable", 503), ("timeout", 503), ("migration_required", 503)],
+)
 async def test_readiness_reports_dependency_status(async_client_factory, dependency_status, expected_status):
     checks = {"postgres": "ok", "milvus": dependency_status}
     snapshot = ReadinessSnapshot(checks=checks)
@@ -250,3 +253,22 @@ async def test_readiness_without_model_discovery_does_not_gate_on_the_embedder(a
         response = await client.get("/ready")
     assert "embedder" not in response.json()["checks"]
     assert response.status_code == 200
+
+
+@pytest.mark.parametrize("backend_check", ["ray", "queue"])
+@pytest.mark.parametrize("check_status,expected_status", [("ok", 200), ("unavailable", 503), ("timeout", 503)])
+async def test_the_backends_check_gates_readiness(async_client_factory, backend_check, check_status, expected_status):
+    """With INDEXING_BACKEND=queue, the jobs table replaces the task-state actor; the answer keeps its shape (#1600)."""
+    checks = {"postgres": "ok", "milvus": "ok", backend_check: check_status}
+    app = FastAPI()
+    app.include_router(router)
+    app.state.container = SimpleNamespace(
+        is_initialized=True,
+        readiness_service=SimpleNamespace(
+            snapshot=AsyncMock(return_value=ReadinessSnapshot(checks=checks)), requires_embedder=False
+        ),
+    )
+    async with async_client_factory(app) as client:
+        response = await client.get("/ready")
+    assert response.status_code == expected_status
+    assert response.json()["checks"] == checks

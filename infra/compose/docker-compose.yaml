@@ -16,9 +16,12 @@ x-openrag-env: &openrag_env
   # the font at a bind-mounted dir the app user owns, so the ~15MB download
   # happens once and persists across restarts.
   FONT_PATH: ${FONT_PATH:-/app/data/fonts/GoNotoCurrent-Regular.ttf}
+  # The entrypoint uses this Compose-resolved address when the shared env file
+  # leaves UVICORN_FORWARDED_ALLOW_IPS empty.
+  OPENRAG_ADMIN_UI_PROXY_IP: ${OPENRAG_ADMIN_UI_PROXY_IP:-172.31.253.200}
 
 x-openrag: &openrag_template
-  image: linagoraai/openrag:v2.3.3
+  image: linagoraai/openrag:v2.3.8
   # Start as root so entrypoint.sh can grant GID-0 write on the bind-mounted
   # writable dirs (data/, the HF cache) — which a non-root container
   # can't write when Docker auto-creates them root-owned — then it immediately
@@ -60,7 +63,6 @@ x-openrag: &openrag_template
     # (or a writable host path) override the running code. Uncomment for local
     # development; keep it off in production.
     # - ../../openrag:/app/openrag # For dev mode
-    - ${SHARED_ENV:-./.env}:/ray_mount/.env # Shared environment variables (falls back to ./.env)
   ports:
     - ${APP_PORT:-8080}:${APP_iPORT:-8080}
     # The Ray dashboard (8265) is not published: it has no authentication and
@@ -72,7 +74,8 @@ x-openrag: &openrag_template
       aliases:
         - openrag
   env_file:
-    - ${SHARED_ENV:-.env}
+    - ./proxy-defaults.env
+    - ${OPENRAG_ENV_FILE:-.env}
   environment:
     <<: *openrag_env
   shm_size: 10.24gb
@@ -119,7 +122,7 @@ x-vllm: &vllm_template
 services:
   # ── Admin UI (React SPA + nginx, same-origin reverse proxy to the API) ──
   admin-ui:
-    image: linagoraai/openrag-admin-ui:v2.3.3
+    image: linagoraai/openrag-admin-ui:v2.3.8
     build:
       context: ../..
       dockerfile: infra/docker/ui.Dockerfile
@@ -137,6 +140,9 @@ services:
     restart: unless-stopped
     ports:
       - "${ADMIN_UI_PORT:-8081}:8080"
+    networks:
+      default:
+        ipv4_address: ${OPENRAG_ADMIN_UI_PROXY_IP:-172.31.253.200}
     # No depends_on the API: nginx resolves the `openrag` network alias (shared by
     # the GPU and CPU API variants) at request time, so this works under any
     # profile and starts even before the backend is ready.
@@ -182,11 +188,78 @@ services:
         condition: service_healthy
     # No hard dependency on vllm-cpu (see the GPU service above).
 
+  # The indexing queue's CPU worker: claims the `cpu` lane's jobs
+  # from Postgres and runs them without Ray. Off until the queue is the default
+  # indexing backend. Start it next to the API with
+  # `docker compose --profile "" --profile queue up -d` (GPU) or
+  # `--profile cpu --profile queue` (CPU): `--profile queue` alone leaves the
+  # API out. It refuses to start without FILE_FENCES=postgres and
+  # INDEXING_SECRETS_KEY in the env file. Audio goes to the speech-to-text
+  # endpoint: the local Whisper loader runs on Ray. Set here, not in the env
+  # file, so a Ray API next to it keeps its own audio loader.
+  indexing-worker-cpu:
+    <<: *openrag_template
+    environment:
+      <<: *openrag_env
+      AUDIOLOADER: OpenAIAudioLoader
+    command: ["uv", "run", "--no-dev", "-m", "di.indexing_worker", "--lane", "cpu", "--shutdown-grace", "25"]
+    # Not the API: no published ports, and not under the API's `openrag` alias.
+    ports: []
+    networks:
+      default: {}
+    deploy: {}
+    # The longest stop, every step bounded: --shutdown-grace (25 s); then a
+    # stopped job waits for a vector write already sent (up to vectordb.timeout,
+    # 120 s by default, so nothing lands after the give-back), while a job
+    # reporting its outcome gets 30 s more and up to 60 s for a report in
+    # flight; then the job's cleanup (10 s), give-back (10 s), callback (15 s)
+    # and upload settlement (15 s); then the stage history's drain (10 s), the
+    # callbacks left to finish (15 s), the heartbeat's stop (35 s), the
+    # container's (20 s, the sweeper and the pools) and the threads a stopped
+    # job left running (5 s). About 282 s in all. A
+    # job past the grace is given back before SIGKILL (#1103); Compose's
+    # default of 10 s would kill the worker first. Raise it with
+    # vectordb.timeout.
+    stop_grace_period: 300s
+    restart: on-failure
+    profiles:
+      - "queue"
+    depends_on:
+      rdb:
+        condition: service_started
+      milvus:
+        condition: service_healthy
+
+  compose-postgres-secret-check:
+    image: python:3.12-slim
+    user: "${OPENRAG_PREFLIGHT_UID:-1000}:${OPENRAG_PREFLIGHT_GID:-1000}"
+    command: ["python3", "/workspace/scripts/gen_env.py", "--check-compose-postgres"]
+    environment:
+      OPENRAG_PREFLIGHT_ALLOW_INSECURE_OVERRIDE: ${ALLOW_INSECURE_SECRETS-}
+      OPENRAG_PREFLIGHT_ALLOW_INSECURE_OVERRIDE_SET: ${ALLOW_INSECURE_SECRETS+set}
+      OPENRAG_PREFLIGHT_SHARED_ENV: /run/openrag/shared.env
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in your .env}
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - ../../scripts/gen_env.py:/workspace/scripts/gen_env.py:ro
+      - ../../openrag/core:/workspace/openrag/core:ro
+      - ${OPENRAG_ENV_FILE:-./.env}:/run/openrag/shared.env:ro
+    network_mode: none
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
+
   rdb:
     image: postgres:15
     environment:
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in your .env}
       - POSTGRES_USER=${POSTGRES_USER:-root}
+    depends_on:
+      compose-postgres-secret-check:
+        condition: service_completed_successfully
     volumes:
       - ${DB_VOLUME:-../../db}:/var/lib/postgresql/data
       - ../../scripts/postgres-init:/docker-entrypoint-initdb.d:ro
@@ -236,6 +309,15 @@ services:
     # For details see https://github.com/vllm-project/vllm/issues/21179
     profiles:
       - "cpu"
+
+networks:
+  default:
+    ipam:
+      config:
+        # Keep the proxy address outside the dynamic pool so it cannot be
+        # assigned to an ordinary container while the proxy is stopped.
+        - subnet: ${OPENRAG_COMPOSE_SUBNET:-172.31.253.0/24}
+          ip_range: ${OPENRAG_COMPOSE_DYNAMIC_RANGE:-172.31.253.0/25}
 
 volumes:
   appdata:

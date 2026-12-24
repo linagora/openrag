@@ -27,6 +27,7 @@ from core.config.endpoints import (
     custom_endpoint_override_enabled,
 )
 from core.embeddings import Embedder, embedder_registry
+from core.embeddings.embedder import embedding_request_permit
 from core.llm import LLM, llm_registry
 from core.observability.inference_metrics import record_inference, record_usage_from_response
 from core.utils.exceptions import (
@@ -39,8 +40,8 @@ from core.utils.exceptions import (
     InferenceTimeoutError,
 )
 from core.utils.logging import get_logger
+from core.utils.progress import gather_with_progress
 from core.vlm import VLM, vlm_registry
-from tqdm.asyncio import tqdm
 
 from ._call_log import log_llm_call
 from ._circuit_breaker import with_circuit_breaker
@@ -110,11 +111,13 @@ def _record_stream_usage(line: str) -> bool:
     return isinstance(payload, dict) and payload.get("choices") == [] and isinstance(payload.get("usage"), dict)
 
 
-def _parse_response(resp: httpx.Response) -> dict:
+def _parse_response(resp: httpx.Response, *, caller_shaped: bool = False) -> dict:
     try:
         return resp.json()
     except ValueError as e:
-        raise InferenceError(f"Invalid JSON from inference server ({resp.url}): {e}", status_code=502) from e
+        raise InferenceError(
+            f"Invalid JSON from inference server ({resp.url}): {e}", status_code=502, caller_shaped=caller_shaped
+        ) from e
 
 
 # A literal backslash followed by "u" and anything other than 4 hex digits.
@@ -451,16 +454,21 @@ class VLLMClient(LLM):
             resp = await self._client.post(f"{base_url}/completions", json=payload, headers=headers)
             resp.raise_for_status()
         except httpx.ConnectError as exc:
-            raise InferenceConnectionError(f"Cannot reach LLM at {base_url}") from exc
+            raise InferenceConnectionError(f"Cannot reach LLM at {base_url}", caller_shaped=overridden) from exc
         except httpx.TimeoutException as exc:
-            raise InferenceTimeoutError(f"LLM request timed out at {base_url}") from exc
+            raise InferenceTimeoutError(f"LLM request timed out at {base_url}", caller_shaped=overridden) from exc
+        except (httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+            # A connection dropped mid-response (a restart): an outage, as a refused one is.
+            raise InferenceConnectionError(
+                f"Lost the connection to LLM at {base_url}", caller_shaped=overridden
+            ) from exc
         except httpx.HTTPStatusError as exc:
             raise InferenceError(
                 f"LLM error ({exc.response.status_code}): {exc.response.text[:500]}",
                 status_code=exc.response.status_code,
                 caller_shaped=overridden,
             ) from exc
-        return _parse_response(resp)
+        return _parse_response(resp, caller_shaped=overridden)
 
     @with_inference_metrics("chat", capture_usage=True)
     @with_circuit_breaker("llm", skip_if=_targets_client_endpoint)
@@ -479,16 +487,25 @@ class VLLMClient(LLM):
             resp = await self._client.post(f"{base_url}/chat/completions", json=payload, headers=headers)
             resp.raise_for_status()
         except httpx.ConnectError as exc:
-            raise InferenceConnectionError(f"Cannot reach LLM at {base_url}") from exc
+            raise InferenceConnectionError(f"Cannot reach LLM at {base_url}", caller_shaped=overridden) from exc
         except httpx.TimeoutException as exc:
-            raise InferenceTimeoutError(f"LLM request timed out at {base_url}") from exc
+            raise InferenceTimeoutError(f"LLM request timed out at {base_url}", caller_shaped=overridden) from exc
+        except (httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+            # A connection dropped mid-response (a restart): an outage, as a refused one is.
+            raise InferenceConnectionError(
+                f"Lost the connection to LLM at {base_url}", caller_shaped=overridden
+            ) from exc
         except httpx.HTTPStatusError as exc:
             raise InferenceError(
                 f"LLM error ({exc.response.status_code}): {exc.response.text[:500]}",
                 status_code=exc.response.status_code,
                 caller_shaped=overridden,
             ) from exc
-        return _parse_response(resp)
+        return _parse_response(resp, caller_shaped=overridden)
+
+    def targets_caller_endpoint(self, metadata: object) -> bool:
+        # The condition under which _resolve_overrides honours the endpoint.
+        return bool(self._allow_custom_endpoint and client_llm_override(metadata).get("base_url"))
 
     async def stream_chat(self, messages: list[dict[str, str]], **kwargs) -> AsyncIterator[str]:
         base_url, model, headers, overridden = self._resolve_overrides(kwargs)
@@ -531,10 +548,12 @@ class VLLMClient(LLM):
                         outcome = "success"
                     yield line
         except httpx.ConnectError as exc:
-            raise InferenceConnectionError(f"Cannot reach LLM at {base_url}") from exc
+            raise InferenceConnectionError(f"Cannot reach LLM at {base_url}", caller_shaped=overridden) from exc
         except httpx.TimeoutException as exc:
             outcome = "timeout"
-            raise InferenceTimeoutError(f"LLM streaming request timed out at {base_url}") from exc
+            raise InferenceTimeoutError(
+                f"LLM streaming request timed out at {base_url}", caller_shaped=overridden
+            ) from exc
         except (GeneratorExit, asyncio.CancelledError):
             # Closed or cancelled by the consumer. After `[DONE]` that is the
             # normal end; before it, the client gave up — not a provider error.
@@ -624,7 +643,8 @@ class VLLMEmbedder(Embedder):
         if not texts:
             return []
         if len(texts) <= self._batch_size:
-            return await self._embed_batch(texts)
+            async with embedding_request_permit():
+                return await self._embed_batch(texts)
 
         # Keep each batch's start index: it is what turns a batch-local suspect
         # position back into a position in `texts`.
@@ -633,16 +653,17 @@ class VLLMEmbedder(Embedder):
         semaphore = asyncio.Semaphore(self._embed_concurrency)
 
         async def _run(batch: list[str], offset: int) -> list[list[float]]:
-            async with semaphore:
+            # This document's bound, then a permit of the budget every
+            # indexing file shares, when the caller set one.
+            async with semaphore, embedding_request_permit():
                 return await self._embed_batch(batch, offset=offset)
 
-        # Explicit tasks so that when one batch fails we can cancel the rest.
-        # tqdm.gather (like asyncio.gather) propagates the first exception but
-        # leaves the other in-flight batches running, where they would keep
-        # consuming embedder capacity after embed() has already failed.
+        # Explicit tasks so that when one batch fails we can cancel the rest:
+        # the gather propagates the first exception but leaves the other
+        # in-flight batches running, consuming embedder capacity.
         tasks = [asyncio.ensure_future(_run(batch, offset)) for batch, offset in zip(batches, offsets, strict=True)]
         try:
-            results = await tqdm.gather(
+            results = await gather_with_progress(
                 *tasks,
                 desc=f"Embedding {len(texts)} chunks ({len(batches)} batches of {self._batch_size})",
             )
@@ -1024,6 +1045,9 @@ class VLLMVision(VLLMClient, VLM):
             raise InferenceConnectionError(f"Cannot reach VLM at {self._endpoint}") from exc
         except httpx.TimeoutException as exc:
             raise InferenceTimeoutError(f"VLM request timed out at {self._endpoint}") from exc
+        except (httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+            # A connection dropped mid-response (a restart): an outage, as a refused one is.
+            raise InferenceConnectionError(f"Lost the connection to VLM at {self._endpoint}") from exc
         except httpx.HTTPStatusError as exc:
             raise InferenceError(
                 f"VLM error ({exc.response.status_code}): {exc.response.text[:500]}",

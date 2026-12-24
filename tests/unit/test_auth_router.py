@@ -18,8 +18,12 @@ at import time) through its dependency graph, so we stub that module in
 
 from __future__ import annotations
 
+import hashlib
 import sys
+import traceback
 import types
+from datetime import datetime
+from pathlib import Path
 
 import pytest
 
@@ -47,23 +51,21 @@ def _install_dependencies_stub() -> dict[str, types.ModuleType | None]:
     sys.modules["services.workers.bootstrap"] = stub
 
     def _logger():
-        logger = types.SimpleNamespace(
-            debug=lambda *args, **kwargs: None,
-            info=lambda *args, **kwargs: None,
-            warning=lambda *args, **kwargs: None,
-            error=lambda *args, **kwargs: None,
-            exception=lambda *args, **kwargs: None,
-        )
-        logger.bind = lambda *args, **kwargs: logger
+        from loguru import logger
+
         return logger
 
     logger_stub = types.ModuleType("core.utils.logging")
     logger_stub.escape_markup = lambda s: s.replace("\\", "\\\\").replace("<", "\\<").replace(">", "\\>")
-    logger_stub.mask_email = (
-        lambda email: f"{email.partition('@')[0][0]}***@{email.partition('@')[2]}"
+    logger_stub.mask_email = lambda email: (
+        f"{email.partition('@')[0][0]}***@{email.partition('@')[2]}"
         if isinstance(email, str) and "@" in email and email.partition("@")[0]
         else "***"
     )
+    logger_stub.hash_oidc_sub = lambda sub: hashlib.sha256(sub.encode("utf-8")).hexdigest()
+    logger_stub.safe_exception_stack = lambda exc: [
+        f"{Path(frame.filename).name}:{frame.name}:{frame.lineno}" for frame in traceback.extract_tb(exc.__traceback__)
+    ]
     logger_stub.get_logger = _logger
     sys.modules["core.utils.logging"] = logger_stub
     return previous_modules
@@ -82,6 +84,7 @@ _PREVIOUS_MODULES = _install_dependencies_stub()
 from api.routers.auth.oidc import router as auth_router  # noqa: E402
 from core.auth.chainlit import (  # noqa: E402
     CHAINLIT_AUTH_COOKIE_NAME,
+    CHAINLIT_IDP_LOGOUT_COOKIE_NAME,
     CHAINLIT_LOGOUT_COOKIE_NAME,
     CHAINLIT_LOGOUT_SIGNAL_HEADER,
     CHAINLIT_TOKEN_COOKIE_MAX_AGE_SECONDS,
@@ -261,6 +264,14 @@ def test_callback_flow_error_returns_json_and_clears_state(oidc_env, client, stu
     assert any(STATE_COOKIE_NAME in c for c in _set_cookies(r))
 
 
+def test_callback_refused_by_group_sync_sets_no_session_cookie(oidc_env, client, stub):
+    stub.raise_on["callback"] = OIDCFlowError("OIDC group sync failed", status_code=503)
+    r = client.get("/auth/callback?code=c&state=s", follow_redirects=False)
+    assert r.status_code == 503
+    assert r.json()["detail"] == "OIDC group sync failed"
+    assert not any(SESSION_COOKIE_NAME in c for c in _set_cookies(r))
+
+
 # ---------------------------------------------------------------------------
 # POST /auth/backchannel-logout
 # ---------------------------------------------------------------------------
@@ -297,7 +308,41 @@ def test_logout_redirects_to_idp_and_clears_session(oidc_env, client, stub):
     assert r.status_code == 302
     assert r.headers["location"] == stub.logout_target
     assert stub.calls == [("logout", "sess")]
-    assert any(SESSION_COOKIE_NAME in c and ("Max-Age=0" in c or "expires=" in c.lower()) for c in _set_cookies(r))
+    assert _cleared(r, SESSION_COOKIE_NAME)
+
+
+def _cleared(response, name) -> bool:
+    """Whether the response deletes the root-scoped cookie ``name``."""
+    for cookie in _set_cookies(response):
+        pair, *attributes = (part.strip() for part in cookie.split(";"))
+        if pair.split("=", 1)[0] != name:
+            continue
+        parsed = {key.lower(): value for key, _, value in (attribute.partition("=") for attribute in attributes)}
+        if parsed.get("max-age") == "0" and parsed.get("path") == "/":
+            return True
+    return False
+
+
+def test_logout_after_chat_logout_reads_the_handoff_cookie_and_clears_it(oidc_env, client, stub):
+    r = client.get(
+        "/auth/logout",
+        cookies={CHAINLIT_IDP_LOGOUT_COOKIE_NAME: "sess"},
+        follow_redirects=False,
+    )
+    assert r.status_code == 302
+    assert stub.calls == [("logout", "sess")]
+    assert _cleared(r, CHAINLIT_IDP_LOGOUT_COOKIE_NAME)
+    assert _cleared(r, SESSION_COOKIE_NAME)
+
+
+def test_callback_clears_a_pending_chat_logout(oidc_env, client, stub):
+    r = client.get(
+        "/auth/callback?code=ac&state=st",
+        cookies={STATE_COOKIE_NAME: "raw-state", CHAINLIT_IDP_LOGOUT_COOKIE_NAME: "old-session"},
+        follow_redirects=False,
+    )
+    assert r.status_code == 302
+    assert _cleared(r, CHAINLIT_IDP_LOGOUT_COOKIE_NAME)
 
 
 def test_logout_without_idp_target_confirms_in_place(oidc_env, client, stub):
@@ -308,11 +353,13 @@ def test_logout_without_idp_target_confirms_in_place(oidc_env, client, stub):
     assert any(SESSION_COOKIE_NAME in c for c in _set_cookies(r))
 
 
-def test_logout_blocks_cross_site_non_navigation_csrf(oidc_env, client, stub):
-    # A forged <img>/fetch request is cross-site and not a top-level navigation.
+@pytest.mark.parametrize("site", ["cross-site", "same-site"])
+def test_logout_blocks_non_navigation_csrf_from_another_site(oidc_env, client, stub, site):
+    # A forged <img>/fetch request is not a top-level navigation. same-site
+    # too: a sibling subdomain gets the Lax session cookie sent with it.
     r = client.get(
         "/auth/logout",
-        headers={"sec-fetch-site": "cross-site", "sec-fetch-mode": "no-cors"},
+        headers={"sec-fetch-site": site, "sec-fetch-mode": "no-cors"},
         cookies={SESSION_COOKIE_NAME: "sess"},
         follow_redirects=False,
     )
@@ -320,11 +367,12 @@ def test_logout_blocks_cross_site_non_navigation_csrf(oidc_env, client, stub):
     assert stub.calls == []  # session never revoked
 
 
-def test_logout_allows_cross_site_top_level_navigation(oidc_env, client, stub):
+@pytest.mark.parametrize("site", ["cross-site", "same-site"])
+def test_logout_allows_top_level_navigation_from_another_site(oidc_env, client, stub, site):
     # The IdP RP-initiated logout redirect is a genuine top-level navigation.
     r = client.get(
         "/auth/logout",
-        headers={"sec-fetch-site": "cross-site", "sec-fetch-mode": "navigate"},
+        headers={"sec-fetch-site": site, "sec-fetch-mode": "navigate"},
         cookies={SESSION_COOKIE_NAME: "sess"},
         follow_redirects=False,
     )
@@ -450,3 +498,20 @@ def test_clear_chainlit_session_deletes_handoff_cookie(authenticated_client):
     assert f"Path={CHAINLIT_TOKEN_COOKIE_PATH}" in cookie
     assert "Max-Age=0" in cookie or "expires=" in cookie.lower()
     assert any(CHAINLIT_AUTH_COOKIE_NAME in c and "Max-Age=0" in c for c in cookies)
+
+
+def test_me_returns_the_session_expiry_with_its_utc_offset():
+    """Without the offset, a browser reads the stored UTC time as its own local time."""
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def bind_session(request, call_next):
+        request.state.user = {"id": 7, "email": "alice@example.com"}
+        request.state.oidc_session = {"id": 3, "session_expires_at": datetime(2026, 1, 1, 12, 0)}
+        return await call_next(request)
+
+    app.include_router(auth_router)
+
+    response = TestClient(app).get("/auth/me")
+
+    assert response.json()["session_expires_at"] == "2026-01-01T12:00:00+00:00"

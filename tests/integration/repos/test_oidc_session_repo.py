@@ -2,13 +2,37 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 
 import pytest
+import pytest_asyncio
 from core.models.user import OIDCSession, User
+from services.auth.session_tokens import session_now
 from services.storage.postgres_store import PostgresStore
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")]
+
+
+@pytest_asyncio.fixture(
+    autouse=True,
+    loop_scope="session",
+    params=["UTC", "Asia/Tokyo", "America/New_York"],
+)
+async def _database_timezone(request, postgres_store: PostgresStore):
+    """Run every test here with the database in UTC, east of it and west of it.
+
+    A session's expiry must not depend on the database's ``TimeZone``. East of
+    UTC a shifted check hides live sessions; west of it, it keeps expired ones.
+    """
+    pool = postgres_store.pool
+    database = await pool.fetchval("SELECT current_database()")
+    # The setting reaches new connections only, so the pool's are replaced.
+    await pool.execute(f"ALTER DATABASE \"{database}\" SET timezone TO '{request.param}'")
+    await pool.expire_connections()
+    assert await pool.fetchval("SHOW timezone") == request.param
+    yield
+    await pool.execute(f'ALTER DATABASE "{database}" RESET timezone')
+    await pool.expire_connections()
 
 
 async def _seed_user(store: PostgresStore) -> User:
@@ -26,12 +50,7 @@ def _session(
     revoked: bool = False,
     expires_in: timedelta = timedelta(hours=1),
 ) -> OIDCSession:
-    # The ``oidc_sessions`` columns are TIMESTAMP WITHOUT TIME ZONE — the
-    # OIDCSession defaults are tz-aware UTC. Production callers strip tzinfo
-    # before insert; mirroring that here keeps the repo a thin pass-through
-    # (the timezone-column mismatch is a separate carryover from the legacy
-    # schema and not in scope for Phase 7F).
-    now = datetime.now(UTC).replace(tzinfo=None)
+    now = session_now()
     revoked_at = now if revoked else None
     return OIDCSession(
         session_token_hash=token_hash,
@@ -59,6 +78,14 @@ class TestCreateGet:
         # try to crypt them, that lives in the auth service.
         assert created.id_token_encrypted == b"id-token-bytes"
         assert created.refresh_token_encrypted == b"refresh-token-bytes"
+
+    async def test_default_timestamps_are_stored_in_utc(self, postgres_store: PostgresStore):
+        user = await _seed_user(postgres_store)
+        created = await postgres_store.oidc_session_repo.create_session(
+            OIDCSession(session_token_hash="hash-defaults", user_id=user.id, sub="kc-oidc-sub"),
+        )
+        for stored in (created.created_at, created.access_token_expires_at, created.session_expires_at):
+            assert abs(stored - session_now()) < timedelta(minutes=1)
 
     async def test_get_by_token_hash(self, postgres_store: PostgresStore):
         user = await _seed_user(postgres_store)
@@ -90,7 +117,56 @@ class TestCreateGet:
         assert await postgres_store.oidc_session_repo.get_by_token_hash("hash-expired") is None
 
 
+class TestRecentlyRevoked:
+    """The lookup logout uses for the IdP hint of a session Chat logout just revoked."""
+
+    async def test_a_session_revoked_just_now_is_found(self, postgres_store: PostgresStore):
+        repo = postgres_store.oidc_session_repo
+        user = await _seed_user(postgres_store)
+        created = await repo.create_session(_session(user.id, token_hash="hash-chat-logout"))
+        await repo.revoke_session(created.id)
+
+        found = await repo.get_recently_revoked_by_token_hash("hash-chat-logout", within=timedelta(seconds=60))
+
+        assert found is not None
+        assert found.id_token_encrypted == b"id-token-bytes"
+
+    async def test_a_session_that_expired_after_its_revocation_is_found(self, postgres_store: PostgresStore):
+        repo = postgres_store.oidc_session_repo
+        user = await _seed_user(postgres_store)
+        created = await repo.create_session(_session(user.id, token_hash="hash-expired-logout"))
+        await repo.revoke_session(created.id)
+        await repo.update_session(created.id, session_expires_at=session_now() - timedelta(seconds=1))
+
+        assert await repo.get_recently_revoked_by_token_hash("hash-expired-logout", within=timedelta(seconds=60))
+
+    async def test_a_live_session_is_not_found(self, postgres_store: PostgresStore):
+        repo = postgres_store.oidc_session_repo
+        user = await _seed_user(postgres_store)
+        await repo.create_session(_session(user.id, token_hash="hash-live"))
+
+        assert await repo.get_recently_revoked_by_token_hash("hash-live", within=timedelta(seconds=60)) is None
+
+    async def test_a_session_revoked_earlier_is_not_found(self, postgres_store: PostgresStore):
+        repo = postgres_store.oidc_session_repo
+        user = await _seed_user(postgres_store)
+        created = await repo.create_session(_session(user.id, token_hash="hash-old-logout"))
+        await repo.update_session(created.id, revoked_at=session_now() - timedelta(minutes=2))
+
+        assert await repo.get_recently_revoked_by_token_hash("hash-old-logout", within=timedelta(seconds=60)) is None
+
+
 class TestRevoke:
+    async def test_a_revocation_is_stamped_in_utc(self, postgres_store: PostgresStore):
+        repo = postgres_store.oidc_session_repo
+        user = await _seed_user(postgres_store)
+        created = await repo.create_session(_session(user.id))
+        await repo.revoke_session(created.id)
+
+        [stored] = await repo.get_by_sid("sess-1")
+
+        assert abs(stored.revoked_at - session_now()) < timedelta(minutes=1)
+
     async def test_revoke_by_sid_marks_all(self, postgres_store: PostgresStore):
         user = await _seed_user(postgres_store)
         await postgres_store.oidc_session_repo.create_session(

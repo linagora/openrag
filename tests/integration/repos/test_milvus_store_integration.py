@@ -8,14 +8,10 @@ and auto-skip when the configured Milvus host is not reachable.
 Run locally against the dev compose stack:
 
     docker compose up -d milvus
-    uv run pytest tests/integration/test_milvus_store_integration.py -m integration
+    uv run pytest tests/integration/repos/test_milvus_store_integration.py -m integration
 
-Lives under ``tests/integration/`` per the Phase 13C target test layout
-(``tests/{unit,integration,load}``) — see
-``docs/refactoring/REFACTORING_STRATEGY_v1.md``. Pure-logic tests (filter
-expressions, ID coercion, ABC discipline) stay colocated at
-``openrag/services/storage/test_milvus_store.py`` until the Phase 13C sweep
-relocates them under ``tests/unit/``.
+Pure-logic tests (filter expressions, ID coercion, ABC discipline) are in
+``tests/unit/services/storage/test_milvus_store.py``.
 """
 
 from __future__ import annotations
@@ -30,8 +26,9 @@ from unittest.mock import AsyncMock
 import pytest
 from core.config.infrastructure import VectorDBConfig
 from core.models.chunk import Chunk, ChunkType
+from core.utils.exceptions import VDBSchemaMigrationRequiredError
 from pymilvus import DataType
-from services.storage.milvus_store import MilvusVectorStore, analyzer_params
+from services.storage.milvus_store import SCHEMA_VERSION_PROPERTY_KEY, MilvusVectorStore, analyzer_params
 
 pytestmark = pytest.mark.integration
 
@@ -89,6 +86,61 @@ async def test_catalog_guard_and_reconciliation_with_real_stores(dense_only_stor
     assert {r["file_id"] for r in rows} == {"live", "legacy"}
     assert await catalog.file_exists_in_partition("missing", "reconcile_a")
     assert await vectors.query_ids_by_filter("default", {"partition": "reconcile_b"})
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_orphan_sweep_with_real_stores(dense_only_store, postgres_store):
+    """Times round-trip exactly between Milvus and Postgres, so only stale chunks go."""
+    from core.models.catalog import DocumentRecord
+    from services.storage.orphan_sweep import sweep_partition
+
+    vectors = dense_only_store
+    await vectors.initialize(_EMBEDDING_DIM, _FIELD)
+    catalog = postgres_store.document_repo
+    partition = "sweep_a"
+    await postgres_store.partition_repo.create_partition(partition)
+    # Microseconds on purpose: a store that rounded them would make current chunks look older.
+    current = datetime.now(UTC).replace(microsecond=123456) - timedelta(days=1)
+    stale = current - timedelta(days=1)
+    for file_id in ("live", "replaced"):
+        await catalog.create_document(DocumentRecord(file_id=file_id, partition=partition))
+    await catalog.pool.execute("UPDATE files SET indexed_at = $1 WHERE partition_name = $2", current, partition)
+    await postgres_store.pool.execute(
+        "INSERT INTO jobs (id, status, partition, file_id, lane) VALUES ('running', 'SERIALIZING', $1, 'busy', 'cpu')",
+        partition,
+    )
+    await vectors.upsert(
+        [
+            _chunk("live", partition, 0.1, document_id="live"),
+            _chunk("replaced, current", partition, 0.2, document_id="replaced"),
+        ],
+        indexed_at=current,
+        vector_field=_FIELD,
+    )
+    await vectors.upsert(
+        [
+            _chunk("replaced, stale", partition, 0.3, document_id="replaced"),
+            _chunk("orphan", partition, 0.4, document_id="orphan"),
+            _chunk("busy", partition, 0.5, document_id="busy"),
+        ],
+        indexed_at=stale,
+        vector_field=_FIELD,
+    )
+
+    async def texts() -> list[str]:
+        rows = await vectors.query_chunks_by_filter("default", {"partition": partition}, output_fields=["text"])
+        return sorted(r["text"] for r in rows)
+
+    report = [e async for e in sweep_partition(catalog, vectors, "default", partition, page_size=2)]
+    assert report[-1]["orphan_chunks"] == 1
+    assert report[-1]["replaced_chunks"] == 1
+    assert report[-1]["busy_chunks_skipped"] == 1
+    assert report[-1]["deleted_chunks"] == 0
+    assert len(await texts()) == 5
+
+    swept = [e async for e in sweep_partition(catalog, vectors, "default", partition, page_size=2, delete=True)]
+    assert swept[-1]["deleted_chunks"] == 2
+    assert await texts() == ["busy", "live", "replaced, current"]
 
 
 # ---------------------------------------------------------------------------
@@ -262,6 +314,25 @@ class TestEndToEnd:
         # Second call must not raise and must not re-create.
         await hybrid_store.initialize(_EMBEDDING_DIM, _FIELD)
         assert hybrid_store._loaded is True
+
+    @pytest.mark.asyncio
+    async def test_health_check_reads_the_schema_version_stamped_on_the_collection(
+        self, hybrid_store: MilvusVectorStore, hybrid_config: VectorDBConfig
+    ) -> None:
+        """Readiness reads the version where this Milvus and client store it (#1064)."""
+        await hybrid_store.initialize(_EMBEDDING_DIM, _FIELD)
+        await hybrid_store.check_health()
+
+        name = hybrid_config.collection_name
+        hybrid_store._client.alter_collection_properties(name, properties={SCHEMA_VERSION_PROPERTY_KEY: "0"})
+        awaiting_migration = MilvusVectorStore(hybrid_config)
+        with pytest.raises(VDBSchemaMigrationRequiredError):
+            await awaiting_migration.check_health()
+
+        hybrid_store._client.alter_collection_properties(
+            name, properties={SCHEMA_VERSION_PROPERTY_KEY: str(hybrid_config.schema_version)}
+        )
+        await awaiting_migration.check_health()
 
     @pytest.mark.asyncio
     async def test_full_upsert_preserves_existing_auto_id(self, dense_only_store: MilvusVectorStore) -> None:
@@ -548,6 +619,49 @@ class TestDeleteByFilter:
             await hybrid_store.delete_by_filter({"partition": "all"})
 
 
+class TestQueueAttemptVectors:
+    """IDX_03B_SPEC section 4, against a real Milvus: R12e and I3."""
+
+    @pytest.mark.asyncio
+    async def test_r12e_only_the_new_attempts_chunks_remain(self, dense_only_store: MilvusVectorStore) -> None:
+        from services.workers.stages.store import remove_attempt_vectors, remove_earlier_attempt_vectors
+
+        store = dense_only_store
+        await store.initialize(_EMBEDDING_DIM, _FIELD)
+
+        def attempt_chunk(text: str, seed: float, attempt: int) -> Chunk:
+            return _chunk(
+                text,
+                "p1",
+                seed,
+                document_id="file-1",
+                _openrag_indexing_task_id="job-1",
+                _openrag_indexing_attempt=attempt,
+            )
+
+        # Attempt 1 died after inserting part of its chunks.
+        await store.upsert([attempt_chunk("a1", 0.1, 1), attempt_chunk("b1", 0.2, 1)], vector_field=_FIELD)
+        # Another job's chunks of the same file must survive every cleanup.
+        await store.upsert(
+            [_chunk("other", "p1", 0.3, document_id="file-1", _openrag_indexing_task_id="job-0")],
+            vector_field=_FIELD,
+        )
+        common = {"partition": "p1", "file_id": "file-1", "job_id": "job-1"}
+
+        # Attempt 2 starts by removing what earlier attempts left, then writes.
+        await remove_earlier_attempt_vectors(store, **common, attempt=2, indexed_by_job=None)
+        await store.upsert([attempt_chunk("a2", 0.4, 2), attempt_chunk("b2", 0.5, 2)], vector_field=_FIELD)
+        # Attempt 1, cut off but still alive, cleans up its own late insert:
+        # never attempt 2's chunks (I3).
+        await store.upsert([attempt_chunk("late1", 0.6, 1)], vector_field=_FIELD)
+        await remove_attempt_vectors(store, **common, attempt=1)
+
+        rows = await store.query_chunks_by_filter(
+            store._collection_name, {"partition": "p1", "file_id": "file-1"}, output_fields=["text"]
+        )
+        assert sorted(row["text"] for row in rows) == ["a2", "b2", "other"]
+
+
 class TestQueryByFilter:
     @pytest.mark.asyncio
     async def test_query_ids_returns_string_ids(self, hybrid_store: MilvusVectorStore) -> None:
@@ -601,3 +715,55 @@ class TestDropAndDelete:
         assert deleted >= 0
         remaining = await hybrid_store.query_ids_by_filter(hybrid_store._collection_name, {"partition": "p1"})
         assert remaining == []
+
+
+@pytest.mark.asyncio
+async def test_marked_generation_survives_search_and_query(dense_only_store):
+    from core.models.chunk import chunk_generation
+
+    store = dense_only_store
+    await store.initialize(_EMBEDDING_DIM, _FIELD)
+    stamp = datetime(2026, 1, 1, tzinfo=UTC)
+    chunk = _chunk("current", "p1", 0.1, document_id="file-1", _openrag_indexing_task_id="job")
+    await store.upsert([chunk], indexed_at=stamp, vector_field=_FIELD)
+    [hit] = await store.search(_embedding(0.1), top_k=1, vector_field=_FIELD)
+    [row] = await store.query_chunks_by_filter(
+        store._collection_name, {"partition": "p1", "file_id": "file-1"}, output_fields=["*"]
+    )
+    assert chunk_generation(hit) == chunk_generation(row) == stamp
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_related_chunks_are_read_past_an_older_version_that_fills_every_window(dense_only_store, postgres_store):
+    """The filter that leaves a version out, on a real Milvus: a chunk without ``indexed_at`` must stay."""
+    from core.models.catalog import DocumentRecord
+    from services.storage.catalog_searcher import CatalogSearcher
+    from services.storage.vector_store_searcher import VectorStoreSearcher
+
+    vectors = dense_only_store
+    await vectors.initialize(_EMBEDDING_DIM, _FIELD)
+    catalog = postgres_store.document_repo
+    partition, file_id = "leftovers", 'report "final".pdf'
+    await postgres_store.partition_repo.create_partition(partition)
+    await catalog.create_document(DocumentRecord(file_id=file_id, partition=partition, relationship_id="thread"))
+    current = datetime.now(UTC).replace(microsecond=123456)
+    await catalog.pool.execute("UPDATE files SET indexed_at = $1 WHERE partition_name = $2", current, partition)
+
+    def version(name: str, count: int) -> list[Chunk]:
+        return [
+            _chunk(f"{name} {i}", partition, 0.1, document_id=file_id, _openrag_indexing_task_id=name)
+            for i in range(count)
+        ]
+
+    await vectors.upsert(version("old", 100), indexed_at=current - timedelta(days=1), vector_field=_FIELD)
+    await vectors.upsert(version("new", 5), indexed_at=current, vector_field=_FIELD)
+    await vectors.insert_entities(
+        [{"file_id": file_id, "partition": partition, "text": "legacy", _FIELD: _embedding(0.4)}]
+    )
+    searcher = CatalogSearcher(
+        VectorStoreSearcher(vectors, AsyncMock(), catalog, "default", vector_field=_FIELD), catalog
+    )
+
+    chunks = await searcher.get_related_chunks(partition=partition, relationship_id="thread", limit=10)
+
+    assert sorted(chunk.text for chunk in chunks) == ["legacy", *(f"new {i}" for i in range(5))]
