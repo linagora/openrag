@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -199,6 +200,202 @@ async def test_token_mode_valid_token_sets_context(monkeypatch):
     assert captured["user_id"] == 42
     assert captured["is_admin"] is False
     assert captured["allowed"] == ["team"]
+
+
+# ---------------------------------------------------------------------------
+# Failed authentication, counted per address as on the API
+# ---------------------------------------------------------------------------
+
+_GENERATED_TOKEN = "or-" + "0" * 32
+
+
+class _LookupService(FakeAuthService):
+    """Knows the ``valid`` tokens; records each lookup, and holds it while ``release`` is clear."""
+
+    def __init__(self, valid=(), *, held=False):
+        super().__init__(partitions=[{"partition": "p"}])
+        self._valid = set(valid)
+        self.looked_up: list[str] = []
+        self.release = asyncio.Event()
+        if not held:
+            self.release.set()
+
+    async def get_user_by_token_for_request(self, token):
+        self.looked_up.append(token)
+        await self.release.wait()
+        return {"id": 5, "is_admin": False} if token in self._valid else None
+
+
+def _limited(monkeypatch, auth_service, limit="2/minute"):
+    monkeypatch.setenv("AUTH_MODE", "token")
+    monkeypatch.setenv("AUTH_TOKEN", "secret")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_FAILURE", limit)
+    monkeypatch.delenv("SUPER_ADMIN_MODE", raising=False)
+    _install_container(monkeypatch, auth_service)
+    return server.MCPAuthContextMiddleware(lambda scope, receive, send: None)
+
+
+def _bearer(token, host="203.0.113.7"):
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/mcp",
+        "headers": [(b"authorization", f"Bearer {token}".encode())],
+        "query_string": b"",
+        "client": (host, 50000),
+    }
+    return Request(scope)
+
+
+async def _ok(_request):
+    return Response("ok")
+
+
+@pytest.mark.asyncio
+async def test_failed_tokens_past_the_limit_are_locked_out(monkeypatch):
+    svc = _LookupService(valid={"hand-chosen"})
+    mw = _limited(monkeypatch, svc)
+
+    statuses = [(await mw.dispatch(_bearer(f"guess-{index}"), _ok)).status_code for index in range(3)]
+    valid = await mw.dispatch(_bearer("hand-chosen"), _ok)
+    elsewhere = await mw.dispatch(_bearer("hand-chosen", host="198.51.100.9"), _ok)
+
+    assert statuses == [403, 403, 429]
+    assert valid.status_code == 429
+    assert int(valid.headers["Retry-After"]) > 1
+    assert svc.looked_up == ["guess-0", "guess-1", "hand-chosen"]
+    assert elsewhere.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_an_empty_bearer_is_a_missing_token(monkeypatch):
+    svc = _LookupService()
+    mw = _limited(monkeypatch, svc)
+
+    response = await mw.dispatch(_bearer(""), _ok)
+
+    assert response.status_code == 403
+    assert response.body == b'{"detail":"Missing token"}'
+    assert svc.looked_up == []
+
+
+@pytest.mark.asyncio
+async def test_in_oidc_mode_a_bearer_is_a_user_token_never_a_session(monkeypatch):
+    svc = _LookupService()
+    mw = _limited(monkeypatch, svc)
+    monkeypatch.setenv("AUTH_MODE", "oidc")
+    session_shaped = "A" * 43
+
+    response = await mw.dispatch(_bearer(session_shaped), _ok)
+
+    assert response.status_code == 403
+    assert response.body == b'{"detail":"Invalid token"}'
+    assert svc.looked_up == [session_shaped]
+
+
+def test_the_mcp_server_trusts_forwarded_headers_from_the_configured_proxies(monkeypatch):
+    import uvicorn
+
+    calls: list[dict] = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.append(kwargs))
+    monkeypatch.setattr(server, "create_mcp_http_app", lambda: "app")
+    monkeypatch.setenv("UVICORN_FORWARDED_ALLOW_IPS", "127.0.0.1,10.0.0.5")
+
+    server.main()
+
+    assert calls[0]["proxy_headers"] is True
+    assert calls[0]["forwarded_allow_ips"] == "127.0.0.1,10.0.0.5"
+
+
+@pytest.mark.parametrize("value", ["", None])
+def test_the_mcp_server_trusts_loopback_when_the_proxies_are_blank_or_unset(monkeypatch, value):
+    import uvicorn
+
+    calls: list[dict] = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.append(kwargs))
+    monkeypatch.setattr(server, "create_mcp_http_app", lambda: "app")
+    if value is None:
+        monkeypatch.delenv("UVICORN_FORWARDED_ALLOW_IPS", raising=False)
+    else:
+        monkeypatch.setenv("UVICORN_FORWARDED_ALLOW_IPS", value)
+
+    server.main()
+
+    assert calls[0]["forwarded_allow_ips"] == "127.0.0.1"
+
+
+@pytest.mark.asyncio
+async def test_a_retried_token_counts_once(monkeypatch):
+    svc = _LookupService()
+    mw = _limited(monkeypatch, svc)
+
+    statuses = [(await mw.dispatch(_bearer("stale"), _ok)).status_code for _ in range(5)]
+
+    assert statuses == [403] * 5
+    assert svc.looked_up == ["stale"]
+
+
+@pytest.mark.asyncio
+async def test_a_generated_token_is_still_checked_during_a_lockout(monkeypatch):
+    svc = _LookupService(valid={_GENERATED_TOKEN})
+    mw = _limited(monkeypatch, svc)
+    for index in range(3):
+        await mw.dispatch(_bearer(f"guess-{index}"), _ok)
+    seen: dict = {}
+
+    async def call_next(_request):
+        seen["user_id"] = ac.get_user_id()
+        seen["allowed"] = ac.get_allowed_partitions()
+        return Response("ok")
+
+    response = await mw.dispatch(_bearer(_GENERATED_TOKEN), call_next)
+
+    assert response.status_code == 200
+    assert seen == {"user_id": 5, "allowed": ["p"]}
+
+
+@pytest.mark.asyncio
+async def test_tokens_sent_at_once_dont_check_more_than_the_limit(monkeypatch):
+    svc = _LookupService(held=True)
+    mw = _limited(monkeypatch, svc)
+
+    requests = [asyncio.ensure_future(mw.dispatch(_bearer(f"guess-{index}"), _ok)) for index in range(10)]
+    await asyncio.sleep(0)
+    assert len(svc.looked_up) == 2
+    svc.release.set()
+    statuses = sorted(response.status_code for response in await asyncio.gather(*requests))
+
+    assert len(svc.looked_up) == 2
+    assert statuses == [403, 403] + [429] * 8
+    assert mw._auth_failure_limiter._checks == {}
+
+
+@pytest.mark.asyncio
+async def test_a_lookup_that_errors_isnt_counted(monkeypatch):
+    class _Failing(_LookupService):
+        async def get_user_by_token_for_request(self, token):
+            self.looked_up.append(token)
+            raise ConnectionError("database down")
+
+    svc = _Failing()
+    mw = _limited(monkeypatch, svc, limit="1/minute")
+
+    statuses = [(await mw.dispatch(_bearer(f"token-{index}"), _ok)).status_code for index in range(3)]
+
+    assert statuses == [500, 500, 500]
+    assert svc.looked_up == ["token-0", "token-1", "token-2"]
+    assert mw._auth_failure_limiter._checks == {}
+
+
+@pytest.mark.asyncio
+async def test_before_the_container_is_up_a_request_is_unavailable(monkeypatch):
+    mw = _limited(monkeypatch, None)
+    monkeypatch.setattr(server, "_container", None)
+
+    response = await mw.dispatch(_bearer("anything"), _ok)
+
+    assert response.status_code == 503
 
 
 # ---------------------------------------------------------------------------
