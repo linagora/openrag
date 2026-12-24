@@ -2,7 +2,7 @@
 
 import os
 
-INDEXING_BACKEND = os.environ.get("INDEXING_BACKEND", "ray")
+INDEXING_BACKEND = os.environ.get("INDEXING_BACKEND", "queue")
 
 
 class TestActorsAPI:

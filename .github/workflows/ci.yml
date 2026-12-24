@@ -408,7 +408,7 @@ jobs:
 
       # After the suite, so a Ray that one of its requests started is seen too.
       - name: Check that no Ray process runs and no Ray port is open
-        if: env.INDEXING_BACKEND == 'queue'
+        if: env.INDEXING_BACKEND != 'ray'
         run: python3 tests/integration/api/api_run/scripts/check_no_ray.py
 
       - name: Show logs on failure
@@ -418,7 +418,7 @@ jobs:
           echo "=== OpenRAG Logs ==="
           docker compose logs openrag --tail=100
           echo "=== Queue Worker Logs ==="
-          docker compose --profile queue logs indexing-worker-cpu --tail=100
+          docker compose logs indexing-worker-cpu --tail=100
           echo "=== Mock VLLM Logs ==="
           docker compose logs mock-vllm --tail=50
           echo "=== Milvus Logs ==="
@@ -430,33 +430,29 @@ jobs:
         run: |
           docker compose down -v
 
-  # The same suite with the per-file fences in Ray, while FILE_FENCES still
-  # accepts it: api-tests runs the default, postgres (#1581). A separate job, not
-  # a matrix on api-tests: a matrix would rename that required check.
+  # The same suite on Ray, while INDEXING_BACKEND still accepts it: api-tests runs
+  # the default, queue, where a queue worker indexes the uploads and nothing may
+  # start Ray (#1590). A separate job, not a matrix on api-tests: a matrix would
+  # rename that required check.
+  api-tests-ray-backend:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.backend != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      INDEXING_BACKEND: ray
+    steps: *api-tests-steps
+
+  # On Ray with the per-file fences in Ray too, while FILE_FENCES still accepts it
+  # (#1581). The queue needs them in Postgres.
   api-tests-ray-fences:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.backend != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
+      INDEXING_BACKEND: ray
       FILE_FENCES: ray
-    steps: *api-tests-steps
-
-  # The same suite without Ray (#1602): the API queues the uploads in Postgres and
-  # a queue worker indexes them. Not required until INDEXING_BACKEND=queue becomes
-  # the default.
-  api-tests-queue-backend:
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.backend != 'false' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      COMPOSE_PROFILES: queue
-      INDEXING_BACKEND: queue
-      FILE_FENCES: postgres
-      AUDIOLOADER: OpenAIAudioLoader
-      # Disposable, like the stack's other credentials: 32 zeros.
-      INDEXING_SECRETS_KEY: MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=
     steps: *api-tests-steps
 
   # The PostgreSQL repository tests and the Ray metrics export test, in one job:

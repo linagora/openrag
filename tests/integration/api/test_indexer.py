@@ -824,7 +824,7 @@ class TestTaskCancellation:
 
         A worker can commit the small PDF before the cancel arrives, which then answers 409.
         """
-        if os.environ.get("INDEXING_BACKEND") != "queue":
+        if os.environ.get("INDEXING_BACKEND") == "ray":
             return pdf_file_path, "application/pdf"
         path = tmp_path / "to-cancel.txt"
         path.write_text("\n\n".join(f"Paragraph {i} of {request.node.name}, to be cancelled." for i in range(20000)))
@@ -850,7 +850,7 @@ class TestTaskCancellation:
         assert cancel_response.status_code == 200
         assert "Cancellation signal sent" in cancel_response.json()["message"]
 
-        if os.environ.get("INDEXING_BACKEND") == "queue":
+        if os.environ.get("INDEXING_BACKEND") != "ray":
             # A job a worker already claimed is cancelled once that worker has stopped it.
             wait_for_cancellation(api_client, task_id)
 
@@ -896,11 +896,11 @@ class TestTaskCancellation:
 
 
 @pytest.mark.skipif(
-    os.environ.get("FILE_FENCES", "postgres") != "postgres" or os.environ.get("INDEXING_BACKEND") == "queue",
+    os.environ.get("FILE_FENCES", "postgres") != "postgres" or os.environ.get("INDEXING_BACKEND") != "ray",
     reason="Postgres file fences on the Ray path only (#1430)",
 )
 class TestPostgresFileFences:
-    """Run by the api-tests job, on the default FILE_FENCES; api-tests-ray-fences skips it.
+    """Run by the api-tests-ray-backend job, on the default FILE_FENCES; api-tests-ray-fences skips it.
 
     On ``queue`` a replace of a file being indexed is accepted (``TestQueueReplace``).
     """
@@ -948,9 +948,9 @@ class TestPostgresFileFences:
         wait_for_task(api_client, task_id)
 
 
-@pytest.mark.skipif(os.environ.get("INDEXING_BACKEND") != "queue", reason="the queue backend only (#1602)")
+@pytest.mark.skipif(os.environ.get("INDEXING_BACKEND") == "ray", reason="the queue backend only (#1602)")
 class TestQueueReplace:
-    """Run by the api-tests-queue-backend job."""
+    """Run by the api-tests job, on the default INDEXING_BACKEND; the api-tests-ray-* jobs skip it."""
 
     def test_the_last_of_two_replaces_is_the_version_kept(self, api_client, created_partition):
         """The queue refuses neither: a replace still waiting is cancelled, and one that runs is followed."""

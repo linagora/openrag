@@ -107,10 +107,10 @@ services:
       - RAY_memory_monitor_refresh_ms=0
       - DEFAULT_FILE_QUOTA=10
       - FILE_FENCES=${FILE_FENCES:-postgres}
-      # The api-tests-queue-backend job sets these (#1602), with the queue profile.
-      - INDEXING_BACKEND=${INDEXING_BACKEND:-ray}
-      - INDEXING_SECRETS_KEY=${INDEXING_SECRETS_KEY:-}
-      - AUDIOLOADER=${AUDIOLOADER:-LocalWhisperLoader}
+      # The api-tests-ray-* jobs set it to ray (#1590).
+      - INDEXING_BACKEND=${INDEXING_BACKEND:-queue}
+      # Disposable, like the stack's other credentials: 32 zeros.
+      - INDEXING_SECRETS_KEY=MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=
       - AUTH_TOKEN=${AUTH_TOKEN:-test-admin-token}
       - SUPER_ADMIN_MODE=${SUPER_ADMIN_MODE:-true}
       # This stack is disposable and its credentials are published in this file,
@@ -137,12 +137,12 @@ services:
       retries: 20
       start_period: 60s
 
-  # What indexes the uploads with INDEXING_BACKEND=queue.
+  # What indexes the uploads, unless INDEXING_BACKEND=ray, where it exits.
   indexing-worker-cpu:
     image: openrag-api-tests
     # Built by the service above, on no registry.
     pull_policy: never
-    command: ["uv", "run", "--no-dev", "-m", "di.indexing_worker", "--lane", "cpu"]
+    command: ["uv", "run", "--no-dev", "-m", "di.indexing_worker", "--lane", "cpu", "--exit-on-ray"]
     environment: *openrag_env
     volumes:
       - test_data:/app/data
@@ -151,8 +151,6 @@ services:
     depends_on:
       openrag:
         condition: service_healthy
-    profiles:
-      - "queue"
 
 volumes:
   test_data:
