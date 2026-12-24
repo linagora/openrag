@@ -45,6 +45,7 @@ jobs:
       unit: ${{ steps.areas.outputs.unit }}
       ui: ${{ steps.areas.outputs.ui }}
       site: ${{ steps.areas.outputs.site }}
+      draft: ${{ steps.areas.outputs.draft }}
     steps:
       # Pushes to main and develop, and merge queue runs, run everything.
       # On a pull request:
@@ -55,13 +56,27 @@ jobs:
       #   site     anything the documentation site is built from: docs/, the
       #            Astro config, the root package files, astro.yml, the shared
       #            build-docs action or this file
-      - name: Find the areas this pull request changes
+      # `draft` is asked of GitHub, not read from the event: re-running all the
+      # jobs of a run from the draft period replays its event, and would skip
+      # the integration jobs of a pull request that is ready by now.
+      - name: Find what this pull request needs
         id: areas
         uses: actions/github-script@v7
         with:
           script: |
             const areas = { backend: true, unit: true, ui: true, site: true };
+            let draft = false;
             if (context.eventName === 'pull_request') {
+              try {
+                const { data: pull } = await github.rest.pulls.get({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  pull_number: context.issue.number,
+                });
+                draft = pull.draft === true;
+              } catch (error) {
+                core.warning(`Could not read whether this is a draft, running the integration jobs: ${error.message}`);
+              }
               try {
                 const files = await github.paginate(github.rest.pulls.listFiles, {
                   owner: context.repo.owner,
@@ -93,6 +108,8 @@ jobs:
               core.setOutput(area, String(changed));
               core.info(`${area}: ${changed}`);
             }
+            core.setOutput('draft', String(draft));
+            core.info(`draft: ${draft}`);
 
   lint:
     # The required check is named "lint (3.12)", from the matrix this job
@@ -335,7 +352,7 @@ jobs:
 
   api-tests:
     needs: changes
-    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.changes.outputs.backend != 'false' }}
+    if: ${{ !cancelled() && needs.changes.outputs.draft != 'true' && needs.changes.outputs.backend != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -439,7 +456,7 @@ jobs:
   # required itself until FILE_FENCES=postgres becomes the default.
   api-tests-postgres-fences:
     needs: changes
-    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.changes.outputs.backend != 'false' }}
+    if: ${{ !cancelled() && needs.changes.outputs.draft != 'true' && needs.changes.outputs.backend != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -450,7 +467,7 @@ jobs:
   # each is about a minute, most of it setup.
   postgres-ray-integration:
     needs: changes
-    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.changes.outputs.backend != 'false' }}
+    if: ${{ !cancelled() && needs.changes.outputs.draft != 'true' && needs.changes.outputs.backend != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
@@ -508,7 +525,7 @@ jobs:
 
   milvus-integration:
     needs: changes
-    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.changes.outputs.backend != 'false' }}
+    if: ${{ !cancelled() && needs.changes.outputs.draft != 'true' && needs.changes.outputs.backend != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     services:
