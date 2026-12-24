@@ -748,7 +748,7 @@ class QueueWorker:
                 # What the caller gave the previous version, under this
                 # request's own keys, as on the Ray path (#1425). Read by each
                 # attempt, not at the enqueue: this job holds the file's fence
-                # now, so a replace that ran before it has committed, and no
+                # now, so a replace that ran before it has ended, and no
                 # metadata update can start before it ends. A delete can: it
                 # takes the fence, and this job's commit is then refused. The
                 # callback reads the job's row, so it echoes the request alone.

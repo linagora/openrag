@@ -451,8 +451,9 @@ accepted instead, and the last one sent is the version kept. The exception is a 
 one not finished yet (same bytes, metadata, workspaces, callback URL and token, and indexing
 options): it answers `409 DOCUMENT_INDEXING_IN_PROGRESS` with that task's id. With
 `CONTENT_DEDUPLICATION_ENABLED=false` it is accepted too. An accepted replace cancels the file's
-indexing tasks that no worker has started, which then send no callback, and waits for the one that
-is running. An upload (`POST`) is still refused.
+indexing tasks that no worker has started, and waits for the one that is running. A task cancelled
+this way sends no callback, and the metadata sent with it is not applied. An upload (`POST`) is
+still refused.
 
 The code is the `[CODE]` prefix of `detail`. `DOCUMENT_INDEXING_IN_PROGRESS` carries
 `extra.existing_task_id` when an indexing task holds the file; a copy into it has no task to point
