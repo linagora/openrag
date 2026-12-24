@@ -696,7 +696,18 @@ def test_a_rollout_of_the_api_can_hold_every_old_pool_beside_every_new_one(tmp_p
     assert "80 for the API, 18 for the cpu lane" in _refused(tmp_path, QUEUE, two)
     # 4 x 18 + 18 + 10 reserved is the 100 the server accepts.
     _render(tmp_path, QUEUE, two, _config(POSTGRES_POOL_MAX_SIZE="18"))
-    assert "76 for the API" in _refused(tmp_path, QUEUE, two, _config(POSTGRES_POOL_MAX_SIZE="19"))
+    refused = _refused(tmp_path, QUEUE, two, _config(POSTGRES_POOL_MAX_SIZE="19"))
+    assert "76 for the API" in refused
+    # A second rollout before the old pods exit adds theirs: the count doesn't cover it.
+    assert "during one rollout" in refused
+
+
+def test_a_blank_pool_in_the_secret_hides_the_one_in_the_config(tmp_path):
+    """As in the pod, where the Secret wins over the ConfigMap; the guide says to remove it."""
+    values = ({"openrag": {"replicas": 2}}, _config(POSTGRES_POOL_MAX_SIZE="18"))
+    _render(tmp_path, QUEUE, *values)
+    blank = {"env": {"secrets": {"POSTGRES_POOL_MAX_SIZE": ""}}}
+    assert "80 for the API" in _refused(tmp_path, QUEUE, *values, blank)
 
 
 def test_the_api_gets_the_pool_the_chart_counted(tmp_path):

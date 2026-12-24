@@ -347,11 +347,17 @@ other `nvidia.com/` resource, out of `openrag.resources`, even if you set it the
   (100, PostgreSQL's default). If your server accepts another number, set it
   there. The API counts for twice its replicas, because in a rollout the old pods
   can still hold their connections while the new ones start: with the other
-  defaults, two replicas need a pool of 18 or less. During a rollout, stopped
-  workers that are still finishing their jobs can briefly add to the total.
+  defaults, two replicas need a pool of 18 or less. The total covers one rollout:
+  let the old pods exit before you start another. Each worker lane counts one pod
+  more than its replicas. With several replicas, workers slow to stop, for example
+  because Milvus is slow, can overlap more than that, and each holds up to
+  `postgresPoolMaxSize` connections plus one: raise
+  `indexing.postgres.reservedConnections` to leave room for them.
   The API gets the pool the chart counted: `POSTGRES_POOL_MAX_SIZE` from
   `openrag.extraEnv`, else from `env.secrets` when the chart renders that Secret,
-  else from `env.config`, or 20.
+  else from `env.config`, or 20. A blank value counts as set, and means 20: a blank
+  one in `env.secrets` hides the 18 you put in `env.config`, and the chart then
+  refuses two replicas. Remove the blank one.
 - **Settings in a Secret the chart doesn't render** (`env.existingSecret` or an
   external provider). The chart can't read them. It ignores a `POSTGRES_POOL_MAX_SIZE`,
   `MARKER_MAX_PROCESSES` or `DOCLING_MAX_TASKS_PER_WORKER` there, and sets the value it

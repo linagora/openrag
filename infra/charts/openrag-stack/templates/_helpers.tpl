@@ -866,7 +866,8 @@ With indexing.backend queue:
   one that a single pod can.
 - different nodeSelectors for the API and the worker on such a volume: the first
   pod could start on a node the other may not use.
-- more Postgres connections at full scale than the server accepts.
+- more Postgres connections at full scale, during one rollout, than the server
+  accepts.
 */}}
 {{- define "openrag-stack.validateIndexing" -}}
 {{- $backend := ternary "queue" "ray" (eq (include "openrag-stack.queueBackend" .) "true") -}}
@@ -930,7 +931,8 @@ With indexing.backend queue:
 {{- end -}}
 {{- /* Twice the replicas, not queueApiPods: a stopping pod keeps its pool until
    it exits, and Kubernetes doesn't count it in maxSurge. A rollout can so run
-   every old pod beside every new one. */ -}}
+   every old pod beside every new one. One rollout: another started before the
+   old pods exit adds theirs, and no fixed count covers that. */ -}}
 {{- $connections := mul 2 (int .Values.openrag.replicas) (int $apiPool) -}}
 {{- $detail := printf "%d for the API" $connections -}}
 {{- $workers := 0 -}}
@@ -1000,7 +1002,7 @@ With indexing.backend queue:
 {{- $reservedConnections := int .Values.indexing.postgres.reservedConnections -}}
 {{- $needed := add $connections $reservedConnections -}}
 {{- if gt $needed (int .Values.indexing.postgres.maxConnections) -}}
-{{- fail (printf "At full scale the pods can open %d Postgres connections (%s), and %d are kept for others: %d in all, but indexing.postgres.maxConnections is %v. Run fewer replicas, lower POSTGRES_POOL_MAX_SIZE (API) or postgresPoolMaxSize (workers), or raise max_connections on the server, then this value." $connections $detail $reservedConnections $needed .Values.indexing.postgres.maxConnections) -}}
+{{- fail (printf "At full scale, during one rollout, the pods can open %d Postgres connections (%s), and %d are kept for others: %d in all, but indexing.postgres.maxConnections is %v. Run fewer replicas, lower POSTGRES_POOL_MAX_SIZE (API) or postgresPoolMaxSize (workers), or raise max_connections on the server, then this value." $connections $detail $reservedConnections $needed .Values.indexing.postgres.maxConnections) -}}
 {{- end -}}
 {{- end -}}
 {{- end }}
