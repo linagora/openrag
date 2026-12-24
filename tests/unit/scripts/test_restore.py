@@ -3,14 +3,16 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from core.models.chunk import Chunk, chunk_generation
 from services.storage.catalog_searcher import CatalogSearcher
+from services.workers.dispatcher import WorkerDispatcher
 from sqlalchemy.dialects import postgresql
 
 _SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
@@ -41,6 +43,18 @@ def restore(monkeypatch):
 class FakeCatalog:
     def __init__(self):
         self.files = {}
+        self.pending = []
+        self.transactions = 0
+
+    @contextmanager
+    def connect(self):
+        yield self
+
+    @contextmanager
+    def begin(self):
+        self.transactions += 1
+        yield self
+        self.commit()
 
     def execute(self, statement):
         compiled = statement.compile(dialect=postgresql.dialect())
@@ -49,15 +63,17 @@ class FakeCatalog:
             row = {"indexed_at": RESTORED, **params}
             self.files[row["partition_name"], row["file_id"]] = row
         elif sql.startswith("UPDATE files"):
-            row = self.files[params["partition_name_1"], params["file_id_1"]]
-            if row["indexed_at"] == params["indexed_at_1"]:
-                row["indexed_at"] = params["indexed_at"]
+            self.pending.append(params)
         result = MagicMock()
         result.first.return_value = None
         return result
 
     def commit(self):
-        pass
+        for params in self.pending:
+            row = self.files[params["partition_name_1"], params["file_id_1"]]
+            if row["indexed_at"] == params["indexed_at_1"]:
+                row["indexed_at"] = params["indexed_at"]
+        self.pending = []
 
 
 def _chunk(stamp, file_id="report", marked=True):
@@ -95,9 +111,9 @@ def _restore(restore, documents, chunks, batch_size=2, dry_run=False, logger=Non
         client,
         batch_size,
         logger or MagicMock(),
+        catalog,
+        undated,
         dry_run=dry_run,
-        conn=catalog,
-        undated=undated,
     )
     inserted = [chunk for call in client.insert.call_args_list for chunk in call.kwargs["data"]]
     return catalog, inserted
@@ -186,26 +202,99 @@ def test_a_file_replaced_during_the_restore_keeps_its_new_time(restore):
 
 
 @pytest.mark.parametrize("dry_run", [False, True])
-def test_an_older_backup_with_several_marked_versions_warns_per_file(restore, dry_run):
+def test_an_older_backup_with_several_times_warns_per_file(restore, dry_run):
     logger = MagicMock()
+    older, newer = INDEXED - timedelta(days=1), INDEXED + timedelta(days=1)
 
     _restore(
         restore,
-        [{"file_id": "report"}, {"file_id": "clean"}],
+        [{"file_id": "report"}, {"file_id": "mixed"}, {"file_id": "unmarked"}, {"file_id": "clean"}],
         [
-            _chunk(INDEXED - timedelta(days=1)),
+            _chunk(older),
             _chunk(INDEXED),
+            _chunk(INDEXED, file_id="mixed"),
+            _chunk(newer, file_id="mixed", marked=False),
+            _chunk(older, file_id="unmarked", marked=False),
+            _chunk(INDEXED, file_id="unmarked", marked=False),
             _chunk(INDEXED, file_id="clean"),
-            _chunk(INDEXED, file_id="clean"),
-            _chunk(INDEXED + timedelta(days=1), file_id="clean", marked=False),
+            _chunk(INDEXED, file_id="clean", marked=False),
         ],
         logger=logger,
         dry_run=dry_run,
     )
 
-    (message,) = (call.args[0] for call in logger.warning.call_args_list)
-    assert 'File "report" in partition "docs"' in message
-    assert INDEXED.isoformat() in message
+    messages = [call.args[0] for call in logger.warning.call_args_list]
+    expected = {"report": (older, INDEXED), "mixed": (INDEXED, newer), "unmarked": (older, INDEXED)}
+    assert len(messages) == len(expected)
+    for message, (file_id, found) in zip(messages, expected.items(), strict=True):
+        assert f'File "{file_id}" in partition "docs"' in message
+        assert f"({found[0].isoformat()}, {found[1].isoformat()})" in message
+        assert f"using {INDEXED.isoformat()}." in message
+
+
+def test_the_fallback_times_are_written_in_a_new_transaction_once_the_chunks_are_in(restore):
+    seen = []
+
+    catalog, _ = _restore(
+        restore,
+        [{"file_id": "report"}],
+        [_chunk(INDEXED)],
+        on_insert=lambda catalog: seen.append(catalog.transactions),
+    )
+
+    assert seen == [0]
+    assert catalog.transactions == 1
+    assert catalog.pending == []
+    assert catalog.files["docs", "report"]["indexed_at"] == INDEXED
+
+
+def test_a_dry_run_says_how_many_files_are_dated_from_their_chunks(restore):
+    logger = MagicMock()
+
+    _restore(
+        restore,
+        [
+            {"file_id": "report"},
+            {"file_id": "other"},
+            {"file_id": "undated"},
+            {"file_id": "new", "_openrag_indexed_at": INDEXED.isoformat()},
+        ],
+        [_chunk(INDEXED), _chunk(INDEXED, file_id="other", marked=False), _chunk(INDEXED, file_id="new")],
+        logger=logger,
+        dry_run=True,
+    )
+
+    (line,) = (call.args[0] for call in logger.info.call_args_list)
+    assert "2 dated from their chunks, 1 keeping the restore time" in line
+
+
+@pytest.mark.parametrize("backup_time", [{"_openrag_indexed_at": INDEXED.isoformat()}, {}])
+async def test_a_copy_of_a_restored_file_keeps_its_chunks(restore, backup_time):
+    catalog, chunks = _restore(restore, [{"file_id": "report", **backup_time}], [_chunk(INDEXED), _chunk(INDEXED)])
+    row = catalog.files["docs", "report"]
+    repo, store = MagicMock(), MagicMock()
+    repo.get_file_metadata = AsyncMock(
+        return_value={**row["file_metadata"], "partition": "docs", "indexed_at": row["indexed_at"].isoformat()}
+    )
+    repo.get_indexation_config = AsyncMock(return_value=None)
+    repo.file_exists_in_partition = AsyncMock(return_value=False)
+    repo.add_file_to_partition = AsyncMock(return_value=True)
+    store.query_chunks_by_filter = AsyncMock(return_value=chunks)
+    store.insert_entities = AsyncMock()
+    dispatcher = WorkerDispatcher(
+        pool=MagicMock(),
+        task_state_manager=MagicMock(),
+        completion_tracker=MagicMock(),
+        vector_store=store,
+        document_repo=repo,
+        workspace_repo=MagicMock(),
+        collection="default",
+    )
+
+    await dispatcher.copy_file("report", {"file_id": "copy", "partition": "other"}, "docs", user=None)
+
+    copied = [entity for call in store.insert_entities.await_args_list for entity in call.args[0]]
+    assert [(entity["file_id"], entity["partition"]) for entity in copied] == [("copy", "other")] * 2
 
 
 def test_a_dry_run_writes_nothing_to_the_catalog(restore):

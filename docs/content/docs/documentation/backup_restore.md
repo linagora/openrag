@@ -100,6 +100,13 @@ docker compose --env-file .env \
 # Use --include-only to specify the partitions to restore.
 ```
 
+## If a restore is interrupted
+
+A restore adds the documents first, then their chunks. If it stops part way, for example because a
+service went down, the partitions it created are incomplete, and running it again is refused because
+they already exist. Delete each partition that restore created
+(`DELETE /partition/{partition}`), then run the restore again.
+
 # Backup dump format
 
 Backups are stored in plain text, with optional xz compression. A backup file consists of multiple sections separated by an empty line.
@@ -113,19 +120,33 @@ There are two types of sections:
 
 All `rdb` sections must appear before the `vdb` section.
 
+Each document line carries `_openrag_indexed_at`, the time the file was indexed, which the restore
+gives back to the file. Keys are written in alphabetical order, so it comes first.
+
+### Backups made without the indexing time
+
+A backup made by an older release has no `_openrag_indexed_at`. The restore then dates each file from
+its chunks: the newest time among the chunks marked with an indexing task, or the newest time of all
+its chunks if none is marked. A file whose chunks carry no usable time keeps the time of the restore.
+
+If the chunks of a file were indexed at more than one time, the restore logs a warning with every
+time found and the one it chose. Index the file again if that is not the version you expect. A dry run
+logs the same warnings, and ends with the number of files that would be dated from their chunks and
+the number that would keep the restore time.
+
 Example:
 
 ```txt
 rdb
 {"created": "2025-07-28T16:20:43.144796", "name": "frwiki-nocontext"}
-{"created_at": "2025-07-28T16:20:39.612784", "file_id": "10", "file_size": "13.57 KB", "filename": "Algorithmique.txt", "revid": "2962", "source": "/app/data/Algorithmique.txt", "title": "Algorithmique", "url": "https://fr.wikipedia.org/wiki?curid=10", "_openrag_indexed_at": "2025-07-28T16:20:39.612784+00:00"}
-{"created_at": "2025-07-28T16:20:40.948772", "file_id": "100", "file_size": "3.79 KB", "filename": "Atoum.txt", "revid": "734387", "source": "/app/data/Atoum.txt", "title": "Atoum", "url": "https://fr.wikipedia.org/wiki?curid=100", "_openrag_indexed_at": "2025-07-28T16:20:40.948772+00:00"}
+{"_openrag_indexed_at": "2025-07-28T16:20:39.612784+00:00", "created_at": "2025-07-28T16:20:39.612784", "file_id": "10", "file_size": "13.57 KB", "filename": "Algorithmique.txt", "revid": "2962", "source": "/app/data/Algorithmique.txt", "title": "Algorithmique", "url": "https://fr.wikipedia.org/wiki?curid=10"}
+{"_openrag_indexed_at": "2025-07-28T16:20:40.948772+00:00", "created_at": "2025-07-28T16:20:40.948772", "file_id": "100", "file_size": "3.79 KB", "filename": "Atoum.txt", "revid": "734387", "source": "/app/data/Atoum.txt", "title": "Atoum", "url": "https://fr.wikipedia.org/wiki?curid=100"}
 ...
 
 rdb
 {"created": "2025-07-10T16:51:25.466016", "name": "enwiki-markdown_splitter-nocontext"}
-{"created_at": "2025-07-10T16:51:40.416456", "file_id": "1000", "file_size": "42.03 KB", "filename": "Hercule Poirot.txt", "revid": "25695884", "source": "/app/data/Hercule Poirot.txt", "title": "Hercule Poirot", "url": "https://en.wikipedia.org/wiki?curid=1000", "_openrag_indexed_at": "2025-07-10T16:51:40.416456+00:00"}
-{"created_at": "2025-07-10T17:00:02.038049", "file_id": "10000", "file_size": "220.00 B", "filename": "Eiffel.txt", "revid": "5229428", "source": "/app/data/Eiffel.txt", "title": "Eiffel", "url": "https://en.wikipedia.org/wiki?curid=10000", "_openrag_indexed_at": "2025-07-10T17:00:02.038049+00:00"}
+{"_openrag_indexed_at": "2025-07-10T16:51:40.416456+00:00", "created_at": "2025-07-10T16:51:40.416456", "file_id": "1000", "file_size": "42.03 KB", "filename": "Hercule Poirot.txt", "revid": "25695884", "source": "/app/data/Hercule Poirot.txt", "title": "Hercule Poirot", "url": "https://en.wikipedia.org/wiki?curid=1000"}
+{"_openrag_indexed_at": "2025-07-10T17:00:02.038049+00:00", "created_at": "2025-07-10T17:00:02.038049", "file_id": "10000", "file_size": "220.00 B", "filename": "Eiffel.txt", "revid": "5229428", "source": "/app/data/Eiffel.txt", "title": "Eiffel", "url": "https://en.wikipedia.org/wiki?curid=10000"}
 ...
 
 vdb

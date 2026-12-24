@@ -18,7 +18,7 @@ from services.persistence.schema import files as files_table
 from services.persistence.schema import partition_memberships
 from services.persistence.schema import partitions as partitions_table
 from services.persistence.schema import users as users_table
-from sqlalchemy import create_engine, select
+from sqlalchemy import Engine, create_engine, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 
@@ -189,10 +189,10 @@ def read_vdb_section(
     client: MilvusClient,
     batch_size: int,
     logger: Any,
+    engine: Engine,
+    undated: dict[tuple[str, str], datetime],
     verbose: bool = False,
     dry_run: bool = False,
-    conn=None,
-    undated: dict[tuple[str, str], datetime] | None = None,
 ) -> None:
     """
     Reads and restores a vector database (VDB) section from the backup file.
@@ -204,10 +204,10 @@ def read_vdb_section(
         client:           Milvus client instance.
         batch_size:       Number of documents per batch insert.
         logger:           Logger for status and error reporting.
+        engine:           Catalog engine, connected only once the chunks are in, to date the files in ``undated``.
+        undated:          Files that take their indexing time from their newest chunk, task-marked ones first.
         verbose:          If True, logs additional info.
         dry_run:          If True, no changes are made to the database.
-        conn:             Catalog connection, used to date the files listed in ``undated``.
-        undated:          Files that take their indexing time from their newest chunk, task-marked ones first.
     """
     assert batch_size > 0
 
@@ -216,7 +216,7 @@ def read_vdb_section(
 
     batch = []
     newest: dict[tuple[str, str], tuple[bool, datetime]] = {}
-    generations: dict[tuple[str, str], set[datetime]] = {}
+    times: dict[tuple[str, str], set[datetime]] = {}
     for line in fh:
         # End of section
         if 0 == len(line):
@@ -233,27 +233,34 @@ def read_vdb_section(
             batch.append(chunk)
 
             key = (chunk["partition"], chunk["file_id"])
-            if undated and key in undated:
+            if key in undated:
                 generation = chunk_generation(chunk)
                 stamp = generation or parse_indexed_at(chunk.get("indexed_at"))
-                if generation:
-                    generations.setdefault(key, set()).add(generation)
                 if stamp:
+                    times.setdefault(key, set()).add(stamp)
                     candidate = (generation is not None, stamp)
                     newest[key] = max(newest.get(key, candidate), candidate)
 
     if len(batch) > 0:
         insert_into_vdb(client, collection_name, batch, logger, verbose, dry_run)
 
-    if newest:
-        for (partition, file_id), (_, stamp) in newest.items():
-            if len(generations.get((partition, file_id), ())) > 1:
-                logger.warning(
-                    f'File "{file_id}" in partition "{partition}" has chunks of several versions and the backup '
-                    f"does not say which one was current: using the newest, {stamp.isoformat()}. "
-                    "Index the file again if that version was never completed."
-                )
-            if not dry_run:
+    for (partition, file_id), (_, stamp) in newest.items():
+        found = times[partition, file_id]
+        if len(found) > 1:
+            logger.warning(
+                f'File "{file_id}" in partition "{partition}" has chunks indexed at several times '
+                f"({', '.join(t.isoformat() for t in sorted(found))}) and the backup does not say which one "
+                f"was current: using {stamp.isoformat()}. Index the file again if that is not the version you expect."
+            )
+
+    if dry_run:
+        logger.info(
+            f"Dry run, files with no indexing time in the backup: {len(newest)} dated from their chunks, "
+            f"{len(undated) - len(newest)} keeping the restore time."
+        )
+    elif newest:
+        with engine.begin() as conn:
+            for (partition, file_id), (_, stamp) in newest.items():
                 conn.execute(
                     files_table.update()
                     .where(
@@ -263,8 +270,6 @@ def read_vdb_section(
                     )
                     .values(indexed_at=stamp)
                 )
-        if not dry_run:
-            conn.commit()
 
 
 def open_backup_file(file_name: str, logger: Any) -> IO[str]:
@@ -408,10 +413,10 @@ def main():
                         client,
                         args.batch_size,
                         logger,
+                        create_engine(database_url),
+                        undated,
                         args.verbose,
                         args.dry_run,
-                        conn,
-                        undated,
                     )
     except Exception as e:
         logger.error("Error: " + str(e))
