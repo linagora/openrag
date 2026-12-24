@@ -415,6 +415,24 @@ class PgDocumentRepository(DocumentRepository):
         )
         return {(r["partition_name"], r["file_id"]): r["indexed_at"] for r in rows}
 
+    async def get_indexed_versions(
+        self, keys: Collection[tuple[str, str]]
+    ) -> dict[tuple[str, str], tuple[datetime, int | None]]:
+        if not keys:
+            return {}
+        partitions, file_ids = zip(*keys)
+        rows = await self.pool.fetch(
+            """
+            SELECT f.partition_name, f.file_id, f.indexed_at, f.chunk_count
+            FROM files f
+            JOIN unnest($1::text[], $2::text[]) AS requested(partition_name, file_id)
+              ON f.partition_name = requested.partition_name AND f.file_id = requested.file_id
+            """,
+            list(partitions),
+            list(file_ids),
+        )
+        return {(r["partition_name"], r["file_id"]): (r["indexed_at"], r["chunk_count"]) for r in rows}
+
     async def get_sweep_states(
         self,
         keys: Collection[tuple[str, str]],
