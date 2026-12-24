@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from services.inference.runtime import use_process_local_semaphores
+from services.inference.runtime import use_concurrency_limiter
 
 if TYPE_CHECKING:
     from di.container import ServiceContainer
@@ -21,14 +21,23 @@ if TYPE_CHECKING:
 def create_indexing_runtime(container: ServiceContainer) -> IndexingRuntime:
     """An :class:`IndexingRuntime` over ``container``'s settings, stores and services.
 
-    Without Ray, the inference calls are bounded per process
-    (``use_process_local_semaphores``), not across the cluster.
+    Without Ray:
+
+    - the inference calls take their permits from this process's
+      ``ConcurrencyLimiter`` (``use_concurrency_limiter``), with its share of
+      each of the container's budgets among ``semaphore.limiter_pods`` pods;
+    - PDFs convert on this process's local engine (``pdf_engines="local"``),
+      Marker and Docling alike, in child processes it can stop. Audio needs a
+      speech-to-text endpoint (``OpenAIAudioLoader``): startup refuses the
+      local Whisper loader, which runs on Ray, and the Whisper language
+      detector is left out.
     """
     from services.workers.indexer_pool import IndexingRuntime
 
-    use_process_local_semaphores()
+    use_concurrency_limiter(container.config)
     return IndexingRuntime(
         settings=container.config,
+        pdf_engines="local",
         catalog_store=container.catalog_store,
         vector_store=container.vector_store,
         upload_store=container.upload_store,

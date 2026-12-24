@@ -187,10 +187,16 @@ async def caption_stage(
             effective_timeout,
         )
         if failures:
-            row.setdefault("degraded_stages", {})["caption"] = (
+            reason = (
                 f"{len(failures)}/{_captionable_count(processed_document.images)} image(s) failed captioning: "
                 f"{failures[0]}"
             )
+            degraded = row.setdefault("degraded_stages", {})
+            # The parser may have degraded captioning already (images it dropped):
+            # keep its reason beside this one.
+            if "caption" in degraded:
+                reason = f"{degraded['caption']}; {reason}"
+            degraded["caption"] = reason
         row["stage"] = "captioned"
         row.pop("error", None)
         return row
@@ -297,12 +303,13 @@ async def _caption_document(
                 ref = image.metadata.get("markdown_ref") or "without a ref"
                 logger.warning(f"Document {label}: image {ref} has no bytes; skipping captioning")
             return None
-        # Bound the fan-out cluster-wide so every indexer actor shares one VLM budget.
+        # A permit of the VLM budget every indexing process shares: the Ray
+        # ``vlmSemaphore``, or the limiter's ``vlm`` (its pod's share).
         async with limiter, get_vlm_semaphore():
             return await vlm.caption_image(image.image_bytes, prompt=prompt)
 
     # gather cancels and awaits every child if it is itself cancelled (stage
-    # timeout), so nothing keeps holding the shared VLM semaphore afterwards.
+    # timeout), so nothing keeps holding a VLM permit afterwards.
     results = await gather_with_progress(
         *(caption_one(index, image) for index, image in enumerate(images)),
         desc=f"Captioning images of *{label}*",

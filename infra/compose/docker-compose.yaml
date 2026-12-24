@@ -21,7 +21,7 @@ x-openrag-env: &openrag_env
   OPENRAG_ADMIN_UI_PROXY_IP: ${OPENRAG_ADMIN_UI_PROXY_IP:-172.31.253.200}
 
 x-openrag: &openrag_template
-  image: linagoraai/openrag:v2.3.7
+  image: linagoraai/openrag:v2.3.8
   # Start as root so entrypoint.sh can grant GID-0 write on the bind-mounted
   # writable dirs (data/, the HF cache) — which a non-root container
   # can't write when Docker auto-creates them root-owned — then it immediately
@@ -122,7 +122,7 @@ x-vllm: &vllm_template
 services:
   # ── Admin UI (React SPA + nginx, same-origin reverse proxy to the API) ──
   admin-ui:
-    image: linagoraai/openrag-admin-ui:v2.3.7
+    image: linagoraai/openrag-admin-ui:v2.3.8
     build:
       context: ../..
       dockerfile: infra/docker/ui.Dockerfile
@@ -187,6 +187,48 @@ services:
       milvus:
         condition: service_healthy
     # No hard dependency on vllm-cpu (see the GPU service above).
+
+  # The indexing queue's CPU worker: claims the `cpu` lane's jobs
+  # from Postgres and runs them without Ray. Off until the queue is the default
+  # indexing backend. Start it next to the API with
+  # `docker compose --profile "" --profile queue up -d` (GPU) or
+  # `--profile cpu --profile queue` (CPU): `--profile queue` alone leaves the
+  # API out. It refuses to start without FILE_FENCES=postgres and
+  # INDEXING_SECRETS_KEY in the env file. Audio goes to the speech-to-text
+  # endpoint: the local Whisper loader runs on Ray. Set here, not in the env
+  # file, so a Ray API next to it keeps its own audio loader.
+  indexing-worker-cpu:
+    <<: *openrag_template
+    environment:
+      <<: *openrag_env
+      AUDIOLOADER: OpenAIAudioLoader
+    command: ["uv", "run", "--no-dev", "-m", "di.indexing_worker", "--lane", "cpu", "--shutdown-grace", "25"]
+    # Not the API: no published ports, and not under the API's `openrag` alias.
+    ports: []
+    networks:
+      default: {}
+    deploy: {}
+    # The longest stop, every step bounded: --shutdown-grace (25 s); then a
+    # stopped job waits for a vector write already sent (up to vectordb.timeout,
+    # 120 s by default, so nothing lands after the give-back), while a job
+    # reporting its outcome gets 30 s more and up to 60 s for a report in
+    # flight; then the job's cleanup (10 s), give-back (10 s), callback (15 s)
+    # and upload settlement (15 s); then the stage history's drain (10 s), the
+    # callbacks left to finish (15 s), the heartbeat's stop (35 s), the
+    # container's (20 s, the sweeper and the pools) and the threads a stopped
+    # job left running (5 s). About 282 s in all. A
+    # job past the grace is given back before SIGKILL (#1103); Compose's
+    # default of 10 s would kill the worker first. Raise it with
+    # vectordb.timeout.
+    stop_grace_period: 300s
+    restart: on-failure
+    profiles:
+      - "queue"
+    depends_on:
+      rdb:
+        condition: service_started
+      milvus:
+        condition: service_healthy
 
   compose-postgres-secret-check:
     image: python:3.12-slim

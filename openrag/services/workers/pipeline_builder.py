@@ -20,17 +20,23 @@ from core.models.document import Document, DocumentType, ProcessedDocument
 from core.observability.metric_specs import STAGE_VALUES
 from core.observability.ray_metrics import observe_stage_duration
 from core.ports.object_store import ObjectStore
-from core.utils.exceptions import ConfigError, InvalidObjectKeyError, NoIndexableContentError, PipelineError
+from core.utils.exceptions import (
+    ConfigError,
+    IndexingCancelledError,
+    InvalidObjectKeyError,
+    NoIndexableContentError,
+    PipelineError,
+)
 from core.utils.logging import get_logger
 from core.utils.object_keys import markdown_sidecar_key
 from core.vector_stores.vector_store import VectorStore
 from core.vlm.vlm import VLM
 from services.workers.embedder_provenance import embedder_provenance
-from services.workers.stages._common import run_with_optional_timeout
+from services.workers.stages._common import raise_if_stop_requested, run_with_optional_timeout
 from services.workers.stages.caption import caption_stage, drop_uncaptioned_image_refs
 from services.workers.stages.chunk import chunk_stage
 from services.workers.stages.contextualize import contextualize_stage
-from services.workers.stages.embed import embed_stage
+from services.workers.stages.embed import embed_stage, indexing_embedding_permits
 from services.workers.stages.parse import parse_stage
 from services.workers.stages.store import store_stage
 from services.workers.stages.topic_tag import topic_tag_stage
@@ -169,8 +175,13 @@ class IndexingPipeline:
         _skip_topic_tagging: bool = False,
         _skip_contextualization: bool = False,
         _batch_context: BatchIndexingContext | None = None,
+        stop_requested: Callable[[], bool] | None = None,
     ) -> MutableMapping[str, Any]:
         """Run a single row through parse, optional enrichments, embed, and store.
+
+        ``stop_requested`` is asked before each stage; once it answers True the
+        run raises :class:`~core.utils.exceptions.IndexingCancelledError`
+        instead of starting the stage. A stage that has started runs to its end.
 
         Each stage is timed and a single structured line is logged per file
         (``ms_parse``, ``ms_chunk``, ``ms_embed``, …), so a slow backend or
@@ -258,6 +269,7 @@ class IndexingPipeline:
                 concrete_parser,
                 batch_context=batch_context,
                 stage_tracker=stage_tracker,
+                stop_requested=stop_requested,
                 topic_tagger=topic_tagger,
                 max_topic_tags=config.max_topic_tags if config is not None else 7,
             )
@@ -265,6 +277,11 @@ class IndexingPipeline:
         timings: dict[str, float] = {}
 
         async def _timed(name: str, coro: Any, *, degradable: bool = False) -> None:
+            try:
+                raise_if_stop_requested(stop_requested, name)
+            except BaseException:
+                coro.close()  # the stage never starts
+                raise
             start = time.perf_counter()
             stage_rank = STAGE_VALUES.index(name)
             _safe_tracking_call(stage_tracker, "start_stage", name, stage_rank)
@@ -318,14 +335,23 @@ class IndexingPipeline:
 
             Cancellation still propagates: ``CancelledError`` is a
             ``BaseException``, so a cancelled task is never mistaken for a
-            degraded one. Each stage leaves the row's input intact on failure
+            degraded one, and a stop asked before the stage
+            (``IndexingCancelledError``) is re-raised. Each stage leaves the row's input intact on failure
             (only successful stages overwrite ``processed_document``/``chunks``),
             so the next stage runs on the un-enriched value.
             """
             try:
                 await _timed(name, coro, degradable=True)
+            except IndexingCancelledError:
+                # A stop asked before the stage is not the stage failing: the
+                # run ends here, before the markdown copy or any later write.
+                raise
             except Exception as exc:  # noqa: BLE001 - enrichment must not fail the file
-                row.setdefault("degraded_stages", {})[name] = str(exc)
+                degraded = row.setdefault("degraded_stages", {})
+                # The parser may have degraded the stage already (images it
+                # dropped): keep its reason beside this one.
+                previous = degraded.get(name)
+                degraded[name] = f"{previous}; {exc}" if previous else str(exc)
                 logger.bind(
                     task_id=row.get("task_id"),
                     filename=row.get("filename", ""),
@@ -526,6 +552,7 @@ class IndexingPipeline:
         chunk_offset: int,
         indexed_at: datetime,
         context: BatchIndexingContext,
+        stop_requested: Callable[[], bool] | None = None,
     ) -> MutableMapping[str, Any]:
         """Index one already-parsed CSV batch through the normal stages.
 
@@ -541,6 +568,7 @@ class IndexingPipeline:
             _skip_topic_tagging=True,
             _skip_contextualization=True,
             _batch_context=context,
+            stop_requested=stop_requested,
         )
 
     async def existing_chunk_ids(self, row: MutableMapping[str, Any]) -> list[str]:
@@ -750,6 +778,29 @@ class IndexingPipeline:
         ):
             return self.chunker_factory(self.default_chunking, window)
         return self.chunker
+
+    async def check_embedder(self, embedder_name: str | None) -> None:
+        """Embed one short text through the embedder a file of ``embedder_name`` would use.
+
+        Raises what the embedder raises: a connection error or a timeout when
+        its service is down. An answer without exactly one non-empty vector
+        (an HTTP 200 with ``{"data": []}``) raises ``EmbeddingAPIError`` with a
+        503: the service is up but can't embed, a dependency failure, found
+        here rather than by the embed stage after the parse.
+
+        The request takes an ``embed_indexing`` permit, as the embed stage's
+        do: it reaches the same endpoint, ahead of a file's batches.
+        """
+        from core.utils.exceptions import EmbeddingAPIError
+
+        with indexing_embedding_permits():
+            vectors = await self._select_embedder({"embedder_name": embedder_name}).embed(["health check"])
+        if not isinstance(vectors, list) or len(vectors) != 1 or not vectors[0]:
+            count = len(vectors) if isinstance(vectors, list) else type(vectors).__name__
+            raise EmbeddingAPIError(
+                f"The embedder's health check got {count} vector(s) for one text, not one non-empty vector",
+                status_code=503,
+            )
 
     def _select_embedder(self, row: MutableMapping[str, Any]) -> Embedder:
         embedder_name = row.get("embedder_name")
@@ -962,10 +1013,18 @@ def _render_markdown(processed: ProcessedDocument) -> str:
 
 
 def _raise_nothing_to_index(row: MutableMapping[str, Any], *, caption_ran: bool) -> NoReturn:
+    processed = row.get("processed_document")
     caption_error = (row.get("degraded_stages") or {}).get("caption")
-    if caption_error is not None:
+    # What the parser degraded itself, such as images it dropped uncaptioned:
+    # the file's own outcome, not a captioning failure.
+    parser_reason = (getattr(processed, "degraded_stages", None) or {}).get("caption")
+    if caption_error is not None and caption_error != parser_reason:
         raise PipelineError(f"Nothing to index: image captioning failed: {caption_error}")
-    images = getattr(row.get("processed_document"), "images", None) or []
+    if parser_reason is not None:
+        raise NoIndexableContentError(
+            f"No text was extracted and the document's images were not captioned: {parser_reason}"
+        )
+    images = getattr(processed, "images", None) or []
     if images and not caption_ran:
         raise NoIndexableContentError(
             f"No text was extracted and the document's {len(images)} image(s) were not captioned."

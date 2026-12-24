@@ -196,10 +196,10 @@ function QueuePressureSummary({
     );
   }
 
-  const totalSlots = queueInfo.workers.total_slots;
+  const { total_slots: totalSlots, pool_size: poolSize, max_per_actor: maxPerActor } = queueInfo.workers;
   const queued = queueInfo.tasks.active_statuses.QUEUED ?? 0;
   const running = Math.max(0, queueInfo.tasks.active - queued);
-  const saturated = totalSlots > 0 && queued > 0 && running >= totalSlots;
+  const saturated = totalSlots != null && totalSlots > 0 && queued > 0 && running >= totalSlots;
   const busy = running > 0 || queued > 0;
   const status = saturated ? "Saturated" : busy ? "Busy" : "Idle";
 
@@ -210,8 +210,10 @@ function QueuePressureSummary({
           {status}
         </Badge>
         <span>Queued {queued}</span>
-        <span>Running {running}/{totalSlots}</span>
-        <span>Workers {queueInfo.workers.pool_size} x {queueInfo.workers.max_per_actor}</span>
+        <span>Running {running}{totalSlots != null && `/${totalSlots}`}</span>
+        {poolSize != null && maxPerActor != null && (
+          <span>Workers {poolSize} x {maxPerActor}</span>
+        )}
       </div>
       {isRefetchError && (
         <QueryErrorNotice

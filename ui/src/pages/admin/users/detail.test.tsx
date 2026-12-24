@@ -1,21 +1,21 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { getUser, listUserMemberships, type UserResponse } from "@/lib/api/users";
+import { getUser, grantMembership, listUserMemberships, type UserResponse } from "@/lib/api/users";
 import { getConfig } from "@/lib/api/system";
-import { listPartitions } from "@/lib/api/partitions";
+import { listPartitionsIncludingNonMember } from "@/lib/api/partitions";
 import { ApiError } from "@/lib/api/client";
 import UserDetailPage from "./detail";
 
 vi.mock("@/lib/api/users", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api/users")>("@/lib/api/users");
-  return { ...actual, getUser: vi.fn(), listUserMemberships: vi.fn() };
+  return { ...actual, getUser: vi.fn(), grantMembership: vi.fn(), listUserMemberships: vi.fn() };
 });
 vi.mock("@/lib/api/partitions", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api/partitions")>("@/lib/api/partitions");
-  return { ...actual, listPartitions: vi.fn() };
+  return { ...actual, listPartitionsIncludingNonMember: vi.fn() };
 });
 vi.mock("@/lib/api/system", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api/system")>("@/lib/api/system");
@@ -24,7 +24,8 @@ vi.mock("@/lib/api/system", async () => {
 
 const getUserMock = vi.mocked(getUser);
 const listUserMembershipsMock = vi.mocked(listUserMemberships);
-const listPartitionsMock = vi.mocked(listPartitions);
+const listPartitionsMock = vi.mocked(listPartitionsIncludingNonMember);
+const grantMembershipMock = vi.mocked(grantMembership);
 
 vi.stubGlobal(
   "ResizeObserver",
@@ -34,6 +35,12 @@ vi.stubGlobal(
     disconnect() {}
   },
 );
+Object.defineProperties(Element.prototype, {
+  hasPointerCapture: { configurable: true, value: () => false },
+  setPointerCapture: { configurable: true, value: () => undefined },
+  releasePointerCapture: { configurable: true, value: () => undefined },
+  scrollIntoView: { configurable: true, value: () => undefined },
+});
 
 function makeUser(): UserResponse {
   return {
@@ -125,6 +132,25 @@ describe("UserDetailPage read errors", () => {
     await user.click(await screen.findByRole("tab", { name: "Partitions" }));
     expect(await screen.findByText("Partition access could not be loaded")).not.toBeNull();
     expect((screen.getByRole("button", { name: "Grant access" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("lets an admin grant access to a partition they aren't a member of", async () => {
+    getUserMock.mockResolvedValue(makeUser());
+    listPartitionsMock.mockResolvedValue({ partitions: [{ name: "hidden", document_count: 3 }] } as never);
+    grantMembershipMock.mockResolvedValue(undefined as never);
+    const user = userEvent.setup();
+    renderUserDetail();
+
+    await user.click(await screen.findByRole("tab", { name: "Partitions" }));
+    await user.click(await screen.findByRole("button", { name: "Grant access" }));
+    const dialog = await screen.findByRole("dialog");
+    await user.click(within(dialog).getAllByRole("combobox")[0]);
+    await user.click(await screen.findByRole("option", { name: "hidden" }));
+    await user.click(within(dialog).getByRole("button", { name: "Grant access" }));
+
+    expect(grantMembershipMock).toHaveBeenCalledWith("hidden", 12, "viewer");
+    // The admin may have granted themselves access, so the partition list is read again.
+    await waitFor(() => expect(listPartitionsMock).toHaveBeenCalledTimes(2));
   });
 
   it("keeps the loaded user visible and labels the profile stale after refresh fails", async () => {

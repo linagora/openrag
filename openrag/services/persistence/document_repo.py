@@ -26,20 +26,22 @@ import hashlib
 import json
 import os
 from collections.abc import Callable, Collection, Mapping, Sequence
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
 from core.config.model_endpoints import DEFAULT_ENDPOINT_ALIAS, embedder_fingerprint
 from core.models.catalog import (
     INDEXING_CONTENT_CLAIM_TOKEN_PREFIX,
     QUEUE_CONTENT_CLAIM_TOKEN_PREFIX,
+    TERMINAL_TASK_STATES,
     DocumentRecord,
     DocumentStatus,
 )
-from core.ports.document_repo import ContentClaimLease, DocumentRepository, IndexedCorpusState
+from core.ports.document_repo import ContentClaimLease, DocumentRepository, IndexedCorpusState, SweepFileState
 from core.utils.consts import is_reserved_partition_name
 from core.utils.exceptions import (
     CatalogWriteNotStartedError,
-    ConflictError,
+    EmbedderChangedDuringIndexingError,
     FileFenceLostError,
     OpenRAGError,
     ValidationError,
@@ -49,7 +51,9 @@ from core.utils.object_keys import absolute_source
 from services.persistence.errors import translates_postgres_errors
 from services.persistence.file_count import decrement_file_counts
 from services.persistence.queue_cancel import cancel_queue_jobs_on, lock_file_for_delete_on, lock_job_users_on
+from services.persistence.queue_locks import lock_enqueue_on, try_lock_enqueue_on
 from services.persistence.schema import KEYLESS_RELATIVE_SOURCE
+from services.persistence.topic_tag_repo import replace_topic_tags_on
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -64,6 +68,58 @@ from core.observability.file_fence_metrics import record_file_fence_commit_refus
 # digest below uses ``json.dumps`` only for an unambiguous local hash payload.
 
 logger = get_logger()
+
+_TERMINAL_JOB_STATUSES = sorted(state.value for state in TERMINAL_TASK_STATES)
+
+# The fences of files with no unfinished job, expired for longer than the
+# grace: their holder (a copy, a delete or a metadata update that died) stopped
+# renewing long ago. Without its row, it can no longer commit (the catalog
+# commit checks the holder), so the sweep may judge the file's chunks. A commit
+# in flight holds the row ``FOR SHARE``: this waits for it, and the read that
+# follows sees its catalog row.
+_DROP_STALE_SWEEP_FENCES_SQL = """
+DELETE FROM file_fences AS fence
+ USING unnest($1::text[], $2::text[]) AS requested(partition_name, file_id)
+ WHERE fence.partition_name = requested.partition_name
+   AND fence.file_id = requested.file_id
+   AND fence.expires_at < now() - make_interval(secs => $3)
+   AND NOT EXISTS (
+       SELECT 1 FROM jobs
+        WHERE jobs.partition = fence.partition_name
+          AND jobs.file_id = fence.file_id
+          AND jobs.status <> ALL($4::text[])
+   )
+"""
+
+# One statement, so one snapshot: a job that commits its row and settles
+# between two reads can't look finished with no row. $5 false: a fence counts
+# only when not stale, since a stale one on a file with no unfinished job is
+# what _DROP_STALE_SWEEP_FENCES_SQL would remove, and the job keeps the file
+# busy otherwise. $5 true, once those rows are removed: every fence counts.
+# ``fenced`` is any fence row, so a file fenced but not busy is one whose stale
+# fence was counted as gone.
+_SWEEP_STATES_SQL = """
+SELECT requested.partition_name, requested.file_id, files.indexed_at,
+       EXISTS (
+           SELECT 1 FROM file_fences AS fence
+            WHERE fence.partition_name = requested.partition_name
+              AND fence.file_id = requested.file_id
+       ) AS fenced,
+       EXISTS (
+           SELECT 1 FROM file_fences AS fence
+            WHERE fence.partition_name = requested.partition_name
+              AND fence.file_id = requested.file_id
+              AND ($5 OR fence.expires_at >= now() - make_interval(secs => $4))
+       ) OR EXISTS (
+           SELECT 1 FROM jobs
+            WHERE jobs.partition = requested.partition_name
+              AND jobs.file_id = requested.file_id
+              AND jobs.status <> ALL($3::text[])
+       ) AS busy
+  FROM (SELECT DISTINCT * FROM unnest($1::text[], $2::text[])) AS requested(partition_name, file_id)
+  LEFT JOIN files
+    ON files.partition_name = requested.partition_name AND files.file_id = requested.file_id
+"""
 
 # The endpoint a partition's files are embedded with, as the catalog write
 # records a file against it (#958): the partition's own embedder, or the default
@@ -128,31 +184,111 @@ async def _require_file_fence(conn: asyncpg.Connection, partition: str, file_id:
         raise FileFenceLostError(file_id, partition)
 
 
-async def _require_live_queue_attempt(
-    conn: asyncpg.Connection, partition: str, file_id: str, job_id: str, attempt: int, owner: str
+async def _require_queue_attempt_after_commit(
+    conn: asyncpg.Connection,
+    partition: str,
+    file_id: str,
+    queue_attempt: tuple[str, int, str] | None,
+    *,
+    for_update: bool = False,
 ) -> None:
-    """Refuse a queue attempt's catalog write unless it is still the live one (IDX_03B_SPEC section 4).
+    """For a queue attempt's write that follows its commit (the workspace attachment and the file's ownership).
+
+    ``queue_attempt`` is ``(job_id, attempt, lease_owner)``; ``None`` (the
+    Ray path) checks nothing. The file's fence, then the job's users, then
+    the job's token, as the commit takes them, without the cancel check: a
+    cancel after the commit is a no-op. An attempt that lost the job gets
+    ``FileFenceLostError``.
+
+    The users before the job's row: each of these writes then locks the
+    file's row, which an account delete of its uploader locks too (setting
+    ``created_by`` to NULL) before it waits on the job's row. Holding the job
+    row first would close that cycle.
+    """
+    if queue_attempt is None:
+        return
+    job_id, attempt, owner = queue_attempt
+    await _require_file_fence(conn, partition, file_id, job_id)
+    await lock_job_users_on(conn, job_id)
+    await _require_live_queue_attempt(
+        conn, partition, file_id, job_id, attempt, owner, after_commit=True, for_update=for_update
+    )
+
+
+async def _require_live_queue_attempt(
+    conn: asyncpg.Connection,
+    partition: str,
+    file_id: str,
+    job_id: str,
+    attempt: int,
+    owner: str,
+    *,
+    after_commit: bool = False,
+    for_update: bool = False,
+) -> None:
+    """Refuse a queue attempt's catalog write unless it is still the live one.
 
     After the fence check, in the same transaction: the job row must still
     carry this attempt's fencing token, be running, and have no cancel
     requested. ``FOR SHARE`` holds it so: a sweeper reclaim, a settle and a
     cancel all write the row, so none of them lands between this check and
-    the commit. The cancel check is what makes "cancel before commit wins"
-    (I6) exact. Locked after the fence, as every queue write does.
+    the commit. The token decides, not the lease's clock: a lease that
+    ran out but that the sweeper hasn't reclaimed yet is still this attempt's,
+    since no other attempt can exist before the reclaim, and the reclaim waits
+    for this lock. Refusing it would fail the file instead of retrying it.
+    The cancel check is what makes "cancel before commit wins" exact.
+    ``after_commit`` leaves it out, for a write that follows the commit (the
+    workspace attachment): a cancel after the commit is a no-op.
+    ``for_update`` takes the row ``FOR NO KEY UPDATE`` instead, for a write
+    that then updates it: two of them holding it ``FOR SHARE`` would deadlock
+    on that update.
+    Locked after the fence, as every queue write does.
     """
+    lock = "FOR NO KEY UPDATE" if for_update else "FOR SHARE"
     live = await conn.fetchval(
-        """
+        f"""
         SELECT 1 FROM jobs
          WHERE id = $1 AND attempt = $2 AND lease_owner = $3
-           AND status = 'SERIALIZING' AND NOT cancel_requested
-           FOR SHARE
+           AND status = 'SERIALIZING' AND ($4::boolean OR NOT cancel_requested)
+           {lock}
         """,
         job_id,
         attempt,
         owner,
+        after_commit,
     )
     if not live:
         raise FileFenceLostError(file_id, partition)
+
+
+async def _record_workspace_attachment(
+    conn: asyncpg.Connection, job_id: str, partition: str, workspace_ids: Sequence[str] | None
+) -> None:
+    """Record the workspaces a queue commit's attachment is for, by the rows they name now (#1645).
+
+    Each requested id gets ``{"pk": <workspaces.id or null>, "done": false}``.
+    The attachment inserts into that row, not into whatever row has the id
+    later, and marks it done as it inserts, so a later attempt of the job
+    attaches only what isn't done: a link removed since stays removed, and a
+    workspace recreated with the same id doesn't get the file.
+    """
+    if not workspace_ids:
+        return
+    await conn.execute(
+        """
+        UPDATE jobs
+           SET workspace_attachment = (
+               SELECT jsonb_object_agg(requested.workspace_id, jsonb_build_object('pk', w.id, 'done', false))
+                 FROM unnest($3::text[]) AS requested(workspace_id)
+                 LEFT JOIN workspaces w
+                   ON w.partition_name = $2 AND w.workspace_id = requested.workspace_id
+           )
+         WHERE id = $1
+        """,
+        job_id,
+        partition,
+        list(dict.fromkeys(workspace_ids)),
+    )
 
 
 async def _record_degraded_stages(conn: asyncpg.Connection, job_id: str, file_metadata: dict | None) -> None:
@@ -201,11 +337,10 @@ async def _refuse_if_embedder_changed(
     current = embedder_fingerprint(endpoint["endpoint"], endpoint["model_name"], endpoint["extra"])
     changed = [key for key, value in current.items() if fingerprint.get(key) != value]
     if changed:
-        raise ConflictError(
+        raise EmbedderChangedDuringIndexingError(
             f"Embedder '{endpoint['name']}' of partition '{partition}' changed ({', '.join(changed)}) while "
             "this file was being indexed, so its vectors came from the previous configuration and were not "
-            "kept. Index the file again.",
-            code="EMBEDDER_CHANGED_DURING_INDEXING",
+            "kept. Index the file again."
         )
 
 
@@ -238,6 +373,32 @@ class PgDocumentRepository(DocumentRepository):
 
     # ── DocumentRepository port methods ──────────────────────────────
 
+    async def catalog_write_landed(
+        self, partition: str, file_id: str, holder_id: str | None, indexed_at: datetime | None
+    ) -> bool | None:
+        if holder_id is None or indexed_at is None:
+            return None
+        async with self.pool.acquire() as conn, conn.transaction(isolation="read_committed"):
+            # The writer holds FOR SHARE until commit or rollback. Take a
+            # conflicting lock, then read the file in a fresh statement snapshot.
+            held = await conn.fetchval(
+                """SELECT 1 FROM file_fences
+                   WHERE partition_name = $1 AND file_id = $2 AND holder_id = $3
+                   FOR UPDATE""",
+                partition,
+                file_id,
+                holder_id,
+                timeout=5,
+            )
+            if not held:
+                return None
+            stamp = await conn.fetchval(
+                "SELECT indexed_at FROM files WHERE partition_name = $1 AND file_id = $2",
+                partition,
+                file_id,
+            )
+            return stamp == indexed_at
+
     async def get_indexed_documents(self, keys: Collection[tuple[str, str]]) -> dict[tuple[str, str], datetime]:
         if not keys:
             return {}
@@ -253,6 +414,50 @@ class PgDocumentRepository(DocumentRepository):
             list(file_ids),
         )
         return {(r["partition_name"], r["file_id"]): r["indexed_at"] for r in rows}
+
+    async def get_indexed_versions(
+        self, keys: Collection[tuple[str, str]]
+    ) -> dict[tuple[str, str], tuple[datetime, int | None]]:
+        if not keys:
+            return {}
+        partitions, file_ids = zip(*keys)
+        rows = await self.pool.fetch(
+            """
+            SELECT f.partition_name, f.file_id, f.indexed_at, f.chunk_count
+            FROM files f
+            JOIN unnest($1::text[], $2::text[]) AS requested(partition_name, file_id)
+              ON f.partition_name = requested.partition_name AND f.file_id = requested.file_id
+            """,
+            list(partitions),
+            list(file_ids),
+        )
+        return {(r["partition_name"], r["file_id"]): (r["indexed_at"], r["chunk_count"]) for r in rows}
+
+    async def get_sweep_states(
+        self,
+        keys: Collection[tuple[str, str]],
+        *,
+        stale_fence_seconds: float,
+        drop_stale_fences: bool = False,
+    ) -> dict[tuple[str, str], SweepFileState]:
+        if not 0 <= stale_fence_seconds < float("inf"):
+            raise ValueError("The stale fence age must be finite and nonnegative")
+        if not keys:
+            return {}
+        partitions, file_ids = (list(column) for column in zip(*keys))
+        stale = float(stale_fence_seconds)
+        async with self.pool.acquire() as conn:
+            if drop_stale_fences:
+                await conn.execute(_DROP_STALE_SWEEP_FENCES_SQL, partitions, file_ids, stale, _TERMINAL_JOB_STATUSES)
+            rows = await conn.fetch(
+                _SWEEP_STATES_SQL, partitions, file_ids, _TERMINAL_JOB_STATUSES, stale, drop_stale_fences
+            )
+        return {
+            (row["partition_name"], row["file_id"]): SweepFileState(
+                indexed_at=row["indexed_at"], busy=row["busy"], stale_fence=row["fenced"] and not row["busy"]
+            )
+            for row in rows
+        }
 
     async def list_indexed_documents(
         self, partition: str, *, before: datetime, after: str | None = None, limit: int = 500
@@ -567,12 +772,37 @@ class PgDocumentRepository(DocumentRepository):
             partition,
         )
 
-    async def get_file_metadata(self, file_id: str, partition: str) -> dict[str, Any] | None:
-        row = await self.pool.fetchrow(
-            "SELECT file_metadata, partition_name, indexed_at FROM files WHERE file_id = $1 AND partition_name = $2",
-            file_id,
-            partition,
+    async def file_revision(self, file_id: str, partition: str) -> str | None:
+        """Opaque catalog revision for detecting edits during a fenced copy."""
+        # Only compared within one copy. Each committed update creates a
+        # new tuple, even if it restores the original metadata.
+        return await self.pool.fetchval(
+            "SELECT xmin::text FROM files WHERE file_id = $1 AND partition_name = $2", file_id, partition
         )
+
+    async def get_file_metadata(
+        self, file_id: str, partition: str, *, wait_for_writer: bool = False, wait_for_insert: bool = False
+    ) -> dict[str, Any] | None:
+        sql = "SELECT file_metadata, partition_name, indexed_at FROM files WHERE file_id = $1 AND partition_name = $2"
+        if wait_for_insert:
+            # An unfenced insert holds a foreign-key lock on the partition until
+            # commit. Wait for it before taking a fresh snapshot of the file.
+            async with self.pool.acquire() as conn, conn.transaction(isolation="read_committed"):
+                await conn.execute("SELECT id FROM partitions WHERE partition = $1 FOR UPDATE", partition)
+                row = await conn.fetchrow(sql, file_id, partition)
+        elif wait_for_writer:
+            async with self.pool.acquire() as conn, conn.transaction(isolation="read_committed"):
+                await conn.execute("SELECT id FROM partitions WHERE partition = $1 FOR KEY SHARE", partition)
+                # A pending insert has no visible file row to lock yet. The
+                # catalog writer holds the fence row until its transaction ends.
+                await conn.execute(
+                    "SELECT 1 FROM file_fences WHERE partition_name = $1 AND file_id = $2 FOR UPDATE",
+                    partition,
+                    file_id,
+                )
+                row = await conn.fetchrow(sql + " FOR UPDATE", file_id, partition)
+        else:
+            row = await self.pool.fetchrow(sql, file_id, partition)
         if row is None:
             return None
         indexed_at = row["indexed_at"]
@@ -668,10 +898,25 @@ class PgDocumentRepository(DocumentRepository):
         content_sha256: str,
         claim_token: str,
         replace: bool = False,
+        _connection: asyncpg.Connection | None = None,
     ) -> str | None:
         """Atomically reserve content while it is being indexed."""
-        async with self.pool.acquire() as conn:
-            async with conn.transaction():
+        async with nullcontext(_connection) if _connection is not None else self.pool.acquire() as conn:
+            async with conn.transaction(isolation="read_committed"):
+                # Same check and lock order as enqueue: the claim row's foreign
+                # key must not turn a missing partition into an ambiguous
+                # admission, and FOR KEY SHARE makes a concurrent delete wait
+                # for this transaction instead of racing the claim insert.
+                partition_id = await conn.fetchval(
+                    "SELECT id FROM partitions WHERE partition = $1 FOR KEY SHARE",
+                    partition,
+                )
+                if partition_id is None:
+                    raise OpenRAGError(
+                        "The requested partition does not exist.",
+                        code="PARTITION_NOT_FOUND",
+                        status_code=404,
+                    )
                 await conn.execute(
                     "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
                     partition,
@@ -689,26 +934,38 @@ class PgDocumentRepository(DocumentRepository):
                 if existing_file_id is not None and not (replace and existing_file_id == file_id):
                     return existing_file_id
 
-                # A queue job's claim lives as long as the job is not terminal,
-                # whatever its 24-hour expiry says: a job can wait in the queue
-                # longer than that.
-                await conn.execute(
-                    """
-                    DELETE FROM file_content_claims c
-                    WHERE c.partition_name = $1 AND c.content_sha256 = $2 AND c.expires_at <= NOW()
-                      AND NOT (
-                          c.claim_token LIKE $3 || '%'
-                          AND EXISTS (
-                              SELECT 1 FROM jobs j
-                               WHERE j.id = substr(c.claim_token, length($3) + 1)
-                                 AND j.lane IS NOT NULL AND j.status IN ('QUEUED', 'SERIALIZING')
-                          )
-                      )
-                    """,
+                # Give admission the same one-minute grace as Ray. Never wait
+                # on an enqueue while holding the digest lock. A fresh snapshot
+                # after taking the lock sees a commit racing this read.
+                stale = await conn.fetchval(
+                    """SELECT claim_token FROM file_content_claims
+                       WHERE partition_name = $1 AND content_sha256 = $2
+                         AND claim_token LIKE $3 AND expires_at <= now() + interval '23 hours 59 minutes'""",
                     partition,
                     content_sha256,
-                    QUEUE_CONTENT_CLAIM_TOKEN_PREFIX,
+                    f"{QUEUE_CONTENT_CLAIM_TOKEN_PREFIX}%",
                 )
+                if stale:
+                    job_id = stale.removeprefix(QUEUE_CONTENT_CLAIM_TOKEN_PREFIX)
+                    if await try_lock_enqueue_on(conn, job_id):
+                        await conn.execute(
+                            """DELETE FROM file_content_claims
+                               WHERE partition_name = $1 AND content_sha256 = $2 AND claim_token = $3
+                                 AND NOT EXISTS (SELECT 1 FROM jobs WHERE id = $4
+                                                 AND status IN ('QUEUED', 'SERIALIZING'))""",
+                            partition,
+                            content_sha256,
+                            stale,
+                            job_id,
+                        )
+                else:
+                    await conn.execute(
+                        """DELETE FROM file_content_claims WHERE partition_name = $1 AND content_sha256 = $2
+                           AND expires_at <= now() AND claim_token NOT LIKE $3""",
+                        partition,
+                        content_sha256,
+                        f"{QUEUE_CONTENT_CLAIM_TOKEN_PREFIX}%",
+                    )
                 # A claim's release (a settle, a cancel, a supersede) doesn't
                 # take the advisory lock: the claim that refused the insert can
                 # be gone by the read after it. Insert again then, rather than
@@ -728,16 +985,23 @@ class PgDocumentRepository(DocumentRepository):
                     )
                     if claimed is not None:
                         return None
-                    holder = await conn.fetchval(
+                    holder = await conn.fetchrow(
                         """
-                        SELECT file_id FROM file_content_claims
+                        SELECT file_id, claim_token FROM file_content_claims
                         WHERE partition_name = $1 AND content_sha256 = $2
                         """,
                         partition,
                         content_sha256,
                     )
                     if holder is not None:
-                        return holder
+                        if (
+                            claim_token.startswith(QUEUE_CONTENT_CLAIM_TOKEN_PREFIX)
+                            and holder["claim_token"] == claim_token
+                            and holder["file_id"] == file_id
+                        ):
+                            # Enqueue compares the complete submission under its job lock.
+                            return None
+                        return holder["file_id"]
 
     async def get_recoverable_content_sha256_claim(
         self,
@@ -822,9 +1086,27 @@ class PgDocumentRepository(DocumentRepository):
         partition: str,
         content_sha256: str,
         claim_token: str,
+        _connection: asyncpg.Connection | None = None,
     ) -> None:
-        async with self.pool.acquire() as conn:
-            async with conn.transaction():
+        async with nullcontext(_connection) if _connection is not None else self.pool.acquire() as conn:
+            async with conn.transaction(isolation="read_committed"):
+                if claim_token.startswith(QUEUE_CONTENT_CLAIM_TOKEN_PREFIX):
+                    # Wait for an uncertain COMMIT before undoing admission.
+                    # A retry may also have accepted this same job meanwhile.
+                    job_id = claim_token.removeprefix(QUEUE_CONTENT_CLAIM_TOKEN_PREFIX)
+                    await lock_enqueue_on(conn, job_id)
+                    if await conn.fetchval(
+                        """
+                        SELECT 1 FROM jobs WHERE id = $1 AND partition = $2 AND file_id = $3
+                          AND lane IS NOT NULL AND status IN ('QUEUED', 'SERIALIZING')
+                          AND payload -> 'metadata' ->> 'content_sha256' = $4
+                        """,
+                        job_id,
+                        partition,
+                        file_id,
+                        content_sha256,
+                    ):
+                        return
                 await conn.execute(
                     "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
                     partition,
@@ -868,6 +1150,8 @@ class PgDocumentRepository(DocumentRepository):
         fence_holder_id: str | None = None,
         queue_attempt: int | None = None,
         queue_owner: str | None = None,
+        queue_workspace_ids: Sequence[str] | None = None,
+        queue_topic_tags: Sequence[str] | None = None,
     ) -> bool:
         """TODO(phase-9): remove. Mirror of legacy ``add_file_to_partition``.
 
@@ -879,6 +1163,15 @@ class PgDocumentRepository(DocumentRepository):
         ``users.file_count`` is not bumped twice. With no such reservation
         (none was taken, or it was already released) the count is bumped here
         instead, so it keeps matching the files either way.
+
+        ``queue_workspace_ids`` (a queue insert): the workspaces the job's
+        attachment is for, recorded on the job in this transaction by the rows
+        they name now (``jobs.workspace_attachment``, #1645).
+
+        ``queue_topic_tags`` (a queue commit): the file's topic tags, replaced
+        in this transaction, so a committed file always has them: a later
+        attempt of a committed job doesn't parse the file again, and has none
+        to write (#1635). ``None`` leaves the file's tags as they are.
 
         ``recheck_quota_if_slot_gone`` is for a caller that passes an id only
         when it really took a slot (a copy). If that slot is gone (the orphan
@@ -1050,6 +1343,9 @@ class PgDocumentRepository(DocumentRepository):
                         )
                 if queued:
                     await _record_degraded_stages(conn, fence_holder_id, file_metadata)
+                    await _record_workspace_attachment(conn, fence_holder_id, partition, queue_workspace_ids)
+                    if queue_topic_tags is not None:
+                        await replace_topic_tags_on(conn, file_id, partition, queue_topic_tags)
                 return True
 
     async def get_indexed_by_job(self, file_id: str, partition: str) -> str | None:
@@ -1059,28 +1355,53 @@ class PgDocumentRepository(DocumentRepository):
             partition,
         )
 
-    async def mark_file_independently_indexed(self, file_id: str, partition: str) -> bool:
-        """Protect an indexed file when requested workspace attachment fails."""
-        result = await self.pool.execute(
-            """
-            UPDATE files
-            SET independently_indexed = TRUE,
-                workspace_cleanup_state = 'NONE',
-                workspace_cleanup_claimed = FALSE,
-                workspace_cleanup_claimed_at = NULL
-            WHERE file_id = $1 AND partition_name = $2
-              AND workspace_cleanup_state IN ('NONE', 'CLAIMED')
-            """,
-            file_id,
-            partition,
-        )
+    async def mark_file_independently_indexed(
+        self, file_id: str, partition: str, *, queue_attempt: tuple[str, int, str] | None = None
+    ) -> bool:
+        """Protect an indexed file when requested workspace attachment fails.
+
+        ``queue_attempt`` (``(job_id, attempt, lease_owner)``): refused with
+        ``FileFenceLostError``, changing nothing, unless that attempt still
+        holds the file's fence and the job's token, in this transaction.
+        """
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                await _require_queue_attempt_after_commit(conn, partition, file_id, queue_attempt)
+                result = await conn.execute(
+                    """
+                    UPDATE files
+                    SET independently_indexed = TRUE,
+                        workspace_cleanup_state = 'NONE',
+                        workspace_cleanup_claimed = FALSE,
+                        workspace_cleanup_claimed_at = NULL
+                    WHERE file_id = $1 AND partition_name = $2
+                      AND workspace_cleanup_state IN ('NONE', 'CLAIMED')
+                    """,
+                    file_id,
+                    partition,
+                )
         return int(result.split()[-1]) > 0
 
-    async def finalize_file_workspace_ownership(self, file_id: str, partition: str, workspace_ids: list[str]) -> bool:
+    async def finalize_file_workspace_ownership(
+        self,
+        file_id: str,
+        partition: str,
+        workspace_ids: list[str],
+        *,
+        queue_attempt: tuple[str, int, str] | None = None,
+    ) -> bool:
+        """``queue_attempt``: as :meth:`mark_file_independently_indexed`.
+
+        A queue job's workspaces are the rows its commit recorded
+        (``jobs.workspace_attachment``, #1645), not whatever row has that id
+        now: a workspace deleted with ``keep_files`` and recreated under the
+        same id must not hand the file back to workspace ownership.
+        """
         if not workspace_ids:
             return False
         async with self.pool.acquire() as conn:
             async with conn.transaction():
+                await _require_queue_attempt_after_commit(conn, partition, file_id, queue_attempt)
                 # Serialize with workspace deletion, then use a fresh snapshot
                 # to recheck membership after waiting for the file row lock.
                 await conn.fetchrow(
@@ -1101,6 +1422,17 @@ class PgDocumentRepository(DocumentRepository):
                               WHERE wf.file_id = f.id
                                 AND w.workspace_id = requested.workspace_id
                                 AND w.partition_name = f.partition_name
+                                AND (
+                                    $4::text IS NULL
+                                    OR NOT EXISTS (
+                                        SELECT 1 FROM jobs j
+                                        WHERE j.id = $4 AND jsonb_exists(j.workspace_attachment, requested.workspace_id)
+                                    )
+                                    OR w.id = (
+                                        SELECT (j.workspace_attachment -> requested.workspace_id ->> 'pk')::int
+                                        FROM jobs j WHERE j.id = $4
+                                    )
+                                )
                           )
                       )
                     RETURNING f.id
@@ -1108,6 +1440,7 @@ class PgDocumentRepository(DocumentRepository):
                     file_id,
                     partition,
                     workspace_ids,
+                    queue_attempt[0] if queue_attempt is not None else None,
                 )
                 return row is not None
 
@@ -1195,6 +1528,7 @@ class PgDocumentRepository(DocumentRepository):
         fence_holder_id: str | None = None,
         queue_attempt: int | None = None,
         queue_owner: str | None = None,
+        queue_topic_tags: Sequence[str] | None = None,
     ) -> bool:
         """TODO(phase-9): remove. PUT-style in-place update.
 
@@ -1209,6 +1543,7 @@ class PgDocumentRepository(DocumentRepository):
         ``add_file_to_partition``'s insert, and ``fence_holder_id`` checks the
         file's fence the same way, as ``queue_attempt`` and ``queue_owner``
         check a queue attempt's fencing token and record ``indexed_by_job``.
+        ``queue_topic_tags`` are written with the commit, as the insert's are.
         """
         queued = _queue_attempt_args(fence_holder_id, queue_attempt, queue_owner)
         sets: list[str] = []
@@ -1274,6 +1609,8 @@ class PgDocumentRepository(DocumentRepository):
                     result = await conn.execute(sql, *params)
                     if queued and result.endswith(" 1"):
                         await _record_degraded_stages(conn, fence_holder_id, file_metadata)
+                        if queue_topic_tags is not None:
+                            await replace_topic_tags_on(conn, file_id, partition, queue_topic_tags)
         return result.endswith(" 1")
 
     async def list_partition_files(

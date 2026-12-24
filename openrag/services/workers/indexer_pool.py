@@ -4,9 +4,11 @@ import asyncio
 import threading
 import time
 import traceback
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 
 import ray
 from core.config.model_endpoints import CONTROL_EXTRA_KEYS, DEFAULT_ENDPOINT_ALIAS, embedder_fingerprint
@@ -113,7 +115,10 @@ _MISSING_WORKER_REF_ERROR = "Indexer worker did not receive a registered task re
 # the parser pools the upload's key. A v25 worker reused by name builds the
 # filesystem store whatever the setting, and can't read an upload kept in a
 # bucket.
-_INDEXER_ACTOR_PROTOCOL_VERSION = "v26"
+# v27: process_file takes callback_metadata, what the callback echoes when a
+# replace indexes the previous version's metadata too (#1425). A v26 worker
+# reused by name rejects it.
+_INDEXER_ACTOR_PROTOCOL_VERSION = "v27"
 _INDEXER_POOL_DISPATCHER_ACTOR_NAME = f"IndexerPoolDispatcher-{_INDEXER_ACTOR_PROTOCOL_VERSION}"
 
 # Detached actors default to max_restarts=0, so one that dies — an OOM on a
@@ -173,12 +178,16 @@ class IndexingRuntime:
     prompts and the database pool are the container's. An injected catalog
     store is opened again by :meth:`_ensure_catalog`, which is a no-op once
     it is open.
+
+    ``pdf_engines`` is where PDFs convert: on the Ray pools (``"ray"``, the
+    actor's default) or in this process (``"local"``, a runtime without Ray).
     """
 
     def __init__(
         self,
         *,
         settings: Settings | None = None,
+        pdf_engines: Literal["ray", "local"] = "ray",
         catalog_store: Any = None,
         vector_store: Any = None,
         upload_store: ObjectStore | None = None,
@@ -211,6 +220,7 @@ class IndexingRuntime:
             cfg,
             transcription_prompt_resolver=self._resolve_transcription_prompt,
             transcription_endpoint_resolver=self._resolve_transcription_endpoint,
+            pdf_engines=pdf_engines,
         )
         parser_factory = _build_parser_factory(parser)
         vlm = build_caption_vlm(cfg)
@@ -310,11 +320,33 @@ class IndexingRuntime:
         self._registry_reload_task: asyncio.Task[None] | None = None
         self._pipeline = pipeline
         # Read only for an upload stored before its key said whether it is
-        # kept (``legacy/``): see ``_settle_upload``.
+        # kept (``legacy/``): see ``settle_upload``.
         self._save_uploaded_files = cfg.loader.save_uploaded_files
         if cfg.loader.file_fences == "postgres":
             # This worker's refused commits and renewals are counted from 0.
             start_file_fence_series()
+
+    async def check_dependencies(self, *, embedder_name: str | None) -> None:
+        """Check that the vector store answers and the file's embedder embeds, before parsing it.
+
+        A file that would wait on a service that is down fails as a
+        ``dependency`` failure here, without a parse per retry. A vector store
+        error that isn't already one of OpenRag's is raised as
+        :class:`~core.utils.exceptions.VDBConnectionError`.
+        """
+        from core.utils.exceptions import OpenRAGError, VDBConnectionError
+
+        check_health = getattr(self._vector_store, "check_health", None)
+        if check_health is not None:
+            try:
+                await check_health()
+            except OpenRAGError:
+                raise
+            except Exception as exc:
+                raise VDBConnectionError(f"The vector store did not answer: {exc}") from exc
+        check_embedder = getattr(self._pipeline, "check_embedder", None)
+        if check_embedder is not None:
+            await check_embedder(embedder_name)
 
     def build_worker(self, task_state: TaskStatePort, *, max_active_tasks: int) -> IndexerWorker:
         """The worker that runs this runtime's files, reporting through ``task_state``."""
@@ -616,11 +648,23 @@ class IndexingRuntime:
         file_id: str,
         workspace_ids: list[str],
         fence_holder_id: str | None,
+        queue_attempt: tuple[int, str] | None = None,
     ) -> None:
-        """Attach an indexed file to its workspaces, its last write; or keep it on its own if one fails."""
+        """Attach an indexed file to its workspaces, its last write; or keep it on its own if one fails.
+
+        ``queue_attempt`` is ``(attempt, lease_owner)`` for a queue job: each
+        insert checks the attempt still holds the job (its id is
+        ``task_id``), and an attempt that doesn't writes nothing more, not
+        even the file's independent ownership: ``FileFenceLostError`` is raised.
+        """
+        from core.utils.exceptions import FileFenceLostError
+
+        token = (task_id, *queue_attempt) if queue_attempt is not None else None
+        # Every write of the attachment carries it: the inserts, then the file's ownership either way.
+        guarded = {"queue_attempt": token} if token is not None else {}
         results = await asyncio.gather(
             *(
-                self._catalog_store.workspace_repo.add_files_to_workspace(partition, workspace_id, [file_id])
+                self._catalog_store.workspace_repo.add_files_to_workspace(partition, workspace_id, [file_id], **guarded)
                 for workspace_id in workspace_ids
             ),
             return_exceptions=True,
@@ -628,15 +672,22 @@ class IndexingRuntime:
         cancelled = next((result for result in results if isinstance(result, asyncio.CancelledError)), None)
         if cancelled is not None:
             raise cancelled
+        stale = next((result for result in results if isinstance(result, FileFenceLostError)), None)
+        if stale is not None:
+            raise stale
         failures = [
             (workspace_id, result)
             for workspace_id, result in zip(workspace_ids, results, strict=True)
             if isinstance(result, Exception) or result
         ]
         if not failures:
-            await self._catalog_store.document_repo.finalize_file_workspace_ownership(file_id, partition, workspace_ids)
+            await self._catalog_store.document_repo.finalize_file_workspace_ownership(
+                file_id, partition, workspace_ids, **guarded
+            )
             return
-        protected = await self._catalog_store.document_repo.mark_file_independently_indexed(file_id, partition)
+        protected = await self._catalog_store.document_repo.mark_file_independently_indexed(
+            file_id, partition, **guarded
+        )
         if not protected and not await self.holds_file_fence(
             partition=partition, file_id=file_id, holder_id=fence_holder_id
         ):
@@ -662,7 +713,16 @@ class IndexingRuntime:
                 f"Failed to attach indexed file to workspace '{workspace_id}'; file retained independently: {error}"
             )
 
-    async def _settle_upload(self, object_key: str | None, path: str, *, succeeded: bool) -> None:
+    @contextmanager
+    def indexation_config_active(self, indexation_config: dict[str, Any] | None) -> Iterator[None]:
+        """Make ``indexation_config`` the running file's, for the resolvers that read it (STT, ASR prompt)."""
+        token = self._active_indexation_config.set(indexation_config)
+        try:
+            yield
+        finally:
+            self._active_indexation_config.reset(token)
+
+    async def settle_upload(self, object_key: str | None, path: str, *, succeeded: bool) -> None:
         """Delete a settled task's upload if its key says it isn't kept, or if its job failed.
 
         The key, not this worker's ``SAVE_UPLOADED_FILES``: a worker reused by
@@ -730,9 +790,14 @@ class IndexerWorkerActor(IndexingRuntime):
         require_existing_partition: bool = False,
         fence_holder_id: str | None = None,
         object_key: str | None = None,
+        callback_metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         content_claim_token = metadata.get(CONTENT_CLAIM_TOKEN_METADATA_KEY)
         worker_metadata = {key: value for key, value in metadata.items() if key != CONTENT_CLAIM_TOKEN_METADATA_KEY}
+        # What the callback echoes: the request's own metadata, when a replace
+        # added the previous version's keys to the metadata indexed.
+        if callback_metadata is None:
+            callback_metadata = worker_metadata
         stage_progress_manager = self._get_stage_progress_manager()
         # Started before anything else, so the first renewal also tells the
         # task state this task left the actor's queue. Until the finally below,
@@ -803,7 +868,7 @@ class IndexerWorkerActor(IndexingRuntime):
                     exc,
                     traceback.format_exc(),
                     partition=partition,
-                    worker_metadata=worker_metadata,
+                    callback_metadata=callback_metadata,
                     callback_url=callback_url,
                     callback_token=callback_token,
                 )
@@ -839,6 +904,7 @@ class IndexerWorkerActor(IndexingRuntime):
                     embedder_name=embedder_name,
                     callback_url=callback_url,
                     callback_token=callback_token,
+                    callback_metadata=callback_metadata,
                     require_existing_partition=require_existing_partition,
                     resolved_prompts=resolved_prompts,
                     on_failure_report=stop_lease_interrupting,
@@ -879,7 +945,7 @@ class IndexerWorkerActor(IndexingRuntime):
                 lost,
                 "".join(traceback.format_exception(lost)),
                 partition=partition,
-                worker_metadata=worker_metadata,
+                callback_metadata=callback_metadata,
                 callback_url=callback_url,
                 callback_token=callback_token,
             )
@@ -909,7 +975,7 @@ class IndexerWorkerActor(IndexingRuntime):
             # failures (catalog/registry init, or the SERIALIZING state update)
             # that never enter the worker's try block.
             try:
-                await self._settle_upload(object_key, path, succeeded=succeeded)
+                await self.settle_upload(object_key, path, succeeded=succeeded)
             finally:
                 worker_lease.cancel()
                 await asyncio.gather(
@@ -961,12 +1027,12 @@ class IndexerWorkerActor(IndexingRuntime):
         tb: str,
         *,
         partition: str,
-        worker_metadata: dict[str, Any],
+        callback_metadata: dict[str, Any],
         callback_url: str | None,
         callback_token: str | None,
     ) -> None:
         error_reason = failure_reason_from_exception(exc)
-        log = self._logger.bind(file_id=worker_metadata.get("file_id", ""), partition=partition, task_id=task_id)
+        log = self._logger.bind(file_id=callback_metadata.get("file_id", ""), partition=partition, task_id=task_id)
         try:
             was_failed = await retry_idempotent_ray_actor_method(
                 lambda: submit_task_failure(
@@ -987,9 +1053,9 @@ class IndexerWorkerActor(IndexingRuntime):
             await send_indexing_callback(
                 callback_url,
                 partition,
-                worker_metadata.get("file_id", ""),
+                callback_metadata.get("file_id", ""),
                 "error",
-                worker_metadata,
+                callback_metadata,
                 callback_token=callback_token,
                 failure=classify_failure(exc),
             )
@@ -1742,16 +1808,17 @@ def _build_contextualizer_factory(cfg: Settings) -> Any:
     (URL, model, or any ``extra`` such as the api_key) changes, so an edit yields
     a fresh client after the registry reloads. The superseded client is dropped
     from the cache but not explicitly closed — acceptable since endpoint edits
-    are rare and the actor reclaims it on exit. Every contextualizer shares the
-    cluster-wide ``llmSemaphore`` so contextualization LLM calls obey the same
-    global concurrency limit as query-time calls.
+    are rare and the actor reclaims it on exit. Every contextualizer takes its
+    permits from the indexing LLM budget (``llm_indexing_permits``): with Ray,
+    the cluster-wide ``llmSemaphore`` that query-time map-reduce shares;
+    without, the limiter's ``llm_indexing``.
     """
     import services.inference.ollama_client  # noqa: F401
     import services.inference.vllm_client  # noqa: F401
     from core.indexing.contextualize import ChunkContextualizer
     from core.llm import llm_registry
     from core.prompts import load_template_by_key
-    from services.inference.runtime import inference_semaphore
+    from services.inference.runtime import llm_indexing_permits
 
     models = getattr(cfg, "models", None)
     named_llms = models.llm if models is not None else {}
@@ -1786,11 +1853,11 @@ def _build_contextualizer_factory(cfg: Settings) -> Any:
                 # leave it half-initialised (which would later raise a stray
                 # KeyError on the missing key, misread as an unresolvable LLM).
                 system_prompt = load_template_by_key(cfg.paths.prompts_dir, cfg.prompts, "chunk_contextualizer")
-                # Built from ``cfg``: runtime.get_llm_semaphore() would read the
-                # global config instead of the one this factory was given.
-                llm_semaphore = inference_semaphore("llmSemaphore", cfg.semaphore.llm_semaphore)
+                # Built from ``cfg``: with Ray, the semaphore is created with
+                # this factory's limit, not the global config's.
+                llm_permit = llm_indexing_permits(cfg)
                 shared["system_prompt"] = system_prompt
-                shared["llm_semaphore"] = llm_semaphore
+                shared["llm_permit"] = llm_permit
             impl_kwargs = {key: value for key, value in model_cfg.extra.items() if key not in CONTROL_EXTRA_KEYS}
             impl = model_cfg.extra.get("implementation", "vllm")
             llm = set_provider_name(
@@ -1808,7 +1875,7 @@ def _build_contextualizer_factory(cfg: Settings) -> Any:
                 shared["system_prompt"],
                 timeout_seconds=cfg.chunker.contextualization_timeout,
                 batch_size=cfg.chunker.max_concurrent_contextualization,
-                llm_semaphore=shared["llm_semaphore"],
+                llm_permit=shared["llm_permit"],
             )
             cache[name] = (identity, contextualizer)
             return contextualizer
@@ -1823,15 +1890,15 @@ def _build_topic_tagger_factory(cfg: Settings) -> Any:
     DB-hydrated ``cfg.models.llm`` registry, global fallback for ``default``,
     a ``KeyError`` on an unresolvable name (skipped by the pipeline), a
     one-entry-per-name client cache replaced on endpoint change, and a lazily
-    loaded prompt. Every tagger shares the cluster-wide ``llmSemaphore``, like
-    the contextualizers, so topic tagging counts against the same LLM limit.
+    loaded prompt. Every tagger takes its permits from the indexing LLM budget,
+    like the contextualizers, so topic tagging counts against the same limit.
     """
     import services.inference.ollama_client  # noqa: F401
     import services.inference.vllm_client  # noqa: F401
     from core.indexing.topic_tags import TopicTagger
     from core.llm import llm_registry
     from core.prompts import load_template_by_key
-    from services.inference.runtime import inference_semaphore
+    from services.inference.runtime import llm_indexing_permits
 
     models = getattr(cfg, "models", None)
     named_llms = models.llm if models is not None else {}
@@ -1860,9 +1927,9 @@ def _build_topic_tagger_factory(cfg: Settings) -> Any:
                 # Both built before publishing to `shared`, as in
                 # _build_contextualizer_factory.
                 system_prompt = load_template_by_key(cfg.paths.prompts_dir, cfg.prompts, "topic_tagger")
-                llm_semaphore = inference_semaphore("llmSemaphore", cfg.semaphore.llm_semaphore)
+                llm_permit = llm_indexing_permits(cfg)
                 shared["system_prompt"] = system_prompt
-                shared["llm_semaphore"] = llm_semaphore
+                shared["llm_permit"] = llm_permit
             impl_kwargs = {key: value for key, value in model_cfg.extra.items() if key not in CONTROL_EXTRA_KEYS}
             impl = model_cfg.extra.get("implementation", "vllm")
             llm = set_provider_name(
@@ -1879,7 +1946,7 @@ def _build_topic_tagger_factory(cfg: Settings) -> Any:
                 llm,
                 shared["system_prompt"],
                 timeout_seconds=model_cfg.timeout,
-                llm_semaphore=shared["llm_semaphore"],
+                llm_permit=shared["llm_permit"],
             )
             cache[name] = (identity, tagger)
             return tagger
