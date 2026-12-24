@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, MutableMapping
-from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Any
 
@@ -170,11 +169,13 @@ async def store_stage(
             upsert_kwargs["protected_metadata"] = protected_metadata
 
         guard = row.get("vector_write_guard")
-        async with guard() if guard is not None and chunks else nullcontext():
-            row["stored_count"] = await run_with_optional_timeout(
-                lambda: vector_store.upsert(chunks, **upsert_kwargs),
-                effective_timeout,
-            )
+        if guard is not None:
+            upsert_kwargs["write_guard"] = guard
+
+        row["stored_count"] = await run_with_optional_timeout(
+            lambda: vector_store.upsert(chunks, **upsert_kwargs),
+            effective_timeout,
+        )
         row["stage"] = "stored"
         row.pop("error", None)
         return row

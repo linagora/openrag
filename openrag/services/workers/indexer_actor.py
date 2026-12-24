@@ -334,7 +334,7 @@ class IndexerWorker:
             }
             if attempt is not None:
                 row["attempt"] = attempt
-                row["vector_write_guard"] = lambda: self._task_state.vector_write_guard(task)
+                row["vector_write_guard"] = lambda timeout: self._task_state.vector_write_guard(task, timeout)
             # DB-resolved enrichment prompts (contextualizer/topic-tagger/caption)
             # for this partition; each stage prefers its row value over the
             # process-wide disk default. Absent keys leave the disk fallback.

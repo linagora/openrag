@@ -12,6 +12,7 @@ from core.observability.ray_metrics import record_document_terminal
 from core.ports.job_repo import JobRepository
 from core.ports.task_state import TaskCompletion, TaskRef, TaskStatePort
 from core.utils.failure_kind import Failure
+from core.vector_stores import VectorWrite
 
 _T = TypeVar("_T")
 
@@ -135,12 +136,17 @@ class JobsTaskState(TaskStatePort):
         if row is not None and (row.attempt, row.lease_owner) == (attempt, owner):
             self._ended(task, recorded(row))
 
-    def vector_write_guard(self, task: TaskRef) -> AbstractAsyncContextManager[None]:
+    def vector_write_guard(self, task: TaskRef, timeout: float) -> AbstractAsyncContextManager[VectorWrite]:
         attempt, owner = _token(task)
         if task.file_id is None:
             raise ValueError("A queue vector write requires a file ID.")
         return self._jobs.vector_write_guard(
-            partition=task.partition, file_id=task.file_id, job_id=task.task_id, attempt=attempt, owner=owner
+            partition=task.partition,
+            file_id=task.file_id,
+            job_id=task.task_id,
+            attempt=attempt,
+            owner=owner,
+            timeout=timeout,
         )
 
     async def start(self, task: TaskRef) -> bool:

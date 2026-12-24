@@ -27,8 +27,14 @@ from core.utils.exceptions import (
     PostgresUnavailableError,
     mark_indexing_worker_may_be_running,
 )
+from core.utils.logging import get_logger
 from services.workers.file_operations import FileOperations
 from services.workers.parsers.routing import lane_for
+
+logger = get_logger()
+
+#: The wait for a delete that gave up to say so on its fence.
+_ABANDON_TIMEOUT_SECONDS = 5.0
 
 
 class QueueDispatcher(FileOperations):
@@ -198,9 +204,13 @@ class QueueDispatcher(FileOperations):
             async with asyncio.timeout(self._timeout):
                 while await self._jobs.has_running_file_job(partition, file_id):
                     await asyncio.sleep(0.1)
+        except asyncio.CancelledError:
+            await self._abandon_delete(partition, file_id, holder)
+            raise
         except TimeoutError as exc:
             # Keep the existing lease when the request stops waiting. A
             # competing metadata update must not start immediately.
+            await self._abandon_delete(partition, file_id, holder)
             raise FileFenceUnavailableError(
                 file_id, partition, message="Indexing is still stopping. Please retry deletion."
             ) from exc
@@ -208,6 +218,7 @@ class QueueDispatcher(FileOperations):
             # A failed drain read means settlement is unconfirmed, exactly like
             # the timeout: keep the lease rather than release it while a
             # worker's vector batch can still apply.
+            await self._abandon_delete(partition, file_id, holder)
             raise FileFenceUnavailableError(
                 file_id, partition, message="Indexing is still stopping. Please retry deletion."
             ) from exc
@@ -216,6 +227,21 @@ class QueueDispatcher(FileOperations):
         if not await self._file_fences.renew(partition=partition, file_id=file_id, holder_id=holder):
             raise FileFenceUnavailableError(file_id, partition)
         await self._delete_storage(file_id=file_id, partition=partition)
+
+    async def _abandon_delete(self, partition: str, file_id: str, holder: str) -> None:
+        """Let the client's retry take over the fence this delete leaves; a failure leaves it until the lease ends.
+
+        Only before storage was touched: a deletion this request sent could
+        otherwise land after the retry ended, on a new upload's chunks.
+        """
+        try:
+            async with asyncio.timeout(_ABANDON_TIMEOUT_SECONDS):
+                await self._jobs.abandon_file_delete(partition, file_id, delete_holder_id=holder)
+        except Exception as exc:  # noqa: BLE001 - the refusal is what the client must hear
+            logger.bind(partition=partition, file_id=file_id).warning(
+                "Could not hand an unfinished delete's fence to its retry; it expires on its own",
+                error=str(exc) or type(exc).__name__,
+            )
 
     async def cancel_task(self, task_id: str) -> bool:
         outcome = await self._jobs.cancel_job(task_id)

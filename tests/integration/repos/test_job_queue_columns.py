@@ -392,3 +392,41 @@ async def test_recovery_migration_upgrades_downgrades_and_upgrades_again(migrati
             assert await conn.fetchval("SELECT attempt FROM jobs WHERE id = 'kept'") == 2
     finally:
         await conn.close()
+
+
+VECTOR_WRITES_REVISION = "c4e8a1f7d352"
+VECTOR_WRITES_PARENT = "335031c96fd2"
+
+
+async def _vector_writes_table(conn: asyncpg.Connection) -> tuple[list[tuple], dict[str, str]]:
+    columns = await conn.fetch(
+        "SELECT column_name, data_type, is_nullable FROM information_schema.columns "
+        "WHERE table_name = 'queue_vector_writes' ORDER BY ordinal_position"
+    )
+    indexes = await conn.fetch(
+        "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'queue_vector_writes'"
+    )
+    return [tuple(column) for column in columns], {row["indexname"]: row["indexdef"] for row in indexes}
+
+
+async def test_the_vector_writes_migration_builds_what_the_models_do(migration_database):
+    """Up, down and up again, then over a database create_all already built: one same table."""
+    cfg, dsn = migration_database
+    await asyncio.to_thread(command.upgrade, cfg, VECTOR_WRITES_PARENT)
+    conn = await asyncpg.connect(dsn)
+    engine = create_engine(cfg.get_main_option("sqlalchemy.url"))
+    try:
+        for _ in range(2):
+            await asyncio.to_thread(command.upgrade, cfg, VECTOR_WRITES_REVISION)
+            migrated = await _vector_writes_table(conn)
+            assert len(migrated[0]) == 5 and len(migrated[1]) == 3
+            await asyncio.to_thread(command.downgrade, cfg, VECTOR_WRITES_PARENT)
+            assert await _vector_writes_table(conn) == ([], {})
+
+        await asyncio.to_thread(metadata.create_all, engine)
+        assert await _vector_writes_table(conn) == migrated
+        await asyncio.to_thread(command.upgrade, cfg, VECTOR_WRITES_REVISION)
+        assert await _vector_writes_table(conn) == migrated
+    finally:
+        engine.dispose()
+        await conn.close()

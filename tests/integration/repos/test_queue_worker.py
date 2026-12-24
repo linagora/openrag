@@ -100,8 +100,11 @@ class _Vectors:
     async def ensure_collection(self, name: str, dimension: int, **kwargs: Any) -> None:
         self.exists = True
 
-    async def upsert(self, chunks: list[Chunk], collection: str = "default", **kwargs: Any) -> int:
-        self.stored.extend(chunks)
+    async def upsert(self, chunks: list[Chunk], collection: str = "default", *, write_guard=None, **kwargs: Any) -> int:
+        # Around the request, as the real store does: every write here is admitted by Postgres.
+        async with write_guard(120.0) as write:
+            self.stored.extend(chunks)
+            write.settled = True
         return len(chunks)
 
     async def collection_exists(self, name: str) -> bool:

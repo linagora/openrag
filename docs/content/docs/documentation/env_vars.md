@@ -321,7 +321,7 @@ The vector database stores embeddings and is configured using the following envi
 | `VDB_COLLECTION_NAME` | str | vdb_test | Name of the collection storing embeddings |
 |`VDB_HYBRID_SEARCH`| `bool` | true |To activate hybrid search (semantic similarity + Keyword search)|
 | `VDB_ENABLE_INSERTION` | bool | true | Enable or disable vector database insertion. When disabled, documents are processed but not inserted into Milvus. Useful for testing. |
-| `VDB_TIMEOUT` | float | 120.0 | Per-request timeout (seconds) applied to the Milvus sync and async clients |
+| `VDB_TIMEOUT` | float | 120.0 | Per-request timeout (seconds) applied to the Milvus sync and async clients. On the queue backend, a file whose write to Milvus failed or timed out stays busy for this long plus 30 seconds, since the write may still land; for up to twice this long plus 30 seconds if its worker died during the write. |
 | `VDB_JSON_MAX_LENGTH` | int | 65536 | Maximum JSON metadata size in bytes per row. Must match the Milvus server's `common.JSONMaxLength` |
 | `VDB_JSON_SAFETY_MARGIN_BYTES` | int | 1024 | Bytes reserved below the limit when shortening oversized rows. Must be positive and leave at least two bytes |
 | `VDB_INSERT_BATCH_MAX_BYTES` | int | 16777216 | Estimated size in bytes above which a file's chunks are written to Milvus in several requests. Milvus refuses a request over its proxy's `proxy.grpc.serverMaxRecvSize` (128 MiB by default), and on Milvus 3.0.5 a request of 56 MiB already made the next write wait about a minute (WAL rate limit) |
@@ -345,7 +345,7 @@ The PostgreSQL database is configured using the following environment variables:
 | `POSTGRES_AUTO_CREATE_DB` | bool | true | Creates the database automatically when it is missing. Keep this for local compose; set it to `false` for managed Postgres where the app role has no `CREATEDB`. With the Helm chart, set `postgresProvisioning.autoCreateDatabase` instead: the chart sets this variable from it, and refuses a `POSTGRES_AUTO_CREATE_DB` in `env.config` or `env.secrets` that disagrees. It cannot check one in `env.existingSecret` or a secret from an external secrets operator, which replaces `autoCreateDatabase` unchecked: see [Managed PostgreSQL](/openrag/documentation/kubernetes/#managed-postgresql). |
 | `POSTGRES_RUN_MIGRATIONS` | bool | true | Runs Alembic migrations during app startup. Set it to `false` when migrations are applied by a deployment Job or init step. With the Helm chart, set `postgresProvisioning.runMigrationsInApp` instead: the chart sets this variable from it, and refuses a `POSTGRES_RUN_MIGRATIONS` in `env.config` or `env.secrets` that disagrees. |
 | `POSTGRES_POOL_MIN_SIZE` | int | 5 | Minimum size of the async PostgreSQL connection pool. |
-| `POSTGRES_POOL_MAX_SIZE` | int | 20 | Maximum size of the async PostgreSQL connection pool. A queue worker refuses to start below 2: each vector write holds a connection until Milvus answers, and its claims and reports need another. |
+| `POSTGRES_POOL_MAX_SIZE` | int | 20 | Maximum size of the async PostgreSQL connection pool. |
 | `POSTGRES_COMMAND_TIMEOUT` | int | 30 | Timeout in seconds for PostgreSQL commands issued through the async pool. |
 
 * **`Object Storage (MinIO)`**

@@ -267,6 +267,24 @@ async def test_the_failed_job_still_owes_its_callback_with_a_retryable_code(post
     )
 
 
+async def test_failing_a_job_whose_vector_write_may_still_land_keeps_its_file_until_then(postgres_store, waiting):
+    """Its worker never learned the write's outcome, then stopped: the chunks may appear after the job has ended."""
+    repo = postgres_store.job_repo
+    [running] = await _claim(postgres_store)
+    attempt = {"job_id": running.id, "attempt": running.attempt, "owner": running.lease_owner}
+    async with repo.vector_write_guard(partition=PARTITION, file_id=running.file_id, timeout=60.0, **attempt):
+        pass  # no answer from Milvus
+    await repo.give_back_job(**attempt)
+
+    assert running.id in (await repo.fail_unserved_queue_jobs(error="back to ray")).failed
+
+    assert await _fence_holder(postgres_store, running.file_id) == running.id
+    assert await repo.pending_vector_removals() == []
+
+    await postgres_store.pool.execute("UPDATE queue_vector_writes SET expires_at = clock_timestamp()")
+    assert await repo.pending_vector_removals() == [(running.id, PARTITION, running.file_id)]
+
+
 async def test_a_running_queue_job_is_not_failed(postgres_store, waiting):
     claimed = await _claim(postgres_store)
     assert len(claimed) == 1

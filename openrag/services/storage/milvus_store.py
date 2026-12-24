@@ -44,6 +44,7 @@ import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -67,7 +68,7 @@ from core.utils.exceptions import (
     VDBUnavailableError,
 )
 from core.utils.logging import get_logger
-from core.vector_stores import VectorStore
+from core.vector_stores import VectorStore, VectorWrite, VectorWriteGuard
 from core.vector_stores.vector_field import VECTOR_FIELD_PREFIX, is_vector_field_key, resolve_vector_field
 from pymilvus import (
     AnnSearchRequest,
@@ -359,6 +360,19 @@ async def _finish_write(request: asyncio.Future[Any]) -> Any:
     if cancelled:
         raise asyncio.CancelledError
     return request.result()
+
+
+def _is_settled(request: asyncio.Future[Any]) -> bool:
+    """Whether Milvus acknowledged the write, which is then taken as over.
+
+    Only a success counts, and it answers the last try alone: an earlier one
+    that lost its connection could still land after it (D40). An error may be a deadline, a lost connection, or
+    Milvus's own timeout on a write it has already logged. Even a refusal for a
+    rate limit, which Milvus checks before it writes, only speaks for the last
+    try: pymilvus retries a lost connection inside the call, and an earlier try
+    may have reached Milvus.
+    """
+    return request.done() and not request.cancelled() and request.exception() is None
 
 
 class _PreparationCancelled(Exception):
@@ -763,6 +777,11 @@ def _read_unavailable(exc: BaseException) -> bool:
     return False
 
 
+def _is_quota_refusal(exc: MilvusException) -> bool:
+    """Milvus refused the write for its rate limit or its quota, before writing anything."""
+    return exc.code in _QUOTA_REFUSAL_CODES or getattr(exc, "compatible_code", None) in _QUOTA_REFUSAL_COMPATIBLE_CODES
+
+
 def _is_transient(exc: MilvusException) -> bool:
     """Milvus refused the write for its rate limit or its quota, or the write's deadline ran out (#1536).
 
@@ -787,7 +806,7 @@ def _is_transient(exc: MilvusException) -> bool:
     whose last try was refused for its input carries the deadline message
     and the refusal's code. The refusal decides.
     """
-    if exc.code in _QUOTA_REFUSAL_CODES or getattr(exc, "compatible_code", None) in _QUOTA_REFUSAL_COMPATIBLE_CODES:
+    if _is_quota_refusal(exc):
         return True
     if exc.code in _INPUT_REFUSAL_CODES:
         return False
@@ -1671,6 +1690,7 @@ class MilvusVectorStore(VectorStore):
         *,
         operation: str,
         count_key: str,
+        write_guard: VectorWriteGuard | None = None,
         **kwargs: Any,
     ) -> int:
         """Send *batches* (from :meth:`_prepare_batches`) through *write*, in order; return the rows written.
@@ -1684,41 +1704,48 @@ class MilvusVectorStore(VectorStore):
         Each batch carries ``vectordb.timeout`` as its deadline: PyMilvus applies
         the client's own timeout only when connecting, and a write without one
         would keep a cancel waiting for as long as Milvus does not answer.
+
+        *write_guard* is entered around each batch, with that deadline: a
+        writer that may no longer write stops there, before the batch is sent.
         """
         written = 0
         for number, batch in enumerate(batches, 1):
             where = f" (batch {number} of {len(batches)})" if len(batches) > 1 else ""
-            try:
-                result = await _finish_write(
-                    asyncio.ensure_future(
-                        write(
-                            collection_name=self._collection_name,
-                            data=batch,
-                            timeout=self._timeout,
-                            **self._write_retry_kwargs,
-                            **kwargs,
-                        )
+            # The guard's own errors go through as they are: only the write's are Milvus's.
+            admission = nullcontext(VectorWrite()) if write_guard is None else write_guard(self._timeout)
+            async with admission as admitted:
+                request = asyncio.ensure_future(
+                    write(
+                        collection_name=self._collection_name,
+                        data=batch,
+                        timeout=self._timeout,
+                        **self._write_retry_kwargs,
+                        **kwargs,
                     )
                 )
-            except MilvusException as e:
-                # Milvus refusing the write for its rate limit, or pymilvus running
-                # out of time retrying it, is a dependency outage, not a bad write
-                # (#1536): the classifier sees our class.
-                error_class = VDBUnavailableError if _is_transient(e) else VDBInsertError
-                raise error_class(
-                    f"Milvus {operation} failed{where}: {e!s}",
-                    collection_name=self._collection_name,
-                ) from e
-            except grpc.RpcError as e:
-                raise (VDBUnavailableError if _is_transient_rpc(e) else VDBInsertError)(
-                    f"Milvus {operation} failed{where}: {e!s}",
-                    collection_name=self._collection_name,
-                ) from e
-            except Exception as e:
-                raise UnexpectedVDBError(
-                    f"Unexpected error during Milvus {operation}{where}: {e!s}",
-                    collection_name=self._collection_name,
-                ) from e
+                try:
+                    result = await _finish_write(request)
+                except MilvusException as e:
+                    # Milvus refusing the write for its rate limit, or pymilvus running
+                    # out of time retrying it, is a dependency outage, not a bad write
+                    # (#1536): the classifier sees our class.
+                    error_class = VDBUnavailableError if _is_transient(e) else VDBInsertError
+                    raise error_class(
+                        f"Milvus {operation} failed{where}: {e!s}",
+                        collection_name=self._collection_name,
+                    ) from e
+                except grpc.RpcError as e:
+                    raise (VDBUnavailableError if _is_transient_rpc(e) else VDBInsertError)(
+                        f"Milvus {operation} failed{where}: {e!s}",
+                        collection_name=self._collection_name,
+                    ) from e
+                except Exception as e:
+                    raise UnexpectedVDBError(
+                        f"Unexpected error during Milvus {operation}{where}: {e!s}",
+                        collection_name=self._collection_name,
+                    ) from e
+                finally:
+                    admitted.settled = _is_settled(request)
             # Milvus 3.0 returns {"insert_count": N, "ids": [...], "cost": ...};
             # count the batch if the server omits the count.
             written += int(result.get(count_key, len(batch))) if isinstance(result, dict) else len(batch)
@@ -1736,6 +1763,7 @@ class MilvusVectorStore(VectorStore):
         indexed_at: datetime | None = None,
         vector_field: str | None = None,
         protected_metadata: Mapping[str, Any] | None = None,
+        write_guard: VectorWriteGuard | None = None,
     ) -> int:
         """Insert pre-embedded chunks into the backing Milvus collection.
 
@@ -1749,7 +1777,8 @@ class MilvusVectorStore(VectorStore):
         defaults to the current time (legacy behaviour).
 
         Large inputs are written in several requests (:meth:`_write_batches`),
-        once every row is prepared (:meth:`_prepare_batches`).
+        once every row is prepared (:meth:`_prepare_batches`). ``write_guard``
+        is entered around each.
         """
         self._resolve_collection(collection)
         if not chunks:
@@ -1785,7 +1814,11 @@ class MilvusVectorStore(VectorStore):
 
         batches = await self._prepare_batches(rows)
         inserted = await self._write_in_batches(
-            self._async_client.insert, batches, operation="insert", count_key="insert_count"
+            self._async_client.insert,
+            batches,
+            operation="insert",
+            count_key="insert_count",
+            write_guard=write_guard,
         )
         await self._flush_new_fields([field])
         return inserted

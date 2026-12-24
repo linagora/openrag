@@ -390,6 +390,24 @@ queue_superseded_uploads = Table(
 )
 
 
+# A write a queue attempt sent to Milvus that may still land (#1668, #1705):
+# from just before it is sent until Milvus answers, or until ``expires_at`` when
+# its answer never came (a timeout, a worker that died). In a table and not a
+# lock, so it outlives the session and the worker that sent the write.
+queue_vector_writes = Table(
+    "queue_vector_writes",
+    metadata,
+    Column("id", Text, primary_key=True),
+    Column("job_id", Text, nullable=False),
+    Column("partition_name", Text, nullable=False),
+    Column("file_id", Text, nullable=False),
+    Column("expires_at", DateTime(timezone=True), nullable=False),
+    # A delete asks by file; the sweeper and a requeue ask by job.
+    Index("ix_queue_vector_writes_file", "partition_name", "file_id"),
+    Index("ix_queue_vector_writes_job", "job_id"),
+)
+
+
 _JOB_STATUS_CHECK = "status IN ({})".format(",".join(f"'{status.value}'" for status in DocumentStatus))
 
 

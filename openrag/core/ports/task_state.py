@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from core.utils.failure_kind import Failure
+from core.vector_stores import VectorWrite
 
 #: How the state took the worker's report of success.
 #:
@@ -50,9 +51,9 @@ class TaskRef:
 
 
 class TaskStatePort(ABC):
-    def vector_write_guard(self, task: TaskRef) -> AbstractAsyncContextManager[None]:
-        """Keep a worker vector write visible to concurrent deletion."""
-        return nullcontext()
+    def vector_write_guard(self, task: TaskRef, timeout: float) -> AbstractAsyncContextManager[VectorWrite]:
+        """Admit one vector write request, given ``timeout`` seconds, and record it until it can't land any more."""
+        return nullcontext(VectorWrite())
 
     @abstractmethod
     async def start(self, task: TaskRef) -> bool:

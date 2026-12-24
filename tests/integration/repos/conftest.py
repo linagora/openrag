@@ -143,6 +143,7 @@ async def postgres_store(test_rdb_config: RDBConfig) -> PostgresStore:
 _TRUNCATE_SQL = """
 TRUNCATE TABLE
     queue_superseded_uploads,
+    queue_vector_writes,
     oidc_sessions,
     workspace_files,
     workspaces,

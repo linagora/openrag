@@ -825,66 +825,42 @@ async def test_store_stage_stamps_a_queue_attempt_next_to_the_task_id():
     assert chunks[0].metadata["_openrag_indexing_attempt"] == 3
 
 
-class _EventStore(FakeVectorStore):
-    """Records the order of the guard's entry and exit around the store's upsert."""
+class _GuardedStore(FakeVectorStore):
+    """Keeps the write guard it was given, which the real store enters around each request."""
 
-    def __init__(self, events: list[str]) -> None:
+    def __init__(self) -> None:
         super().__init__(count=1)
-        self.events = events
+        self.options: list[dict] = []
 
     async def upsert(self, chunks, collection="default", **kwargs) -> int:
-        self.events.append("upsert")
+        self.options.append(dict(kwargs))
+        kwargs.pop("write_guard", None)
         return await super().upsert(chunks, collection, **kwargs)
 
 
-def _guard_recording(events: list[str], *, refuse: Exception | None = None):
-    @asynccontextmanager
-    async def guard():
-        events.append("enter")
-        if refuse is not None:
-            raise refuse
-        try:
-            yield
-        finally:
-            events.append("exit")
-
-    return guard
-
-
 @pytest.mark.asyncio
-async def test_store_stage_upserts_only_while_it_holds_the_vector_write_guard():
-    events: list[str] = []
-    row = {"chunks": [Chunk(id="c1", text="alpha", embedding=[1.0])], "vector_write_guard": _guard_recording(events)}
+async def test_store_stage_gives_the_store_the_attempts_write_guard():
+    def guard(timeout):
+        raise AssertionError("entered by the store, around each request; never by the stage")
 
-    await store_stage(row, _EventStore(events))
+    store = _GuardedStore()
+    row = {"chunks": [Chunk(id="c1", text="alpha", embedding=[1.0])], "vector_write_guard": guard}
 
-    assert events == ["enter", "upsert", "exit"]
+    await store_stage(row, store)
+
+    [options] = store.options
+    assert options["write_guard"] is guard
     assert row["stage"] == "stored"
 
 
 @pytest.mark.asyncio
-async def test_store_stage_does_not_upsert_when_the_guard_refuses_the_attempt():
-    events: list[str] = []
-    refusal = RuntimeError("attempt no longer live")
-    row = {
-        "chunks": [Chunk(id="c1", text="alpha", embedding=[1.0])],
-        "vector_write_guard": _guard_recording(events, refuse=refusal),
-    }
+async def test_store_stage_passes_no_guard_on_the_ray_path():
+    store = _GuardedStore()
 
-    with pytest.raises(RuntimeError, match="no longer live"):
-        await store_stage(row, _EventStore(events))
+    await store_stage({"chunks": [Chunk(id="c1", text="alpha", embedding=[1.0])]}, store)
 
-    assert events == ["enter"]
-
-
-@pytest.mark.asyncio
-async def test_store_stage_takes_no_guard_for_a_write_of_no_chunks():
-    events: list[str] = []
-    row = {"chunks": [], "vector_write_guard": _guard_recording(events)}
-
-    await store_stage(row, _EventStore(events))
-
-    assert "enter" not in events
+    [options] = store.options
+    assert "write_guard" not in options
 
 
 @pytest.mark.asyncio

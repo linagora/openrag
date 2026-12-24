@@ -15,6 +15,8 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+import time
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime, timedelta
@@ -74,8 +76,9 @@ from core.utils.failure_kind import CANCELLED as CANCELLED_CODE
 from core.utils.failure_kind import DELETED as DELETED_CODE
 from core.utils.failure_kind import DEPENDENCY_UNAVAILABLE, POISON, UNEXPECTED, Failure, failure_for_code
 from core.utils.logging import get_logger
+from core.vector_stores import VectorWrite
 from cryptography.fernet import InvalidToken
-from services.persistence.errors import session_closed, translate_postgres_error, translates_postgres_errors
+from services.persistence.errors import translate_postgres_error, translates_postgres_errors
 from services.persistence.file_fence_repo import PgFileFenceRepository
 from services.persistence.queue_callback import queue_callback_cipher
 from services.persistence.queue_cancel import (
@@ -256,9 +259,41 @@ _UPLOAD_UNREFERENCED = """
 """
 
 
-#: The fewest pool connections a queue worker's vector write guard works with:
-#: one held by each write, and one left for the worker's claims and reports.
-MIN_VECTOR_WRITE_POOL_SIZE = 2
+#: How long after its last deadline a vector write with no answer is still taken
+#: as able to land. The deadline alone doesn't prove it: it runs from when the
+#: write is sent, a little after its admission, and Milvus may be applying the
+#: request as it passes.
+VECTOR_WRITE_SETTLE_SECONDS = 30.0
+#: The longest an admission may be old when its write is sent, so that most of
+#: the time above is left for Milvus. An older one (a stalled event loop) is
+#: checked and recorded again.
+_VECTOR_WRITE_ADMISSION_MAX_AGE_SECONDS = 5.0
+_VECTOR_WRITE_ADMISSION_TRIES = 3
+#: The wait for an ended write's record to go, or to be shortened. Left as it
+#: was, it expires.
+_VECTOR_WRITE_CLEAR_TIMEOUT_SECONDS = 5.0
+
+
+def _last_vector_write_deadline(timeout: float) -> float:
+    """How long after its admission the last try of a write can still reach its deadline.
+
+    pymilvus retries inside a call, for *timeout* seconds, and gives each try
+    *timeout* as its own deadline on the server: one sent as the call ends has
+    all of it left.
+    """
+    return 2 * timeout
+
+
+#: The fence holder of a delete that gave up waiting for the file's indexing
+#: to stop, before it touched storage: another delete takes it over at once.
+_ABANDONED_DELETE_PREFIX = "abandoned:"
+
+
+def _vector_write_in_flight(job_id: str) -> str:
+    """SQL: a write of the job may still land (``queue_vector_writes``)."""
+    return f"""EXISTS (
+        SELECT 1 FROM queue_vector_writes w WHERE w.job_id = {job_id} AND w.expires_at > clock_timestamp()
+    )"""
 
 
 @translates_postgres_errors
@@ -276,7 +311,6 @@ class PgJobRepository(JobRepository):
         if dependency_retry_budget_seconds <= 0:
             raise ValueError("The dependency retry budget must be positive.")
         self._pool_getter = pool_getter
-        self._vector_write_slots: asyncio.Semaphore | None = None
         self._max_unfinished_per_partition = max_unfinished_per_partition
         self._max_unfinished_per_user = max_unfinished_per_user
         self._dependency_retry_budget_seconds = float(dependency_retry_budget_seconds)
@@ -1323,9 +1357,16 @@ class PgJobRepository(JobRepository):
         The slot goes through the user repository's release, which hands it to
         a waiting replace of the same file when that one took none, as an
         enqueue-time handoff would. Returns ``(fence, slot, claims)`` released.
+
+        The fence stays while a write of the job may still land, until that
+        write's record expires: a metadata update and a copy would read or
+        rewrite the chunks it adds. Uploads, replaces and deletes don't wait
+        for it, as they never do for an ended job's fence; the sweeper's
+        leftover repair releases it. The fence isn't shortened with the record,
+        so until that repair it can outlast a write that ended early.
         """
         fence = False
-        if file_id is not None:
+        if file_id is not None and not await self._keep_fence_for_writes(connection, job_id, partition, file_id):
             fence = (
                 await connection.fetchval(
                     """
@@ -1346,6 +1387,31 @@ class PgJobRepository(JobRepository):
         )
         claims = await release_queue_content_claims_on(connection, [job_id])
         return fence, slot, claims
+
+    @staticmethod
+    async def _keep_fence_for_writes(connection: asyncpg.Connection, job_id: str, partition: str, file_id: str) -> bool:
+        """Keep an ended job's fence until the file's last vector write can't land; ``False`` with none in flight.
+
+        The file's, not only the job's: a replace takes the fence from a job
+        whose own write may still land.
+        """
+        return bool(
+            await connection.fetchval(
+                """
+                UPDATE file_fences SET expires_at = GREATEST(file_fences.expires_at, writes.last_expiry)
+                  FROM (
+                      SELECT max(expires_at) AS last_expiry FROM queue_vector_writes
+                       WHERE partition_name = $1 AND file_id = $2 AND expires_at > clock_timestamp()
+                  ) AS writes
+                 WHERE writes.last_expiry IS NOT NULL
+                   AND partition_name = $1 AND file_id = $2 AND holder_kind = 'index' AND holder_id = $3
+                RETURNING 1
+                """,
+                partition,
+                file_id,
+                job_id,
+            )
+        )
 
     @staticmethod
     async def _committed_by(connection: asyncpg.Connection, partition: str, file_id: str | None, job_id: str) -> bool:
@@ -1483,6 +1549,10 @@ class PgJobRepository(JobRepository):
             degraded_stages,
         )
         if row is not None:
+            if status is DocumentStatus.COMPLETED:
+                # Every write of it was answered, or it couldn't have committed:
+                # a record still here is one its worker failed to drop.
+                await connection.execute("DELETE FROM queue_vector_writes WHERE job_id = $1", row["id"])
             await self._release_holds(connection, row["id"], row["partition"], row["file_id"], skip_locked=skip_locked)
         return row
 
@@ -1730,13 +1800,21 @@ class PgJobRepository(JobRepository):
         ``clear_cancel`` is for a committed job: a cancel after its commit is
         a no-op (I6), and a ``cancel_requested`` left set would keep the claim
         from ever taking it again, so it would never complete (I2, I8).
+
+        Not before a write of this run that got no answer can't land any more:
+        the next attempt removes what earlier ones left before it writes, and
+        nothing would remove chunks that landed after that.
         """
         await connection.execute(
             """
             UPDATE jobs
                SET status = 'QUEUED', error = $2, error_reason = $3, error_code = $4,
                    failures = failures + $5::integer, first_failed_at = $6, run_alone = $7,
-                   available_at = $8, lease_owner = NULL, lease_expires_at = NULL, heartbeat_at = NULL,
+                   available_at = GREATEST($8, (
+                       SELECT max(w.expires_at) FROM queue_vector_writes w
+                        WHERE w.job_id = jobs.id AND w.expires_at > clock_timestamp()
+                   )),
+                   lease_owner = NULL, lease_expires_at = NULL, heartbeat_at = NULL,
                    completed_at = NULL, updated_at = clock_timestamp(),
                    cancel_requested = cancel_requested AND NOT $9::boolean,
                    cancel_reason = CASE WHEN $9::boolean THEN NULL ELSE cancel_reason END
@@ -1967,90 +2045,176 @@ class PgJobRepository(JobRepository):
 
     @asynccontextmanager
     async def vector_write_guard(
-        self, *, partition: str, file_id: str, job_id: str, attempt: int, owner: str
-    ) -> AsyncIterator[None]:
-        # A session lock leaves the job row free for heartbeat, cancellation
-        # and reclaim while Milvus is slow. Deletion probes the same lock.
-        # The token decides, not the lease's clock, as in a catalog commit
-        # (``_require_live_queue_attempt``): a lease that ran out but that the
-        # sweeper hasn't reclaimed is still this attempt's, and refusing it
-        # would fail the file for good instead of letting the sweeper retry it.
-        pool = self.pool
-        if self._vector_write_slots is None:
-            # Leave a connection for claims and reports even if every slot is
-            # writing. The worker refuses a smaller pool at startup.
-            if pool.get_max_size() < MIN_VECTOR_WRITE_POOL_SIZE:
-                raise ValueError("A queue worker needs at least two PostgreSQL pool connections.")
-            self._vector_write_slots = asyncio.Semaphore(pool.get_max_size() - 1)
-        async with self._vector_write_slots, pool.acquire() as conn:
+        self, *, partition: str, file_id: str, job_id: str, attempt: int, owner: str, timeout: float
+    ) -> AsyncIterator[VectorWrite]:
+        # A row, not a lock: a lock ends with its session, and Milvus may still
+        # apply a write whose worker lost its session or died (#1668). No
+        # connection is held while Milvus works.
+        write_id = uuid.uuid4().hex
+        write = VectorWrite()
+        try:
+            await self._admit_vector_write(
+                write_id,
+                partition=partition,
+                file_id=file_id,
+                job_id=job_id,
+                attempt=attempt,
+                owner=owner,
+                timeout=timeout,
+            )
+        except BaseException:
+            # Refused, cancelled or never answered: nothing was sent, but a
+            # record may have committed.
+            await self._end_vector_write(write_id, None, job_id=job_id, partition=partition, file_id=file_id)
+            raise
+        try:
+            yield write
+        finally:
+            # Not acknowledged, but over: its last try was sent before now.
+            remaining = None if write.settled else timeout + VECTOR_WRITE_SETTLE_SECONDS
+            await self._end_vector_write(write_id, remaining, job_id=job_id, partition=partition, file_id=file_id)
+
+    async def _admit_vector_write(
+        self, write_id: str, *, partition: str, file_id: str, job_id: str, attempt: int, owner: str, timeout: float
+    ) -> None:
+        """Check that the attempt is the live one and record its write, in one transaction."""
+        for _ in range(_VECTOR_WRITE_ADMISSION_TRIES):
             try:
-                try:
-                    await conn.execute(
-                        "SELECT pg_advisory_lock_shared(hashtext($1), hashtext($2))",
-                        f"openrag.queue.vector-write:{partition}",
-                        file_id,
-                    )
-                    live = await conn.fetchval(
+                # Pinned: under a REPEATABLE READ default, waiting for a
+                # partition delete would fail instead of finding the fence gone.
+                async with self.pool.acquire() as connection, connection.transaction(isolation="read_committed"):
+                    # The partition, the fence, then the job, in the order of
+                    # ``_lock_queue_file``. A partition delete locks the jobs
+                    # before its cascade reaches the fence: without the
+                    # partition first, the two could deadlock.
+                    await connection.execute("SELECT 1 FROM partitions WHERE partition = $1 FOR KEY SHARE", partition)
+                    # ``FOR SHARE``: a delete, a reclaim and a cancel write these
+                    # rows, so each either comes first and refuses this write, or
+                    # waits for this commit and finds its record.
+                    #
+                    # The token decides, not the lease's clock, as in a catalog
+                    # commit (``_require_live_queue_attempt``): a lease that ran
+                    # out but that the sweeper hasn't reclaimed is still this
+                    # attempt's, and refusing it would fail the file for good
+                    # instead of letting the sweeper retry it.
+                    live = await connection.fetchval(
                         """
-                        SELECT 1 FROM jobs AS j
-                        JOIN file_fences AS f ON f.partition_name = j.partition AND f.file_id = j.file_id
-                        WHERE j.partition = $1 AND j.file_id = $2 AND j.id = $3
-                          AND j.attempt = $4 AND j.lease_owner = $5
-                          AND j.lane IS NOT NULL AND j.status = 'SERIALIZING' AND NOT j.cancel_requested
-                          AND f.holder_kind = 'index' AND f.holder_id = j.id
+                        SELECT 1 FROM file_fences
+                         WHERE partition_name = $1 AND file_id = $2 AND holder_kind = 'index' AND holder_id = $3
+                           FOR SHARE
                         """,
                         partition,
                         file_id,
                         job_id,
+                    ) and await connection.fetchval(
+                        """
+                        SELECT 1 FROM jobs
+                         WHERE id = $1 AND partition = $2 AND file_id = $3 AND attempt = $4 AND lease_owner = $5
+                           AND lane IS NOT NULL AND status = 'SERIALIZING' AND NOT cancel_requested
+                           FOR SHARE
+                        """,
+                        job_id,
+                        partition,
+                        file_id,
                         attempt,
                         owner,
                     )
-                except Exception as exc:
-                    if not isinstance(translate_postgres_error(exc), PostgresError):
-                        raise
-                    # No answer about the attempt, so no write. Any other Postgres
-                    # timeout charges the job a failure, and its last one ends it
-                    # with its upload; nothing of the file's is in these two
-                    # statements, so the job waits for Postgres instead.
-                    raise PostgresUnavailableError(
-                        f"Postgres could not admit a vector write ({type(exc).__name__})"
-                    ) from exc
-                if not live:
-                    raise FileFenceLostError(file_id, partition)
-                yield
-            finally:
-                # The write has ended, and its outcome is the caller's: failing
-                # here would have the worker remove vectors Milvus acknowledged,
-                # or hide why the write failed. The catalog commit checks the
-                # attempt again. Released here rather than by ``acquire``'s exit
-                # (then a no-op), whose session reset can fail too.
-                try:
-                    if not session_closed(conn):
-                        await conn.execute(
-                            "SELECT pg_advisory_unlock_shared(hashtext($1), hashtext($2))",
-                            f"openrag.queue.vector-write:{partition}",
-                            file_id,
-                        )
-                    await pool.release(conn)
-                except Exception as exc:  # noqa: BLE001 - ending the session frees the lock
-                    logger.bind(
-                        task_id=job_id, partition=partition, file_id=file_id, error=str(exc) or type(exc).__name__
-                    ).warning("Could not release a vector write lock: closing its connection")
-                    if not session_closed(conn):
-                        conn.terminate()
+                    if not live:
+                        raise FileFenceLostError(file_id, partition)
+                    recorded_at = time.monotonic()
+                    await connection.execute(
+                        """
+                        INSERT INTO queue_vector_writes (id, job_id, partition_name, file_id, expires_at)
+                        VALUES ($1, $2, $3, $4, clock_timestamp() + make_interval(secs => $5))
+                        ON CONFLICT (id) DO UPDATE SET expires_at = EXCLUDED.expires_at
+                        """,
+                        write_id,
+                        job_id,
+                        partition,
+                        file_id,
+                        # A worker that dies never says when its last try left.
+                        float(_last_vector_write_deadline(timeout) + VECTOR_WRITE_SETTLE_SECONDS),
+                    )
+            except Exception as exc:
+                # A missing table: this worker started before the API migrated
+                # the database, so its job waits for the migration.
+                if not isinstance(translate_postgres_error(exc) or exc, (PostgresError, asyncpg.UndefinedTableError)):
+                    raise
+                # No answer about the attempt, so no write. Any other Postgres
+                # timeout charges the job a failure, and its last one ends it
+                # with its upload; nothing of the file's is in these statements,
+                # so the job waits for Postgres instead.
+                raise PostgresUnavailableError(
+                    f"Postgres could not admit a vector write ({type(exc).__name__})"
+                ) from exc
+            if time.monotonic() - recorded_at <= _VECTOR_WRITE_ADMISSION_MAX_AGE_SECONDS:
+                return
+            # The loop stalled since: the attempt may have been reclaimed, and
+            # the record would expire too soon after the write's deadline.
+        raise PostgresUnavailableError("A vector write's admission was too old to send it, each time")
+
+    async def _end_vector_write(
+        self, write_id: str, remaining: float | None, *, job_id: str, partition: str, file_id: str
+    ) -> None:
+        """Drop the record of a write that can't land any more, or keep it *remaining* seconds at most.
+
+        A failure only leaves it to expire on its own.
+
+        Never raised: the write's outcome is the caller's. Failing here would
+        have the worker remove vectors Milvus acknowledged, or hide why the
+        write failed.
+        """
+        try:
+            async with asyncio.timeout(_VECTOR_WRITE_CLEAR_TIMEOUT_SECONDS):
+                if remaining is None:
+                    await self.pool.execute("DELETE FROM queue_vector_writes WHERE id = $1", write_id)
+                else:
+                    await self.pool.execute(
+                        """
+                        UPDATE queue_vector_writes
+                           SET expires_at = LEAST(expires_at, clock_timestamp() + make_interval(secs => $2))
+                         WHERE id = $1
+                        """,
+                        write_id,
+                        float(remaining),
+                    )
+        except asyncpg.UndefinedTableError:
+            return  # not migrated yet: the admission recorded nothing, and says so itself
+        except Exception as exc:  # noqa: BLE001 - see the docstring
+            logger.bind(
+                task_id=job_id, partition=partition, file_id=file_id, error=str(exc) or type(exc).__name__
+            ).warning("Could not update the record of an ended vector write; it expires on its own")
 
     async def has_running_file_job(self, partition: str, file_id: str) -> bool:
         """Probe after taking the delete fence, which prevents new writes."""
         return await self.pool.fetchval(
             """
-            SELECT NOT pg_try_advisory_xact_lock(hashtext($3), hashtext($2))
-                OR EXISTS (SELECT 1 FROM jobs WHERE partition = $1 AND file_id = $2
+            SELECT EXISTS (SELECT 1 FROM jobs WHERE partition = $1 AND file_id = $2
                            AND lane IS NOT NULL AND status = 'SERIALIZING')
+                OR EXISTS (SELECT 1 FROM queue_vector_writes WHERE partition_name = $1 AND file_id = $2
+                           AND expires_at > clock_timestamp())
             """,
             partition,
             file_id,
-            f"openrag.queue.vector-write:{partition}",
         )
+
+    async def abandon_file_delete(self, partition: str, file_id: str, *, delete_holder_id: str) -> bool:
+        abandoned = await self.pool.fetchval(
+            """
+            UPDATE file_fences
+               SET holder_id = $4::text || holder_id,
+                   expires_at = GREATEST(expires_at, (
+                       SELECT max(expires_at) FROM queue_vector_writes WHERE partition_name = $1 AND file_id = $2
+                   ))
+             WHERE partition_name = $1 AND file_id = $2 AND holder_kind = 'delete' AND holder_id = $3
+            RETURNING 1
+            """,
+            partition,
+            file_id,
+            delete_holder_id,
+            _ABANDONED_DELETE_PREFIX,
+        )
+        return abandoned is not None
 
     async def count_unfinished_partition_jobs(self, partition: str) -> int:
         return await self.pool.fetchval(
@@ -2095,18 +2259,21 @@ class PgJobRepository(JobRepository):
             # A delete takes over indexing only: another delete or a
             # metadata update keeps its fence while its lease runs, as
             # ``FileFences.acquire_for_delete`` waits for it. Only this same
-            # delete again is let through: a metadata fence is refused
-            # whatever its holder id. Refused before any change, which the
-            # transaction's end would undo anyway.
+            # delete again is let through, and any delete over one that gave
+            # up before touching storage (``abandon_file_delete``): a metadata
+            # fence is refused whatever its holder id. Refused before any
+            # change, which the transaction's end would undo anyway.
             holder = await connection.fetchrow(
                 """
                 SELECT holder_kind FROM file_fences
                  WHERE partition_name = $1 AND file_id = $2 AND expires_at > clock_timestamp()
-                   AND (holder_kind = 'metadata' OR (holder_kind = 'delete' AND holder_id <> $3))
+                   AND (holder_kind = 'metadata'
+                        OR (holder_kind = 'delete' AND holder_id <> $3 AND NOT starts_with(holder_id, $4)))
                 """,
                 partition,
                 file_id,
                 delete_holder_id,
+                _ABANDONED_DELETE_PREFIX,
             )
             if holder is not None:
                 if holder["holder_kind"] == FileFenceKind.DELETE.value:
@@ -2149,7 +2316,13 @@ class PgJobRepository(JobRepository):
             raise ValueError("Queue sweep batch_size must be positive.")
         reclaimed = sent_solo = cancelled = committed = 0
         poisoned: list[str] = []
-        async with self.pool.acquire() as connection, _after_commit() as events, connection.transaction():
+        # Pinned: under a REPEATABLE READ default, a vector write recorded after
+        # the round's first statement would be invisible, and its job reclaimed.
+        async with (
+            self.pool.acquire() as connection,
+            _after_commit() as events,
+            connection.transaction(isolation="read_committed"),
+        ):
             if not await connection.fetchval("SELECT pg_try_advisory_xact_lock($1)", _SWEEPER_LOCK_KEY):
                 return QueueSweepResult(lock_acquired=False)
 
@@ -2273,6 +2446,16 @@ class PgJobRepository(JobRepository):
                 released_fences += int(fence)
                 released_slots += int(slot)
                 released_claims += claims
+
+            # The records of writes with no answer, once they can't land. One a
+            # worker is deleting itself is skipped: no wait here, as above.
+            await connection.execute(
+                """
+                DELETE FROM queue_vector_writes WHERE id IN (
+                    SELECT id FROM queue_vector_writes WHERE expires_at <= clock_timestamp() FOR UPDATE SKIP LOCKED
+                )
+                """
+            )
 
             # A sender that died before its send: give up on it an hour after
             # the settle, so the credential does not outlive its use.
@@ -2448,6 +2631,12 @@ class PgJobRepository(JobRepository):
         )
         if row is None:
             return None
+        # Its worker is gone or stalled, but a write it sent may still land
+        # (#1705). Read under the locks an admission takes, so none is added
+        # after this. Until then the job keeps its file: no other attempt
+        # writes beside it, and nothing removes its chunks too early. Next round.
+        if await connection.fetchval(f"SELECT {_vector_write_in_flight('$1')}", row["id"]):
+            return None
 
         async def end(status: DocumentStatus, code: str, *, charge: bool, error: str | None = None) -> None:
             await self._end_job(
@@ -2556,10 +2745,12 @@ class PgJobRepository(JobRepository):
 
     async def pending_vector_removals(self, *, limit: int = 100) -> list[tuple[str, str, str]]:
         rows = await self.pool.fetch(
-            """
+            f"""
             SELECT id, partition, file_id
               FROM jobs
              WHERE vector_removal_pending AND lane IS NOT NULL AND file_id IS NOT NULL
+               -- The removal is the last: a write that landed after it would stay.
+               AND NOT {_vector_write_in_flight("jobs.id")}
                -- A committed job cancelled by its file's delete: its
                -- chunks are the file's live revision until the delete removes
                -- the catalog row, and stay if the delete never gets there. An
