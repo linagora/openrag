@@ -19,7 +19,8 @@ max(openrag_jobs_oldest_waiting_dependency_seconds) > 900
 ## What it means
 
 With `INDEXING_BACKEND=queue`, a job that finds a service it needs unavailable is not failed. It
-goes back to the queue and is tried again, about every 30 seconds at first, then up to 12 minutes apart,
+goes back to the queue. Its next try is due about 30 seconds later at first, then at most 12 minutes
+after the last one failed, and starts once a worker is free. This goes on
 until `INDEXING_DEPENDENCY_RETRY_BUDGET` (24 h by default) is spent. Only then does it fail, with
 `dependency_unavailable`.
 
@@ -65,6 +66,6 @@ again.
 ## Verify recovery
 
 `openrag_jobs_waiting_dependency` falls to `0` and stays there. A single `0` proves nothing: a job
-leaves the count while it is being retried, and comes back if the service is still down. The last
-retry is due at most 12 minutes after the service came back, the longest delay between two tries.
+leaves the count while it is being retried, and comes back if the service is still down. Each
+retry is due at most 12 minutes after the job's last failure, then needs a free worker.
 Then check that those jobs complete. A deep queue takes its usual time to drain.
