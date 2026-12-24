@@ -817,13 +817,18 @@ starts Ray. `ray` still works: to keep it, set `INDEXING_BACKEND=ray` before the
 If you do nothing, the new release stops instead of switching, and names the two ways on:
 
 - **Without an `INDEXING_SECRETS_KEY`**, the API refuses to start and Helm refuses to render.
-- **With one** (`gen_env.py` adds it to an existing `.env`), and `INDEXING_BACKEND` not set,
-  the API, the MCP server and the worker refuse to start on a database that still holds Ray's
-  tasks. Set the variable, to `ray` or `queue`. The API purges finished tasks after 30 days, so a
-  deployment that has indexed nothing for that long is not stopped.
-- **On Kubernetes**, `helm upgrade` refuses to change the backend while the pods run, one that
+- **On Compose, or anywhere else that leaves `INDEXING_BACKEND` unset, with a key**
+  (`gen_env.py` adds it to an existing `.env`), the API, the MCP server and the worker refuse to
+  start on a database that still holds Ray's tasks. Set the variable, to `ray` or `queue`:
+  `loader.indexing_backend` in your own config file doesn't count. Keep it set on `queue` too:
+  only an API on `ray` purges Ray's tasks, 30 days after they finish. A deployment that has
+  indexed nothing for that long before the upgrade is not stopped. Until you set it, Compose
+  keeps restarting `indexing-worker-cpu`, which logs the same message each time.
+- **On Kubernetes**, the chart always sets `INDEXING_BACKEND`, so the check above never stops a
+  pod. `helm upgrade` refuses instead to change the backend while the pods run, one that
   is still stopping included. It lists the namespace's pods for that: Argo CD and `helm template | kubectl apply` can't, and with the key
-  already in a Secret you manage, they switch. Set `indexing.backend` before upgrading with them.
+  already in a Secret you manage, they switch. Set `indexing.backend` before upgrading with them. `helm rollback` isn't checked
+  either: across a change of backend, scale the API and the workers to 0 first, as below.
 
 What differs on `queue`:
 
@@ -924,8 +929,12 @@ and memory it then shares, and stop it with Ctrl-C:
 ```sh
 kubectl exec -it -n <namespace> deploy/<release fullname>-openrag -- \
   env FILE_FENCES=postgres AUDIOLOADER=OpenAIAudioLoader \
-  uv run --no-dev -m di.indexing_worker --lane cpu
+  uv run --no-dev --no-sync -m di.indexing_worker --lane cpu
 ```
+
+If the pod runs out of memory, the API stops with the worker. If the session drops, the worker
+can stop without finishing its jobs; they go back to the queue about 90 s later, so run the
+command again.
 
 See `INDEXING_BACKEND` in `env_vars.md` for when to stop it.
 
