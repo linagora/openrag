@@ -54,11 +54,14 @@ With `values-linagora.yaml`, indexing then moves from the OpenRAG pod, where the
 earlier overlay's embedded Ray ran it, to the Ray pods. They read `env.config` and
 the env Secret, but not `openrag.extraEnv`, `openrag.extraVolumes` or
 `openrag.extraVolumeMounts`, and the chart has no such values for them. Before the
-upgrade, move an environment variable indexing needs to the env Secret
+upgrade, move what indexing needs from those: a credential to the env Secret
 (`env.secrets`, or the Secret you provide through `env.existingSecret` or a
-secrets provider): a key there wins over
-`env.config`, and the chart's own Secret sets several keys empty, `VLM_API_KEY`
-and the other API keys among them. A file, a CA certificate for example, has to be in the Ray image.
+secrets provider), another setting to `env.config`. A key in the Secret wins over
+`env.config`. The chart's own Secret sets its API keys, `VLM_API_KEY` among them,
+to empty values by default, so a credential moved to `env.config` would reach the
+pods empty. A Secret you provide must not carry a setting you move to
+`env.config`, unless it holds the same value. A file, a CA
+certificate for example, has to be in the Ray image.
 
 If the OpenRAG pod's `init-venv` still waits once the Ray pods run, the volume
 held an environment built for another Python, which the Ray head replaced:
