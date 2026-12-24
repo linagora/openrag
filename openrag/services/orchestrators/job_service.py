@@ -38,7 +38,8 @@ from core.models.stage_progress import (
     StageTaskPhase,
 )
 from core.observability.metric_specs import STAGE_VALUES
-from core.ports.job_repo import QueueLaneStats, UnservedFailResult
+from core.observability.ray_metrics import record_document_terminal
+from core.ports.job_repo import QueueLaneHealth, QueueLaneStats, UnservedFailResult
 from core.utils.error_summary import summarize_task_error
 from core.utils.exceptions import ConfigError, OpenRAGError, ServiceUnavailableError
 from core.utils.failure_kind import DEPENDENCY_UNAVAILABLE
@@ -165,6 +166,7 @@ class JobService:
             error=_UNSERVED_QUEUE_JOB_ERROR, limit=limit, after=after
         )
         for job_id in result.failed:
+            record_document_terminal("FAILED")
             self._detach(self._send_unserved_callback(job_id))
         return result
 
@@ -307,6 +309,11 @@ class JobService:
         stats = await self._job_repo.queue_lane_stats() if self._job_repo is not None else {}
         empty = QueueLaneStats(queued=0, oldest_waiting_seconds=None)
         return {lane: stats.get(lane, empty) for lane in QUEUE_LANES}
+
+    async def get_queue_lane_health(self) -> dict[str, QueueLaneHealth]:
+        """Each lane's leases, outage waits and unfinished commits; every lane is present, as above."""
+        health = await self._job_repo.queue_lane_health() if self._job_repo is not None else {}
+        return {lane: health.get(lane, QueueLaneHealth()) for lane in QUEUE_LANES}
 
     async def list_tasks(
         self,
