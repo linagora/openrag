@@ -93,8 +93,9 @@ spec:
               {{- end }}
               - name: venv
                 mountPath: /app/.venv
-            {{- with include "openrag-stack.uploadStoreCredentialsEnv" . | trim }}
             env:
+              {{- include "openrag-stack.rayBackendEnv" . | nindent 14 }}
+            {{- with include "openrag-stack.uploadStoreCredentialsEnv" . | trim }}
               {{- . | nindent 14 }}
             {{- end }}
             envFrom:
@@ -162,8 +163,9 @@ spec:
                 {{- end }}
                 - name: venv
                   mountPath: /app/.venv
-              {{- with include "openrag-stack.uploadStoreCredentialsEnv" $ | trim }}
               env:
+                {{- include "openrag-stack.rayBackendEnv" $ | nindent 16 }}
+              {{- with include "openrag-stack.uploadStoreCredentialsEnv" $ | trim }}
                 {{- . | nindent 16 }}
               {{- end }}
               envFrom:

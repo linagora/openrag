@@ -763,15 +763,22 @@ would sync it back, outside the lock, under the pods already on the new one.
 {{- end }}
 
 {{/*
+The backend on the pods of a chart on Ray, for the reason above: a blank or
+another INDEXING_BACKEND in an env Secret the chart can't read would put the API
+on the queue, the app's default, with no worker deployed. On the Ray pods too:
+with Ray Serve, the API runs there.
+*/}}
+{{- define "openrag-stack.rayBackendEnv" -}}
+- name: INDEXING_BACKEND
+  value: "ray"
+{{- end }}
+
+{{/*
 Refuse indexing settings the pods would not run with.
 
 - INDEXING_BACKEND set to something else than indexing.backend, in env.config,
   env.secrets (when the chart renders that Secret) or openrag.extraEnv. The
   chart picks what it deploys from indexing.backend, so the two must agree.
-
-With indexing.backend ray:
-- INDEXING_BACKEND blank in env.secrets or openrag.extraEnv, which the pods read
-  over the chart's value: the app skips a blank for its own default, queue.
 
 With indexing.backend queue:
 - anything of Ray's: a RayCluster, Ray Serve, a RAY_ADDRESS, an external
@@ -800,17 +807,6 @@ With indexing.backend queue:
 {{- $config := .Values.env.config | default dict -}}
 {{- $chartSecret := and (not .Values.env.existingSecret) (eq (.Values.env.secretsProvider.type | default "values") "values") -}}
 {{- $secrets := ternary (.Values.env.secrets | default dict) (dict) $chartSecret -}}
-{{- if eq $backend "ray" -}}
-{{- $sources := dict "env.secrets" $secrets -}}
-{{- range $entry := .Values.openrag.extraEnv | default list -}}
-{{- if and (eq (toString $entry.name) "INDEXING_BACKEND") (hasKey $entry "value") -}}{{- $_ := set $sources "openrag.extraEnv" (dict "INDEXING_BACKEND" $entry.value) -}}{{- end -}}
-{{- end -}}
-{{- range $source, $values := $sources -}}
-{{- if and (hasKey $values "INDEXING_BACKEND") (not (trim (tpl (toString (get $values "INDEXING_BACKEND")) $))) -}}
-{{- fail (printf "%s.INDEXING_BACKEND is blank with indexing.backend ray: it hides the chart's value, and the app skips a blank one for its own default, queue. Remove it." $source) -}}
-{{- end -}}
-{{- end -}}
-{{- end -}}
 {{- if eq $backend "queue" -}}
 {{- range $setting, $on := dict
   "ray.enabled" .Values.ray.enabled

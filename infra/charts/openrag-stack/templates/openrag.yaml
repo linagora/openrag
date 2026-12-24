@@ -265,9 +265,10 @@ spec:
           {{- end }}
           {{- end }}
           {{- $uploadStoreCredentials := include "openrag-stack.uploadStoreCredentialsEnv" . | trim }}
-          {{- if or $embeddedRay $queue .Values.openrag.extraEnv $uploadStoreCredentials }}
           env:
-            {{- if $queue }}
+            {{- if not $queue }}
+            {{- include "openrag-stack.rayBackendEnv" . | nindent 12 }}
+            {{- else }}
             {{- include "openrag-stack.queueEnv" . | nindent 12 }}
             - name: CONCURRENCY_LIMITER_PODS
               value: {{ include "openrag-stack.queueApiPods" . | quote }}
@@ -279,10 +280,13 @@ spec:
             {{- with $uploadStoreCredentials }}
             {{- . | nindent 12 }}
             {{- end }}
-            {{- with .Values.openrag.extraEnv }}
-            {{- toYaml . | nindent 12 }}
+            {{- /* The backend is set above, and Kubernetes keeps the last of two
+               entries of one name. */}}
+            {{- range .Values.openrag.extraEnv }}
+            {{- if ne (toString .name) "INDEXING_BACKEND" }}
+            {{- list . | toYaml | nindent 12 }}
             {{- end }}
-          {{- end }}
+            {{- end }}
           envFrom:
             - configMapRef:
                 name: {{ include "openrag-stack.fullname" . }}-env

@@ -566,15 +566,34 @@ def test_a_backend_set_only_in_the_env_is_refused(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("values", "source"),
+    "values",
     [
-        ({"env": {"secrets": {"INDEXING_BACKEND": " "}}}, "env.secrets"),
-        ({"openrag": {"extraEnv": [{"name": "INDEXING_BACKEND", "value": ""}]}}, "openrag.extraEnv"),
+        {"env": {"existingSecret": "platform-env"}},
+        {"env": {"secrets": {"INDEXING_BACKEND": " "}}},
+        {"openrag": {"extraEnv": [{"name": "INDEXING_BACKEND", "value": ""}, {"name": "LOG_LEVEL", "value": "DEBUG"}]}},
     ],
 )
-def test_a_blank_backend_over_the_charts_is_refused_with_ray(tmp_path, values, source):
-    """The app skips it for its own default, the queue, with no worker deployed."""
-    assert f"{source}.INDEXING_BACKEND is blank" in _refused(tmp_path, RAY, values)
+def test_the_api_stays_on_ray_whatever_its_secret_holds(tmp_path, values):
+    """The app skips a blank backend for its own default, the queue, with no worker deployed."""
+    [container] = _pod(_render(tmp_path, RAY, values), "openrag-openrag")["containers"]
+    # The container's env wins over envFrom, and holds the name once.
+    assert [entry["value"] for entry in container["env"] if entry["name"] == "INDEXING_BACKEND"] == ["ray"]
+    extra = values.get("openrag", {}).get("extraEnv", [])[1:]
+    assert all(entry in container["env"] for entry in extra)
+
+
+def test_the_ray_pods_are_told_their_backend(tmp_path):
+    """With Ray Serve, the API runs in them."""
+    serve = {
+        "ray": {"enabled": True},
+        "env": {"existingSecret": "platform-env", "config": {"ENABLE_RAY_SERVE": "true"}},
+    }
+    documents = _render(tmp_path, RAY, serve)
+    [cluster] = [document for (kind, _), document in documents.items() if kind == "RayCluster"]
+    groups = [cluster["spec"]["headGroupSpec"], *cluster["spec"]["workerGroupSpecs"]]
+    assert len(groups) > 1
+    for group in groups:
+        assert _env(group["template"]["spec"])["INDEXING_BACKEND"] == "ray"
 
 
 def test_an_existing_secret_is_trusted_to_hold_the_key(tmp_path):
