@@ -101,6 +101,7 @@ def ray_calls(monkeypatch) -> list[str]:
     without calling it, so a caller that swallows the error would go unseen.
     """
     import ray
+    import ray._private.state as ray_private_state
     import ray.experimental.internal_kv as ray_kv
     import ray.util.state as ray_state
 
@@ -118,6 +119,7 @@ def ray_calls(monkeypatch) -> list[str]:
     for module, names in (
         (ray, ("init", "get_actor", "cluster_resources", "available_resources", "nodes")),
         (ray_state, ("list_actors",)),
+        (ray_private_state, ("actors",)),
         (ray_kv, ("_internal_kv_get", "_internal_kv_put", "_internal_kv_del", "_internal_kv_list")),
     ):
         for name in names:

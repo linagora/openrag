@@ -9,6 +9,8 @@ Ray actor lookup fails the test.
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 import pytest_asyncio
 from core.config.infrastructure import VectorDBConfig
@@ -144,7 +146,7 @@ async def test_a_replace_sent_while_another_runs_does_not_put_its_values_back(
         release = runtime.parser.blocking().release
         runtime.parser.started.clear()
         first = await send(b"v2", replace=True, title="Final")
-        await runtime.parser.started.wait()  # it runs, holding the file
+        await asyncio.wait_for(runtime.parser.started.wait(), 10)  # it runs, holding the file
         second = await send(b"v3", replace=True, note="third")
         release.set()
         await _until(lambda: _completed(container, second))
