@@ -41,7 +41,7 @@ marker existed are never counted there.
 Retrieval still answers, so nothing looks broken from outside — it is quietly returning
 fewer results than it should, and the dropped ones may have been the best matches.
 
-The older-version counter also covers direct reads, not only searches: a file's chunk list, one chunk
+The different-version counter also covers direct reads, not only searches: a file's chunk list, one chunk
 by id, a partition export, the MCP chunk tools and an embedder swap.
 
 ## Read the threshold correctly
@@ -101,9 +101,10 @@ and genuinely does not list those files.
 
 ## Actions
 
-Re-run deletion for the orphaned file ids so the vector store matches the catalog. If the
-cause was a restore, expect drift proportional to the gap between the two backups, and
-reconcile rather than chasing individual files.
+Delete the orphaned chunks with `scripts/reconcile_catalog.py --repair`, writers paused (see
+`catalog_reconciliation.md`), so the vector store matches the catalog. The API can't do it: it answers
+`404` to the delete of a file the catalog doesn't know. If the cause was a restore, expect drift
+proportional to the gap between the two backups, and reconcile rather than chasing individual files.
 
 ### Different versions
 
@@ -117,7 +118,9 @@ and every chunk of a file whose catalog time is younger than that, such as one j
 Check the unverified findings and run the scan again once the grace period has passed before
 concluding there is nothing to do. Check the `unknown_chunk_age` findings too: those chunks have no
 readable indexing time, so search doesn't hide them and the stale series doesn't count them, but they can
-be left from an older version. If their file is in the catalog, step 5 below replaces them.
+be left from an older version. If their file is in the catalog, step 5 below replaces them. If it isn't,
+search drops them as orphans and this alert counts them, but the scan never reports them as `orphan_chunks`
+and `--repair` never deletes them: step 4 does.
 The findings are diagnostic: `--repair` removes only aged orphans, so nothing deletes reported chunks
 for you. Search hides only the chunks an indexing task marked (`_openrag_indexing_task_id`); an
 unmarked chunk, from an older file, may be reported while search still serves it.
@@ -139,29 +142,60 @@ about to delete, which removes the file's current content.
    is skipped, so check that the clocks agree.
 4. The scan reports mismatched chunks by id only: query them in Milvus for `_openrag_indexing_task_id` (the
    marker) and `file_id`. Of the chunks reported as `indexing_timestamp_mismatch`, delete only those with
-   a non-empty marker, and note the files of the others for step 5.
+   a non-empty marker, and note the files of the others for step 5. Query the `unknown_chunk_age` chunks for
+   `file_id` too, and delete those whose file has no row in the partition
+   (`SELECT 1 FROM files WHERE partition_name = '…' AND file_id = '…'`).
 5. With writers still paused, index these files again with a `PUT`, if the catalog has them:
    - the files noted in step 4: search may still serve their unmarked chunks;
-   - the files of the `unknown_chunk_age` chunks, marked or not: search doesn't hide those either (query
-     them by id for `file_id`);
+   - the files of the `unknown_chunk_age` chunks, marked or not: search doesn't hide those either;
    - the `unverified_catalog_timestamp` files whose chunks carry the marker: search hides those chunks,
      which may be all the file has. They may be current, with a wrong catalog time, or obsolete, left by
-     a re-index that produced no chunks: a `PUT` of the current content settles both.
+     a re-index that produced no chunks. A `PUT` of the current content settles both, unless it fails because
+     the file has no indexable content: it then deletes nothing. Delete the file's marked chunks by hand:
+     query Milvus by `file_id` for a non-empty `_openrag_indexing_task_id`, since the finding lists only
+     file ids. If the file has unmarked chunks too, search still serves them, and with nothing left to index,
+     deleting the file may be better.
      Unmarked chunks of such a file are still served, and need nothing if their content is current.
 
-   Send the file's current content: a `PUT` doesn't check which version it replaces, so older bytes, or a
-   user's replace in between, would lose the newer content. Send its `mimetype`, `language` and `source_url`
-   again too: a `PUT` keeps the rest of the metadata, but not those. Upload it under its current name, the
-   `original_filename` in its metadata: `filename` and `original_filename` are both set from the upload's
-   name, so another one renames the file. A replace that succeeds deletes every chunk the file had before,
-   marked or not.
-   A `PUT` answered `409 DOCUMENT_CONTENT_EXISTS` replaced nothing: content deduplication, on by default,
-   found the same bytes in another file of the partition, named in `extra.existing_file_id`. To replace such
-   a file, restart the API with `CONTENT_DEDUPLICATION_ENABLED=false`, and put the setting back only once
-   its replace has finished.
+   Send the file's current content, from the system it came from: with `SAVE_UPLOADED_FILES=false` the server
+   no longer has it. A `PUT` doesn't check which version it replaces, so older bytes, or a user's replace in
+   between, would lose the newer content. Send its `mimetype`, `language` and `source_url` again too: a `PUT`
+   keeps the rest of the metadata, but not those. Upload it under its current name, the `original_filename`
+   in its metadata: `filename` and `original_filename` are both set from the upload's name, so another one
+   renames the file. A replace that succeeds deletes every chunk the file had before, marked or not.
+
+   A `PUT` answered `409 DOCUMENT_CONTENT_EXISTS` replaced nothing: see "When a replace is refused as a
+   duplicate" below.
 6. That delete is best-effort: wait for those jobs to finish, then scan again with `--grace-seconds 0` to
    check that the chunks are gone.
 7. Resume the operations you paused.
+
+### When a replace is refused as a duplicate
+
+Content deduplication, on by default, answers `409 DOCUMENT_CONTENT_EXISTS` when the partition already
+has the bytes you send, and names the file in `extra.existing_file_id`.
+
+- **It names the file you are replacing:** not a duplicate. An earlier task still holds its claim on that
+  content. Check the file's jobs, wait for them, then send the `PUT` again.
+- **It names another file:** first check that you are sending the right bytes. Compare their SHA-256 with
+  `SELECT content_sha256 FROM files WHERE partition_name = '…' AND file_id = '…'` for the file you are
+  replacing. A different digest means they are not what was last indexed for it, so find out which content
+  is current. An empty one proves nothing: the file was indexed without deduplication.
+
+If the bytes are right, the replace needs deduplication off:
+
+1. Wait for the unfinished jobs of **every** partition, not only the paused one: the setting is the whole
+   API's. When Ray runs inside the API container, as on Compose by default, each restart also kills the
+   indexing under way everywhere, and a worker killed before its commit leaves the very chunks you are
+   cleaning up.
+2. Set `CONTENT_DEDUPLICATION_ENABLED=false` on every API replica. On Compose, recreate the container with
+   `docker compose up -d`: `docker compose restart` doesn't read the env file again.
+3. Send the `PUT`, and wait until its job has finished.
+4. Wait for the other partitions' jobs again, then put the setting back the same way.
+
+While it is off, no upload or copy is checked, in any partition. The file you replaced, and every file indexed
+from an upload or copy accepted meanwhile, has no digest: it takes no part in deduplication, and turning the
+setting back on doesn't change that. A later `PUT` of the same bytes to the replaced file gets the same `409`.
 
 ## Expect it to keep firing while you work
 
