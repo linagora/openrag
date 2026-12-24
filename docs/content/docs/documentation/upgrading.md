@@ -78,8 +78,15 @@ is this release's chart version.
    as `RAY_SERVE_NUM_REPLICAS` Serve replicas (`4` by default); under uvicorn it
    runs one process per OpenRAG pod, and each pod takes `openrag.resources`, a
    GPU included by default. Then check that this release's chart renders your
-   values, before the API stops: it refuses `ray.enabled: true` without a
-   `RAY_ADDRESS` in `env.config`, among others. Pass every `--set` you deploy
+   values, before the API stops. Besides `ray.enabled: true` without a
+   `RAY_ADDRESS` in `env.config`, it now refuses a `null` in `env.config` or
+   `env.secrets`, a `RAY_ADDRESS` with surrounding whitespace, Ray Serve with a
+   `RAY_ADDRESS` naming another cluster than this release's head, and an
+   `ENABLE_RAY_SERVE` other than `true` or `false` (`0`, `no` and a blank also
+   read as off). The container starts Ray Serve only on exactly `true`, so a
+   `True`, `1` or `yes` used to run uvicorn while the app read Ray Serve as on:
+   set `false` to keep uvicorn, `true` for Ray Serve. It reads `ENABLE_RAY_SERVE`
+   and `RAY_ADDRESS` from `env.secrets` too. Pass every `--set` you deploy
    with:
 
    ```bash
@@ -117,7 +124,7 @@ is this release's chart version.
    ```bash
    kubectl delete pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster"
    WORKERS=$(kubectl get raycluster -n "$NS" "$FULLNAME-raycluster" -o jsonpath='{.status.desiredWorkerReplicas}')
-   until [ "$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | wc -l)" -ge $((1 + ${WORKERS:-0})) ]; do sleep 5; done
+   for _ in $(seq 120); do [ "$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | wc -l)" -ge $((1 + ${WORKERS:-0})) ] && break; sleep 5; done
    kubectl wait -n "$NS" pod -l ray.io/cluster="$FULLNAME-raycluster" --for=condition=Ready --timeout=10m
    ```
 
@@ -632,7 +639,7 @@ The commands use the variables of
      ```bash
      kubectl delete pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster"
      WORKERS=$(kubectl get raycluster -n "$NS" "$FULLNAME-raycluster" -o jsonpath='{.status.desiredWorkerReplicas}')
-     until [ "$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | wc -l)" -ge $((1 + ${WORKERS:-0})) ]; do sleep 5; done
+     for _ in $(seq 120); do [ "$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | wc -l)" -ge $((1 + ${WORKERS:-0})) ] && break; sleep 5; done
      kubectl wait -n "$NS" pod -l ray.io/cluster="$FULLNAME-raycluster" --for=condition=Ready --timeout=10m
      ```
 
@@ -1232,7 +1239,7 @@ kubectl wait -n "$NS" pod -l app.kubernetes.io/name=openrag,app.kubernetes.io/in
 kubectl delete pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster"
 # Wait for KubeRay to create the head and every worker, then for them to be Ready (fails after 10m).
 WORKERS=$(kubectl get raycluster -n "$NS" "$FULLNAME-raycluster" -o jsonpath='{.status.desiredWorkerReplicas}')
-until [ "$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | wc -l)" -ge $((1 + ${WORKERS:-0})) ]; do sleep 5; done
+for _ in $(seq 120); do [ "$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | wc -l)" -ge $((1 + ${WORKERS:-0})) ] && break; sleep 5; done
 kubectl wait -n "$NS" pod -l ray.io/cluster="$FULLNAME-raycluster" --for=condition=Ready --timeout=10m
 kubectl scale -n "$NS" deploy/"$FULLNAME-openrag" --replicas="$REPLICAS"
 kubectl rollout status -n "$NS" deploy/"$FULLNAME-openrag"   # before resuming indexing

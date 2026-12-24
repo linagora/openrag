@@ -555,6 +555,16 @@ def test_a_null_env_value_is_refused(tmp_path: Path, values: list[str], override
 
 
 @requires_helm
+def test_env_secrets_the_chart_does_not_render_are_not_read(tmp_path: Path) -> None:
+    """With env.existingSecret, env.secrets reaches no pod: a null there is
+    harmless, and an ENABLE_RAY_SERVE there doesn't turn the Serve probes on."""
+    values = ["--set", "env.existingSecret=mine", "--set", "env.secrets.SOME_KEY=null"]
+    serve = ["--set-string", "env.secrets.ENABLE_RAY_SERVE=true"]
+    container = _openrag_container(_objects(_chart(tmp_path), *SHARED_RAY_CLUSTER, *values, *serve))
+    assert "httpGet" in container["startupProbe"]
+
+
+@requires_helm
 def test_an_empty_address_on_the_overlay_runs_the_embedded_ray(tmp_path: Path) -> None:
     """RAY_ADDRESS: "" takes the overlay's address away: the API starts the embedded
     Ray (as Ray itself does on an empty RAY_ADDRESS), and its guards apply."""

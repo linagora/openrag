@@ -613,7 +613,7 @@ comes after the new head is up, whatever restarted the API before it:
 ```bash
 kubectl delete pod -n <release namespace> -l ray.io/cluster=<fullname>-raycluster
 WORKERS=$(kubectl get raycluster -n <release namespace> <fullname>-raycluster -o jsonpath='{.status.desiredWorkerReplicas}')
-until [ "$(kubectl get pod -n <release namespace> -l ray.io/cluster=<fullname>-raycluster -o name | wc -l)" -ge $((1 + ${WORKERS:-0})) ]; do sleep 5; done
+for _ in $(seq 120); do [ "$(kubectl get pod -n <release namespace> -l ray.io/cluster=<fullname>-raycluster -o name | wc -l)" -ge $((1 + ${WORKERS:-0})) ] && break; sleep 5; done
 kubectl wait -n <release namespace> pod -l ray.io/cluster=<fullname>-raycluster --for=condition=Ready --timeout=10m
 kubectl rollout restart -n <release namespace> deploy/<fullname>-openrag
 ```

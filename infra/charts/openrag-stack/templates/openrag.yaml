@@ -271,7 +271,7 @@ spec:
           {{- fail "openrag.extraEnv sets POSTGRES_AUTO_CREATE_DB, which the chart sets from postgresProvisioning.autoCreateDatabase. Set postgresProvisioning.autoCreateDatabase instead." }}
           {{- end }}
           {{- if has (toString .name) (list "RAY_ADDRESS" "ENABLE_RAY_SERVE" "POSTGRES_RUN_MIGRATIONS") }}
-          {{- fail (printf "openrag.extraEnv sets %s, which the chart reads from env.config to render the Ray mode, probes and migrations. Set it in env.config instead." .name) }}
+          {{- fail (printf "openrag.extraEnv sets %s, which the chart reads from env.config (or the Secret it renders from env.secrets) to render the Ray mode, probes and migrations. Set it in env.config instead." .name) }}
           {{- end }}
           {{- end }}
           {{- $uploadStoreCredentials := include "openrag-stack.uploadStoreCredentialsEnv" . | trim }}

@@ -306,7 +306,11 @@ and the ConfigMap or the Secret would carry the string "<nil>". Errors name
 the key, never a value.
 */}}
 {{- define "openrag-stack.refuseNullEnvValues" -}}
-{{- range $section := list "config" "secrets" -}}
+{{- $sections := list "config" -}}
+{{- if and (not .Values.env.existingSecret) (eq (.Values.env.secretsProvider.type | default "values") "values") -}}
+{{- $sections = append $sections "secrets" -}}
+{{- end -}}
+{{- range $section := $sections -}}
 {{- range $key, $value := (index $.Values.env $section | default dict) -}}
 {{- if kindIs "invalid" $value -}}
 {{- fail (printf "env.%s.%s is null, which would reach the pods as the string \"<nil>\": set it to \"\" to leave it empty." $section $key) -}}
