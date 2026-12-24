@@ -41,7 +41,13 @@ env:
 ```
 
 Put it in `env.config` even when an `env.existingSecret` already carries it: the
-chart cannot read that Secret, and the Secret's copy still wins at runtime.
+chart cannot read that Secret, and the Secret's copy still wins at runtime. So
+that Secret, or what a secrets provider writes, must agree with what the chart
+checks: before the upgrade, remove `RAY_ADDRESS`, `ENABLE_RAY_SERVE` and
+`RAY_SERVE_PORT` from it, or give them the values you set in `env.config`. An
+older external `RAY_ADDRESS` or an `ENABLE_RAY_SERVE=true` left there would
+override them: the API would join that cluster, or start Ray Serve under the
+uvicorn probes.
 
 The reverse is refused too: `ray.enabled: false` with a `RAY_ADDRESS` naming this
 release's own head Service (`values-linagora.yaml` with `ray.enabled: false` on
@@ -142,9 +148,9 @@ is this release's chart version.
 
    ```bash
    kubectl delete pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster"
-   WORKERS=$(kubectl get raycluster -n "$NS" "$FULLNAME-raycluster" -o jsonpath='{.status.desiredWorkerReplicas}')
-   for _ in $(seq 120); do HAVE=$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | wc -l); [ "$HAVE" -ge $((1 + ${WORKERS:-0})) ] && break; sleep 5; done
-   [ "$HAVE" -ge $((1 + ${WORKERS:-0})) ] && kubectl wait -n "$NS" pod -l ray.io/cluster="$FULLNAME-raycluster" --for=condition=Ready --timeout=10m || echo "A Ray pod is missing or not Ready: find it with kubectl get pod before going on."
+   WANT=$(kubectl get raycluster -n "$NS" "$FULLNAME-raycluster" -o jsonpath='{.status.desiredWorkerReplicas}') && WANT=$((1 + ${WANT:-0})) || WANT=
+   HAVE=0; [ -n "$WANT" ] && for _ in $(seq 120); do HAVE=$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | wc -l); [ "$HAVE" -ge "$WANT" ] && break; sleep 5; done
+   [ -n "$WANT" ] && [ "$HAVE" -ge "$WANT" ] && kubectl wait -n "$NS" pod -l ray.io/cluster="$FULLNAME-raycluster" --for=condition=Ready --timeout=10m || echo "The RayCluster could not be read, or a Ray pod is missing or not Ready: find out with kubectl get raycluster and kubectl get pod before going on."
    ```
 
 4. Run `helm upgrade` again with the same values and flags, without
@@ -657,9 +663,9 @@ The commands use the variables of
 
      ```bash
      kubectl delete pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster"
-     WORKERS=$(kubectl get raycluster -n "$NS" "$FULLNAME-raycluster" -o jsonpath='{.status.desiredWorkerReplicas}')
-     for _ in $(seq 120); do HAVE=$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | wc -l); [ "$HAVE" -ge $((1 + ${WORKERS:-0})) ] && break; sleep 5; done
-     [ "$HAVE" -ge $((1 + ${WORKERS:-0})) ] && kubectl wait -n "$NS" pod -l ray.io/cluster="$FULLNAME-raycluster" --for=condition=Ready --timeout=10m || echo "A Ray pod is missing or not Ready: find it with kubectl get pod before going on."
+     WANT=$(kubectl get raycluster -n "$NS" "$FULLNAME-raycluster" -o jsonpath='{.status.desiredWorkerReplicas}') && WANT=$((1 + ${WANT:-0})) || WANT=
+     HAVE=0; [ -n "$WANT" ] && for _ in $(seq 120); do HAVE=$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | wc -l); [ "$HAVE" -ge "$WANT" ] && break; sleep 5; done
+     [ -n "$WANT" ] && [ "$HAVE" -ge "$WANT" ] && kubectl wait -n "$NS" pod -l ray.io/cluster="$FULLNAME-raycluster" --for=condition=Ready --timeout=10m || echo "The RayCluster could not be read, or a Ray pod is missing or not Ready: find out with kubectl get raycluster and kubectl get pod before going on."
      ```
 
    - **`ENABLE_RAY_SERVE=true` on a Ray cluster you run yourself:** the API runs on
@@ -1261,9 +1267,9 @@ kubectl delete pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster"
 # rollout, before resuming indexing. If it prints that a Ray pod is missing or not
 # Ready, OpenRAG stays at zero: find the pod, then run the scale and rollout
 # commands by hand.
-WORKERS=$(kubectl get raycluster -n "$NS" "$FULLNAME-raycluster" -o jsonpath='{.status.desiredWorkerReplicas}')
-for _ in $(seq 120); do HAVE=$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | wc -l); [ "$HAVE" -ge $((1 + ${WORKERS:-0})) ] && break; sleep 5; done
-if [ "$HAVE" -ge $((1 + ${WORKERS:-0})) ] && kubectl wait -n "$NS" pod -l ray.io/cluster="$FULLNAME-raycluster" --for=condition=Ready --timeout=10m; then kubectl scale -n "$NS" deploy/"$FULLNAME-openrag" --replicas="$REPLICAS" && kubectl rollout status -n "$NS" deploy/"$FULLNAME-openrag"; else echo "A Ray pod is missing or not Ready: find it with kubectl get pod before going on."; fi
+WANT=$(kubectl get raycluster -n "$NS" "$FULLNAME-raycluster" -o jsonpath='{.status.desiredWorkerReplicas}') && WANT=$((1 + ${WANT:-0})) || WANT=
+HAVE=0; [ -n "$WANT" ] && for _ in $(seq 120); do HAVE=$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | wc -l); [ "$HAVE" -ge "$WANT" ] && break; sleep 5; done
+if [ -n "$WANT" ] && [ "$HAVE" -ge "$WANT" ] && kubectl wait -n "$NS" pod -l ray.io/cluster="$FULLNAME-raycluster" --for=condition=Ready --timeout=10m; then kubectl scale -n "$NS" deploy/"$FULLNAME-openrag" --replicas="$REPLICAS" && kubectl rollout status -n "$NS" deploy/"$FULLNAME-openrag"; else echo "The RayCluster could not be read, or a Ray pod is missing or not Ready: find out with kubectl get raycluster and kubectl get pod before going on."; fi
 ```
 
 The same applies after any upgrade that changes an `env.config` value read by

@@ -614,9 +614,9 @@ comes after the new head is up, whatever restarted the API before it:
 
 ```bash
 kubectl delete pod -n <release namespace> -l ray.io/cluster=<fullname>-raycluster
-WORKERS=$(kubectl get raycluster -n <release namespace> <fullname>-raycluster -o jsonpath='{.status.desiredWorkerReplicas}')
-for _ in $(seq 120); do HAVE=$(kubectl get pod -n <release namespace> -l ray.io/cluster=<fullname>-raycluster -o name | wc -l); [ "$HAVE" -ge $((1 + ${WORKERS:-0})) ] && break; sleep 5; done
-if [ "$HAVE" -ge $((1 + ${WORKERS:-0})) ] && kubectl wait -n <release namespace> pod -l ray.io/cluster=<fullname>-raycluster --for=condition=Ready --timeout=10m; then kubectl rollout restart -n <release namespace> deploy/<fullname>-openrag; else echo "A Ray pod is missing or not Ready: find it with kubectl get pod before going on."; fi
+WANT=$(kubectl get raycluster -n <release namespace> <fullname>-raycluster -o jsonpath='{.status.desiredWorkerReplicas}') && WANT=$((1 + ${WANT:-0})) || WANT=
+HAVE=0; [ -n "$WANT" ] && for _ in $(seq 120); do HAVE=$(kubectl get pod -n <release namespace> -l ray.io/cluster=<fullname>-raycluster -o name | wc -l); [ "$HAVE" -ge "$WANT" ] && break; sleep 5; done
+if [ -n "$WANT" ] && [ "$HAVE" -ge "$WANT" ] && kubectl wait -n <release namespace> pod -l ray.io/cluster=<fullname>-raycluster --for=condition=Ready --timeout=10m; then kubectl rollout restart -n <release namespace> deploy/<fullname>-openrag; else echo "The RayCluster could not be read, or a Ray pod is missing or not Ready: find out with kubectl get raycluster and kubectl get pod before going on."; fi
 ```
 
 `<fullname>` is `openrag` with the default `fullnameOverride`.
