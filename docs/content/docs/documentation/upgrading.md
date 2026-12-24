@@ -78,17 +78,25 @@ is this release's chart version.
    as `RAY_SERVE_NUM_REPLICAS` Serve replicas (`4` by default); under uvicorn it
    runs one process per OpenRAG pod, and each pod takes `openrag.resources`, a
    GPU included by default. Then check that this release's chart renders your
-   values, before the API stops. Besides `ray.enabled: true` without a
-   `RAY_ADDRESS` in `env.config`, it now refuses a `null` in `env.config` or
-   `env.secrets`, a `RAY_ADDRESS` with surrounding whitespace, Ray Serve with a
-   `RAY_ADDRESS` naming another cluster than this release's head or with a
-   `RAY_SERVE_PORT` other than `80` (the port the chart probes), and an
-   `ENABLE_RAY_SERVE` other than `true` or `false` (`0`, `no` and a blank also
-   read as off). The container starts Ray Serve only on exactly `true`, so a
-   `True`, `1` or `yes` used to run uvicorn while the app read Ray Serve as on:
-   set `false` to keep uvicorn, `true` for Ray Serve. It reads `ENABLE_RAY_SERVE`
-   and `RAY_ADDRESS` from `env.secrets` too. Pass every `--set` you deploy
-   with:
+   values, before the API stops. It now refuses:
+
+   - `ray.enabled: true` with a `RAY_ADDRESS` that is missing or names another
+     cluster than this release's head (`auto` included): for an external
+     cluster, set `ray.enabled: false`;
+   - a `null` in `env.config`, or in `env.secrets` when the chart renders that
+     Secret, for a key the chart's `values.yaml` doesn't define;
+   - a `RAY_ADDRESS` with surrounding whitespace;
+   - under Ray Serve, a `RAY_SERVE_PORT` other than `80`, the port the chart
+     probes;
+   - an `ENABLE_RAY_SERVE` other than `true` or `false` (`false` in any case,
+     `0`, `no` and a blank also read as off). The container starts Ray Serve
+     only on exactly `true`, so a `True`, `1` or `yes` used to run uvicorn while
+     the app read Ray Serve as on: set `false` to keep uvicorn, `true` for Ray
+     Serve.
+
+   The chart reads `RAY_ADDRESS`, `ENABLE_RAY_SERVE` and `RAY_SERVE_PORT` from
+   `env.secrets` too when it renders that Secret, and refuses them in
+   `openrag.extraEnv`. Pass every `--set` you deploy with:
 
    ```bash
    helm upgrade "$RELEASE" oci://ghcr.io/linagora/openrag-stack --version "$CHART_VERSION" -n "$NS" -f "$VALUES" --dry-run > /dev/null
@@ -120,12 +128,15 @@ is this release's chart version.
    with `--set openrag.replicas=0` last, so OpenRAG stays down while the Ray pods
    are replaced. Then delete every Ray pod, head included (`kubectl delete` waits
    until they are gone), and wait for KubeRay to create the head and every
-   worker of the new release and for them to be Ready:
+   worker of the new release and for them to be Ready. The loop prints `created`
+   within 10 minutes; if it doesn't, find out with `kubectl get pod -n "$NS" -l
+   ray.io/cluster="$FULLNAME-raycluster"` which pod is missing, and go on only
+   once every one is there:
 
    ```bash
    kubectl delete pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster"
    WORKERS=$(kubectl get raycluster -n "$NS" "$FULLNAME-raycluster" -o jsonpath='{.status.desiredWorkerReplicas}')
-   for _ in $(seq 120); do [ "$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | wc -l)" -ge $((1 + ${WORKERS:-0})) ] && break; sleep 5; done
+   for _ in $(seq 120); do [ "$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | wc -l)" -ge $((1 + ${WORKERS:-0})) ] && echo created && break; sleep 5; done
    kubectl wait -n "$NS" pod -l ray.io/cluster="$FULLNAME-raycluster" --for=condition=Ready --timeout=10m
    ```
 
@@ -640,7 +651,7 @@ The commands use the variables of
      ```bash
      kubectl delete pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster"
      WORKERS=$(kubectl get raycluster -n "$NS" "$FULLNAME-raycluster" -o jsonpath='{.status.desiredWorkerReplicas}')
-     for _ in $(seq 120); do [ "$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | wc -l)" -ge $((1 + ${WORKERS:-0})) ] && break; sleep 5; done
+     for _ in $(seq 120); do [ "$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | wc -l)" -ge $((1 + ${WORKERS:-0})) ] && echo created && break; sleep 5; done
      kubectl wait -n "$NS" pod -l ray.io/cluster="$FULLNAME-raycluster" --for=condition=Ready --timeout=10m
      ```
 
@@ -1238,9 +1249,10 @@ kubectl scale -n "$NS" deploy/"$FULLNAME-openrag" --replicas=0
 kubectl wait -n "$NS" pod -l app.kubernetes.io/name=openrag,app.kubernetes.io/instance="$FULLNAME" \
   --for=delete --timeout=10m
 kubectl delete pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster"
-# Wait for KubeRay to create the head and every worker, then for them to be Ready (fails after 10m).
+# Wait for KubeRay to create the head and every worker: go on only once it prints `created`
+# (within 10 minutes). Then wait for them to be Ready (fails after 10m).
 WORKERS=$(kubectl get raycluster -n "$NS" "$FULLNAME-raycluster" -o jsonpath='{.status.desiredWorkerReplicas}')
-for _ in $(seq 120); do [ "$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | wc -l)" -ge $((1 + ${WORKERS:-0})) ] && break; sleep 5; done
+for _ in $(seq 120); do [ "$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | wc -l)" -ge $((1 + ${WORKERS:-0})) ] && echo created && break; sleep 5; done
 kubectl wait -n "$NS" pod -l ray.io/cluster="$FULLNAME-raycluster" --for=condition=Ready --timeout=10m
 kubectl scale -n "$NS" deploy/"$FULLNAME-openrag" --replicas="$REPLICAS"
 kubectl rollout status -n "$NS" deploy/"$FULLNAME-openrag"   # before resuming indexing

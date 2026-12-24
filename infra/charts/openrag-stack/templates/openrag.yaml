@@ -13,7 +13,7 @@
    external secrets provider) belongs in env.config as well: envFrom reads the
    ConfigMap first, so the Secret's copy still wins at runtime. */ -}}
 {{- if and .Values.ray.enabled (not (include "openrag-stack.rayAddress" .)) -}}
-{{- fail (printf "ray.enabled=true without a RAY_ADDRESS: the API would start its own Ray inside the openrag pod, Ray Serve included (ENABLE_RAY_SERVE=true serves the API from whatever Ray the API joins), so the probes and the Ingress would target a RayCluster head that serves nothing, the RayCluster would do no work, and the Ray PodMonitor would scrape a cluster holding none of the indexing metrics. Point the API at the cluster with env.config.RAY_ADDRESS: ray://%s-raycluster-head-svc:10001 (in env.config even when env.existingSecret also carries it)." (include "openrag-stack.fullname" .)) -}}
+{{- fail (printf "ray.enabled=true without a RAY_ADDRESS: the API would start its own Ray inside the openrag pod, Ray Serve included (ENABLE_RAY_SERVE=true serves the API from whatever Ray the API joins), so the probes and the Ingress would target a RayCluster head that serves nothing, the RayCluster would do no work, and the Ray PodMonitor would scrape a cluster holding none of the indexing metrics. Set RAY_ADDRESS: ray://%s-raycluster-head-svc:10001 where you set it: in env.config, or in env.secrets, whose value wins over env.config's (in env.config as well when only env.existingSecret or a secrets provider carries it, which the chart cannot read)." (include "openrag-stack.fullname" .)) -}}
 {{- end -}}
 {{- /* And without the RayCluster, a RAY_ADDRESS naming its head Service (as
    values-linagora.yaml sets it, with ray.enabled=false on top) names a Service
@@ -24,19 +24,22 @@
 {{- /* Case-insensitive, as DNS is, and with or without the root's trailing dot. */ -}}
 {{- $ownHeadAddress := printf "(?i)^(ray://)?%s(\\.%s(\\.svc(\\.[A-Za-z0-9-]+)*)?)?\\.?(:[0-9]+)?/?$" (regexQuoteMeta $ownHead) (regexQuoteMeta .Release.Namespace) -}}
 {{- if and (not .Values.ray.enabled) (regexMatch $ownHeadAddress (include "openrag-stack.rayAddress" .)) -}}
-{{- fail (printf "ray.enabled=false with a RAY_ADDRESS naming %s: that is the head Service of this release's RayCluster, which ray.enabled=false does not render. Set ray.enabled=true, or set env.config.RAY_ADDRESS: \"\" to run the embedded Ray, or point it at a cluster you run yourself." $ownHead) -}}
+{{- fail (printf "ray.enabled=false with a RAY_ADDRESS naming %s: that is the head Service of this release's RayCluster, which ray.enabled=false does not render. Set ray.enabled=true, or set RAY_ADDRESS: \"\" where you set it (env.config, or env.secrets, whose value wins) to run the embedded Ray, or point it at a cluster you run yourself." $ownHead) -}}
 {{- end -}}
-{{- /* Under Ray Serve the probes and the Ingress target this release's head,
-   while Serve runs on the cluster the API joins: any other cluster leaves the
-   head serving nothing. */ -}}
-{{- if and $rayServeEnabled (include "openrag-stack.rayAddress" .) (not (regexMatch $ownHeadAddress (include "openrag-stack.rayAddress" .))) -}}
-{{- fail (printf "ENABLE_RAY_SERVE=true with a RAY_ADDRESS that doesn't name %s: Serve would run on that other cluster, while the probes and the Ingress target this release's head. Point RAY_ADDRESS at ray://%s:10001, or set ENABLE_RAY_SERVE=false." $ownHead $ownHead) -}}
+{{- /* With the RayCluster, a RAY_ADDRESS naming any other cluster (auto
+   included, which finds no Ray in the openrag pod) leaves this release's
+   RayCluster doing no work and its PodMonitor scraping none of the indexing
+   metrics, and under Ray Serve its head serving nothing to the probes and the
+   Ingress: the same failure as no RAY_ADDRESS at all. An external cluster goes
+   with ray.enabled=false. */ -}}
+{{- if and .Values.ray.enabled (include "openrag-stack.rayAddress" .) (not (regexMatch $ownHeadAddress (include "openrag-stack.rayAddress" .))) -}}
+{{- fail (printf "ray.enabled=true with a RAY_ADDRESS that doesn't name %s: the API would join that other cluster, so this release's RayCluster would do no work, its Ray PodMonitor would scrape none of the indexing metrics, and under Ray Serve the probes and the Ingress would target a head that serves nothing. Set RAY_ADDRESS: ray://%s:10001 where you set it (env.config, or env.secrets, whose value wins), or set ray.enabled=false to use the other cluster." $ownHead $ownHead) -}}
 {{- end -}}
 {{- /* The head's ray-serve port, its probes and its Ingress backend are port 80,
    and the app binds Serve to RAY_SERVE_PORT, 8080 when unset. */ -}}
 {{- $rayServePort := include "openrag-stack.envValue" (dict "root" . "key" "RAY_SERVE_PORT") | trim -}}
 {{- if and $rayServeEnabled (ne $rayServePort "80") -}}
-{{- fail (printf "ENABLE_RAY_SERVE=true with RAY_SERVE_PORT %q (the app binds 8080 when unset): the chart serves Ray Serve on the head's port 80, its ray-serve port, the probes and the Ingress. Set env.config.RAY_SERVE_PORT to \"80\"." $rayServePort) -}}
+{{- fail (printf "ENABLE_RAY_SERVE=true with RAY_SERVE_PORT %q (the app binds 8080 when unset): the chart serves Ray Serve on the head's port 80, its ray-serve port, the probes and the Ingress. Set RAY_SERVE_PORT to \"80\" where you set it (env.config, or env.secrets, whose value wins)." $rayServePort) -}}
 {{- end -}}
 {{- /* The guards read the address trimmed; the API passes it to Ray as it is. */ -}}
 {{- $rawRayAddress := include "openrag-stack.envValue" (dict "root" . "key" "RAY_ADDRESS") -}}
@@ -276,7 +279,7 @@ spec:
           {{- if eq (toString .name) "POSTGRES_AUTO_CREATE_DB" }}
           {{- fail "openrag.extraEnv sets POSTGRES_AUTO_CREATE_DB, which the chart sets from postgresProvisioning.autoCreateDatabase. Set postgresProvisioning.autoCreateDatabase instead." }}
           {{- end }}
-          {{- if has (toString .name) (list "RAY_ADDRESS" "ENABLE_RAY_SERVE" "POSTGRES_RUN_MIGRATIONS") }}
+          {{- if has (toString .name) (list "RAY_ADDRESS" "ENABLE_RAY_SERVE" "RAY_SERVE_PORT" "POSTGRES_RUN_MIGRATIONS") }}
           {{- fail (printf "openrag.extraEnv sets %s, which the chart reads from env.config (or the Secret it renders from env.secrets) to render the Ray mode, probes and migrations. Set it in env.config instead." .name) }}
           {{- end }}
           {{- end }}

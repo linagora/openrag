@@ -24,7 +24,7 @@ HELM = os.environ.get("HELM_BIN") or shutil.which("helm")
 requires_helm = pytest.mark.skipif(HELM is None, reason="Helm is not installed")
 
 NO_GPU_RESOURCES = '{"requests":{"nvidia.com/gpu":null},"limits":{"nvidia.com/gpu":null}}'
-SHARED_RAY = ("--set", "ray.enabled=true", "--set", "env.config.RAY_ADDRESS=ray://head:10001")
+SHARED_RAY = ("--set", "ray.enabled=true", "--set", "env.config.RAY_ADDRESS=ray://openrag-raycluster-head-svc:10001")
 
 
 def _isolated_chart(tmp_path: Path) -> Path:

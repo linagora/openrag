@@ -606,14 +606,16 @@ still works, restart the API once more.
 With `ray.enabled: true`, also delete the Ray pods after any rotation, whichever provider
 you use. KubeRay never replaces a running Ray pod when the cluster's spec changes, so the
 head (and, under Ray Serve, the API on it) and the workers keep the old values until they
-are recreated. Then, once the new Ray pods are Ready, restart the API: an OpenRAG pod
+are recreated. Then, once the new Ray pods are Ready (the loop prints `created` once the
+head and every worker exist; if it doesn't within 10 minutes, find the missing pod with
+`kubectl get pod` before going on), restart the API: an OpenRAG pod
 connected to the old head does not reconnect, and stays live but not ready. This restart
 comes after the new head is up, whatever restarted the API before it:
 
 ```bash
 kubectl delete pod -n <release namespace> -l ray.io/cluster=<fullname>-raycluster
 WORKERS=$(kubectl get raycluster -n <release namespace> <fullname>-raycluster -o jsonpath='{.status.desiredWorkerReplicas}')
-for _ in $(seq 120); do [ "$(kubectl get pod -n <release namespace> -l ray.io/cluster=<fullname>-raycluster -o name | wc -l)" -ge $((1 + ${WORKERS:-0})) ] && break; sleep 5; done
+for _ in $(seq 120); do [ "$(kubectl get pod -n <release namespace> -l ray.io/cluster=<fullname>-raycluster -o name | wc -l)" -ge $((1 + ${WORKERS:-0})) ] && echo created && break; sleep 5; done
 kubectl wait -n <release namespace> pod -l ray.io/cluster=<fullname>-raycluster --for=condition=Ready --timeout=10m
 kubectl rollout restart -n <release namespace> deploy/<fullname>-openrag
 ```

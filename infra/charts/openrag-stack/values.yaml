@@ -1115,9 +1115,9 @@ openrag:
   # Environment variables for the API container alone (Kubernetes EnvVar
   # objects). They take precedence over the shared env.config ConfigMap the
   # container also reads. RAY_METRICS_EXPORT_PORT is refused: the chart sets it.
-  # So are RAY_ADDRESS, ENABLE_RAY_SERVE and POSTGRES_RUN_MIGRATIONS, which the
-  # chart reads from env.config (or the env.secrets it renders): set those
-  # there. POSTGRES_AUTO_CREATE_DB is refused too: set
+  # So are RAY_ADDRESS, ENABLE_RAY_SERVE, RAY_SERVE_PORT and
+  # POSTGRES_RUN_MIGRATIONS, which the chart reads from env.config (or the
+  # env.secrets it renders): set those there. POSTGRES_AUTO_CREATE_DB is refused too: set
   # postgresProvisioning.autoCreateDatabase instead.
   extraEnv: []
   # Size of the /dev/shm emptyDir volume. Ray's plasma object store and Python
@@ -1283,6 +1283,8 @@ env:
     # openrag.extraEnv or its volumes.
     ENABLE_RAY_SERVE: "false"
     RAY_SERVE_NUM_REPLICAS: "4"
+    # Under Ray Serve it must stay 80: the head's ray-serve port, the Serve
+    # probes and the Ingress use it, and the chart refuses any other.
     RAY_SERVE_PORT: "80"
     GRAFANA_URL: ""
     # GET /metrics fails closed. "true" serves it to anyone reaching port 8080

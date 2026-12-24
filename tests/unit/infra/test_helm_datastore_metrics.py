@@ -378,7 +378,7 @@ def test_a_ray_cluster_given_to_no_api_is_refused(tmp_path: Path, serve: list[st
     result = _render(_chart(tmp_path), "--set", "ray.enabled=true", *serve)
     assert result.returncode != 0
     assert "ray.enabled=true without a RAY_ADDRESS" in result.stderr
-    assert "env.config.RAY_ADDRESS: ray://openrag-raycluster-head-svc:10001" in result.stderr
+    assert "Set RAY_ADDRESS: ray://openrag-raycluster-head-svc:10001 where you set it" in result.stderr
 
 
 @requires_helm
@@ -430,17 +430,41 @@ def test_a_ray_cluster_is_still_refused_without_an_address_the_api_sees(tmp_path
     [
         # The pod reads the Secret after the ConfigMap: a key in both takes the
         # Secret's value, so an empty one there gives the API no address.
-        (["--set", "env.config.RAY_ADDRESS=ray://head:10001", "--set", "env.secrets.RAY_ADDRESS="], True),
-        (["--set", "env.config.RAY_ADDRESS=", "--set", "env.secrets.RAY_ADDRESS=ray://head:10001"], False),
+        (
+            [
+                "--set",
+                "env.config.RAY_ADDRESS=ray://openrag-raycluster-head-svc:10001",
+                "--set",
+                "env.secrets.RAY_ADDRESS=",
+            ],
+            True,
+        ),
+        (
+            [
+                "--set",
+                "env.config.RAY_ADDRESS=",
+                "--set",
+                "env.secrets.RAY_ADDRESS=ray://openrag-raycluster-head-svc:10001",
+            ],
+            False,
+        ),
         # With env.existingSecret the chart renders no Secret of its own, so
         # env.secrets never reaches the pod: only env.config counts.
-        (["--set", "env.existingSecret=mine", "--set", "env.secrets.RAY_ADDRESS=ray://head:10001"], True),
         (
             [
                 "--set",
                 "env.existingSecret=mine",
                 "--set",
-                "env.config.RAY_ADDRESS=ray://head:10001",
+                "env.secrets.RAY_ADDRESS=ray://openrag-raycluster-head-svc:10001",
+            ],
+            True,
+        ),
+        (
+            [
+                "--set",
+                "env.existingSecret=mine",
+                "--set",
+                "env.config.RAY_ADDRESS=ray://openrag-raycluster-head-svc:10001",
                 "--set",
                 "env.secrets.RAY_ADDRESS=",
             ],
@@ -516,7 +540,10 @@ def test_an_address_naming_the_unrendered_head_is_refused(tmp_path: Path, values
         assert "that is the head Service of this release's RayCluster" in result.stderr
         # The Service it names, not the value, which may come from env.secrets.
         assert "RAY_ADDRESS=" not in result.stderr
-        assert 'set env.config.RAY_ADDRESS: "" to run the embedded Ray' in result.stderr
+        assert (
+            'set RAY_ADDRESS: "" where you set it (env.config, or env.secrets, whose value wins) to run the embedded Ray'
+            in result.stderr
+        )
 
 
 def _values_file(tmp_path: Path, text: str) -> list[str]:
@@ -555,12 +582,28 @@ def test_a_null_env_value_is_refused(tmp_path: Path, values: list[str], override
 
 
 @requires_helm
-def test_env_secrets_the_chart_does_not_render_are_not_read(tmp_path: Path) -> None:
-    """With env.existingSecret, env.secrets reaches no pod: a null there is
-    harmless, and an ENABLE_RAY_SERVE there doesn't turn the Serve probes on."""
-    values = ["--set", "env.existingSecret=mine", "--set", "env.secrets.SOME_KEY=null"]
-    serve = ["--set-string", "env.secrets.ENABLE_RAY_SERVE=true"]
-    container = _openrag_container(_objects(_chart(tmp_path), *SHARED_RAY_CLUSTER, *values, *serve))
+@pytest.mark.parametrize(
+    "source",
+    [
+        ["--set", "env.existingSecret=mine"],
+        [
+            "--set",
+            "env.secretsProvider.type=externalSecret",
+            "--set",
+            "env.secretsProvider.externalSecret.secretStoreRef.name=store",
+            "--set",
+            "env.secretsProvider.externalSecret.dataFrom[0].extract.key=openrag",
+        ],
+    ],
+    ids=["existing-secret", "external-secret"],
+)
+def test_env_secrets_the_chart_does_not_render_are_not_read(tmp_path: Path, source: list[str]) -> None:
+    """When the chart doesn't render the Secret, env.secrets reaches no pod: a null
+    there is harmless, and an ENABLE_RAY_SERVE or RAY_ADDRESS there changes
+    neither the probes nor the guards."""
+    values = [*source, "--set", "env.secrets.SOME_KEY=null", "--set-string", "env.secrets.ENABLE_RAY_SERVE=True"]
+    values += ["--set", "env.secrets.RAY_ADDRESS=ray://other-head:10001"]
+    container = _openrag_container(_objects(_chart(tmp_path), *SHARED_RAY_CLUSTER, *values))
     assert "httpGet" in container["startupProbe"]
 
 
@@ -633,37 +676,48 @@ def test_a_ray_serve_value_the_container_and_the_app_read_apart_is_refused(tmp_p
 
 
 @requires_helm
+@pytest.mark.parametrize("serve", [False, True], ids=["uvicorn", "serve"])
 @pytest.mark.parametrize(
-    ("address", "refused"),
+    ("address", "where", "refused"),
     [
-        ("ray://other-head:10001", True),
-        ("ray://openrag-raycluster-head-svc.other:10001", True),
-        ("ray://openrag-raycluster-head-svc.rag.svc.cluster.local:10001", False),
-        ('ray://{{ include "openrag-stack.fullname" . }}-raycluster-head-svc:10001', False),
+        ("ray://other-head:10001", "config", True),
+        ("ray://other-head:10001", "secrets", True),
+        ("auto", "config", True),
+        ("ray://openrag-raycluster-head-svc.other:10001", "config", True),
+        ("ray://openrag-raycluster-head-svc.rag.svc.cluster.local:10001", "config", False),
+        ('ray://{{ include "openrag-stack.fullname" . }}-raycluster-head-svc:10001', "config", False),
     ],
-    ids=["other-cluster", "other-namespace", "own-head-fqdn", "own-head-template"],
+    ids=["other-cluster", "other-cluster-secret", "auto", "other-namespace", "own-head-fqdn", "own-head-template"],
 )
-def test_ray_serve_must_run_on_the_head_the_probes_target(tmp_path: Path, address: str, refused: bool) -> None:
-    """Under Ray Serve the probes and the Ingress target this release's head, and
-    Serve runs on the cluster the API joins: another one leaves the head serving
-    nothing. Under uvicorn the API may use any cluster."""
-    address_value = ["--set-json", f"env.config.RAY_ADDRESS={json.dumps(address)}"]
-    serve = ["--set", "ray.enabled=true", *address_value, "--set-string", "env.config.ENABLE_RAY_SERVE=true"]
-    result = _render(_chart(tmp_path / "serve"), *serve)
+def test_the_ray_cluster_must_be_the_one_the_api_joins(
+    tmp_path: Path, address: str, where: str, refused: bool, serve: bool
+) -> None:
+    """With the RayCluster, the API joining another cluster leaves it doing no
+    work, its PodMonitor scraping none of the indexing metrics, and under Ray
+    Serve the head the probes and the Ingress target serving nothing."""
+    values = ["--set", "ray.enabled=true", "--set-json", f"env.{where}.RAY_ADDRESS={json.dumps(address)}"]
+    if serve:
+        values += ["--set-string", "env.config.ENABLE_RAY_SERVE=true"]
+    result = _render(_chart(tmp_path), *values)
     assert (result.returncode != 0) is refused, result.stderr
     if refused:
-        assert "ENABLE_RAY_SERVE=true with a RAY_ADDRESS that doesn't name openrag-raycluster-head-svc" in result.stderr
-    uvicorn = _render(_chart(tmp_path / "uvicorn"), "--set", "ray.enabled=true", *address_value)
-    assert uvicorn.returncode == 0, uvicorn.stderr
+        assert "ray.enabled=true with a RAY_ADDRESS that doesn't name openrag-raycluster-head-svc" in result.stderr
 
 
 @requires_helm
+def test_an_external_cluster_goes_without_the_ray_cluster(tmp_path: Path) -> None:
+    result = _render(_chart(tmp_path), "--set", "env.config.RAY_ADDRESS=ray://other-head:10001")
+    assert result.returncode == 0, result.stderr
+
+
+@requires_helm
+@pytest.mark.parametrize("where", ["config", "secrets"])
 @pytest.mark.parametrize(("port", "refused"), [("8000", True), ("", True), ("80", False)])
-def test_ray_serve_must_bind_the_port_the_chart_targets(tmp_path: Path, port: str, refused: bool) -> None:
+def test_ray_serve_must_bind_the_port_the_chart_targets(tmp_path: Path, port: str, refused: bool, where: str) -> None:
     """The head's ray-serve port, the Serve probes and the Ingress are port 80; the
     app binds Serve to RAY_SERVE_PORT, 8080 when unset."""
     serve = [*SHARED_RAY_CLUSTER, "--set-string", "env.config.ENABLE_RAY_SERVE=true"]
-    result = _render(_chart(tmp_path / "serve"), *serve, "--set-string", f"env.config.RAY_SERVE_PORT={port}")
+    result = _render(_chart(tmp_path / "serve"), *serve, "--set-string", f"env.{where}.RAY_SERVE_PORT={port}")
     assert (result.returncode != 0) is refused, result.stderr
     if refused:
         assert f'ENABLE_RAY_SERVE=true with RAY_SERVE_PORT "{port}"' in result.stderr
@@ -908,7 +962,15 @@ def test_the_notes_do_not_warn_under_the_bundled_prometheus(tmp_path: Path) -> N
 @requires_helm
 def test_an_upgrade_names_the_ray_workers_to_recreate_and_leaves_the_head(tmp_path: Path) -> None:
     """Every Ray install is affected, whether or not it scrapes anything."""
-    notes = _notes(tmp_path, "--is-upgrade", *RAY_CLUSTER, "--set", "fullnameOverride=rag")
+    notes = _notes(
+        tmp_path,
+        "--is-upgrade",
+        *RAY_CLUSTER,
+        "--set",
+        "fullnameOverride=rag",
+        "--set",
+        "env.config.RAY_ADDRESS=ray://rag-raycluster-head-svc:10001",
+    )
 
     assert "kubectl delete pod -n rag -l ray.io/cluster=rag-raycluster,ray.io/node-type=worker" in notes
     assert 'Postgres now accepts connections only from namespace "rag"' in notes

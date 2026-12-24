@@ -161,7 +161,7 @@ def test_extra_env_cannot_move_the_embedded_ray_metrics_port(tmp_path: Path) -> 
 
 
 @requires_helm
-@pytest.mark.parametrize("name", ["RAY_ADDRESS", "ENABLE_RAY_SERVE", "POSTGRES_RUN_MIGRATIONS"])
+@pytest.mark.parametrize("name", ["RAY_ADDRESS", "ENABLE_RAY_SERVE", "RAY_SERVE_PORT", "POSTGRES_RUN_MIGRATIONS"])
 def test_extra_env_refuses_what_the_chart_reads_from_env_config(tmp_path: Path, name: str) -> None:
     assert HELM is not None
     values_file = tmp_path / "values.yaml"
