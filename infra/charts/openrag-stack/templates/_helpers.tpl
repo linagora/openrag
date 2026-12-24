@@ -763,6 +763,22 @@ the pool past what was counted.
 {{- end }}
 
 {{/*
+The openrag container's resources. With the queue the API parses nothing, so
+the GPU that openrag.resources asks for by default is left out: the pod would
+wait for a free one at every rollout. A value can't tell the default from a
+request made on purpose, so it is left out either way.
+*/}}
+{{- define "openrag-stack.apiResources" -}}
+{{- $resources := deepCopy (.Values.openrag.resources | default dict) -}}
+{{- if eq (include "openrag-stack.queueBackend" .) "true" -}}
+{{- range $kind := list "requests" "limits" -}}
+{{- if get $resources $kind -}}{{- $_ := unset (get $resources $kind) "nvidia.com/gpu" -}}{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- toYaml $resources -}}
+{{- end }}
+
+{{/*
 Refuse a value that is not a whole number: `int` would read "25s" or 2.5 set
 with --set as 0, and the pods would get that. YAML numbers reach the templates
 as floats.

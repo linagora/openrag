@@ -277,6 +277,19 @@ def test_the_worker_parses_under_the_apis_runtime_class_unless_told_otherwise(tm
     assert runtime_class(sandboxed, _cpu(runtimeClassName="")) is None
 
 
+def test_the_api_asks_for_no_gpu_with_the_queue(tmp_path):
+    """It parses nothing: with a GPU request, each rollout would wait for a free one."""
+    gpu = {"nvidia.com/gpu": 1}
+    for values in ((), ({"openrag": {"resources": {"requests": gpu, "limits": gpu}}},)):
+        pod = _pod(_render(tmp_path, QUEUE, *values), "openrag-openrag")
+        for container in (*pod["initContainers"], *pod["containers"]):
+            assert "nvidia.com/gpu" not in str(container["resources"])
+            assert container["resources"]["requests"] == {"cpu": "4", "memory": "16Gi"}
+
+    [api] = _pod(_render(tmp_path), "openrag-openrag")["containers"]
+    assert api["resources"]["limits"]["nvidia.com/gpu"] == 1
+
+
 def test_the_disruption_budget_selects_the_worker_and_never_blocks_a_drain(tmp_path):
     documents = _render(tmp_path, QUEUE)
     spec = documents["PodDisruptionBudget", WORKER]["spec"]
@@ -587,15 +600,6 @@ def test_the_notes_warn_when_there_are_more_pods_than_permits(tmp_path):
     notes = _notes(tmp_path, QUEUE, {"openrag": {"replicas": 2}}, _config(VLM_SEMAPHORE="2"))
     assert "VLM_SEMAPHORE is 2 for 3 API pods" in notes
     assert "VLM_SEMAPHORE is 2 for 2 worker pods" not in notes
-
-
-def test_the_notes_warn_when_the_api_still_asks_for_a_gpu(tmp_path):
-    warning = "The API asks for a GPU"
-    no_gpu = {"nvidia.com/gpu": None}
-    assert warning in _notes(tmp_path, QUEUE)
-    assert warning in _notes(tmp_path, QUEUE, {"openrag": {"resources": {"requests": no_gpu}}})
-    assert warning not in _notes(tmp_path, QUEUE, {"openrag": {"resources": {"requests": no_gpu, "limits": no_gpu}}})
-    assert warning not in _notes(tmp_path)
 
 
 def test_the_notes_read_what_each_deployment_overrides(tmp_path):

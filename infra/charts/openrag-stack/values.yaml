@@ -387,7 +387,8 @@ uploadStore:
 # settings that belong to Ray. The app doesn't accept queue yet: its API stops
 # at startup with INDEXING_BACKEND_UNAVAILABLE (#1602).
 # With queue, env.secrets.INDEXING_SECRETS_KEY is required, and the openrag pod
-# parses nothing, so it needs no GPU: see kubernetes.md, "Indexing without Ray".
+# parses nothing, so the chart leaves nvidia.com/gpu out of its resources: see
+# kubernetes.md, "Indexing without Ray".
 # Changing the backend restarts everything: see env_vars.md, INDEXING_BACKEND.
 indexing:
   backend: ray
