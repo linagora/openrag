@@ -226,7 +226,7 @@ def test_a_worker_monitor_without_the_queue_is_refused(tmp_path):
     assert "requires indexing.backend queue" in _refused(tmp_path, _worker_monitor(enabled=True))
 
 
-@pytest.mark.parametrize("grace", [0, 25, 120])
+@pytest.mark.parametrize("grace", [0, 25, 120, 600])
 def test_kubernetes_waits_as_long_as_compose_for_a_worker_to_stop(tmp_path, grace):
     """Compose's budget is checked against the worker's own constants (test_compose_indexing_worker)."""
     compose = yaml.safe_load((ROOT / "infra/compose/docker-compose.yaml").read_text(encoding="utf-8"))
@@ -236,7 +236,10 @@ def test_kubernetes_waits_as_long_as_compose_for_a_worker_to_stop(tmp_path, grac
 
     documents = _render(tmp_path, QUEUE, {"indexing": {"workers": {"shutdownGraceSeconds": grace}}})
     assert _pod(documents, WORKER)["terminationGracePeriodSeconds"] >= grace + after_grace
-    assert documents["Deployment", WORKER]["spec"]["minReadySeconds"] > grace
+    spec = documents["Deployment", WORKER]["spec"]
+    assert spec["minReadySeconds"] > grace
+    # Kubernetes refuses a deadline (600 by default) that isn't above minReadySeconds.
+    assert spec["progressDeadlineSeconds"] >= spec["minReadySeconds"] + 600
 
 
 def test_the_worker_runs_as_the_api_does_and_without_a_gpu(tmp_path):

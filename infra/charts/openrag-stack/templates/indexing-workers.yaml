@@ -30,6 +30,9 @@ spec:
       maxSurge: 0
       maxUnavailable: 1
   minReadySeconds: {{ add $grace 5 }}
+  # Must exceed minReadySeconds, or Kubernetes refuses the Deployment. The rest,
+  # Kubernetes' own default, is for the pod to start and sync the venv.
+  progressDeadlineSeconds: {{ add $grace 5 600 }}
   selector:
     matchLabels:
       {{- include "openrag-stack.componentSelectorLabels" (dict "component" $component "context" $) | nindent 6 }}
