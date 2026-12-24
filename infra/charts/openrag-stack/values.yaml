@@ -393,10 +393,10 @@ uploadStore:
 indexing:
   backend: ray
   # Checked at render: every pool at full scale, one rollout included, must fit the
-  # server. A rollout can run every old API pod beside every new one, and counts one
-  # more pod per worker lane; workers slow to stop, or a second rollout before the
-  # old pods exit, can add more. The chart can't read an external server's limit,
-  # nor a change to the bundled one's.
+  # server. A rollout can run every old pod beside every new one, API or worker, so
+  # each replica counts twice; a second rollout before the old pods exit can add
+  # more. The chart can't read an external server's limit, nor a change to the
+  # bundled one's.
   postgres:
     # The server's max_connections; 100 is PostgreSQL's default.
     maxConnections: 100

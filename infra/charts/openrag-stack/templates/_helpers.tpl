@@ -945,8 +945,10 @@ With indexing.backend queue:
 {{- end -}}
 {{- /* Twice the replicas, not queueApiPods: a stopping pod keeps its pool until
    it exits, and Kubernetes doesn't count it in maxSurge. A rollout can so run
-   every old pod beside every new one. One rollout: another started before the
-   old pods exit adds theirs, and no fixed count covers that. */ -}}
+   every old pod beside every new one. The lanes below count the same: a worker
+   may take terminationGracePeriodSeconds to stop, and the next one is stopped
+   minReadySeconds after a new pod starts. One rollout: another started before
+   the old pods exit adds theirs, and no fixed count covers that. */ -}}
 {{- $connections := mul 2 (int .Values.openrag.replicas) (int $apiPool) -}}
 {{- $detail := printf "%d for the API" $connections -}}
 {{- $workers := 0 -}}
@@ -994,7 +996,7 @@ With indexing.backend queue:
 {{- end -}}
 {{- end -}}
 {{- $workers = add $workers (int $worker.replicas) -}}
-{{- $laneConnections := mul (add (int $worker.replicas) 1) (add (int $worker.postgresPoolMaxSize) 1) -}}
+{{- $laneConnections := mul 2 (int $worker.replicas) (add (int $worker.postgresPoolMaxSize) 1) -}}
 {{- $connections = add $connections $laneConnections -}}
 {{- $detail = printf "%s, %d for the %s lane" $detail $laneConnections $lane.lane -}}
 {{- end -}}

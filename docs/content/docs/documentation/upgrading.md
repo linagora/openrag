@@ -604,7 +604,16 @@ serves:
      (profile `queue`) `$DC --profile queue stop $SVC indexing-worker-cpu`, since it
      writes to tables the downgrade drops.
    - **Kubernetes:** the `kubectl scale` and `kubectl wait` of upgrade step 1,
-     without its `helm upgrade`.
+     without its `helm upgrade`. With `indexing.backend: queue`, stop the workers of
+     every lane too: they write to tables the downgrade drops. Each can take several
+     minutes to stop, and the downgrade must wait until all their pods are gone:
+
+     ```bash
+     WORKERS="app.kubernetes.io/instance=$FULLNAME,app.kubernetes.io/name in (indexing-worker-cpu,indexing-worker-gpu-marker,indexing-worker-gpu-docling)"
+     kubectl scale -n "$NS" deploy -l "$WORKERS" --replicas=0
+     kubectl wait -n "$NS" pod -l "$WORKERS" --for=delete --timeout=10m
+     ```
+
    - **Ray Serve:** delete the application, as in upgrade step 1.
    - **A standalone MCP server** of this release, if you run one: it writes to
      the tables the downgrade changes.

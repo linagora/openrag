@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -646,7 +647,8 @@ def test_each_deployment_divides_the_budgets_among_its_own_pods(tmp_path):
 def test_the_notes_warn_when_there_are_more_pods_than_permits(tmp_path):
     assert "each still takes 1" not in _notes(tmp_path, QUEUE)
 
-    notes = _notes(tmp_path, QUEUE, _cpu(replicas=3), _config(LLM_INDEXING_CONCURRENCY="3"))
+    room = _postgres(maxConnections=200)
+    notes = _notes(tmp_path, QUEUE, _cpu(replicas=3), room, _config(LLM_INDEXING_CONCURRENCY="3"))
     assert "LLM_INDEXING_CONCURRENCY is 3 for 4 worker pods" in notes
     assert "VLM_SEMAPHORE is" not in notes
     assert "Indexing\n--------" not in _notes(tmp_path)
@@ -672,14 +674,14 @@ def test_the_notes_read_what_each_deployment_overrides(tmp_path):
 
 
 def test_the_postgres_connections_must_fit_the_server(tmp_path):
-    # (1 + 1) API pods x 20, (replicas + 1) workers x (8 + 1 for the heartbeat), 10 reserved.
-    _render(tmp_path, QUEUE, _cpu(replicas=4))
-    error = _refused(tmp_path, QUEUE, _cpu(replicas=5))
+    # 2 x 1 API pods x 20, 2 x replicas workers x (8 + 1 for the heartbeat), 10 reserved.
+    _render(tmp_path, QUEUE, _cpu(replicas=2))
+    error = _refused(tmp_path, QUEUE, _cpu(replicas=3))
     assert "can open 94 Postgres connections (40 for the API, 54 for the cpu lane)" in error
     assert "10 are kept for others: 104 in all, but indexing.postgres.maxConnections is 100" in error
 
-    _render(tmp_path, QUEUE, _cpu(replicas=5), {"indexing": {"postgres": {"maxConnections": 104}}})
-    _render(tmp_path, QUEUE, _cpu(replicas=5), _config(POSTGRES_POOL_MAX_SIZE="18"))
+    _render(tmp_path, QUEUE, _cpu(replicas=3), {"indexing": {"postgres": {"maxConnections": 104}}})
+    _render(tmp_path, QUEUE, _cpu(replicas=3), _config(POSTGRES_POOL_MAX_SIZE="18"))
     # What the API reads last is what counts.
     extra = {"openrag": {"extraEnv": [{"name": "POSTGRES_POOL_MAX_SIZE", "value": "50"}]}}
     assert "100 for the API" in _refused(tmp_path, QUEUE, extra)
@@ -701,6 +703,16 @@ def test_a_rollout_of_the_api_can_hold_every_old_pool_beside_every_new_one(tmp_p
     assert "76 for the API" in refused
     # A second rollout before the old pods exit adds theirs: the count doesn't cover it.
     assert "during one rollout" in refused
+
+
+def test_a_rollout_of_a_lane_can_hold_every_old_pool_beside_every_new_one(tmp_path):
+    """The next worker is stopped once the new one is ready, before the last one has exited."""
+    two = _gpu("gpuMarker", replicas=2)
+    spec = _render(tmp_path, QUEUE, two)["Deployment", "openrag-indexing-worker-gpu-marker"]["spec"]
+    assert spec["minReadySeconds"] < spec["template"]["spec"]["terminationGracePeriodSeconds"]
+    # Two old and two new pods, each with a pool of 6 and its heartbeat's connection.
+    refused = _refused(tmp_path, QUEUE, two, _postgres(maxConnections=95))
+    assert "40 for the API, 18 for the cpu lane, 28 for the gpu-marker lane" in refused
 
 
 def test_a_blank_pool_in_the_secret_hides_the_one_in_the_config(tmp_path):
@@ -849,6 +861,19 @@ def test_the_queue_refuses(tmp_path, values, named):
 def test_ray_serve_is_refused_with_the_queue(tmp_path, source, value):
     error = _refused(tmp_path, QUEUE, {"env": {source: {"ENABLE_RAY_SERVE": value}}})
     assert "ENABLE_RAY_SERVE is set with indexing.backend queue" in error
+
+
+def test_the_downgrade_guide_stops_the_workers_of_every_lane(tmp_path):
+    guide = (ROOT / "docs/content/docs/documentation/upgrading.md").read_text(encoding="utf-8")
+    [names] = re.findall(
+        r'WORKERS="app\.kubernetes\.io/instance=\$FULLNAME,app\.kubernetes\.io/name in \((.+)\)"', guide
+    )
+    documents = _render(tmp_path, QUEUE, _gpu("gpuMarker"), _gpu("gpuDocling"))
+    workers = [document for (kind, name), document in documents.items() if kind == "Deployment" and "worker" in name]
+    labels = [deployment["metadata"]["labels"] for deployment in workers]
+    assert sorted(label["app.kubernetes.io/name"] for label in labels) == sorted(names.split(","))
+    assert {label["app.kubernetes.io/instance"] for label in labels} == {"openrag"}
+    assert all(d["spec"]["template"]["metadata"]["labels"].items() <= d["metadata"]["labels"].items() for d in workers)
 
 
 def test_the_target_down_runbook_finds_every_lanes_pods(tmp_path):
