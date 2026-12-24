@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from core.config import indexing_backend
 from core.utils.exceptions import ConfigError
+from cryptography.fernet import Fernet
 from services.inference import runtime
 
 
@@ -79,6 +80,7 @@ def startup(main, monkeypatch):
     monkeypatch.setattr(main, "prime_max_model_tokens", AsyncMock())
     monkeypatch.setattr(main, "set_container", lambda live: None)
     monkeypatch.delenv("RAY_ADDRESS", raising=False)
+    monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
     return calls
 
 
@@ -119,6 +121,17 @@ async def test_the_queue_backend_starts_the_api_without_ray(main, monkeypatch, s
 
     # Chat's map-reduce takes its permits from the process's limiter, not the Ray llmSemaphore.
     assert startup == ["container built with a limiter", "container"]
+
+
+async def test_the_queue_backend_without_the_callback_key_stops_the_startup(main, monkeypatch, startup):
+    monkeypatch.setattr(indexing_backend, "QUEUE_DISPATCHER_AVAILABLE", True)
+    _backend(main, monkeypatch, "queue")
+    monkeypatch.delenv("INDEXING_SECRETS_KEY")
+
+    with pytest.raises(ConfigError, match="INDEXING_SECRETS_KEY"):
+        await _run_lifespan(main)
+
+    assert startup == []
 
 
 async def test_the_ray_backend_starts_ray_then_the_workers_then_the_container(main, monkeypatch, startup):
