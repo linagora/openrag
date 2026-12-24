@@ -1,6 +1,9 @@
 """Task state recovery API tests."""
 
+import os
 import time
+
+import pytest
 
 
 def _task_state_actor_id(api_client) -> str:
@@ -26,6 +29,10 @@ def _wait_for_queue(api_client, timeout: float = 10):
     raise TimeoutError("Queue API did not recover")
 
 
+@pytest.mark.skipif(
+    os.environ.get("INDEXING_BACKEND") == "queue",
+    reason="the queue backend keeps task state in Postgres, with no actor to restart",
+)
 def test_cached_job_service_recovers_after_actor_process_restart(api_client):
     queue_before = api_client.get("/queue/info")
     assert queue_before.status_code == 200

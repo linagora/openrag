@@ -2341,7 +2341,9 @@ def sent_callbacks(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_failing_the_unserved_queue_jobs_sends_each_callback_and_counts_them(sent_callbacks):
+async def test_failing_the_unserved_queue_jobs_sends_each_callback_and_counts_them(monkeypatch, sent_callbacks):
+    counted: list[str] = []
+    monkeypatch.setattr("services.orchestrators.job_service.record_document_terminal", counted.append)
     repo = _UnservedRepo([_page(["a", "b"], 2, "b"), _page(["c"], 1, "c")])
     service = JobService(None, job_repo=repo)
 
@@ -2350,6 +2352,7 @@ async def test_failing_the_unserved_queue_jobs_sends_each_callback_and_counts_th
 
     assert (outcome.failed, outcome.remaining) == (3, 0)
     assert sent_callbacks == ["a", "b", "c"]
+    assert counted == ["FAILED"] * 3
 
 
 @pytest.mark.asyncio

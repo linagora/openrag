@@ -38,6 +38,7 @@ from core.models.stage_progress import (
     StageTaskPhase,
 )
 from core.observability.metric_specs import STAGE_VALUES
+from core.observability.ray_metrics import record_document_terminal
 from core.ports.job_repo import QueueLaneHealth, QueueLaneStats, UnservedFailResult
 from core.utils.error_summary import summarize_task_error
 from core.utils.exceptions import ConfigError, OpenRAGError, ServiceUnavailableError
@@ -165,6 +166,7 @@ class JobService:
             error=_UNSERVED_QUEUE_JOB_ERROR, limit=limit, after=after
         )
         for job_id in result.failed:
+            record_document_terminal("FAILED")
             self._detach(self._send_unserved_callback(job_id))
         return result
 

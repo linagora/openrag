@@ -190,6 +190,21 @@ async def test_the_ray_cleanup_runs_after_the_rounds_callbacks_are_scheduled():
     assert scheduled_when_cleanup_ran == [2]
 
 
+async def test_the_ray_tasks_it_fails_are_counted_as_failed_documents(monkeypatch):
+    import services.workers.queue_sweeper as module
+
+    class _TwoAbandoned(_Repository):
+        async def fail_abandoned_ray_jobs(self, *, error: str, before, limit: int = 100) -> int:
+            return 2
+
+    seen: list[str] = []
+    monkeypatch.setattr(module, "record_document_terminal", seen.append)
+
+    await QueueSweeper(_TwoAbandoned([]), abandoned_ray_grace_seconds=300).run_once()
+
+    assert seen == ["FAILED", "FAILED"]
+
+
 async def test_a_ray_backend_sweeper_leaves_the_ray_tasks_to_the_ray_tracker():
     repository = _Repository([])
 
