@@ -1,9 +1,8 @@
 """The API's startup with each indexing backend (#1599).
 
-The first part of the no-Ray acceptance test (#1602): with ``INDEXING_BACKEND=queue`` the
-lifespan neither starts nor joins Ray, nor creates the worker actors, so it runs
-here with both made to fail. The container is a fake: what it builds without
-Ray is the container wiring's own test (#1599).
+With ``INDEXING_BACKEND=queue`` the lifespan neither starts nor joins Ray, nor creates the
+worker actors, so it runs here with both made to fail. The container is a fake: the
+acceptance test (``tests/integration/repos/test_without_ray.py``, #1602) starts the real one.
 """
 
 from __future__ import annotations
@@ -15,7 +14,6 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from core.config import indexing_backend
 from core.utils.exceptions import ConfigError
 from cryptography.fernet import Fernet
 from services.inference import runtime
@@ -114,7 +112,6 @@ async def _run_lifespan(main) -> None:
 
 
 async def test_the_queue_backend_starts_the_api_without_ray(main, monkeypatch, startup):
-    monkeypatch.setattr(indexing_backend, "QUEUE_DISPATCHER_AVAILABLE", True)
     _backend(main, monkeypatch, "queue")
 
     await _run_lifespan(main)
@@ -123,8 +120,7 @@ async def test_the_queue_backend_starts_the_api_without_ray(main, monkeypatch, s
     assert startup == ["container built with a limiter", "container"]
 
 
-async def test_the_queue_backend_without_the_callback_key_stops_the_startup(main, monkeypatch, startup):
-    monkeypatch.setattr(indexing_backend, "QUEUE_DISPATCHER_AVAILABLE", True)
+async def test_a_refused_configuration_stops_the_startup_before_anything_starts(main, monkeypatch, startup):
     _backend(main, monkeypatch, "queue")
     monkeypatch.delenv("INDEXING_SECRETS_KEY")
 
@@ -141,15 +137,6 @@ async def test_the_ray_backend_starts_ray_then_the_workers_then_the_container(ma
     await _run_lifespan(main)
 
     assert startup == ["ray.init", "worker bootstrap", "container built", "container"]
-
-
-async def test_a_backend_refused_stops_the_startup_before_anything_starts(main, monkeypatch, startup):
-    _backend(main, monkeypatch, "queue")
-
-    with pytest.raises(ConfigError, match="INDEXING_BACKEND=queue"):
-        await _run_lifespan(main)
-
-    assert startup == []
 
 
 def test_the_ray_serve_launcher_checks_the_backend_before_ray_serve_starts(main):

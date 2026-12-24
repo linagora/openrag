@@ -479,14 +479,17 @@ class TestCatalogStoreWiring:
         assert [record["extra"].get("queued_jobs") for record in records] == ([waiting] if logged else [])
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(("seed_users", "reports"), [(True, 1), (False, 0)])
-    async def test_only_the_api_startup_reports_the_unserved_jobs(self, monkeypatch, seed_users, reports):
+    @pytest.mark.parametrize(("process", "reports"), [("api", 1), ("mcp", 0), ("worker", 0)])
+    async def test_only_the_api_startup_reports_the_unserved_jobs(self, monkeypatch, process, reports):
         calls: list = []
         c = self._seeding_container([], [])
         monkeypatch.setattr(c, "_start_queue_sweeper", lambda: None)
         monkeypatch.setattr(c, "_report_unserved_queue_jobs", lambda: _async_call(calls, "report"))
 
-        await c.initialize(seed_users=seed_users)
+        if process == "worker":
+            await c.initialize_indexing_worker()
+        else:
+            await c.initialize(seed_users=process == "api")
 
         assert calls == ["report"] * reports
 
