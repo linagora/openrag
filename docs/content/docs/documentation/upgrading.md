@@ -774,8 +774,8 @@ keeps its value. With the new default:
 - **More requests answer `409`.** A metadata update or a copy of a file that is being
   indexed is refused; it was accepted, and could lose the update. With
   `INDEXING_BACKEND=ray`, a replace of such a file is refused too, since it could mix two
-  versions of the file; with `queue`, it is accepted and the last one wins. A client has to
-  retry once the other operation has ended.
+  versions of the file; with `queue`, it is accepted and the last one wins, unless it is
+  identical to one not finished yet. A client has to retry once the other operation has ended.
 - **A delete can wait**, for up to 60 s, while the same file is being deleted or
   updated, then answers `409`. With `INDEXING_BACKEND=queue` it answers `409` at once.
 - **A restart can hold a file for up to 2 minutes.** When Ray stops in the middle of an
