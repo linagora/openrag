@@ -106,7 +106,7 @@ services:
       - RAY_ENABLE_UV_RUN_RUNTIME_ENV=0
       - RAY_memory_monitor_refresh_ms=0
       - DEFAULT_FILE_QUOTA=10
-      - FILE_FENCES=${FILE_FENCES:-ray}
+      - FILE_FENCES=${FILE_FENCES:-postgres}
       # The api-tests-queue-backend job sets these (#1602), with the queue profile.
       - INDEXING_BACKEND=${INDEXING_BACKEND:-ray}
       - INDEXING_SECRETS_KEY=${INDEXING_SECRETS_KEY:-}
