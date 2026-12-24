@@ -672,6 +672,8 @@ DELETE /partition/{partition}
 ```
 Permanently delete a partition and **all** its files and chunks. **Owner** only. Returns `204 No Content`. This cannot be undone.
 
+With `FILE_FENCES=postgres`, the default, the uploaded files are deleted too, in the background after the answer. If the API stops before that ends, some stay in the upload store: [`scripts/find_orphan_originals.py --delete`](/openrag/documentation/catalog_reconciliation/#uploaded-files-no-catalog-row-uses) removes them.
+
 The `default` partition, created at startup, cannot be deleted: the request returns `409 Conflict` (`DEFAULT_PARTITION_PROTECTED`). Delete its files instead. Deleting a user who owns it keeps the partition, removes their membership and makes the default admin (user 1) its owner.
 
 #### List Files in a Partition

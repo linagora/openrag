@@ -753,6 +753,8 @@ keeps its value. With the new default:
   partition is deleted, and when its indexing fails. It can't be recovered. Until
   now they all stayed. Those already left behind stay too:
   `scripts/find_orphan_originals.py` lists them, and deletes them with `--delete`.
+  Run it as well if the API stopped soon after a partition was deleted: the uploads of a
+  partition are deleted in the background, after the answer, and that is not resumed.
 - **More requests answer `409`.** A replace, a metadata update or a copy of a file
   that is being indexed is refused; it was accepted, and could mix two versions of
   the file or lose the update. A client has to retry once the other operation has
@@ -772,7 +774,10 @@ inside the OpenRAG pod or container, the default, the old release stops before t
 one starts and there is nothing to do. On a shared Ray cluster, a rolling upgrade runs
 both values side by side, even with one replica: stop the clients that upload, replace,
 delete, update or copy files, wait until no indexing task is active
-(`GET /queue/tasks?task_status=active`), upgrade every replica, then start them again.
+(`GET /queue/tasks?task_status=active&limit=1` with an admin's token returns no task),
+upgrade every replica, then start them again. Another user sees only their own tasks, and
+without `limit` the list can miss tasks when PostgreSQL can't be read, where with it the
+request answers `503`.
 Search and chat can go on. Do the same to change `FILE_FENCES` later, in either
 direction. Indexer workers that were already running on the cluster keep the value they
 started with: until they are replaced, the upload of a file whose indexing fails stays.
@@ -822,9 +827,12 @@ at startup warns of it.
 
 From `infra/compose/`:
 
-1. Stop sending files, and wait until no indexing task is active
-   (`GET /queue/tasks?task_status=active`). A task still on Ray when Ray stops is lost: on
-   `queue` it ends `FAILED` a few minutes later, without a callback.
+1. Stop sending files, and wait until no indexing task is active:
+   `GET /queue/tasks?task_status=active&limit=1`, with an admin's token (another user sees
+   only their own tasks), returns no task. Keep `limit`: without it, the list can miss
+   tasks when PostgreSQL can't be read, where with it the request answers `503`. A task
+   still on Ray when Ray stops is lost: on `queue` it ends `FAILED` a few minutes later,
+   without a callback.
 2. Add the key to `.env`. From the repository root, `python3 scripts/gen_env.py` generates it,
    with any other variable your file lacks, and changes none of your values. Every process
    needs the same key.
