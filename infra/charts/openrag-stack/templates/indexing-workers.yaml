@@ -119,7 +119,7 @@ spec:
             {{- with include "openrag-stack.uploadStoreCredentialsEnv" $ | trim }}
             {{- . | nindent 12 }}
             {{- end }}
-            {{- with include "openrag-stack.envWithout" (dict "env" $worker.extraEnv "name" ($lane.slots | default "")) }}
+            {{- with include "openrag-stack.envWithout" (dict "env" $worker.extraEnv "names" (list ($lane.slots | default ""))) }}
             {{- . | nindent 12 }}
             {{- end }}
           envFrom:

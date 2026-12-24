@@ -358,10 +358,12 @@ other `nvidia.com/` resource, out of `openrag.resources`, even if you set it the
   else from `env.config`, or 20. A blank value counts as set, and means 20: a blank
   one in `env.secrets` hides the 18 you put in `env.config`, and the chart then
   refuses two replicas. Remove the blank one.
+  `POSTGRES_POOL_MIN_SIZE`, 5 by default, is read the same way and can't be above
+  the maximum, or the API wouldn't start: for a pool under 5, lower both.
 - **Settings in a Secret the chart doesn't render** (`env.existingSecret` or an
   external provider). The chart can't read them. It ignores a `POSTGRES_POOL_MAX_SIZE`,
-  `MARKER_MAX_PROCESSES` or `DOCLING_MAX_TASKS_PER_WORKER` there, and sets the value it
-  checked: move yours to `env.config`. Move `PDFLOADER` too: from the Secret it applies,
+  `POSTGRES_POOL_MIN_SIZE`, `MARKER_MAX_PROCESSES` or `DOCLING_MAX_TASKS_PER_WORKER`
+  there, and sets the value it checked: move yours to `env.config`. Move `PDFLOADER` too: from the Secret it applies,
   but the chart can't check that its [GPU lane](#gpu-lanes) has a worker.
 - **Stopping.** A stopped worker gives its running jobs
   `indexing.workers.shutdownGraceSeconds` to finish and puts the rest back in the

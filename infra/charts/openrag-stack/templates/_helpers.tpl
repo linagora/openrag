@@ -636,16 +636,16 @@ Usage: {{ include "openrag-stack.apiSetting" (dict "root" . "key" "POSTGRES_POOL
 {{- end }}
 
 {{/*
-An extraEnv list without its entries of one name, as YAML; empty when none is
-left. For a setting the chart reads, checks, then sets itself.
+An extraEnv list without its entries of these names, as YAML; empty when none is
+left. For the settings the chart reads, checks, then sets itself.
 
-Usage: {{ include "openrag-stack.envWithout" (dict "env" .Values.openrag.extraEnv "name" "POSTGRES_POOL_MAX_SIZE") }}
+Usage: {{ include "openrag-stack.envWithout" (dict "env" .Values.openrag.extraEnv "names" (list "POSTGRES_POOL_MAX_SIZE")) }}
 */}}
 {{- define "openrag-stack.envWithout" -}}
-{{- $name := .name -}}
+{{- $names := .names -}}
 {{- $kept := list -}}
 {{- range $entry := .env | default list -}}
-{{- if ne (toString $entry.name) $name -}}{{- $kept = append $kept $entry -}}{{- end -}}
+{{- if not (has (toString $entry.name) $names) -}}{{- $kept = append $kept $entry -}}{{- end -}}
 {{- end -}}
 {{- if $kept -}}{{- toYaml $kept -}}{{- end -}}
 {{- end }}
@@ -780,6 +780,14 @@ blank value can change what was counted.
 {{- end }}
 
 {{/*
+The connections that pool opens at startup, 5 by default in the app. Set on the
+container too: above the maximum, the API fails to start.
+*/}}
+{{- define "openrag-stack.queueApiPoolMin" -}}
+{{- include "openrag-stack.apiSetting" (dict "root" . "key" "POSTGRES_POOL_MIN_SIZE" "default" "5" "extraEnv" .Values.openrag.extraEnv) -}}
+{{- end }}
+
+{{/*
 The openrag container's resources. With the queue the API parses nothing, so
 the GPU that openrag.resources asks for by default is left out: the pod would
 wait for a free one at every rollout. A value can't tell the default from a
@@ -852,7 +860,8 @@ With indexing.backend queue:
   app skips for its own default, Ray's.
 - the settings the chart computes per pod, or renders for all of them, set in
   an extraEnv list or, for CONCURRENCY_LIMITER_PODS, in the shared env.
-- the API's POSTGRES_POOL_MAX_SIZE from a valueFrom, which can't be counted.
+- the API's POSTGRES_POOL_MAX_SIZE or POSTGRES_POOL_MIN_SIZE from a valueFrom,
+  which can't be checked, and a minimum above the maximum: the API would not start.
 - a count or a duration that is not a whole number, which would render as 0, or
   one too low: a negative pool or reserve would loosen the connection check.
 - a CPU lane without a pod, or PDFLOADER naming the parser of a GPU lane
@@ -916,18 +925,23 @@ With indexing.backend queue:
 {{- if has (toString $entry.name) (list "INDEXING_BACKEND" "INDEXING_SECRETS_KEY" "FILE_FENCES" "AUDIOLOADER" "PDFLOADER" "CONCURRENCY_LIMITER_PODS" "UV_NO_SYNC") -}}
 {{- fail (printf "openrag.extraEnv sets %s, which the API and the queue workers must agree on, or the chart computes. Remove it; what they share goes in env.config or the env Secret." $entry.name) -}}
 {{- end -}}
-{{- if and (eq (toString $entry.name) "POSTGRES_POOL_MAX_SIZE") (or $entry.valueFrom (not (hasKey $entry "value"))) -}}
-{{- fail "openrag.extraEnv sets POSTGRES_POOL_MAX_SIZE from a valueFrom, which the chart can't read, so it can't check that the pods' connections fit indexing.postgres.maxConnections. Give it a literal value." -}}
+{{- if and (has (toString $entry.name) (list "POSTGRES_POOL_MAX_SIZE" "POSTGRES_POOL_MIN_SIZE")) (or $entry.valueFrom (not (hasKey $entry "value"))) -}}
+{{- fail (printf "openrag.extraEnv sets %s from a valueFrom, which the chart can't read, so it can't check the API's Postgres pool. Give it a literal value." $entry.name) -}}
 {{- end -}}
 {{- end -}}
 {{- $apiPool := include "openrag-stack.queueApiPool" . -}}
+{{- $apiPoolMin := include "openrag-stack.queueApiPoolMin" . -}}
 {{- range $check := list
   (dict "name" "POSTGRES_POOL_MAX_SIZE" "value" $apiPool "min" 1)
+  (dict "name" "POSTGRES_POOL_MIN_SIZE" "value" $apiPoolMin "min" 0)
   (dict "name" "openrag.replicas" "value" .Values.openrag.replicas "min" 0)
   (dict "name" "indexing.workers.shutdownGraceSeconds" "value" .Values.indexing.workers.shutdownGraceSeconds "min" 0)
   (dict "name" "indexing.postgres.maxConnections" "value" .Values.indexing.postgres.maxConnections "min" 1)
   (dict "name" "indexing.postgres.reservedConnections" "value" .Values.indexing.postgres.reservedConnections "min" 0) -}}
 {{- include "openrag-stack.requireInteger" $check -}}
+{{- end -}}
+{{- if gt (int $apiPoolMin) (int $apiPool) -}}
+{{- fail (printf "POSTGRES_POOL_MIN_SIZE is %s for the API (5 when unset), above its POSTGRES_POOL_MAX_SIZE of %s: the API would not start. Lower POSTGRES_POOL_MIN_SIZE too, or raise the maximum." $apiPoolMin $apiPool) -}}
 {{- end -}}
 {{- /* Twice the replicas, not queueApiPods: a stopping pod keeps its pool until
    it exits, and Kubernetes doesn't count it in maxSurge. A rollout can so run

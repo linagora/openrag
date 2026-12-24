@@ -18,6 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
+from core.config.infrastructure import RDBConfig
 
 ROOT = Path(__file__).resolve().parents[3]
 CHART_DIR = ROOT / "infra" / "charts" / "openrag-stack"
@@ -710,6 +711,44 @@ def test_a_blank_pool_in_the_secret_hides_the_one_in_the_config(tmp_path):
     assert "80 for the API" in _refused(tmp_path, QUEUE, *values, blank)
 
 
+def test_the_apis_smallest_pool_must_fit_its_largest(tmp_path):
+    """asyncpg refuses a min_size above max_size, so the API would not start."""
+
+    def pool(*values: dict) -> tuple[str, str]:
+        [container] = _pod(_render(tmp_path, QUEUE, *values), "openrag-openrag")["containers"]
+        names = [entry["name"] for entry in container["env"]]
+        assert names.count("POSTGRES_POOL_MIN_SIZE") == names.count("POSTGRES_POOL_MAX_SIZE") == 1
+        env = {entry["name"]: entry.get("value") for entry in container["env"]}
+        return env["POSTGRES_POOL_MIN_SIZE"], env["POSTGRES_POOL_MAX_SIZE"]
+
+    def extra(value: str) -> dict:
+        return {"openrag": {"extraEnv": [{"name": "POSTGRES_POOL_MIN_SIZE", "value": value}]}}
+
+    four = _config(POSTGRES_POOL_MAX_SIZE="4")
+    # Five API replicas and both GPU lanes fit the server with a pool of 4.
+    wide = ({"openrag": {"replicas": 5}}, _gpu("gpuMarker"), _gpu("gpuDocling"))
+    assert "POSTGRES_POOL_MIN_SIZE is 5 for the API" in _refused(tmp_path, QUEUE, *wide, four)
+    assert pool(*wide, four, _config(POSTGRES_POOL_MIN_SIZE="2")) == ("2", "4")
+    # The two may be equal, and the app's own defaults are 5 and 20.
+    assert pool(_config(POSTGRES_POOL_MAX_SIZE="5")) == ("5", "5")
+    assert pool() == (str(RDBConfig(password="x").pool_min_size), "20")
+
+    # Read where the pod reads it, a blank value being the default.
+    assert pool(four, {"env": {"secrets": {"POSTGRES_POOL_MIN_SIZE": "3"}}}) == ("3", "4")
+    assert pool(four, extra("1")) == ("1", "4")
+    assert pool(extra(" ")) == ("5", "20")
+    assert "POSTGRES_POOL_MIN_SIZE is 5" in _refused(tmp_path, QUEUE, four, extra(" "))
+    # A Secret the chart can't read could hold a larger one: the container's env wins over it.
+    unread = _render(tmp_path, {"indexing": {"backend": "queue"}, "env": {"existingSecret": "platform-env"}})
+    assert _env(_pod(unread, "openrag-openrag"))["POSTGRES_POOL_MIN_SIZE"] == "5"
+    source = {"secretKeyRef": {"name": "pools", "key": "min"}}
+    by_reference = {"openrag": {"extraEnv": [{"name": "POSTGRES_POOL_MIN_SIZE", "valueFrom": source}]}}
+    assert "POSTGRES_POOL_MIN_SIZE from a valueFrom" in _refused(tmp_path, QUEUE, by_reference)
+    # With Ray the chart leaves both to the app.
+    [container] = _pod(_render(tmp_path, RAY), "openrag-openrag")["containers"]
+    assert "POSTGRES_POOL_MIN_SIZE" not in [entry["name"] for entry in container.get("env", [])]
+
+
 def test_the_api_gets_the_pool_the_chart_counted(tmp_path):
     def pools(*values: dict) -> list[str]:
         [container] = _pod(_render(tmp_path, *values), "openrag-openrag")["containers"]
@@ -796,6 +835,8 @@ def test_the_api_gets_the_pool_the_chart_counted(tmp_path):
         # Each would loosen the connection check.
         (_postgres(reservedConnections=-50), "reservedConnections is -50; set 0 or more"),
         (_config(POSTGRES_POOL_MAX_SIZE="-20"), "POSTGRES_POOL_MAX_SIZE is -20; set 1 or more"),
+        (_config(POSTGRES_POOL_MIN_SIZE="-1"), "POSTGRES_POOL_MIN_SIZE is -1; set 0 or more"),
+        (_config(POSTGRES_POOL_MIN_SIZE="few"), 'POSTGRES_POOL_MIN_SIZE is "few"; set a whole number'),
         ({"openrag": {"replicas": -1}}, "openrag.replicas is -1; set 0 or more"),
     ],
 )

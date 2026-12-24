@@ -270,6 +270,8 @@ spec:
             {{- include "openrag-stack.queueEnv" . | nindent 12 }}
             - name: CONCURRENCY_LIMITER_PODS
               value: {{ include "openrag-stack.queueApiPods" . | quote }}
+            - name: POSTGRES_POOL_MIN_SIZE
+              value: {{ include "openrag-stack.queueApiPoolMin" . | quote }}
             - name: POSTGRES_POOL_MAX_SIZE
               value: {{ include "openrag-stack.queueApiPool" . | quote }}
             {{- end }}
@@ -281,7 +283,7 @@ spec:
             {{- . | nindent 12 }}
             {{- end }}
             {{- if $queue }}
-            {{- with include "openrag-stack.envWithout" (dict "env" .Values.openrag.extraEnv "name" "POSTGRES_POOL_MAX_SIZE") }}
+            {{- with include "openrag-stack.envWithout" (dict "env" .Values.openrag.extraEnv "names" (list "POSTGRES_POOL_MIN_SIZE" "POSTGRES_POOL_MAX_SIZE")) }}
             {{- . | nindent 12 }}
             {{- end }}
             {{- else }}
