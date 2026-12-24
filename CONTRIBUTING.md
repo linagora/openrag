@@ -363,8 +363,8 @@ Remove `$WORK` once you are done with the two renders.
 - Target `develop` for features and fixes; `main` only receives release and hotfix merges.
 - Keep the branch focused and the history clean.
 - Ensure CI is green before requesting review (lint, tests, layer-import check, security, integration).
-  A draft skips the API, Postgres/Ray and Milvus integration tests, and GitHub shows them as skipped, not
-  failed: marking it ready for review runs them.
+  The API, Postgres/Ray and Milvus integration tests run only once the PR is marked ready for review, so
+  mark it ready before asking for a review: on a draft, GitHub shows them as skipped, not failed.
 
 ## Security checks
 
