@@ -106,6 +106,8 @@ def test_ray_keeps_the_ray_dispatcher_and_actor_reads(tmp_path, monkeypatch):
     assert container.job_service._tsm is task_state
     assert container.job_service._stage_progress_manager is stage_progress
     assert container.partition_service._task_state_manager_factory is bootstrap.get_task_state_manager
+    # Its delete drops the kept callbacks of the Ray tasks it cancels (#1535).
+    assert container.partition_service._job_repo is container.job_repo
     assert container.embedder_swap_service._task_state_manager_factory is bootstrap.get_task_state_manager
     assert container.partition_service._count_unfinished_jobs is None
     assert container.embedder_swap_service._count_unfinished_jobs is None

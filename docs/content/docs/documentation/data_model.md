@@ -220,7 +220,7 @@ Durable history of indexing tasks, one row per task. The in-memory Ray `TaskStat
 | Column          | Type | Description |
 |------------------|------|-------------|
 | `lane`           | String (nullable) | `cpu`, `gpu-marker`, `gpu-docling`, `remote`; `NULL` for a Ray job |
-| `payload`        | JSONB (nullable) | The job's arguments; the callback token only encrypted |
+| `payload`        | JSONB (nullable) | The job's arguments; the callback token only encrypted. Since UNRELEASED, a Ray job's holds its callback while the task runs: `callback_url`, `callback_token_encrypted` (only with `INDEXING_SECRETS_KEY` set), `callback_metadata`, then `callback_due` once a failure no worker reported owes it, and `callback_done` once claimed |
 | `object_key`     | String (nullable) | The upload in the object store |
 | `attempt`        | Integer | Incremented by each claim, never decremented: it names one run, in the fencing token and on every chunk |
 | `failures`       | Integer | Runs charged to the job; it fails as `poison` when they reach `max_attempts`. A shutdown, a service outage or a crash shared with other jobs is not charged |
@@ -228,7 +228,7 @@ Durable history of indexing tasks, one row per task. The in-memory Ray `TaskStat
 | `workspace_attachment` | JSONB (nullable) | The catalog commit records `{"<workspace id>": {"pk": 42, "done": false}}`. Recovery skips completed links and workspaces missing at commit (`pk: null`) or deleted since. |
 | `first_failed_at` | DateTime (tz, nullable) | The first failure on a service that was down; the retry budget (`INDEXING_DEPENDENCY_RETRY_BUDGET`) counts from it |
 | `run_alone`      | Boolean | The next run is solo: after a worker it shared died, or a whole-file timeout in a shared run. Cleared when the job settles |
-| `error_code`     | String (nullable) | The public failure code the callback carries (`dependency_unavailable`, `poison`, `parse_timeout`, ...); also `cancelled`, `superseded`, `deleted` |
+| `error_code`     | String (nullable) | The public failure code the callback carries (`dependency_unavailable`, `poison`, `parse_timeout`, `interrupted`, `unexpected`, ...); also `cancelled`, `superseded`, `deleted`. On a Ray job, set by the failures no worker reported (a restart, a switch to the queue, a task no worker picked up) |
 | `lease_owner`, `lease_expires_at`, `heartbeat_at` | String, DateTime (tz) (nullable) | The worker holding the running attempt, and its lease |
 | `claimed_at`     | DateTime (tz, nullable) | The last claim; a partition's turn in the claim's fair order |
 | `vector_removal_pending` | Boolean | The job ended `FAILED` or `CANCELLED` after running, and its chunks are still to remove; the sweeper retries the removal until it is done, and no purge deletes the row before then |
@@ -245,6 +245,7 @@ Durable history of indexing tasks, one row per task. The in-memory Ray `TaskStat
 - `ix_jobs_user_status (user_id, status)` — per-user task listing
 - `ix_jobs_settled_at (COALESCE(completed_at, created_at))` — retention sweep
 - `ix_jobs_partition_file_id (partition, file_id)` — lookups by file
+- `ix_jobs_ray_callback (completed_at, id) WHERE lane IS NULL AND payload ? 'callback_url'` — since UNRELEASED, the Ray rows keeping a callback, for the claim of the ones owed
 
 **Lifecycle:**
 - The dispatcher inserts the row as `QUEUED`, or writes `FAILED` if the task could not be submitted
@@ -252,6 +253,7 @@ Durable history of indexing tasks, one row per task. The in-memory Ray `TaskStat
 - The `TaskCompletionTracker` actor writes the final status, `error` and `completed_at` once the task settles
 - A terminal row never reopens: once `COMPLETED`, `FAILED` or `CANCELLED`, later writes cannot change its `status`, `error` or `completed_at`
 - At startup and every 2 minutes, a non-terminal row whose task the `TaskStateManager` no longer knows, and that has not been updated for 5 minutes, is marked `FAILED` as interrupted by a restart
+- Since UNRELEASED, a Ray job's callback (#1535): the dispatcher keeps it in `payload` with the `QUEUED` row. A worker drops it before sending its own, and the write that settles the task with the worker's report drops it too. A failure no worker reported (the restart above, the queue sweeper's after a switch, a task the `TaskStateManager` failed as never picked up) marks it `callback_due` instead, with `error_code` `interrupted` for a row still `QUEUED`, else `unexpected` (`dependency_unavailable` after a switch). The tracker and the sweeper claim each owed callback once, oldest first, dropping its URL and token before the send; one owed for over an hour, or whose file has a newer row, is dropped unsent, and so is a URL or token left on a row settled over an hour ago. A `DELETE` of the file or of its partition drops the callbacks its Ray rows still keep, owed or not, before and after cancelling its tasks, best effort, even when the delete then fails: no callback the rows kept is sent after that, but one already claimed still goes out, and a worker still running sends its own. On the queue backend a delete doesn't drop those of Ray rows left from before the switch
 - Terminal rows are deleted 30 days after they settle
 - 2.3.8, queue jobs: a claim moves `QUEUED` to `SERIALIZING` in a fair order between partitions; a worker settles with its fencing token `(id, attempt, lease_owner)`, in the transaction that releases the file's fence, quota slot and content claim. A sweeper in every API process returns an expired lease to the queue, charging it only to a solo run, and fails a job as `poison` at `max_attempts`. A job whose catalog commit happened (`files.indexed_by_job`) only ends `COMPLETED`: a failure after the commit is retried, uncharged, until the steps left are done. The one exception is a delete of its file: while the delete holds the file's fence, the job ends `CANCELLED` (`deleted`) instead of going back to the queue
 

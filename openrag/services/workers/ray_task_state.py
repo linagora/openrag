@@ -57,15 +57,19 @@ class RayTaskState(TaskStatePort):
             logger.bind(task_id=task.task_id, file_id=task.file_id, partition=task.partition).warning(
                 "Task receipt was missing after the catalog commit; durable history was repaired"
             )
+            await self._drop_kept_callback(task)
             return "completed"
         # Compared with ==: an unhashable answer is "rejected", not a TypeError.
-        if outcome == "completed" or outcome == "cancelled":
+        if outcome == "completed":
+            await self._drop_kept_callback(task)
+            return outcome
+        if outcome == "cancelled":
             return outcome
         return "rejected"
 
     async def fail(self, task: TaskRef, failure: Failure, traceback_text: str, error_reason: str) -> bool:
         try:
-            return bool(
+            due = bool(
                 await retry_idempotent_ray_actor_method(
                     lambda: submit_task_failure(self._tsm, task.task_id, traceback_text, error_reason),
                     task_description=f"set_failed_if_not_cancelled({task.task_id})",
@@ -74,7 +78,26 @@ class RayTaskState(TaskStatePort):
         except Exception:
             # The actor still unreachable: the Ray path has no other settler,
             # so the client is told now.
-            return True
+            due = True
+        if due:
+            await self._drop_kept_callback(task)
+        return due
+
+    async def _drop_kept_callback(self, task: TaskRef) -> None:
+        """The worker sends its callback next: drop the one the dispatch kept (#1535).
+
+        Else a restart before the settle's write would fail the task and send
+        a second. Best effort: a failure here costs at most that duplicate.
+        A worker that dies between this and its send sends nothing, as before.
+        """
+        if self._job_repo is None:
+            return
+        try:
+            await self._job_repo.drop_ray_callback(task.task_id)
+        except Exception as exc:
+            logger.warning(
+                "Failed to drop the kept indexing callback", task_id=task.task_id, error_type=type(exc).__name__
+            )
 
     async def _record(self, task: TaskRef, status: DocumentStatus, **fields: Any) -> None:
         """Best effort, like every other job write: history must never fail indexing."""

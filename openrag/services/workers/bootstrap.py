@@ -192,13 +192,16 @@ def _supports_task_completion_recovery(actor) -> bool:
     # ``reconcile_jobs`` came with durable history: a tracker that predates it
     # would never write a settled row or recover one a restart orphaned. One
     # without ``supports_file_slot_release`` would never give back the quota
-    # slot of a dispatched upload that ends without a file (#664).
+    # slot of a dispatched upload that ends without a file (#664). One without
+    # ``supports_ray_failure_callbacks`` would fail a restart's orphans and
+    # never send the callbacks they owe (#1535).
     required = (
         "supports_cancellation_recovery",
         "supports_degraded_stage_history",
         "supports_error_reason_history",
         "supports_interrupted_stage_history",
         "supports_file_slot_release",
+        "supports_ray_failure_callbacks",
         "reconcile_jobs",
     )
     if isinstance(method_names, (frozenset, list, set, tuple)) and not set(required) <= set(method_names):
@@ -214,6 +217,7 @@ def _supports_task_completion_recovery(actor) -> bool:
             "supports_error_reason_history",
             "supports_interrupted_stage_history",
             "supports_file_slot_release",
+            "supports_ray_failure_callbacks",
         ):
             method = getattr(actor, capability, None)
             remote = getattr(method, "remote", None)

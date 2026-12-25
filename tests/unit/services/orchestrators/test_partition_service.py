@@ -393,6 +393,7 @@ def _svc(
     config=None,
     trepo=None,
     cleaner=None,
+    job_repo=None,
 ) -> PartitionService:
     """Build a service over fake repos with an optional topic-tag repo."""
     return PartitionService(
@@ -407,6 +408,7 @@ def _svc(
         config=config,
         topic_tag_repo=trepo,
         originals_cleaner=cleaner,
+        job_repo=job_repo,
     )
 
 
@@ -779,6 +781,146 @@ async def test_delete_partition_cancels_active_indexing_tasks_before_cleanup():
     cancel.assert_called_once_with(ref, recursive=True)
     tsm.set_cancelled_if_active.remote.assert_any_call("task-1")
     tsm.finish_cancellation.remote.assert_awaited_once_with("task-1")
+
+
+class _CallbackJobs:
+    """Records each pool-side drop of a partition's kept callbacks, in the order of the delete's steps."""
+
+    def __init__(self, events: list, *, raises: bool = False) -> None:
+        self.events = events
+        self.calls: list[tuple] = []
+        self._raises = raises
+
+    async def drop_ray_callbacks_for(self, partition, file_id=None):
+        self.calls.append((partition, file_id))
+        self.events.append(("drop", partition))
+        if self._raises:
+            raise RuntimeError("postgres is down")
+        return 1
+
+
+class _DroppingGuardedOperation(_GuardedPartitionOperation):
+    """A guard that drops the callbacks on the lock's own connection, as the Postgres one does."""
+
+    def __init__(self, repo: GuardedPartitionRepo, name: str, *, raises: bool = False) -> None:
+        super().__init__(repo, name)
+        self._raises = raises
+
+    async def drop_ray_callbacks(self, name: str) -> int:
+        assert name == self._name
+        self._repo.events.append(("guard_drop", name))
+        if self._raises:
+            raise RuntimeError("postgres is down")
+        return 1
+
+
+class _DroppingGuardedRepo(GuardedPartitionRepo):
+    def __init__(self, existing: set[str] | None = None, *, events: list, raises: bool = False):
+        super().__init__(existing, events=events)
+        self._raises = raises
+
+    @asynccontextmanager
+    async def partition_operation_lock(self, name: str):
+        self.events.append(("lock_enter", name))
+        try:
+            yield _DroppingGuardedOperation(self, name, raises=self._raises)
+        finally:
+            self.events.append(("lock_exit", name))
+
+
+def _recording_cancel(monkeypatch, events: list) -> None:
+    import services.orchestrators.partition_service as module
+
+    async def cancel(_tsm, *, partition, timeout):
+        events.append(("cancel", partition))
+        return 0
+
+    monkeypatch.setattr(module, "cancel_active_indexing_tasks", cancel)
+
+
+@pytest.mark.asyncio
+async def test_delete_partition_drops_its_kept_callbacks_around_the_cancel_inside_the_lock(monkeypatch):
+    """A partition's delete sends no callback for its tasks (#1535), whatever the cancel did to them."""
+    events: list[tuple[str, str]] = []
+    _recording_cancel(monkeypatch, events)
+    jobs = _CallbackJobs(events)
+    prepo = LockingPartitionRepo(existing={"p1"}, events=events)
+
+    await _svc(prepo=prepo, tsm=object(), job_repo=jobs).delete_partition("p1")
+
+    assert events == [
+        ("lock_enter", "p1"),
+        ("drop", "p1"),
+        ("cancel", "p1"),
+        ("drop", "p1"),
+        ("repo_delete", "p1"),
+        ("lock_exit", "p1"),
+    ]
+    assert jobs.calls == [("p1", None), ("p1", None)]
+
+
+@pytest.mark.asyncio
+async def test_delete_partition_drops_its_callbacks_on_the_lock_connection(monkeypatch):
+    """Not from the pool: with the lock's connection held, another could wait for ever."""
+    events: list[tuple[str, str]] = []
+    _recording_cancel(monkeypatch, events)
+    jobs = _CallbackJobs(events)
+    prepo = _DroppingGuardedRepo(existing={"p1"}, events=events)
+
+    await _svc(prepo=prepo, tsm=object(), job_repo=jobs).delete_partition("p1")
+
+    assert events == [
+        ("lock_enter", "p1"),
+        ("guard_exists", "p1"),
+        ("guard_drop", "p1"),
+        ("cancel", "p1"),
+        ("guard_drop", "p1"),
+        ("guard_delete", "p1"),
+        ("lock_exit", "p1"),
+    ]
+    assert jobs.calls == []
+
+
+@pytest.mark.asyncio
+async def test_delete_partition_with_an_operation_that_cannot_drop_drops_none_from_the_pool(monkeypatch):
+    events: list[tuple[str, str]] = []
+    _recording_cancel(monkeypatch, events)
+    jobs = _CallbackJobs(events)
+    prepo = GuardedPartitionRepo(existing={"p1"}, events=events)
+
+    await _svc(prepo=prepo, tsm=object(), job_repo=jobs).delete_partition("p1")
+
+    assert jobs.calls == []
+    assert prepo.deleted == ["p1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guarded", [False, True])
+async def test_delete_partition_still_deletes_when_dropping_its_callbacks_fails(monkeypatch, guarded):
+    """Best effort, like every job-history write: the delete must not fail on it."""
+    events: list[tuple[str, str]] = []
+    _recording_cancel(monkeypatch, events)
+    if guarded:
+        prepo = _DroppingGuardedRepo(existing={"p1"}, events=events, raises=True)
+    else:
+        prepo = LockingPartitionRepo(existing={"p1"}, events=events)
+
+    await _svc(prepo=prepo, tsm=object(), job_repo=_CallbackJobs(events, raises=True)).delete_partition("p1")
+
+    assert prepo.deleted == ["p1"]
+    assert sum(name in {"drop", "guard_drop"} for name, _ in events) == 2
+
+
+@pytest.mark.asyncio
+async def test_delete_partition_without_ray_drops_no_callbacks():
+    """The queue backend has no task-state actor, and its cancel sends nothing already."""
+    jobs = _CallbackJobs([])
+    prepo = FakePartitionRepo(existing={"p1"})
+
+    await _svc(prepo=prepo, job_repo=jobs).delete_partition("p1")
+
+    assert jobs.calls == []
+    assert prepo.deleted == ["p1"]
 
 
 @pytest.mark.asyncio

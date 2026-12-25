@@ -6,6 +6,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from core.config.indexing_backend import indexing_secrets_keys
 from core.indexing.file_fences import delete_in_progress, indexing_in_progress
 from core.models.catalog import (
     CONTENT_CLAIM_TOKEN_METADATA_KEY,
@@ -19,9 +20,10 @@ from core.models.catalog import (
     reconcile_task_state,
 )
 from core.observability.ray_metrics import record_document_terminal
-from core.utils.consts import metadata_kept_on_replace
+from core.utils.consts import UPLOAD_METADATA_SERVER_KEYS, metadata_kept_on_replace
 from core.utils.error_summary import extract_task_error_reason, failure_reason_from_exception
 from core.utils.exceptions import (
+    ConfigError,
     ConflictError,
     ServiceUnavailableError,
     mark_indexing_worker_may_be_running,
@@ -55,6 +57,17 @@ logger = get_logger()
 DEFAULT_TIMEOUT = 60.0
 _FILE_DELETE_FENCE_RENEW_INTERVAL_SECONDS = 30.0
 _REQUIRE_EXISTING_PARTITION_KWARG = "require_existing_partition"
+# Once per process: every upload with a token would otherwise repeat it.
+_warned_callback_token_without_key = False
+
+
+def _indexing_secrets_key_set() -> bool:
+    """Whether ``INDEXING_SECRETS_KEY`` holds valid keys, to encrypt a kept callback token with."""
+    try:
+        indexing_secrets_keys()
+    except ConfigError:
+        return False
+    return True
 
 
 class WorkerDispatcher(FileOperations):
@@ -486,6 +499,10 @@ class WorkerDispatcher(FileOperations):
                 filename=task_details["metadata"].get("filename"),
                 user_id=task_details["user_id"],
             )
+            if callback_url:
+                await self._record_callback(
+                    task_id, callback_url=callback_url, callback_token=callback_token, metadata=metadata
+                )
             # A replace keeps what the caller gave the previous version. Read
             # only once the task is admitted, so no delete fits between the read
             # and the write: one that ended before leaves no row, or the
@@ -739,6 +756,11 @@ class WorkerDispatcher(FileOperations):
                     raise
 
     async def _delete_file_with_fence(self, *, file_id: str, partition: str) -> None:
+        # A file's delete sends no callback for its tasks (#1535), best
+        # effort. Before the cancel too: it can
+        # itself fail a stale ref-less task, whose settle would owe the kept
+        # callback, and a sweeper could claim it before a drop after the cancel.
+        await self._drop_ray_callbacks(partition=partition, file_id=file_id)
         cancelled = await cancel_active_indexing_tasks(
             self._tsm,
             partition=partition,
@@ -747,8 +769,31 @@ class WorkerDispatcher(FileOperations):
         )
         if cancelled:
             logger.info("Cancelled active indexing tasks before deleting file", file_id=file_id, partition=partition)
+        # Again for one a dispatch admitted before the fence kept since: the
+        # fence refuses any later one.
+        await self._drop_ray_callbacks(partition=partition, file_id=file_id)
 
         await self._delete_storage(file_id=file_id, partition=partition)
+
+    async def _drop_ray_callbacks(self, *, partition: str, file_id: str) -> None:
+        """Drop the file's kept callbacks. Best-effort like ``_record_job``: history must never fail a delete."""
+        if self._job_repo is None:
+            return
+        # On a pool connection of its own: neither fence holds one across the
+        # delete (the Postgres fence is a leased row, the other the actor's).
+        try:
+            dropped = await self._job_repo.drop_ray_callbacks_for(partition, file_id)
+        except Exception as exc:
+            logger.warning(
+                "Failed to drop a deleted file's kept indexing callbacks",
+                file_id=file_id,
+                partition=partition,
+                error_type=type(exc).__name__,
+            )
+            return
+        logger.debug(
+            "Dropped a deleted file's kept indexing callbacks", file_id=file_id, partition=partition, count=dropped
+        )
 
     async def _record_job(
         self,
@@ -784,6 +829,41 @@ class WorkerDispatcher(FileOperations):
             )
         except Exception as exc:
             logger.warning("Failed to record indexing job", task_id=task_id, error=str(exc))
+
+    async def _record_callback(
+        self, task_id: str, *, callback_url: str, callback_token: str | None, metadata: dict
+    ) -> None:
+        """Keep the task's callback on its row, for a failure no worker is left to report (#1535).
+
+        Otherwise it lives only in the task's arguments, and a restart takes it
+        with the worker. Best-effort like ``_record_job``: without it, the task
+        indexes as before and only its restart's callback is lost.
+        """
+        if self._job_repo is None:
+            return
+        global _warned_callback_token_without_key
+        if callback_token is not None and not _indexing_secrets_key_set():
+            # The token is stored only encrypted: without a key, the URL alone.
+            if not _warned_callback_token_without_key:
+                _warned_callback_token_without_key = True
+                logger.warning(
+                    "INDEXING_SECRETS_KEY is not set or is invalid: the callback of an indexing task a restart "
+                    "interrupts is sent without its bearer token. Set it on the API and wherever the "
+                    "completion tracker runs."
+                )
+            callback_token = None
+        try:
+            await self._job_repo.record_ray_callback(
+                task_id,
+                callback_url=callback_url,
+                callback_token=callback_token,
+                # What the worker's callback echoes, without the server's keys it
+                # would strip anyway: the on-disk path need not sit in the row.
+                metadata={key: value for key, value in metadata.items() if key not in UPLOAD_METADATA_SERVER_KEYS},
+            )
+        except Exception as exc:
+            # Neither the URL nor the token: either may carry a credential.
+            logger.warning("Failed to record indexing callback", task_id=task_id, error_type=type(exc).__name__)
 
     async def _durable_job(self, task_id: str) -> IndexationJob | None:
         """Read the durable row, or ``None`` if it cannot be read.

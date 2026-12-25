@@ -16,7 +16,13 @@ from core.models.catalog import (
 )
 from core.utils.error_summary import extract_task_error_reason
 from services.workers.ray_utils import call_ray_actor_method_with_timeout
-from services.workers.task_state import STALE_TASK_STATE_MANAGER_HINT, TASK_JOB_OUTCOME_PENDING_METADATA_KEY
+from services.workers.task_state import (
+    ABANDONED_QUEUED_TASK_ERROR,
+    STALE_REFLESS_DELETED_TASK_REASON,
+    STALE_REFLESS_TASK_ERROR,
+    STALE_TASK_STATE_MANAGER_HINT,
+    TASK_JOB_OUTCOME_PENDING_METADATA_KEY,
+)
 
 _TERMINAL_STATES = frozenset(state.value for state in TERMINAL_TASK_STATES)
 _REFLESS_RECOVERY_POLL_SECONDS = 5.0
@@ -32,6 +38,9 @@ _SETTLED_STATE_POLL_INTERVAL_SECONDS = 0.05
 _ORPHANED_WORKER_POLL_SECONDS = 5.0
 _ORPHANED_WORKER_WARN_AFTER_SECONDS = 300.0
 _ORPHANED_WORKER_WARN_EVERY_SECONDS = 1800.0
+# Failures the task-state actor decides itself, with no worker to report them
+# or send a callback: the settle owes the one the dispatch kept (#1535).
+_UNREPORTED_FAILURE_ERRORS = frozenset({STALE_REFLESS_TASK_ERROR, ABANDONED_QUEUED_TASK_ERROR})
 
 
 class TaskCompletionTracker:
@@ -51,6 +60,7 @@ class TaskCompletionTracker:
         self._pending_settlements: OrderedDict[str, tuple[IndexationJob, bool]] = OrderedDict()
         self._settlement_retry: asyncio.Future | None = None
         self._reconcile_loop: asyncio.Future | None = None
+        self._failure_callbacks: asyncio.Future | None = None
 
     def supports_cancellation_recovery(self) -> bool:
         """Identify trackers that preserve unsettled cancellation fences."""
@@ -66,6 +76,10 @@ class TaskCompletionTracker:
 
     def supports_interrupted_stage_history(self) -> bool:
         """Identify trackers that mark open stages after confirmed settlement."""
+        return True
+
+    def supports_ray_failure_callbacks(self) -> bool:
+        """Identify trackers that send the callbacks of the tasks they fail as orphans (#1535)."""
         return True
 
     def supports_file_slot_release(self) -> bool:
@@ -602,9 +616,17 @@ class TaskCompletionTracker:
         return False
 
     async def _write_job(self, job: IndexationJob, *, stage_settlement_confirmed: bool = True) -> bool:
+        # Read off the job, not passed in, so a held settlement retried later
+        # still owes its callback. Not for a stale task a delete failed: like
+        # a cancel, a delete sends nothing.
+        owes_failure_callback = (
+            job.status is DocumentStatus.FAILED
+            and job.error in _UNREPORTED_FAILURE_ERRORS
+            and job.error_reason != STALE_REFLESS_DELETED_TASK_REASON
+        )
         try:
             repo = await self._job_repo()
-            await repo.upsert_job(job)
+            await repo.upsert_job(job, owes_failure_callback=owes_failure_callback)
             if stage_settlement_confirmed and job.status.value in {"FAILED", "CANCELLED"}:
                 await repo.mark_stage_progress_interrupted(job.id)
         except Exception as exc:
@@ -700,11 +722,29 @@ class TaskCompletionTracker:
                 # not reached the actor yet, so leave the recent ones alone.
                 before=now - timedelta(seconds=_ORPHAN_GRACE_SECONDS),
             )
+            # Every pass, not only one that failed a task: a pass that died
+            # between failing tasks and sending their callbacks leaves them due.
+            self._schedule_failure_callbacks(repo)
             purged = await repo.purge_terminal_jobs(older_than=now - timedelta(days=_JOB_RETENTION_DAYS))
             if orphaned or purged:
                 self._logger.info("Reconciled indexing job history", orphaned=orphaned, purged=purged)
         except Exception as exc:
             self._logger.warning("Failed to reconcile indexing job history", error=str(exc))
+
+    def _schedule_failure_callbacks(self, repo: Any) -> None:
+        """Send what the orphans' failures owe their clients (#1535), outside the pass.
+
+        In the background: a slow callback target must not hold up recovery,
+        which awaits this pass before it watches the live tasks again. One
+        sender at a time; a pass that finds it still running leaves the rest to
+        it or to the next pass.
+        """
+        if self._failure_callbacks is not None and not self._failure_callbacks.done():
+            return
+        from services.workers.indexing_callback import send_indexing_callback
+        from services.workers.ray_failure_callbacks import send_ray_failure_callbacks
+
+        self._failure_callbacks = asyncio.ensure_future(send_ray_failure_callbacks(repo, send_indexing_callback))
 
     def _task_state_manager(self) -> Any:
         return ray.get_actor("TaskStateManager", namespace=self._namespace)

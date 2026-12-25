@@ -70,3 +70,31 @@ def test_cancel_refs_does_not_overwrite_a_task_that_settled_before_cancellation(
     assert cancelled_refs == ["ref-1"]
     assert manager.set_cancelled_if_active.calls == [("task-1",)]
     assert manager.set_state.calls == []
+
+
+def test_a_delete_fails_its_stale_ref_less_tasks_with_its_own_reason(monkeypatch) -> None:
+    """The error stays the one fencing keys on; the reason tells the tracker no callback is owed (#1535)."""
+    from services.workers.task_state import STALE_REFLESS_DELETED_TASK_REASON, STALE_REFLESS_TASK_ERROR
+
+    manager = _TaskStateManager()
+    manager.set_failed_if_not_cancelled = _RemoteMethod(True)
+    manager.set_failed_with_reason_if_not_cancelled = _RemoteMethod(True)
+    manager._ray_actor_method_names = frozenset(
+        {"set_failed_if_not_cancelled", "set_failed_with_reason_if_not_cancelled"}
+    )
+
+    async def call_actor_method_with_timeout(*, submit, **kwargs: Any) -> Any:
+        return await submit()
+
+    monkeypatch.setattr(task_cancellation, "call_ray_actor_method_with_timeout", call_actor_method_with_timeout)
+
+    asyncio.run(
+        task_cancellation._mark_ref_less_tasks_failed(
+            manager, ["task-1"], deadline=monotonic() + 1.0, partition="tenant-a", file_id="file-1"
+        )
+    )
+
+    assert manager.set_failed_with_reason_if_not_cancelled.calls == [
+        ("task-1", STALE_REFLESS_TASK_ERROR, STALE_REFLESS_DELETED_TASK_REASON)
+    ]
+    assert manager.set_failed_if_not_cancelled.calls == []

@@ -28,6 +28,7 @@ from core.models.catalog import DocumentStatus
 from core.observability.ray_metrics import initialize_ingest_counters, record_document_terminal
 from core.ports.job_repo import JobRepository, QueueSweepResult
 from core.utils.logging import get_logger
+from services.workers.ray_failure_callbacks import send_ray_failure_callbacks
 from services.workers.stages.store import remove_job_vectors
 
 logger = get_logger()
@@ -99,6 +100,9 @@ class QueueSweeper:
         # Set only with ``INDEXING_BACKEND=queue``: no Ray tracker runs then, so
         # a Ray task a switch left unfinished has no one to settle it.
         self._abandoned_ray_grace = abandoned_ray_grace_seconds
+        self._ray_callbacks: asyncio.Task[int] | None = None
+        # Set by drain: the Ray callbacks in flight finish, no new batch starts.
+        self._draining = False
 
     async def run_once(self) -> QueueSweepResult:
         """One round. Its callbacks are scheduled, not awaited."""
@@ -148,6 +152,15 @@ class QueueSweeper:
             record_document_terminal(DocumentStatus.FAILED.value)
         if abandoned:
             logger.warning("Failed Ray tasks left unfinished by a switch to the queue", failed=abandoned)
+        # Every round on the queue whose fail statement ran, not only one that
+        # failed a task: a process that died between failing tasks and sending
+        # their callbacks leaves them due.
+        # Scheduled, not awaited, like the poison callbacks; one sender at a time.
+        if not self._draining and (self._ray_callbacks is None or self._ray_callbacks.done()):
+            self._ray_callbacks = asyncio.create_task(
+                send_ray_failure_callbacks(self._repository, self._sender, stopping=lambda: self._draining),
+                name="ray-failure-callbacks",
+            )
 
     async def remove_pending_vectors(self) -> int:
         """Remove the chunks of ended jobs the settle recorded; returns how many jobs are done.
@@ -189,7 +202,15 @@ class QueueSweeper:
             await asyncio.sleep(self._interval_seconds)
 
     async def drain(self) -> None:
-        """Wait for the callbacks and the chunk removal still in flight."""
-        pending = [*self._sends, *([self._removal] if self._removal is not None else [])]
+        """Wait for the callbacks and the chunk removal still in flight.
+
+        The Ray tasks' callbacks finish the batch they claimed, and claim no
+        other: the rest stays due for the next process.
+        """
+        self._draining = True
+        pending = [
+            *self._sends,
+            *(task for task in (self._removal, self._ray_callbacks) if task is not None),
+        ]
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)

@@ -1050,6 +1050,8 @@ class IndexerWorkerActor(IndexingRuntime):
             was_failed = True
         if was_failed:
             log_task_failure(log, exc, error_reason)
+            if callback_url:
+                await self._drop_kept_callback(task_id, log)
             await send_indexing_callback(
                 callback_url,
                 partition,
@@ -1059,6 +1061,19 @@ class IndexerWorkerActor(IndexingRuntime):
                 callback_token=callback_token,
                 failure=classify_failure(exc),
             )
+
+    async def _drop_kept_callback(self, task_id: str, log: Any) -> None:
+        """This actor sends the error callback next: drop the one the dispatch kept (#1535).
+
+        Same rule as ``RayTaskState``: else a restart before the settle's write
+        would fail the task again and send a second. Best effort: a failure
+        here, the catalog's own init included, costs at most that duplicate.
+        """
+        try:
+            await self._ensure_catalog()
+            await self._catalog_store.job_repo.drop_ray_callback(task_id)
+        except Exception as exc:
+            log.warning("Failed to drop the kept indexing callback", error_type=type(exc).__name__)
 
     async def _await_worker_ref_registration(self, task_id: str) -> None:
         """Do not start indexing until cancellation can target this worker."""

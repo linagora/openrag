@@ -16,6 +16,7 @@ from services.workers.ray_utils import (
 from services.workers.task_state import (
     CANCELLABLE_INDEXING_STATES,
     PENDING_TASK_DETAILS,
+    STALE_REFLESS_DELETED_TASK_REASON,
     STALE_REFLESS_TASK_ERROR,
     STALE_TASK_STATE_MANAGER_HINT,
     SUBMITTED_TASK_WITHOUT_REF,
@@ -406,7 +407,9 @@ async def _mark_ref_less_tasks_failed(
                     task_state_manager,
                     task_id,
                     STALE_REFLESS_TASK_ERROR,
-                    STALE_REFLESS_TASK_ERROR,
+                    # Fencing keys on the error above; this reason tells the
+                    # tracker that a delete, like a cancel, owes no callback.
+                    STALE_REFLESS_DELETED_TASK_REASON,
                 ),
                 timeout=_remaining_timeout(deadline, partition=partition, file_id=file_id),
                 task_description=f"set_failed_if_not_cancelled({task_id})",

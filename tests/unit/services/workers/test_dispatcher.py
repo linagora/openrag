@@ -3468,6 +3468,214 @@ async def test_dispatch_records_the_job_before_the_worker_runs() -> None:
     assert job.filename == "report.txt"
 
 
+class _CallbackJobRepoSpy(_JobRepoSpy):
+    """Records the job writes and the kept callbacks, in the order they happen."""
+
+    def __init__(self, job=None, *, record_error: Exception | None = None):
+        super().__init__(job)
+        self.writes: list[str] = []
+        self.callbacks: list[dict[str, Any]] = []
+        self._record_error = record_error
+
+    async def upsert_job(self, job):
+        self.writes.append(f"upsert:{job.status.value}")
+        return await super().upsert_job(job)
+
+    async def record_ray_callback(self, job_id, *, callback_url, callback_token, metadata):
+        self.writes.append("callback")
+        if self._record_error is not None:
+            raise self._record_error
+        self.callbacks.append(
+            {"job_id": job_id, "callback_url": callback_url, "callback_token": callback_token, "metadata": metadata}
+        )
+        return True
+
+
+def _message_with_extras(messages: list[str]):
+    """A loguru sink keeping each line's text and its bound fields, where a leaked secret would be."""
+    return lambda message: messages.append(f"{message.record['message']} {message.record['extra']}")
+
+
+async def _dispatch_with_callback(dispatcher, **kwargs) -> str:
+    return await dispatcher.dispatch_indexing(
+        path="/data/report.txt",
+        metadata={"file_id": "file-1", "filename": "report.txt", "source": "/data/report.txt", "doc_rev": "7"},
+        partition="tenant-a",
+        user={"id": 42},
+        workspace_ids=None,
+        replace=False,
+        **kwargs,
+    )
+
+
+@pytest.fixture
+def callback_key(monkeypatch):
+    from cryptography.fernet import Fernet
+
+    monkeypatch.setenv("INDEXING_SECRETS_KEY", Fernet.generate_key().decode())
+
+
+@pytest.fixture
+def no_callback_key(monkeypatch):
+    import services.workers.dispatcher as module
+
+    monkeypatch.delenv("INDEXING_SECRETS_KEY", raising=False)
+    monkeypatch.setattr(module, "_warned_callback_token_without_key", False)
+
+
+@pytest.mark.asyncio
+async def test_dispatch_keeps_the_callback_on_the_row_for_a_restart_to_report(callback_key) -> None:
+    """#1535: a restart takes the task's arguments with its worker; the row keeps the callback."""
+    repo = _CallbackJobRepoSpy()
+    tsm = _task_state_manager()
+    tsm.set_queued_details_v2 = _remote_mock(_queue_admitted())
+    dispatcher = _dispatcher_with_job_repo(tsm, repo)
+
+    task_id = await _dispatch_with_callback(
+        dispatcher, callback_url="https://client.example/cb", callback_token="client-secret"
+    )
+
+    # On the row the QUEUED write created, before the worker can settle it.
+    assert repo.writes[:2] == ["upsert:QUEUED", "callback"]
+    assert repo.callbacks == [
+        {
+            "job_id": task_id,
+            "callback_url": "https://client.example/cb",
+            # The repository encrypts it, as it does a queued upload's.
+            "callback_token": "client-secret",
+            # What the worker's callback echoes: the server's keys never leave.
+            "metadata": {"doc_rev": "7"},
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_the_callback_is_kept_before_the_task_is_submitted(callback_key) -> None:
+    """A worker that settles the task before the write would leave it kept on a settled row, owed by no one."""
+    repo = _CallbackJobRepoSpy()
+    tsm = _task_state_manager()
+    tsm.set_queued_details_v2 = _remote_mock(_queue_admitted())
+    dispatcher = _dispatcher_with_job_repo(tsm, repo)
+
+    def submitted(**_kwargs):
+        repo.writes.append("submit")
+        return [object()]
+
+    dispatcher._pool.submit.remote.side_effect = submitted
+
+    await _dispatch_with_callback(dispatcher, callback_url="https://client.example/cb", callback_token="client-secret")
+
+    assert repo.writes.index("callback") < repo.writes.index("submit")
+
+
+@pytest.mark.asyncio
+async def test_without_a_secrets_key_only_the_callback_url_is_kept(no_callback_key) -> None:
+    from loguru import logger
+
+    repo = _CallbackJobRepoSpy()
+    tsm = _task_state_manager()
+    tsm.set_queued_details_v2 = _remote_mock(_queue_admitted())
+    dispatcher = _dispatcher_with_job_repo(tsm, repo)
+    messages: list[str] = []
+    sink = logger.add(_message_with_extras(messages), level="WARNING")
+    try:
+        await _dispatch_with_callback(
+            dispatcher, callback_url="https://client.example/cb?sig=abc", callback_token="client-secret"
+        )
+        await _dispatch_with_callback(
+            dispatcher,
+            callback_url="https://client.example/cb?sig=abc",
+            callback_token="client-secret",
+            task_id="task-2",
+        )
+    finally:
+        logger.remove(sink)
+
+    assert [(c["callback_url"], c["callback_token"]) for c in repo.callbacks] == [
+        ("https://client.example/cb?sig=abc", None),
+        ("https://client.example/cb?sig=abc", None),
+    ]
+    warnings = [message for message in messages if "INDEXING_SECRETS_KEY" in message]
+    assert len(warnings) == 1  # once per process
+    assert "client-secret" not in warnings[0] and "client.example" not in warnings[0]
+
+
+@pytest.mark.asyncio
+async def test_a_replace_keeps_the_requests_metadata_not_the_merged_one(callback_key) -> None:
+    """What the worker's callback echoes on a replace (``callback_metadata``): the previous
+    version's kept keys go to the worker, not back to the client."""
+    repo = _CallbackJobRepoSpy()
+    tsm = _task_state_manager()
+    tsm.set_queued_details_v2 = _remote_mock(_queue_admitted())
+    dispatcher = _dispatcher_with_job_repo(tsm, repo)
+
+    await dispatcher.dispatch_indexing(
+        path="/data/report.txt",
+        metadata={"file_id": "file-1", "filename": "report.txt", "source": "/data/report.txt", "doc_rev": "8"},
+        partition="tenant-a",
+        user={"id": 42},
+        workspace_ids=None,
+        replace=True,
+        callback_url="https://client.example/cb",
+    )
+
+    submitted = dispatcher._pool.submit.remote.call_args.kwargs
+    assert submitted["metadata"]["title"] == "old"  # the worker gets the kept keys
+    [kept] = repo.callbacks
+    assert kept["metadata"] == {"doc_rev": "8"}
+    assert "title" not in submitted["callback_metadata"]  # as the worker's own callback
+
+
+@pytest.mark.asyncio
+async def test_without_a_callback_url_nothing_is_kept(callback_key) -> None:
+    repo = _CallbackJobRepoSpy()
+    tsm = _task_state_manager()
+    tsm.set_queued_details_v2 = _remote_mock(_queue_admitted())
+    dispatcher = _dispatcher_with_job_repo(tsm, repo)
+
+    await _dispatch_with_callback(dispatcher, callback_token="client-secret")
+
+    assert "callback" not in repo.writes
+    assert repo.callbacks == []
+
+
+@pytest.mark.asyncio
+async def test_a_failing_callback_write_does_not_fail_the_dispatch(callback_key) -> None:
+    from loguru import logger
+
+    repo = _CallbackJobRepoSpy(record_error=RuntimeError("https://client.example/cb client-secret"))
+    tsm = _task_state_manager()
+    tsm.set_queued_details_v2 = _remote_mock(_queue_admitted())
+    dispatcher = _dispatcher_with_job_repo(tsm, repo)
+    messages: list[str] = []
+    sink = logger.add(_message_with_extras(messages), level="WARNING")
+    try:
+        task_id = await _dispatch_with_callback(
+            dispatcher, callback_url="https://client.example/cb", callback_token="client-secret"
+        )
+    finally:
+        logger.remove(sink)
+
+    dispatcher._pool.submit.remote.assert_called_once()
+    assert dispatcher._pool.submit.remote.call_args.kwargs["callback_url"] == "https://client.example/cb"
+    assert task_id
+    # The error's text is left out: it may carry the URL or the token.
+    assert not any("client-secret" in message or "client.example" in message for message in messages)
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_callback_write_is_not_swallowed(callback_key) -> None:
+    repo = _CallbackJobRepoSpy(record_error=asyncio.CancelledError())
+    tsm = _task_state_manager()
+    tsm.set_queued_details_v2 = _remote_mock(_queue_admitted())
+    dispatcher = _dispatcher_with_job_repo(tsm, repo)
+
+    with pytest.raises(asyncio.CancelledError):
+        await _dispatch_with_callback(dispatcher, callback_url="https://client.example/cb")
+
+    dispatcher._pool.submit.remote.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_dispatch_failure_settles_the_durable_job() -> None:
     """Nothing else settles this row: the completion tracker never saw the task."""
@@ -4759,3 +4967,100 @@ async def test_a_replace_whose_file_is_deleted_once_admitted_never_reaches_the_c
     repo.remove_file_from_partition.assert_awaited_once_with(file_id="file-1", partition="tenant-a")
     pool.submit.remote.assert_not_awaited()
     assert await manager.get_state("task-1") == "FAILED"
+
+
+class _DroppingJobRepo(_JobRepoSpy):
+    """Records each drop of a file's kept callbacks, in the order of the delete's steps."""
+
+    def __init__(self, events: list[str], *, drop_error: Exception | None = None):
+        super().__init__()
+        self.events = events
+        self.drops: list[tuple[str, str | None]] = []
+        self._drop_error = drop_error
+
+    async def drop_ray_callbacks_for(self, partition, file_id=None):
+        self.drops.append((partition, file_id))
+        self.events.append("drop")
+        if self._drop_error is not None:
+            raise self._drop_error
+        return 1
+
+
+def _recording_delete(monkeypatch, events: list[str], jobs) -> Any:
+    """A dispatcher whose delete records its fences, its cancel, its drops and its row delete in *events*."""
+    import services.workers.dispatcher as module
+
+    async def cancel(_tsm, *, partition, file_id, timeout):
+        events.append("cancel")
+        return 0
+
+    def recording(name: str, result: Any = None) -> MagicMock:
+        return _remote_mock_with(lambda **_: events.append(name) or result)
+
+    monkeypatch.setattr(module, "cancel_active_indexing_tasks", cancel)
+    tsm = _task_state_manager()
+    tsm.begin_file_delete = recording("begin_file_delete")
+    tsm.end_file_delete = recording("end_file_delete")
+    dispatcher = _dispatcher_with_job_repo(tsm, jobs)
+    fences = dispatcher._file_fences
+    acquire, release = fences.acquire_for_delete, fences.release
+
+    async def acquire_for_delete(**kwargs):
+        events.append("acquire_fence")
+        return await acquire(**kwargs)
+
+    async def release_fence(**kwargs):
+        events.append("release_fence")
+        return await release(**kwargs)
+
+    fences.acquire_for_delete, fences.release = acquire_for_delete, release_fence
+    dispatcher._document_repo.remove_file_from_partition = AsyncMock(side_effect=lambda *a, **k: events.append("row"))
+    return dispatcher
+
+
+def _remote_mock_with(side_effect) -> MagicMock:
+    method = MagicMock()
+    method.remote = AsyncMock(side_effect=side_effect)
+    return method
+
+
+# Both fences are held from before the first drop to after the second.
+_FENCED_DELETE = [
+    "begin_file_delete",
+    "acquire_fence",
+    "drop",
+    "cancel",
+    "drop",
+    "row",
+    "release_fence",
+    "end_file_delete",
+]
+
+
+@pytest.mark.asyncio
+async def test_delete_file_drops_the_files_kept_callbacks_around_the_cancel(monkeypatch) -> None:
+    """A file's delete sends no callback for its tasks (#1535), whatever the cancel did to them: inside both fences."""
+    events: list[str] = []
+    jobs = _DroppingJobRepo(events)
+    dispatcher = _recording_delete(monkeypatch, events, jobs)
+
+    await dispatcher.delete_file("file-1", "tenant-a")
+
+    assert events == _FENCED_DELETE
+    assert jobs.drops == [("tenant-a", "file-1"), ("tenant-a", "file-1")]
+
+
+@pytest.mark.asyncio
+async def test_delete_file_still_deletes_when_dropping_its_callbacks_fails(monkeypatch) -> None:
+    """Best effort, like every job-history write: the delete must not fail on it."""
+    events: list[str] = []
+    dispatcher = _recording_delete(
+        monkeypatch, events, _DroppingJobRepo(events, drop_error=RuntimeError("postgres is down"))
+    )
+
+    with patch("services.workers.dispatcher.logger") as mock_logger:
+        await dispatcher.delete_file("file-1", "tenant-a")
+
+    assert events == _FENCED_DELETE
+    warnings = [c.args[0] for c in mock_logger.warning.call_args_list]
+    assert warnings.count("Failed to drop a deleted file's kept indexing callbacks") == 2

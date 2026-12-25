@@ -157,7 +157,12 @@ class QueueSweepResult:
 
 @dataclass(frozen=True)
 class QueueCallback:
-    """A settled queue job's callback, for whoever settled it to send once."""
+    """A settled job's callback, for whoever settled it to send once.
+
+    A queue job's, or a Ray task's that no worker reported failed: a restart,
+    a switch to the queue, or the task-state actor
+    (``claim_ray_failure_callbacks``).
+    """
 
     job_id: str
     callback_url: str
@@ -167,6 +172,19 @@ class QueueCallback:
     metadata: dict[str, Any]
     callback_token: str | None
     failure: Failure | None
+
+
+@dataclass(frozen=True)
+class RayCallbackClaim:
+    """What one ``claim_ray_failure_callbacks`` call took.
+
+    ``claimed`` counts every row the claim took, those it gave up on without
+    a send included: a caller that reads a short batch as "nothing left" must
+    count those, or a batch of skipped rows would stop it early.
+    """
+
+    claimed: int
+    callbacks: list[QueueCallback]
 
 
 class JobRepository(ABC):
@@ -382,6 +400,74 @@ class JobRepository(ABC):
         A task that died between its catalog commit and its report ends ``FAILED``
         too, with its file indexed: nothing records which Ray task wrote a file,
         and ``fail_orphaned_jobs`` ends it the same way on the Ray backend.
+        One with a kept callback then owes it (``claim_ray_failure_callbacks``).
+        """
+
+    @abstractmethod
+    async def record_ray_callback(
+        self,
+        job_id: str,
+        *,
+        callback_url: str,
+        callback_token: str | None,
+        metadata: dict[str, Any],
+    ) -> bool:
+        """Keep an unfinished Ray task's callback on its row; ``False`` when none was kept.
+
+        On Ray the callback otherwise lives only in the task's arguments, which
+        a restart loses with its worker: kept here, the task's failure can still
+        reach its client (#1535). ``callback_token`` is encrypted with
+        ``INDEXING_SECRETS_KEY``, as a queued upload's is; ``None`` keeps the URL
+        alone. ``metadata`` is what the callback echoes. Nothing is written to a
+        queue job, to a settled task, or to a row that doesn't exist. The write
+        that settles the task with its worker's report drops all of it
+        (``upsert_job``); a failure no worker reported marks it due instead
+        (``claim_ray_failure_callbacks``).
+        """
+
+    @abstractmethod
+    async def claim_ray_failure_callbacks(self, *, limit: int = 32) -> RayCallbackClaim:
+        """Take up to ``limit`` rows owing a Ray task's failure callback, or keeping a stale one.
+
+        Owed are those of tasks failed with no worker to tell the client:
+        ``fail_orphaned_jobs``, ``fail_abandoned_ray_jobs`` and an
+        ``upsert_job`` told so ended them with the callback ``record_ray_callback``
+        kept. A task its own worker failed sends its callback itself and is
+        never returned. The claim drops the URL and the token from the row in
+        the same statement, so each callback is returned once, to one caller,
+        whether or not its send then succeeds: at most once, as a queue job's.
+        A token that can no longer be decrypted (its key is gone, or none is
+        set in this process) comes back as ``None``.
+
+        Some claimed rows are dropped without a send, and counted only in
+        ``claimed``: one settled longer ago than the implementation's bound
+        (a callback that late would only mislead; this is also how a URL and
+        a token a settle left behind, such as an earlier release's, go), and
+        one whose file a newer upload took over (its own task tells the client).
+        """
+
+    @abstractmethod
+    async def drop_ray_callback(self, job_id: str) -> bool:
+        """Drop a Ray task's kept callback, and any failure's claim on it, before its worker sends its own.
+
+        Otherwise a restart between that send and the settle's write would
+        fail the task and send a second callback. Best effort for the caller:
+        a failure here costs at most that duplicate. ``False`` when the row
+        kept nothing.
+        """
+
+    @abstractmethod
+    async def drop_ray_callbacks_for(self, partition: str, file_id: str | None = None) -> int:
+        """Drop the kept callbacks, owed or not, of a deleted file's Ray tasks (``file_id=None``: a partition's).
+
+        A delete of the file (``DELETE`` of the file) or of its partition sends
+        no callback, best effort. It runs this before and after cancelling the
+        tasks, under the fence or the partition lock that refuses new ones:
+        whatever a task's settle then records
+        (``upsert_job(owes_failure_callback=True)``) finds no URL to owe,
+        whichever way the delete reached the task. Callbacks already owed and
+        not yet claimed go too. Queue jobs are left alone: their cancel already
+        sends nothing. Returns how many rows kept one.
         """
 
     @abstractmethod
@@ -429,8 +515,21 @@ class JobRepository(ABC):
         """Drop a settled job's encrypted callback token after its send."""
 
     @abstractmethod
-    async def upsert_job(self, job: IndexationJob) -> IndexationJob:
-        """Create the record, or advance it. Terminal states never regress."""
+    async def upsert_job(self, job: IndexationJob, *, owes_failure_callback: bool = False) -> IndexationJob:
+        """Create the record, or advance it. Terminal states never regress.
+
+        The write that settles a Ray task drops the callback ``record_ray_callback``
+        kept: the task's worker sends its own. So does a late ``COMPLETED`` or
+        ``CANCELLED`` report on a task already failed for want of a worker: the
+        error callback it owed, if not sent yet, is not.
+
+        ``owes_failure_callback`` is for a ``FAILED`` no worker reported (the
+        task-state actor decided it, and nothing sent a callback): the settle
+        then marks the kept callback due instead, with the ``error_code`` of
+        ``fail_orphaned_jobs``. Only for those: a worker that sends its own
+        may not have dropped the kept one first (an earlier release), and
+        would then be notified twice.
+        """
 
     @abstractmethod
     async def get_job(self, job_id: str, *, _connection: Any = None) -> IndexationJob | None: ...
@@ -581,7 +680,14 @@ class JobRepository(ABC):
 
     @abstractmethod
     async def fail_orphaned_jobs(self, *, active_ids: list[str], error: str, before: datetime) -> int:
-        """Fail unfinished Ray jobs no live actor task owns, e.g. after a restart."""
+        """Fail unfinished Ray jobs no live actor task owns, e.g. after a restart.
+
+        Each ends ``FAILED``: with ``interrupted`` when the restart found it
+        still ``QUEUED`` (no worker had started it, as far as the row knows),
+        else with ``unexpected``, as a dead worker's failure does: the file may
+        be what killed the worker. One with a kept callback then owes it
+        (``claim_ray_failure_callbacks``).
+        """
 
     @abstractmethod
     async def claim_superseded_uploads(self, *, limit: int, source_prefix: str) -> list[tuple[str, str, datetime]]:

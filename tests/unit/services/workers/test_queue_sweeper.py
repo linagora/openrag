@@ -6,7 +6,7 @@ import asyncio
 from datetime import UTC, datetime
 
 import pytest
-from core.ports.job_repo import QueueCallback, QueueSweepResult
+from core.ports.job_repo import QueueCallback, QueueSweepResult, RayCallbackClaim
 from core.utils.failure_kind import failure_for_code
 from services.workers.queue_sweeper import QueueSweeper, send_queue_callback
 
@@ -48,6 +48,9 @@ class _Repository:
     async def clear_queue_callback_token(self, job_id: str) -> bool:
         self.cleared.append(job_id)
         return True
+
+    async def claim_ray_failure_callbacks(self, *, limit: int = 32) -> RayCallbackClaim:
+        return RayCallbackClaim(claimed=0, callbacks=[])
 
 
 async def test_a_round_schedules_its_callbacks_without_waiting_for_them():
@@ -206,11 +209,100 @@ async def test_the_ray_tasks_it_fails_are_counted_as_failed_documents(monkeypatc
 
 
 async def test_a_ray_backend_sweeper_leaves_the_ray_tasks_to_the_ray_tracker():
-    repository = _Repository([])
+    class _Watched(_Repository):
+        claims = 0
 
-    await QueueSweeper(repository).run_once()
+        async def claim_ray_failure_callbacks(self, *, limit: int = 32) -> RayCallbackClaim:
+            self.claims += 1
+            return RayCallbackClaim(claimed=0, callbacks=[])
+
+    repository = _Watched([])
+
+    sweeper = QueueSweeper(repository)
+    await sweeper.run_once()
+    await sweeper.drain()
 
     assert repository.abandoned_calls == []
+    assert repository.claims == 0  # their callbacks too
+
+
+class _AbandonedWithCallbacks(_Repository):
+    """Two Ray tasks failed by the switch owe a callback; each is claimed once."""
+
+    def __init__(self, results: list[QueueSweepResult | Exception]) -> None:
+        super().__init__(results)
+        self.events: list[str] = []
+        self.due = [
+            QueueCallback(
+                job_id=job_id,
+                callback_url="https://client.example/cb",
+                partition="p",
+                file_id=f"file-{job_id}",
+                status="error",
+                metadata={"doc_rev": "1"},
+                callback_token="secret",
+                failure=failure_for_code("dependency_unavailable"),
+            )
+            for job_id in ("ray-1", "ray-2")
+        ]
+
+    async def fail_abandoned_ray_jobs(self, *, error: str, before, limit: int = 100) -> int:
+        self.events.append("fail")
+        return await super().fail_abandoned_ray_jobs(error=error, before=before, limit=limit)
+
+    async def claim_ray_failure_callbacks(self, *, limit: int = 32) -> RayCallbackClaim:
+        self.events.append("claim")
+        batch, self.due = self.due[:limit], self.due[limit:]
+        return RayCallbackClaim(claimed=len(batch), callbacks=batch)
+
+
+async def test_a_queue_backend_sweeper_sends_the_callbacks_the_ray_tasks_it_failed_owe():
+    """#1535: the switch left no worker to send them."""
+    sent: list[tuple] = []
+
+    async def sender(url, partition, file_id, status, **kwargs):
+        sent.append(
+            (file_id, status, kwargs["callback_token"], kwargs["failure"].error_code, kwargs["failure"].retryable)
+        )
+
+    repository = _AbandonedWithCallbacks([])
+    sweeper = QueueSweeper(repository, callback_sender=sender, abandoned_ray_grace_seconds=300)
+
+    await sweeper.run_once()
+    await sweeper._ray_callbacks
+
+    assert repository.events[:2] == ["fail", "claim"]
+    assert sorted(sent) == [
+        ("file-ray-1", "error", "secret", "dependency_unavailable", True),
+        ("file-ray-2", "error", "secret", "dependency_unavailable", True),
+    ]
+
+    await sweeper.run_once()
+    await sweeper._ray_callbacks
+    await sweeper.drain()
+    assert repository.events.count("claim") == 2  # the next round claimed again, and found nothing
+    assert len(sent) == 2  # claimed once each
+
+
+async def test_a_round_does_not_wait_for_the_ray_tasks_callbacks():
+    release = asyncio.Event()
+    sending = asyncio.Event()
+
+    async def slow_sender(url, partition, file_id, status, **kwargs):
+        sending.set()
+        await release.wait()
+
+    repository = _AbandonedWithCallbacks([])
+    sweeper = QueueSweeper(repository, callback_sender=slow_sender, abandoned_ray_grace_seconds=300)
+
+    await asyncio.wait_for(sweeper.run_once(), timeout=1)
+    await asyncio.wait_for(sending.wait(), timeout=1)
+    # The next round finds the first sender still running and leaves it be.
+    await asyncio.wait_for(sweeper.run_once(), timeout=1)
+    release.set()
+    await sweeper.drain()
+
+    assert repository.events.count("claim") == 1
 
 
 async def test_with_no_collection_yet_a_pending_removal_completes_without_a_delete():
@@ -275,3 +367,35 @@ async def test_the_loop_starts_the_ingest_counters_at_zero(monkeypatch):
         await task
 
     assert started == [True]
+
+
+async def test_drain_finishes_the_ray_callbacks_in_flight_and_claims_no_more():
+    """At shutdown: the claimed batch is sent, the rest stays due for the next process."""
+    release = asyncio.Event()
+    sending = asyncio.Event()
+    sent: list[str] = []
+
+    async def slow_sender(url, partition, file_id, status, **kwargs):
+        sending.set()
+        await release.wait()
+        sent.append(file_id)
+
+    repository = _AbandonedWithCallbacks([])
+    # Full batches: without the stop, the sender would claim the next one.
+    repository.due = repository.due * 50
+    sweeper = QueueSweeper(repository, callback_sender=slow_sender, abandoned_ray_grace_seconds=300)
+
+    await sweeper.run_once()
+    await asyncio.wait_for(sending.wait(), timeout=1)
+    drained = asyncio.create_task(sweeper.drain())
+    await asyncio.sleep(0)
+    release.set()
+    await asyncio.wait_for(drained, timeout=1)
+
+    assert repository.events.count("claim") == 1
+    assert len(sent) == 32
+    assert len(repository.due) == 100 - 32
+
+    await sweeper.run_once()  # a drained sweeper starts no new sender
+    await asyncio.sleep(0)
+    assert repository.events.count("claim") == 1
