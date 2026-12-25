@@ -3,7 +3,7 @@
 Backs the ``users`` table (and, when the post-refactoring ``api_keys``
 table lands, ``api_keys``). The legacy
 :class:`components.indexer.vectordb.utils.PartitionFileManager` exposed
-eleven user-shaped methods (``create_user``, ``get_user_by_id``,
+user-shaped methods (``create_user``, ``get_user_by_id``,
 ``get_user_by_token``, ``delete_user``, ``update_user``, ``list_users``,
 ``regenerate_user_token``, ``user_exists``, ``get_user_by_external_id``,
 ``_ensure_admin_user``) which map onto this class.
