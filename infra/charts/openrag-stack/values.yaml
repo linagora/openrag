@@ -78,6 +78,19 @@ networkPolicy:
     #   - ipBlock:
     #       cidr: 10.0.0.0/24
     from: []
+  # Ray Serve's HTTP proxy on the RayCluster head (port ray-serve), where the API
+  # Ingress sends the API's traffic under Ray Serve (ray.enabled, RAY_ADDRESS and
+  # ENABLE_RAY_SERVE=true). Opens that port on the head pod only, and only with
+  # openrag.ingress.enabled: without the Ingress nothing outside the namespace
+  # needs it. The head's Ray client (10001), GCS (6379) and dashboard (8265)
+  # ports stay namespace-only. Turn it off to keep the port namespace-only, or to
+  # open it with your own policy.
+  rayServe:
+    enabled: true
+    # Empty means any source, as externalPorts does for 8080: the proxy serves the
+    # API, which authenticates its requests. Narrow it to the Ingress controller
+    # with standard NetworkPolicyPeers, as for acmeHttp01 above.
+    from: []
 
 # === Monitoring artifacts ===
 # One set of dashboards, dashboards/ in this chart — the directory the Compose
@@ -477,7 +490,6 @@ ray:
     className: ""
     host: ""
     annotations: {}
-      # nginx.ingress.kubernetes.io/rewrite-target: /
       # nginx.ingress.kubernetes.io/proxy-body-size: "500m"
     tls: []
     path: /
@@ -1049,7 +1061,6 @@ openrag:
       className: ""
       host: ""
       annotations: {}
-        # nginx.ingress.kubernetes.io/rewrite-target: /
       tls: []
       path: /
       pathType: Prefix
@@ -1061,8 +1072,9 @@ openrag:
   # open /metrics is reachable wherever the API is. See
   # docs/documentation/prometheus_metrics.md.
   #
-  # Uvicorn topology only (ray.enabled=false, the default). With Ray Serve
-  # (ray.enabled=true + ENABLE_RAY_SERVE=true, as in values-linagora.yaml) the
+  # Uvicorn topology only (ray.enabled=false, the default, or ray.enabled=true
+  # with ENABLE_RAY_SERVE=false, as in values-linagora.yaml). With Ray Serve
+  # (ray.enabled=true, RAY_ADDRESS and ENABLE_RAY_SERVE=true) the
   # API listens on the RayCluster head Service, not on this Deployment's 8080,
   # and every Serve replica has its own registry: the annotations below are
   # then not rendered and enabling the ServiceMonitor fails the install.
@@ -1094,8 +1106,8 @@ openrag:
       memory: "16Gi"
       nvidia.com/gpu: 1
   # More than 1 needs a Ray cluster shared by the pods: ray.enabled: true with
-  # RAY_ADDRESS or ENABLE_RAY_SERVE=true, or an external cluster through
-  # RAY_ADDRESS (or ray.externalCluster). With the embedded Ray each pod has its
+  # RAY_ADDRESS, or an external cluster through RAY_ADDRESS (or
+  # ray.externalCluster) with ray.enabled: false. With the embedded Ray each pod has its
   # own task state, and the chart refuses to render (see upgrading.md).
   replicas: 1
   # Pod placement. The reranker has nodeSelector and runtimeClassName only, not
@@ -1111,9 +1123,10 @@ openrag:
   # Environment variables for the API container alone (Kubernetes EnvVar
   # objects). They take precedence over the shared env.config ConfigMap the
   # container also reads. RAY_METRICS_EXPORT_PORT is refused: the chart sets it.
-  # So are RAY_ADDRESS, ENABLE_RAY_SERVE and POSTGRES_RUN_MIGRATIONS, which the
-  # chart reads from env.config: set those there. POSTGRES_AUTO_CREATE_DB is
-  # refused too: set postgresProvisioning.autoCreateDatabase instead.
+  # So are RAY_ADDRESS, ENABLE_RAY_SERVE, RAY_SERVE_PORT and
+  # POSTGRES_RUN_MIGRATIONS, which the chart reads from env.config (or the
+  # env.secrets it renders): set those there. POSTGRES_AUTO_CREATE_DB is refused too: set
+  # postgresProvisioning.autoCreateDatabase instead.
   extraEnv: []
   # Size of the /dev/shm emptyDir volume. Ray's plasma object store and Python
   # multiprocessing both use /dev/shm for POSIX semaphores and shared memory.
@@ -1161,7 +1174,7 @@ openrag:
     fsGroup: 10001
   # Probe configuration. The chart keeps these HTTP probes for the direct API
   # and automatically converts them to exec probes against the Ray head when
-  # ENABLE_RAY_SERVE=true.
+  # ENABLE_RAY_SERVE=true (which needs ray.enabled=true and RAY_ADDRESS).
   probes:
     startup:
       httpGet:
@@ -1267,14 +1280,19 @@ env:
     UVICORN_FORWARDED_ALLOW_IPS: "127.0.0.1"
     # Optional white-label name for casual introductions; empty is neutral.
     ASSISTANT_NAME: ""
-    # Requires ray.enabled=true (a separate RayCluster with its own "serve" port
-    # 80 exposed on {{ fullname }}-raycluster-head-svc — see templates/openrag.yaml
-    # Ingress). With the default ray.enabled=false, the app is expected to run
-    # plain uvicorn on APP_PORT instead, which is what container/service/probes
-    # in templates/openrag.yaml are wired for. Flip both together (see
-    # values-linagora.yaml for the ray.enabled=true pairing).
+    # Requires ray.enabled=true and RAY_ADDRESS pointing at that RayCluster: the
+    # API then deploys Ray Serve on the cluster, whose "serve" port 80 is
+    # exposed on {{ fullname }}-raycluster-head-svc (see templates/openrag.yaml
+    # Ingress). Otherwise the app runs plain uvicorn on APP_PORT, which is what
+    # container/service/probes in templates/openrag.yaml are wired for, with
+    # the embedded Ray or, with ray.enabled=true and RAY_ADDRESS, attached to
+    # the RayCluster (as in values-linagora.yaml). Under Serve the API runs in
+    # the Ray pods, which don't restart on configuration changes and don't get
+    # openrag.extraEnv or its volumes.
     ENABLE_RAY_SERVE: "false"
     RAY_SERVE_NUM_REPLICAS: "4"
+    # Under Ray Serve it must stay 80: the head's ray-serve port, the Serve
+    # probes and the Ingress use it, and the chart refuses any other.
     RAY_SERVE_PORT: "80"
     GRAFANA_URL: ""
     # GET /metrics fails closed. "true" serves it to anyone reaching port 8080
@@ -1407,6 +1425,10 @@ env:
     TRANSCRIBER_BASE_URL: 'http://{{ .Release.Name }}-whisper-engine-service/v1'
 
     # Ray
+    # Required with ray.enabled=true, Ray Serve or not, and naming this
+    # release's head as below: without it the API starts its own Ray inside its
+    # pod, and with another cluster the RayCluster does no work. The chart
+    # refuses both.
     # RAY_ADDRESS: 'ray://{{ include "openrag-stack.fullname" . }}-raycluster-head-svc:10001'
     RAY_POOL_SIZE: "1"
     RAY_MAX_TASKS_PER_WORKER: "50"

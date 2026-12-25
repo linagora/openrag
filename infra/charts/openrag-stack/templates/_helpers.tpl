@@ -270,13 +270,53 @@ Service. Timing and threshold settings continue to come from openrag.probes.
 "true" when the API is served by Ray Serve replicas behind the RayCluster head
 Service (port ray-serve) rather than by uvicorn on the openrag Deployment's
 port 8080. Both switches are required: ray.enabled renders the RayCluster,
-ENABLE_RAY_SERVE makes the app hand itself to serve.run. Anything that must
+ENABLE_RAY_SERVE makes the app hand itself to serve.run. The RAY_ADDRESS that
+templates/openrag.yaml requires with ray.enabled is what puts Serve on that
+cluster rather than in a Ray started inside the openrag pod. Anything that must
 target "where the API actually listens" (Ingress backend, metrics discovery)
 branches on this.
 Usage: {{- if eq (include "openrag-stack.rayServeApi" .) "true" }}
 */}}
 {{- define "openrag-stack.rayServeApi" -}}
-{{- if and .Values.ray.enabled (eq (toString .Values.env.config.ENABLE_RAY_SERVE) "true") -}}true{{- else -}}false{{- end -}}
+{{- if and .Values.ray.enabled (eq (include "openrag-stack.rayServeEnabled" .) "true") -}}true{{- else -}}false{{- end -}}
+{{- end }}
+
+{{/*
+"true" when the container starts Ray Serve: ENABLE_RAY_SERVE as the pod sees it
+(see openrag-stack.envValue) is exactly "true", the only value on which
+infra/scripts/entrypoint.sh runs Serve instead of uvicorn. The app's config
+loader reads the same variable more loosely (true, 1 or yes in any case), so a
+value the two read differently fails the render: True or 1 would start uvicorn
+with the app configured for Serve. So does a value the loader rejects at
+startup. Blank is unset, off for both.
+*/}}
+{{- define "openrag-stack.rayServeEnabled" -}}
+{{- $value := include "openrag-stack.envValue" (dict "root" . "key" "ENABLE_RAY_SERVE") -}}
+{{- if and $value (ne $value "true") (not (has (lower $value) (list "false" "0" "no"))) -}}
+{{- fail (printf "ENABLE_RAY_SERVE is %q: set it to true or false. The container starts Ray Serve only on exactly \"true\", and the app reads other spellings differently or refuses them." $value) -}}
+{{- end -}}
+{{- if eq $value "true" -}}true{{- else -}}false{{- end -}}
+{{- end }}
+
+{{/*
+Refuses an env.config or env.secrets key set to null. Helm removes a null from
+the merged values only for a key the chart's own values.yaml defines; for any
+other key (RAY_ADDRESS, which values-linagora.yaml sets, is one) the null stays,
+and the ConfigMap or the Secret would carry the string "<nil>". Errors name
+the key, never a value.
+*/}}
+{{- define "openrag-stack.refuseNullEnvValues" -}}
+{{- $sections := list "config" -}}
+{{- if and (not .Values.env.existingSecret) (eq (.Values.env.secretsProvider.type | default "values") "values") -}}
+{{- $sections = append $sections "secrets" -}}
+{{- end -}}
+{{- range $section := $sections -}}
+{{- range $key, $value := (index $.Values.env $section | default dict) -}}
+{{- if kindIs "invalid" $value -}}
+{{- fail (printf "env.%s.%s is null, which would reach the pods as the string \"<nil>\": set it to \"\" to leave it empty." $section $key) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- end }}
 
 {{/*
@@ -315,23 +355,35 @@ or an external secrets provider is not, which is what ray.externalCluster says.
 {{- end }}
 
 {{/*
-The RAY_ADDRESS the API will see, as configmap-env.yaml and secrets-env.yaml
-render it: both pass values through tpl, so a raw value can be an expression
-that renders empty. Empty when the chart sees none.
+The RAY_ADDRESS the API will see (see openrag-stack.envValue), trimmed. Empty
+when the chart sees none, or "" (the API then starts the embedded Ray, as Ray
+itself does on an empty RAY_ADDRESS).
+*/}}
+{{- define "openrag-stack.rayAddress" -}}
+{{- include "openrag-stack.envValue" (dict "root" . "key" "RAY_ADDRESS") | trim -}}
+{{- end }}
+
+{{/*
+An env var's value as configmap-env.yaml and secrets-env.yaml render it: both
+pass values through tpl, so a raw value can be an expression that renders
+empty. Empty when the chart sees none.
 
 The pod reads the ConfigMap, then the Secret (envFrom), so a key in both takes
 the Secret's value, even an empty one. env.secrets only reaches that Secret
 when the chart renders it: no env.existingSecret and the "values" provider.
 Otherwise the Secret is opaque here and env.config is all the chart can read.
+Usage: {{ include "openrag-stack.envValue" (dict "root" . "key" "RAY_ADDRESS") }}
 */}}
-{{- define "openrag-stack.rayAddress" -}}
-{{- $secrets := .Values.env.secrets | default dict -}}
-{{- $chartSecret := and (not .Values.env.existingSecret) (eq (.Values.env.secretsProvider.type | default "values") "values") -}}
-{{- $raw := dig "RAY_ADDRESS" "" (.Values.env.config | default dict) -}}
-{{- if and $chartSecret (hasKey $secrets "RAY_ADDRESS") -}}
-{{- $raw = get $secrets "RAY_ADDRESS" -}}
+{{- define "openrag-stack.envValue" -}}
+{{- $root := .root -}}
+{{- include "openrag-stack.refuseNullEnvValues" $root -}}
+{{- $secrets := $root.Values.env.secrets | default dict -}}
+{{- $chartSecret := and (not $root.Values.env.existingSecret) (eq ($root.Values.env.secretsProvider.type | default "values") "values") -}}
+{{- $raw := dig .key "" ($root.Values.env.config | default dict) -}}
+{{- if and $chartSecret (hasKey $secrets .key) -}}
+{{- $raw = get $secrets .key -}}
 {{- end -}}
-{{- tpl (printf "%v" $raw) . | trim -}}
+{{- tpl (printf "%v" $raw) $root -}}
 {{- end }}
 
 {{/*

@@ -45,7 +45,9 @@ spec:
                   echo "Existing env detected, skipping install."
                 else
                   echo "No env ready, cleaning and syncing..."
-                  rm -rf /app/.venv/*
+                  # Hidden entries too: uv refuses a non-empty directory that
+                  # isn't a venv, and a glob leaves .gitignore and .lock behind.
+                  find /app/.venv -mindepth 1 -delete
                   # Mark the venv ready only once the install succeeded. A failed
                   # sync then fails this init container, which is retried, instead
                   # of leaving a half-installed venv that every pod starts on.
@@ -54,6 +56,14 @@ spec:
             volumeMounts:
               - name: venv
                 mountPath: /app/.venv
+            # The env the Ray containers run uv with (UV_PYTHON among it): a
+            # venv built for another interpreter is replaced by their first
+            # `uv run`, which deletes .ready with it.
+            envFrom:
+              - configMapRef:
+                  name: {{ include "openrag-stack.fullname" . }}-env
+              - secretRef:
+                  name: {{ include "openrag-stack.secretName" . }}
         containers:
           - name: ray-head
             image: "{{ .Values.ray.image.registry | default .Values.global.image.registry }}/{{ .Values.ray.image.repository }}:{{ .Values.ray.image.tag }}"

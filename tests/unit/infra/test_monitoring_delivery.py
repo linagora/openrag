@@ -47,7 +47,14 @@ REQUIRED_SECRETS = [
     "minioCredentials.secretKey=unit-test-minio-secret-0123",
 ]
 METRICS_TOKEN = ["--set", "env.secrets.METRICS_TOKEN=unit-test-metrics-token"]
-RAY_SERVE = ["--set", "ray.enabled=true", "--set-string", "env.config.ENABLE_RAY_SERVE=true"]
+RAY_SERVE = [
+    "--set",
+    "ray.enabled=true",
+    "--set-string",
+    "env.config.ENABLE_RAY_SERVE=true",
+    "--set",
+    "env.config.RAY_ADDRESS=ray://openrag-raycluster-head-svc:10001",
+]
 
 
 def _values() -> dict:

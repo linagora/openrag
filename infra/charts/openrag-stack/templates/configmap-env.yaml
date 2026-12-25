@@ -8,6 +8,7 @@ Called with the release context plus `configMapName`, and `hookAnnotations`
 for the hook copy.
 */}}
 {{- define "openrag-stack.envConfigMap" -}}
+{{- include "openrag-stack.refuseNullEnvValues" . -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:

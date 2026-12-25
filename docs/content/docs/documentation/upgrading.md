@@ -13,6 +13,170 @@ The commands are written for bash. In zsh, run `setopt interactive_comments sh_w
 first. Without it, zsh does not treat `#` as the start of a comment and does not
 split `$DC` into `docker compose`, so the commands below fail.
 
+## OpenRAG UNRELEASED on Kubernetes: Ray Serve needs `RAY_ADDRESS`
+
+With `ray.enabled: true` and `ENABLE_RAY_SERVE=true`, the API only deploys Ray
+Serve on the chart's `RayCluster` when `RAY_ADDRESS` points at it. Without
+`RAY_ADDRESS` it starts its own Ray inside the OpenRAG pod and runs Serve there.
+Nothing then listens on the Ray head's `ray-serve` port, which the probes and
+the Ingress target: the startup probe restarts the pod over and over, and the
+Ingress serves no API. Earlier charts rendered that combination, and
+`values-linagora.yaml` used it.
+
+From OpenRAG UNRELEASED, the chart refuses `ray.enabled: true` unless
+`RAY_ADDRESS` is this release's head Service as a Ray Client address,
+`ray://<fullname>-raycluster-head-svc:10001` (the host optionally followed by
+`.<namespace>`, `.<namespace>.svc` or the full cluster domain), with or without
+Ray Serve. No address, another cluster (`auto` included), an IP (even the
+head's), `RAY://`, no `ray://`, another port or no port are refused: the `RayCluster` would do no work, or the API would fail to connect.
+`values-linagora.yaml` now sets `RAY_ADDRESS` to this release's head Service and
+turns Ray Serve off: the API runs under uvicorn in
+the OpenRAG pods and sends indexing to the `RayCluster`. With your own values, set
+`RAY_ADDRESS` before the upgrade; for an external cluster, set `ray.enabled: false`
+instead. The render error prints the exact address:
+
+```yaml
+env:
+  config:
+    RAY_ADDRESS: 'ray://{{ include "openrag-stack.fullname" . }}-raycluster-head-svc:10001'
+```
+
+Put it in `env.config` even when an `env.existingSecret` already carries it: the
+chart cannot read that Secret, and the Secret's copy still wins at runtime. So
+that Secret, or what a secrets provider writes, must agree with what the chart
+checks: before the upgrade, remove `RAY_ADDRESS`, `ENABLE_RAY_SERVE` and
+`RAY_SERVE_PORT` from it, or give them the values you set in `env.config`. An
+older external `RAY_ADDRESS` or an `ENABLE_RAY_SERVE=true` left there would
+override them: the API would join that cluster, or start Ray Serve under the
+uvicorn probes.
+
+With `values-linagora.yaml`, indexing then moves from the OpenRAG pod, where the
+earlier overlay's embedded Ray ran it, to the Ray pods. They read `env.config` and
+the env Secret, but not `openrag.extraEnv`, `openrag.extraVolumes` or
+`openrag.extraVolumeMounts`, and the chart has no such values for them. Before the
+upgrade, move what indexing needs from those: a credential to the env Secret
+(`env.secrets`, or the Secret you provide through `env.existingSecret` or a
+secrets provider), another setting to `env.config`. A key in the Secret wins over
+`env.config`. The chart's own Secret sets its API keys, `VLM_API_KEY` among them,
+to empty values by default, so a credential moved to `env.config` would reach the
+pods empty. A Secret you provide must not carry a setting you move to
+`env.config`, unless it holds the same value. A file, a CA
+certificate for example, has to be in the Ray image.
+
+If the OpenRAG pod's `init-venv` still waits once the Ray pods run, the volume
+held an environment built for another Python, which the Ray head replaced:
+[recreate the Ray pods](#openrag-235-on-kubernetes-recreate-the-ray-pods). The
+new head rebuilds the environment.
+
+The reverse is refused too: `ray.enabled: false` with a `RAY_ADDRESS` naming this
+release's own head Service (`values-linagora.yaml` with `ray.enabled: false` on
+top, say), which the chart then doesn't render. Set `ray.enabled: true`, or set
+`env.config.RAY_ADDRESS: ""` to run the embedded Ray, or point it at a cluster you
+run yourself. Not `null`: Helm keeps a `null` for a key the chart doesn't define,
+and the chart refuses one in `env.config` or `env.secrets`, which would reach the
+pods as the string `<nil>`.
+
+The Ray pods read the same ConfigMap, but this `RAY_ADDRESS` doesn't reach their
+Ray: KubeRay sets its own on the Ray containers, which wins over the ConfigMap's.
+They do need recreating in the upgrade, though: KubeRay doesn't recreate Ray
+pods when the chart changes, so they would keep the previous release's image
+and configuration, and the new API attaches to them. With the previous
+`values-linagora.yaml` they did no work, and may run an older image still. The
+steps below recreate them while OpenRAG is down. Under Ray Serve, the upgrade also opens the
+head's `ray-serve` port to the Ingress controller when `networkPolicy.enabled` (the
+default) and `openrag.ingress.enabled` are on: before, the default-deny policy
+admitted only port 8080 from outside the namespace, so an Ingress controller in
+another namespace got no answer. It opens to any source unless you list the
+controller in `networkPolicy.rayServe.from`; `networkPolicy.rayServe.enabled: false`
+leaves it closed.
+
+If you had already set `RAY_ADDRESS` (in an `env.existingSecret`, say) and ran
+Ray Serve on the `RayCluster`, and this upgrade turns Ray Serve off (with
+`values-linagora.yaml`, for one), the previous release's API runs on the Ray head
+as the Ray Serve application `default`. Until the Ray pods are recreated it would
+go on serving with the previous release and its configuration, beside the new
+API, and each of its replicas holds a CPU of the cluster (Ray Serve's default),
+which indexing then lacks. Step 2 stops it before `helm upgrade`, not after.
+
+With `ray.enabled: true`:
+
+`NS`, `RELEASE`, `FULLNAME` and `VALUES` are as in
+[2.2.x to 2.3.0 on Kubernetes](#22x-to-230-on-kubernetes), and `CHART_VERSION`
+is this release's chart version.
+
+1. Set `openrag.replicas` in your values to the capacity you need. The API ran
+   as `RAY_SERVE_NUM_REPLICAS` Serve replicas (`4` by default); under uvicorn it
+   runs one process per OpenRAG pod, and each pod takes `openrag.resources`, a
+   GPU included by default. Then check that this release's chart renders your
+   values, before the API stops. It now refuses:
+
+   - `ray.enabled: true` with a `RAY_ADDRESS` other than this release's head
+     as `ray://<fullname>-raycluster-head-svc:10001`: missing, another cluster
+     (`auto` included), or a form Ray Client can't use. For an external
+     cluster, set `ray.enabled: false`;
+   - a `null` in `env.config`, or in `env.secrets` when the chart renders that
+     Secret, for a key the chart's `values.yaml` doesn't define;
+   - a `RAY_ADDRESS` with surrounding whitespace;
+   - under Ray Serve, a `RAY_SERVE_PORT` other than `80`, the port the chart
+     probes;
+   - an `ENABLE_RAY_SERVE` other than `true` or `false` (`false` in any case,
+     `0`, `no` and a blank also read as off). The container starts Ray Serve
+     only on exactly `true`, so a `True`, `1` or `yes` used to run uvicorn while
+     the app read Ray Serve as on: set `false` to keep uvicorn, `true` for Ray
+     Serve.
+
+   The chart reads `RAY_ADDRESS`, `ENABLE_RAY_SERVE` and `RAY_SERVE_PORT` from
+   `env.secrets` too when it renders that Secret, and refuses them in
+   `openrag.extraEnv`. Pass every `--set` you deploy with:
+
+   ```bash
+   helm upgrade "$RELEASE" oci://ghcr.io/linagora/openrag-stack --version "$CHART_VERSION" -n "$NS" -f "$VALUES" --dry-run > /dev/null
+   ```
+
+   Then stop traffic and wait until no indexing task is active, as in
+   [where uploaded files are stored](#openrag-238-where-uploaded-files-are-stored).
+2. Scale OpenRAG to zero, so that no pod of the previous release deploys the
+   application again or holds a connection to the Ray head, and wait for its pods
+   to be gone (if `kubectl wait` reports no matching resources, they already are):
+
+   ```bash
+   kubectl scale -n "$NS" deploy/"$FULLNAME-openrag" --replicas=0
+   kubectl wait -n "$NS" pod -l app.kubernetes.io/name=openrag,app.kubernetes.io/instance="$FULLNAME" --for=delete --timeout=10m
+   ```
+
+   If you ran Ray Serve on the `RayCluster`, delete the application and wait
+   until it is gone: `serve shutdown` only sends the request. The loop prints
+   `deleted` within 10 minutes; if it doesn't, run the `serve status` command by
+   hand and go on only once it says the application does not exist.
+
+   ```bash
+   HEAD_POD=$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster",ray.io/node-type=head -o name)
+   kubectl exec -n "$NS" "$HEAD_POD" -- /app/.venv/bin/serve shutdown -a http://localhost:8265 -y
+   for _ in $(seq 120); do kubectl exec -n "$NS" "$HEAD_POD" -- /app/.venv/bin/serve status -a http://localhost:8265 -n default 2>&1 | grep -q 'does not exist' && echo deleted && break; sleep 5; done
+   ```
+
+3. Run `helm upgrade` with the same values and flags, without `--dry-run`, and
+   with `--set openrag.replicas=0` last, so OpenRAG stays down while the Ray pods
+   are replaced. Then delete every Ray pod, head included (`kubectl delete` waits
+   until they are gone), and wait for KubeRay to create the head and every
+   worker of the new release (up to 10 minutes), then for them to be Ready (up
+   to 10 more). If
+   it prints that a Ray pod is missing or not Ready, find out which with
+   `kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster"`, and go on
+   only once every one is Ready:
+
+   ```bash
+   kubectl delete pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster"
+   WANT=$(kubectl get raycluster -n "$NS" "$FULLNAME-raycluster" -o jsonpath='{.status.desiredWorkerReplicas}') && WANT=$((1 + ${WANT:-0})) || WANT=
+   HAVE=0; [ -n "$WANT" ] && for _ in $(seq 120); do HAVE=$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | wc -l); [ "$HAVE" -ge "$WANT" ] && break; sleep 5; done
+   [ -n "$WANT" ] && [ "$HAVE" -ge "$WANT" ] && kubectl wait -n "$NS" pod -l ray.io/cluster="$FULLNAME-raycluster" --for=condition=Ready --timeout=10m || echo "The RayCluster could not be read, or a Ray pod is missing or not Ready: find out with kubectl get raycluster and kubectl get pod before going on."
+   ```
+
+4. Run `helm upgrade` again with the same values and flags, without
+   `--set openrag.replicas=0`: it sets `openrag.replicas` back from your values.
+   Resume indexing once `kubectl rollout status -n "$NS" deploy/"$FULLNAME-openrag"`
+   returns.
+
 ## OpenRAG 2.3.8: a replace keeps the file's metadata
 
 Replacing a file (`PUT /indexer/partition/{partition}/file/{file_id}`) now keeps the
@@ -351,7 +515,8 @@ in the database changes. Files no row names are not copied.
    keep the store they were created with, and the Ray pods the environment they
    started with: delete every Ray pod after the upgrade, as in
    [recreate the Ray pods](#openrag-235-on-kubernetes-recreate-the-ray-pods), and
-   restart an external cluster with the new settings.
+   restart an external cluster with the new settings, then the OpenRAG pods
+   attached to it.
    The Ray pods no longer mount the data volume; the `openrag` pods keep it until
    you set `uploadStore.s3.mountDataVolume: false`.
 7. Remove the copies of files deleted before the switch. The script deletes nothing
@@ -525,8 +690,9 @@ The commands use the variables of
 
      ```bash
      kubectl delete pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster"
-     until kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | grep -q .; do sleep 5; done
-     kubectl wait -n "$NS" pod -l ray.io/cluster="$FULLNAME-raycluster" --for=condition=Ready --timeout=10m
+     WANT=$(kubectl get raycluster -n "$NS" "$FULLNAME-raycluster" -o jsonpath='{.status.desiredWorkerReplicas}') && WANT=$((1 + ${WANT:-0})) || WANT=
+     HAVE=0; [ -n "$WANT" ] && for _ in $(seq 120); do HAVE=$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | wc -l); [ "$HAVE" -ge "$WANT" ] && break; sleep 5; done
+     [ -n "$WANT" ] && [ "$HAVE" -ge "$WANT" ] && kubectl wait -n "$NS" pod -l ray.io/cluster="$FULLNAME-raycluster" --for=condition=Ready --timeout=10m || echo "The RayCluster could not be read, or a Ray pod is missing or not Ready: find out with kubectl get raycluster and kubectl get pod before going on."
      ```
 
    - **`ENABLE_RAY_SERVE=true` on a Ray cluster you run yourself:** the API runs on
@@ -910,7 +1076,9 @@ The fence that holds a file while an orphaned indexing worker may still write to
 it lives in the Ray actors, and these upgrades keep the indexer generation `v13`,
 so actors already running are not replaced. On a shared Ray cluster
 (`ray.enabled: true`, or an external cluster) restart the Ray cluster once after
-the upgrade, at a time when no indexing is running, so the actors are recreated.
+the upgrade, at a time when no indexing is running, so the actors are recreated,
+then OpenRAG, which does not reconnect to a new Ray head: with the chart's cluster,
+as in [recreate the Ray pods](#openrag-235-on-kubernetes-recreate-the-ray-pods).
 Until then the API logs a warning that the running Ray actors predate the fence.
 With Ray inside the OpenRAG pod or container (`ray.enabled: false`, or Docker
 Compose without a separate Ray cluster), the upgrade restarts Ray and recreates
@@ -1074,12 +1242,16 @@ describes.
 
 Start or recreate OpenRAG, so that it reads the new values: with Compose,
 `docker compose up -d`, since `docker compose restart` keeps the old ones. With
-`ray.enabled: true` on Kubernetes, also delete the Ray pods, which run the API
-under Ray Serve and keep the old values until recreated
-(`kubectl delete pod -n <release namespace> -l ray.io/cluster=<fullname>-raycluster`).
-With `env.existingSecret` or an external secrets provider, changing the Secret does
-not restart the API pod (the chart's `checksum/secret` only covers chart values):
-also run `kubectl rollout restart -n <release namespace> deployment/<fullname>-openrag`.
+`ray.enabled: true` on Kubernetes, also delete the Ray pods, which keep the old
+values until recreated (and run the API under Ray Serve)
+(`kubectl delete pod -n <release namespace> -l ray.io/cluster=<fullname>-raycluster`),
+and once the new ones are Ready, restart the API pods:
+`kubectl rollout restart -n <release namespace> deployment/<fullname>-openrag`. An
+OpenRAG pod connected to the old Ray head does not reconnect, and stays live but not
+ready. The same command restarts the API pods with `env.existingSecret` or an external
+secrets provider, where changing the Secret does not restart them (the chart's
+`checksum/secret` only covers chart values); with `ray.enabled: true`, run it after the
+new Ray pods are Ready.
 Then check that account 1's old token is refused. If it still works, a process that
 started with the old value put it back, as an old pod can during a rolling update: once
 no old pod is left, restart the API once more (see
@@ -1186,11 +1358,14 @@ kubectl scale -n "$NS" deploy/"$FULLNAME-openrag" --replicas=0
 kubectl wait -n "$NS" pod -l app.kubernetes.io/name=openrag,app.kubernetes.io/instance="$FULLNAME" \
   --for=delete --timeout=10m
 kubectl delete pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster"
-# Wait for KubeRay to create the new pods, then for them to be Ready (fails after 10m).
-until kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | grep -q .; do sleep 5; done
-kubectl wait -n "$NS" pod -l ray.io/cluster="$FULLNAME-raycluster" --for=condition=Ready --timeout=10m
-kubectl scale -n "$NS" deploy/"$FULLNAME-openrag" --replicas="$REPLICAS"
-kubectl rollout status -n "$NS" deploy/"$FULLNAME-openrag"   # before resuming indexing
+# Wait up to 10 minutes for KubeRay to create the head and every worker, then up to
+# 10 more for them to be Ready, and only then scale OpenRAG back up and wait for its
+# rollout, before resuming indexing. If it prints that a Ray pod is missing or not
+# Ready, OpenRAG stays at zero: find the pod, then run the scale and rollout
+# commands by hand.
+WANT=$(kubectl get raycluster -n "$NS" "$FULLNAME-raycluster" -o jsonpath='{.status.desiredWorkerReplicas}') && WANT=$((1 + ${WANT:-0})) || WANT=
+HAVE=0; [ -n "$WANT" ] && for _ in $(seq 120); do HAVE=$(kubectl get pod -n "$NS" -l ray.io/cluster="$FULLNAME-raycluster" -o name | wc -l); [ "$HAVE" -ge "$WANT" ] && break; sleep 5; done
+if [ -n "$WANT" ] && [ "$HAVE" -ge "$WANT" ] && kubectl wait -n "$NS" pod -l ray.io/cluster="$FULLNAME-raycluster" --for=condition=Ready --timeout=10m; then kubectl scale -n "$NS" deploy/"$FULLNAME-openrag" --replicas="$REPLICAS" && kubectl rollout status -n "$NS" deploy/"$FULLNAME-openrag"; else echo "The RayCluster could not be read, or a Ray pod is missing or not Ready: find out with kubectl get raycluster and kubectl get pod before going on."; fi
 ```
 
 The same applies after any upgrade that changes an `env.config` value read by
@@ -1205,7 +1380,7 @@ the error names the setting.
 
 | The chart refuses | Why | What to change |
 |---|---|---|
-| `openrag.replicas` above 1 | Each pod has its own task state: each pod's job reconciler marks the jobs still queued on the other pods failed, cancelling a task only sees one pod, and, from 2.3.6, each pod's quota sweep gives back the upload slots the other pods hold once they are older than five minutes, so a user can go over their file quota. | Keep `openrag.replicas: 1`, or share one Ray cluster: `ray.enabled: true` together with `env.config.RAY_ADDRESS` or `env.config.ENABLE_RAY_SERVE=true` (see [Notes](/openrag/documentation/kubernetes/#notes)), or an external cluster through `env.config.RAY_ADDRESS`, with `ray.externalCluster: true` when `RAY_ADDRESS` comes from a Secret the chart cannot read. |
+| `openrag.replicas` above 1 | Each pod has its own task state: each pod's job reconciler marks the jobs still queued on the other pods failed, cancelling a task only sees one pod, and, from 2.3.6, each pod's quota sweep gives back the upload slots the other pods hold once they are older than five minutes, so a user can go over their file quota. | Keep `openrag.replicas: 1`, or share one Ray cluster: `ray.enabled: true` together with `env.config.RAY_ADDRESS` (see [Notes](/openrag/documentation/kubernetes/#notes)), or an external cluster through `env.config.RAY_ADDRESS` with `ray.enabled: false`, and `ray.externalCluster: true` when `RAY_ADDRESS` comes from a Secret the chart cannot read. |
 | Marker, Docling and Whisper workers that don't fit the OpenRAG pod's GPUs | Each worker reserves its `*_NUM_GPUS` of the pod's GPUs (`MARKER_POOL_SIZE` × `MARKER_NUM_GPUS`, `DOCLING_POOL_SIZE` × `DOCLING_NUM_GPUS`, `WHISPER_N_WORKERS` × `WHISPER_NUM_GPUS`). Ray keeps a fraction of a GPU on a single card, and takes a reservation of 1 or more as whole cards, so three workers at 0.6 do not fit on two GPUs. The workers that don't fit never start, and files sent to them fail after the parser's timeout. A preset can select Marker or Docling even when `PDFLOADER` names another parser, and Whisper transcribes audio by default, so the check applies to every deployment with a GPU in the pod, whatever order the workers start in. | Lower the pool sizes or the `*_NUM_GPUS` values, or give the pod more GPUs. A reservation above 1 must be a whole number. |
 
 The chart can check the GPU settings only where it can read them: in `env.config`,

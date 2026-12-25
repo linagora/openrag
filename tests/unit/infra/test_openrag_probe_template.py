@@ -77,6 +77,8 @@ def test_ray_serve_uses_exec_probes_against_ray_head(tmp_path: Path) -> None:
         "ray.enabled=true",
         "--set-string",
         "env.config.ENABLE_RAY_SERVE=true",
+        "--set",
+        "env.config.RAY_ADDRESS=ray://openrag-raycluster-head-svc:10001",
     )
 
     assert result.returncode == 0, result.stderr

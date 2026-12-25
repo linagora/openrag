@@ -219,9 +219,11 @@ an orphaned task can still release its file while its worker runs. The API then
 logs a warning that the running Ray actors predate the fence.
 
 Recreate them once, at a time when no indexing is running. With `ray.enabled:
-true`, delete every Ray pod, head included, as in step 4 of the
-[upgrade guide](/openrag/documentation/upgrading/#4-upgrade-the-release). Restart
-an external Ray cluster yourself. With `ray.enabled: false` (the default) Ray runs
+true`, scale OpenRAG down, delete every Ray pod, head included, and scale OpenRAG
+back up once the new ones are Ready, as in
+[recreate the Ray pods](/openrag/documentation/upgrading/#openrag-235-on-kubernetes-recreate-the-ray-pods):
+an OpenRAG pod attached to the old head does not reconnect. Restart an external
+Ray cluster yourself, then the OpenRAG pods attached to it. With `ray.enabled: false` (the default) Ray runs
 inside the OpenRAG pod, so the pod restart of the upgrade recreates the actors.
 
 ## Sizing indexing
@@ -273,10 +275,11 @@ What to watch:
 ### More than one replica
 
 Several `openrag` replicas need one Ray cluster shared by all of them: with
-`ray.enabled: true` together with `env.config.RAY_ADDRESS` or
-`env.config.ENABLE_RAY_SERVE=true` (see [Notes](#notes)), or with an external
-cluster through `env.config.RAY_ADDRESS`. Set `ray.externalCluster: true` when
-`RAY_ADDRESS` comes from a Secret the chart cannot read. The pods then use the
+`ray.enabled: true` together with `env.config.RAY_ADDRESS` (see
+[Notes](#notes)), or with an external cluster through `env.config.RAY_ADDRESS` and
+`ray.enabled: false`.
+Set `ray.externalCluster: true` when `RAY_ADDRESS` comes from a Secret the chart
+cannot read. The pods then use the
 same task state. By default the chart's `RayCluster` runs a fixed number of
 worker pods: `ray.workers.count` groups of `ray.workers.replicas` each. With
 `ray.enableInTreeAutoscaling: true`, each group scales between
@@ -405,18 +408,32 @@ For the default direct-API deployment, startup and liveness probes use
 (`checks.queue`) instead of Ray (`checks.ray`), and `GET /actors/` answers an
 empty list with `"backend": "queue"`. When
 `ENABLE_RAY_SERVE=true`, the chart automatically uses exec probes against the
-Ray head because the Ray Serve HTTP proxy does not run on the API pod, on the
-same paths. Ray
-Serve requires `ray.enabled=true`; Helm rejects that invalid combination. The
-reverse is rejected too: with `ray.enabled=true` the API must either run on Ray
-Serve (`ENABLE_RAY_SERVE=true`) or be pointed at the cluster with
-`env.config.RAY_ADDRESS: ray://<fullname>-raycluster-head-svc:10001`, where
-`<fullname>` is `fullnameOverride` (`openrag` by default) and the render error
-prints the exact address. Without
-either, it would start its own Ray inside its pod, the RayCluster would do no
-work, and the Ray PodMonitor would scrape none of the indexing metrics. Put
+Ray head, on the same paths, because the API deploys Ray Serve on the
+`RayCluster` and Serve's HTTP proxy runs on its head, not on the API pod. Ray
+Serve requires `ray.enabled=true`; Helm rejects that invalid combination. With
+`ray.enabled=true`, Ray Serve or not, the API must also be pointed at the
+cluster with `env.config.RAY_ADDRESS: ray://<fullname>-raycluster-head-svc:10001`,
+where `<fullname>` is `fullnameOverride` (`openrag` by default) and the render
+error prints the exact address. Without it, the API would start its own Ray
+inside its pod, and with `ENABLE_RAY_SERVE=true` it would run Serve there too:
+the probes and the Ingress would reach a head that serves nothing, the
+RayCluster would do no work, and the Ray PodMonitor would scrape none of the
+indexing metrics. With `networkPolicy.enabled` (the default) and the API Ingress
+(`openrag.ingress.enabled`), the chart opens the head pod's `ray-serve` port under
+Ray Serve, so the Ingress controller reaches it from its own namespace: to any
+source by default, as `networkPolicy.externalPorts` does for 8080, or to the
+peers in `networkPolicy.rayServe.from`; `networkPolicy.rayServe.enabled: false`
+keeps it namespace-only. The head's other ports stay namespace-only. Put
 `RAY_ADDRESS` in `env.config` even when `env.existingSecret` also carries it:
 the chart cannot read that Secret, and the Secret's copy still wins at runtime.
+Under Ray Serve the API runs in the Ray pods, which don't restart when the
+configuration changes and don't get `openrag.extraEnv`, `extraVolumes` or
+`extraVolumeMounts`. Unless you need Serve, run the API under uvicorn
+(`ENABLE_RAY_SERVE=false`) with `RAY_ADDRESS` set, as `values-linagora.yaml` does:
+the API then runs in the OpenRAG pods and indexing on the `RayCluster`. Those pods
+are Ray Client drivers, and one connected to a Ray head that restarts does not
+reconnect: it stays live but not ready. Restart them once the new head is up,
+`kubectl rollout restart -n <release namespace> deploy/<fullname>-openrag`.
 Readiness returns 503 when startup is incomplete or PostgreSQL, Milvus, or Ray is
 unavailable. Model checks are reported in the response but do not gate the whole
 API, so optional VLM/STT and partition-specific model endpoints do not remove
@@ -589,11 +606,17 @@ still works, restart the API once more.
 
 With `ray.enabled: true`, also delete the Ray pods after any rotation, whichever provider
 you use. KubeRay never replaces a running Ray pod when the cluster's spec changes, so the
-head (which runs the API under Ray Serve) and the workers keep the old values until they
-are recreated:
+head (and, under Ray Serve, the API on it) and the workers keep the old values until they
+are recreated. Then, once the head and every worker are Ready, restart the API (the
+commands below do it only then, and otherwise say that a Ray pod is missing or not Ready): an OpenRAG pod
+connected to the old head does not reconnect, and stays live but not ready. This restart
+comes after the new head is up, whatever restarted the API before it:
 
 ```bash
 kubectl delete pod -n <release namespace> -l ray.io/cluster=<fullname>-raycluster
+WANT=$(kubectl get raycluster -n <release namespace> <fullname>-raycluster -o jsonpath='{.status.desiredWorkerReplicas}') && WANT=$((1 + ${WANT:-0})) || WANT=
+HAVE=0; [ -n "$WANT" ] && for _ in $(seq 120); do HAVE=$(kubectl get pod -n <release namespace> -l ray.io/cluster=<fullname>-raycluster -o name | wc -l); [ "$HAVE" -ge "$WANT" ] && break; sleep 5; done
+if [ -n "$WANT" ] && [ "$HAVE" -ge "$WANT" ] && kubectl wait -n <release namespace> pod -l ray.io/cluster=<fullname>-raycluster --for=condition=Ready --timeout=10m; then kubectl rollout restart -n <release namespace> deploy/<fullname>-openrag; else echo "The RayCluster could not be read, or a Ray pod is missing or not Ready: find out with kubectl get raycluster and kubectl get pod before going on."; fi
 ```
 
 `<fullname>` is `openrag` with the default `fullnameOverride`.
@@ -625,17 +648,21 @@ A change to `openrag.seedUsers` changes the ConfigMap checksum and rolls the API
 Deployment. A rotated token is picked up on the next restart: `vaultStaticSecret` restarts
 the Deployment itself, while with `externalSecret` the Secret refreshes on its
 `refreshInterval` and the pods need a `kubectl rollout restart`. Under Ray Serve the API
-runs on the Ray head, which neither mechanism restarts: cycle the head pod after a change.
+runs on the Ray head, which neither mechanism restarts: cycle the head pod after a change,
+then restart the API pods, which otherwise deploy the API again only once their liveness
+probe fails.
 Do not also set `SEED_USERS` in `env.config`; the render fails when both are present, and
 it also fails when an entry carries any key besides `external_user_id`, `display_name`,
 `token_env`, `is_admin` and `partitions` (`name` and `role` inside `partitions`), so a
 `token` or any other stray value never lands in the ConfigMap.
 
 Each API process applies the list it booted with, so the last pod to start wins. A replica
-still running the old ConfigMap or Secret mid-rollout, or a Ray pod that was not cycled,
-re-applies the old list or the old token hash when it restarts. After changing
+still running the old ConfigMap or Secret mid-rollout, or, under Ray Serve, a Ray pod that
+was not cycled, re-applies the old list or the old token hash when it restarts. After changing
 `openrag.seedUsers` or a token, let the rollout complete and restart the Ray pods, so every
-process that can boot carries the new values.
+process that can boot carries the new values, then, once they are Ready, the API pods, as in
+[Rotating a secret](#rotating-a-secret): an API pod attached to the Ray cluster does not
+reconnect to a new Ray head.
 
 The Secret value is hashed exactly as stored, as for `AUTH_TOKEN`: a trailing newline
 (common with `echo` piped into `base64`) becomes part of the token and the client's bearer
@@ -1044,6 +1071,9 @@ Three things can go wrong without failing the install:
   stays down until the head is recreated too. Recreating the head restarts the
   whole Ray cluster, so leave it for a maintenance window:
   `kubectl delete pod -n <release namespace> -l ray.io/cluster=<RayCluster name>,ray.io/node-type=head`.
+  Once the new head is Ready, restart the API too
+  (`kubectl rollout restart -n <release namespace> deploy/<fullname>-openrag`): an
+  OpenRAG pod connected to the old head does not reconnect.
 
 Once enabled, this should return 1 for every Ray node, the Postgres pod and the
 five Milvus pods:
